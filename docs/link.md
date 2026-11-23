@@ -7,6 +7,14 @@ linked devices. Each device gets its own token, its own tier and its own audit t
 Nothing about a link token is ambient: a device can only do what its tier allows, every action is
 recorded, and a token that is not presented is a 401.
 
+## Why this is its own crate
+
+`crates/vikram-link` depends on `vikram-runtime`; the reverse is never true. The runtime could host
+a listener — it does not depend on the TUI — but a listening port is a deployment decision, and
+every embedder of the runtime (the daemon, the gateway, ACP) would inherit one. Keeping the server
+in its own crate also leaves `crates/vikram-runtime/src/lib.rs` without an HTTP concern, and lets
+the transport, the token store and the boundary be tested and linted without the host.
+
 ## Tiers
 
 | Tier | Reaches | May submit | Approvals | Tokens, audit, config | Notes |
