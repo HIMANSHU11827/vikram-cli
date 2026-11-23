@@ -323,6 +323,31 @@ fn a_missing_or_unknown_token_is_401() {
 }
 
 #[test]
+fn a_token_whose_tier_nobody_recognises_is_401_and_the_server_still_serves() {
+    let h = Harness::start();
+    // A hand-edited store: the secret is known here, the tier is nonsense.
+    let salt = "00112233445566778899aabbccddeeff";
+    let secret = "vlink_deadbeefdeadbeef";
+    let hash = vikram_runtime::plugins::sha256_hex(format!("{salt}{secret}").as_bytes());
+    std::fs::create_dir_all(link_dir()).unwrap();
+    std::fs::write(
+        link_dir().join("tokens.json"),
+        format!(
+            r#"{{"version":1,"tokens":[{{"name":"broken","tier":"superuser","salt":"{salt}","hash":"{hash}","created_ms":1}}]}}"#
+        ),
+    )
+    .unwrap();
+    let h = h.serve();
+
+    let (status, body) = request(h.addr, "GET", "/sessions", Some(secret), None);
+    assert_eq!(status, 401, "an unusable tier is unauthorized: {body}");
+    assert!(body["error"].as_str().unwrap().contains("unknown tier"));
+    assert_eq!(body["tier"], "superuser");
+    let (status, _) = request(h.addr, "GET", "/health", None, None);
+    assert_eq!(status, 200, "the server is still serving");
+}
+
+#[test]
 fn a_non_loopback_bind_needs_a_bootstrap_secret() {
     let err = Server::bind(ServerConfig {
         bind: "0.0.0.0:0".into(),

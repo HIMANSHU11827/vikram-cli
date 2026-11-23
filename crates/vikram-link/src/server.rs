@@ -433,6 +433,18 @@ fn authenticate(request: &Request, shared: &Shared) -> Result<Auth, Response> {
                 json!({"error": format!("token `{name}` was revoked")}),
             ))
         }
+        Verdict::UnknownTier { name, tier } => {
+            let _ = shared.audit.record(
+                &AuditEntry::ok(now_ms(), &name, "-", "auth", &request.path).denied("unknown tier"),
+            );
+            Err(Response::json(
+                401,
+                json!({
+                    "error": format!("token `{name}` carries the unknown tier `{tier}`; fix it in the token store or mint a new token"),
+                    "tier": tier,
+                }),
+            ))
+        }
         Verdict::Expired { name, expires_ms } => {
             let _ = shared.audit.record(
                 &AuditEntry::ok(now_ms(), &name, "-", "auth", &request.path).denied("expired"),

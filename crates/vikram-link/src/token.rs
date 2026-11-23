@@ -17,7 +17,10 @@ pub const DEFAULT_MAX_TEMP_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TokenRecord {
     pub name: String,
-    pub tier: Tier,
+    /// The tier exactly as the file spells it. Parsed on use, not on load: a hand-edited file with
+    /// a tier nobody recognises must make that one token unusable (a 401), not stop the server from
+    /// starting and take every other device down with it.
+    pub tier: String,
     salt: String,
     hash: String,
     pub created_ms: u64,
@@ -86,7 +89,7 @@ pub struct Minted {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenSummary {
     pub name: String,
-    pub tier: Tier,
+    pub tier: String,
     pub created_ms: u64,
     pub expires_ms: Option<u64>,
     pub last_seen_ms: Option<u64>,
@@ -123,8 +126,19 @@ pub struct Verified {
 pub enum Verdict {
     Valid(Verified),
     Unknown,
-    Revoked { name: String },
-    Expired { name: String, expires_ms: u64 },
+    /// The secret is right, but the tier in the file is not a tier. A 401: the token cannot be
+    /// trusted to mean anything.
+    UnknownTier {
+        name: String,
+        tier: String,
+    },
+    Revoked {
+        name: String,
+    },
+    Expired {
+        name: String,
+        expires_ms: u64,
+    },
 }
 
 pub struct TokenStore {
@@ -172,13 +186,22 @@ impl TokenStore {
         &self.state.tokens
     }
 
+    /// The tier this record carries, or the reason it cannot be read.
+    pub fn parsed_tier(record: &TokenRecord) -> Result<Tier, String> {
+        Tier::parse(&record.tier).map_err(|e| e.to_string())
+    }
+
     pub fn summaries(&self, now: u64) -> Vec<TokenSummary> {
         self.state
             .tokens
             .iter()
             .map(|record| TokenSummary {
                 name: record.name.clone(),
-                tier: record.tier.clone(),
+                // Canonical when the record parses; the raw text when it does not, so `token list`
+                // shows the operator the value that needs fixing instead of hiding the row.
+                tier: TokenStore::parsed_tier(record)
+                    .map(|tier| tier.to_string())
+                    .unwrap_or_else(|_| record.tier.clone()),
                 created_ms: record.created_ms,
                 expires_ms: record.expires_ms,
                 last_seen_ms: record.last_seen_ms,
@@ -246,7 +269,7 @@ impl TokenStore {
         self.state.tokens.retain(|record| record.name != name);
         self.state.tokens.push(TokenRecord {
             name: name.clone(),
-            tier: tier.clone(),
+            tier: tier.to_string(),
             salt,
             hash,
             created_ms: now,
@@ -316,9 +339,23 @@ impl TokenStore {
         let Some(index) = matched else {
             return Verdict::Unknown;
         };
-        let (name, revoked, expires) = {
+        let (name, raw_tier, revoked, expires) = {
             let record = &self.state.tokens[index];
-            (record.name.clone(), record.revoked, record.expires_ms)
+            (
+                record.name.clone(),
+                record.tier.clone(),
+                record.revoked,
+                record.expires_ms,
+            )
+        };
+        let tier = match Tier::parse(&raw_tier) {
+            Ok(tier) => tier,
+            Err(_) => {
+                return Verdict::UnknownTier {
+                    name,
+                    tier: raw_tier,
+                };
+            }
         };
         if revoked {
             return Verdict::Revoked { name };
@@ -335,7 +372,7 @@ impl TokenStore {
         let record = &self.state.tokens[index];
         Verdict::Valid(Verified {
             name: record.name.clone(),
-            tier: record.tier.clone(),
+            tier,
             owner: self.state.owner.as_deref() == Some(record.name.as_str()),
         })
     }
@@ -676,6 +713,35 @@ mod tests {
     }
 
     #[test]
+    fn a_file_with_an_unknown_tier_still_loads_and_that_token_is_unusable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("link/tokens.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let salt = "00";
+        let hash = digest(salt, "vlink_bad");
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"version":1,"tokens":[{{"name":"broken","tier":"superuser","salt":"{salt}","hash":"{hash}","created_ms":1}}]}}"#
+            ),
+        )
+        .unwrap();
+        let mut store = TokenStore::open(&path).expect("one bad record must not stop the store");
+        assert_eq!(
+            store.verify("vlink_bad", 2_000),
+            Verdict::UnknownTier {
+                name: "broken".into(),
+                tier: "superuser".into()
+            }
+        );
+        let rows = store.summaries(2_000);
+        assert_eq!(
+            rows[0].tier, "superuser",
+            "the broken value is shown, not hidden"
+        );
+    }
+
+    #[test]
     fn an_old_token_file_with_an_alias_tier_still_loads() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("link/tokens.json");
@@ -690,6 +756,10 @@ mod tests {
         )
         .unwrap();
         let store = TokenStore::open(&path).unwrap();
-        assert_eq!(store.tokens()[0].tier, Tier::Main);
+        assert_eq!(
+            TokenStore::parsed_tier(&store.tokens()[0]).unwrap(),
+            Tier::Main,
+            "an alias in an old file reads as its canonical tier"
+        );
     }
 }
