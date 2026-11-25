@@ -2,7 +2,7 @@
 
 ## Budgets
 
-The `Loader` enforces four budgets (all configurable via `Budget`):
+The `Loader` enforces five budgets (all configurable via `Budget`):
 
 | Budget | Default | What it limits |
 | - | - | - |
@@ -26,8 +26,11 @@ When a budget is exceeded, the loader degrades gracefully:
 
 ## Discovery performance
 
-- Roots are scanned in parallel (`MAX_CONCURRENT_ROOT_SCANS = 8`).
-- Skills are parsed in parallel (`MAX_CONCURRENT_SKILL_LOADS = 64`).
+- Discovery is a single sequenced walk of every configured root. There is no thread pool and no
+  background index; the catalog is rebuilt per `Catalog::discover` call.
+- `max_depth` (default 3) bounds the walk, and `default_excludes` prunes `.git`, `node_modules`,
+  `target`, `.venv`, `.vikram` and friends before they are read.
+- State files (`disabled.json`, `trust-policy.json`) are read once per `discover`, not per skill.
 - Walk depth is capped at 6 (`MAX_SCAN_DEPTH`).
 - Directory entries are capped at 20,000 per root (`MAX_SKILLS_ENTRIES_PER_ROOT`).
 - Skill directories are capped at 2,000 per root (`MAX_SKILLS_DIRS_PER_ROOT`).

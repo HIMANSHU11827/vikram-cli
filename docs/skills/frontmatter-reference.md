@@ -2,9 +2,9 @@
 
 Status: reference for authors and reviewers. Authoritative source is
 `docs/skills/skills-api-contract.md`; the parse behaviour is checked against
-`crates/vikram-skills/src/frontmatter.rs` and `crates/vikram-skills/src/error.rs` as they stand
-today. The crate is mid-build: `metadata.rs` (which turns frontmatter into `SkillMetadata`) does not
-exist yet, so the field rules below come from the contract, not from a run.
+`crates/vikram-skills/src/frontmatter.rs`, `crates/vikram-skills/src/metadata.rs` and
+`crates/vikram-skills/src/error.rs` as they stand today. The crate is built: `metadata.rs` turns
+frontmatter into `SkillMetadata`, and `vikram skills validate` is the runnable check.
 
 ## Label your claims
 
@@ -240,15 +240,12 @@ standard at the time of writing.
    `allowed_tools` and `min_vikram`. Whether the YAML keys are `allowed-tools` and `min-vikram` (the
    standard and the usual style) or the snake_case forms is not written in the contract. This
    reference uses the contract's field names in its tables for that reason.
-5. **Non-string values under `metadata:` are unspecified.** The contract types the field as
-   `Vec<(String, String)>`. What happens to a non-string value nested under it (a `retries: 3` that
-   parses as `Yaml::Int`, not `Yaml::Str`) is not stated: stringify, warn, or reject are all
-   consistent with the contract as written. Separately, a flow map on one line (`{a: b}`) is outside
-   the parser's subset and is read as a plain string.
-6. **Unknown nested keys under `vikram:` are not read.** `SkillMetadata.unknown` is documented as
-   "preserved, never dropped", but it is one flat list and `VikramExtension` has no unknown bucket.
-   A misspelled `vikram.tag:` is therefore not read into a field; whether an edit rewrites it is not
-   stated.
+5. **Non-string values under `metadata:`.** `SkillMetadata` stringifies them through
+   `Yaml::strings()` and joins with `, `, carrying one `Warning`; a flow map on one line (`{a: b}`)
+   is outside the parser's subset and is read as a plain string.
+6. **Unknown nested keys under `vikram:`.** `SkillMetadata.unknown` is one flat list, and
+   `VikramExtension` has no unknown bucket. Unknown keys are preserved in `frontmatter.entries` (so
+   they survive an edit) and reported with a `Warning`; they are not read into a typed field.
 7. **`Yaml::strings` does more than the contract says.** Contract: "scalar -> vec![s], list ->
    items". Source also flattens a `Map` into `key:value` strings and turns `Null` into an empty list
    (`frontmatter.rs:62-79`).

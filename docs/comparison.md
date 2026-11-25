@@ -1,7 +1,8 @@
 # VIKRAM vs. other agent frameworks — a parity table with evidence
 
-Status: 2026-11-07. Scope: VIKRAM (this repo), Hermes, Claude Code, Codex CLI, OpenCode, Goose,
-Antigravity, Agent Zero.
+Status: 2026-11-24 (counts re-verified against this tree; the benchmark table in §4 is the
+2026-11-07 run and is labelled as such). Scope: VIKRAM (this repo), Hermes, Claude Code, Codex CLI,
+OpenCode, Goose, Antigravity, Agent Zero.
 
 This document exists because comparison tables are usually invented. Everything below is either
 **verified by reading source that is present in this repo**, **documented by a research note that is
@@ -21,11 +22,12 @@ is upgraded to a claim because it would look good.
 
 Two frameworks the request names — **Antigravity** and **Agent Zero** — have **no capability evidence**
 in this repository. `grep -ril "agent.zero" . --exclude-dir=target` matches only this document.
-`grep -ril "antigravity" . --exclude-dir=target` matches only incidental mentions inside two vendored
-*other* projects: `inspect_ai/CHANGELOG.md` (a line about "Antigravity's `call_mcp_tool`" being
-bridged) and `openhands2/.../desktop-electron/references/guide.md` (its `.app` bundle name). Neither
-is source for Antigravity, so every cell for both frameworks is `unverified`, and no other statement
-about them is made here.
+`grep -ril "antigravity" . --exclude-dir=target` matches only interop and incidental mentions inside
+two vendored projects that are not in scope — `inspect_ai/` (a documented bridge for Antigravity's
+`call_mcp_tool` dispatcher, e.g. `inspect_ai/docs/agent-bridge.qmd`, `inspect_ai/CHANGELOG.md`) and
+`openhands2/` (an Electron `.app` bundle name) — plus this document itself. Neither is source for
+Antigravity, so every cell for both frameworks is `unverified`, and no other statement about them is
+made here.
 
 What *is* vendored, and therefore checkable:
 
@@ -49,12 +51,13 @@ dimension are therefore `unverified` rather than "no".
 | **Platforms (chat gateways)** | ✓ 28 adapter modules in `crates/vikram-gateway/src/platforms/` + registry, pairing, access control, routing, delivery ledger | ✓ 27 platform dirs, each with `adapter.py` + `plugin.yaml` | unverified | absent (checked): no messaging-adapter crate among the 125; `slack`/`notion` appear only as plugin ids and MCP server names in tests | unverified | unverified | unverified | unverified |
 | **Media (in/out)** | ✓ 20 of 28 gateway modules implement `send_media` for attachments/media; `Block::Image` + `ImageSource::{Url,Data}` in contracts; per-adapter media types and filenames | ✓ 26 of 27 adapters reference media/attachments | unverified | ✓ `attachment-store` crate; image handling present | unverified | unverified | unverified | unverified |
 | **MCP** | ✓ client + server + discovery + visibility (`crates/vikram-mcp`, 5 modules; JSON-RPC 2.0 over stdio) | unverified (one `mcp` mention in `discord/adapter.py`; no MCP client/server in the subset) | ◐ plugins may ship MCP | ✓ `rmcp-client` crate + `rmcp` workspace pin | ◐ client, oauth, stdio, socket | ◐ MCP-first: `ExtensionConfig::{Stdio,Builtin,StreamableHttp}` | unverified | unverified |
-| **Skills / plugins** | ✓ `vikram-skills` (15 modules: `SKILL.md` + frontmatter, progressive load, bundles, install, history, trust) and 9 plugin tools in the runtime | ✓ `plugin.yaml` manifest per platform adapter (27); no agent-skill system in the subset | ◐ skills, plugins, hooks | ✓ `skills`, `plugin`, `plugin-host`, `hooks` crates | ◐ `PluginHooks` namespaced events | ◐ extensions + recipes | unverified | unverified |
+| **Skills / plugins** | ✓ `vikram-skills` (16 modules: `SKILL.md` + frontmatter, progressive load, bundles, install, history, trust) and 9 plugin tools in the runtime | ✓ `plugin.yaml` manifest per platform adapter (27); no agent-skill system in the subset | ◐ skills, plugins, hooks | ✓ `skills`, `plugin`, `plugin-host`, `hooks` crates | ◐ `PluginHooks` namespaced events | ◐ extensions + recipes | unverified | unverified |
 | **Sandboxing** | ✓ `vikram-sandbox`: bubblewrap (`bwrap`), macOS `sandbox-exec`/Seatbelt profile, Windows Job objects; policy floor independent of the mechanism | unverified | ◐ `--restricted`, sandbox refs marked public/ASSUMPTION | ✓ `sandboxing`, `bwrap`, `linux-sandbox`, `windows-sandbox-rs`, `mxc-sandbox` crates | ◐ none (permission rules only) | ◐ none (approvals + policy) | unverified | unverified |
 | **Subagents / teams** | ✓ `bots.rs`, `hive_roster.rs`, `hive_chat.rs`; tools `hive.create/list/delegate` (rosters) + `bot.*` (profiles); sub-agent delegation and hive token budgets in `ContextConfig` (teams were renamed to hive rosters — `docs/RENAME-TEAM-HIVE-AGENT-BOT.md`) | unverified | ◐ `agent.register/spawn`, `teammate`, subagent types | ✓ subagent references in 417 files; `agent-roles`, `runtime-agent-instance` | ◐ child session, background jobs | ◐ `SubagentOperation`, concurrency cap | unverified | unverified |
 | **Persistence / memory** | ✓ SQLite journal (`vikram-store`, WAL, fork/duplicate/export, interrupted-session recovery) + `memory.rs` FTS5 hybrid recall with MMR rerank + `memory_files` | unverified (sqlite mentioned in 5 adapter files; no store crate in the subset) | ◐ resume/plan restore | ✓ `rollout`, `thread-store`, `memories`, `message-history` crates | ◐ SQLite event-sourced | ◐ SQLite session manager + migrations | unverified | unverified |
 | **Browser / computer** | ✓ 12 browser tools over CDP (`browser/{cdp,dom,capture,discovery}.rs`) + Linux computer use via `xdotool`/`scrot`/`wmctrl` (`computer.rs`) | unverified | unverified | ◐ config surface only (`app-server-protocol` `browser_use_config`); no driver crate found | unverified | unverified | unverified | unverified |
 | **TUI / CLI** | ✓ ratatui + crossterm TUI (`vikram-tui`), clap CLI (`vikram-cli`), background daemon (`vikram-daemon`) | unverified (gateway adapters only) | ◐ CLI/TUI product, closed source | ✓ `tui`, `cli`, `exec` crates | ◐ TUI | ◐ CLI | unverified | unverified |
+| **Desktop presence** | ✓ `vikram-companion` draws the companion sphere into an in-memory RGBA buffer (pure `std`, no GPU/display/`unsafe`); `vikram-companion-overlay` puts it on a `wlr-layer-shell` overlay surface at 60 fps in `cursor` or `docked` mode with an empty input region (click-through) | unverified | unverified | unverified | unverified | unverified | unverified | unverified |
 | **ACP** | ✓ client **and** server, JSON-RPC 2.0 on stdio (`AcpClient`, `AcpServer` in `vikram-acp`) | unverified | unverified | absent (checked): no `agent-client-protocol`/`acp` match in `codex-rs` | ◐ ACP server | ◐ exposes ACP | unverified | unverified |
 | **Providers** | ✓ OpenAI-compatible `/chat/completions` seam (`openai.rs`) **plus a native Anthropic Messages provider** (`anthropic.rs` — SSE streaming, tool use, thinking blocks; landed `a1fecc9`); `base_url` + `model` + `api_key_env` from config | unverified | ◐ Anthropic-first + Bedrock/Vertex/gateway | ✓ `model-provider` with Amazon Bedrock, GCP, Ollama, LM Studio alongside OpenAI | ◐ provider-agnostic catalog + variants | ◐ 11 engines + 53 declarative providers | unverified | unverified |
 | **Licensing** | ✓ `MIT OR Apache-2.0` (`Cargo.toml` `[workspace.package] license`, `LICENSE-MIT`, `LICENSE-APACHE`) | unverified (no LICENSE in the vendored subset; `plugin.yaml` says `author: NousResearch`) | unverified | ✓ Apache-2.0 (`codex/LICENSE`) | unverified | unverified | unverified | unverified |
@@ -166,15 +169,16 @@ build profile and warns when it is not release.
 Run from the repository root. Each command prints the value quoted above.
 
 ```bash
-# 17 workspace crates (includes vikram-bench, vikram-voice)
-ls -d crates/*/ | wc -l                                   # 17
+# 20 workspace crates (includes vikram-bench, vikram-voice, vikram-link, vikram-companion,
+# vikram-companion-overlay)
+ls -d crates/*/ | wc -l                                   # 20
 
-# 256 Rust files, 246781 lines (this tree is edited concurrently — re-run for today's count)
-find crates -name '*.rs' | wc -l                          # 256
-find crates -name '*.rs' -exec cat {} + | wc -l           # 246781
+# 327 Rust files, 308202 lines (this tree is edited concurrently — re-run for today's count)
+find crates -name '*.rs' | wc -l                          # 327
+find crates -name '*.rs' -exec cat {} + | wc -l           # 308202
 
-# 3395 unit/integration test annotations across the workspace
-grep -r "#\[test\]\|#\[tokio::test\]" crates/ --include=*.rs | wc -l   # 3395
+# 4357 unit/integration test annotations in 263 of those files
+grep -r "#\[test\]\|#\[tokio::test\]" crates/ --include=*.rs | wc -l   # 4357
 
 # 28 gateway platform modules; 26 implement PlatformAdapter, 20 implement send_media
 ls crates/vikram-gateway/src/platforms/*.rs | grep -v mod.rs | wc -l   # 28
@@ -182,27 +186,31 @@ grep -l "impl PlatformAdapter for" crates/vikram-gateway/src/platforms/*.rs | wc
 grep -l "fn supports_media(&self) -> bool {" crates/vikram-gateway/src/platforms/*.rs \
   | xargs grep -l "true" | wc -l                                      # 20
 
-# 71 built-in tool registrations
-grep -c "registry.register(Box::new(" crates/vikram-runtime/src/tools/core.rs       # 71
+# 117 built-in tools: 105 registered by `ToolRegistry::with_builtins`, plus the 12
+# computer-use tools that same function wires via `crate::computer::register(&registry)`
+sed -n '/pub fn with_builtins/,/^    }$/p' crates/vikram-runtime/src/tools/core.rs \
+  | grep -c "registry.register(Box::new("                  # 105
+grep -c "registry.register(Box::new(" crates/vikram-runtime/src/computer.rs       # 12
 
 # MCP: 5 modules (client, server, discovery, visibility, lib)
 ls crates/vikram-mcp/src/*.rs | wc -l                     # 5
 
-# Skills: 15 modules
-ls crates/vikram-skills/src/*.rs | wc -l                  # 15
+# Skills: 16 modules
+ls crates/vikram-skills/src/*.rs | wc -l                  # 16
+
+# ACP: client and server, with 42 tests in the crate
+grep -n "pub struct AcpClient\|pub struct AcpServer" crates/vikram-acp/src/lib.rs
+grep -c "#\[test\]\|#\[tokio::test\]" crates/vikram-acp/src/lib.rs   # 42
 
 # Sandbox mechanisms
 grep -n "bwrap\|sandbox-exec\|JobObjects" crates/vikram-sandbox/src/lib.rs
-
-# ACP: client and server
-grep -n "pub struct AcpClient\|pub struct AcpServer" crates/vikram-acp/src/lib.rs
 
 # Provider seams: OpenAI-compatible endpoint builder + native Anthropic Messages provider
 grep -rn "chat/completions" crates/vikram-runtime/src/openai.rs
 ls crates/vikram-runtime/src/anthropic.rs
 
 # Licence
-grep -n "license" Cargo.toml                            # line 24: MIT OR Apache-2.0
+grep -n "license" Cargo.toml                            # line 29: MIT OR Apache-2.0
 
 # Hermes vendored subset: 27 platforms, 162 py files, 70164 lines, 0 tests
 ls -d research/hermes-platforms/*/ | wc -l                # 27
@@ -218,7 +226,7 @@ find codex/codex-rs -name '*.rs' -exec cat {} + | wc -l   # 2220355
 head -3 codex/LICENSE                                     # Apache License 2.0
 
 # Antigravity / Agent Zero: no capability evidence in this repo
-grep -ril "antigravity" . --exclude-dir=target            # only inspect_ai + openhands2 mentions
+grep -ril "antigravity" . --exclude-dir=target            # inspect_ai + openhands2 only (+ this file)
 grep -ril "agent.zero" . --exclude-dir=target             # only docs/comparison.md
 
 # Reproduce the benchmark table
@@ -242,9 +250,9 @@ cargo run -p vikram-bench --release
   document can only say "no evidence", which is a statement about this repository.
 * VIKRAM's own thin spots, recorded rather than hidden: two provider families (OpenAI-compatible
   + native Anthropic; no other vendor SDKs, no local inference), a young ACP implementation
-  (2 tests), and eight gateway modules without outbound media (A2A artifacts, Buzz/Buzz CLI,
-  Google Chat user OAuth, SimpleX XFTP, and IRC/ntfy/raft/SMS, which have no media path in
-  the reference).
+  (42 tests, no interoperability run against another ACP client), and eight gateway modules without
+  outbound media (A2A artifacts, Buzz/Buzz CLI, Google Chat user OAuth, SimpleX XFTP, and
+  IRC/ntfy/raft/SMS, which have no media path in the reference).
 
 
 ## 7. Where the remaining work is tracked

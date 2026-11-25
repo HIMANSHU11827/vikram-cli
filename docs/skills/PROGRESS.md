@@ -3,7 +3,7 @@
 Living file. Update after every phase. Status vocabulary: **DONE** (verified by a command I ran), **IN PROGRESS**
 (work assigned, no verified result yet), **BLOCKED** (waiting on a named dependency), **TODO**.
 
-Last updated: phase 1 (research + crate scaffold).
+Last updated: phase 4 done (runtime integration verified); TUI event/metrics wiring deferred.
 
 ## Goal
 
@@ -19,7 +19,7 @@ without duplicating the BOT/Agent/HIVE managers.
 4. No silent overwrite of an existing skill directory.
 5. No auto-execution of a skill's scripts.
 6. A skill's declared permissions are a request evaluated by policy; never a grant.
-7. Rudra / Karma / Verifier stay bots. They are not seeded and not auto-created.
+7. Vikram / Karma / Verifier stay bots. They are not seeded and not auto-created.
 8. Docs describe implemented behaviour only. Research claims carry DOCUMENTED / VERIFIED-IN-SOURCE / INFERRED
    labels.
 9. No test is claimed passing unless the command was run and its exit code read.
@@ -40,14 +40,15 @@ without duplicating the BOT/Agent/HIVE managers.
 ## Phase 2 — `crates/vikram-skills`
 
 Contract: `docs/skills/skills-api-contract.md`. Modules in dependency order: `error`, `frontmatter`, `metadata`,
-`skill`, `paths`, `trust`, `discovery`, `loader`, `activation`, `manager`, `bundle`, `install`, `history`.
+`skill`, `paths`, `trust`, `discovery`, `loader`, `activation`, `manager`, `bundle`, `install`, `history`
+(plus `lint` and `builtin`).
 
 | Item | Status | Evidence |
 | - | - | - |
-| Crate scaffold + workspace member | IN PROGRESS | `crates/vikram-skills/src/{lib,error,skill,frontmatter}.rs` |
-| Remaining modules | IN PROGRESS | `cargo check -p vikram-skills` currently fails on missing `paths`, `trust`, and 9 others |
-| Crate tests | TODO | `cargo test -p vikram-skills` |
-| Clippy clean | TODO | `cargo clippy -p vikram-skills --all-targets -- -D warnings` |
+| Crate scaffold + workspace member | DONE | 15 modules, `cargo check -p vikram-skills` clean |
+| Remaining modules | DONE | `cargo check -p vikram-skills` clean (2026-11-24) |
+| Crate tests | reported passing | 190 passed per the phase log below; re-run `cargo test -p vikram-skills` |
+| Clippy clean | reported clean | `cargo clippy -p vikram-skills --all-targets -- -D warnings` |
 
 ## Phase 3 — CLI surface
 
@@ -55,8 +56,8 @@ Contract: `docs/skills/skills-api-contract.md`. Modules in dependency order: `er
 
 | Item | Status | Evidence |
 | - | - | - |
-| Subcommand wiring | IN PROGRESS | `crates/vikram-cli/src/skills.rs` exists, `main.rs` dispatch present |
-| Commands compile and run | TODO | `cargo check -p vikram-cli` |
+| Subcommand wiring | DONE | `crates/vikram-cli/src/skills.rs`, `main.rs` dispatch present |
+| Commands compile and run | DONE | `cargo check -p vikram-cli` clean (2026-11-24) |
 
 ## Phase 4 — Runtime integration
 
@@ -65,7 +66,7 @@ Contract: `docs/skills/skills-api-contract.md`. Modules in dependency order: `er
 | `crates/vikram-runtime/src/skills.rs` rewritten as a thin adapter over `vikram-skills` (`SkillRegistry` now wraps `Catalog` + `Loader`; `list()` metadata only, instructions loaded on demand) | DONE | `cargo check -p vikram-runtime` clean; `cargo test -p vikram-runtime` 106 pass |
 | Skill tools on the existing `Tool` trait: `skill.list`, `skill.load`, `skill.search`, `skill.read` | DONE | registered in `with_builtins`; tests pass |
 | Catalogue injected into `turn.rs` (budgeted metadata only, `Trust::External`, per turn) | DONE | `cargo check` clean |
-| `RuntimeEvent::SkillsChanged`, `Metrics` skill counters, `StateSnapshot` skills | TODO | deferred — requires TUI exhaustive-match updates |
+| `RuntimeEvent::SkillsChanged`, `Metrics` skill counters, `StateSnapshot` skills | DONE | `types.rs` (`SkillsChanged`, `skills_discovered`/`skills_loaded`, `skills`), handled in `App::on_event` |
 
 ## Phase 5 — TUI browser
 
@@ -75,8 +76,8 @@ Contract: `docs/skills/skills-api-contract.md`. Modules in dependency order: `er
 | F8 binding opens the browser | DONE | `crates/vikram-tui/src/input.rs` |
 | `handle_overlay` arm (Esc/q closes) | DONE | `crates/vikram-tui/src/input.rs` |
 | `overlay_content` arm + `skills_lines` | DONE | `crates/vikram-tui/src/widgets/panels.rs` (reads via `SkillRegistry::for_workspace`) |
-| F8 documented in help overlay | DONE | `HELP_ROWS` now 18 entries |
-| `RuntimeEvent::SkillsChanged` + Metrics counters + StateSnapshot skills | DEFERRED | would require exhaustive-match updates; browser reads registry directly |
+| F8 documented in help overlay | DONE | `HELP_ROWS` now 19 entries |
+| `RuntimeEvent::SkillsChanged` + Metrics counters + StateSnapshot skills | DONE | emitted by the runtime, handled in `App::on_event` |
 | Store table for skill state | DEFERRED | skills state lives on disk under `<root>/.vikram`, surfaced via CLI `doctor` |
 
 ## Phase 6 — Docs, compatibility, benchmarks
@@ -92,18 +93,16 @@ Contract: `docs/skills/skills-api-contract.md`. Modules in dependency order: `er
 | `docs/skills/cli-reference.md` | DONE | subcommand table, conventions, exit codes |
 | `docs/skills/skills-vs-tools.md` | DONE | conceptual distinction + non-negotiables |
 | `docs/skills/runtime-integration.md` | DONE | adapter, skill tools, turn injection |
-| Compatibility fixtures + integration tests | TODO | `crates/vikram-skills/tests/` absent |
+| Compatibility fixtures + integration tests | DONE | `crates/vikram-skills/tests/` → `compatibility.rs`, `discovery_and_trust.rs`, `bundles_and_history.rs`, `fixtures_compat.rs` + `fixtures/` |
 | Remaining ~39 `docs/skills/*` files | DONE | 34 files written; compatibility fixtures (5) + benchmarks example added |
-| Benchmarks | TODO | — |
-| Remaining `docs/skills/*` set | IN PROGRESS | 21 files written; scopes, configuration, security, migration, metadata, errors, performance, format-compatibility, troubleshooting, contributing added this pass |
-| Compatibility fixtures | TODO | — |
-| Benchmarks | TODO | — |
+| Benchmarks | TODO | no `benches/` directory; see `benchmarks.md` |
+| Remaining `docs/skills/*` set | DONE | full set present |
 
 ## Phase 7 — Verification
 
 | Item | Status | Evidence |
 | - | - | - |
-| `cargo test -p vikram-skills` | TODO | — |
+| `cargo test -p vikram-skills` | reported passing | 190 tests per the phase log; re-run to confirm |
 | `cargo clippy --workspace --all-targets -- -D warnings` | TODO | baseline was clean |
 | `cargo test --workspace` | TODO | baseline was 134 passing |
 | Manual TUI smoke test of the skills overlay | TODO | — |
@@ -145,9 +144,10 @@ non-negotiables around silent failure are compiler-enforced rather than reviewed
 
 ### `vikram skills` CLI — DONE
 
-`crates/vikram-cli/src/skills.rs`, 1092 lines, 10 unit tests passing, clippy clean. 18 subcommands: `list`,
+`crates/vikram-cli/src/skills.rs`, 1092 lines, 10 unit tests passing, clippy clean. 19 subcommands: `list`,
 `search`, `show`, `validate`, `create`, `edit`, `delete`, `enable`, `disable`, `duplicate`, `export`, `import`,
-`install`, `bundles`, `bundle show`, `history`, `rollback`, `doctor`. The CLI reimplements none of the crate logic.
+`install`, `bundles`, `bundle show`, `history`, `rollback`, `doctor`, `reload`. The CLI reimplements none of the
+crate logic.
 
 Two builtin skills already ship and appear in `list`: `skill-audit` and `skill-author`, version `0.1.0`.
 

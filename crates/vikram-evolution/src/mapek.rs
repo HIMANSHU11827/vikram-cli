@@ -33,7 +33,10 @@
 //!   as a reached endpoint; reachability is its own three-valued
 //!   [`EndpointReading`] from a timed connection to `<gateway>:53`, where a
 //!   refused connection still proves the host answers and an unreadable table
-//!   is `Unknown` (reported once as [`MonitoringData::endpoint_transition`]);
+//!   is `Unknown` (reported once as [`MonitoringData::endpoint_transition`]).
+//!   An operator-configured endpoint ([`EndpointProbeConfig`]) replaces that
+//!   target and is the only thing that makes
+//!   [`ResourceMetrics::network_active`] mean anything;
 //! - disk fill and failed system services use that same shape: the `df` reading
 //!   and the failed-unit count are `Unknown` when their probe cannot answer
 //!   (which raises no issue and leaves the baseline untouched), and each
@@ -43,12 +46,22 @@
 //!   `mapek.disk` / `mapek.services`. Known disk readings also accumulate in a
 //!   bounded 24-sample history; a projection is only made from at least three
 //!   samples spanning an hour, never from one reading.
+//! - an operator-configured file-integrity watch
+//!   ([`MapekLoop::configure_integrity_watch`]) hashes its absolute paths with
+//!   `sha256sum` each pass and reports once per change — a hash that changed, a
+//!   path that became readable, a path that stopped being readable — as
+//!   [`MonitoringData::integrity_transition`] and one analysis issue, with the
+//!   hash baselines kept durably under `mapek.integrity`. A path the probe
+//!   cannot read is reported as unreadable, never claimed clean; with no watch
+//!   configured nothing is probed and nothing is claimed.
 //! - the machine itself is a [`HostProfile`]: online CPUs, total memory, the
 //!   workspace filesystem's capacity and free space, the failed-service count
 //!   and whether a default route exists, read by the same probes. It is
-//!   captured on first request, kept under `mapek.host` and rendered by
-//!   [`describe_host_profile`] as one prompt-sized line, so the model of the
-//!   host survives a restart instead of moving with the moment.
+//!   captured on first request, re-read by every monitoring pass, kept under
+//!   `mapek.host` and rendered by [`describe_host_profile`] as one
+//!   prompt-sized line, so the model of the host survives a restart while
+//!   drift the probes see again — disk freed, services failed — stays at most
+//!   one pass old.
 //!
 //! When the store holds no evidence the loop reports `Unknown`/unavailable with
 //! an explanation instead of inventing numbers, and `Healthy` is only claimed
@@ -78,8 +91,8 @@
 //! store probes called by the runtime's hourly self-check and by
 //! `vikram evolution mapek`. Neither touches the knowledge base; `monitor`
 //! persists only its own host baselines (default route, endpoint reachability,
-//! disk fill and history, failed services), and only when a readable reading
-//! crosses.
+//! disk fill and history, failed services, integrity-watch hashes), and only
+//! when a readable reading crosses.
 //!
 //! [`MapekLoop::plan`], [`MapekLoop::execute`] and [`MapekLoop::run_cycle`] are
 //! still dormant — nothing schedules a mutating cycle — but the state they
@@ -157,6 +170,10 @@ const ENDPOINT_ID: &str = "reachability";
 /// ([`HostProfile`]).
 const HOST_NAMESPACE: &str = "mapek.host";
 const HOST_ID: &str = "profile";
+/// `engine_records` namespace + id holding the integrity-watch hash baselines
+/// ([`IntegrityState`]).
+const INTEGRITY_NAMESPACE: &str = "mapek.integrity";
+const INTEGRITY_ID: &str = "watch";
 /// Bytes per gibibyte, used when rendering [`HostProfile`] figures.
 const GIB_BYTES: f64 = 1024.0 * 1024.0 * 1024.0;
 /// `engine_records` namespace + id holding the bounded disk history
@@ -203,6 +220,11 @@ pub struct MonitoringData {
     /// absent on every other tick.
     #[serde(default)]
     pub endpoint_transition: Option<EndpointTransition>,
+    /// Set only on the tick where a watched file's hash changed, a watched
+    /// path became readable, or one stopped being readable; absent on every
+    /// other tick, and always absent when no integrity watch is configured.
+    #[serde(default)]
+    pub integrity_transition: Option<IntegrityTransition>,
     /// Predicted disk fill from the bounded sample history; absent until a
     /// trend is backed by enough samples over a long enough span.
     #[serde(default)]
@@ -268,9 +290,12 @@ pub struct ResourceMetrics {
     /// Whether `df` produced a parseable reading this pass.
     #[serde(default)]
     pub disk_usage_known: bool,
-    /// Whether network activity was observed. Always `false`: the evolution
-    /// store records no traffic, and a default route (see [`Self::network_route`])
-    /// is presence, not activity.
+    /// Whether a configured endpoint probe saw an endpoint answer. `false`
+    /// unless a probe is configured (see [`EndpointProbeConfig`]): the
+    /// evolution store records no traffic, and a default route (see
+    /// [`Self::network_route`]) is presence, not activity. With a configured
+    /// probe, a reading that answered (completed or refused) is activity,
+    /// and a lost or unreadable reading is not.
     pub network_active: bool,
     /// What the host's route table says about a default route. `Unknown` when
     /// the probe could not read the table — an unrun probe is not evidence of
@@ -345,6 +370,46 @@ pub struct EndpointTransition {
     pub timestamp_ms: u64,
 }
 
+/// A configured endpoint the reachability probe asks instead of the default
+/// gateway. Setting one is what lets [`ResourceMetrics::network_active`] be
+/// claimed from a reading: with no configured endpoint the store records no
+/// traffic and that field stays `false`.
+///
+/// The host is an IP address on purpose. A hostname would need std name
+/// resolution, which has no connect-style timeout, and the budget exists so
+/// one pass cannot hang on the probe. The durable baseline under
+/// `mapek.endpoint` is shared with the gateway probe; the first reading from
+/// a newly configured target is a baseline, not a transition.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndpointProbeConfig {
+    /// Endpoint IP address (v4 or v6) each pass connects to.
+    pub host: std::net::IpAddr,
+    /// TCP port on `host` each pass connects to. A refused connection still
+    /// proves the host answered, exactly as it does for the gateway probe.
+    pub port: u16,
+    /// Connect budget in milliseconds. A connect that outlives it is a lost
+    /// endpoint, never a hung pass.
+    pub timeout_ms: u64,
+}
+
+impl EndpointProbeConfig {
+    fn socket_addr(&self) -> std::net::SocketAddr {
+        std::net::SocketAddr::from((self.host, self.port))
+    }
+
+    fn timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.timeout_ms)
+    }
+
+    /// One bounded connect, graded like any other endpoint reading.
+    fn probe(&self) -> EndpointReading {
+        endpoint_reading_from_result(std::net::TcpStream::connect_timeout(
+            &self.socket_addr(),
+            self.timeout(),
+        ))
+    }
+}
+
 /// One `df` reading: the share of one mounted filesystem in use.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DiskReading {
@@ -375,6 +440,27 @@ pub struct ServiceTransition {
     pub id: String,
     /// Failed systemd units counted by the probe.
     pub failed: usize,
+    pub timestamp_ms: u64,
+}
+
+/// Changes in watched files, reported on the tick they are observed.
+///
+/// One transition aggregates every watched path that moved between two
+/// passes — several can, at an hourly cadence — under the stable identity of
+/// the strongest change: `integrity.changed` when any watched hash differs
+/// from its baseline, else `integrity.appeared`, else `integrity.vanished`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IntegrityTransition {
+    pub id: String,
+    /// Watched paths whose hash differs from the durable baseline.
+    pub changed: Vec<String>,
+    /// Watched paths readable now that had no readable baseline: a path the
+    /// watch was configured on before it existed, or one that recovered from
+    /// being unreadable.
+    pub appeared: Vec<String>,
+    /// Watched paths that stopped being readable (vanished or unreadable).
+    /// Reported as unreadable, never claimed clean.
+    pub vanished: Vec<String>,
     pub timestamp_ms: u64,
 }
 
@@ -769,12 +855,17 @@ struct NetworkState {
 }
 
 /// Durable endpoint reading the next probe is compared against.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct EndpointState {
     /// Last readable reading. `None` until a probe has succeeded once: the
     /// first readable reading is a baseline, not a transition.
     #[serde(default)]
     last_known: Option<EndpointReading>,
+    /// Which endpoint that reading described (the configured address, or
+    /// `default gateway`). A switch of targets re-baselines: the new
+    /// target's first reading is not reported as a change.
+    #[serde(default)]
+    last_target: Option<String>,
 }
 
 /// Which fill band a filesystem's used share falls into.
@@ -816,6 +907,28 @@ struct ServiceState {
     last_failing: Option<bool>,
 }
 
+/// Durable integrity-watch baselines the next probe is compared against,
+/// kept in its own `engine_records` row (like [`EndpointState`]) so
+/// monitoring never rewrites the knowledge base.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct IntegrityState {
+    /// The sorted watch list these baselines were taken under. A change of
+    /// the watch list re-baselines: the new list's first readable hashes are
+    /// not reported as appearances, exactly as a switch of endpoint target
+    /// ([`EndpointState::last_target`]) re-baselines the reachability
+    /// reading.
+    #[serde(default)]
+    paths: Vec<String>,
+    /// Last readable hash per watched path. A path absent from the map has
+    /// no readable baseline — it was never readable, or stopped being
+    /// readable on an earlier pass (its disappearance was reported and the
+    /// entry dropped, so the same loss cannot be reported twice). Its next
+    /// readable hash baselines it again — and reports an appearance, because
+    /// a watched path becoming readable is the signal the watch exists for.
+    #[serde(default)]
+    hashes: std::collections::BTreeMap<String, String>,
+}
+
 pub struct MapekLoop {
     store: EvolutionStore,
     knowledge: KnowledgeBase,
@@ -825,6 +938,17 @@ pub struct MapekLoop {
     disk_history: DiskHistory,
     services: ServiceState,
     endpoint: EndpointState,
+    integrity: IntegrityState,
+    /// The operator-configured file-integrity watch (absolute paths), or
+    /// `None` — the default — for no watch at all: nothing is probed and
+    /// nothing is claimed about file integrity. Not durable: it is
+    /// re-applied from config on every self-check pass, and the hash
+    /// baselines are durable in `integrity`.
+    integrity_watch: Option<Vec<String>>,
+    /// The operator-configured endpoint probe, or `None` — the default — for
+    /// the gateway probe. Not durable: it is re-applied from config on every
+    /// self-check pass, and the reading baseline is durable in `endpoint`.
+    endpoint_config: Option<EndpointProbeConfig>,
     route_probe: Box<dyn Fn() -> NetworkRoute + Send + Sync>,
     disk_probe: Box<dyn Fn() -> Option<DiskReading> + Send + Sync>,
     services_probe: Box<dyn Fn() -> Option<usize> + Send + Sync>,
@@ -871,6 +995,13 @@ impl MapekLoop {
             .map(|(_, payload)| from_json_value::<EndpointState>(payload))
             .transpose()?
             .unwrap_or_default();
+        let integrity = store
+            .list_engine_records(INTEGRITY_NAMESPACE)?
+            .into_iter()
+            .find(|(id, _)| id == INTEGRITY_ID)
+            .map(|(_, payload)| from_json_value::<IntegrityState>(payload))
+            .transpose()?
+            .unwrap_or_default();
         let disk_history = store
             .list_engine_records(DISK_HISTORY_NAMESPACE)?
             .into_iter()
@@ -887,6 +1018,9 @@ impl MapekLoop {
             disk_history,
             services,
             endpoint,
+            integrity,
+            integrity_watch: None,
+            endpoint_config: None,
             route_probe: Box::new(probe_default_route),
             disk_probe: Box::new(probe_disk_usage),
             services_probe: Box::new(probe_failed_services),
@@ -897,9 +1031,11 @@ impl MapekLoop {
 
     /// The persisted host profile; captured and saved only when no row exists.
     ///
-    /// Later calls return the stored row untouched (its `captured_ms` says when
-    /// it was taken) and never re-probe the host. A store or decode failure is
-    /// returned as an error, never replaced by a fresh capture.
+    /// Between passes this returns the stored row untouched (its `captured_ms`
+    /// says when it was taken) and never re-probes the host; each monitoring
+    /// pass overwrites the row with a fresh capture, so the line the model
+    /// reads is at most one pass old. A store or decode failure is returned as
+    /// an error, never replaced by a fresh capture.
     pub fn host_profile(&self) -> Result<HostProfile> {
         if let Some(profile) = load_host_profile(&self.store)? {
             return Ok(profile);
@@ -907,6 +1043,20 @@ impl MapekLoop {
         let profile = (self.host_probe)(now_ms());
         save_host_profile(&self.store, &profile)?;
         Ok(profile)
+    }
+
+    /// Re-read the host with the same capture probe and overwrite the
+    /// persisted row.
+    ///
+    /// Every monitoring pass calls this, so free disk and failed services
+    /// reach the machine line instead of freezing at the first capture; the
+    /// pass cadence (the runtime's self-check runs hourly) bounds how often
+    /// the probes run. `captured_ms` stays the moment this reading was taken,
+    /// and a probe that cannot answer leaves its field unknown, as at first
+    /// capture. Only a store failure is an error.
+    fn refresh_host_profile(&self) -> Result<()> {
+        let profile = (self.host_probe)(now_ms());
+        save_host_profile(&self.store, &profile)
     }
 
     /// The shared store every subsystem reads and writes through.
@@ -929,7 +1079,8 @@ impl MapekLoop {
         let route = self.probe_network_route();
         let network_transition = self.record_network_transition(route)?;
         let endpoint = self.probe_endpoint();
-        let endpoint_transition = self.record_endpoint_transition(endpoint)?;
+        let endpoint_target = self.endpoint_probe_target();
+        let endpoint_transition = self.record_endpoint_transition(endpoint, &endpoint_target)?;
         let disk = (self.disk_probe)();
         let disk_transition = self.record_disk_transition(disk.as_ref())?;
         if let Some(reading) = disk.as_ref() {
@@ -942,6 +1093,9 @@ impl MapekLoop {
         };
         let failed_services = (self.services_probe)();
         let services_transition = self.record_services_transition(failed_services)?;
+        let integrity_hashes = self.probe_integrity();
+        let integrity_transition = self.record_integrity_transitions(integrity_hashes.as_ref())?;
+        self.refresh_host_profile()?;
         let data = MonitoringData {
             id: gen_id("monitor"),
             timestamp_ms: now_ms(),
@@ -951,6 +1105,7 @@ impl MapekLoop {
                 endpoint,
                 disk.as_ref(),
                 failed_services,
+                integrity_hashes.as_ref(),
             )?,
             provider_status: self.collect_provider_status()?,
             execution_outcomes: self.collect_execution_outcomes()?,
@@ -959,6 +1114,7 @@ impl MapekLoop {
             disk_transition,
             services_transition,
             endpoint_transition,
+            integrity_transition,
             disk_projection,
         };
 
@@ -979,16 +1135,56 @@ impl MapekLoop {
         }
     }
 
+    /// Configure the endpoint probe from the operator's config, replacing the
+    /// default gateway probe — or restoring it when `None`, the default.
+    ///
+    /// Re-applying an unchanged configuration is a no-op so a pass can call
+    /// this unconditionally. The durable baseline is shared between targets:
+    /// a switch of targets re-baselines rather than reporting the new
+    /// endpoint's first reading as a change.
+    pub fn configure_endpoint_probe(&mut self, config: Option<EndpointProbeConfig>) {
+        if self.endpoint_config == config {
+            return;
+        }
+        self.endpoint_config = config;
+        self.endpoint_probe = match &self.endpoint_config {
+            Some(config) => {
+                let config = config.clone();
+                Some(std::sync::Arc::new(move || config.probe()))
+            }
+            None => Some(std::sync::Arc::new(probe_endpoint_reachability)),
+        };
+    }
+
+    /// Which endpoint the pass's reading describes, so a target switch can be
+    /// told apart from a reading change on the same target.
+    fn endpoint_probe_target(&self) -> String {
+        match &self.endpoint_config {
+            Some(config) => config.socket_addr().to_string(),
+            None => "default gateway".to_string(),
+        }
+    }
+
     /// Compare this pass's endpoint reading with the durable last one and
     /// report a change exactly once.
     ///
-    /// The first readable reading is a baseline, not a transition. `Unknown`
-    /// reports nothing and does not overwrite the baseline.
+    /// The first readable reading is a baseline, not a transition — and so is
+    /// the first reading from a probe target the operator just configured: a
+    /// switch of targets re-baselines instead of reporting the new endpoint's
+    /// state as if the old one had changed. `Unknown` reports nothing and
+    /// does not overwrite the baseline.
     fn record_endpoint_transition(
         &mut self,
         reading: EndpointReading,
+        target: &str,
     ) -> Result<Option<EndpointTransition>> {
         if reading == EndpointReading::Unknown {
+            return Ok(None);
+        }
+        if self.endpoint.last_target.as_deref() != Some(target) {
+            self.endpoint.last_known = Some(reading);
+            self.endpoint.last_target = Some(target.to_string());
+            self.save_endpoint_state()?;
             return Ok(None);
         }
         let Some(previous) = self.endpoint.last_known else {
@@ -1179,6 +1375,119 @@ impl MapekLoop {
         )
     }
 
+    /// Configure the file-integrity watch from the operator's config, or
+    /// switch it off with `None` — the default, which runs no probe and
+    /// claims nothing about any file. An empty list is no watch either.
+    ///
+    /// Paths are sorted and deduplicated so a reordered config is not
+    /// mistaken for a change of watch. Re-applying an unchanged
+    /// configuration is a no-op so a pass can call this unconditionally; a
+    /// genuine change of watch re-baselines (see [`IntegrityState::paths`]).
+    pub fn configure_integrity_watch(&mut self, paths: Option<Vec<String>>) {
+        let mut watch = paths.filter(|paths| !paths.is_empty());
+        if let Some(list) = &mut watch {
+            list.sort();
+            list.dedup();
+        }
+        if self.integrity_watch == watch {
+            return;
+        }
+        self.integrity_watch = watch;
+    }
+
+    /// One integrity probe per monitoring pass: `sha256sum` over the
+    /// configured paths, parsed per path. `None` — no watch configured, or
+    /// `sha256sum` could not be run — is unknown and reports nothing: a
+    /// probe that cannot answer never claims the watched files are
+    /// unchanged.
+    fn probe_integrity(&self) -> Option<std::collections::BTreeMap<String, String>> {
+        let paths = self.integrity_watch.as_ref()?;
+        let text = sha256sum_output(paths)?;
+        Some(sha256_hashes(&text))
+    }
+
+    /// Compare this pass's per-path hashes with the durable baselines and
+    /// report every change exactly once.
+    ///
+    /// A change of watch list re-baselines instead of reporting: the new
+    /// list's first readable hashes are not appearances, the dropped paths
+    /// are no longer watched. On a stable watch, a path readable with no
+    /// baseline appeared, one readable with a different hash changed, one
+    /// that stopped being readable vanished (reported, never claimed clean)
+    /// and loses its baseline so the same loss cannot be reported twice. A
+    /// probe that could not answer reports nothing and leaves every
+    /// baseline untouched.
+    fn record_integrity_transitions(
+        &mut self,
+        reading: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> Result<Option<IntegrityTransition>> {
+        let (Some(reading), Some(watch)) = (reading, &self.integrity_watch) else {
+            return Ok(None);
+        };
+        let watch = watch.clone();
+        if self.integrity.paths != watch {
+            self.integrity.paths = watch.clone();
+            self.integrity.hashes.retain(|path, _| watch.contains(path));
+            for path in &watch {
+                if let Some(hash) = reading.get(path) {
+                    self.integrity.hashes.insert(path.clone(), hash.clone());
+                }
+            }
+            self.save_integrity_state()?;
+            return Ok(None);
+        }
+        let mut changed = Vec::new();
+        let mut appeared = Vec::new();
+        let mut vanished = Vec::new();
+        for path in &watch {
+            let current = reading.get(path).cloned();
+            let previous = self.integrity.hashes.get(path).cloned();
+            match (current, previous) {
+                (Some(hash), Some(previous)) if previous == hash => {}
+                (Some(hash), Some(_)) => {
+                    changed.push(path.clone());
+                    self.integrity.hashes.insert(path.clone(), hash);
+                }
+                (Some(hash), None) => {
+                    appeared.push(path.clone());
+                    self.integrity.hashes.insert(path.clone(), hash);
+                }
+                (None, Some(_)) => {
+                    vanished.push(path.clone());
+                    self.integrity.hashes.remove(path);
+                }
+                (None, None) => {}
+            }
+        }
+        if changed.is_empty() && appeared.is_empty() && vanished.is_empty() {
+            return Ok(None);
+        }
+        let transition = IntegrityTransition {
+            id: if !changed.is_empty() {
+                "integrity.changed"
+            } else if !appeared.is_empty() {
+                "integrity.appeared"
+            } else {
+                "integrity.vanished"
+            }
+            .to_string(),
+            changed,
+            appeared,
+            vanished,
+            timestamp_ms: now_ms(),
+        };
+        self.save_integrity_state()?;
+        Ok(Some(transition))
+    }
+
+    fn save_integrity_state(&self) -> Result<()> {
+        self.store.save_engine_record(
+            INTEGRITY_NAMESPACE,
+            INTEGRITY_ID,
+            &to_json_value(&self.integrity)?,
+        )
+    }
+
     /// Analyze: Understand what is happening and identify issues.
     pub fn analyze(&mut self, data: &MonitoringData) -> Result<AnalysisResult> {
         let mut issues = Vec::new();
@@ -1227,6 +1536,10 @@ impl MapekLoop {
 
         if let Some(transition) = &data.endpoint_transition {
             let lost = transition.current == EndpointReading::Lost;
+            let endpoint_name = match &self.endpoint_config {
+                Some(config) => format!("The configured endpoint {}", config.socket_addr()),
+                None => "The probed endpoint on the default gateway".to_string(),
+            };
             issues.push(Issue {
                 severity: if lost {
                     IssueSeverity::Medium
@@ -1235,9 +1548,9 @@ impl MapekLoop {
                 },
                 component: "network".to_string(),
                 description: if lost {
-                    "The probed endpoint on the default gateway stopped answering".to_string()
+                    format!("{endpoint_name} stopped answering")
                 } else {
-                    "The probed endpoint on the default gateway answers again".to_string()
+                    format!("{endpoint_name} answers again")
                 },
                 impact: if lost {
                     "Outbound network services may be unreachable"
@@ -1296,6 +1609,37 @@ impl MapekLoop {
                     transition.failed
                 ),
                 impact: "The functions those units provide are down".to_string(),
+            });
+        }
+
+        if let Some(transition) = &data.integrity_transition {
+            let mut clauses = Vec::new();
+            if !transition.changed.is_empty() {
+                clauses.push(format!("hash changed: {}", transition.changed.join(", ")));
+            }
+            if !transition.appeared.is_empty() {
+                clauses.push(format!(
+                    "now readable for the first time: {}",
+                    transition.appeared.join(", ")
+                ));
+            }
+            if !transition.vanished.is_empty() {
+                clauses.push(format!(
+                    "no longer readable (reported, not claimed clean): {}",
+                    transition.vanished.join(", ")
+                ));
+            }
+            issues.push(Issue {
+                severity: if transition.changed.is_empty() {
+                    IssueSeverity::Medium
+                } else {
+                    IssueSeverity::High
+                },
+                component: "integrity".to_string(),
+                description: format!("File integrity: {}", clauses.join("; ")),
+                impact: "These are operator-declared evidence paths; the loop can only report \
+                         what it observed, never restore or vouch for the files"
+                    .to_string(),
             });
         }
 
@@ -1790,14 +2134,18 @@ impl MapekLoop {
     /// `cpu_usage`/`memory_usage` are host probes (`/proc`), `disk_usage` is
     /// the mounted filesystem's own used share (`df -Pk`), `failed_services` is
     /// the `systemctl --failed` count, `network_route` is the pass's
-    /// `/proc/net/route` reading, and `notes` records the provenance (or
-    /// unavailability) of each.
+    /// `/proc/net/route` reading, `network_active` is a configured endpoint
+    /// probe's reading when one is configured and never claimed without one,
+    /// `integrity_hashes` are the configured watch's readable `sha256sum`
+    /// answers when one is configured and never claimed without one, and
+    /// `notes` records the provenance (or unavailability) of each.
     fn collect_resource_metrics(
         &self,
         route: NetworkRoute,
         endpoint: EndpointReading,
         disk: Option<&DiskReading>,
         failed_services: Option<usize>,
+        integrity_hashes: Option<&std::collections::BTreeMap<String, String>>,
     ) -> Result<ResourceMetrics> {
         let footprint = self.store.store_footprint_bytes()?;
         let mut notes = Vec::new();
@@ -1854,10 +2202,26 @@ impl MapekLoop {
             "store footprint: evolution store occupies {footprint} bytes (informational; \
              disk_usage is the mounted filesystem)"
         ));
-        notes.push(
-            "network_active: the store records no network traffic, so activity is not claimed; see network_route"
-                .to_string(),
-        );
+        match &self.endpoint_config {
+            Some(config) => {
+                let addr = config.socket_addr();
+                notes.push(match endpoint {
+                    EndpointReading::Reachable => format!(
+                        "network_active: the configured endpoint {addr} answered (connection completed or refused)"
+                    ),
+                    EndpointReading::Lost => format!(
+                        "network_active: the configured endpoint {addr} did not answer within its connect budget; activity not claimed"
+                    ),
+                    EndpointReading::Unknown => format!(
+                        "network_active: the configured endpoint {addr} gave no readable answer; activity not claimed"
+                    ),
+                });
+            }
+            None => notes.push(
+                "network_active: the store records no network traffic, so activity is not claimed; see network_route"
+                    .to_string(),
+            ),
+        }
         match route {
             NetworkRoute::DefaultRoute => notes.push(
                 "network_route: /proc/net/route lists a default route; no endpoint was contacted"
@@ -1870,6 +2234,21 @@ impl MapekLoop {
                 "network_route: /proc/net/route is not readable; network state unknown".to_string(),
             ),
         }
+        match (&self.integrity_watch, integrity_hashes) {
+            // No watch configured: nothing is probed, so nothing is claimed
+            // about any file.
+            (None, _) => {}
+            (Some(_), None) => notes.push(
+                "integrity_watch: the sha256sum probe could not answer this pass; \
+                 watched paths are unknown, not clean"
+                    .to_string(),
+            ),
+            (Some(paths), Some(hashes)) => notes.push(format!(
+                "integrity_watch: sha256sum read {} of {} watched path(s)",
+                hashes.len(),
+                paths.len()
+            )),
+        }
         match endpoint {
             EndpointReading::Reachable => notes.push(
                 "endpoint_reachability: an endpoint answered (connection completed or was refused)"
@@ -1879,18 +2258,28 @@ impl MapekLoop {
                 "endpoint_reachability: the endpoint did not answer within the connect budget"
                     .to_string(),
             ),
-            EndpointReading::Unknown => notes.push(
-                "endpoint_reachability: no endpoint was probed (routing table unreadable)"
+            EndpointReading::Unknown => notes.push(match &self.endpoint_config {
+                Some(config) => format!(
+                    "endpoint_reachability: the configured endpoint {} gave no readable answer",
+                    config.socket_addr()
+                ),
+                None => "endpoint_reachability: no endpoint was probed (routing table unreadable)"
                     .to_string(),
-            ),
+            }),
         }
+
+        // Activity is claimed only from a configured probe: a reading that
+        // answered (completed or refused) is the endpoint answering right
+        // now. Without a configured probe nothing is claimed.
+        let network_active =
+            self.endpoint_config.is_some() && endpoint == EndpointReading::Reachable;
 
         Ok(ResourceMetrics {
             cpu_usage: cpu_usage.unwrap_or(0.0),
             memory_usage: memory_usage.unwrap_or(0.0),
             disk_usage,
             disk_usage_known: disk.is_some(),
-            network_active: false,
+            network_active,
             network_route: route,
             endpoint_reachability: endpoint,
             failed_services,
@@ -2549,6 +2938,52 @@ fn count_failed_units(text: &str) -> usize {
     text.lines().filter(|line| !line.trim().is_empty()).count()
 }
 
+/// `sha256sum` output for `paths`, or `None` when `sha256sum` could not be
+/// spawned or printed bytes that are not UTF-8.
+///
+/// Unlike `df` and `systemctl`, a non-zero exit is not gated on: `sha256sum`
+/// exits non-zero exactly when a watched path is unreadable, and that
+/// per-path answer — the readable hashes on stdout, the unreadable paths
+/// absent from it — is precisely what the integrity watch compares. Gating
+/// the whole probe on the exit status would turn one vanished file into an
+/// unknown pass for every watched path.
+fn sha256sum_output(paths: &[String]) -> Option<String> {
+    let output = std::process::Command::new("sha256sum")
+        .args(paths)
+        .output()
+        .ok()?;
+    String::from_utf8(output.stdout).ok()
+}
+
+/// `<hash>  <path>` pairs from `sha256sum` stdout: 64 hex characters, a
+/// two-character separator (`  ` for text mode, ` *` for binary), then the
+/// path echoed back as it was passed. Anything else on a line is skipped;
+/// a configured path missing from the result is that path's unreadable
+/// answer, never a clean one.
+fn sha256_hashes(text: &str) -> std::collections::BTreeMap<String, String> {
+    let mut hashes = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        if line.len() < 64 {
+            continue;
+        }
+        let (hash, rest) = line.split_at(64);
+        if !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Some(path) = rest
+            .strip_prefix(' ')
+            .and_then(|rest| rest.strip_prefix([' ', '*']))
+        else {
+            continue;
+        };
+        if path.is_empty() {
+            continue;
+        }
+        hashes.insert(path.to_string(), hash.to_ascii_lowercase());
+    }
+    hashes
+}
+
 /// The readings a [`HostProfile`] is built from; `None` means the probe could
 /// not answer.
 #[derive(Clone, Debug, Default)]
@@ -2648,6 +3083,8 @@ mod tests {
     /// routes, endpoints or systemd state.
     fn quiet_host(loop_: &mut MapekLoop) {
         loop_.route_probe = Box::new(|| NetworkRoute::DefaultRoute);
+        loop_.host_probe =
+            Box::new(|captured_ms| host_profile_from(fixed_host_readings(), captured_ms));
         loop_.disk_probe = Box::new(|| {
             Some(DiskReading {
                 path: "/".to_string(),
@@ -2674,20 +3111,29 @@ mod tests {
         loop_
     }
 
-    fn scripted_endpoint_loop(readings: Vec<EndpointReading>) -> MapekLoop {
-        let mut loop_ = MapekLoop::new(EvolutionStore::open_in_memory().unwrap()).unwrap();
-        quiet_host(&mut loop_);
-        loop_.route_probe = Box::new(|| NetworkRoute::Unknown);
+    /// A probe closure that answers from a fixed script, so a test can stage
+    /// readings the host cannot produce on demand (a timed-out connect, for
+    /// one, which localhost cannot be talked into).
+    fn scripted_endpoint_probe(
+        readings: Vec<EndpointReading>,
+    ) -> std::sync::Arc<dyn Fn() -> EndpointReading + Send + Sync> {
         let script = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
             readings,
         )));
-        loop_.endpoint_probe = Some(std::sync::Arc::new(move || {
+        std::sync::Arc::new(move || {
             script
                 .lock()
                 .unwrap()
                 .pop_front()
-                .unwrap_or(EndpointReading::Unknown)
-        }));
+                .unwrap_or(EndpointReading::Lost)
+        })
+    }
+
+    fn scripted_endpoint_loop(readings: Vec<EndpointReading>) -> MapekLoop {
+        let mut loop_ = MapekLoop::new(EvolutionStore::open_in_memory().unwrap()).unwrap();
+        quiet_host(&mut loop_);
+        loop_.route_probe = Box::new(|| NetworkRoute::Unknown);
+        loop_.endpoint_probe = Some(scripted_endpoint_probe(readings));
         loop_
     }
 
@@ -2791,6 +3237,8 @@ mod tests {
     fn capacity_loop(disk: Vec<Option<f32>>, services: Vec<Option<usize>>) -> MapekLoop {
         let mut loop_ = MapekLoop::new(EvolutionStore::open_in_memory().unwrap()).unwrap();
         loop_.route_probe = Box::new(|| NetworkRoute::Unknown);
+        loop_.host_probe =
+            Box::new(|captured_ms| host_profile_from(fixed_host_readings(), captured_ms));
         loop_.endpoint_probe = Some(std::sync::Arc::new(|| EndpointReading::Reachable));
         let disk = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
             disk.into_iter()
@@ -3097,6 +3545,160 @@ mod tests {
         assert_eq!(reading, EndpointReading::Reachable);
     }
 
+    fn listener_probe_config(address: std::net::SocketAddr) -> EndpointProbeConfig {
+        EndpointProbeConfig {
+            host: address.ip(),
+            port: address.port(),
+            timeout_ms: 500,
+        }
+    }
+
+    #[test]
+    fn a_lost_endpoint_is_reported_on_the_transition_not_every_tick() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut loop_ = MapekLoop::new(EvolutionStore::open_in_memory().unwrap()).unwrap();
+        quiet_host(&mut loop_);
+        loop_.configure_endpoint_probe(Some(listener_probe_config(address)));
+
+        // Up: the configured probe runs for real against the listener, and a
+        // reading that answered is the one case where activity is claimed.
+        let up = loop_.monitor().unwrap();
+        assert!(
+            up.endpoint_transition.is_none(),
+            "the first reading is a baseline: {up:?}"
+        );
+        assert_eq!(
+            up.resource_metrics.endpoint_reachability,
+            EndpointReading::Reachable
+        );
+        assert!(up.resource_metrics.network_active);
+        assert_eq!(network_issues(&loop_.analyze(&up).unwrap()), 0);
+
+        // Down: a timed-out connect is the one answer localhost cannot be
+        // talked into, so the script stands in for the kernel from here on.
+        // Exactly one report on the crossing, silence while it stays down,
+        // one on recovery.
+        loop_.endpoint_probe = Some(scripted_endpoint_probe(vec![
+            EndpointReading::Lost,
+            EndpointReading::Lost,
+            EndpointReading::Reachable,
+        ]));
+
+        let lost = loop_.monitor().unwrap();
+        let transition = lost
+            .endpoint_transition
+            .as_ref()
+            .expect("the lost endpoint must be reported on the tick it is observed");
+        assert_eq!(transition.id, "network.endpoint.lost");
+        assert_eq!(transition.previous, EndpointReading::Reachable);
+        assert_eq!(transition.current, EndpointReading::Lost);
+        assert!(!lost.resource_metrics.network_active);
+        assert_eq!(network_issues(&loop_.analyze(&lost).unwrap()), 1);
+        let notes = lost.resource_metrics.notes.join("\n");
+        assert!(
+            notes.contains(&address.to_string()),
+            "the report names the configured endpoint: {notes}"
+        );
+
+        let quiet = loop_.monitor().unwrap();
+        assert!(
+            quiet.endpoint_transition.is_none(),
+            "the same loss must not be reported again: {quiet:?}"
+        );
+        assert!(!quiet.resource_metrics.network_active);
+        assert_eq!(network_issues(&loop_.analyze(&quiet).unwrap()), 0);
+
+        let recovered = loop_.monitor().unwrap();
+        let transition = recovered.endpoint_transition.as_ref().unwrap();
+        assert_eq!(transition.id, "network.endpoint.restored");
+        assert_eq!(transition.previous, EndpointReading::Lost);
+        assert_eq!(transition.current, EndpointReading::Reachable);
+        assert!(recovered.resource_metrics.network_active);
+        assert_eq!(
+            only_issue(&loop_.analyze(&recovered).unwrap(), "network").severity,
+            IssueSeverity::Low
+        );
+    }
+
+    #[test]
+    fn a_loop_without_a_configured_endpoint_reports_no_activity_and_no_transition() {
+        let mut loop_ =
+            scripted_endpoint_loop(vec![EndpointReading::Reachable, EndpointReading::Reachable]);
+
+        let data = loop_.monitor().unwrap();
+        assert!(data.endpoint_transition.is_none(), "{data:?}");
+        assert!(
+            !data.resource_metrics.network_active,
+            "no configured probe, no activity claim"
+        );
+        let notes = data.resource_metrics.notes.join("\n");
+        assert!(notes.contains("activity is not claimed"), "{notes}");
+        assert_eq!(network_issues(&loop_.analyze(&data).unwrap()), 0);
+
+        let again = loop_.monitor().unwrap();
+        assert!(again.endpoint_transition.is_none());
+        assert!(!again.resource_metrics.network_active);
+    }
+
+    #[test]
+    fn a_probe_timeout_is_a_lost_endpoint_within_its_budget() {
+        let mut loop_ = MapekLoop::new(EvolutionStore::open_in_memory().unwrap()).unwrap();
+        quiet_host(&mut loop_);
+        // RFC 5737 TEST-NET-1 is reserved and never answers: the connect can
+        // only time out or be told the network is unreachable, and both grade
+        // as a lost endpoint.
+        loop_.configure_endpoint_probe(Some(EndpointProbeConfig {
+            host: "192.0.2.1".parse().unwrap(),
+            port: 53,
+            timeout_ms: 250,
+        }));
+
+        let started = std::time::Instant::now();
+        let data = loop_.monitor().unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(
+            data.resource_metrics.endpoint_reachability,
+            EndpointReading::Lost
+        );
+        assert!(!data.resource_metrics.network_active);
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "the probe must end at its budget, not hang: {elapsed:?}"
+        );
+        assert!(
+            data.endpoint_transition.is_none(),
+            "the first reading of a new target is a baseline: {data:?}"
+        );
+    }
+
+    #[test]
+    fn switching_the_probe_target_rebaselines_instead_of_reporting_a_change() {
+        let mut loop_ = scripted_endpoint_loop(vec![EndpointReading::Reachable]);
+        let baseline = loop_.monitor().unwrap();
+        assert!(baseline.endpoint_transition.is_none());
+
+        // A different target whose first reading differs from the old one:
+        // a change of endpoint is not a change of network, so nothing is
+        // reported until the new target has a baseline to be compared
+        // against.
+        loop_.configure_endpoint_probe(Some(EndpointProbeConfig {
+            host: "192.0.2.1".parse().unwrap(),
+            port: 53,
+            timeout_ms: 250,
+        }));
+
+        let switched = loop_.monitor().unwrap();
+        assert!(
+            switched.endpoint_transition.is_none(),
+            "a new target's first reading is a baseline: {switched:?}"
+        );
+        assert!(!switched.resource_metrics.network_active);
+
+        let steady = loop_.monitor().unwrap();
+        assert!(steady.endpoint_transition.is_none(), "{steady:?}");
+    }
+
     #[test]
     fn an_unreadable_routing_table_is_not_a_lost_endpoint() {
         let missing = std::path::Path::new("/nonexistent/vikram/proc/net/route");
@@ -3298,5 +3900,232 @@ mod tests {
         assert_eq!(reopened.disk_free_bytes, 129_385_889_792);
         assert_eq!(reopened.failed_services, Some(0));
         assert!(reopened.default_route);
+    }
+
+    /// A host probe over readings the test can drift between captures. The
+    /// clock is scripted too: two real captures can land in the same
+    /// wall-clock millisecond, and the test needs "a newer reading" to be
+    /// decidable, not lucky.
+    fn scripted_host_probe(
+        readings: std::sync::Arc<std::sync::Mutex<HostReadings>>,
+    ) -> Box<dyn Fn(u64) -> HostProfile + Send + Sync> {
+        let clock = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1_700_000_000_000));
+        Box::new(move |_now_ms| {
+            let captured_ms = clock.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            host_profile_from(readings.lock().unwrap().clone(), captured_ms)
+        })
+    }
+
+    #[test]
+    fn a_refreshed_profile_updates_the_machine_line() {
+        let mut loop_ = MapekLoop::new(EvolutionStore::open_in_memory().unwrap()).unwrap();
+        quiet_host(&mut loop_);
+        let readings = std::sync::Arc::new(std::sync::Mutex::new(fixed_host_readings()));
+        loop_.host_probe = scripted_host_probe(readings.clone());
+
+        let first = loop_.host_profile().unwrap();
+        let first_line = describe_host_profile(&first).expect("the first capture read the host");
+        assert!(first_line.contains("0 failed services"), "{first_line}");
+        assert!(first_line.contains("120.5 GiB free"), "{first_line}");
+
+        // Between passes a service fails and disk fills: the same probes now
+        // see a different machine.
+        *readings.lock().unwrap() = HostReadings {
+            failed_services: Some(2),
+            disk_bytes: Some((500_041_567_437, 12_385_889_792)),
+            ..fixed_host_readings()
+        };
+
+        loop_.monitor().unwrap();
+
+        let refreshed = loop_.host_profile().unwrap();
+        assert!(
+            refreshed.captured_ms > first.captured_ms,
+            "a pass re-reads the host: {} must be newer than {}",
+            refreshed.captured_ms,
+            first.captured_ms
+        );
+        let line = describe_host_profile(&refreshed).expect("the refreshed capture read the host");
+        assert!(line.contains("2 failed services"), "{line}");
+        assert!(!line.contains("0 failed services"), "{line}");
+        assert!(line.contains("11.5 GiB free of 465.7 GiB"), "{line}");
+        assert!(!line.contains("120.5 GiB free"), "{line}");
+    }
+
+    /// A loop with the host probes pinned and an integrity watch over real
+    /// files: `sha256sum` is the one probe this test lets run for real.
+    fn integrity_loop(store: EvolutionStore, paths: Option<Vec<String>>) -> MapekLoop {
+        let mut loop_ = MapekLoop::new(store).unwrap();
+        quiet_host(&mut loop_);
+        loop_.configure_integrity_watch(paths);
+        loop_
+    }
+
+    #[test]
+    fn a_changed_file_is_reported_once_per_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("watched.conf");
+        std::fs::write(&path, "original\n").unwrap();
+        let db = tmp.path().join("evolution.db");
+        let mut loop_ = integrity_loop(
+            EvolutionStore::open(&db).unwrap(),
+            Some(vec![path.display().to_string()]),
+        );
+
+        let baseline = loop_.monitor().unwrap();
+        assert!(
+            baseline.integrity_transition.is_none(),
+            "the first readable hashes are the baseline, not a change: {baseline:?}"
+        );
+
+        std::fs::write(&path, "tampered\n").unwrap();
+        let changed = loop_.monitor().unwrap();
+        let transition = changed
+            .integrity_transition
+            .as_ref()
+            .expect("a changed hash must be reported on the tick it is observed");
+        assert_eq!(transition.id, "integrity.changed");
+        assert_eq!(transition.changed, vec![path.display().to_string()]);
+        let analysis = loop_.analyze(&changed).unwrap();
+        let issue = only_issue(&analysis, "integrity");
+        assert_eq!(issue.severity, IssueSeverity::High);
+        assert!(issue.description.contains("hash changed"), "{issue:?}");
+
+        let quiet = loop_.monitor().unwrap();
+        assert!(
+            quiet.integrity_transition.is_none(),
+            "the same change must not be reported again: {quiet:?}"
+        );
+        assert_eq!(issue_count(&loop_.analyze(&quiet).unwrap(), "integrity"), 0);
+
+        // A fresh loop must compare against the persisted hashes, not start
+        // over: an unchanged watched file is quiet after a reopen.
+        let mut reopened = integrity_loop(
+            EvolutionStore::open(&db).unwrap(),
+            Some(vec![path.display().to_string()]),
+        );
+        let steady = reopened.monitor().unwrap();
+        assert!(
+            steady.integrity_transition.is_none(),
+            "the persisted hash baseline must survive a reopen: {steady:?}"
+        );
+    }
+
+    #[test]
+    fn a_vanished_file_is_reported_not_claimed_clean() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("watched.log");
+        std::fs::write(&path, "log line\n").unwrap();
+        let mut loop_ = integrity_loop(
+            EvolutionStore::open_in_memory().unwrap(),
+            Some(vec![path.display().to_string()]),
+        );
+        assert!(loop_.monitor().unwrap().integrity_transition.is_none());
+
+        std::fs::remove_file(&path).unwrap();
+        let vanished = loop_.monitor().unwrap();
+        let transition = vanished
+            .integrity_transition
+            .as_ref()
+            .expect("a watched path that stopped being readable must be reported");
+        assert_eq!(transition.id, "integrity.vanished");
+        assert_eq!(transition.vanished, vec![path.display().to_string()]);
+        assert!(transition.changed.is_empty());
+        let notes = vanished.resource_metrics.notes.join("\n");
+        assert!(notes.contains("read 0 of 1"), "{notes}");
+        let vanished_analysis = loop_.analyze(&vanished).unwrap();
+        let issue = only_issue(&vanished_analysis, "integrity");
+        assert!(
+            issue.description.contains("not claimed clean"),
+            "an unreadable watch must never be reported as clean: {issue:?}"
+        );
+
+        let quiet = loop_.monitor().unwrap();
+        assert!(
+            quiet.integrity_transition.is_none(),
+            "the same disappearance must not be reported again: {quiet:?}"
+        );
+
+        // Back again: the return is itself a change worth exactly one report.
+        std::fs::write(&path, "log line\n").unwrap();
+        let again = loop_.monitor().unwrap();
+        let transition = again
+            .integrity_transition
+            .as_ref()
+            .expect("a watched path becoming readable is the signal the watch exists for");
+        assert_eq!(transition.id, "integrity.appeared");
+        assert_eq!(transition.appeared, vec![path.display().to_string()]);
+        assert_eq!(issue_count(&loop_.analyze(&again).unwrap(), "integrity"), 1);
+    }
+
+    #[test]
+    fn no_paths_configured_changes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("watched.conf");
+        std::fs::write(&path, "unchanged\n").unwrap();
+
+        // No watch at all: nothing is probed, nothing is claimed, no
+        // baseline row is written.
+        let mut loop_ = integrity_loop(EvolutionStore::open_in_memory().unwrap(), None);
+        for _ in 0..2 {
+            let data = loop_.monitor().unwrap();
+            assert!(data.integrity_transition.is_none(), "{data:?}");
+            let notes = data.resource_metrics.notes.join("\n");
+            assert!(!notes.contains("integrity_watch"), "{notes}");
+            assert_eq!(issue_count(&loop_.analyze(&data).unwrap(), "integrity"), 0);
+        }
+        assert!(
+            loop_
+                .store()
+                .list_engine_records(INTEGRITY_NAMESPACE)
+                .unwrap()
+                .is_empty(),
+            "an unconfigured watch must not write a baseline"
+        );
+
+        // An explicitly empty watch is no watch either.
+        let mut empty = integrity_loop(EvolutionStore::open_in_memory().unwrap(), Some(Vec::new()));
+        for _ in 0..2 {
+            let data = empty.monitor().unwrap();
+            assert!(data.integrity_transition.is_none(), "{data:?}");
+            assert_eq!(issue_count(&empty.analyze(&data).unwrap(), "integrity"), 0);
+        }
+        assert!(
+            empty
+                .store()
+                .list_engine_records(INTEGRITY_NAMESPACE)
+                .unwrap()
+                .is_empty(),
+            "an empty watch must not write a baseline"
+        );
+    }
+
+    #[test]
+    fn sha256sum_output_is_parsed_per_path() {
+        let output = "1111111111111111111111111111111111111111111111111111111111111111  /etc/passwd\n\
+                      2222222222222222222222222222222222222222222222222222222222222222 */etc/shadow\n\
+                      3333333333333333333333333333333333333333333333333333333333333333  /var/log/my log\n\
+                      sha256sum: /etc/gone: No such file or directory\n\
+                      not-a-hash  /etc/fake\n\
+                      4444444444444444444444444444444444444444444444444444444444444444\n";
+        let hashes = sha256_hashes(output);
+        assert_eq!(
+            hashes.get("/etc/passwd").map(String::as_str),
+            Some("1111111111111111111111111111111111111111111111111111111111111111")
+        );
+        assert_eq!(
+            hashes.get("/etc/shadow").map(String::as_str),
+            Some("2222222222222222222222222222222222222222222222222222222222222222"),
+            "the binary-mode separator is a hash and a space and a star"
+        );
+        assert_eq!(
+            hashes.get("/var/log/my log").map(String::as_str),
+            Some("3333333333333333333333333333333333333333333333333333333333333333"),
+            "a path containing spaces is taken whole"
+        );
+        assert_eq!(hashes.get("/etc/gone"), None);
+        assert_eq!(hashes.get("/etc/fake"), None);
+        assert_eq!(hashes.len(), 3);
+        assert_eq!(sha256_hashes(""), std::collections::BTreeMap::new());
     }
 }

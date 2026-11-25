@@ -1,0 +1,14 @@
+[package]
+name = "vikram-companion"
+description = "The Vikram companion sphere, drawn on a CPU LED grid: a dependency-free RGBA8 renderer with no display, no GPU and no unsafe."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"

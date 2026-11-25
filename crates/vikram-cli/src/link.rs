@@ -311,7 +311,7 @@ mod tests {
     fn summary(name: &str, tier: &str, expires_ms: Option<u64>, revoked: bool) -> TokenSummary {
         TokenSummary {
             name: name.into(),
-            tier: Tier::parse(tier).unwrap(),
+            tier: Tier::parse(tier).unwrap().to_string(),
             created_ms: 0,
             expires_ms,
             last_seen_ms: None,

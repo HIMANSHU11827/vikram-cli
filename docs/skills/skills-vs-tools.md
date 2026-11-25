@@ -27,8 +27,9 @@ prerequisite for capability.
   Skill tools resolve `$VIKRAM_HOME` via `config::vikram_home()` because `ToolContext` carries only `workspace_root`.
 - The runtime adapter (`crates/vikram-runtime/src/skills.rs`) wraps `Catalog` + `Loader` and exposes metadata-only
   listing plus on-demand body/resource reads.
-- `turn.rs` injects the budgeted catalogue as a `developer`-role message before `session.messages()`. Skill bodies
-  are never loaded there.
+- `turn.rs` injects the budgeted catalogue as a `System`-role message with `Trust::External` before
+  `session.messages()`. Skill bodies are never loaded there; `skill.load` fetches one on demand and
+  it re-enters as external tool output.
 
 ## The non-negotiables that follow
 

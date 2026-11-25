@@ -1,0 +1,461 @@
+//! The command line: five flags, hand-parsed so the parse errors are ours.
+
+use std::fmt;
+use std::time::Duration;
+
+use crate::bridge;
+use crate::mode::{Mode, UnknownMode};
+use crate::presence::Entrance;
+
+/// The renderer's typical desktop unit; also the default sphere scale.
+pub const DEFAULT_UNIT: f32 = 340.0;
+
+/// How much empty space the window keeps around the sphere, for its bloom.
+pub const WINDOW_PADDING: f64 = 16.0;
+
+/// The smallest window worth creating.
+pub const MIN_SIZE: u32 = 32;
+
+/// The largest window the overlay will allocate for: 4096² × 4 bytes is 64 MiB of shared memory,
+/// and anything past that is a typo rather than a desktop.
+pub const MAX_SIZE: u32 = 4096;
+
+/// The smallest renderer unit: the sphere's radius is `unit · 0.15`, so below this the body is
+/// smaller than the LED pitch it is drawn on.
+pub const MIN_UNIT: f32 = 64.0;
+
+/// The largest renderer unit. The LED cell is `4·round(unit/110·1.3/4)` device pixels, so past
+/// this a single cell outgrows the bubble's own type.
+pub const MAX_UNIT: f32 = 2000.0;
+
+/// The usage text, printed for `--help` and for a bad argument.
+pub const USAGE: &str = "\
+vikram-companion-overlay — the Vikram companion as a click-through desktop sphere
+
+usage: vikram-companion-overlay [--mode cursor|docked] [--connect [URL]] [--exit-after-secs N]
+                             [--entrance materialize|crt|drop|none] [--size PX] [--unit U]
+                             [--reset-pin]
+
+  --mode cursor|docked   where the sphere lives (default: cursor; set at launch)
+  --connect [URL]        follow the event stream of a running `vikram link serve`
+                         (default: ws://127.0.0.1:7717/events; VIKRAM_LINK_TOKEN is sent as
+                         the token when it is set). Without it, the sphere just idles.
+  --exit-after-secs N    stop after N seconds; useful for a smoke run
+  --entrance KIND        the entrance played on the first frame and on every wake
+                         (default: materialize; none is the static start)
+  --size PX              side of the square window in logical pixels (32..4096)
+  --unit U               renderer unit, which sets the sphere radius (64..2000, default: 340)
+  --reset-pin            ignore and delete the saved pin, docking bottom-right
+  -h, --help             print this text and exit
+";
+
+/// A parsed command line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Args {
+    pub mode: Mode,
+    /// The link server's event stream to follow, when one was asked for.
+    pub connect: Option<String>,
+    /// Stop after this many seconds, when given.
+    pub exit_after: Option<Duration>,
+    /// The entrance played once on the first frame.
+    pub entrance: Entrance,
+    /// An explicit window side, in logical pixels.
+    pub size: Option<u32>,
+    pub unit: f32,
+    /// Forget the saved pin: the sphere docks bottom-right, and the file is deleted.
+    pub reset_pin: bool,
+    pub help: bool,
+}
+
+impl Default for Args {
+    fn default() -> Self {
+        Self {
+            mode: Mode::DEFAULT,
+            connect: None,
+            exit_after: None,
+            entrance: Entrance::default(),
+            size: None,
+            unit: DEFAULT_UNIT,
+            reset_pin: false,
+            help: false,
+        }
+    }
+}
+
+/// A command line that cannot be understood.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArgError {
+    UnknownFlag(String),
+    MissingValue(&'static str),
+    BadNumber { flag: &'static str, value: String },
+    BadUrl(String),
+    UnknownMode(UnknownMode),
+    UnknownEntrance(String),
+    TooSmall(u32),
+    TooLarge(u32),
+    UnitOutOfRange(String),
+}
+
+impl fmt::Display for ArgError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ArgError::UnknownFlag(flag) => {
+                write!(f, "unrecognised argument {flag:?}; see --help")
+            }
+            ArgError::MissingValue(flag) => write!(f, "{flag} needs a value"),
+            ArgError::BadNumber { flag, value } => {
+                write!(f, "{flag} expects a number, got {value:?}")
+            }
+            ArgError::BadUrl(url) => write!(
+                f,
+                "--connect expects a ws:// URL, got {:?}: the link server prints \
+                 http://host:port, and its event stream is ws://host:port/events",
+                bridge::redact_url(url)
+            ),
+            ArgError::UnknownMode(error) => write!(f, "{error}"),
+            ArgError::UnknownEntrance(entrance) => write!(
+                f,
+                "unknown entrance {entrance:?}; expected one of {}",
+                Entrance::NAMES.join(", ")
+            ),
+            ArgError::TooSmall(size) => {
+                write!(f, "--size must be at least {MIN_SIZE} pixels, got {size}")
+            }
+            ArgError::TooLarge(size) => {
+                write!(f, "--size must be at most {MAX_SIZE} pixels, got {size}")
+            }
+            ArgError::UnitOutOfRange(value) => write!(
+                f,
+                "--unit must be between {MIN_UNIT:.0} and {MAX_UNIT:.0}, got {value}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ArgError {}
+
+impl From<UnknownMode> for ArgError {
+    fn from(error: UnknownMode) -> Self {
+        ArgError::UnknownMode(error)
+    }
+}
+
+/// Parse arguments without the program name.
+pub fn parse<I, S>(args: I) -> Result<Args, ArgError>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let args: Vec<String> = args.into_iter().map(Into::into).collect();
+    let mut parsed = Args::default();
+    let mut index = 0;
+    while index < args.len() {
+        let argument = args[index].clone();
+        index += 1;
+        match argument.as_str() {
+            "-h" | "--help" => parsed.help = true,
+            "--reset-pin" => parsed.reset_pin = true,
+            "--mode" => {
+                let value = value(&args, &mut index, "--mode")?;
+                parsed.mode = Mode::parse(&value).ok_or(UnknownMode(value))?;
+            }
+            // The URL is optional: bare `--connect` means the loopback server the CLI prints.
+            "--connect" => {
+                let next = args
+                    .get(index)
+                    .filter(|value| !value.starts_with('-'))
+                    .cloned();
+                let url = match next {
+                    Some(url) => {
+                        index += 1;
+                        url
+                    }
+                    None => bridge::DEFAULT_URL.to_string(),
+                };
+                if !url.starts_with("ws://") {
+                    return Err(ArgError::BadUrl(url));
+                }
+                parsed.connect = Some(url);
+            }
+            "--exit-after-secs" => {
+                let value = value(&args, &mut index, "--exit-after-secs")?;
+                let seconds: f64 = value.parse().map_err(|_| ArgError::BadNumber {
+                    flag: "--exit-after-secs",
+                    value: value.clone(),
+                })?;
+                if !seconds.is_finite() || seconds < 0.0 {
+                    return Err(ArgError::BadNumber {
+                        flag: "--exit-after-secs",
+                        value,
+                    });
+                }
+                // A finite but enormous number of seconds is still more than `Duration` can hold
+                // (`--exit-after-secs 1e19`); converting is a checked operation, not an assertion.
+                let exit_after =
+                    Duration::try_from_secs_f64(seconds).map_err(|_| ArgError::BadNumber {
+                        flag: "--exit-after-secs",
+                        value,
+                    })?;
+                parsed.exit_after = Some(exit_after);
+            }
+            "--entrance" => {
+                let value = value(&args, &mut index, "--entrance")?;
+                parsed.entrance =
+                    Entrance::parse(&value).ok_or(ArgError::UnknownEntrance(value))?;
+            }
+            "--size" => {
+                let value = value(&args, &mut index, "--size")?;
+                let size: u32 = value.parse().map_err(|_| ArgError::BadNumber {
+                    flag: "--size",
+                    value: value.clone(),
+                })?;
+                if size < MIN_SIZE {
+                    return Err(ArgError::TooSmall(size));
+                }
+                if size > MAX_SIZE {
+                    return Err(ArgError::TooLarge(size));
+                }
+                parsed.size = Some(size);
+            }
+            "--unit" => {
+                let value = value(&args, &mut index, "--unit")?;
+                let unit: f32 = value.parse().map_err(|_| ArgError::BadNumber {
+                    flag: "--unit",
+                    value: value.clone(),
+                })?;
+                if !unit.is_finite() || unit <= 0.0 {
+                    return Err(ArgError::BadNumber {
+                        flag: "--unit",
+                        value,
+                    });
+                }
+                if !(MIN_UNIT..=MAX_UNIT).contains(&unit) {
+                    return Err(ArgError::UnitOutOfRange(value));
+                }
+                parsed.unit = unit;
+            }
+            other => return Err(ArgError::UnknownFlag(other.to_string())),
+        }
+    }
+    Ok(parsed)
+}
+
+/// The value a flag needs, or the flag's name when it has none.
+fn value(args: &[String], index: &mut usize, flag: &'static str) -> Result<String, ArgError> {
+    let value = args
+        .get(*index)
+        .cloned()
+        .ok_or(ArgError::MissingValue(flag))?;
+    *index += 1;
+    Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_run_is_the_cursor_mode_with_no_deadline() {
+        let args = parse(Vec::<String>::new()).unwrap();
+        assert_eq!(args.mode, Mode::Cursor);
+        assert_eq!(args.connect, None, "no feed is followed unless asked");
+        assert_eq!(args.exit_after, None);
+        assert_eq!(args.entrance, Entrance::Materialize, "the default entrance");
+        assert_eq!(args.size, None);
+        assert_eq!(args.unit, DEFAULT_UNIT);
+        assert!(!args.help);
+    }
+
+    #[test]
+    fn every_entrance_name_is_accepted() {
+        for name in Entrance::NAMES {
+            let args = parse(["--entrance", name]).unwrap();
+            assert_eq!(args.entrance, Entrance::parse(name).unwrap(), "{name}");
+        }
+        assert_eq!(
+            parse(["--entrance", "NONE"]).unwrap().entrance,
+            Entrance::None,
+            "the value is case-insensitive"
+        );
+    }
+
+    #[test]
+    fn an_unknown_entrance_is_refused_and_the_names_are_listed() {
+        let error = parse(["--entrance", "fade"]).unwrap_err();
+        assert_eq!(error, ArgError::UnknownEntrance("fade".into()));
+        let text = error.to_string();
+        for name in Entrance::NAMES {
+            assert!(text.contains(name), "{text}");
+        }
+        assert_eq!(
+            parse(["--entrance"]).unwrap_err(),
+            ArgError::MissingValue("--entrance")
+        );
+        assert!(USAGE.contains("--entrance materialize|crt|drop|none"));
+    }
+
+    #[test]
+    fn a_bare_connect_flag_takes_the_link_servers_own_endpoint() {
+        let args = parse(["--connect"]).unwrap();
+        assert_eq!(args.connect.as_deref(), Some(bridge::DEFAULT_URL));
+    }
+
+    #[test]
+    fn the_connect_flag_takes_a_url_when_one_is_given() {
+        let args = parse(["--connect", "ws://127.0.0.1:9000/events?token=vlink_abc"]).unwrap();
+        assert_eq!(
+            args.connect.as_deref(),
+            Some("ws://127.0.0.1:9000/events?token=vlink_abc")
+        );
+    }
+
+    #[test]
+    fn the_url_after_connect_is_not_swallowed_by_the_next_flag() {
+        let args = parse(["--connect", "--mode", "docked"]).unwrap();
+        assert_eq!(args.connect.as_deref(), Some(bridge::DEFAULT_URL));
+        assert_eq!(args.mode, Mode::Docked);
+    }
+
+    #[test]
+    fn an_http_url_is_refused_and_the_event_route_is_named() {
+        let error = parse(["--connect", "http://127.0.0.1:7717/events"]).unwrap_err();
+        assert_eq!(
+            error,
+            ArgError::BadUrl("http://127.0.0.1:7717/events".into())
+        );
+        assert!(error.to_string().contains("ws://host:port/events"));
+    }
+
+    #[test]
+    fn the_docked_mode_is_parsed() {
+        let args = parse(["--mode", "docked"]).unwrap();
+        assert_eq!(args.mode, Mode::Docked);
+    }
+
+    #[test]
+    fn an_unknown_mode_is_refused() {
+        let error = parse(["--mode", "float"]).unwrap_err();
+        assert_eq!(error, ArgError::UnknownMode(UnknownMode("float".into())));
+        assert!(error.to_string().contains("cursor, docked"));
+    }
+
+    #[test]
+    fn exit_after_seconds_is_parsed() {
+        let args = parse(["--exit-after-secs", "2.5"]).unwrap();
+        assert_eq!(args.exit_after, Some(Duration::from_millis(2500)));
+    }
+
+    #[test]
+    fn a_negative_deadline_is_refused() {
+        let error = parse(["--exit-after-secs", "-1"]).unwrap_err();
+        assert!(error.to_string().contains("--exit-after-secs"));
+    }
+
+    #[test]
+    fn a_missing_mode_value_is_refused() {
+        assert_eq!(
+            parse(["--mode"]).unwrap_err(),
+            ArgError::MissingValue("--mode")
+        );
+    }
+
+    #[test]
+    fn an_unknown_flag_is_named() {
+        let error = parse(["--scale", "2"]).unwrap_err();
+        assert_eq!(error, ArgError::UnknownFlag("--scale".into()));
+        assert!(error.to_string().contains("--scale"));
+    }
+
+    #[test]
+    fn a_tiny_window_is_refused() {
+        assert_eq!(parse(["--size", "8"]).unwrap_err(), ArgError::TooSmall(8));
+    }
+
+    #[test]
+    fn an_enormous_window_is_refused_with_the_bound_named() {
+        let error = parse(["--size", "100000"]).unwrap_err();
+        assert_eq!(error, ArgError::TooLarge(100_000));
+        assert!(error.to_string().contains("4096"), "{error}");
+        assert_eq!(
+            parse(["--size", &MAX_SIZE.to_string()]).unwrap().size,
+            Some(MAX_SIZE),
+            "the bound itself is allowed"
+        );
+    }
+
+    #[test]
+    fn an_enormous_exit_after_is_refused_not_a_panic() {
+        // `Duration::from_secs_f64` panics on overflow; the parse has to refuse instead. 1e19 is
+        // still under `Duration::MAX` (u64::MAX ≈ 1.8e19 s), so the first value past it is used.
+        for seconds in ["1e20", "1.9e19", "1e300"] {
+            let error = parse(["--exit-after-secs", seconds]).unwrap_err();
+            assert!(
+                matches!(&error, ArgError::BadNumber { flag, .. } if *flag == "--exit-after-secs"),
+                "{seconds}: {error:?}"
+            );
+        }
+        assert!(
+            parse(["--exit-after-secs", "1e-9"]).is_ok(),
+            "a tiny wait is fine"
+        );
+        assert!(
+            parse(["--exit-after-secs", "1e19"]).is_ok(),
+            "a huge but representable wait is a deadline, not an error"
+        );
+    }
+
+    #[test]
+    fn the_unit_is_bounded_at_both_ends() {
+        assert_eq!(parse(["--unit", "64"]).unwrap().unit, MIN_UNIT);
+        assert_eq!(parse(["--unit", "2000"]).unwrap().unit, MAX_UNIT);
+        for bad in ["63.9", "2001", "1e9"] {
+            let error = parse(["--unit", bad]).unwrap_err();
+            assert!(
+                matches!(&error, ArgError::UnitOutOfRange(value) if value == bad),
+                "{bad}: {error:?}"
+            );
+            assert!(error.to_string().contains("64"), "{error}");
+            assert!(error.to_string().contains("2000"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_refused_url_is_printed_without_its_token() {
+        let error = parse([
+            "--connect",
+            "http://127.0.0.1:7717/events?token=vlink_secret",
+        ]);
+        let text = error.unwrap_err().to_string();
+        assert!(!text.contains("vlink_secret"), "{text}");
+        assert!(text.contains("127.0.0.1:7717/events"), "{text}");
+    }
+
+    #[test]
+    fn the_help_flag_is_recognised_in_both_spellings() {
+        assert!(parse(["-h"]).unwrap().help);
+        assert!(parse(["--help"]).unwrap().help);
+        assert!(USAGE.contains("--mode cursor|docked"));
+    }
+
+    #[test]
+    fn the_reset_pin_flag_is_off_by_default_and_turns_on_when_given() {
+        assert!(!parse(Vec::<String>::new()).unwrap().reset_pin);
+        assert!(parse(["--reset-pin"]).unwrap().reset_pin);
+        assert!(
+            USAGE.contains("--reset-pin"),
+            "the usage text names the flag"
+        );
+        assert!(
+            !parse(["--reset-pin"]).unwrap().help,
+            "--reset-pin is not swallowed as a help flag"
+        );
+    }
+
+    #[test]
+    fn a_bad_unit_is_refused() {
+        assert!(matches!(
+            parse(["--unit", "0"]).unwrap_err(),
+            ArgError::BadNumber { .. }
+        ));
+    }
+}

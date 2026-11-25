@@ -1,5 +1,16 @@
 # VIKRAM MCP Ecosystem — Repository Audit
 
+> **Status (2026-11-24): historical baseline.** This is the audit taken *before* `vikram-mcp` was
+> built, kept because it records what was reusable and what was false at the time. Of the twelve
+> items under "Missing", seven have since landed: MCP Server mode (`server.rs`), `resources/list`,
+> `prompts/list`, discovery, Private/Public visibility, CLI
+> `serve`/`status`/`add`/`rename`/`remove`/`enable`/`disable`, and a shared-token auth gate
+> (`auth_required`/`auth_token` — token, not OAuth). Still not built: a Private MCP Runtime with
+> managed process lifecycle, Streamable HTTP transport, per-server/per-client tool scopes,
+> simultaneous client+server in one process, and a dedicated server-management panel (the `F3` /
+> `/mcp` inspector shows servers and flips visibility). Read
+> [`architecture.md`](architecture.md) for what exists today.
+
 ## Existing MCP Implementation (as of start)
 
 ### MCP Client (partial)

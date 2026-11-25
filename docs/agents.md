@@ -27,7 +27,8 @@ through `HiveManager` (hive_sessions, hive_participants, hive_messages).
 
 ## Team
 
-Reusable group configuration (JSON-backed `TeamManager`). Members are agent ids.
+Reusable group configuration — a roster of member entity ids (`HiveRosterManager`, JSON at
+`~/.vikram/hive-roster.json`; the store also has `hive_rosters` tables).
 
 ## Assignment
 
@@ -55,3 +56,20 @@ types through one engine.
 - `crates/vikram-runtime/src/hive_chat.rs`
 - `crates/vikram-runtime/src/tickets.rs`
 - `crates/vikram-store/src/lib.rs` (agents, teams, hives, tickets tables)
+
+## Behaviour principles (every agent)
+
+- **Compose before refusing.** The tool list is the capability list. If no direct tool fits,
+  chain the ones that exist (search → open → read → act; fs → shell → verify;
+  media → playback). A refusal without a named attempt is a behaviour bug, not a
+  missing feature.
+- **Answer in the shape of the ask.** "Play music" gets music, not a lecture about music.
+  "Open X" opens X. Ask a question only when a required detail is genuinely ambiguous.
+- **Never invent a capability or a result.** A tool exists only if it is in the registry;
+  an action succeeded only if the tool result says so. When something fails at runtime,
+  quote the command and the error line.
+- **Persona lives in the agent's context files** (`SOUL.md`, `INSTRUCTIONS.md`,
+  `TOOLS.md` under `~/.vikram/agents/<id>/`). An empty template produces generic,
+  unhelpful behaviour — every agent gets a real identity, operating rules, and a tool map.
+- **Every action goes through the policy gate** (`vikram-policy`, driven by the turn loop).
+  No agent bypasses it; destructive actions ask first.

@@ -28,12 +28,20 @@ const TAKE_SLACK: Duration = Duration::from_secs(2);
 /// when the speaker does instead of recording the rest of the cap. The knobs are the config's
 /// existing gate fields: `hangover_ms` is how long a pause may last before the take ends, and
 /// `min_speech_ms` keeps a cough from ending it.
+/// A pause this long ends a take, whatever the trim hangover says. The two are different
+/// questions: the hangover is how much trailing audio keeps the final consonant, while this is
+/// how long an operator may breathe before the turn is theirs to end. A comma, a breath or a
+/// mind-change pause in ordinary speech routinely passes 200 ms, and ending there hands the
+/// recogniser half a sentence.
+const END_PAUSE_MS: u64 = 900;
+
 #[derive(Clone, Copy)]
 pub(crate) struct SilenceStop {
     absolute: f32,
     ratio: f32,
     min_speech_ms: u64,
     hangover_ms: u64,
+    end_pause_ms: u64,
 }
 
 impl SilenceStop {
@@ -43,6 +51,7 @@ impl SilenceStop {
             ratio: config.floor_ratio,
             min_speech_ms: config.min_speech_ms,
             hangover_ms: config.hangover_ms,
+            end_pause_ms: config.hangover_ms.max(END_PAUSE_MS),
         }
     }
 
@@ -56,10 +65,18 @@ impl SilenceStop {
             self.absolute,
             self.ratio,
             self.min_speech_ms,
-            self.hangover_ms,
+            self.end_pause_ms,
             sample_rate as u16,
         )?;
-        (end < pcm.len()).then_some(end)
+        // `end` is clamped to what has arrived, so this is also the test for "the pause has
+        // fully arrived": until then the take is still open.
+        if end >= pcm.len() {
+            return None;
+        }
+        // `end` carries the whole end pause, which is only how long the take waited; the take
+        // keeps the trim hangover after the last voiced frame, not the silence that proved it.
+        let waited = ((self.end_pause_ms - self.hangover_ms) as u32 * sample_rate / 1_000) as usize;
+        Some(end.saturating_sub(waited))
     }
 }
 
@@ -218,6 +235,71 @@ fn u16_to_i16(samples: &[u16]) -> Vec<i16> {
         .collect()
 }
 
+/// At or past this magnitude a sample is at the rail. A microphone does not sit there for a
+/// whole take; a backend that handshakes with a full-scale square does.
+const RAIL: u16 = 32_000;
+
+/// How long a run of one identical non-zero sample has to be before it is a backend artefact
+/// rather than audio. Measured on real speech: runs of at most three samples at 48 kHz, across
+/// takes and formats. Measured on the artefact: runs of many thousands.
+const DEAD_RUN_MS: u64 = 10;
+
+/// The length of the longest run of one repeated value, ignoring zeros so a silent room is not
+/// mistaken for a dead stream.
+fn longest_repeat(samples: &[i16]) -> usize {
+    let mut longest = 0;
+    let mut run = 0;
+    let mut previous = None;
+    for sample in samples {
+        if Some(*sample) == previous && *sample != 0 {
+            run += 1;
+        } else {
+            run = 1;
+            previous = Some(*sample);
+        }
+        longest = longest.max(run);
+    }
+    longest
+}
+
+/// Why these samples cannot be speech at all, or `None` when they could be. Two shapes are
+/// reported, both seen from a capture backend on its first stream after the node went idle: a
+/// signal pinned at full scale, and a constant value repeated far longer than any waveform.
+/// Silence is not reported — a quiet room is a legitimate take, and the VAD's "nothing heard"
+/// is the honest answer for it.
+fn dead_audio(samples: &[i16], sample_rate: u32) -> Option<&'static str> {
+    if samples.is_empty() {
+        return None;
+    }
+    let railed = samples
+        .iter()
+        .filter(|sample| sample.unsigned_abs() >= RAIL)
+        .count();
+    if railed * 10 >= samples.len() * 9 {
+        return Some(
+            "the input device delivered a dead stream: nearly every sample is pinned at full scale",
+        );
+    }
+    let limit = (u64::from(sample_rate.max(1)) / 1_000 * DEAD_RUN_MS).max(4) as usize;
+    (longest_repeat(samples) >= limit).then_some(
+        "the input device delivered a dead stream: one value repeats without changing, as a live microphone never does",
+    )
+}
+
+/// The verdict on a finished take. An empty take is a device fault only when the dead head was
+/// stripped from it; otherwise the device simply handed back nothing, which is the same fault
+/// with nothing to strip.
+fn dead_take(pcm: &[i16], stripped: bool, sample_rate: u32) -> Option<&'static str> {
+    if pcm.is_empty() {
+        return Some(if stripped {
+            "the input device delivered a dead stream: every sample was a backend artefact"
+        } else {
+            "the input device delivered no samples"
+        });
+    }
+    dead_audio(pcm, sample_rate)
+}
+
 /// What the capture thread tells the consumer: audio as it arrives, then the trimmed take, or
 /// why the take could not be made. Private to this module; the consumer sees a callback.
 enum LiveMsg {
@@ -303,6 +385,7 @@ fn stream_capture(
     let deadline = Instant::now() + Duration::from_millis(max_ms.max(1));
     let cap = (max_ms.max(1) * u64::from(rate) / 1_000) as usize;
     let mut pcm = Vec::new();
+    let mut stripped = false;
     let outcome = loop {
         if cancel.is_cancelled() {
             break Err(VoiceError::Cancelled);
@@ -314,6 +397,12 @@ fn stream_capture(
         let wait = (deadline - now).min(POLL);
         match chunk_rx.recv_timeout(wait) {
             Ok(chunk) => {
+                // Same discard as the plain take: the artefact head must not reach the VAD, and
+                // it must not be captioned either, or the operator sees text nobody said.
+                if pcm.is_empty() && dead_audio(&chunk, rate).is_some() {
+                    stripped = true;
+                    continue;
+                }
                 pcm.extend_from_slice(&chunk);
                 // The tap gets the audio before the trim, so the last chunk may carry the
                 // hangover: a caption may trail the speaker by that much and never leads.
@@ -342,7 +431,11 @@ fn stream_capture(
     };
     drop(stream);
     outcome?;
-    Ok(resample(&pcm, rate, u32::from(config_rate)))
+    let take = resample(&pcm, rate, u32::from(config_rate));
+    match dead_take(&take, stripped, u32::from(config_rate)) {
+        Some(why) => Err(VoiceError::NoDevice(why.to_owned())),
+        None => Ok(take),
+    }
 }
 
 /// The consumer half of the live path: hand each chunk over until the take arrives, and stop on
@@ -425,6 +518,7 @@ impl AudioSource for CpalSource {
         let deadline = Instant::now() + Duration::from_millis(max_ms.max(1));
         let cap = (max_ms.max(1) * u64::from(rate) / 1_000) as usize;
         let mut pcm = Vec::new();
+        let mut stripped = false;
         loop {
             if cancel.is_cancelled() {
                 drop(stream);
@@ -437,6 +531,14 @@ impl AudioSource for CpalSource {
             let wait = (deadline - now).min(POLL);
             match rx.recv_timeout(wait) {
                 Ok(chunk) => {
+                    // A backend that hands back a full-scale or frozen buffer on its first
+                    // stream after idle is discarded here, before it reaches the take: the VAD
+                    // reads that head as speech that then stops, which cuts the real utterance
+                    // off the take. Only a take with nothing kept yet can lose its head.
+                    if pcm.is_empty() && dead_audio(&chunk, rate).is_some() {
+                        stripped = true;
+                        continue;
+                    }
                     pcm.extend_from_slice(&chunk);
                     if let Some(keep) = self.stop.keep(&pcm, rate) {
                         pcm.truncate(keep);
@@ -457,7 +559,11 @@ impl AudioSource for CpalSource {
             }
         }
         drop(stream);
-        Ok(resample(&pcm, rate, u32::from(self.sample_rate)))
+        let take = resample(&pcm, rate, u32::from(self.sample_rate));
+        match dead_take(&take, stripped, u32::from(self.sample_rate)) {
+            Some(why) => Err(VoiceError::NoDevice(why.to_owned())),
+            None => Ok(take),
+        }
     }
 
     /// The live path: the cpal stream is owned by a capture thread, so the caller's thread is
@@ -912,5 +1018,58 @@ mod tests {
         if let Some(default) = probe_capture() {
             assert_eq!(names.first().map(String::as_str), Some(default.as_str()));
         }
+    }
+
+    fn speech_like(len: usize) -> Vec<i16> {
+        (0..len)
+            .map(|index| (f32::sin(index as f32 * 0.31) * 3_000.0) as i16)
+            .collect()
+    }
+
+    #[test]
+    fn a_pinned_full_scale_take_is_dead_audio() {
+        let take = vec![i16::MAX; 160];
+        assert!(
+            dead_audio(&take, 16_000).is_some(),
+            "a stream pinned at full scale is a backend fault, not a loud room"
+        );
+    }
+
+    #[test]
+    fn a_take_that_repeats_one_value_is_dead_audio() {
+        // A real microphone moves every sample; only a stalled backend holds one value.
+        let take = vec![1_000_i16; 320];
+        let why = dead_audio(&take, 16_000).expect("a held value must be rejected");
+        assert!(
+            why.contains("repeats"),
+            "the reason must name the shape: {why}"
+        );
+    }
+
+    #[test]
+    fn silence_is_not_dead_audio() {
+        let take = vec![0_i16; 16_000];
+        assert!(
+            dead_audio(&take, 16_000).is_none(),
+            "a quiet room is a normal take, not a device fault"
+        );
+    }
+
+    #[test]
+    fn ordinary_speech_is_not_dead_audio() {
+        assert!(dead_audio(&speech_like(16_000), 16_000).is_none());
+    }
+
+    #[test]
+    fn an_empty_take_is_named_by_what_happened_to_it() {
+        let stripped = dead_take(&[], true, 16_000).expect("an empty take is an error");
+        assert!(stripped.contains("artefact"), "{stripped}");
+        let plain = dead_take(&[], false, 16_000).expect("an empty take is an error");
+        assert!(plain.contains("no samples"), "{plain}");
+    }
+
+    #[test]
+    fn a_speech_take_is_accepted() {
+        assert!(dead_take(&speech_like(16_000), false, 16_000).is_none());
     }
 }

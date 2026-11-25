@@ -5,7 +5,9 @@
 > MCP serve + stdio, the verification loop (`verification.rs`), code indexing
 > (`vikram-codeindex`), ACP (`vikram-acp`), scheduling/event triggers
 > (`vikram-daemon`), memory/`connect_all` error propagation, and the kernel
-> items are moot (the `vikram-kernel` crate was deleted in `fd929d9`). Live
+> items are moot (the `vikram-kernel` crate was deleted in `fd929d9`). Semantic
+> memory and consolidation also landed after this list: local embeddings in
+> `crates/vikram-runtime/src/embed.rs` and `consolidation.rs`. Live
 > priorities: [`../../CONTINUE.md`](../../CONTINUE.md) and
 > [`../roadmap.md`](../roadmap.md). Kept as a historical record.
 
@@ -114,8 +116,8 @@ Detailed, prioritized roadmap. For the contributor-focused cross-platform roadma
 
 ## Quick wins (low complexity, high value)
 
-- Fix kernel trust propagation.
-- Fix MCP serve stub + stdio.
+- Fix kernel trust propagation. *(Done: per-origin stamping; kernel crate deleted.)*
+- Fix MCP serve stub + stdio. *(Done: real deny-first server; stdio piped.)*
 - Fix silent error swallowing (memory, store, config, context, learning).
 - Enrich ToolContext.
 - Track skills loaded.

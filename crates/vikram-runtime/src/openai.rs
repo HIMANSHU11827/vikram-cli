@@ -119,6 +119,11 @@ pub(crate) const MAX_RETRY_WAIT: Duration = Duration::from_secs(10);
 /// How many times one request is put on the wire before the refusal is believed.
 pub(crate) const MAX_ATTEMPTS: u32 = 3;
 
+/// Longest single SSE line a provider may stream. The line buffer only drains on `\n`, so a
+/// peer that never sends one would grow it without bound; past this the stream is broken, not
+/// chatty, and the turn fails instead of eating memory.
+pub(crate) const MAX_SSE_LINE_BYTES: usize = 1 << 20;
+
 /// Statuses a model endpoint asks us to try again on, rather than treat as a final refusal. Every
 /// 5xx qualifies, because gateways disagree about which of them are permanent (529 overloaded, for
 /// one) and a single retry costs less than a wrong failure.
@@ -659,6 +664,14 @@ impl Provider for OpenAiProvider {
                     }
                 }
 
+                if buffer.len() > MAX_SSE_LINE_BYTES {
+                    let _ = tx
+                        .send(Err(VikramError::ProviderTransient(format!(
+                            "stream line exceeded {MAX_SSE_LINE_BYTES} bytes without a newline"
+                        ))))
+                        .await;
+                    return;
+                }
                 while let Some(index) = buffer.find('\n') {
                     let line = buffer[..index].trim_end_matches('\r').to_owned();
                     buffer.drain(..=index);

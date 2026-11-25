@@ -78,7 +78,7 @@ pub enum VoiceAction {
         /// Piper voice model. Defaults to VIKRAM_TTS_VOICE.
         #[arg(long, value_name = "PATH")]
         voice: Option<PathBuf>,
-        /// Speak with this provider for this run only: `vikram` (the Jarvis piper voice, the
+        /// Speak with this provider for this run only: `vikram` (the local piper voice, the
         /// default), `elevenlabs`, `openai` or `custom` (needs the key named by
         /// `tts_api_key_env`). Never saved — use `voice config set tts_provider` to keep it.
         #[arg(long, value_name = "BACKEND")]
@@ -452,9 +452,19 @@ fn set_field<T>(
     Ok(render(slot))
 }
 
-fn apply_setting(config: &mut VoiceConfig, key: &str, value: &str) -> Result<String, String> {
+pub(crate) fn apply_setting(
+    config: &mut VoiceConfig,
+    key: &str,
+    value: &str,
+) -> Result<String, String> {
     match key {
         "enabled" => set_field(&mut config.enabled, parse_bool(key, value)?, |v| {
+            v.to_string()
+        }),
+        "stt_enabled" => set_field(&mut config.stt_enabled, parse_bool(key, value)?, |v| {
+            v.to_string()
+        }),
+        "tts_enabled" => set_field(&mut config.tts_enabled, parse_bool(key, value)?, |v| {
             v.to_string()
         }),
         "capture_helper" => set_field(

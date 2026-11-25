@@ -1,0 +1,1451 @@
+//! The Wayland host: one layer-shell surface, `wl_shm` buffers, a 60 fps timer, and a pointer that
+//! can drag the sphere.
+
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+use calloop::EventLoop;
+use calloop::channel;
+use calloop::timer::{TimeoutAction, Timer};
+use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
+use smithay_client_toolkit::output::{OutputHandler, OutputState};
+use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
+use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
+use smithay_client_toolkit::reexports::client::protocol::{
+    wl_output, wl_pointer, wl_seat, wl_shm, wl_surface,
+};
+use smithay_client_toolkit::reexports::client::{Connection, QueueHandle};
+use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::seat::pointer::{
+    BTN_LEFT, PointerEvent, PointerEventKind, PointerHandler,
+};
+use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
+use smithay_client_toolkit::shell::WaylandSurface;
+use smithay_client_toolkit::shell::wlr_layer::{
+    Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
+    LayerSurfaceConfigure,
+};
+use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
+use smithay_client_toolkit::shm::{Shm, ShmHandler};
+use smithay_client_toolkit::{
+    delegate_compositor, delegate_layer, delegate_output, delegate_pointer, delegate_registry,
+    delegate_seat, delegate_shm, registry_handlers,
+};
+use vikram_companion::{CompanionState, Frame, Mood};
+use vikram_link::wire::WireEvent;
+
+use crate::buffer;
+use crate::drag::{self, Clicks, Drag};
+use crate::hypr::{Availability, CursorTracker, Hyprland};
+use crate::layout::{self, Config, Point, Rect, SideMemory};
+use crate::mode::Mode;
+use crate::pin;
+use crate::presence::{self, Entrance, Presence};
+use crate::spring::Spring;
+use crate::{bridge, layout_for, panel, sphere_radius, window_side};
+
+/// The layer-shell namespace: what `hyprctl layers` shows.
+pub const NAMESPACE: &str = "vikram-companion";
+
+/// 60 fps.
+pub const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+
+/// Buffers in flight; enough that the compositor always has one free.
+const BUFFER_RING: usize = 3;
+
+/// How long cursor mode waits for a first pointer position before it complains and docks.
+const CURSOR_GRACE: Duration = Duration::from_millis(750);
+
+/// How long the compositor has to send its first configure and its output geometry.
+const OUTPUT_GRACE: Duration = Duration::from_secs(2);
+
+/// How often the in-process forwarder looks up from its channel to check whether it should stop.
+const BUS_POLL: Duration = Duration::from_millis(100);
+
+/// Where the face's events come from.
+///
+/// Both arms end at the same calloop channel and the same handler, so a mood, a bubble, a
+/// reaction and a closed feed behave identically whichever one was chosen. What differs is what it
+/// takes to reach the events: a URL and a socket, or nothing at all.
+#[derive(Debug)]
+pub enum Source {
+    /// A link server's `/events` stream, followed by [`bridge::Link`]: backoff, redaction, and the
+    /// `VIKRAM_LINK_TOKEN` query the server authenticates.
+    Link(String),
+    /// The same [`WireEvent`]s from this process's own runtime bus, already projected: no port, no
+    /// token, no URL parsing, and no reconnect.
+    Channel(Receiver<WireEvent>),
+}
+
+/// What to draw and for how long.
+#[derive(Debug)]
+pub struct Spec {
+    pub mode: Mode,
+    /// Where the events come from: a followed server, or this process's own bus.
+    pub source: Source,
+    pub exit_after: Option<Duration>,
+    /// The entrance played once on the first frame, and again on every wake.
+    pub entrance: Entrance,
+    pub unit: f32,
+    pub size: Option<u32>,
+    /// Forget the saved pin: delete the file and dock bottom-right.
+    pub reset_pin: bool,
+}
+
+/// What actually happened, for the caller to report.
+#[derive(Clone, Debug)]
+pub struct Report {
+    pub frames: u64,
+    pub cache_misses: u64,
+    /// The panel's box: the sphere's corner, plus the room the bubble and card take above it.
+    pub window: Rect,
+    pub mode: Mode,
+    pub cursor: Availability,
+    pub output: String,
+    /// The regions this build hit-tests, in the panel's own pixels — which are the layer
+    /// surface's coordinates. Only the sphere is in the input region; the rest is recorded.
+    pub hits: panel::Hits,
+    /// The sphere's centre when the run ended: the pin that a drag last wrote, if any.
+    pub pinned: Option<Point>,
+}
+
+/// The overlay could not exist.
+#[derive(Debug)]
+pub enum OverlayError {
+    /// No Wayland connection at all.
+    NoCompositor(String),
+    /// `zwlr_layer_shell_v1` is not offered.
+    NoLayerShell(String),
+    /// Another protocol object is missing.
+    MissingGlobal(String),
+    /// Shared memory is unusable.
+    Shm(String),
+    /// The surface or the event loop failed.
+    Protocol(String),
+}
+
+impl fmt::Display for OverlayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OverlayError::NoCompositor(reason) => write!(f, "no Wayland compositor: {reason}"),
+            OverlayError::NoLayerShell(reason) => write!(f, "{reason}"),
+            OverlayError::MissingGlobal(reason) => write!(f, "{reason}"),
+            OverlayError::Shm(reason) => write!(f, "shared memory is unusable: {reason}"),
+            OverlayError::Protocol(reason) => write!(f, "surface error: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for OverlayError {}
+
+/// Run the overlay until `spec.exit_after` elapses, the compositor closes the surface, or
+/// something breaks.
+pub fn run(spec: Spec) -> Result<Report, OverlayError> {
+    let connection = Connection::connect_to_env().map_err(|error| {
+        OverlayError::NoCompositor(format!(
+            "cannot open the Wayland socket ({error}); WAYLAND_DISPLAY={:?}, XDG_RUNTIME_DIR={:?}",
+            std::env::var("WAYLAND_DISPLAY").ok(),
+            std::env::var("XDG_RUNTIME_DIR").ok()
+        ))
+    })?;
+
+    let (globals, event_queue) = registry_queue_init(&connection).map_err(|error| {
+        OverlayError::NoCompositor(format!(
+            "cannot enumerate the compositor's globals: {error}"
+        ))
+    })?;
+    let qh = event_queue.handle();
+
+    let compositor = CompositorState::bind(&globals, &qh).map_err(|error| {
+        OverlayError::MissingGlobal(format!("the compositor offers no wl_compositor ({error})"))
+    })?;
+    let layer_shell = LayerShell::bind(&globals, &qh).map_err(|error| {
+        OverlayError::NoLayerShell(format!(
+            "the compositor does not offer zwlr_layer_shell_v1 (wlr-layer-shell), so a floating \
+             overlay cannot exist here: {error}. Nothing was drawn. The alternatives on this \
+             machine are a gtk4-layer-shell client (the same protocol, via libgtk-4) or an \
+             XWayland override-redirect window."
+        ))
+    })?;
+    let shm = Shm::bind(&globals, &qh).map_err(|error| {
+        OverlayError::MissingGlobal(format!("the compositor offers no wl_shm ({error})"))
+    })?;
+    // The advertised format list is filled by `wl_shm.format` events, so it is still empty until
+    // the first dispatch; only a list that exists and lacks ARGB8888 is a real refusal.
+    let formats = shm.formats();
+    if !formats.is_empty() && !formats.contains(&wl_shm::Format::Argb8888) {
+        return Err(OverlayError::Shm(format!(
+            "the compositor does not advertise WL_SHM_FORMAT_ARGB8888; it offers {formats:?}"
+        )));
+    }
+    // A seat is what a pointer arrives on. Without one the sphere still draws; it just cannot be
+    // dragged, and the input region stays empty so a click on the sphere still lands on whatever is
+    // underneath instead of on a drag that can never happen.
+    let seat_state = SeatState::new(&globals, &qh);
+
+    let side = window_side(spec.unit, spec.size);
+    let panel_size = panel::panel_size(side);
+    let config = layout_for(spec.unit, spec.size);
+    let stride = buffer::stride_for(panel_size.0);
+    let pool = SlotPool::new(stride * panel_size.1 as usize * BUFFER_RING, &shm)
+        .map_err(|error| OverlayError::Shm(format!("cannot create the buffer pool: {error}")))?;
+
+    let surface = compositor.create_surface(&qh);
+    let layer =
+        layer_shell.create_layer_surface(&qh, surface, Layer::Overlay, Some(NAMESPACE), None);
+    layer.set_layer(Layer::Overlay);
+    layer.set_anchor(Anchor::TOP | Anchor::LEFT);
+    layer.set_exclusive_zone(0);
+    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+    layer.set_size(panel_size.0, panel_size.1);
+    // The window is transparent by design; saying so explicitly keeps the compositor from
+    // treating the unlit pixels as opaque if the default ever changes.
+    layer.set_opaque_region(None);
+
+    // The pin is read once, before the first frame: `--reset-pin` deletes it and docks.
+    let pin_path = pin::path();
+    if let Err(error) = pin::migrate() {
+        eprintln!(
+            "vikram-companion-overlay: cannot move the pin into {}: {error}",
+            pin_path.display()
+        );
+    }
+    let saved_pin = if spec.reset_pin {
+        if let Err(error) = pin::clear(&pin_path) {
+            eprintln!(
+                "vikram-companion-overlay: cannot delete the pin at {}: {error}",
+                pin_path.display()
+            );
+        }
+        None
+    } else {
+        let saved = pin::load(&pin_path);
+        if let Some(centre) = saved {
+            eprintln!(
+                "vikram-companion-overlay: pinned at {:.0},{:.0} from {}",
+                centre.x,
+                centre.y,
+                pin_path.display()
+            );
+        }
+        saved
+    };
+
+    let (tracker, cursor_note) = match Hyprland::detect() {
+        Ok(hyprland) => (Some(CursorTracker::spawn(hyprland)), None),
+        Err(error) => (
+            None,
+            Some(format!(
+                "Hyprland IPC is not configured ({error}), so the pointer is unknown"
+            )),
+        ),
+    };
+
+    let now = Instant::now();
+    let mut overlay = Overlay {
+        registry_state: RegistryState::new(&globals),
+        output_state: OutputState::new(&globals, &qh),
+        seat_state,
+        pointer: None,
+        compositor,
+        shm,
+        layer,
+        pool,
+        buffers: Vec::new(),
+        panel: panel_size,
+        sphere_side: side,
+        unit: spec.unit,
+        radius: sphere_radius(spec.unit),
+        config,
+        mode: spec.mode,
+        exit_after: spec.exit_after,
+        started: now,
+        last_frame: now,
+        next_frame: now + FRAME_INTERVAL,
+        spring: Spring::new(Point::default()),
+        side_memory: SideMemory::default(),
+        presence: Presence::new(now, spec.entrance, spec.mode),
+        cleared: false,
+        last_mood: Mood::Neutral,
+        tracker,
+        cursor_note,
+        output: None,
+        configured: false,
+        placed: false,
+        placed_mode: spec.mode,
+        frames: 0,
+        cache_misses: 0,
+        window: Rect::default(),
+        degraded_logged: false,
+        link: None,
+        bus: None,
+        link_state: None,
+        link_url: None,
+        stream: crate::stream::Stream::new(),
+        hits: panel::Hits::default(),
+        input: Rect::default(),
+        drag: None,
+        clicks: Clicks::default(),
+        last_margins: None,
+        pinned: match spec.mode {
+            // Cursor mode follows the pointer: a saved pin waits for a `--mode docked` run, or for
+            // a drag to switch this run over to it.
+            Mode::Cursor => None,
+            Mode::Docked => saved_pin,
+        },
+        pin_path,
+        exit: false,
+        error: None,
+    };
+
+    overlay.ensure_buffers().map_err(OverlayError::Shm)?;
+    // The input region is stated before the first commit. Until the seat offers a pointer it is
+    // empty — the panel stays wholly click-through, as it always was — and it becomes the sphere's
+    // rect the moment a pointer is bound, which `new_capability` does below.
+    overlay
+        .apply_input_region()
+        .map_err(OverlayError::Protocol)?;
+    overlay.layer.commit();
+
+    let mut event_loop = EventLoop::<Overlay>::try_new()
+        .map_err(|error| OverlayError::Protocol(format!("cannot start the event loop: {error}")))?;
+    let loop_handle = event_loop.handle();
+    WaylandSource::new(connection.clone(), event_queue)
+        .insert(loop_handle.clone())
+        .map_err(|error| {
+            OverlayError::Protocol(format!("cannot watch the Wayland socket: {error}"))
+        })?;
+    loop_handle
+        .insert_source(Timer::from_deadline(overlay.next_frame), |_, _, state| {
+            state.tick();
+            TimeoutAction::ToInstant(state.next_frame)
+        })
+        .map_err(|error| {
+            OverlayError::Protocol(format!("cannot start the frame timer: {error}"))
+        })?;
+
+    // One channel from whichever producer the spec named into the one handler, so a mood, a
+    // bubble and a closed feed read the same on both paths.
+    let source = spec.source;
+    let (sender, feed) = channel::channel();
+    loop_handle
+        .insert_source(feed, |event, _, state: &mut Overlay| {
+            state.link_event(event)
+        })
+        .map_err(|error| OverlayError::Protocol(format!("cannot watch the feed: {error}")))?;
+    match source {
+        Source::Link(url) => {
+            let url = bridge::with_token(&url, std::env::var("VIKRAM_LINK_TOKEN").ok().as_deref());
+            // The thread gets the URL as given; the face keeps only the printable route, so nothing
+            // that is printed later can carry the token in the query.
+            overlay.link_url = Some(bridge::redact_url(&url));
+            overlay.link = Some(bridge::Link::spawn(url, sender));
+        }
+        Source::Channel(receiver) => {
+            // In process: the bus is already live, and there is no address to name or reconnect
+            // to. The state is set here rather than sent as `Ready`, because `Ready` prints the
+            // endpoint it follows — and this path follows none.
+            overlay.link_state = Some(bridge::BridgeState::idle());
+            overlay.bus = Some(Bus::spawn(receiver, sender));
+        }
+    }
+
+    while !overlay.exit {
+        event_loop
+            .dispatch(Some(Duration::from_millis(50)), &mut overlay)
+            .map_err(|error| OverlayError::Protocol(format!("the event loop stopped: {error}")))?;
+    }
+    let _ = connection.flush();
+
+    if let Some(error) = overlay.error.take() {
+        return Err(OverlayError::Protocol(error));
+    }
+
+    let output = overlay
+        .output_info()
+        .map(|info| match info.name {
+            Some(name) => name,
+            None if info.model.is_empty() => "unknown".to_string(),
+            None => info.model,
+        })
+        .unwrap_or_else(|| "unknown".to_string());
+    Ok(Report {
+        frames: overlay.frames,
+        cache_misses: overlay.cache_misses,
+        window: overlay.window,
+        mode: overlay.placed_mode,
+        cursor: overlay.cursor_availability(),
+        output,
+        hits: overlay.hits,
+        pinned: overlay.effective_pin(),
+    })
+}
+
+struct Overlay {
+    registry_state: RegistryState,
+    output_state: OutputState,
+    seat_state: SeatState,
+    /// The pointer, once the seat offers one. No pointer means no dragging, not a crash.
+    pointer: Option<wl_pointer::WlPointer>,
+    /// Kept to mint the `wl_region` every time the input region has to be re-stated.
+    compositor: CompositorState,
+    shm: Shm,
+    layer: LayerSurface,
+    pool: SlotPool,
+    buffers: Vec<Buffer>,
+    /// The whole surface, in logical pixels: sphere, bubble and card.
+    panel: (u32, u32),
+    /// The sphere's own square inside that panel, in logical pixels.
+    sphere_side: u32,
+    unit: f32,
+    radius: f64,
+    config: Config,
+    mode: Mode,
+    exit_after: Option<Duration>,
+    started: Instant,
+    last_frame: Instant,
+    next_frame: Instant,
+    spring: Spring,
+    side_memory: SideMemory,
+    /// The idle clock, the entrance and the reactions. Pure; the host only reads it per frame.
+    presence: Presence,
+    /// Whether the surface has been blanked since the presence hid. The surface stays mapped,
+    /// so one transparent frame is enough to leave nothing on screen.
+    cleared: bool,
+    /// The mood drawn last frame, so a change can be stamped for the renderer's blend.
+    last_mood: Mood,
+    tracker: Option<CursorTracker>,
+    cursor_note: Option<String>,
+    output: Option<wl_output::WlOutput>,
+    configured: bool,
+    placed: bool,
+    placed_mode: Mode,
+    frames: u64,
+    cache_misses: u64,
+    window: Rect,
+    degraded_logged: bool,
+    /// The bridge's thread, when the feed is a followed link server.
+    link: Option<bridge::Link>,
+    /// The forwarder's thread, when the feed is this process's own bus.
+    bus: Option<Bus>,
+    /// What the feed believes, once it has connected. `None` is "no live feed", which is not the
+    /// same thing as "idle": the face says nothing about a stream it cannot see.
+    link_state: Option<bridge::BridgeState>,
+    /// The endpoint of a followed link server, kept for the one-line notes and redacted when it is
+    /// stored, so no path that prints it can leak the token in its query. `None` while the feed is
+    /// this process's own bus, which has no address: the notes say so instead of naming one.
+    link_url: Option<String>,
+    /// The bubble's text and the plan's card, from the same event stream.
+    stream: crate::stream::Stream,
+    /// The rects the last frame produced. The bubble and the card are recorded, not acted on: the
+    /// input region is the sphere's rect alone, so a click on either still falls through.
+    hits: panel::Hits,
+    /// The one rect the surface takes pointer input on, in panel pixels.
+    input: Rect,
+    /// The drag in progress, when the left button is held on the sphere.
+    drag: Option<Drag>,
+    /// The last press of the sphere, for the double click that resets the pin.
+    clicks: Clicks,
+    /// The margins last sent to the compositor, so a frame that did not move the panel does not
+    /// re-send the same request at 60 fps.
+    last_margins: Option<(i32, i32)>,
+    /// Where the sphere was pinned, in logical compositor pixels: the saved pin, or the spot a
+    /// drag last dropped it on. `None` means the mode's own placement decides.
+    pinned: Option<Point>,
+    /// `$VIKRAM_HOME/companion/pin.json`, or the `~/.vikram` fallback.
+    pin_path: PathBuf,
+    exit: bool,
+    error: Option<String>,
+}
+
+impl Overlay {
+    fn tick(&mut self) {
+        // A fixed schedule, not a re-armed duration: re-arming from the callback would add each
+        // frame's own cost to every interval.
+        self.next_frame += FRAME_INTERVAL;
+        let now = Instant::now();
+        if self.next_frame <= now {
+            self.next_frame = now + FRAME_INTERVAL;
+        }
+        if self
+            .exit_after
+            .is_some_and(|limit| self.started.elapsed() >= limit)
+        {
+            self.exit = true;
+            return;
+        }
+        if !self.configured {
+            if self.started.elapsed() > OUTPUT_GRACE {
+                self.fail("the compositor never configured the layer surface");
+            }
+            return;
+        }
+        self.draw();
+    }
+
+    fn fail(&mut self, reason: impl Into<String>) {
+        if self.error.is_none() {
+            self.error = Some(reason.into());
+        }
+        self.exit = true;
+    }
+
+    /// State the surface's input region: the sphere's rect when a pointer can use it, nothing at
+    /// all otherwise.
+    ///
+    /// Called before the first commit, on every pointer capability change, and again whenever the
+    /// panel is reconfigured, because a configure can change the surface's size and the sphere's
+    /// rect moves with it. It commits, so the region takes effect whether or not a frame is being
+    /// drawn — a hidden presence draws nothing.
+    fn apply_input_region(&mut self) -> Result<(), String> {
+        let input = drag::sphere_input(self.panel, self.sphere_side, self.radius);
+        let region = Region::new(&self.compositor)
+            .map_err(|error| format!("cannot create the sphere's input region: {error}"))?;
+        // No pointer is no drag: an empty region keeps the whole panel click-through.
+        if self.pointer.is_some() && input.w >= 1.0 && input.h >= 1.0 {
+            region.add(
+                input.x.round() as i32,
+                input.y.round() as i32,
+                input.w.round() as i32,
+                input.h.round() as i32,
+            );
+        }
+        // The region is copied into the surface's pending state; the commit below applies it.
+        self.layer.set_input_region(Some(region.wl_region()));
+        self.layer.commit();
+        self.input = input;
+        Ok(())
+    }
+
+    /// A left press on the surface. `local` is in panel pixels, which are surface pixels.
+    fn pointer_press(&mut self, local: Point) {
+        // A press is the one input that can arrive while the sphere is faded out, so it is what
+        // wakes the presence. Nothing else is needed for an entrance: `activity` starts one.
+        self.presence.activity(Instant::now());
+        // Before the first frame the panel has no box to drag from, and a press cannot be on a
+        // sphere that has not been placed yet.
+        if !self.placed || !drag::hits_sphere(self.input, local) {
+            return;
+        }
+        let now_ms = self.millis();
+        if self.clicks.press(now_ms, local) {
+            // Two clicks, one spot, no drag between them: home, and forget the pin.
+            self.drag = None;
+            self.reset_pin();
+            return;
+        }
+        self.drag = Some(Drag::start(local));
+    }
+
+    /// The pointer moved while it is on the surface.
+    fn pointer_motion(&mut self, local: Point) {
+        let Some(mut drag) = self.drag else {
+            return;
+        };
+        let Some(screen) = self.screen_rect() else {
+            return;
+        };
+        // A slow drag is still a hand on the sphere: the idle clock must not fade it out midway.
+        self.presence.activity(Instant::now());
+        let panel = drag.follow(self.window, local, screen);
+        if drag.moved() {
+            // A press that travelled is a drag, not half of a double click.
+            self.clicks.cancel();
+        }
+        self.pinned = Some(drag::centre_of(panel, self.config.window));
+        self.drag = Some(drag);
+    }
+
+    /// The left button came up, or the pointer left the surface mid-drag.
+    ///
+    /// A press that never moved is a click and pins nothing; a drag writes its drop point to the
+    /// pin file, so the next run can start there. Without a pointer grab (`zwp_pointer_constraints`
+    /// is not bound) no motion arrives outside the panel, so leaving ends the drag at the edge.
+    fn pointer_release(&mut self) {
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        if !drag.moved() {
+            return;
+        }
+        if let Some(centre) = self.pinned {
+            self.save_pin(centre);
+        }
+    }
+
+    /// Dock the sphere at the bottom-right corner again, and delete the pin.
+    fn reset_pin(&mut self) {
+        self.mode = Mode::Docked;
+        self.pinned = None;
+        // The next frame jumps rather than springs: a reset is meant to be instant.
+        self.placed = false;
+        if let Err(error) = pin::clear(&self.pin_path) {
+            eprintln!(
+                "vikram-companion-overlay: cannot delete the pin at {}: {error}",
+                self.pin_path.display()
+            );
+        }
+    }
+
+    fn save_pin(&self, centre: Point) {
+        if let Err(error) = pin::save(&self.pin_path, centre) {
+            eprintln!(
+                "vikram-companion-overlay: cannot save the pin at {}: {error}",
+                self.pin_path.display()
+            );
+        }
+    }
+
+    /// The pin the sphere is actually sitting on, after the output clamp, for the summary line.
+    fn effective_pin(&self) -> Option<Point> {
+        self.pinned?;
+        self.placed
+            .then(|| drag::centre_of(self.window, self.config.window))
+    }
+
+    /// Milliseconds since the run started, for the double-click window. Monotonic, so a clock
+    /// adjustment cannot fake a double click.
+    fn millis(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    fn draw(&mut self) {
+        let now = Instant::now();
+        let delta = now.duration_since(self.last_frame).as_secs_f64();
+        self.last_frame = now;
+
+        let Some(screen) = self.screen_rect() else {
+            if self.started.elapsed() > OUTPUT_GRACE {
+                self.fail("the compositor never reported an output geometry, so the sphere has nowhere to go");
+            }
+            return;
+        };
+
+        let cursor = self.tracker.as_ref().and_then(CursorTracker::sample);
+        self.log_degrade_once();
+
+        // The presence decides whether anything is drawn at all, and it is asked before the answer
+        // is read: `Stream::open` is a comparison on the hold, not a walk over the text, so a
+        // hidden presence costs nothing however long the last answer was. Nothing below the hidden
+        // return runs while hidden — no typing head, no window, no buffers, no margins.
+        let now_ms = bridge::now_ms();
+        let busy = presence::busy(self.link_state.as_ref(), self.stream.open(now_ms), now_ms);
+        let presence = self.presence.observe(now, busy);
+
+        if !presence.draw() {
+            // Hidden is transparent, not unmapped: one blank frame, then no more drawing until
+            // an event wakes the presence.
+            if !self.cleared {
+                match self.clear_surface() {
+                    // A buffer still held by the compositor is tried again next frame; the last
+                    // drawn frame is already the end of the fade.
+                    Ok(true) => self.cleared = true,
+                    Ok(false) => {}
+                    Err(error) => self.fail(error),
+                }
+            }
+            return;
+        }
+        self.cleared = false;
+
+        // On screen, so the bubble is read now: the typing head advances and the answer's tail is
+        // windowed to the room the panel has.
+        let plan = self.stream.plan().cloned();
+        let view = self.stream.view(now_ms);
+        let text = view.map(|view| view.text).unwrap_or_default();
+        let visible_chars = view.map(|view| view.visible_chars).unwrap_or(0);
+
+        let placement = layout::place(
+            self.mode,
+            cursor,
+            screen,
+            self.config,
+            self.radius,
+            &mut self.side_memory,
+        );
+        // A pin outranks the mode: docked placement at the saved spot, or at the spot a drag just
+        // dropped the sphere on. The centre is clamped first so the whole panel stays on the
+        // output even when the monitors changed under an older pin.
+        let (target, mode) = match self.pinned {
+            Some(centre) => (
+                drag::clamp_centre(centre, self.config.window, self.panel, screen),
+                Mode::Docked,
+            ),
+            None => (placement.rect.centre(), placement.mode),
+        };
+        if mode != self.placed_mode {
+            // A mode change — the launch flag, a pin, or cursor mode degrading to docked because
+            // the pointer is gone — is carried by the spring below. Nothing appears or disappears,
+            // so the entrance is not replayed.
+            self.presence.set_mode(mode);
+            self.placed_mode = mode;
+        }
+        if !self.placed {
+            self.spring.snap_to(target);
+            self.placed = true;
+        }
+        // A drag is 1:1 with the pointer: the damped spring is for placement, not for the hand.
+        if self.drag.is_some() {
+            self.spring.snap_to(target);
+        }
+        let position = self.spring.step(target, delta);
+        let sphere_rect = Rect::centred(position, self.config.window);
+        // The panel hangs off the sphere's bottom-right corner, which is the point the mode's
+        // placement has always pinned: docked, that corner is the corner the sphere always had.
+        let panel_rect = layout::anchored_at(sphere_rect, self.panel, screen);
+        self.window = panel_rect;
+
+        let left = panel_rect.x.round() as i32;
+        let top = panel_rect.y.round() as i32;
+        // The panel is placed by margins, and a resting panel has the same margins every frame: the
+        // compositor only hears about a move, not about the 59 frames a second that stay put.
+        let wanted = (top.max(0), left.max(0));
+        if takes_margins(&mut self.last_margins, wanted) {
+            self.layer.set_margin(wanted.0, 0, 0, wanted.1);
+        }
+
+        let t = self.started.elapsed().as_secs_f32();
+        let mut state = match &self.link_state {
+            Some(feed) => bridge::companion(feed, now_ms, t),
+            None => CompanionState {
+                t,
+                ..CompanionState::default()
+            },
+        };
+        // The renderer blends from the previous mood for 120 ms; it needs the frame the change
+        // happened on. A mood that expires on its own is a change like any other.
+        if state.mood != self.last_mood {
+            state.prev_mood = self.last_mood;
+            state.mood_changed_at = t;
+            self.last_mood = state.mood;
+        }
+        state.entrance = self.presence.entrance().render();
+        state.entrance_t = presence.entrance_t;
+        let sphere: Frame =
+            vikram_companion::render(&state, self.sphere_side, self.sphere_side, self.unit);
+
+        let content = panel::Content {
+            sphere: &sphere,
+            sphere_lift: presence.lift,
+            text,
+            visible_chars,
+            plan: plan.as_ref().map(|plan| panel::Plan {
+                title: &plan.title,
+                steps: &plan.steps,
+            }),
+        };
+        let composed = panel::compose(self.panel, &content);
+        self.hits = composed.hits;
+        let intensity = presence.intensity * presence.alpha;
+        match self.upload(&composed.frame, intensity) {
+            Ok(true) => self.frames += 1,
+            Ok(false) => self.cache_misses += 1,
+            Err(error) => self.fail(error),
+        }
+    }
+
+    fn upload(&mut self, frame: &Frame, intensity: f32) -> Result<bool, String> {
+        let stride = buffer::stride_for(self.panel.0);
+        for index in 0..self.buffers.len() {
+            let buffer = &mut self.buffers[index];
+            let Some(canvas) = buffer.canvas(&mut self.pool) else {
+                continue;
+            };
+            buffer::write_at(frame, canvas, stride, intensity)
+                .map_err(|error| error.to_string())?;
+            buffer
+                .attach_to(self.layer.wl_surface())
+                .map_err(|error| format!("cannot attach the buffer: {error}"))?;
+            self.layer
+                .wl_surface()
+                .damage(0, 0, self.panel.0 as i32, self.panel.1 as i32);
+            self.layer.commit();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Blank the surface once, when the presence hides. The surface is not unmapped: the
+    /// compositor keeps a mapped, transparent layer, and the next event draws into it again.
+    /// `Ok(false)` means every buffer is still in flight; the caller tries again next frame.
+    fn clear_surface(&mut self) -> Result<bool, String> {
+        for index in 0..self.buffers.len() {
+            let buffer = &mut self.buffers[index];
+            let Some(canvas) = buffer.canvas(&mut self.pool) else {
+                continue;
+            };
+            canvas.fill(0);
+            buffer
+                .attach_to(self.layer.wl_surface())
+                .map_err(|error| format!("cannot attach the blank buffer: {error}"))?;
+            self.layer
+                .wl_surface()
+                .damage(0, 0, self.panel.0 as i32, self.panel.1 as i32);
+            self.layer.commit();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn ensure_buffers(&mut self) -> Result<(), String> {
+        let stride = buffer::stride_for(self.panel.0) as i32;
+        let needed = stride as usize * self.panel.1 as usize * BUFFER_RING;
+        if self.pool.len() < needed {
+            self.pool
+                .resize(needed)
+                .map_err(|error| format!("cannot grow the buffer pool: {error}"))?;
+        }
+        while self.buffers.len() < BUFFER_RING {
+            let (buffer, _canvas) = self
+                .pool
+                .create_buffer(
+                    self.panel.0 as i32,
+                    self.panel.1 as i32,
+                    stride,
+                    wl_shm::Format::Argb8888,
+                )
+                .map_err(|error| format!("cannot allocate a frame buffer: {error}"))?;
+            self.buffers.push(buffer);
+        }
+        Ok(())
+    }
+
+    fn screen_rect(&self) -> Option<Rect> {
+        let info = self.output_info()?;
+        let (width, height) = info.logical_size?;
+        let (x, y) = info.logical_position.unwrap_or((0, 0));
+        Some(Rect::new(
+            f64::from(x),
+            f64::from(y),
+            f64::from(width),
+            f64::from(height),
+        ))
+    }
+
+    fn output_info(&self) -> Option<smithay_client_toolkit::output::OutputInfo> {
+        if let Some(output) = self.output.as_ref()
+            && let Some(info) = self.output_state.info(output)
+        {
+            return Some(info);
+        }
+        self.output_state
+            .outputs()
+            .find_map(|output| self.output_state.info(&output))
+    }
+
+    fn cursor_availability(&self) -> Availability {
+        match self.tracker.as_ref() {
+            Some(tracker) => tracker.availability(),
+            None => Availability::Unavailable(
+                self.cursor_note
+                    .clone()
+                    .unwrap_or_else(|| "no cursor source".to_string()),
+            ),
+        }
+    }
+
+    fn log_degrade_once(&mut self) {
+        if self.degraded_logged || self.mode == Mode::Docked {
+            return;
+        }
+        if let Some(note) = self.cursor_note.clone() {
+            eprintln!(
+                "vikram-companion-overlay: {note}; docked at the output's bottom-right corner instead"
+            );
+            self.degraded_logged = true;
+            return;
+        }
+        let Some(tracker) = self.tracker.as_ref() else {
+            return;
+        };
+        if tracker.sample().is_some() || self.started.elapsed() < CURSOR_GRACE {
+            return;
+        }
+        let reason = match tracker.availability() {
+            Availability::Unavailable(reason) => reason,
+            Availability::Waiting => {
+                format!("no cursorpos reply within {} ms", CURSOR_GRACE.as_millis())
+            }
+            Availability::Live(_) => return,
+        };
+        eprintln!(
+            "vikram-companion-overlay: the pointer position is unavailable ({reason}); docked at the \
+             output's bottom-right corner instead"
+        );
+        self.degraded_logged = true;
+    }
+
+    /// One thing the feed said: the only place a mood reaches the face.
+    fn link_event(&mut self, event: channel::Event<bridge::LinkEvent>) {
+        // No endpoint on the in-process path: nothing there has an address, and naming the default
+        // one would describe a server this process never opened.
+        let local = self.link_url.is_none();
+        let url = self
+            .link_url
+            .clone()
+            .unwrap_or_else(|| bridge::DEFAULT_URL.to_string());
+        let channel::Event::Msg(event) = event else {
+            // Every sender is gone, so nothing further will arrive: the face must stop claiming a
+            // live feed and the bubble must let go of words from a stream that is not there.
+            if feed_closed(&mut self.link_state, &mut self.stream) {
+                eprintln!("{}", closed_line(local, &url));
+            }
+            return;
+        };
+        if let Some(note) = event.note(&url) {
+            eprintln!("vikram-companion-overlay: {note}");
+        }
+        match event {
+            bridge::LinkEvent::Ready => {
+                self.link_state = Some(bridge::BridgeState::idle());
+                self.presence.activity(Instant::now());
+            }
+            bridge::LinkEvent::Event(wire) => {
+                // Every event is activity: it resets the idle clock and wakes a hidden presence.
+                // Two of them also earn a short animation; the upset shake is the mood the
+                // bridge already set, not a separate one.
+                let now = Instant::now();
+                self.presence.activity(now);
+                match absorb_event(&mut self.link_state, &mut self.stream, &wire) {
+                    presence::Reaction::Bounce => self.presence.bounce(now),
+                    presence::Reaction::Dim => self.presence.dim(now),
+                    presence::Reaction::None => {}
+                }
+            }
+            // The stream ended, or the budget is spent: there is no feed, so the face stops
+            // claiming one and the bubble stops showing words from a stream that is gone.
+            bridge::LinkEvent::Lost(_) | bridge::LinkEvent::Gave(_) => {
+                feed_closed(&mut self.link_state, &mut self.stream);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What one feed event does to the face: the state it leaves, the words it adds, and the reaction
+/// it earns. The host keeps the clock and the wake-up, and everything else is here, so the event
+/// path can be driven without a compositor.
+fn absorb_event(
+    link_state: &mut Option<bridge::BridgeState>,
+    stream: &mut crate::stream::Stream,
+    wire: &WireEvent,
+) -> presence::Reaction {
+    let prev = link_state.unwrap_or_default();
+    *link_state = Some(bridge::absorb(&prev, wire));
+    stream.absorb(wire);
+    presence::reaction(&wire.event)
+}
+
+/// The in-process feed's thread.
+///
+/// It stands where the socket used to: each [`WireEvent`] the runtime published becomes one
+/// [`bridge::LinkEvent::Event`] on the same channel [`bridge::Link`] writes to, so the face reads
+/// both feeds through one path. There is nothing to reconnect to — when the bus's senders are gone
+/// the thread returns, the channel closes, and the face behaves exactly as it does for a stream
+/// that ended.
+struct Bus {
+    stop: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Bus {
+    /// Start forwarding `receiver` into `out`, on a thread of its own: the overlay owns the main
+    /// one.
+    fn spawn(receiver: Receiver<WireEvent>, out: channel::Sender<bridge::LinkEvent>) -> Bus {
+        let stop = Arc::new(AtomicBool::new(false));
+        let asked = Arc::clone(&stop);
+        let worker = std::thread::Builder::new()
+            .name("vikram-companion-bus".to_owned())
+            .spawn(move || {
+                loop {
+                    match receiver.recv_timeout(BUS_POLL) {
+                        Ok(wire) => {
+                            if out.send(bridge::LinkEvent::Event(Box::new(wire))).is_err() {
+                                return;
+                            }
+                        }
+                        // Nothing is waiting: the one moment a stop request can be honoured
+                        // without dropping an event that is already on its way.
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if asked.load(Ordering::Relaxed) {
+                                return;
+                            }
+                        }
+                        // Every sender is gone: the bus is closed, and so is this feed.
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            })
+            .ok();
+        Bus { stop, worker }
+    }
+}
+
+impl Drop for Bus {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            // Ends at the first moment the channel is quiet, so nothing already forwarded is
+            // dropped on the way out; a closed bus ends it at once.
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Whether the compositor needs a new margin request: only when the numbers changed. The cache is
+/// updated in place, so the caller sends exactly the move, never the frame that repeats it.
+fn takes_margins(last: &mut Option<(i32, i32)>, wanted: (i32, i32)) -> bool {
+    if *last == Some(wanted) {
+        return false;
+    }
+    *last = Some(wanted);
+    true
+}
+
+/// The one line a closed feed earns. A followed server is named by its redacted URL; this
+/// process's own bus has no address, so it is named as what it is rather than by a URL nobody
+/// opened.
+fn closed_line(local: bool, url: &str) -> String {
+    if local {
+        "vikram-companion-overlay: the in-process feed is closed; the sphere idles without one"
+            .to_owned()
+    } else {
+        format!(
+            "vikram-companion-overlay: vikram link: the feed at {} was closed; the sphere idles \
+             without one",
+            bridge::redact_url(url)
+        )
+    }
+}
+
+/// The feed is gone — the sender closed, the stream ended, or the bridge gave up. Nothing about a
+/// stream that is not there may stay on screen: the face stops claiming a live feed and the bubble
+/// lets go of the words that came from it. Returns whether a live feed had been claimed, so the
+/// caller prints one honest note instead of one per retry.
+fn feed_closed(
+    link_state: &mut Option<bridge::BridgeState>,
+    stream: &mut crate::stream::Stream,
+) -> bool {
+    let claimed = link_state.take().is_some();
+    stream.clear();
+    claimed
+}
+
+impl CompositorHandler for Overlay {
+    fn scale_factor_changed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _new_factor: i32,
+    ) {
+    }
+
+    fn transform_changed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _new_transform: wl_output::Transform,
+    ) {
+    }
+
+    fn frame(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _time: u32,
+    ) {
+    }
+
+    fn surface_enter(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        output: &wl_output::WlOutput,
+    ) {
+        self.output = Some(output.clone());
+    }
+
+    fn surface_leave(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _output: &wl_output::WlOutput,
+    ) {
+    }
+}
+
+impl OutputHandler for Overlay {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+
+    fn new_output(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _output: wl_output::WlOutput,
+    ) {
+    }
+
+    fn update_output(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _output: wl_output::WlOutput,
+    ) {
+    }
+
+    fn output_destroyed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        output: wl_output::WlOutput,
+    ) {
+        if self.output.as_ref() == Some(&output) {
+            self.output = None;
+        }
+    }
+}
+
+impl LayerShellHandler for Overlay {
+    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _layer: &LayerSurface) {
+        self.exit = true;
+    }
+
+    fn configure(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _layer: &LayerSurface,
+        configure: LayerSurfaceConfigure,
+        _serial: u32,
+    ) {
+        let (width, height) = configure.new_size;
+        let wanted = if width > 0 && height > 0 {
+            (width, height)
+        } else {
+            self.panel
+        };
+        if wanted != self.panel {
+            self.panel = wanted;
+            self.buffers.clear();
+            if let Err(error) = self.ensure_buffers() {
+                self.fail(error);
+                return;
+            }
+            // The sphere's rect inside the panel moved with the panel, so the part of the surface
+            // that takes input is restated. The draw that follows commits it.
+            if let Err(error) = self.apply_input_region() {
+                self.fail(error);
+                return;
+            }
+        }
+        self.configured = true;
+        self.last_frame = Instant::now();
+    }
+}
+
+impl SeatHandler for Overlay {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+
+    fn new_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: wl_seat::WlSeat) {}
+
+    fn new_capability(
+        &mut self,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability != Capability::Pointer || self.pointer.is_some() {
+            return;
+        }
+        // A pointer is all the overlay wants: no keyboard, so `KeyboardInteractivity::None` stays
+        // honest and the compositor never hands this surface a key.
+        match self.seat_state.get_pointer(qh, &seat) {
+            Ok(pointer) => {
+                self.pointer = Some(pointer);
+                // The sphere becomes the one interactive part of the panel now that something can
+                // actually act on a press.
+                if let Err(error) = self.apply_input_region() {
+                    eprintln!("vikram-companion-overlay: {error}");
+                }
+                eprintln!(
+                    "vikram-companion-overlay: pointer bound; the sphere can be dragged (double \
+                     click docks it)"
+                );
+            }
+            Err(error) => eprintln!(
+                "vikram-companion-overlay: the seat offers no pointer, so the sphere cannot be \
+                 dragged ({error})"
+            ),
+        }
+    }
+
+    fn remove_capability(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Pointer
+            && let Some(pointer) = self.pointer.take()
+        {
+            pointer.release();
+            self.drag = None;
+            self.clicks.cancel();
+            // Back to a wholly click-through panel: there is no longer anything that could use a
+            // press.
+            if let Err(error) = self.apply_input_region() {
+                eprintln!("vikram-companion-overlay: {error}");
+            }
+        }
+    }
+
+    fn remove_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: wl_seat::WlSeat) {
+    }
+}
+
+impl PointerHandler for Overlay {
+    fn pointer_frame(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _pointer: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        for event in events {
+            if &event.surface != self.layer.wl_surface() {
+                continue;
+            }
+            let local = Point::new(event.position.0, event.position.1);
+            match event.kind {
+                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                    self.pointer_motion(local);
+                }
+                // Only the left button moves the sphere; a right click on it does nothing, and
+                // keeps falling through to nothing rather than opening a menu there is not one of.
+                PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                    self.pointer_press(local);
+                }
+                PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                    self.pointer_release();
+                }
+                PointerEventKind::Leave { .. } => self.pointer_release(),
+                _ => {}
+            }
+        }
+    }
+}
+
+impl ShmHandler for Overlay {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+impl ProvidesRegistryState for Overlay {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
+
+    registry_handlers!(OutputState, SeatState);
+}
+
+delegate_compositor!(Overlay);
+delegate_output!(Overlay);
+delegate_layer!(Overlay);
+delegate_seat!(Overlay);
+delegate_pointer!(Overlay);
+delegate_shm!(Overlay);
+delegate_registry!(Overlay);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::BridgeState;
+    use crate::stream::Stream;
+
+    fn a_stream_with_words() -> Stream {
+        let mut stream = Stream::new();
+        stream.absorb(&vikram_link::wire::WireEvent::from(
+            &vikram_runtime::types::RuntimeEvent::StreamDelta {
+                session: vikram_contracts::SessionId::new("ses_1"),
+                turn: vikram_contracts::TurnId::new("turn_1"),
+                text: "a live answer".into(),
+            },
+        ));
+        stream
+    }
+
+    fn delta(text: &str) -> vikram_link::wire::WireEvent {
+        vikram_link::wire::WireEvent::from(&vikram_runtime::types::RuntimeEvent::StreamDelta {
+            session: vikram_contracts::SessionId::new("ses_1"),
+            turn: vikram_contracts::TurnId::new("turn_1"),
+            text: text.into(),
+        })
+    }
+
+    fn a_failed_turn() -> vikram_link::wire::WireEvent {
+        vikram_link::wire::WireEvent::from(&vikram_runtime::types::RuntimeEvent::TurnFinished {
+            session: vikram_contracts::SessionId::new("ses_1"),
+            turn: vikram_contracts::TurnId::new("turn_1"),
+            state: vikram_runtime::types::TurnState::Failed,
+        })
+    }
+
+    #[test]
+    fn a_channel_source_carries_an_event_onto_the_face() {
+        // The in-process path end to end, minus the compositor: a bus channel, [`Source::Channel`]'s
+        // one forwarder thread, the same calloop channel `Source::Link` writes to, and the same
+        // handler `link_event` uses.
+        let (out, feed) = channel::channel();
+        let (bus, receiver) = std::sync::mpsc::channel();
+        let forwarder = Bus::spawn(receiver, out);
+        bus.send(delta("a live answer")).expect("the bus is open");
+        bus.send(a_failed_turn()).expect("the bus is open");
+        // Closing both ends before reading is what makes this deterministic: the forwarder drains
+        // what is queued, then sees the disconnect and ends.
+        drop(bus);
+        drop(forwarder);
+
+        // The state the run sets for a channel source: connected, idle, no endpoint to name.
+        let mut link_state = Some(BridgeState::idle());
+        let mut stream = Stream::new();
+        let mut thoughts = Vec::new();
+        loop {
+            match feed.try_recv() {
+                Ok(bridge::LinkEvent::Event(wire)) => {
+                    thoughts.push(absorb_event(&mut link_state, &mut stream, &wire));
+                }
+                Ok(other) => {
+                    panic!("the in-process feed forwards events and nothing else: {other:?}")
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    panic!("the forwarder has ended, so nothing is still in flight")
+                }
+            }
+        }
+        assert_eq!(thoughts.len(), 2, "one event in, one event out");
+        assert_eq!(
+            thoughts,
+            [presence::Reaction::None, presence::Reaction::Dim],
+            "the reaction is the same one a socket event earns"
+        );
+
+        let state = link_state.expect("the feed is still live");
+        assert!(state.connected, "in process is a live feed");
+        assert_eq!(
+            state.mood_at(bridge::now_ms()),
+            Mood::Upset,
+            "a failed turn is the mood the bridge maps it to"
+        );
+        assert!(!state.thinking, "a finished turn is not thinking");
+        assert!(
+            stream.open(bridge::now_ms()),
+            "the bubble has the words the delta carried"
+        );
+    }
+
+    #[test]
+    fn a_dropped_channel_closes_the_feed_with_one_note_and_no_reconnect() {
+        let (out, feed) = channel::channel();
+        let (bus, receiver) = std::sync::mpsc::channel();
+        let forwarder = Bus::spawn(receiver, out);
+        let mut link_state = Some(BridgeState::idle());
+        let mut stream = a_stream_with_words();
+        assert!(
+            stream.open(bridge::now_ms()),
+            "the bubble starts with words"
+        );
+
+        // The bus ends: the runtime stopped, or this process is the last thing holding it.
+        drop(bus);
+        drop(forwarder);
+
+        // The sender is gone, which the event loop reports as `Event::Closed`; reading it twice is
+        // the same fact, and the handler answers only the first.
+        assert!(
+            matches!(
+                feed.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            ),
+            "nothing is left to deliver, so nothing reconnects"
+        );
+
+        let mut notes = 0;
+        for _ in 0..2 {
+            if feed_closed(&mut link_state, &mut stream) {
+                notes += 1;
+            }
+        }
+        assert_eq!(notes, 1, "a closed feed is one note, not one per check");
+        assert_eq!(link_state, None, "no feed may be claimed after it closed");
+        assert!(!stream.open(bridge::now_ms()), "the words go with it");
+
+        // The note names no endpoint: there is none to name on this path.
+        let line = closed_line(true, bridge::DEFAULT_URL);
+        assert!(line.contains("in-process"), "{line}");
+        assert!(!line.contains("ws://"), "{line}");
+        assert!(!line.contains("token"), "{line}");
+        assert_eq!(line.lines().count(), 1, "{line}");
+    }
+
+    #[test]
+    fn a_link_source_still_names_its_endpoint_in_the_note() {
+        // The socket path keeps its own wording, token redacted, so the two sources stay
+        // distinguishable in a log.
+        let line = closed_line(false, "ws://127.0.0.1:7717/events?token=vlink_deadbeef");
+        assert!(line.contains("ws://127.0.0.1:7717/events"), "{line}");
+        assert!(!line.contains("vlink_deadbeef"), "{line}");
+    }
+
+    #[test]
+    fn a_closed_feed_stops_claiming_to_be_live() {
+        let mut state = Some(BridgeState::idle());
+        let mut stream = a_stream_with_words();
+        assert!(stream.open(bridge::now_ms()), "the bubble has words");
+
+        assert!(
+            feed_closed(&mut state, &mut stream),
+            "it was claiming a feed, so this earns one note"
+        );
+        assert_eq!(state, None, "no feed may be claimed after it closed");
+        assert!(!stream.open(bridge::now_ms()), "and the words go with it");
+        assert_eq!(stream.view(bridge::now_ms()), None);
+        assert!(
+            !feed_closed(&mut state, &mut stream),
+            "a second close is the same fact, not a second note"
+        );
+    }
+
+    #[test]
+    fn the_margin_cache_sends_a_request_only_when_the_position_moves() {
+        let mut last = None;
+        assert!(
+            takes_margins(&mut last, (120, 640)),
+            "the first frame states the margins"
+        );
+        assert!(
+            !takes_margins(&mut last, (120, 640)),
+            "a resting panel does not re-send the same margins"
+        );
+        assert_eq!(last, Some((120, 640)));
+        assert!(takes_margins(&mut last, (121, 640)), "one pixel is a move");
+        assert_eq!(last, Some((121, 640)));
+        assert!(takes_margins(&mut last, (121, 639)));
+    }
+}

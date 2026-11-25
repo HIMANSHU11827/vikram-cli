@@ -438,7 +438,10 @@ pub fn max_temp_ms() -> Result<u64, String> {
     }
 }
 
-fn new_secret() -> Result<String, String> {
+/// A fresh secret in the one shape this crate mints: `vlink_` and 32 bytes from the OS CSPRNG, as
+/// lowercase hex. Public so an embedder that serves its own port (`vikram companion`) mints the
+/// same secret a stored token has, instead of inventing a second alphabet.
+pub fn new_secret() -> Result<String, String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes)
         .map_err(|e| format!("the system entropy source is unavailable: {e}"))?;

@@ -1525,6 +1525,12 @@ impl Store {
             params![id.as_str()],
         )?;
         tx.execute("DELETE FROM usage WHERE session = ?1", params![id.as_str()])?;
+        // Workers spawned by this session have nowhere to report back once it is gone; leaving
+        // the rows would offer a resume that can never land.
+        tx.execute(
+            "DELETE FROM workers WHERE session = ?1",
+            params![id.as_str()],
+        )?;
         // FTS5 is best-effort: the table may not exist where the virtual table is unavailable.
         let _ = tx.execute(
             "DELETE FROM session_fts WHERE session = ?1",

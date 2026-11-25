@@ -10,6 +10,7 @@ use std::sync::MutexGuard;
 use std::time::Duration;
 use vikram_contracts::{SessionId, UserId};
 use vikram_link::token::link_dir;
+use vikram_link::wire::{EventKind, WireEvent};
 use vikram_link::{AddRequest, Lifetime, Server, ServerConfig, TokenStore};
 use vikram_runtime::{Config, Runtime, RuntimeHandle};
 
@@ -509,6 +510,57 @@ fn the_event_stream_delivers_one_runtime_event() {
     let row = seen.expect("one SessionCreated must arrive on the stream");
     assert_eq!(row["title"], "from a linked device");
     assert!(row["ts_ms"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn a_client_receives_a_line_it_can_decode_into_a_wire_event() {
+    let h = Harness::start();
+    let read = h.mint("desktop", "read", Lifetime::Permanent);
+    let h = h.serve();
+
+    let stream = TcpStream::connect(h.addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let request = tungstenite::http::Request::builder()
+        .uri(format!("ws://{}/events?token={}", h.addr, read))
+        .header("Host", h.addr.to_string())
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .body(())
+        .unwrap();
+    let (mut socket, _) = tungstenite::client::client(request, stream).expect("upgrade");
+    socket
+        .get_mut()
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    let created = {
+        let _entered = h.tokio.enter();
+        h.handle
+            .create_session(Some("for the desktop".into()))
+            .unwrap()
+    };
+
+    let mut seen: Option<WireEvent> = None;
+    for _ in 0..50 {
+        let message = socket.read().expect("the event stream failed");
+        let text = message.into_text().unwrap().to_string();
+        let wire: WireEvent = serde_json::from_str(&text)
+            .unwrap_or_else(|e| panic!("a client cannot decode `{text}`: {e}"));
+        if let EventKind::SessionCreated(row) = &wire.event
+            && row.session == created
+        {
+            assert_eq!(row.title, "for the desktop");
+            assert_eq!(row.messages, 0, "a new session carries no transcript yet");
+            seen = Some(wire);
+            break;
+        }
+    }
+    let wire = seen.expect("one SessionCreated must arrive decoded, not merely printed");
+    assert!(wire.ts_ms > 0, "the server stamps the line it wrote");
 }
 
 #[test]

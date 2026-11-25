@@ -7,7 +7,9 @@ How VIKRAM resolves its home directory, where state lives, and how to isolate st
 `paths::home()` resolves in this order:
 
 1. `VIKRAM_HOME` environment variable (if set and non-empty).
-2. `$HOME/.vikram` (default).
+2. `$HOME/.vikram`.
+3. `$USERPROFILE/.vikram` (Windows without `HOME`).
+4. `.vikram` under the current directory.
 
 All skill directories, state, and configuration are rooted under this path.
 
@@ -15,41 +17,43 @@ All skill directories, state, and configuration are rooted under this path.
 
 ```
 $VIKRAM_HOME/
-├── skills/              # user skills (native format)
-│   ├── imported/        # imported skills (Scope::Imported)
+├── skills/              # user skills root (native format, Scope::User)
+│   ├── agents/          # AgentsSkills compat (Scope::User)
+│   ├── claude/          # Claude compat (Scope::User)
+│   ├── opencode/        # OpenCode compat (Scope::User)
+│   ├── hermes/          # Hermes compat (Scope::User)
 │   └── .vikram/         # state dir for the user root
-├── agents/              # .agents/skills compat (Scope::User)
-├── claude/              # .claude/skills compat (Scope::User)
-├── opencode/            # .opencode/skills compat (Scope::User)
-├── hermes/              # .hermes/skills compat (Scope::User)
+│       ├── disabled.json    # disabled skill names
+│       ├── trust-policy.json
+│       ├── provenance.json
+│       └── history/<name>/history.json + snapshots/
 ├── bundles/             # bundle definitions
-├── .vikram/             # global state dir
-│   ├── disabled.json    # disabled skill names
-│   ├── trust-policy.json
-│   └── <skill-name>/    # per-skill history
-│       └── manifests.json
-└── (project dirs)       # .vikram/skills/ in any project
+├── main-agents/<slug>/skills   # persona roots (Scope::Persona)
+├── agents/<slug>/skills
+└── bots/<slug>/skills
 ```
 
 ## Project skill directories
 
-`paths::project_skill_dirs(&Path)` returns directories under a project root:
+`paths::project_skill_dirs(&Path)` returns directories under a workspace:
 
-- `<project>/.vikram/skills/` (native)
-- `<project>/.agents/skills/` (compat)
-- `<project>/.claude/skills/` (compat)
-- `<project>/.opencode/skills/` (compat)
-- `<project>/.hermes/skills/` (compat)
+- `<workspace>/.vikram/skills/` (native)
+- `<workspace>/skills/` (native)
+- `<workspace>/.agents/skills/` (compat)
+- `<workspace>/.claude/skills/` (compat)
+- `<workspace>/.opencode/skills/` (compat)
+- `<workspace>/.hermes/skills/` (compat)
 
 Each is scanned with `Scope::Project`.
 
 ## State directory
 
-`paths::state_dir()` returns `<root>/.vikram/` for a given skill root. State includes:
+`paths::state_dir()` returns `<user skills root>/.vikram/` — `$VIKRAM_HOME/skills/.vikram/`. State includes:
 
 - `disabled.json` — set of disabled skill names
 - `trust-policy.json` — trust configuration
-- `<skill-name>/manifests.json` — per-skill history
+- `provenance.json` — recorded install provenance
+- `history/<skill-name>/history.json` and `history/<skill-name>/snapshots/` — per-skill history
 
 ## Environment variables
 

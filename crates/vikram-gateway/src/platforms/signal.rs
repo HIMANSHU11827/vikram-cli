@@ -757,6 +757,9 @@ fn parse_entry(entry: &Value) -> Option<MessageEvent> {
     source.user_id = Some(sender.clone());
     source.user_name = source_name.or_else(|| Some(sender.clone()));
     source.user_id_alt = id_field(envelope, "sourceUuid");
+    // signal-cli's per-sender device number (1 primary, ≥2 linked): the platform's
+    // own multi-device discriminator, recorded for attribution when the envelope has it.
+    source.device_id = id_field(envelope, "sourceDevice");
     source.chat_id_alt = group_id;
     source.message_id = timestamp.map(|timestamp| timestamp.to_string());
 
@@ -1080,6 +1083,16 @@ mod tests {
                 "dataMessage": data,
             }
         })
+    }
+
+    /// [`envelope`] plus signal-cli's per-sender device number (1 primary, ≥2 linked).
+    fn envelope_with_device(timestamp: i64, message: &str, device: i64) -> Value {
+        let mut envelope = envelope(
+            timestamp,
+            json!({ "message": message, "timestamp": timestamp }),
+        );
+        envelope["envelope"]["sourceDevice"] = json!(device);
+        envelope
     }
 
     #[tokio::test]
@@ -1904,6 +1917,29 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].text, "the only real message");
         assert_eq!(events[0].message_id.as_deref(), Some("4"));
+    }
+
+    #[tokio::test]
+    async fn the_envelope_device_number_becomes_the_device_attribution() {
+        // Two messages from the same linked device repeat the attribution exactly;
+        // an envelope that names no device stays honestly unattributed.
+        let mock = MockTransport::new(vec![json_response(
+            200,
+            json!([
+                envelope_with_device(1_700_000_000_123, "from the linked device", 2),
+                envelope_with_device(1_700_000_000_456, "still the linked device", 2),
+                envelope(
+                    1_700_000_000_789,
+                    json!({ "message": "no device named", "timestamp": 1_700_000_000_789i64 }),
+                ),
+            ]),
+        )]);
+        let events = polled(adapter(&mock).poll_once(5).await);
+
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].source.device_id.as_deref(), Some("2"));
+        assert_eq!(events[1].source.device_id.as_deref(), Some("2"));
+        assert_eq!(events[2].source.device_id, None);
     }
 
     #[tokio::test]

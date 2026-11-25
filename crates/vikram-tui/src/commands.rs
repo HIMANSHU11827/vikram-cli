@@ -181,7 +181,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "settings",
         aliases: &["prefs", "preferences"],
-        description: "Interface preferences that apply now",
+        description: "Turn features on and off, and change the values behind them",
         outcome: Outcome::Picker(PickerKind::Setting),
     },
     Command {
@@ -284,6 +284,12 @@ pub const COMMANDS: &[Command] = &[
         name: "voice",
         aliases: &["dictate", "mic"],
         description: "Talk hands-free: speak, hear the answer (Ctrl+G dictates once)",
+        outcome: Outcome::Action,
+    },
+    Command {
+        name: "companion",
+        aliases: &["sphere"],
+        description: "Desktop companion: on, off, docked or beside the pointer",
         outcome: Outcome::Action,
     },
 ];
@@ -410,6 +416,13 @@ mod tests {
     fn a_command_that_was_never_declared_is_not_offered_anywhere() {
         assert!(find("nonsense").is_none());
         assert!(starting_with("nonsense").is_empty());
+    }
+
+    #[test]
+    fn the_desktop_companion_is_reachable_by_name_and_by_its_other_word() {
+        let companion = find("companion").expect("/companion is in the table");
+        assert_eq!(companion.outcome, Outcome::Action);
+        assert_eq!(find("/sphere").map(|c| c.name), Some("companion"));
     }
 
     #[test]

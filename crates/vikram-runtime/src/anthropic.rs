@@ -228,6 +228,15 @@ impl Provider for AnthropicProvider {
                         utf8_tail.clear();
                     }
                 }
+                if buffer.len() > crate::openai::MAX_SSE_LINE_BYTES {
+                    let _ = tx
+                        .send(Err(VikramError::ProviderTransient(format!(
+                            "stream line exceeded {} bytes without a newline",
+                            crate::openai::MAX_SSE_LINE_BYTES
+                        ))))
+                        .await;
+                    return;
+                }
                 while let Some(index) = buffer.find('\n') {
                     let line = buffer[..index].trim_end_matches('\r').to_owned();
                     buffer.drain(..=index);

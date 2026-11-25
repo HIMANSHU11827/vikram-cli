@@ -61,7 +61,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // While a tool waits for yes/no, the question is docked in rows reserved below the transcript.
     // Without the reservation the panel clears the rows it is asking about, which is exactly what
     // the operator needs to read.
-    let approvals_open = matches!(app.overlay, Some(Overlay::Approvals));
+    let approvals_open = matches!(app.overlay, Some(Overlay::Approvals { .. }));
 
     // The plan strip is one row the transcript lends, directly above the composer: what the agent
     // intends belongs beside the input, not buried in the scrollback. A session with no plan keeps
@@ -283,6 +283,7 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
 
     let mut lines: Vec<Line> = Vec::new();
     let mut cursor_row: u16 = 0;
+    let mut hscroll = 0usize;
 
     if editor.is_empty() {
         let hint = if theme.ascii {
@@ -315,6 +316,11 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         lines.push(Line::from(spans));
     } else {
         let (row, _col) = editor.cursor();
+        let cursor_x = editor.cursor_x();
+        // Every rendered row carries a two-cell prefix (the prompt glyph or two spaces), so the
+        // cursor's cell is prefix + display width before it. When that passes the right edge the
+        // whole band pans left — without this a long line loses the cursor entirely.
+        hscroll = (prompt_width as usize + cursor_x + 1).saturating_sub(area.width as usize);
         let top = row.saturating_sub(visible_rows.saturating_sub(1));
         let end = (top + visible_rows).min(editor.line_count());
         for index in top..end {
@@ -359,19 +365,19 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         }
     }
 
-    frame.render_widget(Paragraph::new(lines), area);
+    frame.render_widget(
+        Paragraph::new(lines).scroll((0, u16::try_from(hscroll).unwrap_or(u16::MAX))),
+        area,
+    );
 
     let y = area
         .y
         .saturating_add(cursor_row)
         .min(area.y + area.height.saturating_sub(1));
     if focused && !editor.is_empty() {
-        let (_, col) = editor.cursor();
-        let x = area
-            .x
-            .saturating_add(prompt_width)
-            .saturating_add(col as u16)
-            .min(area.x + area.width.saturating_sub(1));
+        let x = (area.x as usize + prompt_width as usize + editor.cursor_x())
+            .saturating_sub(hscroll)
+            .min(area.x as usize + area.width as usize - 1) as u16;
         frame.set_cursor_position((x, y));
     } else if focused {
         frame.set_cursor_position((area.x + prompt_width, y));
@@ -540,7 +546,7 @@ mod tests {
             amendment: None,
             preview: None,
         });
-        app.overlay = Some(Overlay::Approvals);
+        app.overlay = Some(Overlay::Approvals { scroll: 0 });
 
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
         terminal.draw(|frame| draw(frame, &mut app)).expect("draw");

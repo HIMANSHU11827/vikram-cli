@@ -96,6 +96,64 @@ pub struct Config {
     /// evolution store on a timer — cycles and benchmarks stay operator-run.
     #[serde(default)]
     pub evolution: EvolutionConfig,
+    /// Where the desktop companion was last put: `off`, `docked` or `cursor`. The overlay itself
+    /// is a process, not a setting, so this records the operator's choice and never asserts that
+    /// a sphere is on screen — the interface asks the process, not the file.
+    #[serde(default)]
+    pub companion: CompanionMode,
+}
+
+/// The desktop companion's placement, as the operator last chose it in `/settings`.
+///
+/// `off` is the default and the only value that means "not running". Kept as an enum so a typo
+/// in the file is a parse error the operator hears about rather than a mode nothing honours.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompanionMode {
+    /// No overlay.
+    #[default]
+    Off,
+    /// Pinned to the corner of the output.
+    Docked,
+    /// Beside the pointer.
+    Cursor,
+}
+
+impl CompanionMode {
+    /// The three words the file accepts, in the order a cycle visits them.
+    pub const NAMES: &'static str = "off, docked, cursor";
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Docked => "docked",
+            Self::Cursor => "cursor",
+        }
+    }
+
+    /// Parse one of [`Self::NAMES`], ignoring surrounding whitespace and case.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "docked" => Some(Self::Docked),
+            "cursor" => Some(Self::Cursor),
+            _ => None,
+        }
+    }
+
+    /// The placement one press of Enter lands on: off -> docked -> cursor -> off.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Docked,
+            Self::Docked => Self::Cursor,
+            Self::Cursor => Self::Off,
+        }
+    }
+
+    /// Whether this placement means "a sphere belongs on screen".
+    pub fn is_on(self) -> bool {
+        !matches!(self, Self::Off)
+    }
 }
 
 /// Restrictions on mode *availability*, as distinct from the mode itself. `mode` says what this
@@ -459,6 +517,17 @@ pub struct EvolutionConfig {
     /// `self_evaluation.run_benchmark` `vikram evolution benchmark <id>` runs. Results land
     /// in the store as evaluations; benchmarks the engine did not load at boot are skipped.
     pub auto_benchmark: bool,
+    /// Endpoint the self-check's reachability probe asks instead of the default gateway:
+    /// `host` (an IP address, so the probe can never hang on name resolution), `port` and
+    /// `timeout_ms`. `None` — the default — keeps the gateway probe and reports no network
+    /// activity. A loss and its recovery are each reported once, on the tick they are seen.
+    pub endpoint_probe: Option<vikram_evolution::mapek::EndpointProbeConfig>,
+    /// Absolute paths the self-check's integrity probe hashes with `sha256sum` every pass:
+    /// a watched file whose hash changed, one that became readable, and one that stopped
+    /// being readable are each reported once, on the pass they are seen. `None` or an empty
+    /// list — the default — runs no integrity watch at all. A path the probe cannot read is
+    /// reported as unreadable, never claimed clean.
+    pub integrity_watch: Option<Vec<String>>,
 }
 
 impl Default for EvolutionConfig {
@@ -467,6 +536,8 @@ impl Default for EvolutionConfig {
             auto_cycle: false,
             cycle_interval_hours: 24,
             auto_benchmark: false,
+            endpoint_probe: None,
+            integrity_watch: None,
         }
     }
 }
@@ -518,6 +589,7 @@ impl Default for Config {
             tool_permissions: std::collections::HashMap::new(),
             skill_proposal_gate: true,
             evolution: EvolutionConfig::default(),
+            companion: CompanionMode::Off,
         }
     }
 }

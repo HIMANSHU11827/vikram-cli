@@ -13,8 +13,8 @@ state directory.
 ```json
 {
   "project_trusted": false,
-  "trusted_sources": ["/home/user/.agents/skills"],
-  "deny": ["project:claude", "/tmp/untrusted", "suspicious-skill"]
+  "trusted_sources": ["/home/user/imports"],
+  "deny": ["/tmp/untrusted", "suspicious-skill"]
 }
 ```
 
@@ -22,13 +22,12 @@ state directory.
 | - | - | - | - |
 | `project_trusted` | bool | `false` | Whether project-scoped skills are auto-trusted |
 | `trusted_sources` | array of strings | `[]` | Canonicalized directory prefixes whose Imported skills get `Verified` |
-| `deny` | array of strings | `[]` | Deny rules (source id, path, or name) |
+| `deny` | array of strings | `[]` | Deny rules (name or path) |
 
 ## Deny rule matching order
 
-1. **Source id** — `<scope>:<compat>` lowercased, e.g. `project:claude`, `user:native`.
-2. **Canonicalized absolute path** — the skill's directory path.
-3. **Bare skill name** — matches any skill with that name.
+An entry matches when it is the skill directory name, the exact absolute directory path, a path
+prefix of it, or a trailing `/<entry>` segment. There is no source-id form.
 
 First match wins. A deny entry that matches nothing is not an error.
 
@@ -39,9 +38,10 @@ atomic write (temp file + rename).
 
 ## Permission requests
 
-`TrustPolicy::permission_request(name, perm)` returns a `PermissionRequest` with the skill's trust level and
-whether the permission is granted. Declared permissions in `SKILL.md` are requests evaluated against this policy —
-never automatic grants.
+`TrustPolicy::permission_request(name, perm)` builds a `PermissionRequest` verbatim from the
+declared `action:resource` string, always originating at `Trust::External` — content a skill declares
+can never be the thing that authorises it. The policy layer decides; an unknown verb is refused
+(`SkillError::Unsupported`) rather than treated as harmless.
 
 ## Operator controls
 

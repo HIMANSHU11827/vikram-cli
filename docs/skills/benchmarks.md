@@ -27,7 +27,8 @@ using `criterion` (already a common choice in Rust workspaces) once the core fun
 
 ## Scaling notes
 
-- Discovery uses `MAX_CONCURRENT_ROOT_SCANS = 8` and `MAX_CONCURRENT_SKILL_LOADS = 64` for parallelism.
+- Discovery is a single sequenced walk bounded by `max_depth` (default 3) with name-based excludes;
+  there is no thread pool.
 - Catalog listing is O(n) in the number of skills, with O(n log n) sorting.
 - Budget truncation stops early when the byte budget is exhausted.
 - State files (disabled.json, trust-policy.json) are loaded once per `Catalog::discover` call, not per skill.

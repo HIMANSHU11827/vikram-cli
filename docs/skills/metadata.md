@@ -7,7 +7,7 @@ The open Agent Skills standard defines `metadata` as a string→string map. VIKR
 
 | Field | Type | Default | Description |
 | - | - | - | - |
-| `activation` | string or list | `auto` | How the skill is activated: `auto`, `manual`, `suggested`. |
+| `activation` | string or list | `suggested` | How the skill is activated: `auto`, `manual`, `suggested`. Unknown values warn and fall back to `suggested`. |
 | `tags` | list of strings | `[]` | Free-form tags for search and filtering. |
 | `categories` | list of strings | `[]` | Categorization for the TUI browser. |
 | `min_vikram` | string | none | Minimum VIKRAM version required. Warns (does not block) if newer. |

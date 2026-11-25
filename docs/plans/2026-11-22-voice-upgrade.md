@@ -1,8 +1,18 @@
 # Voice upgrade roadmap — from "it works" to "it feels human"
 
+> **Status 2026-11-24:** historical roadmap (2026-11-22, HEAD `f8876e6`). Since
+> this was written, the `stt_enabled` / `tts_enabled` switches landed with honest
+> refusals (`voice.rs` config, `VoiceError::SttDisabled`, tests
+> `a_disabled_stt_refuses_transcription_with_an_honest_note`,
+> `a_disabled_tts_speaks_nothing_and_says_why`), the reply cancel token is in
+> `terminal.rs`, and `voice config show|path|set` exists. Still open, exactly as
+> this file says: barge-in (the mic stays closed while speaking), wake word,
+> streaming ASR partials, and ducking/resume on playback. Line numbers are from the
+> 2026-11-22 tree and have moved.
+
 Status: 2026-11-22, worker V0, read-only review. HEAD `f8876e6`.
 Scope: everything missing from Vikram's voice path, small and large, ranked into waves.
-Subordinate to `docs/voice-plan.md` (stage choices) and `docs/jarvis-class.md` (why voice-first).
+Subordinate to `docs/voice-plan.md` (stage choices) and `docs/companion-class.md` (why voice-first).
 
 **Tree caveat.** The working tree was being edited by parallel workers while this was written.
 `crates/vikram-cli/src/voice.rs` grew 365 → 931 lines at 19:20 (uncommitted: `voice config
@@ -63,7 +73,7 @@ Cost: **S** ≤ 1 day · **M** 2-4 days · **L** > 1 week.
 
 ### 2.1 The table
 
-| ID | Feature | What it is | Why a JARVIS-class assistant needs it | Cost | Risk | Concrete technique / crate |
+| ID | Feature | What it is | Why a companion-class assistant needs it | Cost | Risk | Concrete technique / crate |
 |---|---|---|---|---|---|---|
 | V1 | Early stop on silence | Capture loop consults the gate while recording and returns at endpoint, not at the cap | Removes the 8 s wait; nothing else matters until this is fixed | S | Cutting people off if the endpoint is naive — pair with V2 | Move the frame loop into `capture.rs`; feed `vad::detect_speech` incrementally; keep a 250 ms pre-roll |
 | V2 | Adaptive endpointing | Silence window varies with utterance length, rate, and trailing filler | Fixed 200 ms hangover cuts mid-thought speech (`lib.rs:118`) | M | Too-long windows feel laggy; needs tuning data | New `endpoint.rs`: trailing-silence run + voiced-fraction + median inter-word gap. Values in §4.2 |

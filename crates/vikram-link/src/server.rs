@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tungstenite::protocol::{Role, WebSocket, WebSocketConfig};
@@ -87,6 +88,41 @@ pub struct Server {
     tls: Option<Arc<rustls::ServerConfig>>,
 }
 
+/// Stops a server that was started with [`Server::serve_until`] from another thread.
+///
+/// `vikram link serve` never needs it — that process serves until it is killed. An embedder does:
+/// the accept loop blocks the thread it is on, so the way out is a flag the loop reads, and one
+/// connection to the port to wake an `accept` that is already waiting. That is the whole trick, and
+/// it is here rather than in the embedder so the loop and its wake-up cannot drift apart.
+#[derive(Clone, Debug)]
+pub struct Shutdown {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+}
+
+impl Shutdown {
+    fn new(addr: SocketAddr) -> Shutdown {
+        Shutdown {
+            addr,
+            stop: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Whether the accept loop has been told to stop.
+    pub fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    /// Ask the accept loop to stop, and wake it if it is waiting on `accept`. Idempotent.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Nothing is read from this connection: it exists only to make `accept` return so the loop
+        // can see the flag. A failed dial means the listener is already gone, which is the same
+        // outcome.
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(500));
+    }
+}
+
 impl Server {
     /// Bind and validate. Nothing is served until [`Server::serve`] is called, so a test can bind
     /// port 0 and learn the port before a client connects.
@@ -135,10 +171,32 @@ impl Server {
         if self.tls.is_some() { "https" } else { "http" }
     }
 
+    /// A handle that stops a [`Server::serve_until`] running on another thread.
+    pub fn shutdown(&self) -> Shutdown {
+        Shutdown::new(self.addr)
+    }
+
     /// Serve until the process stops. Each connection is a thread; a slow client cannot hold up
     /// the accept loop. The runtime's handle is passed in because a turn is started with
     /// `tokio::spawn`, and these threads are not inside that runtime.
     pub fn serve(self, handle: RuntimeHandle, tokio: tokio::runtime::Handle) -> Result<(), String> {
+        // Nothing holds this handle, so the flag it would set is never set: the loop is the same
+        // one `serve` always was.
+        let shutdown = self.shutdown();
+        self.serve_until(handle, tokio, shutdown)
+    }
+
+    /// Serve until `shutdown` is stopped.
+    ///
+    /// This is the entry an embedder wants: `vikram companion` runs the overlay's blocking loop on
+    /// its main thread and this server on another, and it has to prove the thread is gone before
+    /// the process is.
+    pub fn serve_until(
+        self,
+        handle: RuntimeHandle,
+        tokio: tokio::runtime::Handle,
+        shutdown: Shutdown,
+    ) -> Result<(), String> {
         let shared = Arc::new(Shared {
             handle,
             tokio,
@@ -147,9 +205,17 @@ impl Server {
             bootstrap: self.bootstrap,
             tls: self.tls,
         });
-        for incoming in self.listener.incoming() {
-            match incoming {
-                Ok(stream) => {
+        loop {
+            if shutdown.is_stopped() {
+                break;
+            }
+            match self.listener.accept() {
+                Ok((stream, _peer)) => {
+                    // A stop that arrived while `accept` was waiting arrives here as one last
+                    // connection; drop it instead of serving a client on the way out.
+                    if shutdown.is_stopped() {
+                        break;
+                    }
                     let shared = Arc::clone(&shared);
                     std::thread::spawn(move || {
                         if let Err(err) = connection(stream, shared) {
@@ -835,7 +901,7 @@ fn events(mut conn: Conn, request: &Request, shared: &Shared) -> Result<(), Stri
                 }
                 Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
                 Err(tokio::sync::broadcast::error::TryRecvError::Lagged(missed)) => {
-                    let payload = json!({"type": "lagged", "missed": missed}).to_string();
+                    let payload = wire::lagged(missed).to_string();
                     if socket
                         .send(tungstenite::Message::Text(payload.into()))
                         .is_err()

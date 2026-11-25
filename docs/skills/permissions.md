@@ -8,36 +8,32 @@ skill lives, not by what it says.
 | Level | Meaning |
 | - | - |
 | `Builtin` | Shipped with VIKRAM. Highest trust. |
-| `ProjectTrusted` | Project root skill, project marked trusted. |
-| `UserTrusted` | User root skill. |
 | `Verified` | Imported skill under a trusted source prefix. |
-| `Community` | Default for project skills without project_trusted, imported skills, external. |
+| `UserTrusted` | User (or persona) skill in the native layout under `<VIKRAM_HOME>/skills`. |
+| `ProjectTrusted` | Native project root skill, project marked trusted. |
+| `Community` | Default for non-native layouts, untrusted project skills, untrusted imports, external. |
 | `Untrusted` | Matches a deny rule. |
 
 ## How `level_for` decides (R3)
 
-Ordered steps, first match wins:
+Ordered: deny first, then the scope/compat match, first match wins:
 
-1. `Scope::Builtin` → `Builtin`.
-2. Deny rule matches → `Untrusted`.
-3. `Scope::User` → `UserTrusted`.
-4. `Scope::Project` + `project_trusted` → `ProjectTrusted`.
-5. `Scope::Project` → `Community`.
-6. `Scope::Imported` under a `trusted_sources` canonicalized prefix → `Verified`.
-7. `Scope::Imported` → `Community`.
-8. `Scope::External` → `Community`.
+1. Deny rule matches (name, absolute path, path prefix) → `Untrusted`.
+2. `Scope::Builtin` → `Builtin`.
+3. `Scope::Persona` — `Native` → `UserTrusted`, else `Community`.
+4. `Scope::User` — `Native` → `UserTrusted`, else `Community`.
+5. `Scope::Project` — `Native` **and** `project_trusted` → `ProjectTrusted`, else `Community`.
+6. `Scope::Imported` under a `trusted_sources` canonicalized prefix → `Verified`, else `Community`.
+7. `Scope::External` → `Community`.
 
-`compat` (claude/codex/etc.) is deliberately excluded: format is not a trust signal, location is.
+`compat` matters only through that rule: a Claude/OpenCode/Hermes layout under the user root is
+`Community`, not `UserTrusted`; format is not itself a trust signal, layout plus location is.
 
 ## Deny rules
 
-`TrustPolicy` holds a deny list. Each entry matches in order:
-
-1. Exact source id (`<scope>:<compat>` lowercased, e.g. `project:claude`).
-2. Canonicalized absolute directory path.
-3. Bare skill name.
-
-First match wins. A deny entry that matches nothing is not an error.
+`TrustPolicy` holds a `deny` list. An entry matches when it is the skill directory name, the exact
+absolute directory path, a path prefix of it, or a trailing `/<entry>` segment. First match wins; a
+deny entry that matches nothing is not an error.
 
 ## Permission requests
 

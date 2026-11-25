@@ -1,10 +1,29 @@
 # Vikram: from tool to assistant — the learning upgrade
 
-Status: draft v1, 2026-11-22. Owner: operator. Supersedes the learning sections of `docs/plans/2026-11-22-jarvis-upgrade-plan.md` once reconciled against the code audit.
+> **Status 2026-11-24:** historical plan (draft v1, 2026-11-22). Its §2 "Current
+> reality" table is a snapshot and four rows have since changed; each is corrected
+> here rather than rewritten in the table:
+> **Operator model** — durable now: dialectic insights persist to the memory store
+> (`dialectic.rs` `persist_to`/`persist_to_scope`, `InsightKind::Tone` included,
+> with staleness decay), not a per-turn heuristic only.
+> **Presence session / liveness** — built: `vikram-daemon/src/presence.rs`
+> (`Awake`/`Dozing`/`Asleep`, `starts_work`, `speaks(priority)`), with `/presence`
+> (alias `/liveness`), `/sleep`, `/doze`, `/wake` in the TUI.
+> **Delegation / routing** — built: `orchestrator.rs` spawn/scope/trust, plus
+> measured model routing (`vikram-evolution/src/routing.rs` `score_models` /
+> `best_model`), wired into `build_completion_request`.
+> **Semantic verification** — built: a turn's final reply is checked against the
+> paths its mutating tools actually touched (`turn.rs`, tests
+> `a_claim_about_a_file_the_diff_does_not_touch_is_flagged` and
+> `a_claim_the_diff_supports_is_not_flagged`).
+> The rest of the table was not re-verified. Current work order:
+> `docs/plans/2026-11-23-companion-build-plan.md`.
 
-## 1. What "JARVIS-like" means here, operationally
+Status: draft v1, 2026-11-22. Owner: operator. Supersedes the learning sections of `docs/plans/2026-11-22-companion-upgrade-plan.md` once reconciled against the code audit.
 
-Films sell a feeling, so the feeling has to be broken into behaviours that can be tested. An assistant is JARVIS-like when, without being asked each time, it:
+## 1. What "companion-like" means here, operationally
+
+Films sell a feeling, so the feeling has to be broken into behaviours that can be tested. An assistant is companion-like when, without being asked each time, it:
 
 1. **Knows the operator.** Remembers stack, conventions, tone, working hours, what they hate, and stops repeating introductions. Greets the same person the same way twice.
 2. **Learns from being wrong.** After a correction ("no, not like that"), the correction changes future behaviour in the same project within the same session, not "next model release".
@@ -30,23 +49,23 @@ Everything below is machinery for those seven. Adjectives are not acceptance cri
 | MAPE-K mutating cycle | "never scheduled" in one doc, "opt-in" in another | **opt-in via `evolution.auto_cycle`** → `maybe_run_evolution_cycle` | `config.rs:444-452`, `runtime.rs:2291-2297` |
 | `self_*` engines (8) | "real" | **process-local `Vec`s** — state dies with the daemon | `evolution-architecture.md:249-254` |
 | Operator model | "dialectic supplement" | **heuristic, derived per turn from turn text, no durable store** | `evolution-architecture.md:128-134` |
-| Relationship model | "missing" per `jarvis-class.md:188` | **built**: `relations`, `relation_facts`, `projects` tables + injected via `known_relations` | `vikram-store/src/lib.rs:4612,4624,4640`; `runtime.rs:1425-1443`; test `runtime.rs:8365` |
+| Relationship model | "missing" per `companion-class.md:188` | **built**: `relations`, `relation_facts`, `projects` tables + injected via `known_relations` | `vikram-store/src/lib.rs:4612,4624,4640`; `runtime.rs:1425-1443`; test `runtime.rs:8365` |
 | Personality consistency | yes | **built and measurable**: `vikram bench personality`, deterministic scoring | `crates/vikram-bench/src/personality.rs`, `:471` |
 | Proactive triggers | yes | **substrate built**: `FileChanged` / `JobSettled` / `Postbox` / `Notify` + `QuietHours` | `daemon.rs:36`, `:559-960` |
 | Delegation / routing | "not built" per `CONTINUE.md:30-31` | **built**: `spawn_worker`, role routing, scope confinement, monotonic trust | `runtime/orchestrator.rs` + 7 tests (`:877`…`:1519`) |
-| Presence session | design only | **absent** — zero `presence` hits in runtime/store | `always-on.md:39-48` vs code |
-| Liveness (`awake`/`dozing`/`asleep`, `/sleep`, `/wake`) | design only | **absent** | `always-on.md:50-61` |
-| Semantic verification (diff vs claim) | P0 | **absent** — `verify` reports git changes, judges no intent | `CONTINUE.md:25-27` |
-| Policy canary + rollback scored on a held-out set | implied | **absent** | no `policy_trials`-equivalent; promotion is operator-gated only (`jarvis-class.md:183`) |
+| Presence session | design only | **absent** — zero `presence` hits in runtime/store *(since built: `vikram-daemon/src/presence.rs`)* | `always-on.md:39-48` vs code |
+| Liveness (`awake`/`dozing`/`asleep`, `/sleep`, `/wake`) | design only | **absent** *(since built: `presence.rs`, TUI `/presence`/`/sleep`/`/doze`/`/wake`)* | `always-on.md:50-61` |
+| Semantic verification (diff vs claim) | P0 | **absent** — `verify` reports git changes, judges no intent *(since built: the claim-vs-diff check in `turn.rs`)* | `CONTINUE.md:25-27` |
+| Policy canary + rollback scored on a held-out set | implied | **absent** | no `policy_trials`-equivalent; promotion is operator-gated only (`companion-class.md:183`) |
 
 ### 2a. The docs contradict the code in both directions
 
 This matters because it is the reason the work keeps getting re-planned instead of finished. Verified contradictions:
 
 1. `evolution-architecture.md:256-259` says the MAPE-K cycle is **never scheduled**; `config.rs:444` + `runtime.rs:2291` show it is opt-in scheduled.
-2. `jarvis-class.md:188` says the relationship model is **missing**; the tables and injection exist.
+2. `companion-class.md:188` says the relationship model is **missing**; the tables and injection exist.
 3. `CONTINUE.md:30-31` says delegation routing is **not built**; `orchestrator.rs` ships it with tests.
-4. `CONTINUE.md:60-61` and `jarvis-class.md:184` say `cpal`/`whisper` are **not dependencies**; `vikram-voice/Cargo.toml` has `cpal 0.18` + `wavo 0.6`.
+4. `CONTINUE.md:60-61` and `companion-class.md:184` say `cpal`/`whisper` are **not dependencies**; `vikram-voice/Cargo.toml` has `cpal 0.18` + `wavo 0.6`.
 5. Three different "current HEAD" values across `CONTINUE.md:3`, `design.md:33`, and the actual tree (`189e4d7`).
 6. Four incompatible memory-scope vocabularies: `memory.md:4`, `evolution.md:13`, `always-on.md:33`, `MEMORY_INTEGRATION.md:37`.
 7. "Semantic verification" means three different things across `CONTINUE.md:25`, `design.md:62`, `plan.md:100`.
@@ -322,6 +341,6 @@ unreachable, or contradicted by the code before that day.
 | A skill that could never load is refused | `vikram_skills::lint` from `Manager::validate` and `skill_gate` | `a_skill_body_too_long_to_ever_load_is_refused_before_it_is_written` |
 
 Still open, in value order: semantic verification of the assistant's claims against the diff (the
-diff-vs-declared-change half already exists in `tools/verify.rs`), presence and liveness (JARVIS
+diff-vs-declared-change half already exists in `tools/verify.rs`), presence and liveness (Companion
 Phase A/B), `entities.profile_id` which is still declared and unread, and the dead scaffolding in
 `SkillEvolution`/`OptimizationEngine` that duplicates `vikram_skills::Manager`.

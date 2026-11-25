@@ -6,6 +6,7 @@
 mod archive;
 mod bench;
 mod chat;
+mod companion;
 mod dist;
 mod doctor;
 mod evolution;
@@ -18,11 +19,13 @@ mod modules;
 mod plugins;
 mod presets;
 mod registry;
+mod settings;
 mod skills;
 mod terminal;
 mod tools;
 mod transforms;
 mod voice;
+mod workers;
 
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
@@ -217,6 +220,11 @@ enum Command {
         #[command(subcommand)]
         action: MemoryAction,
     },
+    /// Inspect the delegated workers, including the ones a crash left behind.
+    Workers {
+        #[command(subcommand)]
+        action: WorkersAction,
+    },
     /// Run and supervise the background daemon.
     Daemon {
         #[command(subcommand)]
@@ -247,6 +255,14 @@ enum Command {
         #[command(subcommand)]
         action: link::LinkAction,
     },
+    /// Show the companion as a desktop presence, wired to this runtime's live feed.
+    ///
+    /// The overlay is a wlr-layer-shell surface, so this needs a compositor that offers
+    /// zwlr_layer_shell_v1 (Hyprland and every other wlroots compositor do). With no `--connect`,
+    /// the overlay is fed from this process's own event bus through a channel: no loopback port, no
+    /// token and no URL, and no `vikram link serve` in another terminal. `--with-tui` runs the
+    /// terminal beside the sphere on one runtime, so both surfaces show the same turn.
+    Companion(companion::CompanionArgs),
     /// Run benchmark suites (deterministic, offline).
     Bench {
         #[command(subcommand)]
@@ -429,6 +445,21 @@ enum MemoryAction {
     Count,
     /// The MEMORY.md and USER.md block exactly as it is injected into every prompt.
     Snapshot,
+}
+
+#[derive(Debug, Subcommand)]
+enum WorkersAction {
+    /// Every delegated worker on record, oldest first.
+    List {
+        /// Only workers in this state (`running`, `partial`, `done`, `degraded`).
+        #[arg(long)]
+        status: Option<String>,
+    },
+    /// One worker: its brief, its artifact, and any note waiting for it.
+    Show {
+        /// Worker id, as `vikram workers list` prints it.
+        id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -825,7 +856,7 @@ enum ConfigAction {
     /// context.auto_compact, context.trigger_percent, context.keep_recent,
     /// context.auto_compact_limit, context.safety_margin_percent,
     /// context.tool_output_ceiling, context.memory_retrieval, context.memory_budget_tokens,
-    /// context.delegation_budget_tokens, context.hive_budget_tokens.
+    /// context.delegation_budget_tokens, context.hive_budget_tokens, companion.
     Set { key: String, value: String },
     /// Print the configuration file path.
     Path,
@@ -888,6 +919,9 @@ fn main() -> std::process::ExitCode {
     vikram_daemon::tools::install();
     let cli = Cli::parse();
     let is_doctor = matches!(cli.command, Some(Command::Doctor));
+    // `--mode` on the companion is the sphere's placement, not the approval posture: the
+    // subcommand declares the flag itself and checks it in `companion::placement`.
+    let is_companion = matches!(cli.command, Some(Command::Companion(_)));
     let mut config = match Config::load() {
         Ok(config) => config,
         Err(err) => {
@@ -912,7 +946,9 @@ fn main() -> std::process::ExitCode {
     if let Some(workspace) = cli.workspace {
         config.workspace_root = Some(workspace);
     }
-    if let Some(name) = cli.mode {
+    // The posture is not read for the companion: its `--mode` is the sphere's placement.
+    let posture = if is_companion { None } else { cli.mode };
+    if let Some(name) = posture {
         let requested = match vikram_contracts::PermissionMode::parse(&name) {
             Some(mode) => mode,
             None => {
@@ -928,8 +964,8 @@ fn main() -> std::process::ExitCode {
                 return std::process::ExitCode::FAILURE;
             }
         };
-        // Checked against the layers above this runtime, so `--mode yolo` on a locked machine fails
-        // loudly here instead of quietly starting as something else.
+        // Checked against the layers above this runtime, so `--mode yolo` on a locked machine
+        // fails loudly here instead of quietly starting as something else.
         if let Some((rule, layer)) =
             vikram_runtime::config::ModeAvailability::resolve(&config.security).refusal(requested)
         {
@@ -1046,6 +1082,7 @@ fn main() -> std::process::ExitCode {
         Command::Learning { action } => learning(action),
         Command::Evolution { action } => exit(evolution::run(action)),
         Command::Memory { action } => exit(memory_cmd::run(action, &database_path())),
+        Command::Workers { action } => exit(workers::run(action, &database_path())),
         Command::Tickets { action } => tickets(action),
         Command::Daemon { action } => daemon(action.unwrap_or(DaemonAction::Status)),
         Command::Heartbeat { action } => heartbeat(action.unwrap_or(HeartbeatAction::Status)),
@@ -1056,6 +1093,7 @@ fn main() -> std::process::ExitCode {
             None => run_async(gateway::run(config)),
         },
         Command::Link { action } => exit(link::run(config, action)),
+        Command::Companion(args) => exit(companion::run(config, args)),
         Command::Bench { action } => exit(bench::run(action)),
         Command::Dist { action } => exit(dist::run(action)),
     }
@@ -1762,23 +1800,28 @@ fn entities(action: EntitiesAction) -> std::process::ExitCode {
                         {
                             return Err(format!("profile {pid} not found"));
                         }
-                        // A second entity with the same kind and slug would scaffold into the
-                        // same directory, so the profile's own rows are checked first.
-                        let already = store
-                            .list_entities_owned_by_profile(&pid)
-                            .map_err(|e| e.to_string())?
-                            .iter()
-                            .any(|row| row.kind == ek && row.slug == slug);
-                        if already {
-                            return Err(format!(
-                                "entity `{slug}` ({}) already exists for profile {pid}",
-                                ek.as_str()
-                            ));
-                        }
                         Some(pid)
                     }
                     None => None,
                 };
+                // The scaffold directory is `$VIKRAM_HOME/<kind-folder>/<slug>` for every scope,
+                // so a same kind+slug anywhere — another profile, another owner, global — would
+                // overwrite this entity's context files. Refuse the collision up front.
+                let conflict = store
+                    .list_entities()
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .find(|row| row.kind == ek && row.slug == slug);
+                if let Some(row) = conflict {
+                    let scope = match &row.profile_id {
+                        Some(p) => format!("profile {p}"),
+                        None => "global scope".to_owned(),
+                    };
+                    return Err(format!(
+                        "entity `{slug}` ({}) already exists in {scope}",
+                        ek.as_str()
+                    ));
+                }
                 let now = vikram_runtime::types::now_ms();
                 let row = vikram_store::EntityRow {
                     id: vikram_contracts::EntityId::generate(),
@@ -1972,20 +2015,21 @@ async fn hive(action: HiveAction) -> Result<(), String> {
             policy,
         } => {
             let now = vikram_runtime::types::now_ms();
-            // Default owner: first user, or create an anonymous one.
-            let owner = store
+            // Default owner: first user, or create an anonymous one. A failed create must fail
+            // the command — a hive owned by a UserId that was never written is a ghost owner no
+            // query can resolve.
+            let owner = match store
                 .list_users()
                 .map_err(|e| e.to_string())?
                 .into_iter()
                 .next()
-                .map(|u| u.id)
-                .unwrap_or_else(|| {
-                    store
-                        .create_user("default", now)
-                        .map(|u| u.id)
-                        .map_err(|e| eprintln!("warning: could not create default user: {e}"))
-                        .unwrap_or_else(|_| vikram_contracts::UserId::generate())
-                });
+            {
+                Some(u) => u.id,
+                None => store
+                    .create_user("default", now)
+                    .map(|u| u.id)
+                    .map_err(|e| format!("could not create default user: {e}"))?,
+            };
             let row = vikram_store::HiveRow {
                 id: vikram_contracts::HiveId::generate(),
                 owner_user: owner,
@@ -3039,7 +3083,7 @@ fn pid_alive(_pid: u32) -> bool {
     true
 }
 
-fn config_command(action: ConfigAction, mut config: Config) -> std::process::ExitCode {
+fn config_command(action: ConfigAction, config: Config) -> std::process::ExitCode {
     match action {
         ConfigAction::Show => {
             println!("path: {}", vikram_runtime::config::config_path().display());
@@ -3074,16 +3118,27 @@ fn config_command(action: ConfigAction, mut config: Config) -> std::process::Exi
             };
             config_validate(&loaded)
         }
-        ConfigAction::Init => match config.save() {
-            Ok(()) => {
-                println!("wrote {}", vikram_runtime::config::config_path().display());
-                std::process::ExitCode::SUCCESS
+        ConfigAction::Init => {
+            // Write what is on disk (or defaults), not this process's flag overrides: a global
+            // `--model`/`--mode` is a one-run choice and must not be persisted by `config init`.
+            let config = match Config::load() {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("vikram: {err}");
+                    return std::process::ExitCode::FAILURE;
+                }
+            };
+            match config.save() {
+                Ok(()) => {
+                    println!("wrote {}", vikram_runtime::config::config_path().display());
+                    std::process::ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("vikram: {err}");
+                    std::process::ExitCode::FAILURE
+                }
             }
-            Err(err) => {
-                eprintln!("vikram: {err}");
-                std::process::ExitCode::FAILURE
-            }
-        },
+        }
         ConfigAction::SetToolPermission { tool, permission } => {
             // Same write path as `vikram tools set-permission`; kept here for the old command.
             match tools::set_permission(&tool, &permission) {
@@ -3095,121 +3150,22 @@ fn config_command(action: ConfigAction, mut config: Config) -> std::process::Exi
             }
         }
         ConfigAction::Set { key, value } => {
-            let parsed = match key.as_str() {
-                "model" => {
-                    config.model = value;
-                    Ok(())
-                }
-                "base_url" => {
-                    config.base_url = value;
-                    Ok(())
-                }
-                "api_key_env" => {
-                    config.api_key_env = value;
-                    Ok(())
-                }
-                "context_window" => value
-                    .parse::<u64>()
-                    .map(|v| config.context_window = Some(v))
-                    .map_err(|_| "expected an integer"),
-                "workspace_root" => {
-                    config.workspace_root = Some(PathBuf::from(value));
-                    Ok(())
-                }
-                "max_steps" => value
-                    .parse::<u32>()
-                    .map(|v| config.max_steps = v)
-                    .map_err(|_| "expected an integer"),
-                "max_output_tokens" => value
-                    .parse::<u32>()
-                    .map(|v| config.max_output_tokens = Some(v))
-                    .map_err(|_| "expected an integer"),
-                "ascii_fallback" => value
-                    .parse::<bool>()
-                    .map(|v| config.ascii_fallback = v)
-                    .map_err(|_| "expected true or false"),
-                "mode" => match vikram_contracts::PermissionMode::parse(&value) {
-                    Some(mode) => {
-                        if let Some((rule, layer)) =
-                            vikram_runtime::config::ModeAvailability::resolve(&config.security)
-                                .refusal(mode)
-                        {
-                            eprintln!(
-                                "vikram: mode `{}` is refused by {layer}: {rule}",
-                                mode.as_str()
-                            );
-                            return std::process::ExitCode::FAILURE;
-                        }
-                        config.mode = mode;
-                        Ok(())
-                    }
-                    None => {
-                        eprintln!(
-                            "vikram: unknown mode `{value}`; choose from {}",
-                            vikram_runtime::config::ModeAvailability::resolve(&config.security)
-                                .available()
-                                .iter()
-                                .map(|m| m.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        );
-                        return std::process::ExitCode::FAILURE;
-                    }
-                },
-                "thinking" => value
-                    .parse::<bool>()
-                    .map(|v| config.thinking = v)
-                    .map_err(|_| "expected true or false"),
-                "title_model" => {
-                    config.title_model = value;
-                    Ok(())
-                }
-                "context.auto_compact" => value
-                    .parse::<bool>()
-                    .map(|v| config.context.auto_compact = v)
-                    .map_err(|_| "expected true or false"),
-                "context.trigger_percent" => value
-                    .parse::<u8>()
-                    .map(|v| config.context.trigger_percent = v)
-                    .map_err(|_| "expected an integer"),
-                "context.keep_recent" => value
-                    .parse::<u32>()
-                    .map(|v| config.context.keep_recent = v)
-                    .map_err(|_| "expected an integer"),
-                "context.auto_compact_limit" => value
-                    .parse::<u64>()
-                    .map(|v| config.context.auto_compact_limit = Some(v))
-                    .map_err(|_| "expected an integer"),
-                "context.safety_margin_percent" => value
-                    .parse::<u8>()
-                    .map(|v| config.context.safety_margin_percent = v)
-                    .map_err(|_| "expected an integer"),
-                "context.tool_output_ceiling" => value
-                    .parse::<u32>()
-                    .map(|v| config.context.tool_output_ceiling = v)
-                    .map_err(|_| "expected an integer"),
-                "context.memory_retrieval" => value
-                    .parse::<bool>()
-                    .map(|v| config.context.memory_retrieval = v)
-                    .map_err(|_| "expected true or false"),
-                "context.memory_budget_tokens" => value
-                    .parse::<u64>()
-                    .map(|v| config.context.memory_budget_tokens = v)
-                    .map_err(|_| "expected an integer"),
-                "context.delegation_budget_tokens" => value
-                    .parse::<u64>()
-                    .map(|v| config.context.delegation_budget_tokens = v)
-                    .map_err(|_| "expected an integer"),
-                "context.hive_budget_tokens" => value
-                    .parse::<u64>()
-                    .map(|v| config.context.hive_budget_tokens = v)
-                    .map_err(|_| "expected an integer"),
-                other => {
-                    eprintln!("vikram: unknown key `{other}`");
+            // Persist against the durable file, not this process's config: global flags
+            // (`--model`, `--mode`, `--workspace`, ...) are one-run overrides and must not be
+            // written back by `config set`.
+            let mut config = match Config::load() {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("vikram: {err}");
                     return std::process::ExitCode::FAILURE;
                 }
             };
-            match parsed.and_then(|_| config.save().map_err(|_| "could not write config")) {
+            let outcome = settings::apply_setting(&mut config, &key, &value).and_then(|()| {
+                config
+                    .save()
+                    .map_err(|_| "could not write config".to_owned())
+            });
+            match outcome {
                 Ok(()) => {
                     println!("set {key}");
                     std::process::ExitCode::SUCCESS

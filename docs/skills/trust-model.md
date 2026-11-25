@@ -8,29 +8,28 @@ grant itself permissions; declared permissions are requests evaluated by policy.
 | Level | Meaning | Typical source |
 | - | - | - |
 | `Builtin` | Ships inside the VIKRAM binary | `builtin::catalog()` |
-| `UserTrusted` | Installed by the operator into their own skills dir | `~/.vikram/skills`, `~/.agents/skills`, … |
-| `ProjectTrusted` | Lives in the project tree **and** `project_trusted = true` | `<project>/.vikram/skills` |
-| `Verified` | Imported from an explicitly trusted source | `<home>/skills/imported` + `trusted_sources` |
-| `Community` | Everything else that is not denied | repo skills, unknown sources |
+| `Verified` | Imported from an explicitly trusted source | a root under `trusted_sources` |
+| `UserTrusted` | Native layout under the operator's own skills root | `~/.vikram/skills`, `<persona>/skills` |
+| `ProjectTrusted` | Native project skill **and** `project_trusted = true` | `<project>/.vikram/skills` |
+| `Community` | Everything else that is not denied | compat layouts, untrusted repos, external paths |
 | `Untrusted` | Matched by `deny` | any |
 
-`compat` (Native / Claude / OpenCode / Hermes) is deliberately **not** an input to `level_for`. Format is not a
-trust signal; location is. A `.claude/skills` directory and an `.agents/skills` directory in the same workspace get
-the same level. (R3 in `docs/skills/skills-api-contract.md`.)
+`compat` is an input only in one direction: a non-native layout (`claude`, `opencode`, `hermes`)
+under a user or project root is `Community`, not `UserTrusted`/`ProjectTrusted`. A native layout
+in a trusted location keeps the higher level. (R3 in `docs/skills/skills-api-contract.md`.)
 
 ## How `level_for` decides (R3, in order)
 
-1. `Scope::Builtin` → `Builtin`.
-2. If the deny list matches (source id `<scope>:<compat>` lowercased, then canonicalized absolute dir, then bare
-   skill name) → `Untrusted`. First match wins; a deny entry matching nothing is not an error.
-3. `Scope::User` → `UserTrusted`.
-4. `Scope::Project` + `project_trusted == true` → `ProjectTrusted`.
-5. `Scope::Project` otherwise → `Community`.
-6. `Scope::Imported` + dir under a `trusted_sources` prefix (canonicalized) → `Verified`.
-7. `Scope::Imported` otherwise → `Community`.
-8. `Scope::External` → `Community`.
+1. If the deny list matches (bare name, exact absolute dir, path prefix, or `/<entry>` suffix) → `Untrusted`.
+   First match wins; a deny entry matching nothing is not an error.
+2. `Scope::Builtin` → `Builtin`.
+3. `Scope::Persona` — native → `UserTrusted`, else `Community`.
+4. `Scope::User` — native → `UserTrusted`, else `Community`.
+5. `Scope::Project` — native **and** `project_trusted == true` → `ProjectTrusted`, else `Community`.
+6. `Scope::Imported` + dir under a `trusted_sources` prefix → `Verified`, else `Community`.
+7. `Scope::External` → `Community`.
 
-`Verified` is reachable only via step 6. `deny` wins over every scope, including `Builtin`-adjacent project skills.
+`Verified` is reachable only via step 6. `deny` wins over every scope, `Builtin` included.
 
 ## What a skill can never do, regardless of level
 
@@ -51,17 +50,20 @@ the same level. (R3 in `docs/skills/skills-api-contract.md`.)
 values for the policy layer. The skill declares; the policy decides. A skill at `Community` level that asks for
 `shell.exec` is denied by default policy — the operator must explicitly allow it.
 
-## Repo skills are not trusted the way home skills are
+## User roots are not all trusted the same way
 
-Mirroring Codex's `TrustedSkillRoots`: only `<home>/skills` and `$HOME/.agents/skills` are in the trusted set.
-Repo-layer skills (`<project>/.agents/skills`, `<project>/.claude/skills`, …) get `Community` unless
-`project_trusted` is set. This is a deliberate asymmetry: a skill checked into a repository is reviewed by you, not
-by the system.
+- Native user roots (`<home>/skills`, and `<home>/skills/agents`) are `UserTrusted`.
+- Compat layouts under the user root (`skills/claude`, `skills/opencode`, `skills/hermes`) are
+  `Community`: nobody verified who wrote them.
+- Project roots are `Community` unless the layout is native **and** `project_trusted` is set.
+  This is a deliberate asymmetry: a skill checked into a repository is reviewed by you, not by the
+  system.
 
 ## Operator controls
 
-- `project_trusted: bool` — whether project-tree skills get `ProjectTrusted`.
-- `trusted_sources: Vec<String>` — canonicalized directory prefixes whose imported skills become `Verified`.
-- `deny: Vec<String>` — source ids, absolute paths, or bare names that become `Untrusted`.
+- `project_trusted: bool` — whether native project-tree skills get `ProjectTrusted`.
+- `trusted_sources: Vec<String>` — directory prefixes whose imported skills become `Verified`.
+- `deny: Vec<String>` — names, absolute paths, or path prefixes that become `Untrusted`.
 
-State lives at `<root>/.vikram/trust.json` (`TrustPolicy::load` / `save`). Default is all-false / empty.
+State lives at `<state_dir>/trust-policy.json` — `$VIKRAM_HOME/skills/.vikram/trust-policy.json`
+(`TrustPolicy::load` / `save`). Default is all-false / empty.

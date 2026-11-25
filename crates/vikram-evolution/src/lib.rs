@@ -113,6 +113,7 @@ pub mod metrics;
 pub mod optimization;
 pub mod redact;
 pub mod reflection;
+pub mod routing;
 pub mod self_adaptation;
 pub mod self_awareness;
 pub mod self_config;
@@ -140,6 +141,7 @@ pub use metrics::{
 };
 pub use optimization::OptimizationEngine;
 pub use reflection::{HeuristicReflector, ReflectionEngine, Reflector};
+pub use routing::{ModelScore, best_model, score_models};
 pub use self_adaptation::{
     AdaptationConstraints, AdaptationStrategy, AdaptationTrigger, RiskLevel, SelfAdaptationEngine,
 };

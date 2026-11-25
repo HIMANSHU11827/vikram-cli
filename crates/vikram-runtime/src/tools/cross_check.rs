@@ -141,12 +141,16 @@ impl Tool for CrossCheck {
             }
         };
 
+        // The judge answers on the model in force, so no third model enters the comparison
+        // silently; if it cannot even be built, the tool degrades to the plain side-by-side.
+        let judge = crate::provider::for_config(&primary_config).ok().flatten();
         let output = compare(
             &question,
             primary.as_ref(),
             &primary_model,
             other.as_ref(),
             other_model,
+            judge.as_deref(),
         );
         Ok(ToolOutput {
             content: truncated(output.content),
@@ -161,6 +165,7 @@ fn compare(
     primary_model: &str,
     other: &dyn Provider,
     other_model: &str,
+    judge: Option<&dyn Provider>,
 ) -> ToolOutput {
     let (primary_result, other_result) = match block_on(async {
         futures_util::future::join(
@@ -179,10 +184,36 @@ fn compare(
     };
 
     match (primary_result, other_result) {
-        (Ok(primary_answer), Ok(other_answer)) => ToolOutput {
-            content: digest(primary_model, &primary_answer, other_model, &other_answer),
-            ok: true,
-        },
+        (Ok(primary_answer), Ok(other_answer)) => {
+            let mut content = digest(primary_model, &primary_answer, other_model, &other_answer);
+            // The judge is advisory: a failed, timed-out or empty verdict must degrade to
+            // today's plain side-by-side, never to a fabricated or silently missing opinion.
+            let verdict = match judge {
+                Some(judge) => match block_on(judge_verdict(
+                    judge,
+                    question,
+                    primary_model,
+                    &primary_answer,
+                    other_model,
+                    &other_answer,
+                )) {
+                    Ok(verdict) => verdict,
+                    Err(error) => Err(error.to_string()),
+                },
+                None => Err("no judge was available".to_owned()),
+            };
+            match verdict {
+                Ok(verdict) => content.push_str(&format!(
+                    "\nverdict (from the judge, not from either answer):\n{}\n",
+                    bounded_answer(&verdict)
+                )),
+                Err(reason) => content.push_str(&format!(
+                    "\nnote: the judge could not be consulted ({reason}), so no verdict is \
+                     offered; judge only the side-by-side above.\n"
+                )),
+            }
+            ToolOutput { content, ok: true }
+        }
         (Err(error), Ok(_)) => ToolOutput {
             content: format!(
                 "cross_check failed: the primary model `{primary_model}` did not answer: {error}. \
@@ -459,12 +490,66 @@ fn bounded_answer(text: &str) -> String {
 }
 
 async fn ask(provider: &dyn Provider, model: &str, question: &str) -> Result<String, String> {
-    let request = CompletionRequest {
-        model: model.to_owned(),
-        messages: vec![
+    complete(
+        provider,
+        model,
+        vec![
             Message::system("Answer the question directly in plain prose, at most six sentences."),
             Message::user(question),
         ],
+    )
+    .await
+}
+
+/// The judge runs on the model in force over both bounded answers, so no third model enters
+/// the comparison; its word is an opinion to weigh, not a fact about either answer.
+async fn judge_verdict(
+    judge: &dyn Provider,
+    question: &str,
+    primary_model: &str,
+    primary_answer: &str,
+    other_model: &str,
+    other_answer: &str,
+) -> Result<String, String> {
+    let mut prompt = format!(
+        "Question: {question}\n\nAnswer from {primary_model}:\n{}\n\nAnswer from \
+         {other_model}:\n{}\n",
+        bounded_answer(primary_answer),
+        bounded_answer(other_answer)
+    );
+    let found = evidence(primary_answer, other_answer);
+    if found.is_empty() {
+        prompt.push_str("\nThe lexical check found no divergence.\n");
+    } else {
+        for clause in found {
+            prompt.push_str(&format!(
+                "\nDivergence noted: the two answers disagree about {clause}.\n"
+            ));
+        }
+    }
+    complete(
+        judge,
+        judge.model(),
+        vec![
+            Message::system(
+                "You are the judge of a cross-check between two answers to one question. \
+                 Reply with a single verdict: name the answer to trust, or give one merged \
+                 answer. Plain prose, at most six sentences.",
+            ),
+            Message::user(prompt),
+        ],
+    )
+    .await
+}
+
+async fn complete(
+    provider: &dyn Provider,
+    model: &str,
+    messages: Vec<Message>,
+) -> Result<String, String> {
+    let request = CompletionRequest {
+        model: model.to_owned(),
+        messages,
         tools: Vec::new(),
         max_output_tokens: Some(ANSWER_TOKENS),
     };
@@ -551,6 +636,7 @@ mod tests {
     fn two_models_that_diverge_are_both_shown() {
         let primary = Stub::replying("model-a", "Rust async is supported on every platform here.");
         let other = Stub::replying("model-b", "Rust async is not supported on this platform.");
+        let judge = Stub::replying("model-a", "The second answer is mistaken here.");
 
         let output = compare(
             "is rust async supported?",
@@ -558,6 +644,7 @@ mod tests {
             "model-a",
             &other,
             "model-b",
+            Some(&judge),
         );
 
         assert!(output.ok, "{}", output.content);
@@ -596,6 +683,7 @@ mod tests {
     fn two_models_that_agree_are_not_flagged() {
         let primary = Stub::replying("model-a", "Rust async is supported on this platform.");
         let other = Stub::replying("model-b", "Rust async is supported on this platform too.");
+        let judge = Stub::replying("model-a", "Both agree; either answer can be trusted.");
 
         let output = compare(
             "is rust async supported?",
@@ -603,6 +691,7 @@ mod tests {
             "model-a",
             &other,
             "model-b",
+            Some(&judge),
         );
 
         assert!(output.ok, "{}", output.content);
@@ -637,6 +726,7 @@ mod tests {
     fn a_numeric_mismatch_in_the_same_unit_is_flagged() {
         let primary = Stub::replying("model-a", "The build takes 30 seconds on this machine.");
         let other = Stub::replying("model-b", "The build takes 45 seconds on this machine.");
+        let judge = Stub::replying("model-a", "Trust the 30 second answer.");
 
         let output = compare(
             "how long does the build take?",
@@ -644,6 +734,7 @@ mod tests {
             "model-a",
             &other,
             "model-b",
+            Some(&judge),
         );
 
         assert!(output.ok, "{}", output.content);
@@ -657,6 +748,107 @@ mod tests {
         assert!(
             output.content.contains("a number in seconds: 30 vs 45"),
             "{}",
+            output.content
+        );
+    }
+
+    /// A judge that errors out: the cross-check must survive it without inventing a verdict.
+    struct BrokenJudge;
+
+    impl Provider for BrokenJudge {
+        fn name(&self) -> &str {
+            "broken"
+        }
+        fn model(&self) -> &str {
+            "model-j"
+        }
+        fn context_window(&self) -> Option<u64> {
+            None
+        }
+        fn stream(&self, _request: CompletionRequest) -> ProviderStream {
+            let events: Vec<Result<ProviderEvent, VikramError>> = vec![Err(
+                VikramError::ProviderTransient("judge is offline".into()),
+            )];
+            Box::pin(futures_util::stream::iter(events))
+        }
+    }
+
+    #[test]
+    fn a_judge_that_answers_appends_one_merged_verdict() {
+        let primary = Stub::replying("model-a", "Rust async is supported on this platform.");
+        let other = Stub::replying("model-b", "Rust async is supported on this platform too.");
+        let judge = Stub::replying(
+            "model-a",
+            "The two answers agree; trust the first, which is the more precise one.",
+        );
+
+        let output = compare(
+            "is rust async supported?",
+            &primary,
+            "model-a",
+            &other,
+            "model-b",
+            Some(&judge),
+        );
+
+        assert!(output.ok, "{}", output.content);
+        assert!(
+            output.content.contains("primary (model-a):"),
+            "side-by-side must survive the judge: {}",
+            output.content
+        );
+        assert!(
+            output.content.contains("other (model-b):"),
+            "side-by-side must survive the judge: {}",
+            output.content
+        );
+        assert!(
+            output
+                .content
+                .contains("verdict (from the judge, not from either answer):"),
+            "{}",
+            output.content
+        );
+        assert!(
+            output.content.contains("trust the first"),
+            "the judge's own words must appear in the verdict: {}",
+            output.content
+        );
+    }
+
+    #[test]
+    fn a_failed_judge_falls_back_to_both_answers_with_an_honest_note() {
+        let primary = Stub::replying("model-a", "Rust async is supported on this platform.");
+        let other = Stub::replying("model-b", "Rust async is supported on this platform too.");
+
+        let output = compare(
+            "is rust async supported?",
+            &primary,
+            "model-a",
+            &other,
+            "model-b",
+            Some(&BrokenJudge),
+        );
+
+        assert!(output.ok, "{}", output.content);
+        assert!(
+            output.content.contains("primary (model-a):"),
+            "{}",
+            output.content
+        );
+        assert!(
+            output.content.contains("other (model-b):"),
+            "{}",
+            output.content
+        );
+        assert!(
+            output.content.contains("the judge could not be consulted"),
+            "{}",
+            output.content
+        );
+        assert!(
+            !output.content.contains("verdict ("),
+            "a failed judge must not leave a verdict block: {}",
             output.content
         );
     }

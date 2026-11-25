@@ -1,9 +1,12 @@
 # Vikram Overview — Architecture & Capabilities
 
-> **Superseded (2026-11-22):** this snapshot names `vikram-kernel`, which was
-> deleted in `fd929d9`; the workspace is now 17 crates (256 Rust files,
-> 246,781 LOC). Teams are now hive rosters, MCP serve is real (not a stub),
-> and the suite passes 3,387 tests at `5a12d42`. Current architecture:
+> **Superseded (2026-11-22, figures refreshed 2026-11-24):** this snapshot names
+> `vikram-kernel`, which was deleted in `fd929d9`; the workspace is now **21
+> crates (320 Rust files, 301,839 Rust lines)**. Teams are now hive rosters, MCP
+> serve is real (not a stub), and the companion UI exists in `vikram-companion` +
+> `vikram-companion-overlay` (`docs/design/companion.md`). The 17-crate / 246,781-LOC /
+> 3,387-test figures in the 2026-11-22 header were true at `5a12d42` and are not
+> true of this tree. Current architecture:
 > [`../../HARNESS.md`](../../HARNESS.md); current capabilities:
 > [`../../README.md`](../../README.md). Kept as a historical record.
 
@@ -91,7 +94,8 @@ installation (git), history/rollback.
 ## MCP
 
 Client: discovery, connections, tools. Server: expose approved tools over STDIO (serve
-currently a stub).
+is a real deny-first JSON-RPC server as of 2026-11-22; this line said "stub", which is
+no longer true — `main.rs:2595`, `crates/vikram-mcp/src/server.rs`).
 
 ## Plugins
 

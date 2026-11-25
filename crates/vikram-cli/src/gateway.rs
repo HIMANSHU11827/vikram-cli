@@ -11,6 +11,7 @@
 //! rather than waiting for a human who is not there.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::gateway_config::{self, env};
@@ -1367,6 +1368,31 @@ fn outbound_media(source: &ImageSource) -> Option<OutboundMedia> {
 }
 
 /// Deliver the media an assistant turn produced, one ledgered [`OutboundVerb::Media`] each.
+/// Fallback uniqueness for [`event_ledger_base`] when the platform supplied no message id.
+static LEDGER_FALLBACK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// The ledger identity every verb of one inbound event hangs off (`{base}:media:{n}` etc.).
+///
+/// Platform message ids are only unique per chat — Telegram numbers them per chat — so the id is
+/// namespaced by platform and chat. Without that, two chats' message "5" share one ledger row:
+/// the second reply's enqueue hits `ON CONFLICT DO NOTHING`, the claim returns nothing, and the
+/// message is reported sent while never leaving.
+fn event_ledger_base(
+    platform: &Arc<dyn GatewayPlatform>,
+    event: &MessageEvent,
+    chat_id: &str,
+) -> String {
+    event
+        .ledger_message_id
+        .clone()
+        .or_else(|| event.message_id.clone())
+        .map(|id| format!("{}:{chat_id}:{id}", platform.name()))
+        .unwrap_or_else(|| {
+            let seq = LEDGER_FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
+            format!("{}:{chat_id}:{}:{seq}", platform.name(), now_unix())
+        })
+}
+
 /// Ids hang off the event's delivery identity (`{base}:media:{n}`) so a redelivered event dedups
 /// exactly like the text reply does; without a platform message id the fallback is unique per
 /// event, matching what the host does for text.
@@ -1380,11 +1406,7 @@ async fn deliver_assistant_media(
     if sources.is_empty() {
         return;
     }
-    let base = event
-        .ledger_message_id
-        .clone()
-        .or_else(|| event.message_id.clone())
-        .unwrap_or_else(|| format!("{}:{chat_id}:{}", platform.name(), now_unix()));
+    let base = event_ledger_base(platform, event, chat_id);
     for (index, source) in sources.iter().enumerate() {
         let Some(media) = outbound_media(source) else {
             eprintln!(
@@ -1708,11 +1730,7 @@ async fn deliver_assistant_polls(
     if polls.is_empty() {
         return;
     }
-    let base = event
-        .ledger_message_id
-        .clone()
-        .or_else(|| event.message_id.clone())
-        .unwrap_or_else(|| format!("{}:{chat_id}:{}", platform.name(), now_unix()));
+    let base = event_ledger_base(platform, event, chat_id);
     for (index, (question, options)) in polls.iter().enumerate() {
         let verb = OutboundVerb::poll(question.clone(), options.clone());
         let result = deliver_verb(
@@ -1751,11 +1769,7 @@ async fn deliver_assistant_cards(
     if cards.is_empty() {
         return;
     }
-    let base = event
-        .ledger_message_id
-        .clone()
-        .or_else(|| event.message_id.clone())
-        .unwrap_or_else(|| format!("{}:{chat_id}:{}", platform.name(), now_unix()));
+    let base = event_ledger_base(platform, event, chat_id);
     for (index, payload) in cards.iter().enumerate() {
         let verb = OutboundVerb::card(payload.clone());
         let result = deliver_verb(
@@ -1809,11 +1823,7 @@ async fn deliver_assistant_drafts(
     if drafts.is_empty() {
         return;
     }
-    let base = event
-        .ledger_message_id
-        .clone()
-        .or_else(|| event.message_id.clone())
-        .unwrap_or_else(|| format!("{}:{chat_id}:{}", platform.name(), now_unix()));
+    let base = event_ledger_base(platform, event, chat_id);
     for (index, text) in drafts.iter().enumerate() {
         let delivery_id = format!("{base}:draft:{index}");
         let verb = OutboundVerb::draft(draft_id_for(&delivery_id), text.clone());
@@ -1860,11 +1870,7 @@ async fn deliver_assistant_reactions(
         );
         return;
     };
-    let base = event
-        .ledger_message_id
-        .clone()
-        .or_else(|| event.message_id.clone())
-        .unwrap_or_else(|| format!("{}:{chat_id}:{}", platform.name(), now_unix()));
+    let base = event_ledger_base(platform, event, chat_id);
     for (index, (emoji, remove)) in reactions.iter().enumerate() {
         let verb = if *remove {
             OutboundVerb::remove_reaction(target.clone(), emoji.clone())

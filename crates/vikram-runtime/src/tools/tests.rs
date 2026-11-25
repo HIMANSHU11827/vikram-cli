@@ -133,6 +133,8 @@ fn every_builtin_declares_a_permission_shape() {
             "browser.scroll" => json!({"session": "browser-1", "x": 0, "y": 200}),
             "browser.text" | "browser.close" => json!({"session": "browser-1"}),
             "browser.sessions" => json!({}),
+            "media.play" => json!({"query": "lofi beats"}),
+            "media.stop" | "media.status" => json!({}),
             "code.review" => json!({}),
             "codeindex" => json!({"action": "search", "query": "x"}),
             "spawn_worker" => json!({"objective": "do the thing"}),

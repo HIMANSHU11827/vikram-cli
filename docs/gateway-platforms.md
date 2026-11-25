@@ -98,23 +98,21 @@ The first adapter pass exposed only `GET`/`POST`, which forced Matrix to send wr
 now exposes `Get`, `Post`, `Put`, `Patch`, `Delete` plus `put_json`/`patch_json`, and all three
 adapters use the real verb. Any future adapter must use the real verb rather than a workaround.
 
-## Remaining platforms and the seam each needs
+## Platform status
 
-24 of 27 are ported. The three left are not waiting on adapter logic — they are waiting on a
-transport capability:
+All 27 adapters in the inventory are ported and wired into `vikram gateway`. The three that once
+waited on a transport capability now have one:
 
-| Platform | Needs | Why the current seam cannot carry it |
+| Platform | Needed | What landed |
 |---|---|---|
-| yuanbao | `wss://` | Tencent bot transport is a WebSocket with heartbeat/ack frames |
-| buzz | `wss://` + secp256k1 | relay is WebSocket and events are Nostr-signed |
-| raft | inbound server adapter | same shape as a2a: the channel is an HTTP listener the adapter serves |
+| yuanbao | `wss://` + protobuf | binary frames on the `Socket` seam and a hand-written protobuf codec |
+| buzz | `wss://` + secp256k1 | `k256`/BIP-340 signing over the WebSocket relay |
+| raft | inbound server adapter | the same webhook-ingress shape a2a uses (`/wake`, `/activity`, `/activity/drain`, `/health`) |
 
 Email is ported and wired: `TlsLineSocket` (rustls + webpki roots) supplies the encrypted stream, and
 `vikram gateway` configures SMTP/IMAP from the environment.
 
-The `Socket` seam supports both `ws://` and `wss://` (rustls) and plain TCP. Yuanbao additionally
-needs binary frames plus a protobuf codec; buzz needs secp256k1/Nostr signing.
-bridge with no outbound message API, so it cannot be a normal adapter.
+The `Socket` seam supports both `ws://` and `wss://` (rustls) and plain TCP.
 
 ## Host loop and the `vikram gateway` command
 

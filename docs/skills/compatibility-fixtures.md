@@ -10,17 +10,14 @@ How VIKRAM tests skill compatibility across formats and runtimes.
 tests/fixtures/
 ├── native-valid/           # minimal valid native skill
 ├── native-mismatch/        # name != directory (warning)
-├── agents-format/          # .agents/skills/ compat
-├── claude-format/          # .claude/skills/ compat
-├── opencode-format/        # .opencode/skills/ compat
-├── hermes-format/          # .hermes/skills/ compat
-├── codex-format/           # Codex-style (agents/openai.yaml)
 ├── missing-frontmatter/    # no --- fence
 ├── malformed-yaml/         # invalid YAML
-├── duplicate-name/         # two skills with same name
-├── path-escape/            # symlink escape attempt
-└── oversized-description/  # description > 1024 chars
+└── oversized-description/  # description over the limit
 ```
+
+Other formats (Claude/OpenCode/Hermes/Codex) and the path-escape case are exercised inline in
+`tests/compatibility.rs` and `tests/fixtures_compat.rs`, which write the directory they need rather
+than shipping a fixture for every shape.
 
 ## Integration test pattern
 

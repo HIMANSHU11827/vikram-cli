@@ -512,6 +512,92 @@ impl RuntimeInner {
         self.workers.load_from(&self.store)
     }
 
+    /// Re-launch a partial worker's turn from its persisted record — the same launch a fresh
+    /// spawn uses, pointed at the kept session and its transcript instead of a new one. A session
+    /// restored by boot replay holds neither the narrowed scope nor the turn budget (both live
+    /// only on the record), so both are re-stamped before the turn: a resumed worker is gated
+    /// exactly like the one it replaces, never wider and never unbounded.
+    pub(crate) fn resume_partial_turn(self: &Arc<Self>, record: &WorkerRecord) -> Result<()> {
+        let Some(session) = self.session(&record.session) else {
+            return Err(RuntimeError::SessionNotFound(record.session.clone()));
+        };
+        session.set_capability_scope(Some(record.scope.clone()));
+        session.set_worker_max_turns(record.max_turns.unwrap_or(0));
+        self.workers.set_running(&record.session);
+        crate::turn::spawn_turn(
+            Arc::clone(self),
+            session,
+            Message::user(format!(
+                "Continue your brief from where you stopped. Objective: {}",
+                record.brief.objective
+            )),
+            None,
+        );
+        Ok(())
+    }
+
+    /// After boot restore: a partial worker is not left sitting as a row until someone pokes it —
+    /// its turn is re-launched here, once the sessions it needs are back, by the same path
+    /// `worker.resume` uses. Only workers with a model to run against are relaunched; one whose
+    /// session is gone is reported, never allowed to fail the boot. Returns how many turns were
+    /// started.
+    pub fn resume_restored_workers(self: &Arc<Self>) -> usize {
+        let partials: Vec<WorkerRecord> = self
+            .workers
+            .list()
+            .into_iter()
+            .filter(|record| record.status == WorkerStatus::Partial)
+            .collect();
+        if partials.is_empty() {
+            return 0;
+        }
+        if self.provider.read().expect("provider lock").is_none() {
+            self.emit(RuntimeEvent::Notice {
+                level: NoticeLevel::Warn,
+                text: format!(
+                    "no model is configured: {} partial worker(s) stay resumable as records",
+                    partials.len()
+                ),
+            });
+            return 0;
+        }
+        let mut resumed = 0;
+        for record in partials {
+            match self.resume_partial_turn(&record) {
+                Ok(()) => {
+                    // The relaunch is unattended — nobody chose to poke this worker — so a turn
+                    // that fails must not walk the retry-and-reassign ladder (`take_boot_resumed`
+                    // makes `finish_worker` land it back in partial instead).
+                    self.boot_resumed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(record.id.clone());
+                    resumed += 1;
+                }
+                Err(err) => self.emit(RuntimeEvent::Notice {
+                    level: NoticeLevel::Warn,
+                    text: format!("worker {} could not be resumed at boot: {err}", record.id),
+                }),
+            }
+        }
+        if resumed > 0 {
+            self.emit(RuntimeEvent::Notice {
+                level: NoticeLevel::Info,
+                text: format!("{resumed} partial worker(s) resumed as running turns"),
+            });
+        }
+        resumed
+    }
+
+    /// Consume a worker's boot-restored flag: `true` only for a run this process started at boot,
+    /// so a later deliberate `worker.resume` keeps the ordinary retry ladder.
+    fn take_boot_resumed(&self, id: &WorkerId) -> bool {
+        self.boot_resumed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id)
+    }
+
     /// What a worker's finished turn owes its orchestrator: an artifact in the store and a
     /// reference in the parent's transcript — never the child transcript itself. The worker
     /// session is one-shot like a delegation: its work is done and its result is durable.
@@ -523,7 +609,35 @@ impl RuntimeInner {
         let Some(record) = self.workers.by_session(&session.id) else {
             return;
         };
+        // Consumed once per finished turn, whatever the outcome, so the flag describes the turn
+        // that just ended and never leaks onto a later deliberate resume of the same worker.
+        let resumed_at_boot = self.take_boot_resumed(&record.id);
         if outcome == TurnState::Failed {
+            // A turn this process started by boot restore runs unattended. If it fails while the
+            // model is unreachable, the retry-and-reassign ladder would keep spawning worker
+            // sessions for as long as nobody is watching, so it stops here instead: the worker
+            // goes back to partial — resumable by a deliberate poke — and the failure lands on
+            // the parent's transcript.
+            if resumed_at_boot {
+                self.workers.mark_partial(&session.id);
+                self.emit(RuntimeEvent::Notice {
+                    level: NoticeLevel::Warn,
+                    text: format!(
+                        "worker {} failed its resumed turn — it is partial again and can be \
+                         resumed once the model answers",
+                        record.id
+                    ),
+                });
+                self.notify_parent(
+                    &record,
+                    format!(
+                        "[worker {} failed its resumed turn — it is partial again and can be \
+                         resumed]",
+                        record.id
+                    ),
+                );
+                return;
+            }
             // Exactly one retry, then reassign-or-degrade. Either way the team keeps running:
             // nothing here cancels a sibling, interrupts the orchestrator, or ends the run.
             match self.workers.attempt_failed(&session.id) {
@@ -845,20 +959,7 @@ impl RuntimeHandle {
                 record.status
             )));
         }
-        let Some(session) = self.inner.session(&record.session) else {
-            return Err(RuntimeError::SessionNotFound(record.session.clone()));
-        };
-        self.inner.workers.set_running(&record.session);
-        crate::turn::spawn_turn(
-            Arc::clone(&self.inner),
-            session,
-            Message::user(format!(
-                "Continue your brief from where you stopped. Objective: {}",
-                record.brief.objective
-            )),
-            None,
-        );
-        Ok(())
+        self.inner.resume_partial_turn(&record)
     }
 }
 
@@ -1825,6 +1926,253 @@ mod tests {
         );
         // And the orchestrator itself was never interrupted by any of it.
         assert!(handle.inner.session(&parent).is_some());
+    }
+
+    /// First life of a boot-resume test: a budgeted worker spends its only turn on a tool call,
+    /// stops at the wall, and the runtime is dropped — the crash whose restart the test continues.
+    /// Returns the worker and session ids the restart has to pick back up.
+    async fn spawn_then_crash(
+        dir: &std::path::Path,
+        script: Vec<Vec<ProviderEvent>>,
+    ) -> (WorkerId, SessionId) {
+        let provider = ScriptedProvider::new(script);
+        let runtime = Runtime::start_with_provider(
+            config_for(dir),
+            Arc::clone(&provider) as Arc<dyn Provider>,
+        )
+        .await
+        .expect("runtime boots with the scripted provider");
+        let handle = runtime.handle();
+        let parent = handle.snapshot().sessions[0].id.clone();
+        let mut events = handle.events();
+        let mut brief = plain_brief(dir);
+        brief.tool_allowlist = vec!["fs.read".into()];
+        let id = handle
+            .spawn_worker(parent, brief, Some(1))
+            .expect("the orchestrator spawns a budgeted worker");
+        let record = handle.inner.workers.by_id(&id).expect("worker record");
+        let _ = settle_worker(&handle, &mut events, &id).await;
+        assert_eq!(
+            handle.inner.workers.by_id(&id).unwrap().status,
+            WorkerStatus::Partial,
+            "the first life stops at the budget wall, partial"
+        );
+        (id, record.session)
+    }
+
+    #[tokio::test]
+    async fn the_resume_tool_launches_a_real_turn_without_a_second_poke() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        // Round one spends the worker's single turn on a tool call (the budget wall); round two
+        // is what the tool-launched continuation consumes.
+        let provider = ScriptedProvider::new(vec![
+            vec![
+                ProviderEvent::ToolCall(vikram_contracts::ToolCall::new(
+                    "fs.read",
+                    serde_json::json!({"path": "scope"}),
+                )),
+                ProviderEvent::Finished {
+                    input_tokens: Some(4),
+                    output_tokens: Some(4),
+                },
+            ],
+            vec![
+                ProviderEvent::TextDelta("the resumed turn made progress".into()),
+                ProviderEvent::Finished {
+                    input_tokens: Some(4),
+                    output_tokens: Some(4),
+                },
+            ],
+        ]);
+        let runtime = Runtime::start_with_provider(
+            config_for(dir.path()),
+            Arc::clone(&provider) as Arc<dyn Provider>,
+        )
+        .await
+        .expect("runtime boots with the scripted provider");
+        let handle = runtime.handle();
+        let parent = handle.snapshot().sessions[0].id.clone();
+        let mut events = handle.events();
+        let mut brief = plain_brief(dir.path());
+        brief.tool_allowlist = vec!["fs.read".into()];
+        let id = handle
+            .spawn_worker(parent, brief, Some(1))
+            .expect("the orchestrator spawns a budgeted worker");
+        let record = handle.inner.workers.by_id(&id).expect("worker record");
+        let _ = settle_worker(&handle, &mut events, &id).await;
+
+        let resumed = WorkerResume
+            .run(
+                &json!({"worker": id.as_str()}),
+                &ToolContext {
+                    runtime: Some(Arc::clone(&handle.inner)),
+                    ..ToolContext::default()
+                },
+            )
+            .expect("the resume tool runs");
+        assert!(resumed.ok, "{}", resumed.content);
+
+        // Nobody pokes the worker again: the continuation turn runs on its own, and both its
+        // prompt and its progress land in the worker's journal.
+        let _ = settle_worker(&handle, &mut events, &id).await;
+        assert_eq!(
+            handle.inner.workers.by_id(&id).unwrap().status,
+            WorkerStatus::Done,
+            "the resumed turn finished by itself"
+        );
+        let store = vikram_store::Store::open(&crate::config::database_path()).unwrap();
+        let messages: Vec<String> = store
+            .replay_messages(&record.session)
+            .unwrap()
+            .into_iter()
+            .filter_map(|row| {
+                serde_json::from_value::<Message>(row.payload.get("message").cloned()?)
+                    .ok()
+                    .map(|message| message.text_body())
+            })
+            .collect();
+        assert!(
+            messages
+                .iter()
+                .any(|text| text.contains("Continue your brief from where you stopped")),
+            "the continuation turn was launched: {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|text| text.contains("the resumed turn made progress")),
+            "the resumed turn recorded progress without a second poke: {messages:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restored_partial_worker_resumes_as_a_running_turn_after_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let (id, session) = spawn_then_crash(
+            dir.path(),
+            vec![vec![
+                ProviderEvent::ToolCall(vikram_contracts::ToolCall::new(
+                    "fs.read",
+                    serde_json::json!({"path": "scope"}),
+                )),
+                ProviderEvent::Finished {
+                    input_tokens: Some(4),
+                    output_tokens: Some(4),
+                },
+            ]],
+        )
+        .await;
+
+        // The restart: the same home, a fresh process, and a model that answers. The restored
+        // worker must come back as a running turn, not a row waiting for a poke.
+        let provider = ScriptedProvider::new(vec![vec![
+            ProviderEvent::TextDelta("finished it after the restart".into()),
+            ProviderEvent::Finished {
+                input_tokens: Some(4),
+                output_tokens: Some(4),
+            },
+        ]]);
+        let runtime = Runtime::start_with_provider(config_for(dir.path()), provider)
+            .await
+            .expect("runtime boots with the scripted provider");
+        let handle = runtime.handle();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if handle.inner.workers.by_id(&id).unwrap().status == WorkerStatus::Done {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the restored worker never resumed as a running turn"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let done = handle.inner.workers.by_id(&id).unwrap();
+        let artifact_id = done
+            .artifact
+            .clone()
+            .expect("the resumed turn produced a result");
+        let store = vikram_store::Store::open(&crate::config::database_path()).unwrap();
+        let content =
+            std::fs::read_to_string(&store.get_artifact(&artifact_id).unwrap().unwrap().path)
+                .unwrap();
+        assert!(
+            content.contains("finished it after the restart"),
+            "{content}"
+        );
+        // The continuation ran in the session the record kept, and the parent heard the result.
+        assert!(
+            handle.inner.session(&session).is_none(),
+            "the finished worker is reaped one-shot"
+        );
+        let parent = handle.inner.session(&done.parent).expect("parent is live");
+        assert!(
+            parent.messages().iter().any(|m| m
+                .text_body()
+                .contains("finished — result stored as artifact")),
+            "the orchestrator was told the restored worker finished"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restored_workers_failed_turn_lands_it_back_partial_with_the_failure_journaled() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let (id, session) = spawn_then_crash(
+            dir.path(),
+            vec![vec![
+                ProviderEvent::ToolCall(vikram_contracts::ToolCall::new(
+                    "fs.read",
+                    serde_json::json!({"path": "scope"}),
+                )),
+                ProviderEvent::Finished {
+                    input_tokens: Some(4),
+                    output_tokens: Some(4),
+                },
+            ]],
+        )
+        .await;
+
+        // The model is gone on restart: the restored turn fails, and unattended that must not
+        // walk the retry-and-reassign ladder — the script has no second answer, so a retry turn
+        // would end idle and finish the worker. Landing partial instead is the honest state.
+        let provider = ScriptedProvider::raw(vec![vec![Err(VikramError::ProviderRejected(
+            "model is gone".into(),
+        ))]]);
+        let runtime = Runtime::start_with_provider(config_for(dir.path()), provider)
+            .await
+            .expect("runtime boots with the scripted provider");
+        let handle = runtime.handle();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if handle.inner.workers.by_id(&id).unwrap().status == WorkerStatus::Partial {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the restored worker never landed back in partial"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            handle.inner.session(&session).is_some(),
+            "the worker session is kept for a deliberate resume, not reaped by a retry"
+        );
+        let parent = handle
+            .inner
+            .session(&handle.inner.workers.by_id(&id).unwrap().parent)
+            .expect("the parent came back at boot");
+        assert!(
+            parent
+                .messages()
+                .iter()
+                .any(|m| m.text_body().contains("failed its resumed turn")),
+            "the failure was journaled on the orchestrator's transcript"
+        );
     }
 
     #[tokio::test]

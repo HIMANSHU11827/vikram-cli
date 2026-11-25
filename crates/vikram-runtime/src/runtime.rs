@@ -8,7 +8,7 @@
 // parameter lists are the row fields, and grouping them would hide which field is which.
 #![allow(clippy::too_many_arguments)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -702,6 +702,11 @@ pub(crate) struct RuntimeInner {
     /// Set once the periodic self-check task is spawned; a second
     /// [`RuntimeInner::spawn_self_check`] call is refused so the check can never double-schedule.
     pub self_check_scheduled: AtomicBool,
+    /// Workers whose current run was started by boot restore, not by a deliberate
+    /// `worker.resume`: a failed turn lands them back in partial instead of the retry-and-reassign
+    /// ladder, which unattended would keep spawning sessions for as long as the model is
+    /// unreachable. Process-local on purpose — a deliberate resume keeps the ordinary ladder.
+    pub boot_resumed: Mutex<HashSet<crate::orchestrator::WorkerId>>,
     /// Self-check ticks completed, for tests and diagnostics.
     pub self_check_ticks: AtomicU64,
     /// Monotonic sequence for `RuntimeEvent::Activity`; ids derive from it so a consumer can order
@@ -1399,20 +1404,18 @@ impl RuntimeInner {
     }
 
     /// One line about the machine this runs on, read from the host profile the evolution probes
-    /// keep. Frozen for the life of the process: the figures move slowly, and a line that changed
-    /// every turn would spend the prompt cache for nothing.
+    /// keep. Re-read from the store on every call so a reading a self-check pass refreshed is
+    /// what the next turn's prompt shows: the row is one small SQLite read at a once-per-turn
+    /// call site, and the line only moves when a pass overwrites the row, so a provider's
+    /// prompt cache is spent at most once per refresh interval, not per turn.
     pub fn machine_line(&self) -> Option<String> {
-        static LINE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-        LINE.get_or_init(|| {
-            let engine = self
-                .learning
-                .evolution
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let profile = engine.mapek.host_profile().ok()?;
-            vikram_evolution::mapek::describe_host_profile(&profile)
-        })
-        .clone()
+        let engine = self
+            .learning
+            .evolution
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let profile = engine.mapek.host_profile().ok()?;
+        vikram_evolution::mapek::describe_host_profile(&profile)
     }
 
     /// Let the next prompt pick up a memory-file write made after the process started.
@@ -2646,6 +2649,28 @@ impl RuntimeInner {
                 .evolution
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            // The endpoint probe is (re)applied from the operator's config
+            // every pass, so a config edit takes effect on the next check;
+            // an unchanged configuration is a no-op inside the loop.
+            let endpoint_probe = worker
+                .config
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .evolution
+                .endpoint_probe
+                .clone();
+            engine.mapek.configure_endpoint_probe(endpoint_probe);
+            // The integrity watch is (re)applied from the operator's config
+            // the same way: a config edit takes effect on the next check,
+            // and `None` or an empty list runs no probe at all.
+            let integrity_watch = worker
+                .config
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .evolution
+                .integrity_watch
+                .clone();
+            engine.mapek.configure_integrity_watch(integrity_watch);
             let data = engine.mapek.monitor().map_err(|e| e.to_string())?;
             let analysis = engine.mapek.analyze(&data).map_err(|e| e.to_string())?;
             let opportunities = if scan_opportunities {
@@ -3314,6 +3339,7 @@ impl Runtime {
             last_tokens_per_sec: Mutex::new(None),
             review_tasks: Arc::new(AtomicU64::new(0)),
             self_check_scheduled: AtomicBool::new(false),
+            boot_resumed: Mutex::new(HashSet::new()),
             self_check_ticks: AtomicU64::new(0),
             activity_seq: AtomicU64::new(0),
         });
@@ -3422,6 +3448,12 @@ impl Runtime {
                 false,
             );
         }
+
+        // The partial workers restored above only become turns now that the sessions they run in
+        // are back: the same launch `worker.resume` uses, so a restored worker continues its task
+        // instead of sitting as a row until someone pokes it. A worker that cannot run (its
+        // session or its model is gone) is reported here, never allowed to fail the boot.
+        inner.resume_restored_workers();
 
         // Bootstrap a default user/profile/identity if none exist, so multi-user isolation has a
         // starting account without assuming a single global user.
@@ -8896,6 +8928,72 @@ mod tests {
             sensitivity: vikram_evolution::Sensitivity::Private,
             metadata: serde_json::json!({}),
         }
+    }
+
+    #[tokio::test]
+    async fn a_refreshed_profile_shows_in_the_next_machine_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let runtime = Runtime::start(config_for(dir.path())).await.unwrap();
+        let handle = runtime.handle();
+
+        // Boot spawns a self-check whose first tick fires immediately and whose pass
+        // rewrites the profile row; saving a synthetic row before that refresh finishes
+        // would have the pass overwrite it mid-test. Its store event is written after
+        // the refresh, so seeing one means no other pass runs for an hour.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            let events = handle
+                .evolution()
+                .store
+                .list_events(Some("self-check"), 10)
+                .unwrap_or_default();
+            if events.iter().any(|e| e.kind == "self_check") {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("the startup self-check never refreshed the profile row");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        let first = handle
+            .inner
+            .machine_line()
+            .expect("the probes can read this host");
+
+        // Figures this host cannot produce, so the two lines cannot match by accident.
+        let refreshed = vikram_evolution::mapek::HostProfile {
+            cpus: 1,
+            memory_total_bytes: 5 * 1024 * 1024 * 1024,
+            disk_total_bytes: 9 * 1024 * 1024 * 1024,
+            disk_free_bytes: 3 * 1024 * 1024 * 1024,
+            failed_services: Some(7),
+            default_route: false,
+            captured_ms: 1_000,
+        };
+        handle
+            .evolution()
+            .mapek
+            .store()
+            .save_engine_record(
+                "mapek.host",
+                "profile",
+                &serde_json::to_value(&refreshed).unwrap(),
+            )
+            .expect("the refreshed profile row is saved");
+
+        let second = handle
+            .inner
+            .machine_line()
+            .expect("the refreshed profile is readable");
+
+        assert_ne!(
+            second, first,
+            "a refreshed profile must not read as the process-start one"
+        );
+        assert!(second.contains("1 CPUs"), "{second}");
+        assert!(second.contains("7 failed services"), "{second}");
     }
 
     #[tokio::test]

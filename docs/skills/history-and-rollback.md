@@ -13,21 +13,25 @@ rollback mechanism.
 
 ## Manifest
 
-`Manifest` records: skill name, content hash (`hash_dir`), timestamp (`at_ms`), and the operation
-that produced it. `History::record(Manifest)` appends. `record` **merges** into the on-disk log, so
-a reload is required to see your own write (deviation D3).
+`Manifest` records: `name`, optional `version`, `content_hash` (`hash_dir`), `source`, `rev`,
+`installed_ms`, and `files: Vec<(relative path, per-file hash)>`. The log itself is
+`<state_dir>/history/<skill-name>/history.json`, with snapshots under `.../<skill-name>/snapshots/`.
+`History::record(Manifest)` appends and persists.
 
 ## Hashing
 
-`hash_dir(&Path) -> Result<String>` computes a FNV-1a hash over the directory contents. It is
-deterministic: the same bytes produce the same hash regardless of file order. Only file contents
-are hashed; metadata (mtime, mode) is not.
+`hash_dir(&Path) -> Result<String>` computes an FNV-1a 64 hash over the directory contents, as 16
+lowercase hex digits. It is deterministic: the same bytes produce the same hash regardless of file
+order. Only file contents are hashed; metadata (mtime, mode) is not.
 
 ## Rollback
 
-- `History::detect_local_changes(dir)` compares the current directory hash to `latest()`.
-- `History::snapshot(dir, at_ms)` records a new manifest for the current state.
-- `History::rollback(dir)` restores the directory to `previous()`'s hash, if it exists.
+- `History::detect_local_changes(dir) -> Result<bool>` compares the current directory hash to the
+  latest manifest.
+- `History::snapshot(dir, at_ms) -> Result<Vec<(String, String)>>` records a manifest and snapshot
+  for the current state, returning per-file hashes.
+- `History::rollback(dir) -> Result<Manifest>` restores the previous snapshot, refusing to clobber
+  local edits.
 
 CLI: `vikram skills rollback <name> [--yes]` restores the previous version and prints the new hash.
 

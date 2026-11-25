@@ -1,8 +1,13 @@
 # Vikram build plan — from the capability ledger to a working assistant
 
-Status: 2026-11-23. Companion to `docs/plans/2026-11-23-jarvis-capabilities.md`, which holds all
+Status: 2026-11-23. Companion to `docs/plans/2026-11-23-companion-capabilities.md`, which holds all
 85 capabilities with `path:line` evidence and their status. This file is the work order: what is
 built next, in what order, and what test proves it.
+
+Last verified: **2026-11-24** against this working tree (21 crates, 320 Rust files, 301,839 Rust
+lines). The acceptance tests named below were located by symbol with `grep -rn "fn <test>" crates`,
+not by a full `cargo test --workspace` run; the per-crate runs quoted in the log are the numbers
+that were actually read. Item-by-item state: see "Item status (verified 2026-11-24)" at the end.
 
 Rule of record (from the ledger): a capability moves to `have` only when a production caller exists
 and a test names the behaviour. A phase is not done while a doc still describes it wrongly.
@@ -63,9 +68,14 @@ and a failed build is a message, not a correction.
 8. **Machine observation** (row 46) — proactive help currently watches only its own jobs and file
    watches. Add disk-fill, failed-service and long-run thresholds to the hourly self-check, with
    quiet-hours and presence respected. Acceptance: `a_disk_above_the_threshold_is_reported_once`.
-9. **Network reachability** (row 50) — `mapek` hardcodes `network_active: false`. Probe a configured
-   endpoint with a timeout, and report only on a transition. Acceptance:
-   `a_lost_endpoint_is_reported_on_the_transition_not_every_tick`.
+9. **Network reachability** (row 50) — done. `evolution.endpoint_probe` in `config.json`
+   (`host`/`port`/`timeout_ms`, default off = the gateway probe preserved) probes a bounded
+   `TcpStream::connect_timeout`; `network_active` now follows the configured reading, reports only
+   on a durable transition, and switching the probe target re-baselines instead of minting a false
+   `lost`. Tests: `a_lost_endpoint_is_reported_on_the_transition_not_every_tick`,
+   `a_loop_without_a_configured_endpoint_reports_no_activity_and_no_transition`,
+   `a_probe_timeout_is_a_lost_endpoint_within_its_budget`,
+   `switching_the_probe_target_rebaselines_instead_of_reporting_a_change`.
 
 ## Phase P4 — operations the operator actually runs
 
@@ -273,4 +283,62 @@ mistake and where a signal never reached an actuator:
   (`cargo test --workspace --exclude wavo`). The vendored wavo crate contributes its own tests and
   two known hazards on this host: `--test models` downloads GGUF files (54 failures offline) and
   `gpu::tests::gemm` hangs.
+
+## Cycle 5 — routing by evidence, and a workers console
+
+- **62 Model Routing → ranked by measured outcomes.** `crates/vikram-evolution/src/routing.rs`:
+  `score_models(&[Experience], category)` reads `experience.metadata["model"]`, counts a success only
+  on `ExperienceOutcome::Success`, and sorts rate → samples → newest → name; `best_model(..., min_samples)`
+  applies the sample floor *before* choosing, so one lucky turn never wins. No model-name substring
+  guessing anywhere (the old `select_model_for_task` heuristic is not reused). Tests
+  `a_model_with_a_better_record_wins`, `a_single_sample_is_not_enough_to_win` and four more;
+  `cargo test -p vikram-evolution` → 184 passed. Now wired end to end: the turn stamps the serving
+  model into `growth.model` at the provider-call site (`turn.rs:1004`, first round wins) and
+  `experience_metadata` records it under `metadata["model"]`; `build_completion_request` routes a
+  session with no explicit model through `routed_model` (`turn.rs:3583`: `best_model` over the
+  agent's 50 most recent experiences, category from the most recent, `ROUTED_MODEL_MIN_SAMPLES = 5`,
+  else `default_model()`, and the ModelRequest hook still sees — and can still override — the routed
+  choice). Tests `the_recorded_experience_names_the_model_that_served_the_turn`,
+  `a_turn_without_an_explicit_model_runs_on_the_model_the_record_proves`,
+  `a_model_with_too_few_recorded_turns_is_not_routed_to`; `cargo test -p vikram-runtime --lib` →
+  1,200 passed, 0 failed.
+- **`vikram workers` console.** `crates/vikram-cli/src/workers.rs` lists the durable `workers` table
+  (`Store::list_workers`, oldest first) with `--status` filtering, and shows one worker's brief, model,
+  artifact and waiting notes (`Store::get_worker`). Honest empties: "no delegated workers have been
+  recorded yet", "no worker is `{state}`; N worker(s) on record", "no worker named `{id}`".
+  Four tests. Verified after the earlier OOM: `cargo test -p vikram-cli` → 242 passed, 0 failed
+  (`CARGO_BUILD_JOBS=2`).
+- **A local text embedder** (`crates/vikram-runtime/src/embed.rs`) makes the 0.15 cosine term in recall
+  scoring real for the first time; it was structurally zero because no embedder existed.
+
+## Item status (verified 2026-11-24)
+
+Each row was checked by locating the named acceptance test and the production symbol it proves,
+with `grep -rn "fn <test name>" crates --include='*.rs'`. "Done" means both were found; it does
+not mean the whole workspace suite was re-run in this pass.
+
+| item | state | evidence in the tree |
+|---|---|---|
+| P1.1 repair hook | done | `tools/verify.rs` — `a_failed_verify_attempts_a_repair_and_reports_each_attempt`, `a_repair_instruction_names_the_file_the_error_points_at`, `a_timed_out_attempt_does_not_retry` |
+| P1.2 unverified-change reminder | done | `turn.rs` — `an_edited_tree_is_flagged_until_it_is_verified`, `a_read_only_turn_does_not_flag_the_tree`, `the_reminder_is_said_once_per_session` |
+| P1.3 claim-vs-diff | done | `turn.rs` — `a_claim_about_a_file_the_diff_does_not_touch_is_flagged`, `a_claim_the_diff_supports_is_not_flagged`, `a_conversational_answer_naming_a_file_is_not_flagged` |
+| P2.4 profile-scoped entities | done | `vikram-store/src/lib.rs` — `an_entity_created_for_a_profile_is_listed_only_there`, `two_profiles_can_each_own_an_entity_with_the_same_slug` |
+| P2.5 affect in the dialectic | done | `dialectic.rs` — `an_explicit_tone_note_changes_the_next_turn`, `punctuation_does_not_create_a_tone_signal`, `a_negated_feeling_is_not_a_tone` |
+| P2.6 calendar anticipation | done | `runtime.rs` — `a_session_start_names_the_next_scheduled_job` |
+| P3.7 worker peer channel | done | `orchestrator.rs` — `a_worker_reads_a_note_from_a_sibling_once`; `tools/worker_note.rs` — `a_note_posted_by_one_worker_is_read_once_by_another` |
+| P3.8 machine observation | done | `mapek.rs` — `a_disk_above_the_threshold_is_reported_once` (plus the failed-service and route probes) |
+| P3.9 network reachability | done | `mapek.rs` — `a_lost_endpoint_is_reported_on_the_transition_not_every_tick`, `a_probe_timeout_is_a_lost_endpoint_within_its_budget`, `switching_the_probe_target_rebaselines_instead_of_reporting_a_change` |
+| P4.10 database backup | done | `tools/db.rs` — `a_backup_is_readable_and_passes_integrity`, `a_destination_inside_the_source_is_refused` |
+| P4.11 deployment | done | `tools/deploy.rs` — `a_deploy_without_a_rollback_command_is_refused`, `a_failed_deploy_runs_the_rollback` |
+| P4.12 threat signal | done | `tools/threat.rs` — `a_failed_login_burst_is_reported_with_its_source`, `an_unreadable_log_is_reported_as_no_claim` |
+| P5.13 research ranking | done | `tools/research.rs` — `two_sources_that_disagree_are_reported_as_a_conflict` |
+| P5.14 XLSX named ranges | done | `tools/doc.rs` — `a_named_range_is_read_by_its_sheet_and_bounds`, `an_unknown_range_name_lists_the_names_that_exist` |
+| P5.15 ensemble | done | `tools/cross_check.rs` — `two_models_that_diverge_are_both_shown`, plus the judge tests `a_judge_that_answers_appends_one_merged_verdict`, `a_failed_judge_falls_back_to_both_answers_with_an_honest_note` |
+| P5.16 self-optimization | done | `vikram-evolution/tests/self_trial.rs` — `a_self_change_that_worsens_the_benchmark_is_rolled_back`, `a_self_change_that_improves_the_benchmark_is_kept` |
+| P6.17 arc-reactor status | **partial** | `tui/src/widgets/panels.rs:524-541` draws `◌ asleep` and `◐ dozing` (ASCII `zzz`/`nap`); awake draws no segment, `▲ degraded` is not drawn anywhere, and the named test `the_status_glyph_follows_liveness` does not exist. The command `/liveness` (`commands.rs:219`, alias of the presence command) does exist |
+| P6.18 team HUD | done | `tui/src/app.rs` — `the_hud_lists_a_restored_worker` over `App::worker_lines()` (the durable `workers` rows) |
+
+No item is marked done on the strength of a doc claiming it; every "done" above has a test symbol
+in the tree. P6.17 is the one acceptance test in this plan that was never written.
+
 

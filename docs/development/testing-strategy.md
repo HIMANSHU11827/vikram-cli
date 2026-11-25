@@ -6,6 +6,17 @@ above it is stochastic and belongs in a logged eval harness with statistics, not
 VIKRAM rejects mock *production* providers; a scripted fake provider exists ONLY as a test
 fixture (see "Fake provider containment").
 
+> **Implementation status (2026-11-24):** this is a **proposal, not a description of the
+> tree**. Adopted: `.github/workflows/ci.yml` runs `cargo fmt --check`, `cargo test
+> --workspace --all-targets` and `cargo clippy` (no `-D warnings`) on hosted
+> ubuntu/windows/macos. Not adopted, because the pieces do not exist in the workspace:
+> `crates/testfx` (`ScriptedProvider`, `.vikramtape` fixtures, the `test-fx`
+> containment check), `crates/vikram-metrics`, `evals/`, `metrics/budgets.toml`,
+> `cargo nextest`, `insta` in CI (the crate is a workspace dependency but no
+> workflow runs `cargo insta`), `proptest`, `criterion`/`dhat`, the L5 chaos matrix and
+> the L8 model-backed eval harness. The CI file carries these deviations as comments at
+> the relevant jobs. Read §1–§9 as the plan; read the workflow for what runs today.
+
 ## 1. Test layers
 
 | Layer | Scope | Determinism | Where it runs |

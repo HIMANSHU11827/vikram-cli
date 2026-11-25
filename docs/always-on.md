@@ -3,7 +3,13 @@
 Status: 2026-11-21. Scope: how Vikram maintains a persistent, always-available
 presence without violating session isolation, memory scoping, or the
 deny-first permission model. Companion to `docs/voice-plan.md` (voice is one
-input to this session, not the session itself) and `docs/jarvis-class.md`.
+input to this session, not the session itself) and `docs/companion-class.md`.
+
+**Implementation status:** §1 is built. The liveness states (awake/dozing/asleep) exist today in
+`crates/vikram-daemon/src/presence.rs` and move with `vikram daemon presence|sleep|doze|wake`
+(and `/presence`, `/sleep`, `/doze`, `/wake` in the TUI). The *presence session* in §2 — one durable
+conversational session every surface resolves to — is still a design target: sessions are durable,
+but no surface yet resolves "talk to Vikram" to a designated session.
 
 ## 0. What "always-on" must mean here
 
@@ -57,8 +63,8 @@ Three states, all store-visible:
 | `dozing` | Runtime up, triggers suppressed (quiet hours, idle timeout, operator `/sleep`) | policy or explicit command |
 | `asleep` | Process down | exit/crash — detected on next boot via heartbeat staleness |
 
-Transitions are audited (same ledger as job runs). `vikram status` (or TUI
-status line) reports presence state honestly — never "online" when asleep.
+Transitions are audited (same ledger as job runs). `vikram daemon presence` (or the TUI
+`/presence` panel and status line) reports presence state honestly — never "online" when asleep.
 
 ### 2.3 Proactive surface
 
@@ -107,7 +113,7 @@ trigger fires → quiet-hours check → permission check → job/turn runs
 
 - awake/dozing/asleep transitions, `/sleep` + `/wake` commands, status
   surfacing, heartbeat-staleness detection.
-- **Accept:** `vikram status` reports correct state across daemon
+- **Accept:** `vikram daemon presence` reports correct state across daemon
   start/stop; every transition writes an audit row; tests cover each
   transition and the stale-heartbeat path.
 
@@ -134,7 +140,7 @@ trigger fires → quiet-hours check → permission check → job/turn runs
 - **Proactivity is bounded.** Trigger volume is capped per window; a noisy
   trigger source cannot spam the presence session (rate limit + dedup).
 - **One presence per profile.** Multi-user deployments get one presence
-  session each; there is no shared "house JARVIS" crossing profile isolation.
+  session each; there is no shared "house assistant" crossing profile isolation.
 - **Context rot is real.** A never-compacted presence session degrades;
   compaction cadence is part of the design, not an afterthought.
 - **Cost.** Every proactive turn is a real model call. Budgets and quiet

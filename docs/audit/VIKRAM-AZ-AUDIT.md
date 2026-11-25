@@ -5,6 +5,23 @@
 **Method:** Multi-pass codebase inspection (12 passes), competitor source reads, dependency analysis.  
 **Rule:** No source code modified during audit.
 
+> **Status 2026-11-24 (verified against this working tree):** the file is a historical
+> 2026-11-03 snapshot. Scale today: **21 crates, 320 Rust files, 301,839 Rust
+> lines, 4,248 test functions** — not the 9 crates / ~15k LOC / ~775 tests in the
+> header below, and not the 17 crates / 246,781 LOC / 3,387 tests in the 2026-11-22
+> block further down. Every crate added since is listed in
+> `docs/audit/FEATURE_AUDIT.md`. Findings since closed that this file predates:
+> semantic memory (local embeddings, `crates/vikram-runtime/src/embed.rs` + cosine
+> recall), model routing (`vikram-evolution/src/routing.rs`), presence/liveness
+> (`vikram-daemon/src/presence.rs`), the claim-vs-diff check (`turn.rs`), and the
+> companion UI (`vikram-companion`, `vikram-companion-overlay`). The `vikram-kernel`
+> sections remain moot. Live status: `CONTINUE.md`, `docs/comparison.md`.
+> The mid-file claims "no code indexing", "no semantic search / no BM25 / no hybrid
+> search" and "no embeddings" (the W-122/W-123/W-128 rows and the §11, §14, §16, §18
+> finding lists) are all false today: `vikram-codeindex` exists, memory recall fuses
+> BM25 over FTS5 with a local cosine leg (`memory.rs`, `embed.rs`), and `vikram-acp`
+> exists.
+
 ---
 
 ## 0. Executive Summary
@@ -557,8 +574,8 @@ Working Memory (in-turn context)
 | W-119 | Performance | Skills budgets hardcoded (16k/24k/48k/12k/32) |
 | W-120 | Performance | TUI collapse thresholds hardcoded (88 width, 16 height) |
 | W-121 | Performance | CLI column widths hardcoded |
-| W-122 | UX | No code indexing (agentic grep only) |
-| W-123 | UX | No ACP support (can't host or be hosted by other agents) |
+| W-122 | UX | ~~No code indexing (agentic grep only)~~ **REFUTED (2026-11-22): `vikram-codeindex` — tree-sitter symbols, SQLite index, repo map** |
+| W-123 | UX | ~~No ACP support (can't host or be hosted by other agents)~~ **REFUTED (2026-11-22): `vikram-acp` — JSON-RPC 2.0 client + server, experimental (no dependents)** |
 | W-124 | UX | ~~No durable mid-turn resume~~ **PARTIAL (2026-11-22): `recover_interrupted_session` + `vikram sessions interrupted [--recover]` landed (`a1fecc9`); execution-resume across a crash mid-turn is still missing** |
 | W-125 | UX | ~~No sandbox~~ **REFUTED (2026-11-22): `vikram-sandbox` — bubblewrap/seatbelt/landlock, Windows JobObjects stub, honest pass-through (`lib.rs:21-28`)** |
 | W-126 | UX | ~~No scheduling/proactive triggers~~ **REFUTED (2026-11-22): `vikram-daemon` — cron + `on <trigger>` event schedules, quiet hours, audit (`196f731`)** |
@@ -703,7 +720,7 @@ Working Memory (in-turn context)
 | Tool injection (malicious tool args) | Medium | High | Policy evaluation | Floor only vetoes Write, not Execute |
 | Malicious files | Medium | Medium | Path resolution within workspace | No file type validation |
 | Malicious plugins | Low | High | Plugin manifests + integrity | No sandbox, no signing |
-| Unsafe shell commands | High | High | Policy rules + approval | No OS sandbox, compound command splitting |
+| Unsafe shell commands | High | High | Policy rules + approval | ~~No OS sandbox~~ (since `vikram-sandbox`), compound command splitting |
 | Secret leakage | Medium | High | Redaction in evolution | No secret scanning in runtime |
 | Credential storage | Medium | High | SQLite (no encryption) | No at-rest encryption |
 | Permission escalation | Low | High | Deny-first + floor | Floor bypassable via Trust::Model hardcoding |
@@ -719,7 +736,8 @@ Working Memory (in-turn context)
 
 ### 11.2 Security Gaps
 
-1. **No OS sandbox** — policy-only enforcement, no process isolation (Codex has Seatbelt/bwrap/Landlock).
+1. **No OS sandbox** *(since built: `vikram-sandbox` — bwrap/seatbelt/landlock)* — policy-only
+   enforcement, no process isolation at the time (Codex has Seatbelt/bwrap/Landlock).
 2. **No taint tracking** — observations flow into model context without trust labels (Gemini has taint model).
 3. **Floor bypassable** — Trust hardcoded to Model means floor vetoes don't apply correctly to user/host actions.
 4. **No secret scanning** — runtime doesn't scan for secrets in tool outputs or memory.
@@ -826,8 +844,12 @@ Working Memory (in-turn context)
 - **Memory**: SQLite KV store, per user/profile/entity isolation.
 - **Context**: Markdown file loader with mtime-based invalidation, token budgeting, duplicate prevention.
 - **No code indexing**: No tree-sitter, no symbol database, no embeddings, no repo-map.
-- **No semantic search**: No vector DB, no BM25, no hybrid search.
-- **No knowledge graph**: No entity relationships, no graph-based retrieval.
+  *(2026-11-22: `vikram-codeindex` — tree-sitter symbols, SQLite index, repo map; embeddings
+  exist in `crates/vikram-runtime/src/embed.rs`.)*
+- **No semantic search**: No vector DB, no BM25, no hybrid search. *(2026-11-22: `memory.rs`
+  `hybrid_recall` — BM25 over FTS5 + cosine over local embeddings, MMR rerank.)*
+- **No knowledge graph**: No entity relationships, no graph-based retrieval. *(2026-11-22:
+  `relations` / `relation_facts` / `projects` tables, injected via `known_relations`.)*
 
 ### 14.2 Recommendations
 
@@ -954,8 +976,12 @@ Working Memory (in-turn context)
 1. **vikram-evolution crate exists but is completely dormant** — constructed at boot, never called.
 2. **Two incompatible learning systems** — JSON (runtime) + SQLite (evolution) with parallel types.
 3. **Dead hive.rs module** — entire team abstraction unused.
-4. **MCP serve is a stub** — prints success without starting server.
+4. **MCP serve is a stub** — prints success without starting server. *(Refuted
+   2026-11-22: real deny-first JSON-RPC stdio server — `main.rs:2595`,
+   `crates/vikram-mcp/src/server.rs`.)*
 5. **MCP runtime uses null stdio** — cannot communicate with child processes.
+   *(Refuted 2026-11-22: the child's stdin/stdout are piped and used —
+   `crates/vikram-mcp/src/client.rs:483-485`.)*
 6. **Trust hardcoded to Model in kernel** — undermines provenance design.
 7. **Grants widening not self-enforcing** — relies on caller convention.
 8. **Approval tickets unaddressable** — no id, no revoke.
@@ -1062,9 +1088,12 @@ Working Memory (in-turn context)
 ### 18.2 From Competitor Research
 
 1. **No code indexing** — all competitors use agentic grep; Aider's repo-map is dormant.
+   *(Since built: `vikram-codeindex`.)*
 2. **ACP is the orchestration rail** — no Rust implementation exists; Vikram should build vikram-acp.
+   *(Since built: `vikram-acp`, experimental — nothing depends on it yet.)*
 3. **No durable mid-turn resume** — all competitors punt on crash recovery at step granularity.
 4. **No OS sandbox** — only Codex has real sandbox; Hermes ties isolation to terminal backend.
+   *(Since built: `vikram-sandbox`.)*
 5. **No scheduling/proactive triggers** — OpenClaw/Hermes proved demand; event-native triggers unclaimed in Rust.
 6. **No local model support** — only Goose has real local inference (llama.cpp + MLX).
 7. **No verification loop** — biggest capability gap in the category.
@@ -1339,9 +1368,16 @@ VIKRAM is a **well-architected but incomplete** AI agent harness. Its core desig
 
 2. **Reliability gaps**: Silent error swallowing is pervasive. Poisoned mutex panics. No error chaining. No graceful degradation.
 
-3. **Security gaps**: No OS sandbox. No taint tracking. Floor bypassable via Trust hardcoding. MCP serve is a stub. No secret scanning. No at-rest encryption.
+3. **Security gaps**: No OS sandbox *(2026-11-22: `vikram-sandbox` exists — bwrap,
+   seatbelt, landlock)*. No taint tracking. Floor bypassable via Trust hardcoding
+   *(refuted: per-origin stamping, `turn.rs`)*. MCP serve is a stub *(refuted: real
+   server)*. No secret scanning. No at-rest encryption.
 
-4. **Capability gaps**: No code indexing. No ACP. No durable mid-turn resume. No scheduling. No local models. No verification loop. No A2A.
+4. **Capability gaps**: No code indexing *(2026-11-22: `vikram-codeindex`)*. No ACP
+   *(`vikram-acp`, experimental, no dependents)*. No durable mid-turn resume *(partial:
+   interrupted-session recovery landed)*. No scheduling *(`vikram-daemon`)*. No local
+   models. No verification loop *(`verification.rs` + `verify`)*. No A2A *(gateway
+   `a2a` module)*.
 
 5. **Performance gaps**: Hardcoded limits everywhere. Heuristic token counting. No actual profiling or optimization.
 

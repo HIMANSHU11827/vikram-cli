@@ -1,12 +1,19 @@
-# Jarvis-class Upgrade Implementation Plan
+# Companion-class Upgrade Implementation Plan
+
+> **Status 2026-11-24:** historical execution plan (2026-11-22). The Step 0 gate it
+> asks for landed — the voice crate is in the workspace — and the workspace is now
+> **21 crates**, not 16. Task outcomes were re-checked only where the capability
+> ledger records them: voice, memory/learning, HUD and daemon proactivity are in the
+> tree; the plan's line references are stale. Current ledger and work order:
+> `docs/plans/2026-11-23-companion-capabilities.md`, `docs/plans/2026-11-23-companion-build-plan.md`.
 
 > **For Claude:** REQUIRED SUB-SKILL: Use godmode:delegated-execution (user pre-chose
 > parallel sub-agents) — dispatch one worker per track, disjoint crate ownership,
 > main agent integrates.
 
-**Goal:** Convert Vikram into a JARVIS-class CLI assistant — multi-agent orchestrator
-core, finished voice loop, Jarvis console (arc-reactor glyph + team HUD), daemon
-proactivity — per `docs/plans/2026-11-22-jarvis-upgrade-design.md`.
+**Goal:** Convert Vikram into a companion-class CLI assistant — multi-agent orchestrator
+core, finished voice loop, companion console (arc-reactor glyph + team HUD), daemon
+proactivity — per `docs/plans/2026-11-22-companion-upgrade-design.md`.
 
 **Architecture:** Step 0 lands the uncommitted Phase D voice WIP on master, then four
 parallel workers on disjoint crates (runtime+policy+store / voice+cli / tui / daemon),
@@ -38,12 +45,12 @@ FMT_EXIT, CLIPPY_EXIT, TEST_EXIT.
 - clippy/test failures NOT in voice files → fix as separate minimal commits first.
 - clippy/test failures IN voice files, trivial → fix, proceed.
 - failures IN voice files, deep → commit the 16 non-voice modified files as
-  `feat: jarvis daemon triggers and personality harness follow-up` (only if they
+  `feat: companion daemon triggers and personality harness follow-up` (only if they
   pass independently), and hand the voice files to Task 2's worker as their
   starting state (still uncommitted, owned by that worker).
 
 **Step 3:** Commit everything that is verified green as ONE commit:
-`feat: land jarvis phase D voice wip (push-to-talk loop)` — voice crate, voice.rs,
+`feat: land companion phase D voice wip (push-to-talk loop)` — voice crate, voice.rs,
 cli/tui/runtime integration points.
 
 **Verify:** `git status --porcelain` empty; `git log --oneline -1` shows the commit;
@@ -85,7 +92,7 @@ do not build a parallel mechanism.
 
 ---
 
-### Task 2: JARVIS Phases A+B, relationship model, semantic verification [WORKER A, after Task 1]
+### Task 2: Companion Phases A+B, relationship model, semantic verification [WORKER A, after Task 1]
 
 **Owns:** same crates as Task 1. Starts only after Task 1 commits.
 
@@ -102,7 +109,7 @@ do not build a parallel mechanism.
   — proving "tests pass" requires "feature exists".
 
 **Verify:** per-crate tests green, clippy clean, fmt clean.
-**Commit:** `feat: jarvis phases a+b — presence, liveness, relationship rows`.
+**Commit:** `feat: companion phases a+b — presence, liveness, relationship rows`.
 
 ---
 
@@ -132,7 +139,7 @@ still cover the state machine), clippy, fmt.
 
 ---
 
-### Task 4: Jarvis console in the TUI [WORKER C: console]
+### Task 4: Companion console in the TUI [WORKER C: console]
 
 **Owns:** `crates/vikram-tui/**` only. Parallel with Tasks 1/3/5 — no shared files.
 If it needs events from voice/daemon, define the event TYPE it consumes against the
@@ -181,7 +188,7 @@ view-model tests):**
 **Step 3:** Fold in the 3 doc-check reports (root/docs/periphery) → update
 CONTINUE.md, AGENTS.md, and any flagged md file per the user's standing order
 ("update your agents .md osurl .md and others").
-**Step 4:** One integration commit: `docs: jarvis upgrade integration and verified state`.
+**Step 4:** One integration commit: `docs: companion upgrade integration and verified state`.
 **Step 5:** Report to user: what landed, test counts (observed, not claimed), what
 remains (Phase C breadth, semantic verification rollout beyond the seed, GUI later).
 

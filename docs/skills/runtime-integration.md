@@ -19,7 +19,7 @@ describes.
 `Skill` struct fields are unchanged (`name`, `description`, `instructions`, `path`, `loaded`), so
 `lib.rs:36` (`pub use skills::{Skill, SkillRegistry}`) and `runtime.rs:29` keep compiling.
 
-## Skill tools (`crates/vikram-runtime/src/tools.rs`)
+## Skill tools (`crates/vikram-runtime/src/tools/skills.rs`)
 
 Four tools, all `ActionKind::Read`, `Trust::Model`, `SideEffect::None`, registered in `with_builtins`:
 
@@ -45,11 +45,12 @@ Before each `CompletionRequest`:
 
 Skill bodies are never loaded here. This is the only place skills enter the prompt.
 
-## Events, metrics, snapshot (deferred)
+## Events, metrics, snapshot
 
-`RuntimeEvent::SkillsChanged`, skill counters in `Metrics`, and a `skills` field on `StateSnapshot` are not yet
-implemented. They require exhaustive-match updates in `crates/vikram-tui/src/app.rs` (two match sites:
-`App::on_event` and `handle_overlay`), which is why they are deferred until the TUI agent runs.
+- `RuntimeEvent::SkillsChanged { discovered, loaded }` — emitted when the catalog is rebuilt; the TUI
+  handles it in `App::on_event` (`crates/vikram-tui/src/app.rs`) and refreshes the skills overlay.
+- `Metrics::skills_discovered` / `skills_loaded` — per-run counters.
+- `StateSnapshot::skills` — the names the current session can see.
 
 ## What the runtime must never do
 
@@ -57,4 +58,4 @@ implemented. They require exhaustive-match updates in `crates/vikram-tui/src/app
 - Never treat a skill's declared permissions as grants.
 - Never load every skill body into context.
 - Never silently overwrite an existing skill directory.
-- Never auto-create Rudra/Karma/Verifier — they are bots, not sub-agents.
+- Never auto-create Vikram/Karma/Verifier — they are bots, not sub-agents.

@@ -1,15 +1,29 @@
 # Executive Summary — Vikram AI Agent
 
+> **Status 2026-11-24 (verified against this working tree):** this page is a
+> 2026-11-03 executive summary, corrected once on 2026-11-22. Scale today:
+> **21 crates, 320 Rust files, 301,839 Rust lines, 4,248 test functions**
+> (`find`/`grep`; not a suite run). Three statements below are now wrong and are
+> corrected in place: local **embeddings exist** (`crates/vikram-runtime/src/embed.rs`
+> + `memory.rs` cosine recall), **model routing by measured outcomes exists**
+> (`vikram-evolution/src/routing.rs`), and the **companion UI exists**
+> (`crates/vikram-companion`, `crates/vikram-companion-overlay`; see
+> `docs/design/companion.md`). Code indexing, ACP and the sandbox named below are
+> still present; local model inference, taint tracking, secret scanning,
+> at-rest encryption and mid-turn execution-resume still are not. Live status:
+> `CONTINUE.md`, `docs/comparison.md`.
+
 > Status: corrected 2026-11-22 against tree `5a12d42`. The sections below were
 > originally written from the 2026-11-03 audit; superseded claims are corrected
 > inline. Live status: `CONTINUE.md`, `docs/comparison.md`.
 
 ## Where Vikram stands today
 
-VIKRAM is a **terminal AI runtime in Rust** (17 crates, ~247k LOC, 3,387 tests passing
-at `5a12d42`) with a coherent multi-user/multi-entity architecture, deny-first
-permissions, SQLite durable state, and OpenAI-compatible + native Anthropic providers.
-It is **pre-release (0.1.0)**.
+VIKRAM is a **terminal AI runtime in Rust** (21 crates, ~302k Rust LOC, 4,248 test
+functions in the working tree at 2026-11-24; the `5a12d42` figures were 17 crates,
+~247k LOC and 3,387 passing tests) with a coherent multi-user/multi-entity architecture,
+deny-first permissions, SQLite durable state, and OpenAI-compatible + native Anthropic
+providers. It is **pre-release (0.1.0)**.
 
 It is **well-architected at the core** (turn loop, permission gating, entity model,
 journal-based state) but **incomplete in integration, reliability, security
@@ -57,10 +71,12 @@ enforcement and capabilities**.
 
 ## Important features completely missing
 
-Still genuinely missing (verified 2026-11-22): local model inference (llama.cpp/MLX),
-semantic memory (embeddings), taint tracking, secret scanning, at-rest encryption,
-deadlock detection, and mid-turn **execution**-resume (interrupted-session recovery
-landed as `vikram sessions interrupted [--recover]`, `a1fecc9`).
+Still genuinely missing (verified 2026-11-24): local model inference (llama.cpp/MLX),
+taint tracking, secret scanning, at-rest encryption, deadlock detection, and mid-turn
+**execution**-resume (interrupted-session recovery landed as `vikram sessions interrupted
+[--recover]`, `a1fecc9`). **Semantic memory is no longer on this list**: a local text
+embedder (`crates/vikram-runtime/src/embed.rs`) and cosine recall (`memory.rs`) shipped
+since the 2026-11-22 pass.
 
 Built since this summary was first written: code indexing, ACP, OS sandbox (partial),
 scheduling/proactive triggers, the verification loop, an A2A gateway module,

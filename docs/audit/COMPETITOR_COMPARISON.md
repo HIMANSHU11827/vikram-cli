@@ -45,15 +45,18 @@ openhands2, inspect_ai, gitui).
 
 ## Where Vikram does worse
 
-- **No OS sandbox** (policy-only).
-- **No code indexing** (Aider's repo-map dormant; Codex/Goose use agentic grep).
-- **No ACP** (OpenHands/Hermes).
-- **No durable mid-turn resume** (all punt, but Vikram's journal gives a head start).
-- **No scheduling/triggers** (OpenClaw/Hermes).
-- **No local model support** (Goose has llama.cpp/MLX).
-- **No verification loop** (edit→build→test→repair) — biggest gap.
-- **Evolution dormant**, two learning systems.
-- **MCP serve stub**, null stdio.
+- ~~No OS sandbox~~ (policy-only; **now `vikram-sandbox`** — bwrap/seatbelt/landlock).
+- ~~No code indexing~~ (Aider's repo-map dormant; Codex/Goose use agentic grep; **now
+  `vikram-codeindex`** — tree-sitter symbols, SQLite index, repo map).
+- ~~No ACP~~ (OpenHands/Hermes; **now `vikram-acp`**, experimental — nothing depends on it).
+- **No durable mid-turn resume** (all punt, but Vikram's journal gives a head start;
+  interrupted-session recovery has since landed, execution-resume has not).
+- ~~No scheduling/triggers~~ (OpenClaw/Hermes; **now `vikram-daemon`** — cron, event
+  triggers, heartbeat, workers).
+- **No local model support** (Goose has llama.cpp/MLX) — still true.
+- ~~No verification loop~~ (edit→build→test→repair; **now `verification.rs` + `verify`**).
+- **Evolution dormant**, two learning systems — since wired, the two systems remain.
+- ~~MCP serve stub~~, null stdio — **refuted 2026-11-22**: real server, piped stdio.
 - **Silent error swallowing** pervasive.
 - **No integration/E2E/property/fuzz/concurrency/security tests.**
 

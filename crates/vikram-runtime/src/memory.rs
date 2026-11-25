@@ -17,8 +17,9 @@
 //! 3. **Recency + importance** — an exponential half-life decay (7 days, floored so ancient
 //!    entries still count for something) multiplied into a factor from the entry's `importance`
 //!    (0..1, default 0.5).
-//! 4. **Cosine similarity** against an optional local embedding (f32 blob, no cloud API). Only
-//!    scored when the caller supplies a query vector and the entry has a same-length blob.
+//! 4. **Cosine similarity** against a local embedding (f32 blob, no cloud API). Every save stores
+//!    one — from [`crate::embed::embed`] over `key + value` unless the caller supplies its own —
+//!    and recall embeds the query terms the same way, so this signal is always live.
 //!
 //! Scores are fused by a weighted sum, then reranked with **MMR** (Maximal Marginal Relevance,
 //! lambda=0.7) over token-set Jaccard similarity so near-duplicate entries don't crowd the
@@ -71,6 +72,7 @@ fn scope_segment(raw: &str) -> Option<String> {
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
+use crate::embed;
 use crate::error::{Result, RuntimeError};
 use crate::types::now_ms;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -85,7 +87,7 @@ pub struct HybridWeights {
     pub overlap: f64,
     /// Recency + importance component.
     pub recency_importance: f64,
-    /// Cosine-similarity component (only when a query vector + stored blobs exist).
+    /// Cosine-similarity component between the query embedding and the entry's stored one.
     pub cosine: f64,
 }
 
@@ -100,8 +102,9 @@ impl Default for HybridWeights {
     }
 }
 
-/// Options for a single hybrid recall. `query_embedding: None` skips the cosine signal entirely —
-/// callers that have no local embedder (the common case) pay nothing for it.
+/// Options for a single hybrid recall. `query_embedding: None` embeds the query terms locally
+/// with [`crate::embed::embed`]; callers that already hold a vector (or want to steer the
+/// cosine signal) pass theirs here.
 #[derive(Clone, Debug)]
 pub struct HybridOptions {
     pub weights: HybridWeights,
@@ -191,7 +194,8 @@ impl MemoryStore {
         })
     }
 
-    /// Save with an explicit importance weight (0..1) and an optional f32 embedding.
+    /// Save with an explicit importance weight (0..1) and an optional f32 embedding. `None`
+    /// stores a locally computed embedding of `key + value`, so every entry can score cosine.
     pub fn save_with_embedding<K, V, S>(
         &self,
         key: K,
@@ -209,7 +213,10 @@ impl MemoryStore {
         let value = value.as_ref();
         let scope = scope.as_ref();
         let importance = clamp01(importance);
-        let embedding_blob: Option<Vec<u8>> = embedding.map(embed_to_bytes);
+        let embedding_blob = match embedding {
+            Some(vector) => embed_to_bytes(vector),
+            None => embed_to_bytes(&embed::embed(&format!("{key} {value}"))),
+        };
         let now = now_ms() as i64;
         let conn = self.lock();
         let existing: Option<String> = conn
@@ -226,7 +233,7 @@ impl MemoryStore {
         let id = if let Some(id) = existing {
             conn.execute(
                 "UPDATE memory SET value = ?1, updated_ms = ?2, importance = ?3, embedding = ?4, status = 'active', superseded_by = NULL WHERE id = ?5",
-                params![value, now, importance, embedding_blob.as_deref(), id],
+                params![value, now, importance, embedding_blob.as_slice(), id],
             )
             .map_err(|e| RuntimeError::Store(e.to_string()))?;
             id
@@ -235,7 +242,7 @@ impl MemoryStore {
             conn.execute(
                 "INSERT INTO memory (id, key, value, scope, created_ms, updated_ms, importance, embedding, status)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active')",
-                params![id, key, value, scope, now, now, importance, embedding_blob.as_deref()],
+                params![id, key, value, scope, now, now, importance, embedding_blob.as_slice()],
             )
             .map_err(|e| RuntimeError::Store(e.to_string()))?;
             id
@@ -249,7 +256,7 @@ impl MemoryStore {
         Ok(())
     }
 
-    /// Convenience: save keeping default importance (0.5) and no embedding.
+    /// Convenience: save keeping default importance (0.5) and a locally computed embedding.
     pub fn save<K, V, S>(&self, key: K, value: V, scope: S) -> Result<()>
     where
         K: AsRef<str>,
@@ -487,6 +494,12 @@ impl MemoryStore {
             .iter()
             .map(|t| t.to_lowercase())
             .collect::<HashSet<_>>();
+        // A caller-supplied vector wins; otherwise embed the query terms locally so the cosine
+        // component is live for every recall, matching how saves embed `key + value`.
+        let query_embedding = opts
+            .query_embedding
+            .clone()
+            .unwrap_or_else(|| embed::embed(&terms.join(" ")));
         let mut scored: Vec<ScoredMemory> = rows
             .into_iter()
             .filter_map(|row| {
@@ -511,11 +524,10 @@ impl MemoryStore {
                     now,
                     opts.recency_half_life_days,
                 );
-                let cosine = opts.query_embedding.as_deref().and_then(|q| {
-                    row.embedding
-                        .as_deref()
-                        .and_then(|blob| cosine_from_blob(q, blob))
-                });
+                let cosine = row
+                    .embedding
+                    .as_deref()
+                    .and_then(|blob| cosine_from_blob(&query_embedding, blob));
                 let w = opts.weights;
                 let score = w.bm25 * b
                     + w.overlap * overlap
@@ -659,6 +671,17 @@ impl MemoryStore {
     /// counts) already filters on `status = 'active'`. Re-saving a key revives
     /// its row to `active`. Idempotent: a second run reports all zeros.
     pub fn consolidate(&self) -> Result<MemoryConsolidationReport> {
+        self.consolidate_scoped(None)
+    }
+
+    /// The same sweep confined to one scope. Every mutation derives from the rows this loads,
+    /// so filtering here is what keeps a bot's `memory.consolidate` off the operator's `global`
+    /// shelf and every other bot's.
+    pub fn consolidate_in_scope(&self, scope: &str) -> Result<MemoryConsolidationReport> {
+        self.consolidate_scoped(Some(scope))
+    }
+
+    fn consolidate_scoped(&self, scope: Option<&str>) -> Result<MemoryConsolidationReport> {
         let mut report = MemoryConsolidationReport::default();
         let now = now_ms() as i64;
         let mut conn = self.lock();
@@ -673,22 +696,31 @@ impl MemoryStore {
             status: String,
         }
         let rows: Vec<Row> = {
+            let sql = match scope {
+                Some(_) => {
+                    "SELECT id, scope, key, value, importance, updated_ms, status FROM memory WHERE scope = ?1"
+                }
+                None => "SELECT id, scope, key, value, importance, updated_ms, status FROM memory",
+            };
             let mut stmt = conn
-                .prepare("SELECT id, scope, key, value, importance, updated_ms, status FROM memory")
+                .prepare(sql)
                 .map_err(|e| RuntimeError::Store(e.to_string()))?;
-            let mapped = stmt
-                .query_map([], |r| {
-                    Ok(Row {
-                        id: r.get(0)?,
-                        scope: r.get(1)?,
-                        key: r.get(2)?,
-                        value: r.get(3)?,
-                        importance: r.get::<_, f64>(4)?,
-                        updated_ms: r.get(5)?,
-                        status: r.get(6)?,
-                    })
+            let mut read_row = |r: &rusqlite::Row| -> rusqlite::Result<Row> {
+                Ok(Row {
+                    id: r.get(0)?,
+                    scope: r.get(1)?,
+                    key: r.get(2)?,
+                    value: r.get(3)?,
+                    importance: r.get::<_, f64>(4)?,
+                    updated_ms: r.get(5)?,
+                    status: r.get(6)?,
                 })
-                .map_err(|e| RuntimeError::Store(e.to_string()))?;
+            };
+            let mapped = match scope {
+                Some(s) => stmt.query_map(params![s], &mut read_row),
+                None => stmt.query_map([], &mut read_row),
+            }
+            .map_err(|e| RuntimeError::Store(e.to_string()))?;
             mapped
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(|e| RuntimeError::Store(e.to_string()))?
@@ -1570,7 +1602,8 @@ mod tests {
             "cosine-only ranking puts the aligned entry first"
         );
 
-        // Without a query vector the cosine component is inert.
+        // Without an explicit query vector recall embeds the terms locally: the auto-saved entry
+        // scores, while a hand-built 4-dim blob has no place in the 256-dim local space.
         let scored = store
             .hybrid_recall(
                 &terms(&["gateway"]),
@@ -1579,7 +1612,21 @@ mod tests {
                 &HybridOptions::default(),
             )
             .unwrap();
-        assert!(scored.iter().all(|s| s.cosine.is_none()));
+        assert!(
+            scored
+                .iter()
+                .find(|s| s.key == "plain")
+                .and_then(|s| s.cosine)
+                .is_some(),
+            "an entry saved without an embedding still scores cosine: {scored:?}"
+        );
+        assert!(
+            scored
+                .iter()
+                .filter(|s| s.key == "near" || s.key == "far")
+                .all(|s| s.cosine.is_none()),
+            "a 4-dim blob cannot match the 256-dim query: {scored:?}"
+        );
 
         // Unit-level cosine / blob checks.
         assert_eq!(cosine(&[1.0, 0.0], &[1.0, 0.0]), Some(1.0));
@@ -1594,6 +1641,106 @@ mod tests {
             None,
             "zero vector = no score"
         );
+    }
+
+    #[test]
+    fn a_saved_memory_carries_its_embedding() {
+        let store = MemoryStore::open_in_memory().unwrap();
+        store
+            .save("bench", "the calibration bench is in aisle nine", "global")
+            .unwrap();
+        let blob: Vec<u8> = store
+            .lock()
+            .query_row(
+                "SELECT embedding FROM memory WHERE key = 'bench' AND scope = 'global'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let stored = blob_to_f32(&blob).expect("a saved row decodes to f32s");
+        assert_eq!(stored.len(), crate::embed::DIM);
+        let expected = crate::embed::embed("bench the calibration bench is in aisle nine");
+        assert_eq!(stored, expected, "saved blob is key + value, embedded");
+        let dot: f32 = stored.iter().zip(&stored).map(|(a, b)| a * b).sum();
+        assert!(
+            (dot - 1.0).abs() < 1e-6,
+            "the stored vector is unit length, norm squared {dot}"
+        );
+
+        store
+            .save_with_embedding(
+                "manual",
+                "hand-made vector",
+                "global",
+                0.5,
+                Some(&[0.5, 0.5]),
+            )
+            .unwrap();
+        let manual: Vec<u8> = store
+            .lock()
+            .query_row(
+                "SELECT embedding FROM memory WHERE key = 'manual' AND scope = 'global'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            blob_to_f32(&manual).map(|v| v.len()),
+            Some(2),
+            "an explicit embedding is stored verbatim, not overridden"
+        );
+    }
+
+    #[test]
+    fn recall_finds_a_memory_by_meaning_when_the_words_differ() {
+        let store = MemoryStore::open_in_memory().unwrap();
+        store
+            .save(
+                "bench-location",
+                "the calibration bench is in aisle nine",
+                "global",
+            )
+            .unwrap();
+        store
+            .save("lunch", "lunch menu for next week", "global")
+            .unwrap();
+
+        let query = terms(&["where", "is", "the", "bench"]);
+        let hits = store
+            .hybrid_recall(&query, &["global".into()], 8, &HybridOptions::default())
+            .unwrap();
+        let hit = hits
+            .iter()
+            .find(|s| s.key == "bench-location")
+            .unwrap_or_else(|| panic!("a query about the bench recalls it: {hits:?}"));
+        let cosine = hit.cosine.expect("the stored embedding is scored");
+        assert!(
+            cosine > 0.0,
+            "query and entry land in the same neighbourhood, cosine {cosine}"
+        );
+
+        let cosine_only = HybridOptions {
+            weights: HybridWeights {
+                bm25: 0.0,
+                overlap: 0.0,
+                recency_importance: 0.0,
+                cosine: 1.0,
+            },
+            mmr_lambda: 1.0,
+            ..HybridOptions::default()
+        };
+        let rescored = store
+            .hybrid_recall(&query, &["global".into()], 8, &cosine_only)
+            .unwrap();
+        let top = rescored
+            .iter()
+            .find(|s| s.key == "bench-location")
+            .expect("cosine-only recall still returns the entry");
+        assert_eq!(
+            top.score, cosine,
+            "the score is exactly the cosine component"
+        );
+        assert!(top.score > 0.0);
     }
 
     #[test]

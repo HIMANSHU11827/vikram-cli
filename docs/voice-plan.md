@@ -4,7 +4,7 @@ Status: 2026-11-21; §3 rewritten 2026-11-22 to describe the shipped interface.
 Scope: how Vikram gets ears and a voice on Linux, in what order, what proves each
 phase, and what we honestly cannot promise.
 
-This plan is subordinate to `docs/jarvis-class.md`. The film JARVIS is concept only;
+This plan is subordinate to `docs/companion-class.md`. The film's on-screen assistant is concept only;
 "voice-first" here means a real, working voice loop with honest limits, not a
 hologram claim.
 
@@ -20,7 +20,7 @@ hologram claim.
   reachable through the `terminal.exec` tool; the daemon's event-trigger work has
   landed (`on <trigger>` schedules, quiet hours — `196f731`).
 
-## 1. The pipeline (mirroring the Alexa-class stages from jarvis-class.md §1.4)
+## 1. The pipeline (mirroring the Alexa-class stages from companion-class.md §1.4)
 
 ```
 microphone → VAD → wake word → ASR → transcript → RuntimeHandle::send → reply
@@ -287,8 +287,8 @@ vikram voice say --enable "status report"
 
 Local is the default in both directions, and nothing about that path changed:
 `stt_provider = local` transcribes with the built-in wavo model (`whisper-base.en`, Q8_0,
-Vulkan), and `tts_provider = vikram` speaks with the Jarvis piper voice
-(`en_GB-jarvis-medium`, espeak-ng only when the voice model is missing). Neither needs a key, a
+Vulkan), and `tts_provider = vikram` speaks with the local piper voice
+(an `en_GB` medium model in `models/piper`, espeak-ng only when the voice model is missing). Neither needs a key, a
 network or a billing account.
 
 A cloud provider is opt-in, one `config set` away, and **every cloud failure falls back to the
@@ -304,7 +304,7 @@ itself is never written to `voice.json`, never printed, and never put in an erro
 | STT | `google` (preset) | `https://speech.googleapis.com/v1/speech:recognize` | Google auto-selects; `stt_model` overrides | — | `$GOOGLE_API_KEY` |
 | STT | `openai` (preset) | `https://api.openai.com/v1/audio/transcriptions` | `whisper-1` | — | `$GOOGLE_API_KEY` until `stt_api_key_env` names another |
 | STT | `custom` | your `stt_base_url` + `/audio/transcriptions` | your `stt_model` (required) | — | your `stt_api_key_env` |
-| TTS | `vikram` (default) | built-in piper | — | `en_GB-jarvis-medium` | none |
+| TTS | `vikram` (default) | built-in piper | — | `en_GB` medium | none |
 | TTS | `elevenlabs` (preset) | `https://api.elevenlabs.io/v1/text-to-speech/<voice id>` | `eleven_turbo_v2_5` | your `tts_voice_id` (required) | `$ELEVENLABS_API_KEY` |
 | TTS | `openai` (preset) | `https://api.openai.com/v1/audio/speech` | `tts-1` | `alloy` | `$ELEVENLABS_API_KEY` until `tts_api_key_env` names another |
 | TTS | `custom` | your `tts_base_url` + `/audio/speech` | your `tts_model`, else `tts-1` | your `tts_voice_id`, else `alloy` | your `tts_api_key_env` |
@@ -436,16 +436,18 @@ webspeech: available — free, keyless, uses your browser's Chrome speech engine
 - **Latency.** wavo on `whisper-base.en` ≈ 1–3 s per utterance on CPU (plan-time
   estimate, not measured here); `tiny` ≈ 0.5–1 s. The model also loads per
   process, which adds seconds to a one-shot `voice listen`.
-  JARVIS-class sub-second response is not achievable on this hardware with
+  companion-class sub-second response is not achievable on this hardware with
   local models — cloud ASR could hit it but breaks offline-first. We do not
   claim it.
 - **Accurate names/terms.** ASR mangles identifiers; transcripts pass through
   the same correction path as typed input (relation/entity lookup can repair).
 - **No always-on guarantee.** Phase 2+ listens continuously only while the
   session/daemon runs; sleep, mute and permission revocation all stop it.
-- **Privacy.** Mic audio is processed locally; transcripts follow the same
-  session/journal rules as typed input. Audio itself is never persisted unless
-  the operator opts into debug recording.
+- **Privacy.** With the default providers, mic audio is processed locally; transcripts follow the
+  same session/journal rules as typed input. Audio itself is never persisted unless the operator
+  opts into debug recording. A cloud provider (`google`, `openai`, `custom`) or `webspeech` is
+  opt-in, and when selected the audio goes to that provider — the page/browser case is stated in
+  §3.8, the API cases in §3.7. `local` never leaves the machine.
 - **Platform.** Linux/PipeWire first. macOS `say`/Windows SAPI are later
   phases; ALSA-only machines get the helper path, not cpal.
 

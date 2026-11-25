@@ -6,10 +6,14 @@
 > (`vikram-sandbox`), scheduling/event triggers (`vikram-daemon`), remote
 > terminals (`vikram-terminals`), git/test-run/build-run/code-review/LSP tools,
 > memory consolidation + FTS5 hybrid recall, desktop notifications
-> (`computer.notify`), and agent performance trends. Genuinely still future:
-> local models, semantic memory (embeddings), taint tracking, secret scanning,
-> at-rest encryption, deadlock detection, and mid-turn execution-resume. Live
-> tracking: [`../../CONTINUE.md`](../../CONTINUE.md). Kept as a historical record.
+> (`computer.notify`), agent performance trends, and — since the 2026-11-22
+> header was written — **local embeddings** (`crates/vikram-runtime/src/embed.rs`,
+> cosine recall in `memory.rs`) and the **desktop companion UI**
+> (`vikram-companion` renderer, `vikram-companion-overlay` layer-shell window;
+> `docs/design/companion.md`). Genuinely still future: local model inference, taint
+> tracking, secret scanning, at-rest encryption, deadlock detection, and mid-turn
+> execution-resume. Live tracking: [`../../CONTINUE.md`](../../CONTINUE.md). Kept
+> as a historical record.
 
 New capabilities worth exploring, beyond fixing existing gaps.
 
@@ -47,18 +51,24 @@ New capabilities worth exploring, beyond fixing existing gaps.
 
 ## Memory & context
 
-- Memory consolidation (dedup, conflict resolution, supersession, forgetting).
-- Semantic memory (embeddings).
-- Hybrid search (BM25 + vector + reranking).
-- Knowledge graph (entity relationships).
+- ~~Memory consolidation (dedup, conflict resolution, supersession, forgetting)~~ — built:
+  `crates/vikram-runtime/src/consolidation.rs`.
+- ~~Semantic memory (embeddings)~~ — built: local feature-hashing embedder
+  (`crates/vikram-runtime/src/embed.rs`) + cosine recall.
+- ~~Hybrid search (BM25 + vector + reranking)~~ — built: `memory.rs` `hybrid_recall` fuses BM25,
+  token overlap, recency×importance and cosine, then MMR.
+- ~~Knowledge graph (entity relationships)~~ — built: `relations` / `relation_facts` / `projects`
+  tables in `vikram-store`, injected via `known_relations`.
 - Memory provenance (source + confidence).
 - Memory permissions (per-entity access control).
-- Incremental indexing (change detection, background indexing).
+- ~~Incremental indexing (change detection, background indexing)~~ — built: `vikram-codeindex`
+  updates by mtime.
 - Context compression.
 
 ## Providers & models
 
-- Model routing and fallback.
+- ~~Model routing and fallback~~ — built: `vikram-evolution/src/routing.rs` (outcome-ranked) and
+  `provider.rs` `FallbackProvider` (second model only before the first token).
 - Cost and token optimization (real token counting).
 - Local model support (llama.cpp, MLX).
 - Provider-as-data (declarative JSON providers).

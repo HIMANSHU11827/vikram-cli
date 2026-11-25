@@ -61,5 +61,5 @@ with content; untrusted content cannot grant authority.
 
 ## Tests
 
-- `vikram-policy`: 18 unit tests (deny-first, floor, posture resolution, amendments).
+- `vikram-policy`: deny-first, floor, posture resolution and amendment parsing unit tests.
 - `vikram-runtime`: posture/allow-list tests.

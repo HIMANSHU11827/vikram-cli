@@ -226,6 +226,10 @@ impl WhatsAppAdapter {
                 continue;
             }
 
+            let sender_id = data
+                .get("senderId")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             let mut source = SessionSource::new(platform.clone(), chat_id.to_string());
             source.chat_type = if is_group { "group" } else { "dm" }.to_string();
             source.chat_name = data
@@ -236,6 +240,7 @@ impl WhatsAppAdapter {
                 .get("senderId")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
+            source.device_id = lid_device_suffix(sender_id);
             source.user_name = data
                 .get("senderName")
                 .and_then(Value::as_str)
@@ -294,6 +299,26 @@ fn classify_message(data: &Value) -> MessageType {
         MessageType::Audio
     } else {
         MessageType::Document
+    }
+}
+
+/// The device suffix of a WhatsApp `@lid` sender, when it carries one.
+///
+/// `6012:9@lid` and `6012:10@lid` are two devices of one human, and the suffix is
+/// WhatsApp's own device number, so it is lifted into `SessionSource.device_id` for
+/// attribution. A phone JID never claims one: its device suffix is dropped when the
+/// id is canonicalised (`canonical_whatsapp_identifier`), and that collapse must not
+/// become attribution.
+fn lid_device_suffix(sender_id: &str) -> Option<String> {
+    let (local, domain) = sender_id.trim().split_once('@')?;
+    if domain != "lid" {
+        return None;
+    }
+    let device = local.split_once(':')?.1.trim();
+    if device.is_empty() {
+        None
+    } else {
+        Some(device.to_string())
     }
 }
 
@@ -981,6 +1006,31 @@ mod tests {
         assert_eq!(events[2].message_type, MessageType::Photo);
         assert_eq!(events[2].media_urls, vec!["/cache/x.jpg"]);
         assert_eq!(events[2].media_types, vec!["image/jpeg"]);
+    }
+
+    #[test]
+    fn the_lid_device_suffix_becomes_the_device_attribution() {
+        let (adapter, _) = build(vec![]);
+        let body = json!([
+            // Two messages from one device: the attribution is equal and stable.
+            {"chatId": "6012:9@lid", "senderId": "6012:9@lid", "messageId": "m1", "body": "first"},
+            {"chatId": "6012:9@lid", "senderId": " 6012:9@lid ", "messageId": "m2", "body": "second"},
+            // A shared group still attributes its sender's device (the shared
+            // session key itself never splits per device; that is routing's rule).
+            {"chatId": "9@g.us", "isGroup": true, "senderId": "6012:10@lid", "body": "group hi"},
+            // Phone JIDs drop the device suffix on canonicalisation and must not
+            // claim one, and a lid without a device number has nothing to claim.
+            {"chatId": "6012:47@s.whatsapp.net", "senderId": "6012:47@s.whatsapp.net", "body": "phone"},
+            {"chatId": "6012@lid", "senderId": "6012@lid", "body": "lid without a device"}
+        ])
+        .to_string();
+        let events = adapter.parse_messages(&body).unwrap();
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[0].source.device_id.as_deref(), Some("9"));
+        assert_eq!(events[1].source.device_id.as_deref(), Some("9"));
+        assert_eq!(events[2].source.device_id.as_deref(), Some("10"));
+        assert_eq!(events[3].source.device_id, None);
+        assert_eq!(events[4].source.device_id, None);
     }
 
     #[tokio::test]

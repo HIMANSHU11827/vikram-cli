@@ -44,7 +44,7 @@ origin/master is still at `196f731`. Architecture is production-grade.
 11. Relations: temporal decay, inference from conversations.
 12. Distribution: plugin marketplace signing chain beyond manifest sig.
 
-### JARVIS-class track (docs/jarvis-class.md, docs/voice-plan.md, docs/always-on.md)
+### Companion-class track (docs/companion-class.md, docs/voice-plan.md, docs/always-on.md)
 - [x] docs/voice-plan.md — phased voice plan, honest limits
 - [x] docs/always-on.md — presence-session design (phases A–D)
 - [x] Event-driven daemon triggers (`on <trigger>` schedules, EventBus,

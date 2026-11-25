@@ -289,6 +289,7 @@ fn gate_for(name: &str) -> Option<ToolGate> {
         | "permission.check"
         | "browser.text"
         | "browser.sessions"
+        | "media.status"
         | "computer.windows"
         | "computer.status"
         | "computer.ocr"
@@ -355,7 +356,9 @@ fn gate_for(name: &str) -> Option<ToolGate> {
         | "computer.type"
         | "computer.key"
         | "computer.scroll"
-        | "computer.notify" => gate(ActionKind::Execute, false, false),
+        | "computer.notify"
+        | "media.play"
+        | "media.stop" => gate(ActionKind::Execute, false, false),
 
         "hive.delegate" | "spawn_worker" | "worker.note" | "worker.notes" | "worker.resume" => {
             gate(ActionKind::Delegate, false, false)
@@ -566,6 +569,9 @@ impl ToolRegistry {
         registry.register(Box::new(BrowserText));
         registry.register(Box::new(BrowserClose));
         registry.register(Box::new(BrowserSessions));
+        registry.register(Box::new(MediaPlay));
+        registry.register(Box::new(MediaStop));
+        registry.register(Box::new(MediaStatus));
         registry.register(Box::new(CodeReview));
         registry.register(Box::new(LspHover));
         registry.register(Box::new(LspDefinition));
@@ -933,13 +939,13 @@ mod gate_tests {
         assert_eq!(
             counts,
             vec![
-                ("ask", 114),
-                ("edit-ok", 114),
-                ("allow-list", 114),
-                ("smart", 114),
-                ("unattended", 103),
-                ("yolo", 114),
-                ("plan", 53),
+                ("ask", 117),
+                ("edit-ok", 117),
+                ("allow-list", 117),
+                ("smart", 117),
+                ("unattended", 106),
+                ("yolo", 117),
+                ("plan", 54),
             ]
         );
     }
@@ -954,7 +960,7 @@ mod gate_tests {
         assert!(unknown.is_empty(), "unclassified tools: {unknown:?}");
         assert_eq!(
             names.len(),
-            114,
+            117,
             "the builtin tool surface changed; classify the new tool in `gate_for` and update this \
              number only when the change is deliberate"
         );

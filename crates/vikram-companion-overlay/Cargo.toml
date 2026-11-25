@@ -1,0 +1,34 @@
+[package]
+name = "vikram-companion-overlay"
+description = "The Vikram companion as a desktop presence: a transparent, click-through wlr-layer-shell surface that draws the CPU sphere at 60 fps, beside the pointer or docked to the output corner."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+vikram-companion = { path = "../vikram-companion" }
+# The overlay is a wlr-layer-shell client. SCTK owns the protocol plumbing, the shm slot pool
+# and the calloop adapter; no hand-written protocol code and no `unsafe`.
+smithay-client-toolkit = { version = "0.20", default-features = false, features = ["calloop"] }
+# The event loop the Wayland source and the 60 fps frame timer both live in. Same 0.14 the
+# toolkit re-exports, so there is one calloop in the graph.
+calloop = "0.14"
+# The live feed is `vikram link serve`'s own event stream, so the wire type is that crate's:
+# the projection is the contract, and a second implementation of it would be a second contract.
+vikram-link.workspace = true
+# `EventKind::TurnFinished` carries the runtime's `TurnState`; matching it needs the type.
+vikram-runtime.workspace = true
+# The bridge parses the lines the link server writes.
+serde_json.workspace = true
+# `MessageCommitted` carries a `Message`, and the bubble must not print a tool result as if it
+# were the assistant's words: matching the message's blocks needs the contracts' own types.
+vikram-contracts.workspace = true
+# The link server is a WebSocket server (tungstenite, same 0.28). The client half of the same
+# crate speaks it; `handshake` (its default) is all that is used, and nothing is added to the graph.
+tungstenite = "0.28"
+
+[lints.rust]
+unsafe_code = "forbid"

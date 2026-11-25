@@ -416,10 +416,12 @@ impl Tool for MemoryConsolidate {
             }
             // "run" and any unknown action fall through to consolidation.
             _ => {
+                // Scoped to the caller's own shelf: an unscoped sweep would let a bot dedup,
+                // supersede, or expire rows on `global` and every other bot's scope.
                 let memory_report =
                     crate::memory::MemoryStore::open(crate::config::database_path())
                         .ok()
-                        .and_then(|store| store.consolidate().ok());
+                        .and_then(|store| store.consolidate_in_scope(&scope).ok());
                 let (report, observations) = store
                     .run_consolidation(Some(&scope), &policy)
                     .map_err(|e| VikramError::Storage(e.to_string()))?;

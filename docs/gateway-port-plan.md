@@ -1,16 +1,14 @@
 # VIKRAM gateway port plan — hermes-agent → Rust
 
-Status: **approved — implementation started** (user @65: "approve everything, use your own brain, don't ask me").
-Progress: foundation modules 1–4 DONE — `event.rs` (Platform, MessageType, ProcessingOutcome,
-SessionSource, MessageEvent models), `routing.rs` (byte-compatible build_session_key), `platform.rs`
-(SendResult, TurnReply, MessageHandler, ChatInfo, PlatformAdapter trait + capability flags),
-`access.rs` (default-deny authorizer: two-layer own-policy + central union; truthy {true,1,yes};
-allowlist grammar with `*` wildcard, JSON/comma lists; WhatsApp alias expansion; npub→hex; forum-family
-group lists vs chat-scoped grants; unauthorized-DM resolver; PairingVerdict trait seam for pairing.rs),
-`cargo test -p vikram-gateway` → 36 passed.
-Next: pairing.rs → delivery.rs → media.rs → registry.rs, each verified green before moving on. NOTE:
-`vikram-runtime` workspace lib does NOT compile right now (user actively rewriting WIP files — do not
-touch, only use `cargo check|test -p vikram-gateway`).
+Status: **implemented — 27 platform adapters ported and wired** (see
+[`gateway-platforms.md`](gateway-platforms.md) for the measured inventory). This file is kept as the
+port plan: the module map, the invariants and the decisions that shaped the code. Sections that
+describe work in progress are historical.
+
+Progress: foundation modules landed — `event.rs`, `routing.rs`, `platform.rs`, `access.rs`,
+`pairing.rs`, `delivery.rs`, `media_fetch.rs`, `registry.rs`, `host.rs`, `ingress.rs`, `socket.rs`,
+`transport.rs`, `jwt.rs`, `helpers.rs`, then one adapter per platform under `platforms/`.
+`cargo test -p vikram-gateway` is the check; the runtime compiles.
 
 ## Goal
 
@@ -33,7 +31,7 @@ Reference implementation to mirror: `gateway/platforms/ADDING_A_PLATFORM.md`.
 
 ## VIKRAM target
 
-Workspace `/home/himanshu/Desktop/VIKRAM-CLI`, 17 crates, resolver 3, edition 2024,
+Workspace `/home/himanshu/Desktop/VIKRAM-CLI`, 20 crates, resolver 3, edition 2024,
 rust-version 1.89, license `MIT OR Apache-2.0`.
 
 Gateway plugs into: `vikram_runtime::{Runtime, RuntimeHandle, EventBus}`

@@ -140,7 +140,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             return true;
         }
         KeyCode::Char('p') if ctrl => {
-            app.overlay = Some(Overlay::Help);
+            app.overlay = Some(Overlay::Help { scroll: 0 });
             return true;
         }
         KeyCode::Char('l') if ctrl => {
@@ -182,7 +182,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             return true;
         }
         KeyCode::F(1) => {
-            app.overlay = Some(Overlay::Help);
+            app.overlay = Some(Overlay::Help { scroll: 0 });
             return true;
         }
         KeyCode::F(2) => {
@@ -221,7 +221,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
                 );
             } else {
                 app.approval_selection = 0;
-                app.overlay = Some(Overlay::Approvals);
+                app.overlay = Some(Overlay::Approvals { scroll: 0 });
             }
             return true;
         }
@@ -231,6 +231,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             app.overlay = Some(Overlay::HistorySearch {
                 query: String::new(),
                 selected: 0,
+                scroll: 0,
             });
             return true;
         }
@@ -252,7 +253,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
                 .map(|s| s.editor.is_empty())
                 .unwrap_or(true);
             if empty {
-                app.overlay = Some(Overlay::Help);
+                app.overlay = Some(Overlay::Help { scroll: 0 });
                 return true;
             }
         }
@@ -1300,31 +1301,87 @@ fn commit_verb(app: &mut App, picker: &Picker, verb: crate::widgets::Verb) {
     app.overlay = None;
 }
 
+/// The scroll a page key asks for. `arrows` decides whether ↑/↓ move the window too — panels
+/// whose arrows already pick something (approvals, history search) leave them out.
+fn scrolled(scroll: usize, key: &KeyEvent, arrows: bool) -> usize {
+    match key.code {
+        KeyCode::PageUp => scroll.saturating_sub(10),
+        KeyCode::PageDown => scroll.saturating_add(10),
+        KeyCode::Home => 0,
+        KeyCode::End => usize::MAX,
+        KeyCode::Up if arrows => scroll.saturating_sub(1),
+        KeyCode::Down if arrows => scroll.saturating_add(1),
+        _ => scroll,
+    }
+}
+
+/// Write a new scroll offset into whichever scrollable overlay is open.
+fn set_overlay_scroll(app: &mut App, scroll: usize) {
+    if let Some(slot) = app.overlay.as_mut().and_then(Overlay::scroll_offset_mut) {
+        *slot = scroll;
+    }
+}
+
+/// How many body lines the open panel can show, from the rect the last frame drew. The frame
+/// costs three rows (two borders, one padding line); before the first frame, assume a small window.
+fn overlay_view_lines(app: &App) -> usize {
+    app.overlay_rect
+        .map(|(_, _, _, height)| usize::from(height).saturating_sub(3))
+        .filter(|lines| *lines > 0)
+        .unwrap_or(8)
+}
+
+/// The smallest change that keeps content `line` inside the `view`-line window starting at
+/// `scroll`; unchanged when the line is already visible.
+fn scroll_to_reveal(scroll: usize, line: usize, view: usize) -> usize {
+    if view == 0 {
+        return scroll;
+    }
+    if line < scroll {
+        line
+    } else if line >= scroll.saturating_add(view) {
+        line.saturating_add(1).saturating_sub(view)
+    } else {
+        scroll
+    }
+}
+
 fn handle_overlay(app: &mut App, key: KeyEvent) -> bool {
     let Some(overlay) = app.overlay.clone() else {
         return false;
     };
     match overlay {
-        Overlay::Help | Overlay::Inspector(_) => match key.code {
-            KeyCode::Esc | KeyCode::Enter => {
-                app.overlay = None;
-                true
+        Overlay::Help { scroll } | Overlay::Inspector { scroll, .. } => {
+            // These panels have no keys of their own besides dismiss, so every scroll key is free.
+            let next = scrolled(scroll, &key, true);
+            if next != scroll {
+                set_overlay_scroll(app, next);
             }
-            // `q`/`?` are answers, not chords: Ctrl+Q must not close the panel it was aimed at.
-            KeyCode::Char('q') | KeyCode::Char('?')
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                app.overlay = None;
-                true
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => {
+                    app.overlay = None;
+                }
+                // `q`/`?` are answers, not chords: Ctrl+Q must not close the panel it was aimed at.
+                KeyCode::Char('q') | KeyCode::Char('?')
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    app.overlay = None;
+                }
+                _ => {}
             }
-            _ => true,
-        },
-        Overlay::Approvals => {
+            true
+        }
+        Overlay::Approvals { scroll } => {
             if app.approvals.is_empty() {
                 app.overlay = None;
                 return true;
+            }
+            // ↑/↓ already pick the request or the answer, so only the page keys scroll.
+            let next = scrolled(scroll, &key, false);
+            if next != scroll {
+                set_overlay_scroll(app, next);
             }
             let last = app.approvals.len() - 1;
             let actions = crate::widgets::APPROVAL_ACTIONS.len();
@@ -1430,21 +1487,27 @@ fn handle_overlay(app: &mut App, key: KeyEvent) -> bool {
             selected,
         } => handle_autocomplete_overlay(app, candidates, selected, key),
         Overlay::Picker(picker) => handle_picker_overlay(app, picker, key),
-        Overlay::Info { .. } => match key.code {
-            KeyCode::Esc | KeyCode::Enter => {
-                app.overlay = None;
-                true
+        Overlay::Info { scroll, .. } => {
+            let next = scrolled(scroll, &key, true);
+            if next != scroll {
+                set_overlay_scroll(app, next);
             }
-            KeyCode::Char('q') | KeyCode::Char('?')
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                app.overlay = None;
-                true
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => {
+                    app.overlay = None;
+                    true
+                }
+                KeyCode::Char('q') | KeyCode::Char('?')
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    app.overlay = None;
+                    true
+                }
+                _ => true,
             }
-            _ => true,
-        },
+        }
         Overlay::Prompt {
             title,
             hint,
@@ -1599,37 +1662,43 @@ fn handle_overlay(app: &mut App, key: KeyEvent) -> bool {
                 }
             }
         }
-        Overlay::Confirm { yes, .. } => match key.code {
-            KeyCode::Enter => {
-                app.commands.push(*yes);
-                app.overlay = None;
-                true
+        Overlay::Confirm { yes, scroll, .. } => {
+            let next = scrolled(scroll, &key, true);
+            if next != scroll {
+                set_overlay_scroll(app, next);
             }
-            // `y` commits and `n`/`q` decline — plain letters only, so Ctrl+N cannot decline a
-            // dialog it was never aimed at and Ctrl+Y cannot commit one.
-            KeyCode::Char('y')
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                app.commands.push(*yes);
-                app.overlay = None;
-                true
+            match key.code {
+                KeyCode::Enter => {
+                    app.commands.push(*yes);
+                    app.overlay = None;
+                    true
+                }
+                // `y` commits and `n`/`q` decline — plain letters only, so Ctrl+N cannot decline a
+                // dialog it was never aimed at and Ctrl+Y cannot commit one.
+                KeyCode::Char('y')
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    app.commands.push(*yes);
+                    app.overlay = None;
+                    true
+                }
+                KeyCode::Esc => {
+                    app.overlay = None;
+                    true
+                }
+                KeyCode::Char('n') | KeyCode::Char('q')
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    app.overlay = None;
+                    true
+                }
+                _ => true,
             }
-            KeyCode::Esc => {
-                app.overlay = None;
-                true
-            }
-            KeyCode::Char('n') | KeyCode::Char('q')
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                app.overlay = None;
-                true
-            }
-            _ => true,
-        },
+        }
         Overlay::Skills { scroll } => {
             // The panel prints "F8 to close" and treats Enter as confirm, so the keys that leave
             // it are the keys it advertises. A panel that names a key it ignores is a dead button.
@@ -1662,9 +1731,21 @@ fn handle_overlay(app: &mut App, key: KeyEvent) -> bool {
             }
             true
         }
-        Overlay::HistorySearch { query, selected }
-        | Overlay::ReverseSearch { query, selected }
-        | Overlay::ReverseHistorySearch { query, selected } => {
+        Overlay::HistorySearch {
+            query,
+            selected,
+            scroll,
+        }
+        | Overlay::ReverseSearch {
+            query,
+            selected,
+            scroll,
+        }
+        | Overlay::ReverseHistorySearch {
+            query,
+            selected,
+            scroll,
+        } => {
             let matches = history_matches(app, &query);
             let selected = selected.min(matches.len().saturating_sub(1));
             match key.code {
@@ -1688,9 +1769,13 @@ fn handle_overlay(app: &mut App, key: KeyEvent) -> bool {
                     } else {
                         selected.saturating_sub(1)
                     };
+                    // ↑/↓ pick the match, so the window follows the pick until the row is on
+                    // screen; the page keys below move the window on their own.
+                    let scroll = scroll_to_reveal(scroll, next + 1, overlay_view_lines(app));
                     app.overlay = Some(Overlay::HistorySearch {
                         query: query.clone(),
                         selected: next,
+                        scroll,
                     });
                     true
                 }
@@ -1701,16 +1786,32 @@ fn handle_overlay(app: &mut App, key: KeyEvent) -> bool {
                     } else {
                         (selected + 1).min(len - 1)
                     };
+                    let scroll = scroll_to_reveal(scroll, next + 1, overlay_view_lines(app));
                     app.overlay = Some(Overlay::HistorySearch {
                         query: query.clone(),
                         selected: next,
+                        scroll,
+                    });
+                    true
+                }
+                KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End => {
+                    let scroll = scrolled(scroll, &key, false);
+                    app.overlay = Some(Overlay::HistorySearch {
+                        query: query.clone(),
+                        selected,
+                        scroll,
                     });
                     true
                 }
                 KeyCode::Backspace => {
                     let mut query = query.clone();
                     query.pop();
-                    app.overlay = Some(Overlay::HistorySearch { query, selected: 0 });
+                    // A new query is a new list: the window starts at the top again.
+                    app.overlay = Some(Overlay::HistorySearch {
+                        query,
+                        selected: 0,
+                        scroll: 0,
+                    });
                     true
                 }
                 KeyCode::Char(ch)
@@ -1719,7 +1820,11 @@ fn handle_overlay(app: &mut App, key: KeyEvent) -> bool {
                 {
                     let mut query = query.clone();
                     query.push(ch);
-                    app.overlay = Some(Overlay::HistorySearch { query, selected: 0 });
+                    app.overlay = Some(Overlay::HistorySearch {
+                        query,
+                        selected: 0,
+                        scroll: 0,
+                    });
                     true
                 }
                 _ => {
@@ -1728,6 +1833,7 @@ fn handle_overlay(app: &mut App, key: KeyEvent) -> bool {
                     app.overlay = Some(Overlay::HistorySearch {
                         query: query.clone(),
                         selected,
+                        scroll,
                     });
                     true
                 }
@@ -2167,7 +2273,7 @@ pub fn handle_paste(app: &mut App, text: &str) -> bool {
 
 /// Open the inspectors that the status bar advertises.
 pub fn open_inspector(app: &mut App, kind: InspectorKind) {
-    app.overlay = Some(Overlay::Inspector(kind));
+    app.overlay = Some(Overlay::Inspector { kind, scroll: 0 });
 }
 
 /// Filter a session's submitted input history by `query` (case-insensitive substring), newest first.
@@ -2508,7 +2614,7 @@ mod tests {
     fn question_mark_opens_help_only_from_an_empty_draft() {
         let mut app = app_with_session();
         handle_key(&mut app, key(KeyCode::Char('?')));
-        assert!(matches!(app.overlay, Some(Overlay::Help)));
+        assert!(matches!(app.overlay, Some(Overlay::Help { .. })));
     }
 
     #[test]
@@ -3112,7 +3218,7 @@ mod tests {
                 preview: None,
             });
         }
-        app.overlay = Some(Overlay::Approvals);
+        app.overlay = Some(Overlay::Approvals { scroll: 0 });
         app.approval_selection = 0;
         app.approval_action = 0;
         app
@@ -3181,7 +3287,7 @@ mod tests {
         let mut app = app_with_approvals(2);
         assert!(handle_overlay(&mut app, key(KeyCode::Enter)));
         assert!(
-            matches!(app.overlay, Some(Overlay::Approvals)),
+            matches!(app.overlay, Some(Overlay::Approvals { .. })),
             "the second request is still reachable"
         );
         assert_eq!(app.approval_selection, 0);

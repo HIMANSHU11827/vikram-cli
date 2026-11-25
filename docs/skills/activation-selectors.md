@@ -17,14 +17,17 @@ runs against a `Catalog` — no LLM, no embeddings.
 
 | Signal | Weight | Source |
 | - | - | - |
-| Exact name match | 10.0 | `SkillId` equals a token |
-| `project` tag | +2.0 | skill tagged `project` |
-| `role:<name>` tag | +2.0 | skill tagged with a role matching the task |
-| Tag overlap | +1.0 per matching tag | tags in common with task tokens |
-| Category overlap | +1.0 per matching category | categories in common |
-| Description keyword | +0.5 per keyword | description words in task tokens |
+| Whole name appears in the task | +10.0 | `SkillId` phrase match (or +3.0 per name token that matches) |
+| Description token matches | +1.0 per token | description words in task tokens, excluding name tokens |
+| Tag or category phrase matches | +2.0 each | tags/categories found in the task |
+| Skill lives under `SelectionInput::project` | +2.0 | canonicalized path prefix |
+| Tag/category or name token equals `agent_role` | +2.0 | role match |
+| `SelectionInput::pinned` names the skill | +100.0 | operator/parent pin |
 
-A skill needs at least `min_score` to be returned. With `min_score = 0.5`, any skill whose name appears in the task
+`Selector::default()` uses `min_score = 1.0`; `Selector::new(min_score)` sets it explicitly. Untrusted
+skills and `manual`-policy skills are skipped unless pinned.
+
+A skill needs at least `min_score` to be returned. With `min_score = 1.0`, any skill whose name appears in the task
 is always selected.
 
 ## `SelectionInput`

@@ -906,20 +906,28 @@ impl Synthesizer for VoiceSynth {
 /// browser bridge, also with the local chain behind it. Either opt-in failure costs one note and
 /// never the turn. Captions always come from the local chain: a cloud call every 400 ms of speech
 /// would bill the operator for a guess, and a caption is a guess by design.
+///
+/// Every variant carries the operator's `stt_enabled` switch: a listening side turned off
+/// refuses every transcription with the note that names the fix, before any engine runs.
 pub enum VoiceRecognizer {
-    Local(AsrEngine),
+    Local {
+        local: AsrEngine,
+        stt_enabled: bool,
+    },
     Cloud {
         cloud: CloudRecognizer,
         local: AsrEngine,
         /// The one degrade note a cloud failure leaves behind. Taken by `notes`, like the rest of
         /// the recognizer chain.
         note: Option<String>,
+        stt_enabled: bool,
     },
     WebSpeech {
         webspeech: WebSpeechRecognizer,
         local: AsrEngine,
         /// The one degrade note a bridge failure leaves behind.
         note: Option<String>,
+        stt_enabled: bool,
     },
 }
 
@@ -928,18 +936,21 @@ impl VoiceRecognizer {
     /// which is also where an unreadable `stt_provider` lands after `validate` has refused it.
     pub fn new(config: &VoiceConfig) -> Self {
         let local = AsrEngine::new(config);
+        let stt_enabled = config.stt_enabled;
         match SttProvider::parse(&config.stt_provider) {
             Some(SttProvider::WebSpeech) => Self::WebSpeech {
                 webspeech: WebSpeechRecognizer::new(config),
                 local,
                 note: None,
+                stt_enabled,
             },
             Some(provider) if provider.is_cloud() => Self::Cloud {
                 cloud: CloudRecognizer::new(config),
                 local,
                 note: None,
+                stt_enabled,
             },
-            _ => Self::Local(local),
+            _ => Self::Local { local, stt_enabled },
         }
     }
 
@@ -956,7 +967,7 @@ impl VoiceRecognizer {
     /// The cloud half, when a cloud provider is selected.
     pub fn cloud(&self) -> Option<&CloudRecognizer> {
         match self {
-            Self::Local(_) | Self::WebSpeech { .. } => None,
+            Self::Local { .. } | Self::WebSpeech { .. } => None,
             Self::Cloud { cloud, .. } => Some(cloud),
         }
     }
@@ -969,9 +980,19 @@ impl VoiceRecognizer {
         }
     }
 
+    /// Whether the operator left the listening half on. Every transcription path asks this
+    /// before it transcribes.
+    fn stt_enabled(&self) -> bool {
+        match self {
+            Self::Local { stt_enabled, .. }
+            | Self::Cloud { stt_enabled, .. }
+            | Self::WebSpeech { stt_enabled, .. } => *stt_enabled,
+        }
+    }
+
     fn local_mut(&mut self) -> &mut AsrEngine {
         match self {
-            Self::Local(local) => local,
+            Self::Local { local, .. } => local,
             Self::Cloud { local, .. } | Self::WebSpeech { local, .. } => local,
         }
     }
@@ -1023,15 +1044,22 @@ impl Recognizer for VoiceRecognizer {
         pcm: &[i16],
         cancel: &CancelToken,
     ) -> Result<Option<String>> {
+        // The shared entry point for every provider, local or cloud or browser: a side the
+        // operator turned off refuses before any engine runs, so a disabled half can never
+        // come back as an invented empty transcript.
+        if !self.stt_enabled() {
+            return Err(VoiceError::SttDisabled);
+        }
         match self {
-            Self::Local(local) => local.transcribe_cancellable(pcm, cancel),
-            Self::Cloud { cloud, local, note } => {
-                transcribe_via_cloud(cloud, local, pcm, cancel, note)
-            }
+            Self::Local { local, .. } => local.transcribe_cancellable(pcm, cancel),
+            Self::Cloud {
+                cloud, local, note, ..
+            } => transcribe_via_cloud(cloud, local, pcm, cancel, note),
             Self::WebSpeech {
                 webspeech,
                 local,
                 note,
+                ..
             } => transcribe_via(webspeech, "webspeech", local, pcm, cancel, note),
         }
     }
@@ -1041,12 +1069,16 @@ impl Recognizer for VoiceRecognizer {
     }
 
     fn transcribe_local(&mut self, pcm: &[i16], cancel: &CancelToken) -> Result<Option<String>> {
+        // The provider-skipping path is a transcription all the same: off is off.
+        if !self.stt_enabled() {
+            return Err(VoiceError::SttDisabled);
+        }
         self.local_mut().transcribe_cancellable(pcm, cancel)
     }
 
     fn notes(&mut self) -> Vec<String> {
         match self {
-            Self::Local(local) => local.notes(),
+            Self::Local { local, .. } => local.notes(),
             Self::Cloud { local, note, .. } | Self::WebSpeech { local, note, .. } => {
                 let mut notes = local.notes();
                 if let Some(note) = note.take() {
@@ -1236,6 +1268,11 @@ where
     }
 
     fn listen_turn(&mut self) -> Result<Option<String>> {
+        // A direction the operator turned off refuses before the microphone opens: the honest
+        // error is the feedback, never a turn spent recording into a deaf session.
+        if !self.config.stt_enabled {
+            return Err(VoiceError::SttDisabled);
+        }
         // The browser bridge records the microphone in the page; opening the local one as well
         // would be a second microphone for one utterance, and its audio would be thrown away.
         if !self.recognizer.captures_audio() {
@@ -1306,6 +1343,9 @@ where
     where
         R: Captioner,
     {
+        if !self.config.stt_enabled {
+            return Err(VoiceError::SttDisabled);
+        }
         // Pay the model load before the microphone opens: on an integrated GPU the first decode
         // compiles kernels for tens of seconds, and doing that inside the first caption reads as a
         // hung microphone.
@@ -1393,6 +1433,11 @@ where
     /// [`VoiceError::Cancelled`], which callers tell apart from the empty-reply refusal.
     pub fn speak(&mut self, text: &str) -> Result<()> {
         self.cancel.check()?;
+        // A direction the operator turned off says so instead of speaking: nothing is
+        // synthesized and no cloud provider is called.
+        if !self.config.tts_enabled {
+            return Err(VoiceError::TtsDisabled);
+        }
         if text.trim().is_empty() {
             return Err(VoiceError::Config(
                 "refusing to speak an empty reply".into(),
@@ -1429,6 +1474,9 @@ where
         Y: Sync,
     {
         self.cancel.check()?;
+        if !self.config.tts_enabled {
+            return Err(VoiceError::TtsDisabled);
+        }
         if text.trim().is_empty() {
             return Err(VoiceError::Config(
                 "refusing to speak an empty reply".into(),
@@ -1631,6 +1679,47 @@ mod tests {
         assert!(matches!(
             VoiceSession::start(VoiceConfig::default()),
             Err(VoiceError::Disabled)
+        ));
+    }
+
+    #[test]
+    fn a_disabled_stt_refuses_transcription_with_an_honest_note() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let config = VoiceConfig {
+            enabled: true,
+            stt_enabled: false,
+            ..Default::default()
+        };
+        let mut session = VoiceSession::with_parts(
+            config,
+            FakeSource(speech()),
+            FakeRecognizer {
+                text: Some("hello vikram".to_owned()),
+                calls: calls.clone(),
+            },
+            FakeSynth(b"RIFFfake".to_vec()),
+            FakePlayer(Arc::new(Mutex::new(Vec::new()))),
+        );
+        let err = session.listen_once().unwrap_err();
+        assert!(matches!(err, VoiceError::SttDisabled));
+        assert!(
+            err.to_string().contains("stt_enabled on"),
+            "the note names the switch that re-enables it: {err}"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "a turned-off half never transcribes, so never invents an empty transcript"
+        );
+
+        // The engine itself refuses too, which is what `voice transcribe` talks to.
+        let mut engine = VoiceRecognizer::new(&VoiceConfig {
+            stt_enabled: false,
+            ..Default::default()
+        });
+        assert!(matches!(
+            engine.transcribe(&speech()),
+            Err(VoiceError::SttDisabled)
         ));
     }
 
@@ -2159,6 +2248,40 @@ mod tests {
             Err(VoiceError::Config(_))
         ));
         assert!(heard.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_disabled_tts_speaks_nothing_and_says_why() {
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let config = VoiceConfig {
+            enabled: true,
+            tts_enabled: false,
+            ..Default::default()
+        };
+        let mut session = VoiceSession::with_parts(
+            config,
+            FakeSource(Vec::new()),
+            FakeRecognizer {
+                text: None,
+                calls: Arc::new(AtomicUsize::new(0)),
+            },
+            FakeSynth(b"RIFFfake".to_vec()),
+            FakePlayer(heard.clone()),
+        );
+        let err = session.speak("turn on the lights").unwrap_err();
+        assert!(matches!(err, VoiceError::TtsDisabled));
+        assert!(
+            err.to_string().contains("tts_enabled on"),
+            "the note names the switch that re-enables it: {err}"
+        );
+        assert!(
+            heard.lock().unwrap().is_empty(),
+            "a turned-off half never reaches the player"
+        );
+        assert!(matches!(
+            session.speak_streaming("nor this reply"),
+            Err(VoiceError::TtsDisabled)
+        ));
     }
 
     struct SlowSynth(Arc<AtomicUsize>);

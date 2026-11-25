@@ -62,6 +62,12 @@ impl EnvLookup for std::collections::HashMap<String, String> {
 /// Pairing-store projection needed by the authorizer (implemented by `pairing.rs`).
 pub trait PairingVerdict {
     fn is_approved(&self, platform: &str, user_id: &str) -> bool;
+
+    /// Record a device discriminator observed for an approved principal. Returns
+    /// whether the device list changed. Default: nothing recorded, nothing changed.
+    fn note_device(&self, _platform: &str, _user_id: &str, _device_id: &str) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -458,6 +464,12 @@ pub fn authorize_source(
         && let Some(store) = pairing
         && store.is_approved(platform_value, user_id)
     {
+        // Record a new device of an already-paired human at the only point that
+        // proves the principal is paired, so unpaired senders can never seed
+        // device rows. The verdict stands either way — a device is attribution.
+        if let Some(device) = source.device_id.as_deref().filter(|d| !d.is_empty()) {
+            store.note_device(platform_value, user_id, device);
+        }
         return true;
     }
 
@@ -876,5 +888,89 @@ mod tests {
         // Not a valid npub — must pass through unchanged instead of panicking.
         assert_eq!(normalize_nostr("npub1notvalid"), "npub1notvalid");
         assert_eq!(normalize_nostr("deadbeef"), "deadbeef");
+    }
+
+    /// A pairing verdict that approves a fixed user list and records every
+    /// device note it receives, so the authorize wiring is observable.
+    struct RecordingPairing {
+        approved: &'static [&'static str],
+        notes: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl RecordingPairing {
+        fn notes(&self) -> Vec<String> {
+            self.notes.lock().unwrap().clone()
+        }
+    }
+
+    impl PairingVerdict for RecordingPairing {
+        fn is_approved(&self, platform: &str, user_id: &str) -> bool {
+            platform == "telegram" && self.approved.contains(&user_id)
+        }
+        fn note_device(&self, platform: &str, user_id: &str, device_id: &str) -> bool {
+            if let Ok(mut notes) = self.notes.lock() {
+                notes.push(format!("{platform}:{user_id}:{device_id}"));
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    #[test]
+    fn authorize_records_a_new_device_of_a_paired_sender() {
+        let e = env(&[]);
+        let pairing = RecordingPairing {
+            approved: &["u1"],
+            notes: std::sync::Mutex::new(Vec::new()),
+        };
+        let device = |user: Option<&str>| {
+            let mut s = src("telegram", "dm", "123", user);
+            s.device_id = Some("desktop-2".to_string());
+            s
+        };
+        // A paired sender's device is recorded at authorize time.
+        assert!(authorize_source(
+            &AuthzInput {
+                source: &device(Some("u1")),
+                role_authorized: false,
+                is_bot: false,
+                spec: &spec(),
+                allow_adapter_delegation: true
+            },
+            &e,
+            Some(&pairing),
+            None,
+        ));
+        assert_eq!(pairing.notes(), vec!["telegram:u1:desktop-2".to_string()]);
+        // An unpaired sender's device is never recorded: the deny happens first.
+        assert!(!authorize_source(
+            &AuthzInput {
+                source: &device(Some("u2")),
+                role_authorized: false,
+                is_bot: false,
+                spec: &spec(),
+                allow_adapter_delegation: true
+            },
+            &e,
+            Some(&pairing),
+            None,
+        ));
+        assert_eq!(pairing.notes(), vec!["telegram:u1:desktop-2".to_string()]);
+        // A device-less message records nothing.
+        let plain = src("telegram", "dm", "123", Some("u1"));
+        assert!(authorize_source(
+            &AuthzInput {
+                source: &plain,
+                role_authorized: false,
+                is_bot: false,
+                spec: &spec(),
+                allow_adapter_delegation: true
+            },
+            &e,
+            Some(&pairing),
+            None,
+        ));
+        assert_eq!(pairing.notes(), vec!["telegram:u1:desktop-2".to_string()]);
     }
 }

@@ -23,7 +23,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::style::Color;
 use tokio::sync::broadcast::error::RecvError;
 use vikram_contracts::{BotId, PermissionMode, SessionId};
-use vikram_runtime::config::Config;
+use vikram_runtime::config::{CompanionMode, Config};
 use vikram_runtime::types::{NoticeLevel, TurnState};
 use vikram_runtime::{BotControl, Runtime, RuntimeHandle};
 use vikram_tui::app::{App, BotAction, Focus, Overlay, UiCommand};
@@ -35,12 +35,22 @@ use vikram_voice::{VoiceConfig, VoiceSession};
 type Term = Terminal<CrosstermBackend<Stdout>>;
 
 pub async fn run(config: Config) -> Result<(), String> {
+    let runtime = Runtime::start(config.clone())
+        .await
+        .map_err(|err| format!("could not start runtime: {err}"))?;
+    run_with(config, runtime).await
+}
+
+/// Run the terminal against a runtime that is already booted.
+///
+/// `vikram companion --with-tui` boots one runtime, feeds the desktop overlay from its event bus
+/// and hands this function the same runtime, so a turn started on either surface is one turn on
+/// one journal. The caller keeps ownership: this function returns when the terminal exits and
+/// drops nothing.
+pub async fn run_with(config: Config, runtime: Runtime) -> Result<(), String> {
     let ascii = config.ascii_fallback;
     let theme_bg = configured_colour(&config.theme.background, "theme.background");
     let theme_accent = configured_colour(&config.theme.accent, "theme.accent");
-    let runtime = Runtime::start(config)
-        .await
-        .map_err(|err| format!("could not start runtime: {err}"))?;
     let handle = runtime.handle();
 
     let mut app = App::new(ascii);
@@ -53,6 +63,9 @@ pub async fn run(config: Config) -> Result<(), String> {
 
     let mut terminal = setup_terminal()?;
     let outcome = event_loop(&mut terminal, &mut app, &handle).await;
+    // The overlay this process started is this process's to end: a sphere left on screen after
+    // the interface closes would be a window nothing can turn off again.
+    crate::settings::shutdown();
     restore_terminal(&mut terminal);
     outcome
 }
@@ -123,6 +136,12 @@ async fn event_loop(
     // Voice mode's worker outlives a single utterance, so it has its own channels and state.
     let (voice_mode_tx, voice_mode_rx) = std::sync::mpsc::channel::<VoiceEvent>();
     let mut voice_mode = VoiceMode::default();
+
+    // A companion turned on in an earlier session comes back with the interface that asked for
+    // it. When it cannot, the notice names the reason and the sphere stays off.
+    if let Some(err) = crate::settings::restore(handle) {
+        app.push_notice(NoticeLevel::Warn, format!("companion: {err}"));
+    }
 
     loop {
         let completed = terminal
@@ -629,6 +648,22 @@ fn hush(mode: &mut VoiceMode) {
 /// A spoken transcript becomes a turn without the operator pressing enter: that is what the mode is
 /// for. The turn is started through the ordinary submit path so trust, approvals and the transcript
 /// look exactly like a typed one.
+/// End the turn the worker is waiting on, so it goes back to listening. Every event that finishes
+/// a turn must call this: the worker blocks until one arrives, and a blocked worker is a mode that
+/// looks enabled and hears nothing.
+fn end_voice_turn(app: &mut App, mode: &mut VoiceMode) {
+    let stopped = mode
+        .jobs
+        .as_ref()
+        .is_some_and(|jobs| jobs.send(VoiceJob::Done).is_err());
+    if stopped {
+        mode.jobs = None;
+        mode.awaiting = None;
+        app.voice_mode = false;
+        app.push_notice(NoticeLevel::Warn, "voice: the voice worker stopped");
+    }
+}
+
 fn drain_voice_mode(app: &mut App, rx: &Receiver<VoiceEvent>, mode: &mut VoiceMode) {
     while let Ok(event) = rx.try_recv() {
         match event {
@@ -638,6 +673,9 @@ fn drain_voice_mode(app: &mut App, rx: &Receiver<VoiceEvent>, mode: &mut VoiceMo
                     continue;
                 }
                 let Some(session) = app.display_session().map(|view| view.id.clone()) else {
+                    // Nothing can be submitted, so nothing will be spoken: end the turn here or
+                    // the worker waits for an answer that is never coming.
+                    end_voice_turn(app, mode);
                     continue;
                 };
                 app.push_notice(NoticeLevel::Info, format!("voice: {heard}"));
@@ -662,6 +700,9 @@ fn drain_voice_mode(app: &mut App, rx: &Receiver<VoiceEvent>, mode: &mut VoiceMo
                     NoticeLevel::Info,
                     "voice: nothing heard that turn — check the input level or speak closer",
                 );
+                // An empty take is still a finished turn. The worker is blocked until told so,
+                // and a worker left blocked leaves the mode switched on and deaf.
+                end_voice_turn(app, mode);
             }
             VoiceEvent::Partial(text) => {
                 let text = text.trim();
@@ -693,6 +734,9 @@ fn poll_voice_reply(app: &mut App, mode: &mut VoiceMode) {
         return;
     };
     let Some(view) = app.sessions.iter().find(|view| view.id == session) else {
+        // The session went away mid-turn, so no reply will ever settle: release the worker.
+        mode.awaiting = None;
+        end_voice_turn(app, mode);
         return;
     };
     if view.is_busy() {
@@ -1281,6 +1325,39 @@ fn report(app: &mut App, err: vikram_runtime::RuntimeError) {
     app.push_notice(vikram_runtime::types::NoticeLevel::Error, err.to_string());
 }
 
+/// The words `/companion` accepts, in the order the notice lists them.
+const COMPANION_USAGE: &str = "usage: /companion on|off|docked|cursor|status — no word flips it";
+
+/// What `/companion <arg>` asks for, decided without touching the desktop.
+///
+/// `Ok(None)` is `status`: the answer is a report, not a change. `current` is the placement in force
+/// (or `None` when nothing is running), and only the empty argument reads it — a bare `/companion`
+/// is the toggle the sphere's corner has always been.
+fn companion_target(
+    arg: &str,
+    current: Option<CompanionMode>,
+) -> Result<Option<CompanionMode>, String> {
+    let arg = arg.trim();
+    if arg.is_empty() {
+        return Ok(Some(if current.is_some_and(CompanionMode::is_on) {
+            CompanionMode::Off
+        } else {
+            CompanionMode::Docked
+        }));
+    }
+    if arg.eq_ignore_ascii_case("status") {
+        return Ok(None);
+    }
+    // `on` is the word an operator reaches for; `docked` is the placement it means at boot.
+    if arg.eq_ignore_ascii_case("on") {
+        return Ok(Some(CompanionMode::Docked));
+    }
+    // Every other word goes through the enum's own parser, so a typo is a refusal, never a mode.
+    CompanionMode::parse(arg)
+        .map(Some)
+        .ok_or_else(|| COMPANION_USAGE.to_owned())
+}
+
 /// Turn a typed `/word` into what it means.
 ///
 /// A command with a chooser opens the chooser, one with a read-only answer opens the panel, and one
@@ -1366,6 +1443,41 @@ fn open_command(
             }
             _ => {}
         }
+    }
+
+    if command.name == "companion" {
+        // The live placement, not the saved one: a sphere the desktop closed is already `off` here,
+        // so `/companion` cannot restart what is on screen or claim what is not.
+        let current = crate::settings::state();
+        match companion_target(args, Some(current)) {
+            Err(usage) => app.push_notice(NoticeLevel::Warn, usage),
+            Ok(None) => app.push_notice(
+                NoticeLevel::Info,
+                match current {
+                    CompanionMode::Off => "companion: off — no sphere is on screen".to_owned(),
+                    on => format!("companion: {} — the sphere is on screen", on.as_str()),
+                },
+            ),
+            // Asking for the placement already in force: say so rather than close the window the
+            // operator is watching and draw an identical one.
+            Ok(Some(target)) if target == current => app.push_notice(
+                NoticeLevel::Info,
+                format!("companion: already {}", target.as_str()),
+            ),
+            Ok(Some(target)) => {
+                // One notice either way: the mode it landed in, or `off` with the real reason.
+                let (ok, text) = crate::settings::set_companion(handle, target);
+                app.push_notice(
+                    if ok {
+                        NoticeLevel::Info
+                    } else {
+                        NoticeLevel::Warn
+                    },
+                    text,
+                );
+            }
+        }
+        return;
     }
 
     if command.name == "compact" {
@@ -1607,21 +1719,37 @@ fn open_panel(handle: &RuntimeHandle, app: &mut App, kind: PickerKind) {
             });
         }
         PickerKind::Setting => {
-            let items = vec![
-                PickerItem::new(
-                    "interface glyphs",
-                    if app.ascii { "ascii" } else { "unicode" },
-                    "ascii",
-                ),
-                PickerItem::new(
-                    "bots pane",
-                    if app.show_bots { "shown" } else { "hidden" },
-                    "bots",
-                ),
-            ];
-            // No note: the two rows are never empty, so a note could never draw — and the footer
-            // already prints the chords.
-            app.open_picker(Picker::new(kind, "Settings", items));
+            // The file, not this process's copy: the panel is about what is saved, and a row that
+            // mirrored a value the runtime loaded at boot could disagree with the file it just
+            // wrote. A malformed file is stated on the note rather than hidden.
+            let (config, config_error) = match Config::load() {
+                Ok(config) => (config, None),
+                Err(err) => (handle.config(), Some(err.to_string())),
+            };
+            let (voice, voice_error) = match VoiceConfig::load() {
+                Ok(voice) => (voice, None),
+                Err(err) => (VoiceConfig::default(), Some(err.to_string())),
+            };
+            let live = crate::settings::Live {
+                ascii: app.ascii,
+                show_bots: app.show_bots,
+                mode: handle.mode(),
+            };
+            let rows = crate::settings::rows(&config, &voice, &live);
+            let items: Vec<PickerItem> = rows
+                .iter()
+                .map(|row| PickerItem::new(row.label, row.detail.clone(), row.id))
+                .collect();
+            // The four groups are named on the note. A header row would be counted by the filter
+            // and pressed like a setting, which is the phantom row this panel must not have.
+            let mut note = crate::settings::note();
+            if let Some(err) = config_error {
+                note.push_str(&format!(" · config unreadable: {err}"));
+            }
+            if let Some(err) = voice_error {
+                note.push_str(&format!(" · voice unreadable: {err}"));
+            }
+            app.open_picker(Picker::new(kind, "Settings", items).with_note(note));
         }
         PickerKind::HiveRoster => {
             let rosters = handle.hive_roster_list();
@@ -2640,7 +2768,21 @@ fn apply_act(
                 Err(err) => report(app, err),
             }
         }
-        (PickerKind::Permissions, Verb::Choose) => open_panel(handle, app, PickerKind::Mode),
+        (PickerKind::Permissions, Verb::Choose) => match value.as_str() {
+            // Only the mode row is a choice; the policy/count/hint rows are labels, and Enter
+            // on them must not switch panels.
+            "mode" => open_panel(handle, app, PickerKind::Mode),
+            "policy" => app.open_info(
+                "Permissions policy",
+                vec![
+                    "deny-first: every tool call is checked against the policy before it runs"
+                        .to_owned(),
+                    "the mandatory floor cannot be widened by any setting or mode".to_owned(),
+                    format!("posture: {}", handle.mode().as_str()),
+                ],
+            ),
+            _ => {}
+        },
         (PickerKind::Permissions, Verb::Prompt) => app.open_prompt(
             "Save a rule",
             "a rule this runtime may act on without asking, then press Enter",
@@ -2969,7 +3111,7 @@ fn apply_act(
         (PickerKind::Exit, _) => run_action(app, session, "exit"),
         (PickerKind::RenameSession, _) => run_action(app, session, "rename"),
         (PickerKind::CloseSession, _) => run_action(app, session, "close"),
-        (PickerKind::Approvals, _) => app.overlay = Some(Overlay::Approvals),
+        (PickerKind::Approvals, _) => app.overlay = Some(Overlay::Approvals { scroll: 0 }),
         (PickerKind::Task, _) => {
             app.open_confirm(
                 "Stop a task",
@@ -3010,31 +3152,104 @@ fn apply_act(
                 ),
             }
         }
-        (PickerKind::Setting, _) => match value.as_str() {
-            "ascii" => {
-                app.ascii = !app.ascii;
-                app.push_notice(
-                    NoticeLevel::Info,
-                    if app.ascii {
-                        "glyphs: ascii"
-                    } else {
-                        "glyphs: unicode"
-                    },
-                );
+        (PickerKind::Setting, _) => {
+            // The same source the list was drawn from, so the press acts on the value it showed.
+            let config = Config::load().unwrap_or_else(|_| handle.config());
+            let voice = match VoiceConfig::load() {
+                Ok(voice) => voice,
+                Err(err) => {
+                    app.push_notice(NoticeLevel::Warn, format!("voice: {err}"));
+                    VoiceConfig::default()
+                }
+            };
+            let live = crate::settings::Live {
+                ascii: app.ascii,
+                show_bots: app.show_bots,
+                mode: handle.mode(),
+            };
+            match crate::settings::flip(&value, &config, &voice, &live) {
+                Err(err) => app.push_notice(NoticeLevel::Warn, err),
+                Ok(crate::settings::Change::Glyphs(on)) => {
+                    app.ascii = on;
+                    app.push_notice(
+                        NoticeLevel::Info,
+                        if on {
+                            "glyphs: ascii"
+                        } else {
+                            "glyphs: unicode"
+                        },
+                    );
+                }
+                Ok(crate::settings::Change::Bots(on)) => {
+                    app.show_bots = on;
+                    app.push_notice(
+                        NoticeLevel::Info,
+                        if on {
+                            "bots pane: shown"
+                        } else {
+                            "bots pane: hidden"
+                        },
+                    );
+                }
+                Ok(crate::settings::Change::Voice { label, key, value }) => {
+                    // Voice reads its file each time it opens the microphone or the speaker, so a
+                    // write here is in force for the next utterance rather than the next launch.
+                    match crate::settings::write_voice_setting(
+                        key,
+                        crate::settings::bool_text(value),
+                    ) {
+                        Ok(path) => app.push_notice(
+                            NoticeLevel::Info,
+                            format!(
+                                "{label}: {} — saved to {}",
+                                if value { "on" } else { "off" },
+                                path.display()
+                            ),
+                        ),
+                        Err(err) => {
+                            app.push_notice(NoticeLevel::Warn, format!("{label}: {err}"));
+                        }
+                    }
+                }
+                Ok(crate::settings::Change::Config { label, key, value }) => {
+                    match crate::settings::write_config_setting(key, &value) {
+                        // The runtime reads its configuration once, at boot; saying so is the
+                        // difference between a setting and a promise.
+                        Ok(path) => app.push_notice(
+                            NoticeLevel::Info,
+                            format!(
+                                "{label}: {value} — saved to {}; takes effect at the next vikram launch",
+                                path.display()
+                            ),
+                        ),
+                        Err(err) => {
+                            app.push_notice(NoticeLevel::Warn, format!("{label}: {err}"));
+                        }
+                    }
+                }
+                Ok(crate::settings::Change::Mode(mode)) => match handle.set_mode(session, mode) {
+                    // The runtime's own setter: live in this process and written down.
+                    Ok(()) => app.push_notice(
+                        NoticeLevel::Info,
+                        format!("approval mode: {}", mode.as_str()),
+                    ),
+                    Err(err) => report(app, err),
+                },
+                Ok(crate::settings::Change::Companion(next)) => {
+                    // One notice, either way: started with where it connects, or off with the
+                    // reason. Nothing in between claims a sphere that is not on screen.
+                    let (ok, text) = crate::settings::set_companion(handle, next);
+                    app.push_notice(
+                        if ok {
+                            NoticeLevel::Info
+                        } else {
+                            NoticeLevel::Warn
+                        },
+                        text,
+                    );
+                }
             }
-            "bots" => {
-                app.show_bots = !app.show_bots;
-                app.push_notice(
-                    NoticeLevel::Info,
-                    if app.show_bots {
-                        "bots pane: shown"
-                    } else {
-                        "bots pane: hidden"
-                    },
-                );
-            }
-            other => app.push_notice(NoticeLevel::Warn, format!("no setting `{other}`")),
-        },
+        }
         (PickerKind::File, _) => {
             // The picker listed the display session's files, so the reference lands in that
             // session's draft — not the active tab's.
@@ -3117,12 +3332,12 @@ fn run_action(app: &mut App, session: &SessionId, name: &str) {
                 session: session.clone(),
             });
         }
-        "keys" => app.overlay = Some(Overlay::Help),
+        "keys" => app.overlay = Some(Overlay::Help { scroll: 0 }),
         "voice" => app.commands.push(UiCommand::VoiceToggle),
         "copy" => {
             app.copy_last_assistant_message();
         }
-        "approvals" => app.overlay = Some(Overlay::Approvals),
+        "approvals" => app.overlay = Some(Overlay::Approvals { scroll: 0 }),
         "exit" => {
             app.commands.push(UiCommand::Quit);
             app.should_quit = true;
@@ -3541,6 +3756,62 @@ mod tests {
         assert!(
             !session.thought_expanded((0, 0)),
             "a tab click is not a fold"
+        );
+    }
+
+    fn voice_mode_with_jobs() -> (VoiceMode, std::sync::mpsc::Receiver<VoiceJob>) {
+        let (jobs, rx) = std::sync::mpsc::channel();
+        let mode = VoiceMode {
+            jobs: Some(jobs),
+            ..VoiceMode::default()
+        };
+        (mode, rx)
+    }
+
+    #[test]
+    fn an_empty_take_ends_the_turn_so_the_worker_listens_again() {
+        // The regression the mode shipped with: a silent take left the worker waiting for a
+        // reply that never came, and the microphone stayed shut with the mode still switched on.
+        let mut app = App::new(false);
+        let (mut mode, jobs) = voice_mode_with_jobs();
+        let (events, rx) = std::sync::mpsc::channel();
+        events.send(VoiceEvent::Empty).expect("send");
+
+        drain_voice_mode(&mut app, &rx, &mut mode);
+
+        assert!(
+            matches!(jobs.try_recv(), Ok(VoiceJob::Done)),
+            "a silent take is still a finished turn"
+        );
+    }
+
+    #[test]
+    fn a_heard_turn_with_no_session_ends_the_turn() {
+        let mut app = App::new(false);
+        let (mut mode, jobs) = voice_mode_with_jobs();
+        let (events, rx) = std::sync::mpsc::channel();
+        events
+            .send(VoiceEvent::Heard("hello".to_owned()))
+            .expect("send");
+
+        drain_voice_mode(&mut app, &rx, &mut mode);
+
+        assert!(mode.awaiting.is_none(), "nothing was submitted");
+        assert!(matches!(jobs.try_recv(), Ok(VoiceJob::Done)));
+    }
+
+    #[test]
+    fn a_vanished_session_releases_the_worker() {
+        let mut app = App::new(false);
+        let (mut mode, jobs) = voice_mode_with_jobs();
+        mode.awaiting = Some((SessionId::generate(), 0));
+
+        poll_voice_reply(&mut app, &mut mode);
+
+        assert!(mode.awaiting.is_none());
+        assert!(
+            matches!(jobs.try_recv(), Ok(VoiceJob::Done)),
+            "a turn with no session can never speak, so it must not hold the worker"
         );
     }
 }

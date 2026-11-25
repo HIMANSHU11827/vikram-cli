@@ -24,6 +24,11 @@ const SHAPES: &[(&str, &str)] = &[
     ("Failed publickey", "failed publickey"),
 ];
 
+/// The month names a syslog timestamp opens with, in calendar order.
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Source {
     Journald,
@@ -92,10 +97,9 @@ impl Tool for SystemThreats {
                 };
                 let (path, display) = canonical_resource(&ctx.workspace_root, raw)?;
                 (
-                    read_file(&path, &display),
+                    read_file(&path, &display, since_minutes),
                     format!(
-                        "none — `{display}` was counted in full, its timestamps were not parsed, \
-                         so the requested {since_minutes} minute(s) could not be applied"
+                        "the last {since_minutes} minute(s), applied to each line's own timestamp"
                     ),
                 )
             }
@@ -220,7 +224,7 @@ fn read_journald(since_minutes: u64, ctx: &ToolContext) -> Reading {
     }
 }
 
-fn read_file(path: &Path, display: &str) -> Reading {
+fn read_file(path: &Path, display: &str, since_minutes: u64) -> Reading {
     use std::io::{Read, Seek, SeekFrom};
 
     let length = match std::fs::metadata(path) {
@@ -252,11 +256,118 @@ fn read_file(path: &Path, display: &str) -> Reading {
             "`{display}` is {length} bytes; only its last {MAX_LOG_BYTES} bytes were read"
         ));
     }
+    // A line with no parseable `Mon DD HH:MM:SS` timestamp is skipped, not guessed into the window.
+    let (kept, unparsable, outside) = lines_in_window(&lines, since_minutes);
+    if outside > 0 {
+        notes.push(format!(
+            "{outside} line(s) were older than the {since_minutes}-minute window and were not counted"
+        ));
+    }
+    if unparsable > 0 {
+        notes.push(format!(
+            "{unparsable} line(s) had no parseable timestamp and were skipped, not counted"
+        ));
+    }
     Reading::Read(ReadLog {
-        lines,
+        lines: kept,
         label: format!("file `{display}`"),
         notes,
     })
+}
+
+/// The machine's local wall clock for a moment given in Unix seconds, as libc's `tm` fills it in.
+fn local_time(seconds: i64) -> libc::tm {
+    let mut moment: libc::tm = unsafe { std::mem::zeroed() };
+    // Safety: `localtime_r` writes only through the two pointers it is handed.
+    unsafe { libc::localtime_r(&seconds, &mut moment) };
+    moment
+}
+
+/// The one timestamp shape this tool parses: a leading syslog `Mon DD HH:MM:SS`, which carries
+/// no year. Anything else — journald's ISO output, a bare message — reads as no timestamp.
+fn parse_timestamp(line: &str) -> Option<(u32, u32, u32, u32, u32)> {
+    let mut words = line.split_whitespace();
+    let first = words.next()?;
+    let month = MONTHS.iter().position(|name| *name == first)? as u32 + 1;
+    let day: u32 = words.next()?.parse().ok()?;
+    let mut clock = words.next()?.split(':');
+    let hour: u32 = clock.next()?.parse().ok()?;
+    let minute: u32 = clock.next()?.parse().ok()?;
+    let second: u32 = clock.next()?.parse().ok()?;
+    let plausible = (1..=12).contains(&month)
+        && (1..=31).contains(&day)
+        && hour < 24
+        && minute < 60
+        && second < 60;
+    plausible.then_some((month, day, hour, minute, second))
+}
+
+/// Days since the Unix epoch for a civil date — the standard era-based conversion, so a stamp's
+/// year can be resolved without a date library.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let month_shifted = i64::from(if month > 2 { month - 3 } else { month + 9 });
+    let day_of_year = (153 * month_shifted + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// Seconds on a notional clock that reads `Mon DD HH:MM:SS` wall time: both a parsed stamp and
+/// "now" are put on it, so they compare without any timezone arithmetic.
+fn wall_seconds(year: i64, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> i64 {
+    days_from_civil(year, month, day) * 86_400
+        + i64::from(hour) * 3_600
+        + i64::from(minute) * 60
+        + i64::from(second)
+}
+
+/// Keeps the lines whose own timestamp falls inside the window, the way `journalctl --since`
+/// windows journald, and reports how many had no parseable timestamp and how many fell outside.
+fn lines_in_window(lines: &[String], since_minutes: u64) -> (Vec<String>, usize, usize) {
+    let seconds_now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let now = local_time(seconds_now);
+    let now_stamp = (
+        (now.tm_mon + 1) as u32,
+        now.tm_mday as u32,
+        now.tm_hour as u32,
+        now.tm_min as u32,
+        now.tm_sec as u32,
+    );
+    let year_now = i64::from(now.tm_year) + 1_900;
+    let window_start = days_from_civil(year_now, now_stamp.0, now_stamp.1) * 86_400
+        + i64::from(now.tm_hour) * 3_600
+        + i64::from(now.tm_min) * 60
+        + i64::from(now.tm_sec)
+        - since_minutes as i64 * 60;
+    let mut kept = Vec::new();
+    let mut unparsable = 0;
+    let mut outside = 0;
+    for line in lines {
+        match parse_timestamp(line) {
+            Some(stamp) => {
+                // A syslog stamp carries no year: read it in the current year, and in the
+                // previous one when that would put it in the future.
+                let stamp_year = if stamp > now_stamp {
+                    year_now - 1
+                } else {
+                    year_now
+                };
+                let seconds = wall_seconds(stamp_year, stamp.0, stamp.1, stamp.2, stamp.3, stamp.4);
+                if seconds >= window_start {
+                    kept.push(line.clone());
+                } else {
+                    outside += 1;
+                }
+            }
+            None => unparsable += 1,
+        }
+    }
+    (kept, unparsable, outside)
 }
 
 fn first_line(text: &str) -> String {
@@ -493,17 +604,43 @@ mod tests {
         );
     }
 
+    /// A syslog `Mon DD HH:MM:SS` stamp for `seconds_ago` on this machine's clock, in the shape
+    /// the tool parses out of a log file.
+    fn syslog_ago(seconds_ago: i64) -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let moment = local_time(now - seconds_ago);
+        format!(
+            "{} {:2} {:02}:{:02}:{:02}",
+            MONTHS[moment.tm_mon as usize],
+            moment.tm_mday,
+            moment.tm_hour,
+            moment.tm_min,
+            moment.tm_sec
+        )
+    }
+
     #[test]
     fn a_failed_login_burst_is_reported_with_its_source() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(
             directory.path().join("auth.log"),
-            "Nov 23 10:00:01 host sshd[1]: Failed password for root from 203.0.113.5 port 40022 ssh2\n\
-             Nov 23 10:00:05 host sshd[1]: Failed password for invalid user admin from 203.0.113.5 port 40026 ssh2\n\
-             Nov 23 10:00:09 host sshd[1]: Invalid user oracle from 198.51.100.7 port 50122\n\
-             Nov 23 10:00:11 host sshd[1]: Failed password for root from 198.51.100.7 port 50130 ssh2\n\
-             Nov 23 10:00:20 host CRON[9]: (root) CMD (logrotate)\n\
-             Nov 23 10:01:00 host sshd[1]: Accepted password for root from 192.0.2.1 port 60000 ssh2\n",
+            format!(
+                "{} host sshd[1]: Failed password for root from 203.0.113.5 port 40022 ssh2\n\
+                 {} host sshd[1]: Failed password for invalid user admin from 203.0.113.5 port 40026 ssh2\n\
+                 {} host sshd[1]: Invalid user oracle from 198.51.100.7 port 50122\n\
+                 {} host sshd[1]: Failed password for root from 198.51.100.7 port 50130 ssh2\n\
+                 {} host CRON[9]: (root) CMD (logrotate)\n\
+                 {} host sshd[1]: Accepted password for root from 192.0.2.1 port 60000 ssh2\n",
+                syslog_ago(5),
+                syslog_ago(9),
+                syslog_ago(13),
+                syslog_ago(15),
+                syslog_ago(20),
+                syslog_ago(60)
+            ),
         )
         .unwrap();
 
@@ -578,7 +715,10 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(
             directory.path().join("auth.log"),
-            "Nov 23 10:01:00 host sshd[1]: Accepted password for root from 192.0.2.1 port 60000 ssh2\n",
+            format!(
+                "{} host sshd[1]: Accepted password for root from 192.0.2.1 port 60000 ssh2\n",
+                syslog_ago(30)
+            ),
         )
         .unwrap();
 
@@ -592,6 +732,87 @@ mod tests {
         assert!(output.ok, "{}", output.content);
         assert!(
             output.content.contains("a zero is not evidence"),
+            "{}",
+            output.content
+        );
+    }
+
+    #[test]
+    fn only_failures_inside_the_window_are_counted() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("auth.log"),
+            format!(
+                "{} host sshd[1]: Failed password for root from 203.0.113.5 port 40022 ssh2\n\
+                 {} host sshd[1]: Failed password for root from 198.51.100.7 port 50130 ssh2\n",
+                syslog_ago(30),
+                syslog_ago(2 * 60 * 60)
+            ),
+        )
+        .unwrap();
+
+        let output = SystemThreats
+            .run(
+                &json!({"source": "file", "path": "auth.log"}),
+                &workspace(directory.path()),
+            )
+            .unwrap();
+
+        assert!(output.ok, "{}", output.content);
+        assert!(
+            output.content.contains("failed-login lines: 1"),
+            "{}",
+            output.content
+        );
+        assert!(
+            !output.content.contains("198.51.100.7"),
+            "a failure two hours ago is outside the default hour and is not counted: {}",
+            output.content
+        );
+        assert!(
+            output
+                .content
+                .contains("1 line(s) were older than the 60-minute window"),
+            "{}",
+            output.content
+        );
+    }
+
+    #[test]
+    fn an_unparsable_line_is_skipped_not_counted() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("auth.log"),
+            format!(
+                "Failed password for root from 203.0.113.5 port 40022 ssh2\n\
+                 {} host sshd[1]: Failed password for root from 198.51.100.7 port 50130 ssh2\n",
+                syslog_ago(30)
+            ),
+        )
+        .unwrap();
+
+        let output = SystemThreats
+            .run(
+                &json!({"source": "file", "path": "auth.log"}),
+                &workspace(directory.path()),
+            )
+            .unwrap();
+
+        assert!(output.ok, "{}", output.content);
+        assert!(
+            output.content.contains("failed-login lines: 1"),
+            "{}",
+            output.content
+        );
+        assert!(
+            !output.content.contains("203.0.113.5"),
+            "a line with no parseable timestamp is not counted: {}",
+            output.content
+        );
+        assert!(
+            output
+                .content
+                .contains("1 line(s) had no parseable timestamp"),
             "{}",
             output.content
         );

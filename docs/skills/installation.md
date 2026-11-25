@@ -1,58 +1,46 @@
-# Testing
+# Installation
 
-## Crate tests
-
-`cargo test -p vikram-skills` runs 190 tests covering:
-
-- Frontmatter parsing: missing fence, malformed YAML, duplicate keys, over-long name/description,
-  name/dir mismatch, unknown-key round trip, hash determinism.
-- Discovery: cross-scope precedence, disabled filtering, path escape, symlink refusal, budget
-  truncation, selection reasons.
-- Manager: atomic create collision, delete-to-trash, enable/disable persistence.
-- Bundle: missing member.
-- Install: git refusal with network off.
-
-## Integration tests
-
-`crates/vikram-skills/tests/discovery_and_trust.rs` contains 8 tests:
-
-- Discovery from a temp root.
-- Name/dir mismatch produces a Warning but still loads.
-- Duplicate names across scopes produce a conflict.
-- Missing frontmatter is reported, not silently dropped.
-- Trust level mapping: user, project, external.
-- Deny override.
-
-## Runtime tests
-
-`cargo test -p vikram-runtime` runs 143 tests including the `every_builtin_declares_a_permission_shape`
-test that verifies every builtin tool declares a permission shape, including `skill.search` and
-`skill.read`.
-
-## CLI tests
-
-`cargo test -p vikram-cli --bins` runs 10 tests covering row truncation, JSON output, scope
-arguments, and character (not byte) counting.
-
-## TUI tests
-
-`cargo test -p vikram-tui` runs 71 tests including the skills overlay rendering.
-
-## Verification commands
+## The binary
 
 ```sh
-cargo test -p vikram-skills
-cargo test -p vikram-runtime
-cargo test -p vikram-cli --bins
-cargo test -p vikram-tui
-cargo test --workspace
-cargo clippy -p vikram-skills --all-targets -- -D warnings
-cargo clippy -p vikram-runtime --lib -- -D warnings
-cargo clippy -p vikram-tui --lib -- -D warnings
+cargo install --path crates/vikram-cli --force     # from the workspace
 ```
 
-## Non-negotiables
+`install.sh` at the repository root does the same on a fresh machine. Everything the skills
+platform needs is compiled in; no Python, no runtime dependencies.
 
-- No test is claimed passing without running it and reading the exit code.
-- `VIKRAM_HOME` is process-global; tests that touch it serialize on a `static Mutex<()>`.
-- No workspace-wide `cargo fmt`.
+## Where skills go
+
+Skills are plain directories under `$VIKRAM_HOME/skills` (default `~/.vikram/skills`). A directory
+holds a `SKILL.md` plus optional `scripts/`, `references/` and resources. See
+[authoring-guide.md](authoring-guide.md) for the format and [configuration.md](configuration.md) for
+the full path layout.
+
+## Getting a skill onto the machine
+
+```sh
+vikram skills install ./my-skill --yes                  # a local directory
+vikram skills install ./my-skill.tar.gz --yes           # a packed skill
+vikram skills install https://host/repo --git --rev v1  # a git repository
+vikram skills import ./from-elsewhere                   # copy an existing skill dir
+vikram skills bundles                                   # list bundled sets
+vikram skills bundle show starter                       # what a bundle contains
+```
+
+`install` refuses to overwrite an existing skill directory, prints the source and revision it used,
+and asks before writing on a terminal. Builtin skills (`skill-audit`, `skill-author`) ship inside
+the binary and need no install.
+
+## Checking the install
+
+```sh
+vikram skills doctor      # where skills live, whether the catalog is healthy
+vikram skills reload      # re-scan and print the count
+vikram skills list        # the resolved catalog
+```
+
+## Upgrading
+
+Skills are files, not packages: replacing the binary does not touch them. `vikram skills history`
+and `vikram skills rollback` cover a skill's own revisions; `vikram dist export|import` moves the
+whole `$VIKRAM_HOME` state between machines.

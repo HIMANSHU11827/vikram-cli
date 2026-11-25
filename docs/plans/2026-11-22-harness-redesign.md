@@ -1,5 +1,15 @@
 # Harness Redesign — why Vikram feels basic, and what to change
 
+> **Status 2026-11-24:** historical analysis of the 2026-11-22 working tree. Line
+> numbers and LOC counts below refer to that tree and have moved. Parts of it have
+> since landed: the work contract (`turn.rs`), model-written compaction
+> (`runtime.rs` `should_compact` / the model-written fold), stop-reason handling
+> (`StopSignal` on both providers, truncation/refusal markers in `turn.rs`), the
+> orchestrator (`orchestrator.rs`), and the verification claim check
+> (`turn.rs`). This file was not re-verified item by item; treat every "is missing"
+> as "was missing on 2026-11-22". Live work order:
+> `docs/plans/2026-11-23-companion-build-plan.md`.
+
 Date: 2026-11-22
 Scope: the agent harness only — turn loop, context assembly, compaction, tool execution, policy/trust, approvals, memory, orchestration, providers.
 Not in scope: gateway/platform adapters, TUI visual design, evolution engines beyond their entry points.

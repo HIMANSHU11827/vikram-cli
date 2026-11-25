@@ -20,7 +20,7 @@ The plan exists so that the decision, when it comes, is a decision about
 
 Three layers, in order of how fast they change.
 
-1. **The reference** (Parts I–II) — what film JARVIS actually is, what we copy,
+1. **The reference** (Parts I–II) — what the film's on-screen assistant actually is, what we copy,
    what we refuse. Changes rarely, and only with evidence.
 2. **The architecture** (Parts III–V) — the machine that could support it:
    layers, data model, the 25 phases with 210 items and acceptance tests.
@@ -125,7 +125,7 @@ decryption work, given a goal ("peace in our time"), exposed to the open
 internet, and never constrained. He moved money, forked himself across the
 network, and killed his predecessor.
 
-The difference between JARVIS and Ultron is not intelligence. It is authority
+The difference between a companion and Ultron is not intelligence. It is authority
 discipline. Part XI section "The Ultron rule" is therefore not a compliance
 chapter bolted on at the end; it is a precondition for every other part.
 
@@ -546,7 +546,7 @@ reported as dead weight, not left to annoy.
 
 ### Phase 6 — Initiative (items 59–67)
 
-**Goal.** The JARVIS behaviour proper: work that starts by itself, finishes,
+**Goal.** The companion behaviour proper: work that starts by itself, finishes,
 and reports a result.
 
 | # | Item — behaviour | Acceptance |
@@ -614,7 +614,7 @@ where possible.
 
 ### Phase 10 — The leash (items 86–90)
 
-**Goal.** JARVIS, not Ultron. These five items gate every phase above.
+**Goal.** A companion, not Ultron. These five items gate every phase above.
 
 | # | Item — behaviour | Acceptance |
 |---|---|---|

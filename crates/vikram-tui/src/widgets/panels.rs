@@ -1070,12 +1070,9 @@ pub fn overlay(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
         return;
     }
 
-    // The skills panel is the only overlay that scrolls: its list is longer than any screen, so
-    // the offset comes from the overlay itself and is clamped against the room actually drawn.
-    let scroll = match &current {
-        Overlay::Skills { scroll } => *scroll,
-        _ => 0,
-    };
+    // Every panel that draws a scrolling body carries its offset in the overlay; the rest sit at
+    // the top. The render clamps the offset against the room actually drawn.
+    let scroll = current.scroll_offset().unwrap_or(0);
     let (title, lines, clicks) = overlay_content(&*app, &current, theme);
     // A panel is as wide as the widest line it has to show, up to the region. Sixty-two columns is
     // the floor, not the ceiling: an inspector or a doctor report that wraps at the floor hides the
@@ -1113,7 +1110,7 @@ pub fn overlay(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     // never real.
     let max_scroll = lines.len().saturating_sub(inner.height as usize);
     let scroll = scroll.min(max_scroll);
-    if let Some(Overlay::Skills { scroll: slot }) = &mut app.overlay {
+    if let Some(slot) = app.overlay.as_mut().and_then(Overlay::scroll_offset_mut) {
         *slot = scroll;
     }
     frame.render_widget(
@@ -1149,7 +1146,7 @@ fn overlay_content(
     theme: &Theme,
 ) -> (String, Vec<Line<'static>>, Vec<OverlayHit>) {
     match overlay {
-        Overlay::Help => {
+        Overlay::Help { .. } => {
             let mut lines: Vec<Line<'static>> = HELP_ROWS
                 .iter()
                 .map(|(key, description)| {
@@ -1166,7 +1163,7 @@ fn overlay_content(
             );
             ("Keys".to_owned(), lines, clicks)
         }
-        Overlay::Approvals => {
+        Overlay::Approvals { .. } => {
             let (title, lines, action_rows, request_rows) = approval_lines(app, theme);
             let mut clicks: Vec<OverlayHit> = request_rows
                 .into_iter()
@@ -1188,7 +1185,7 @@ fn overlay_content(
             );
             (title, lines, clicks)
         }
-        Overlay::Inspector(kind) => {
+        Overlay::Inspector { kind, .. } => {
             let mut lines = inspector_lines(app, kind, theme);
             let clicks = push_chips(
                 &mut lines,
@@ -1228,9 +1225,15 @@ fn overlay_content(
             );
             (title, lines, clicks)
         }
-        Overlay::HistorySearch { query, selected }
-        | Overlay::ReverseSearch { query, selected }
-        | Overlay::ReverseHistorySearch { query, selected } => {
+        Overlay::HistorySearch {
+            query, selected, ..
+        }
+        | Overlay::ReverseSearch {
+            query, selected, ..
+        }
+        | Overlay::ReverseHistorySearch {
+            query, selected, ..
+        } => {
             let matches = crate::input::history_matches(app, query);
             let selected = *selected;
             let mut lines: Vec<Line<'static>> = Vec::new();
@@ -1286,7 +1289,7 @@ fn overlay_content(
             );
             (title, lines, clicks)
         }
-        Overlay::Info { title, lines } => {
+        Overlay::Info { title, lines, .. } => {
             let mut rendered = info_lines(lines, theme);
             let clicks = push_chips(
                 &mut rendered,
@@ -2404,7 +2407,7 @@ mod tests {
     #[test]
     fn help_overlay_lists_real_bindings() {
         let mut app = app_with_default_bots();
-        app.overlay = Some(Overlay::Help);
+        app.overlay = Some(Overlay::Help { scroll: 0 });
         let rendered = draw(80, 24, |frame| {
             overlay(frame, frame.area(), &mut app, &Theme::new(false))
         });
@@ -2524,7 +2527,7 @@ mod tests {
             amendment: Some("allow fs write resource=/etc/**".to_owned()),
             preview: None,
         });
-        app.overlay = Some(Overlay::Approvals);
+        app.overlay = Some(Overlay::Approvals { scroll: 0 });
         let rendered = draw(80, 24, |frame| {
             overlay(frame, frame.area(), &mut app, &Theme::new(false))
         });
@@ -2542,7 +2545,10 @@ mod tests {
     #[test]
     fn sub_agents_inspector_distinguishes_bots_from_spawned_work() {
         let mut app = app_with_default_bots();
-        app.overlay = Some(Overlay::Inspector(InspectorKind::SubAgents));
+        app.overlay = Some(Overlay::Inspector {
+            kind: InspectorKind::SubAgents,
+            scroll: 0,
+        });
         let idle = draw(80, 24, |frame| {
             overlay(frame, frame.area(), &mut app, &Theme::new(false))
         });
@@ -2571,7 +2577,10 @@ mod tests {
             state: TaskState::Running,
             started_ms: 0,
         });
-        app.overlay = Some(Overlay::Inspector(InspectorKind::Background));
+        app.overlay = Some(Overlay::Inspector {
+            kind: InspectorKind::Background,
+            scroll: 0,
+        });
         let rendered = draw(80, 24, |frame| {
             overlay(frame, frame.area(), &mut app, &Theme::new(false))
         });
@@ -2582,7 +2591,10 @@ mod tests {
     #[test]
     fn context_inspector_reports_absent_windows_rather_than_guessing() {
         let mut app = app_with_default_bots();
-        app.overlay = Some(Overlay::Inspector(InspectorKind::Context));
+        app.overlay = Some(Overlay::Inspector {
+            kind: InspectorKind::Context,
+            scroll: 0,
+        });
         let rendered = draw(80, 24, |frame| {
             overlay(frame, frame.area(), &mut app, &Theme::new(false))
         });
@@ -2611,7 +2623,10 @@ mod tests {
                 ],
             },
         ));
-        app.overlay = Some(Overlay::Inspector(InspectorKind::Context));
+        app.overlay = Some(Overlay::Inspector {
+            kind: InspectorKind::Context,
+            scroll: 0,
+        });
         let rendered = draw(80, 30, |frame| {
             overlay(frame, frame.area(), &mut app, &Theme::new(false))
         });

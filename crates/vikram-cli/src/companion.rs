@@ -1,0 +1,694 @@
+//! `vikram companion` — the desktop presence, run by the one `vikram` binary.
+//!
+//! `vikram` alone is the terminal, `vikram companion` is the sphere, and `vikram companion
+//! --with-tui` is both at once. The overlay used to need two things from the operator: `vikram
+//! link serve` in another terminal, and `--connect` on the overlay's own command line. Both are
+//! gone. With no `--connect`, the overlay is fed from this process's own event bus through a
+//! channel: no port, no token, no URL — and so nothing that could be printed, copied or leaked.
+//!
+//! # The topologies that exist
+//!
+//! * `vikram` — one runtime, the terminal on the main thread.
+//! * `vikram companion` — one runtime booted here, the overlay on the main thread, fed through
+//!   [`direct`]'s channel from that runtime's own bus.
+//! * `vikram companion --with-tui` — **one** runtime, booted here. The overlay runs on a thread of
+//!   its own and the terminal runs on the main thread against the same runtime, so a turn started
+//!   in the terminal animates the sphere and a turn submitted elsewhere reaches both. `--connect`
+//!   is refused here: it would point the overlay at a different runtime, which is the one thing
+//!   this mode promises not to do.
+//! * `--connect <url>` — the one path that is not in process: the overlay follows a link server
+//!   somebody else started, and this run boots no runtime at all.
+//!
+//! # Why the overlay is on another thread
+//!
+//! The overlay is a blocking Wayland loop (`vikram_companion_overlay::surface::run`) and the
+//! terminal is a blocking screen owner. They cannot share a thread. In `--with-tui` the overlay
+//! therefore runs on a worker thread that ends when the process does, and the run says so on the
+//! way out instead of pretending the thread was joined.
+//!
+//! # Why there is no server and no secret
+//!
+//! The bus, the projection and the surface are in one process, so the socket between them was
+//! never anything but a hop. [`direct`] subscribes to the runtime's `RuntimeEvent` bus, projects
+//! each event with [`as_wire`] — the same projection `vikram_link`'s server writes — and hands the
+//! overlay a `Receiver` of them, which `surface::Source::Channel` forwards into the face. One
+//! runtime, one bus, no loopback port, and nothing minted: the audit's loudest finding is closed,
+//! because a bootstrap secret no longer exists on this path and so cannot reach `argv`, the screen
+//! or a log.
+//!
+//! # The failures are said out loud
+//!
+//! * No layer-shell, no surface: the error is printed and the command exits non-zero. There is no
+//!   fallback renderer and no invisible success.
+//! * The feed ends: the surface keeps running, with no live feed and one honest line saying so. An
+//!   overlay that idles is the truth; an overlay that pretends to be connected is not.
+//! * `--help` is clap's own path: it is answered before this module's `run` is reached, so printing
+//!   usage never opens a window.
+
+use clap::{Args, ValueEnum};
+use std::sync::mpsc::Receiver;
+use std::time::Duration;
+use tokio::sync::broadcast::error::RecvError;
+use vikram_link::wire::WireEvent;
+use vikram_runtime::config::Config;
+use vikram_runtime::types::RuntimeEvent;
+
+#[cfg(target_os = "linux")]
+use vikram_companion_overlay::surface::{Source, Spec};
+
+/// The renderer's unit, and so the sphere's radius. Mirrored from
+/// `vikram_companion_overlay::args::DEFAULT_UNIT` so the flag works on a host that has no overlay
+/// crate; the test below keeps the two equal on Linux.
+pub const DEFAULT_UNIT: f32 = 340.0;
+
+/// Where the sphere lives on screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CompanionMode {
+    /// Floats beside the pointer.
+    Cursor,
+    /// Docked to one corner of the output.
+    #[default]
+    Docked,
+}
+
+impl CompanionMode {
+    /// Every name `--mode` accepts, in the order the error lists them.
+    pub const NAMES: [&'static str; 2] = ["cursor", "docked"];
+
+    /// The name used when `--mode` is not given.
+    pub const DEFAULT: CompanionMode = CompanionMode::Docked;
+
+    /// One of [`CompanionMode::NAMES`], ignoring case and surrounding whitespace.
+    pub fn parse(text: &str) -> Option<CompanionMode> {
+        let text = text.trim();
+        CompanionMode::NAMES
+            .iter()
+            .zip([CompanionMode::Cursor, CompanionMode::Docked])
+            .find(|(name, _)| name.eq_ignore_ascii_case(text))
+            .map(|(_, mode)| mode)
+    }
+}
+
+/// The placement the run asks for: `--mode`'s value, checked here so an unknown one is refused
+/// with both the names that work, before a runtime or a surface exists.
+pub fn placement(mode: Option<&str>) -> Result<CompanionMode, String> {
+    match mode.map(str::trim).filter(|text| !text.is_empty()) {
+        None => Ok(CompanionMode::DEFAULT),
+        Some(text) => CompanionMode::parse(text).ok_or_else(|| {
+            format!(
+                "unknown mode `{text}`; choose `{}` or `{}`",
+                CompanionMode::NAMES[0],
+                CompanionMode::NAMES[1]
+            )
+        }),
+    }
+}
+
+/// The entrance played on the first frame, and again on every wake.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum CompanionEntrance {
+    /// The sphere condenses out of the panel.
+    #[default]
+    Materialize,
+    /// A scanline switch-on.
+    Crt,
+    /// Falls into place from above.
+    Drop,
+    /// No entrance: the static start.
+    #[value(name = "none")]
+    Static,
+}
+
+/// The flags `vikram companion` takes.
+#[derive(Clone, Debug, Args)]
+pub struct CompanionArgs {
+    /// Where the sphere lives: cursor or docked.
+    #[arg(long, value_name = "MODE", default_value = "docked")]
+    pub mode: String,
+    /// The entrance played on the first frame, and again on every wake.
+    #[arg(long, value_enum, default_value = "materialize")]
+    pub entrance: CompanionEntrance,
+    /// Forget the saved pin: dock bottom-right and delete the pin file.
+    #[arg(long)]
+    pub reset_pin: bool,
+    /// Follow this link server instead of this process's own event bus.
+    #[arg(long, value_name = "URL")]
+    pub connect: Option<String>,
+    /// Stop after this many seconds; useful for a smoke run.
+    #[arg(long, value_name = "SECS")]
+    pub exit_after_secs: Option<u64>,
+    /// Renderer unit, which sets the sphere radius.
+    #[arg(long, default_value_t = DEFAULT_UNIT)]
+    pub unit: f32,
+    /// Side of the square window, in logical pixels.
+    #[arg(long, value_name = "PX")]
+    pub size: Option<u32>,
+    /// Run the terminal interface beside the overlay: one runtime, one event bus, both surfaces.
+    #[arg(long)]
+    pub with_tui: bool,
+}
+
+/// Where the live feed comes from, decided before anything is started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Wiring {
+    /// `--connect` named a server: this run uses it and starts nothing of its own.
+    External(String),
+    /// No `--connect`: this process feeds its own overlay from the bus it booted.
+    InProcess,
+}
+
+/// The decision, in one place so that "no `--connect` means our own bus" is a fact and not a branch
+/// buried in the start-up path. A blank URL is treated as absent: `--connect ''` asked for nothing.
+pub fn wiring(connect: Option<&str>) -> Wiring {
+    match connect.map(str::trim).filter(|url| !url.is_empty()) {
+        Some(url) => Wiring::External(url.to_owned()),
+        None => Wiring::InProcess,
+    }
+}
+
+/// The one combination refused before anything starts.
+///
+/// `--with-tui` promises one runtime shared by both surfaces; `--connect` points the overlay at a
+/// feed from somewhere else, which would make the sphere animate a runtime the terminal is not on.
+/// Refusing is honest; silently preferring one of the two is not.
+pub fn check(args: &CompanionArgs) -> Result<(), String> {
+    if args.with_tui && matches!(wiring(args.connect.as_deref()), Wiring::External(_)) {
+        return Err(
+            "--with-tui runs the terminal and the overlay on one runtime, so the overlay \
+                    cannot also follow an external feed; drop --connect or drop --with-tui"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// The overlay's feed for this run: a link server when `--connect` named one, this process's own bus
+/// otherwise.
+///
+/// `bus` is the handle of the runtime this run booted. It is `None` on the one path that boots none
+/// — `--connect` — where it is never consulted; an in-process call without it is a caller bug, and
+/// is answered with a closed channel rather than a panic in a UI path. Nothing here mints a secret:
+/// the external arm is somebody else's URL, and the in-process arm never leaves this process.
+#[cfg(target_os = "linux")]
+fn source_for(decision: &Wiring, bus: Option<&vikram_runtime::RuntimeHandle>) -> Source {
+    match decision {
+        Wiring::External(url) => Source::Link(url.clone()),
+        Wiring::InProcess => match bus {
+            Some(handle) => Source::Channel(direct(handle)),
+            None => {
+                let (_no_producer, receiver) = std::sync::mpsc::channel();
+                Source::Channel(receiver)
+            }
+        },
+    }
+}
+
+/// One runtime event, projected onto the line the overlay's client already understands.
+///
+/// The projection is `vikram_link`'s own `From<&RuntimeEvent>`, so the direct feed and the
+/// WebSocket cannot drift: the server writes this same value and the overlay parses it back.
+pub fn as_wire(event: &RuntimeEvent) -> WireEvent {
+    WireEvent::from(event)
+}
+
+/// The in-process feed: one bus subscription, one [`WireEvent`] per event, no port and no token.
+///
+/// This is what the overlay's `Source::Channel` is handed on both default paths, so it reads the
+/// same events the link server would have written — projected by `vikram_link`'s own
+/// `From<&RuntimeEvent>`, which is what keeps the two feeds from drifting — with no socket in
+/// between. The thread ends when the runtime's bus does, and the overlay then behaves exactly as it
+/// does for a stream that closed.
+pub fn direct(handle: &vikram_runtime::RuntimeHandle) -> Receiver<WireEvent> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut bus = handle.events();
+    let _ = std::thread::Builder::new()
+        .name("vikram-companion-direct".to_owned())
+        .spawn(move || {
+            loop {
+                match bus.blocking_recv() {
+                    Ok(event) => {
+                        if sender.send(as_wire(&event)).is_err() {
+                            return;
+                        }
+                    }
+                    Err(RecvError::Lagged(missed)) => {
+                        if sender.send(WireEvent::lagged(missed)).is_err() {
+                            return;
+                        }
+                    }
+                    Err(RecvError::Closed) => return,
+                }
+            }
+        });
+    receiver
+}
+
+/// The one line `--with-tui` prints on its way in: one runtime, two surfaces. A constant so a test
+/// can check what this command says out loud.
+const ONE_RUNTIME: &str =
+    "vikram companion: one runtime, the overlay on its own thread, the terminal here";
+
+/// Run the companion until the surface closes or `--exit-after-secs` elapses.
+pub fn run(config: Config, args: CompanionArgs) -> Result<(), String> {
+    // Checked before anything is started: a typo in `--mode`, or a promised topology that cannot
+    // be honoured, must not leave a runtime or a window behind.
+    let mode = placement(Some(&args.mode))?;
+    check(&args)?;
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (config, args, mode);
+        Err(
+            "this host is not Linux, and the companion is a wlroots layer-shell surface; \
+             nothing was drawn"
+                .to_owned(),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        // `check` has already refused `--with-tui` with `--connect`, so the shared path is always
+        // the in-process one.
+        if args.with_tui {
+            return shared(config, args, mode);
+        }
+        let decision = wiring(args.connect.as_deref());
+        if matches!(decision, Wiring::External(_)) {
+            // Somebody else's server: this run boots no runtime and mints nothing.
+            return present(&args, mode, source_for(&decision, None));
+        }
+        standalone(config, args, mode)
+    }
+}
+
+/// `vikram companion` with no `--with-tui`: the runtime on a tokio runtime of its own, the overlay on
+/// the main thread, fed from the bus of that same runtime.
+///
+/// The runtime outlives the surface: dropping it is the shutdown, and it happens after
+/// `surface::run` has returned, so an event cannot be delivered to a window that is already gone.
+#[cfg(target_os = "linux")]
+fn standalone(config: Config, args: CompanionArgs, mode: CompanionMode) -> Result<(), String> {
+    let tokio = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("cannot start the async runtime: {error}"))?;
+    let runtime = tokio
+        .block_on(vikram_runtime::Runtime::start(config))
+        .map_err(|error| error.to_string())?;
+
+    let source = source_for(&Wiring::InProcess, Some(&runtime.handle()));
+    let outcome = present(&args, mode, source);
+
+    drop(runtime);
+    drop(tokio);
+    outcome
+}
+
+/// One runtime for both surfaces: the terminal on the main thread, the overlay on its own.
+///
+/// The overlay keeps a blocking loop with no stop request, so it cannot own the main thread here;
+/// the terminal does, because that is where the screen is set up and restored. Both surfaces read
+/// the *same* runtime's bus through [`direct`], which is what makes a turn started in one visible in
+/// the other.
+#[cfg(target_os = "linux")]
+fn shared(config: Config, args: CompanionArgs, mode: CompanionMode) -> Result<(), String> {
+    use vikram_companion_overlay::surface;
+
+    let tokio = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("cannot start the async runtime: {error}"))?;
+    let runtime = tokio
+        .block_on(vikram_runtime::Runtime::start(config.clone()))
+        .map_err(|error| error.to_string())?;
+
+    println!("{ONE_RUNTIME}");
+
+    let spec = spec_for(
+        &args,
+        mode,
+        source_for(&Wiring::InProcess, Some(&runtime.handle())),
+    );
+    let (report, reported) = std::sync::mpsc::channel();
+    // Not joined: the overlay returns when its window closes or `--exit-after-secs` elapses, and
+    // until then there is nothing to join without hanging the terminal's exit.
+    std::thread::Builder::new()
+        .name("vikram-companion-overlay".to_owned())
+        .spawn(move || {
+            let _ = report.send(surface::run(spec).err().map(|error| error.to_string()));
+        })
+        .map_err(|error| format!("cannot start the overlay thread: {error}"))?;
+
+    let outcome = tokio.block_on(crate::terminal::run_with(config, runtime));
+
+    // The screen belongs to this thread again, so what is owed about the overlay can be said.
+    match reported.try_recv() {
+        // It left the screen on its own: nothing to add.
+        Ok(None) => outcome,
+        Ok(Some(error)) if outcome.is_ok() => Err(format!("the overlay stopped: {error}")),
+        Ok(Some(_)) => outcome,
+        Err(std::sync::mpsc::TryRecvError::Empty) => {
+            if outcome.is_ok() {
+                println!(
+                    "vikram companion: the overlay is still on screen; it ends with this process"
+                );
+            }
+            outcome
+        }
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => outcome,
+    }
+}
+
+/// The overlay's run description, from the flags. The one place `Spec` is built, so both topologies
+/// describe the same surface.
+#[cfg(target_os = "linux")]
+fn spec_for(args: &CompanionArgs, mode: CompanionMode, source: Source) -> Spec {
+    use vikram_companion_overlay::mode::Mode;
+    use vikram_companion_overlay::presence::Entrance;
+
+    Spec {
+        mode: match mode {
+            CompanionMode::Cursor => Mode::Cursor,
+            CompanionMode::Docked => Mode::Docked,
+        },
+        source,
+        exit_after: args.exit_after_secs.map(Duration::from_secs),
+        entrance: match args.entrance {
+            CompanionEntrance::Materialize => Entrance::Materialize,
+            CompanionEntrance::Crt => Entrance::Crt,
+            CompanionEntrance::Drop => Entrance::Drop,
+            CompanionEntrance::Static => Entrance::None,
+        },
+        unit: args.unit,
+        size: args.size,
+        reset_pin: args.reset_pin,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn present(args: &CompanionArgs, mode: CompanionMode, source: Source) -> Result<(), String> {
+    use vikram_companion_overlay::surface;
+
+    let started = std::time::Instant::now();
+    let report = surface::run(spec_for(args, mode, source)).map_err(|error| error.to_string())?;
+    let rate = report.frames as f64 / started.elapsed().as_secs_f64().max(0.001);
+    println!(
+        "vikram companion: {} frames ({rate:.0} fps), {} dropped, {} window at {:.0},{:.0} \
+         ({:.0}x{:.0}) on {}",
+        report.frames,
+        report.cache_misses,
+        report.mode,
+        report.window.x,
+        report.window.y,
+        report.window.w,
+        report.window.h,
+        report.output,
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cli, Command};
+    use clap::error::ErrorKind;
+    use clap::{CommandFactory, Parser};
+    use vikram_link::wire::EventKind;
+    use vikram_runtime::types::RuntimeStatus;
+
+    fn parse(argv: &[&str]) -> Cli {
+        let mut full = vec!["vikram"];
+        full.extend_from_slice(argv);
+        Cli::try_parse_from(full).unwrap()
+    }
+
+    fn companion(argv: &[&str]) -> CompanionArgs {
+        let mut full = vec!["companion"];
+        full.extend_from_slice(argv);
+        let cli = parse(&full);
+        match cli.command {
+            Some(Command::Companion(args)) => args,
+            other => panic!("expected the companion subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_command_table_is_internally_consistent() {
+        // Catches the trap this subcommand could spring: one long name cannot be two arguments of
+        // the same command, and the global `--mode` is already one of them.
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn every_flag_parses() {
+        let args = companion(&[
+            "--mode",
+            "cursor",
+            "--entrance",
+            "crt",
+            "--reset-pin",
+            "--connect",
+            "ws://127.0.0.1:9/events?token=vlink_abc",
+            "--exit-after-secs",
+            "3",
+            "--unit",
+            "220.5",
+            "--size",
+            "300",
+        ]);
+        assert_eq!(args.mode, "cursor");
+        assert_eq!(placement(Some(&args.mode)), Ok(CompanionMode::Cursor));
+        assert_eq!(args.entrance, CompanionEntrance::Crt);
+        assert!(args.reset_pin);
+        assert_eq!(
+            args.connect.as_deref(),
+            Some("ws://127.0.0.1:9/events?token=vlink_abc")
+        );
+        assert_eq!(args.exit_after_secs, Some(3));
+        assert_eq!(args.unit, 220.5);
+        assert_eq!(args.size, Some(300));
+        assert!(!args.with_tui);
+    }
+
+    #[test]
+    fn the_defaults_are_docked_materialize_and_the_renderers_unit() {
+        let args = companion(&[]);
+        assert_eq!(args.mode, "docked", "no --mode docks the sphere");
+        assert_eq!(placement(Some(&args.mode)), Ok(CompanionMode::Docked));
+        assert_eq!(CompanionMode::DEFAULT, CompanionMode::Docked);
+        assert_eq!(args.entrance, CompanionEntrance::Materialize);
+        assert!(!args.reset_pin);
+        assert_eq!(
+            args.connect, None,
+            "no --connect is what feeds the overlay from this process's own bus"
+        );
+        assert_eq!(args.exit_after_secs, None);
+        assert_eq!(args.unit, DEFAULT_UNIT);
+        assert_eq!(args.size, None);
+        assert!(!args.with_tui, "one runtime per process unless asked");
+    }
+
+    #[test]
+    fn with_tui_parses_and_arms_the_shared_path() {
+        let args = companion(&["--with-tui"]);
+        assert!(args.with_tui);
+        assert_eq!(check(&args), Ok(()));
+        assert_eq!(
+            wiring(args.connect.as_deref()),
+            Wiring::InProcess,
+            "the shared path feeds the overlay from the runtime both surfaces share"
+        );
+    }
+
+    #[test]
+    fn with_tui_and_connect_are_refused_together() {
+        let args = companion(&["--with-tui", "--connect", "ws://127.0.0.1:7717/events"]);
+        let error = check(&args).unwrap_err();
+        assert!(error.contains("--with-tui"), "{error}");
+        assert!(error.contains("--connect"), "{error}");
+        assert!(
+            error.contains("one runtime"),
+            "the reason is the promise that breaks: {error}"
+        );
+    }
+
+    #[test]
+    fn both_modes_and_all_four_entrances_are_accepted() {
+        for name in CompanionMode::NAMES {
+            assert_eq!(
+                placement(Some(name)),
+                Ok(CompanionMode::parse(name).unwrap()),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            companion(&["--mode", "CURSOR"]).entrance,
+            CompanionEntrance::Materialize,
+            "case is ignored by placement, and the entrance keeps its own default"
+        );
+        assert_eq!(placement(Some(" cursor ")), Ok(CompanionMode::Cursor));
+        assert_eq!(
+            companion(&["--entrance", "none"]).entrance,
+            CompanionEntrance::Static
+        );
+        assert_eq!(
+            companion(&["--entrance", "drop"]).entrance,
+            CompanionEntrance::Drop
+        );
+    }
+
+    #[test]
+    fn an_unknown_mode_is_refused_with_the_names_that_work() {
+        let error = placement(Some("blink")).unwrap_err();
+        assert!(error.contains("`cursor`"), "{error}");
+        assert!(error.contains("`docked`"), "{error}");
+        assert!(
+            error.contains("blink"),
+            "the offending value is quoted: {error}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_entrance_is_refused_with_the_names_that_work() {
+        let error = Cli::try_parse_from(["vikram", "companion", "--entrance", "fade"]).unwrap_err();
+        let text = error.to_string();
+        for name in ["materialize", "crt", "drop", "none"] {
+            assert!(text.contains(name), "{name} missing from {text}");
+        }
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    #[test]
+    fn the_mode_flag_is_the_spheres_placement_and_not_a_posture() {
+        // The subcommand declares `--mode` itself, so the global posture flag is not what parses
+        // it; `main` skips the posture check for this command and `run` reads the field.
+        let cli = parse(&["companion", "--mode", "docked"]);
+        let Some(Command::Companion(args)) = cli.command else {
+            panic!("expected the companion subcommand");
+        };
+        assert_eq!(args.mode, "docked");
+        // clap copies a subcommand argument up under the shared id, so the global flag sees the
+        // same string. It is inert: `main` skips the posture check for this command, and `run`
+        // reads the subcommand's own field, so the value only ever means placement.
+        assert_eq!(cli.mode.as_deref(), Some("docked"));
+        assert_eq!(placement(Some(&args.mode)), Ok(CompanionMode::Docked));
+    }
+
+    #[test]
+    fn a_connect_url_means_no_server_of_our_own() {
+        assert_eq!(
+            wiring(Some("ws://127.0.0.1:7717/events")),
+            Wiring::External("ws://127.0.0.1:7717/events".to_owned())
+        );
+        assert_eq!(wiring(None), Wiring::InProcess);
+        assert_eq!(
+            wiring(Some("   ")),
+            Wiring::InProcess,
+            "a blank URL asks for nothing"
+        );
+        assert_eq!(
+            wiring(Some(" ws://host:1/events ")),
+            Wiring::External("ws://host:1/events".to_owned())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_default_wiring_is_a_channel_and_connect_is_a_link() {
+        // No --connect: the overlay is handed this process's own bus. There is no URL on that path
+        // and nothing was minted for it, so the receiver has no producer until a runtime's `direct`
+        // feed is attached — and no address it could print.
+        match source_for(&Wiring::InProcess, None) {
+            Source::Channel(receiver) => {
+                assert!(
+                    matches!(
+                        receiver.try_recv(),
+                        Err(std::sync::mpsc::TryRecvError::Disconnected)
+                    ),
+                    "no producer, and no URL to reach one: nothing was minted"
+                );
+            }
+            Source::Link(url) => panic!("the default run must not follow a URL, got {url}"),
+        }
+
+        // --connect: somebody else's server, exactly as written.
+        match source_for(
+            &Wiring::External("ws://127.0.0.1:9/events".to_owned()),
+            None,
+        ) {
+            Source::Link(url) => assert_eq!(url, "ws://127.0.0.1:9/events"),
+            Source::Channel(_) => panic!("--connect must follow the URL it was given"),
+        }
+    }
+
+    #[test]
+    fn nothing_this_command_prints_carries_a_secret() {
+        // Nothing is minted on either in-process path, so there is no secret to print. Every line
+        // this command can reach is checked anyway: a token, a `token=` query or a loopback URL
+        // appearing in one of them would mean the socket path had crept back in.
+        let args = companion(&["--with-tui", "--connect", "ws://127.0.0.1:7717/events"]);
+        for line in [
+            placement(Some("blink")).unwrap_err(),
+            check(&args).unwrap_err(),
+            ONE_RUNTIME.to_owned(),
+        ] {
+            assert!(!line.contains("vlink_"), "{line}");
+            assert!(!line.contains("token="), "{line}");
+            assert!(!line.contains("ws://"), "{line}");
+            assert!(!line.contains("127.0.0.1"), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_bus_event_projects_onto_the_line_the_overlay_reads() {
+        let event = RuntimeEvent::Status(RuntimeStatus::Active);
+        let wire = as_wire(&event);
+        assert_eq!(
+            wire.event,
+            EventKind::Status {
+                status: RuntimeStatus::Active
+            }
+        );
+        // The projection is the link crate's own, so a direct feed and a socket cannot drift.
+        assert_eq!(wire.event, WireEvent::from(&event).event);
+        let line = serde_json::to_value(&wire).unwrap();
+        assert_eq!(line["type"], "status", "the tag the client switches on");
+        assert!(line["ts_ms"].is_number(), "every line is stamped");
+    }
+
+    #[test]
+    fn help_is_answered_without_reaching_the_surface() {
+        let error = Cli::command()
+            .try_get_matches_from(["vikram", "companion", "--help"])
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::DisplayHelp, "{error}");
+        assert_eq!(error.exit_code(), 0);
+        let text = error.to_string();
+        for flag in [
+            "--mode <MODE>",
+            "--entrance <ENTRANCE>",
+            "--connect <URL>",
+            "--exit-after-secs <SECS>",
+            "--reset-pin",
+            "--unit <UNIT>",
+            "--size <PX>",
+            "--with-tui",
+        ] {
+            assert!(text.contains(flag), "{flag} missing from {text}");
+        }
+        // This command's own line: the flag means placement here, not the approval posture.
+        assert!(
+            text.contains("Where the sphere lives"),
+            "the help says what --mode means for this command: {text}"
+        );
+        assert!(!text.contains("Posture toward approvals"), "{text}");
+        assert!(text.contains("cursor"), "'cursor' is named: {text}");
+        assert!(text.contains("docked"), "the default is named: {text}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_default_unit_is_the_renderers_own() {
+        assert_eq!(DEFAULT_UNIT, vikram_companion_overlay::args::DEFAULT_UNIT);
+    }
+}

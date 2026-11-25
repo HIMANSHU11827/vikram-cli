@@ -201,6 +201,11 @@ pub struct SessionSource {
     pub chat_topic: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_id_alt: Option<String>,
+    /// Platform-provided per-device discriminator for the sender (WhatsApp LID device
+    /// suffix, relay client id). Attribution only: authorization stays keyed on the
+    /// canonical principal, and the WhatsApp phone-JID collapse never sets this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chat_id_alt: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -258,6 +263,7 @@ impl SessionSource {
             thread_id: None,
             chat_topic: None,
             user_id_alt: None,
+            device_id: None,
             chat_id_alt: None,
             is_bot: false,
             scope_id: None,

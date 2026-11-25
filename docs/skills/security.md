@@ -13,21 +13,23 @@ Six levels, ordered from most to least trusted:
 | Level | Meaning |
 | - | - |
 | `Builtin` | Embedded in the binary. Reviewed by the VIKRAM team. |
-| `ProjectTrusted` | Project skill in a trusted workspace (project_trusted = true). |
-| `UserTrusted` | User-installed skill in `<VIKRAM_HOME>/skills`. |
-| `Verified` | Imported skill under a trusted source prefix. |
-| `Community` | Everything else (untrusted project, untrusted imported, external). |
+| `Verified` | `Imported` skill under a `trusted_sources` prefix. |
+| `UserTrusted` | User (or persona) skill in the native layout under `<VIKRAM_HOME>/skills`. |
+| `ProjectTrusted` | Native project skill in a trusted workspace (`project_trusted = true`). |
+| `Community` | Everything else (non-native user layout, untrusted project, untrusted imported, external). |
 | `Untrusted` | Explicitly denied by policy. |
 
 ## What a skill can and cannot do
 
 **Can do:**
-- Provide instructions to the model (injected as a `user`-role message).
+- Provide instructions to the model: the budgeted catalogue enters each turn as a `System`-role
+  message with `Trust::External`, and a loaded body comes back through the `skill.load` tool as
+  external tool output.
 - Declare permission requests (subject to policy).
 - Reference resources and scripts (model must explicitly read/run them).
 
 **Cannot do:**
-- Override system instructions (skill body is `user` role, not `system`).
+- Override system instructions (skill text is external content, never the system preamble).
 - Grant itself permissions (declared permissions are requests, not grants).
 - Execute code automatically (scripts are never auto-run).
 - Escape the workspace (path traversal is blocked by `resolve_checked`).
@@ -35,11 +37,13 @@ Six levels, ordered from most to least trusted:
 
 ## Threat: prompt injection via skill body
 
-A malicious skill's body is injected as a `user`-role message. The model is instructed to follow matching skills,
-so a malicious skill can inject instructions at user privilege. Mitigations:
+A malicious skill's text reaches the model as external content — the catalogue as a `System`
+message, the body as tool output — and the catalogue instructs the model to follow matching skills,
+so a malicious skill can inject instructions at external trust. Mitigations:
 
 - Per-turn activation only ("Do not carry skills across turns unless re-mentioned").
-- Catalogue is a `developer`-role message; body is `user` role — the model can distinguish.
+- The catalogue is metadata only; bodies load on demand through `skill.load`.
+- Trust is `External` regardless of the root the skill came from.
 - Budget caps limit how much skill text enters the context.
 - Trust policy can deny specific skills or entire sources.
 

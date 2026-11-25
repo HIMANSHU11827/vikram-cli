@@ -1,5 +1,10 @@
 # HIVE & BOTS — Implementation Plan
 
+> Verified 2026-11-24: the renames below are real — `vikram entities` is a CLI group
+> (`main.rs`), and the runtime modules are `bots.rs`, `hive_roster.rs`,
+> `hive_chat.rs`. The plan's `hive.rs` / `TeamManager` names are the pre-rename
+> design and do not exist.
+
 > Status update (2026-11-03): a unified Ticket System has since been implemented
 > (see `docs/tickets.md` and `README.md`), providing the shared engine for Hive
 > teams, independent bots and sub-agents with conversations, participants,

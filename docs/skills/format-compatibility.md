@@ -7,17 +7,20 @@ the body is parsed. Compat is derived from the directory the skill was found in,
 
 | Compat | Directory | Format | Frontmatter differences |
 | - | - | - | - |
-| `Native` | `<home>/skills/` | VIKRAM native | Full `vikram:` extension supported |
-| `Agents` | `.agents/skills/`, `<home>/skills/agents/` | Agent Skills standard | Standard fields only; no `vikram:` extension |
+| `Native` | `<home>/skills/`, `.vikram/skills/`, `skills/` | VIKRAM native | Full `vikram:` extension supported |
+| `AgentsSkills` | `.agents/skills/`, `<home>/skills/agents/` | Agent Skills standard | Standard fields only; no `vikram:` extension |
 | `Claude` | `.claude/skills/`, `<home>/skills/claude/` | Claude Code | `allowed-tools` as comma-separated (VIKRAM normalizes) |
 | `OpenCode` | `.opencode/skills/`, `<home>/skills/opencode/` | OpenCode | V1/V2 contract differences handled |
-| `Hermes` | `<home>/skills/hermes/` | Hermes | Hermes-specific frontmatter |
-| `Codex` | `.codex/skills/` | Codex | `agents/openai.yaml` sidecar supported |
+| `Hermes` | `.hermes/skills/`, `<home>/skills/hermes/` | Hermes | Hermes-specific frontmatter |
+| `Codex` | no default root | Codex | `agents/openai.yaml` sidecar supported |
+
+`Compat::Codex` exists in the parser, but no directory in `paths::user_skill_dirs()` or
+`paths::project_skill_dirs()` produces it; a Codex-shaped skill is read as whatever layout it sits in.
 
 ## Parsing differences
 
 - **Native:** full `vikram:` extension parsed; all standard fields supported.
-- **Agents:** standard fields only. `vikram:` block is ignored (not an error).
+- **AgentsSkills:** standard fields only. `vikram:` block is ignored (not an error).
 - **Claude:** `allowed-tools` may be comma-separated; VIKRAM normalizes to space-separated.
 - **OpenCode:** handles V1 and V2 contract differences (V2 uses file path as ID).
 - **Hermes:** Hermes-specific fields parsed; standard fields also supported.
@@ -25,9 +28,9 @@ the body is parsed. Compat is derived from the directory the skill was found in,
 
 ## Trust by compat
 
-Compat does NOT affect trust level. Trust is determined by scope + location + policy (see `permissions.md`).
-A `.claude/skills` skill and an `.agents/skills` skill in the same project get the same trust level.
-Format is not a trust signal; location is.
+Compat **does** affect trust, in one direction only: a non-native layout (`claude`, `opencode`, `hermes`) under a user or project root is `Community`, while a native layout in a trusted location keeps `UserTrusted`/`ProjectTrusted`.
+A `.claude/skills` skill and an `.agents/skills` skill in the same project get the same level only when they land in the same trust case; a native layout beats either.
+Format is not the only input; layout and location decide.
 
 ## Conversion
 

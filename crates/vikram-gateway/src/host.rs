@@ -205,11 +205,15 @@ pub async fn serve_with_ledger(
             let chat_id = event.source.chat_id.clone();
             // The platform message id is the ledger identity when the adapter supplied one
             // (hermes uses it so a redelivered update cannot enqueue a second reply); without
-            // one, a unique id per reply keeps distinct answers distinct.
+            // one, a unique id per reply keeps distinct answers distinct. Message ids are only
+            // unique per chat — Telegram numbers them per chat — so the id is namespaced by
+            // platform and chat: two chats' message "5" must not share one ledger row, or the
+            // second reply's enqueue is swallowed by ON CONFLICT and never sent.
             let ledger_id = event
                 .ledger_message_id
                 .clone()
                 .or_else(|| event.message_id.clone())
+                .map(|id| format!("{}:{chat_id}:{id}", platform.name()))
                 .unwrap_or_else(|| {
                     reply_seq += 1;
                     format!("{}:{chat_id}:{}:{reply_seq}", platform.name(), now_unix())
@@ -1393,7 +1397,7 @@ mod tests {
         platform.wake.notify_waiters();
         let stats = task.await.unwrap();
         assert_eq!(stats.replies, 1);
-        let entry = ledger.get("m-1").unwrap().expect("ledger row");
+        let entry = ledger.get("fake:chat-1:m-1").unwrap().expect("ledger row");
         assert_eq!(entry.state, LedgerState::Delivered);
         assert_eq!(entry.message_id.as_deref(), Some("m"));
         assert_eq!(entry.chat_id, "chat-1");
@@ -1422,12 +1426,12 @@ mod tests {
         wait_until(|| !platform.sent.lock().unwrap().is_empty()).await;
         wait_until(|| {
             ledger
-                .get("m-2")
+                .get("fake:chat-1:m-2")
                 .unwrap()
                 .is_some_and(|entry| entry.state == LedgerState::Failed)
         })
         .await;
-        let failed = ledger.get("m-2").unwrap().unwrap();
+        let failed = ledger.get("fake:chat-1:m-2").unwrap().unwrap();
         assert_eq!(failed.attempts, 1);
         assert_eq!(failed.last_error.as_deref(), Some("boom"));
         assert_eq!(failed.error_kind.as_deref(), Some("transient"));
@@ -1444,7 +1448,7 @@ mod tests {
             now_unix() + DEFAULT_RETRY_BACKOFF_SECS + 1,
         )
         .await;
-        let entry = ledger.get("m-2").unwrap().unwrap();
+        let entry = ledger.get("fake:chat-1:m-2").unwrap().unwrap();
         assert_eq!(entry.state, LedgerState::Delivered);
         assert_eq!(entry.attempts, 2);
         assert_eq!(platform.sent.lock().unwrap().len(), 2);

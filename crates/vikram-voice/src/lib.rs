@@ -59,6 +59,13 @@ pub type Result<T> = std::result::Result<T, VoiceError>;
 pub enum VoiceError {
     #[error("voice is disabled; set enabled = true for this session before opening audio devices")]
     Disabled,
+    /// The listening half the operator turned off. Like [`VoiceError::Disabled`] this is a
+    /// chosen state, not a fault: the message names the switch that turns it back on.
+    #[error("stt is disabled; `vikram voice config set stt_enabled on` re-enables it")]
+    SttDisabled,
+    /// The speaking half, same as [`VoiceError::SttDisabled`].
+    #[error("tts is disabled; `vikram voice config set tts_enabled on` re-enables it")]
+    TtsDisabled,
     #[error("cancelled")]
     Cancelled,
     #[error("no audio device: {0}")]
@@ -92,7 +99,7 @@ pub enum VoiceError {
 }
 
 /// Which synthesizer speaks a reply. `vikram` is the default and the only one that needs no key,
-/// no network and no billing: it is the Jarvis piper voice on this machine. `elevenlabs` and the
+/// no network and no billing: it is the piper voice installed on this machine. `elevenlabs` and the
 /// OpenAI-compatible `openai`/`custom` shapes are opt-in per operator. `local` is still accepted
 /// as an alias for `vikram`, so a `voice.json` written before the rename keeps loading.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,6 +209,15 @@ impl SttProvider {
 #[serde(default)]
 pub struct VoiceConfig {
     pub enabled: bool,
+    /// Whether the session listens at all. Independent of `tts_enabled`, so one direction can
+    /// be muted without silencing the other: `false` refuses every transcription before any
+    /// engine runs, with a note naming the fix — never an invented empty transcript. Set it
+    /// with `vikram voice config set stt_enabled on|off`.
+    pub stt_enabled: bool,
+    /// Whether the session speaks at all. Independent of `stt_enabled`: `false` synthesizes
+    /// nothing, calls no cloud provider, and hands the refusal back instead of audio. Set it
+    /// with `vikram voice config set tts_enabled on|off`.
+    pub tts_enabled: bool,
     pub capture_helper: String,
     pub capture_fallback: String,
     pub asr_helper: String,
@@ -251,8 +267,8 @@ pub struct VoiceConfig {
     /// Spoken language for synthesis (`en`, `en-gb`, `de`). None leaves the helper's own default,
     /// which on a fresh machine is whatever espeak-ng was built for.
     pub tts_language: Option<String>,
-    /// Which synthesizer speaks: `vikram` (the default — the Jarvis piper voice on this machine,
-    /// `en_GB-jarvis-medium`, falling back to espeak-ng), `elevenlabs`, or the OpenAI-compatible
+    /// Which synthesizer speaks: `vikram` (the default — the en_GB medium piper voice in
+    /// `models/piper`, falling back to espeak-ng), `elevenlabs`, or the OpenAI-compatible
     /// `openai`/`custom`. `local` is still accepted as an alias for `vikram`, so an older
     /// `voice.json` keeps loading. Vikram stays the default because it needs no key, no network
     /// and no billing.
@@ -298,6 +314,8 @@ impl Default for VoiceConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            stt_enabled: true,
+            tts_enabled: true,
             capture_helper: "parecord".into(),
             capture_fallback: "arecord".into(),
             asr_helper: "whisper-cli".into(),
@@ -712,6 +730,25 @@ mod tests {
         let text = missing_tool_message("parecord");
         assert!(text.contains("parecord"));
         assert!(text.contains("install"));
+    }
+
+    #[test]
+    fn both_sides_default_on_for_an_old_voice_json() {
+        let config: VoiceConfig = serde_json::from_str(r#"{"enabled": true}"#).unwrap();
+        assert!(config.enabled);
+        assert!(
+            config.stt_enabled,
+            "an older voice.json keeps its listening half on"
+        );
+        assert!(config.tts_enabled, "and keeps its speaking half on");
+        let turned_off = VoiceConfig {
+            stt_enabled: false,
+            tts_enabled: false,
+            ..config
+        };
+        let json = serde_json::to_string_pretty(&turned_off).unwrap();
+        assert!(json.contains("\"stt_enabled\": false"), "{json}");
+        assert!(json.contains("\"tts_enabled\": false"), "{json}");
     }
 
     #[test]

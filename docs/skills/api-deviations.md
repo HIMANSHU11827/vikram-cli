@@ -210,3 +210,11 @@ additive and let callers assert on errors in tests without string matching; `Deb
 clippy::panic, clippy::todo, clippy::unimplemented))]`, and `Cargo.toml` sets
 `unsafe_code = "forbid"`. Non-negotiable 1 is therefore enforced by the compiler rather than by
 review.
+
+---
+
+## D13 — correction to D1: the trust file is `trust-policy.json`
+
+D1 names the trust policy file `<state_dir>/trust.json`. The implementation reads and writes
+`<state_dir>/trust-policy.json` (`paths::state_dir()` is `<home>/skills/.vikram`, so the full path
+is `$VIKRAM_HOME/skills/.vikram/trust-policy.json`). The reasoning in D1 is otherwise unchanged.

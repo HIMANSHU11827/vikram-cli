@@ -641,6 +641,19 @@ pub(crate) fn wait_with_timeout(
 const DRAIN_AFTER_KILL: Duration = Duration::from_secs(1);
 const DRAIN_AFTER_EXIT: Duration = Duration::from_secs(1);
 
+/// Most output one pipe may buffer. The readers keep draining past the cap so the child never
+/// blocks on a full pipe, but bytes beyond it are dropped: `shell.run {"command":"yes"}` must
+/// cost a bounded buffer, not the process. Consumers only read a bounded tail anyway, so the
+/// head is what survives.
+const MAX_CAPTURE_BYTES: usize = 4 << 20;
+
+fn absorb(buffer: &mut Vec<u8>, chunk: &[u8]) {
+    let room = MAX_CAPTURE_BYTES.saturating_sub(buffer.len());
+    if room > 0 {
+        buffer.extend_from_slice(&chunk[..chunk.len().min(room)]);
+    }
+}
+
 /// One pipe, read on a detached thread that forwards bytes as they arrive.
 ///
 /// The channel closing is the only end-of-output signal a pipe has. The reader is never joined:
@@ -679,7 +692,7 @@ impl PipeReader {
 
     fn drain(&self, buffer: &mut Vec<u8>) {
         while let Ok(chunk) = self.chunks.try_recv() {
-            buffer.extend_from_slice(&chunk);
+            absorb(buffer, &chunk);
         }
     }
 
@@ -690,7 +703,7 @@ impl PipeReader {
                 return;
             }
             match self.chunks.recv_timeout(remaining) {
-                Ok(chunk) => buffer.extend_from_slice(&chunk),
+                Ok(chunk) => absorb(buffer, &chunk),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout)
                 | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
             }

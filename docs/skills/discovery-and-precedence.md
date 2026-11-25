@@ -8,24 +8,30 @@ Roots come from two functions, both returning `(Scope, Compat, PathBuf)`:
 
 - `paths::user_skill_dirs()` — user-level roots, in order:
   1. `<home>/skills` (Native, `Scope::User`)
-  2. `<home>/skills/agents` (Claude compat)
+  2. `<home>/skills/agents` (AgentsSkills compat)
   3. `<home>/skills/claude`
   4. `<home>/skills/opencode`
   5. `<home>/skills/hermes`
-  6. `<home>/skills/imported` (Native, `Scope::Imported`) — last, below Project in precedence
-- `paths::project_skill_dirs(project_root)` — one root per directory from the project root down to the current
-  working directory, each probing `<dir>/.agents/skills`, `<dir>/.claude/skills`, `<dir>/.vikram/skills`.
+- `paths::persona_skill_dirs(home, slug, kind)` — `<home>/{main-agents,agents,bots}/<slug>/skills`
+  (`Scope::Persona`), the highest-precedence root.
+- `paths::project_skill_dirs(workspace)` — `.vikram/skills`, `skills`, `.agents/skills`,
+  `.claude/skills`, `.opencode/skills`, `.hermes/skills` under the workspace.
 
 `DiscoveryOptions::roots_only()` starts empty; `.with_root(scope, compat, root)` adds a root. `.with_state_dir(dir)`
 sets where disabled lists and trust policy live. `.with_trust(policy)` injects the policy (default is all-false).
 
 ## Walk rules
 
-- `MAX_SCAN_DEPTH = 6` for `Recursive` mode; `DirectChildren` stops at depth 2 (`<root>/<skill>/SKILL.md`).
-- Hidden directories are pruned. Symlinks are followed only when `follow_symlinks` is set on `resolve_checked`.
-- A root that does not exist is skipped silently (no diagnostic).
-- Per root: at most 2000 skill directories and 20000 directory entries.
-- Up to 8 roots scanned in parallel, up to 64 skills parsed in parallel.
+- `DiscoveryOptions::max_depth` defaults to 3; `0` means unlimited. A root that does not exist is
+  skipped silently (no diagnostic).
+- Hidden/excluded directories (`default_excludes`: `.git`, `node_modules`, `target`, `.vikram`, …)
+  are pruned by name.
+- Symlinks are skipped with an `Info` diagnostic unless `follow_symlinks` is set; a followed symlink
+  that resolves outside its source root is refused, and a `SKILL.md` that is itself a symlink is
+  refused. Canonical directories are walked once, so a symlink loop cannot recurse forever.
+- A directory counts as a skill when it contains `SKILL.md` (`find_skill_file`); otherwise it is
+  descended into, up to `max_depth`.
+- Discovery is sequential and single-threaded; stats report `dirs_scanned` and the skill count.
 
 ## Identity and precedence
 
@@ -36,18 +42,19 @@ When two skills share a directory name across roots, both are kept in `Catalog::
 **not merged**. `resolve(name)` returns the first entry, which is the precedence winner. `list()` returns one per
 name (the winner). `conflicts()` returns every name with more than one candidate.
 
-Precedence order (lower sorts first):
+Precedence order (higher sorts first):
 
 | Rank | Scope |
 | - | - |
-| 0 | `Repo` / `Project` |
-| 1 | `User` |
-| 2 | `System` |
-| 3 | `Admin` |
+| 60 | `Persona` |
+| 50 | `Builtin` |
+| 40 | `User` |
+| 30 | `Project` |
 | 20 | `Imported` |
+| 10 | `External` |
 
-So a project skill beats a user skill beats a system skill. Sorting is not overwriting: nothing is dropped by rank,
-only by `disabled` filtering.
+So a persona skill beats a builtin beats a user skill beats a project skill. Sorting is not
+overwriting: nothing is dropped by rank, only by `disabled` filtering.
 
 ## Disabled filtering
 

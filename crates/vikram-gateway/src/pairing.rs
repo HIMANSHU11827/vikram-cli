@@ -34,7 +34,7 @@
 //! The silent-tolerance rules are kept: a missing, unreadable or non-object JSON file reads as
 //! `{}` and malformed legacy entries are skipped rather than crashing an in-place upgrade.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -133,6 +133,9 @@ pub struct ApprovedUser {
     pub user_name: String,
     /// Approval timestamp, when the entry carries one.
     pub approved_at: Option<f64>,
+    /// Device discriminators recorded for this principal, sorted. Multi-device
+    /// presence: a second device of a paired human is listed, never merged away.
+    pub devices: Vec<String>,
 }
 
 /// One row of [`PairingStore::list_pending`]. The code itself is never returned — only the
@@ -210,6 +213,7 @@ impl PairingStore {
                         .unwrap_or("")
                         .to_string(),
                     approved_at: info.get("approved_at").and_then(Value::as_f64),
+                    devices: devices_at(&info),
                 });
             }
         }
@@ -235,6 +239,53 @@ impl PairingStore {
             save_json(&path, &approved)?;
             self.forget_approved(&platform);
             Ok(true)
+        })
+    }
+
+    /// Record a device discriminator observed for an approved principal.
+    ///
+    /// Returns whether the device list changed, so a second device of a paired
+    /// human is an observable event rather than a silent merge. An unpaired
+    /// principal records nothing: device rows are seeded only where pairing is
+    /// proven.
+    pub fn note_device(
+        &self,
+        platform: &str,
+        user_id: &str,
+        device_id: &str,
+    ) -> Result<bool, PairingError> {
+        let platform = platform_key(platform)?;
+        let device = device_id.trim();
+        if device.is_empty() {
+            return Ok(false);
+        }
+        self.locked(|| {
+            let path = self.approved_path(&platform);
+            let mut approved = load_json(&path);
+            let matched = matching_ids(&platform, &approved, user_id);
+            if matched.is_empty() {
+                return Ok(false);
+            }
+            let mut changed = false;
+            for id in matched {
+                let Some(entry) = approved.get_mut(&id) else {
+                    continue;
+                };
+                let mut devices = devices_at(entry);
+                if devices.contains(&device.to_string()) {
+                    continue;
+                }
+                devices.push(device.to_string());
+                if let Some(object) = entry.as_object_mut() {
+                    object.insert("devices".to_string(), Value::from(devices));
+                    changed = true;
+                }
+            }
+            if changed {
+                save_json(&path, &approved)?;
+                self.forget_approved(&platform);
+            }
+            Ok(changed)
         })
     }
 
@@ -558,7 +609,15 @@ impl PairingStore {
         let path = self.approved_path(platform);
         let mut approved = load_json(&path);
         let normalized_user_id = normalize_user_id(platform, user_id);
-        for approved_user_id in matching_ids(platform, &approved, &normalized_user_id) {
+        let replaced = matching_ids(platform, &approved, &normalized_user_id);
+        // A re-pair replaces the row, not the human: the device record a second
+        // device already earned must survive the alias-equivalent replacement.
+        let carried: BTreeSet<String> = replaced
+            .iter()
+            .filter_map(|id| approved.get(id))
+            .flat_map(devices_at)
+            .collect();
+        for approved_user_id in replaced {
             approved.remove(&approved_user_id);
         }
         let mut info = Map::new();
@@ -567,6 +626,12 @@ impl PairingStore {
             Value::String(user_name.to_string()),
         );
         info.insert("approved_at".to_string(), Value::from(now_secs()));
+        if !carried.is_empty() {
+            info.insert(
+                "devices".to_string(),
+                Value::from(carried.into_iter().collect::<Vec<_>>()),
+            );
+        }
         approved.insert(normalized_user_id, Value::Object(info));
         save_json(&path, &approved)?;
         self.forget_approved(platform);
@@ -679,6 +744,18 @@ impl PairingStore {
 impl PairingVerdict for PairingStore {
     fn is_approved(&self, platform: &str, user_id: &str) -> bool {
         PairingStore::is_approved(self, platform, user_id)
+    }
+
+    fn note_device(&self, platform: &str, user_id: &str, device_id: &str) -> bool {
+        match PairingStore::note_device(self, platform, user_id, device_id) {
+            Ok(changed) => changed,
+            Err(err) => {
+                // The verdict is already made; a failed record degrades loudly
+                // rather than pretending the device was noted.
+                eprintln!("[pairing] device record failed for {platform}:{user_id}: {err}");
+                false
+            }
+        }
     }
 }
 
@@ -869,6 +946,23 @@ fn string_at(value: &Value, key: &str) -> String {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string()
+}
+
+/// Device discriminators recorded on an approved entry, sorted and deduped.
+fn devices_at(entry: &Value) -> Vec<String> {
+    entry
+        .get("devices")
+        .and_then(Value::as_array)
+        .map(|devices| {
+            devices
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn is_hashed_entry(entry: &Value) -> bool {
@@ -1578,6 +1672,91 @@ mod tests {
             "alias-equivalent entry replaced, not duplicated"
         );
         assert_eq!(approved[0].user_name, "New Name");
+    }
+
+    #[test]
+    fn the_device_list_names_both_devices_once_paired() {
+        let (_dir, store) = store();
+        let code = issue(&store, "telegram", "42", "Ada");
+        store
+            .approve_code("telegram", &code)
+            .expect("approve")
+            .expect("valid code");
+        // Pairing proves the human; each device is recorded as it appears.
+        assert!(
+            store
+                .note_device("telegram", "42", "phone")
+                .expect("first device"),
+            "a new device changes the record"
+        );
+        assert!(
+            store
+                .note_device("telegram", "42", "desktop")
+                .expect("second device"),
+            "a second device of the paired human is a change, never a silent merge"
+        );
+        let approved = store.list_approved(Some("telegram")).expect("approved");
+        assert_eq!(approved.len(), 1);
+        assert_eq!(
+            approved[0].devices,
+            vec!["desktop".to_string(), "phone".to_string()],
+            "the listing names both devices, sorted"
+        );
+        // A known device keeps its row exactly once.
+        assert!(
+            !store
+                .note_device("telegram", "42", " phone ")
+                .expect("known device"),
+            "trimmed duplicate adds nothing"
+        );
+        assert_eq!(
+            store.list_approved(Some("telegram")).expect("approved")[0]
+                .devices
+                .len(),
+            2
+        );
+        // An unpaired principal records nothing, and a blank discriminator is no
+        // discriminator.
+        assert!(
+            !store
+                .note_device("telegram", "99", "phone")
+                .expect("unpaired")
+        );
+        assert!(!store.note_device("telegram", "42", "  ").expect("blank"));
+        assert_eq!(store.list_approved(None).expect("approved").len(), 1);
+        // WhatsApp aliases resolve to the same principal's record.
+        let wa_code = issue(&store, "whatsapp", "+15551234567", "Grace");
+        store
+            .approve_code("whatsapp", &wa_code)
+            .expect("approve wa")
+            .expect("valid");
+        assert!(
+            store
+                .note_device("whatsapp", "15551234567@s.whatsapp.net", "wa-phone")
+                .expect("alias note"),
+            "an alias form still finds the paired principal"
+        );
+        let wa = store.list_approved(Some("whatsapp")).expect("approved");
+        assert_eq!(wa[0].devices, vec!["wa-phone".to_string()]);
+        // A re-pair replaces the row, not the human: devices survive.
+        mutate(store.rate_limit_path(), |limits| {
+            for (key, value) in limits.iter_mut() {
+                if !key.starts_with('_') {
+                    *value = Value::from(0.0);
+                }
+            }
+        });
+        let re_code = issue(&store, "telegram", "42", "Ada");
+        store
+            .approve_code("telegram", &re_code)
+            .expect("re-approve")
+            .expect("valid");
+        let approved = store.list_approved(Some("telegram")).expect("approved");
+        assert_eq!(
+            approved[0].devices,
+            vec!["desktop".to_string(), "phone".to_string()],
+            "re-pairing carries the device record over"
+        );
     }
 
     #[test]

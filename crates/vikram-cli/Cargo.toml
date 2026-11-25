@@ -37,5 +37,10 @@ ed25519-dalek = "3"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# The desktop presence is a wlr-layer-shell client, so the surface half only exists on Linux. The
+# `vikram companion` subcommand is the same binary as the terminal: one install, no sidecar.
+[target.'cfg(target_os = "linux")'.dependencies]
+vikram-companion-overlay = { path = "../vikram-companion-overlay" }
+
 [dev-dependencies]
 async-trait.workspace = true

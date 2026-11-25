@@ -167,6 +167,36 @@ Run `verify` (or `test.run` / `build.run`) before reporting the change as workin
 const UNVERIFIED_TREE_NOTICE: &str =
     "unverified edits: files changed since the last check — run verify to prove the change";
 
+/// What the model is told when it tries to end a turn whose edits nothing has checked. It is one
+/// instruction the model can act on, with the reason a model can weigh: the summary is all the
+/// operator receives, so a change nothing ran against is the model's private belief.
+const UNVERIFIED_TURN_NUDGE: &str = "\
+You changed files this turn and stopped without checking them. The operator cannot see the diff \
+you have in mind, so an edit nothing ran against is a claim, not a result. Run `verify` now — or \
+`test.run` / `build.run` if that is what this change needs — then answer from what it reports.";
+
+/// What the operator is told when the model was given the nudge above and still ended the turn
+/// without a successful check. It names the files the turn wrote when it knows them.
+fn unverified_turn_warning(root: &std::path::Path, written: &[std::path::PathBuf]) -> String {
+    let mut names: Vec<String> = written
+        .iter()
+        .filter_map(|path| path.strip_prefix(root).ok())
+        .map(|path| path.display().to_string())
+        .collect();
+    names.sort();
+    names.dedup();
+    if names.is_empty() {
+        return "the turn ended with unverified edits: files changed since the last check were \
+                never verified. Run verify before trusting the change"
+            .to_owned();
+    }
+    format!(
+        "the turn ended with unverified edits ({}): they were never verified. Run verify before \
+         trusting the change",
+        names.join(", ")
+    )
+}
+
 /// Whether a session's working tree holds edits nothing has checked, and whether the operator has
 /// already been told. Process-local and keyed by session, like the pty and browser registries: the
 /// mark describes files this runtime changed, so it must not be written down or handed to a second
@@ -426,6 +456,25 @@ const WORK_CONTRACT: &str = r"How you work, in every turn:
 9. Stop when the job is done or when you are blocked. Say which, in one sentence, and name the
    check that proved it.";
 
+/// What the model can reach for, said to it in its own system message right after the contract.
+///
+/// The refusal this prevents is a misreading of the tool list as a menu of finished features:
+/// asked to play music, a model that sees no "play music" verb answers that it has no music, while
+/// `media.play` is one schema above the refusal. Composition is the one step the harness cannot
+/// take for the model, so it is stated as a rule rather than left to be inferred from the schemas.
+const CAPABILITY_NOTE: &str = r#"What you can do, and how to answer a request that has no single tool:
+
+1. You have browser, computer, shell, media, web, filesystem and code tools. `media.play` plays
+   audio or video from a `url` or a search `query`, `media.stop` ends it, and `media.status` says
+   what is playing.
+2. When no tool does the whole job, compose the ones you have before refusing: search, open, read,
+   run, write, and report what actually happened. No single verb for a request is not a missing
+   capability.
+3. "Play", "watch" or "listen to" is a request to play it. Call `media.play` with the operator's
+   own words and report what it opened.
+4. Say a capability is missing only after checking the tool list you were given, and then say what
+   you can do instead — not only what you cannot."#;
+
 /// Said to a bot on every turn in its own session, in place of the app's preamble.
 ///
 /// A bot is not the application. It used to be told "You are VIKRAM" on every turn and then
@@ -562,6 +611,9 @@ pub(crate) async fn run_turn(
     let mut live_metrics = Instant::now();
     let mut written: Vec<std::path::PathBuf> = Vec::new();
     let mut final_text = String::new();
+    // One forcing round per turn, no matter how many times the model tries to stop: the second
+    // stop is answered with a warning, not another chance.
+    let mut verify_nudge_sent = false;
 
     // Stage: user_input — accept, normalize and journal the operator's message before any model
     // work begins. The `user_input` hooks run inside the builtin; a native module can replace
@@ -968,6 +1020,12 @@ pub(crate) async fn run_turn(
             return;
         };
 
+        // The model that served this turn is the one its first request named: later rounds
+        // answer the same turn, so a mid-turn switch never rewrites the growth record.
+        if growth.model.is_none() {
+            growth.model = Some(request.model.clone());
+        }
+
         let mut stream = provider.stream(request);
         let mut dropped_for_limit = false;
         let mut text_buffer = String::new();
@@ -1275,7 +1333,40 @@ pub(crate) async fn run_turn(
             return;
         }
         if calls.is_empty() {
-            final_text = std::mem::take(&mut text_buffer);
+            // A turn that changed files and stops before anything checked them gets one more
+            // provider round with the instruction spelled out. The line in the prefix says the
+            // tree is unverified; this says what to do about it at the moment the model tried to
+            // finish, which is the only moment it will act. Offered once, never recursively: a
+            // second stop ends the turn and tells the operator instead of asking again.
+            if tree_is_unverified(&session) {
+                if !verify_nudge_sent {
+                    verify_nudge_sent = true;
+                    // The answer that tried to finish is kept as the turn's answer in case the
+                    // forcing round says nothing more; a later non-empty round replaces it.
+                    final_text = std::mem::take(&mut text_buffer);
+                    let msg = Message::system(UNVERIFIED_TURN_NUDGE);
+                    session.push_message(msg.clone(), now_ms());
+                    inner.journal(
+                        &session.id,
+                        RecordKind::Message,
+                        serde_json::json!({"message": msg}),
+                    );
+                    inner.emit(RuntimeEvent::MessageCommitted {
+                        session: session.id.clone(),
+                        message: msg,
+                    });
+                    continue;
+                }
+                inner.emit(RuntimeEvent::Notice {
+                    level: NoticeLevel::Warn,
+                    text: unverified_turn_warning(&inner.workspace_root, &written),
+                });
+            }
+            // A silent forcing round does not erase what the model already said: the turn's answer
+            // stays the last thing it actually wrote, so the claim check still reads it.
+            if !text_buffer.is_empty() {
+                final_text = std::mem::take(&mut text_buffer);
+            }
             break;
         }
         text_buffer.clear();
@@ -3320,15 +3411,20 @@ async fn assemble_context(
     }
     // The contract travels with the voice, in its own message and immediately after it: the voice
     // says how the model sounds, this says what counts as work. It is `Trust::Host` because the
-    // host wrote it — and, because it is the last host-authored block that is the same on every
-    // turn before retrieval, memory and code-index context, it is the boundary the provider's
-    // prompt cache ends at. The unverified-tree line below is the one host message that can follow
-    // it, and it appears only after an edit nothing has checked.
+    // host wrote it. The capability note follows it and is the last of the stable host-authored
+    // blocks, so the pair is the boundary the provider's prompt cache ends at. The unverified-tree
+    // line below is the one host message that can follow, and it appears only after an edit
+    // nothing has checked.
     labels.push("work contract");
     prefix.push(Message::text(Role::System, WORK_CONTRACT, Trust::Host));
+    // What can be done with the tools that exist, in the model's own words when it has to choose
+    // between composing them and refusing. It sits with the contract rather than with retrieval
+    // because it is a standing rule, identical on every turn.
+    labels.push("capability note");
+    prefix.push(Message::text(Role::System, CAPABILITY_NOTE, Trust::Host));
     // An edit nothing has checked is a fact the model must not forget between turns, and one the
-    // host observed rather than the model claimed. It follows the contract because it is the one
-    // host message that can change after it: every other turn sends a byte-identical prefix.
+    // host observed rather than the model claimed. It follows the capability note because it is the
+    // one host message that can change after it: every other turn sends a byte-identical prefix.
     if tree_is_unverified(session) {
         labels.push("unverified edits");
         prefix.push(Message::text(
@@ -3421,7 +3517,16 @@ async fn build_completion_request(
     request_text: &str,
     mut messages: Vec<Message>,
 ) -> Result<CompletionRequest, String> {
-    let model = session.model().unwrap_or_else(|| inner.default_model());
+    // An explicit session model wins outright. Without one, the agent's own recorded
+    // outcomes route the turn, and only a category no model has proven falls back to
+    // the runtime default.
+    let model = session.model().unwrap_or_else(|| {
+        let agent_id = session
+            .bot()
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "main".to_owned());
+        routed_model(inner, &agent_id, session.id.as_str()).unwrap_or_else(|| inner.default_model())
+    });
     let model_hook = run_hook(
         inner,
         session,
@@ -3497,6 +3602,39 @@ async fn build_completion_request(
             // the assumed floor is a budgeting guess, not a provider limit.
             .or_else(|| crate::context_engine::ModelLimits::declared_output_cap(&model)),
     })
+}
+
+/// How many recorded turns a model must have in a category before the loop routes on it:
+/// fewer is a lucky run, not a record.
+const ROUTED_MODEL_MIN_SAMPLES: usize = 5;
+
+/// How far back the routing scan reads, in the agent's most recent experiences — the same
+/// bounded page the session-start notices take.
+const ROUTED_MODEL_SCAN: usize = 50;
+
+/// The model the agent's own recorded outcomes argue for, in the category this session's most
+/// recent experience names — its own last task, or the agent's when the session has none yet —
+/// or `None` when no model has enough evidence there. Read-only: a store that will not open
+/// routes nothing, and the turn falls back to the runtime default.
+fn routed_model(inner: &RuntimeInner, agent_id: &str, session_id: &str) -> Option<String> {
+    let experiences = {
+        let engine = inner.learning.evolution.lock().unwrap_or_else(|e| {
+            eprintln!("vikram: runtime evolution lock mutex poisoned; recovering");
+            e.into_inner()
+        });
+        engine
+            .experience
+            .list(Some(agent_id), ROUTED_MODEL_SCAN)
+            .ok()?
+    };
+    // A session's own last task is the best pre-turn predictor; the agent-wide scan mixes sessions.
+    let category = experiences
+        .iter()
+        .find(|e| e.metadata.get("session").and_then(|s| s.as_str()) == Some(session_id))
+        .or_else(|| experiences.first())
+        .map(|e| e.task_category.clone())?;
+    vikram_evolution::routing::best_model(&experiences, &category, ROUTED_MODEL_MIN_SAMPLES)
+        .map(|score| score.model)
 }
 
 /// The `tool_dispatch` stage's builtin body: run one round of calls across conflict lanes —
@@ -7717,6 +7855,220 @@ mod tests {
         );
     }
 
+    /// One recorded turn for the "main" agent on `model`, in `category`, attributed to
+    /// `session` — the row shape routing evidence is built from. A `timestamp_ms` of 0 lets
+    /// the store stamp "now"; a nonzero one fixes the row's place in the newest-first list.
+    fn routed_turn(
+        session: &str,
+        category: &str,
+        timestamp_ms: u64,
+        model: &str,
+    ) -> vikram_evolution::Experience {
+        vikram_evolution::Experience {
+            id: String::new(),
+            timestamp_ms,
+            agent_id: "main".to_owned(),
+            project_id: None,
+            task_category: category.to_owned(),
+            user_request: "seeded".to_owned(),
+            outcome: vikram_evolution::ExperienceOutcome::Success,
+            tools_used: vec!["probe".to_owned()],
+            errors: vec![],
+            corrections: vec![],
+            feedback: None,
+            reusable: false,
+            sensitivity: vikram_evolution::Sensitivity::Private,
+            metadata: serde_json::json!({
+                "session": session,
+                (vikram_evolution::routing::META_MODEL): model,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_recorded_experience_names_the_model_that_served_the_turn() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let turn = start_sight_turn(
+            dir.path(),
+            "gpt-4o",
+            vec![
+                vec![
+                    ProviderEvent::ToolCall(ToolCall::new("probe", serde_json::json!({}))),
+                    finished(),
+                ],
+                vec![ProviderEvent::TextDelta("done".into()), finished()],
+            ],
+            vec![Box::new(ProbeTool)],
+        )
+        .await;
+
+        let experiences = turn
+            .handle
+            .evolution()
+            .experience
+            .list(Some("main"), 25)
+            .expect("the experiences are read");
+        assert_eq!(
+            experiences.len(),
+            1,
+            "one tool-bearing turn records exactly one experience"
+        );
+        assert_eq!(
+            experiences[0].metadata[vikram_evolution::routing::META_MODEL],
+            "gpt-4o",
+            "the experience names the model the request carried"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_turn_without_an_explicit_model_runs_on_the_model_the_record_proves() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            ProviderEvent::TextDelta("ok".into()),
+            finished(),
+        ]]));
+        let runtime = Runtime::start_with_provider(config_for(dir.path()), provider.clone())
+            .await
+            .expect("runtime starts");
+        let handle = runtime.handle();
+        {
+            let engine = handle.evolution();
+            for _ in 0..ROUTED_MODEL_MIN_SAMPLES {
+                engine
+                    .experience
+                    .record(routed_turn("seed", "probe", 0, "routed-model"))
+                    .expect("the seed experience is recorded");
+            }
+        }
+        let id = handle
+            .create_session(Some("Routed probe".into()))
+            .expect("the session is created");
+        // create_session stamps the runtime default at birth; the chooser serves the
+        // session that comes back from the store carrying no model of its own.
+        handle
+            .inner
+            .session(&id)
+            .expect("the session exists")
+            .set_model(None, now_ms());
+        let mut events = handle.events();
+        handle
+            .submit(&id, "run the probe".into())
+            .expect("the turn is accepted");
+        drain_turn(&mut events).await;
+        assert_eq!(
+            provider.models(),
+            vec!["routed-model".to_owned()],
+            "the loop routes to the model the recorded evidence proves"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_model_with_too_few_recorded_turns_is_not_routed_to() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            ProviderEvent::TextDelta("ok".into()),
+            finished(),
+        ]]));
+        let runtime = Runtime::start_with_provider(config_for(dir.path()), provider.clone())
+            .await
+            .expect("runtime starts");
+        let handle = runtime.handle();
+        {
+            let engine = handle.evolution();
+            for _ in 0..(ROUTED_MODEL_MIN_SAMPLES - 1) {
+                engine
+                    .experience
+                    .record(routed_turn("seed", "probe", 0, "routed-model"))
+                    .expect("the seed experience is recorded");
+            }
+        }
+        let id = handle
+            .create_session(Some("Routed probe".into()))
+            .expect("the session is created");
+        // create_session stamps the runtime default at birth; the chooser serves the
+        // session that comes back from the store carrying no model of its own.
+        handle
+            .inner
+            .session(&id)
+            .expect("the session exists")
+            .set_model(None, now_ms());
+        let mut events = handle.events();
+        handle
+            .submit(&id, "run the probe".into())
+            .expect("the turn is accepted");
+        drain_turn(&mut events).await;
+        assert_eq!(
+            provider.models(),
+            vec!["test-model".to_owned()],
+            "a single lucky run does not win the routing decision"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_routes_on_its_own_last_task_not_another_sessions() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            ProviderEvent::TextDelta("ok".into()),
+            finished(),
+        ]]));
+        let runtime = Runtime::start_with_provider(config_for(dir.path()), provider.clone())
+            .await
+            .expect("runtime starts");
+        let handle = runtime.handle();
+        let id = handle
+            .create_session(Some("Routed probe".into()))
+            .expect("the session is created");
+        {
+            let engine = handle.evolution();
+            // Anchored near now so no retention sweep prunes them mid-test. The sibling's
+            // turns are the newest on the agent's record; this session's own are older.
+            // The newest row names the sibling, so the category must come from this
+            // session's own last turn anyway.
+            let base = now_ms();
+            for stamp in 0..ROUTED_MODEL_MIN_SAMPLES as u64 {
+                engine
+                    .experience
+                    .record(routed_turn(
+                        "sibling",
+                        "shell.run",
+                        base + 1_000 + stamp,
+                        "shell-model",
+                    ))
+                    .expect("the seed experience is recorded");
+                engine
+                    .experience
+                    .record(routed_turn(
+                        id.as_str(),
+                        "fs.write",
+                        base + stamp,
+                        "fs-model",
+                    ))
+                    .expect("the seed experience is recorded");
+            }
+        }
+        // create_session stamps the runtime default at birth; the chooser serves the
+        // session that comes back from the store carrying no model of its own.
+        handle
+            .inner
+            .session(&id)
+            .expect("the session exists")
+            .set_model(None, now_ms());
+        let mut events = handle.events();
+        handle
+            .submit(&id, "run the probe".into())
+            .expect("the turn is accepted");
+        drain_turn(&mut events).await;
+        assert_eq!(
+            provider.models(),
+            vec!["fs-model".to_owned()],
+            "the session routes on its own last task, not a sibling session's"
+        );
+    }
+
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn session_hooks_bracket_the_session_lifecycle() {
@@ -7906,6 +8258,68 @@ mod tests {
         ] {
             assert!(WORK_CONTRACT.contains(rule), "the contract states `{rule}`");
         }
+    }
+
+    /// The composition rule travels with the contract: the model is told what it can do with the
+    /// tools it has, and to try composing them, before it is allowed to say a capability is gone.
+    #[tokio::test]
+    async fn the_prefix_teaches_composition_before_refusing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            ProviderEvent::TextDelta("nothing to do".into()),
+            finished(),
+        ]]));
+        let model: Arc<dyn Provider> = provider.clone();
+        let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
+            .await
+            .expect("runtime starts");
+        let handle = runtime.handle();
+        let mut events = handle.events();
+        let session = named_session(&handle);
+        handle
+            .submit(&session, "play me some music".into())
+            .expect("the turn is accepted");
+        let _ = record(&mut events).await;
+
+        let requests = provider.taken();
+        let first = requests.first().expect("the turn sent a request");
+        let contract = first
+            .iter()
+            .position(|m| m.role == Role::System && m.text_body() == WORK_CONTRACT)
+            .expect("the contract is in the prefix");
+        let note = first
+            .iter()
+            .position(|m| m.role == Role::System && m.text_body() == CAPABILITY_NOTE)
+            .expect("the capability note is in the prefix");
+        assert_eq!(
+            note,
+            contract + 1,
+            "the capability note is the message immediately after the contract: {:?}",
+            first.iter().map(Message::text_body).collect::<Vec<_>>()
+        );
+        let history = first
+            .iter()
+            .position(|m| m.role != Role::System)
+            .expect("the transcript follows the prefix");
+        assert!(
+            note < history,
+            "the capability note is read before the history it governs"
+        );
+        for rule in [
+            "compose the ones you have before refusing",
+            "`media.play` plays",
+            "is a request to play it",
+            "only after checking the tool list",
+            "you can do instead",
+        ] {
+            assert!(CAPABILITY_NOTE.contains(rule), "the note states `{rule}`");
+        }
+        let lines = CAPABILITY_NOTE.lines().count();
+        assert!(
+            lines <= 16,
+            "the capability note is {lines} lines, over the 16-line budget"
+        );
     }
 
     /// Run one scripted turn and hand back what the operator saw, what was committed, and the
@@ -8526,6 +8940,13 @@ mod tests {
             .any(|message| message.text_body().starts_with("unverified edits:"))
     }
 
+    /// Whether a provider round was sent the per-turn instruction to go and verify.
+    fn carries_verify_nudge(messages: &[Message]) -> bool {
+        messages.iter().any(|message| {
+            message.role == Role::System && message.text_body() == UNVERIFIED_TURN_NUDGE
+        })
+    }
+
     /// Run one session through the scripted provider, submitting the given requests in order and
     /// draining each turn. Returns what each provider round was sent, in order.
     async fn run_turns(
@@ -8566,6 +8987,7 @@ mod tests {
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![ProviderEvent::ToolCall(write), finished()],
             vec![ProviderEvent::TextDelta("wrote it".into()), finished()],
+            vec![ProviderEvent::TextDelta("no check yet".into()), finished()],
             vec![ProviderEvent::ToolCall(verify), finished()],
             vec![ProviderEvent::TextDelta("verified".into()), finished()],
         ]));
@@ -8580,23 +9002,31 @@ mod tests {
         )
         .await;
 
-        assert_eq!(requests.len(), 4, "two rounds per turn");
+        assert!(
+            requests.len() >= 5,
+            "two rounds, one forcing round, then verify and its answer: {:?}",
+            requests
+                .iter()
+                .take(5)
+                .map(|messages| messages.iter().map(Message::text_body).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        );
         assert!(
             !carries_unverified_line(&requests[0]),
             "nothing was edited before the first request"
         );
         assert!(
-            carries_unverified_line(&requests[2]),
+            carries_unverified_line(&requests[3]),
             "the next turn is told the tree carries edits nothing has checked: {:?}",
-            requests[2]
+            requests[3]
                 .iter()
                 .map(Message::text_body)
                 .collect::<Vec<_>>()
         );
         assert!(
-            !carries_unverified_line(&requests[3]),
+            !carries_unverified_line(&requests[4]),
             "the successful verify cleared the mark: {:?}",
-            requests[3]
+            requests[4]
                 .iter()
                 .map(Message::text_body)
                 .collect::<Vec<_>>()
@@ -8656,8 +9086,16 @@ mod tests {
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![ProviderEvent::ToolCall(edit.clone()), finished()],
             vec![ProviderEvent::TextDelta("edited once".into()), finished()],
+            vec![
+                ProviderEvent::TextDelta("still no check".into()),
+                finished(),
+            ],
             vec![ProviderEvent::ToolCall(edit), finished()],
             vec![ProviderEvent::TextDelta("edited twice".into()), finished()],
+            vec![
+                ProviderEvent::TextDelta("still no check".into()),
+                finished(),
+            ],
         ]));
         let model: Arc<dyn Provider> = provider.clone();
         let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
@@ -8683,7 +9121,7 @@ mod tests {
         let reminders = first
             .iter()
             .chain(&second)
-            .filter(|notice| notice.contains("unverified edits"))
+            .filter(|notice| *notice == UNVERIFIED_TREE_NOTICE)
             .count();
         assert_eq!(
             reminders, 1,
@@ -8691,7 +9129,7 @@ mod tests {
         );
         let requests = provider.taken();
         assert!(
-            carries_unverified_line(&requests[2]),
+            carries_unverified_line(&requests[3]),
             "the model is still told, even though the operator was already warned"
         );
     }
@@ -8708,6 +9146,7 @@ mod tests {
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![ProviderEvent::ToolCall(write), finished()],
             vec![ProviderEvent::TextDelta("wrote it".into()), finished()],
+            vec![ProviderEvent::TextDelta("no check yet".into()), finished()],
             vec![ProviderEvent::ToolCall(read), finished()],
             vec![ProviderEvent::TextDelta("read it".into()), finished()],
         ]));
@@ -8741,18 +9180,280 @@ mod tests {
         drain_turn(&mut events).await;
 
         let requests = provider.taken();
-        assert_eq!(requests.len(), 4, "two rounds per turn");
+        assert!(
+            requests.len() >= 5,
+            "two rounds plus one forcing round, then two rounds for the other session: {:?}",
+            requests
+                .iter()
+                .take(5)
+                .map(|messages| messages.iter().map(Message::text_body).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        );
         assert!(
             carries_unverified_line(&requests[1]),
             "the session that edited is still flagged"
         );
         assert!(
-            !carries_unverified_line(&requests[2]),
+            !carries_unverified_line(&requests[3]),
             "the session that did not edit starts clean: {:?}",
+            requests[3]
+                .iter()
+                .map(Message::text_body)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    // ---- a turn that tries to finish on unverified edits -------------------------------------
+
+    /// A turn that edited and then answered without a check is not allowed to just finish: it is
+    /// handed one more provider round whose transcript ends with a host instruction to verify.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_unverified_turn_gets_one_more_round_to_verify() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let write = ToolCall::new("fs.write", serde_json::json!({"path": "src/lib.rs"}));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ProviderEvent::ToolCall(write), finished()],
+            vec![
+                ProviderEvent::TextDelta("wrote the parser, all good".into()),
+                finished(),
+            ],
+            vec![
+                ProviderEvent::TextDelta("stopped without a check".into()),
+                finished(),
+            ],
+        ]));
+        let model: Arc<dyn Provider> = provider.clone();
+        let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
+            .await
+            .expect("runtime starts");
+        let handle = runtime.handle();
+        handle
+            .inner
+            .tools
+            .register(Box::new(NamedProbeTool("fs.write")));
+        let mut events = handle.events();
+        let session = named_session(&handle);
+        handle
+            .submit(&session, "write the parser".into())
+            .expect("the turn is accepted");
+        let _ = drain_turn_notices(&mut events).await;
+
+        let requests = provider.taken();
+        assert_eq!(
+            requests.len(),
+            3,
+            "the edit, the reply, and exactly one forcing round: {requests:?}"
+        );
+        assert!(
+            !carries_verify_nudge(&requests[1]),
+            "the model's first answer is not accompanied by the instruction: {:?}",
+            requests[1]
+                .iter()
+                .map(Message::text_body)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            carries_verify_nudge(&requests[2]),
+            "the extra round is told to verify: {:?}",
             requests[2]
                 .iter()
                 .map(Message::text_body)
                 .collect::<Vec<_>>()
+        );
+    }
+
+    /// An edit followed by a successful check clears the mark, so the answering round ends the
+    /// turn straight away: no extra round and nothing to warn about.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_verified_turn_ends_without_an_extra_round() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let write = ToolCall::new("fs.write", serde_json::json!({"path": "src/lib.rs"}));
+        let verify = ToolCall::new("verify", serde_json::json!({}));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ProviderEvent::ToolCall(write), finished()],
+            vec![ProviderEvent::ToolCall(verify), finished()],
+            vec![ProviderEvent::TextDelta("verified".into()), finished()],
+        ]));
+        let model: Arc<dyn Provider> = provider.clone();
+        let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
+            .await
+            .expect("runtime starts");
+        let handle = runtime.handle();
+        handle
+            .inner
+            .tools
+            .register(Box::new(NamedProbeTool("fs.write")));
+        handle
+            .inner
+            .tools
+            .register(Box::new(NamedProbeTool("verify")));
+        let mut events = handle.events();
+        let session = named_session(&handle);
+        handle
+            .submit(&session, "write and check the parser".into())
+            .expect("the turn is accepted");
+        let notices = drain_turn_notices(&mut events).await;
+
+        let requests = provider.taken();
+        assert_eq!(
+            requests.len(),
+            3,
+            "one round for the write, one for the check, one for the answer"
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|messages| carries_verify_nudge(messages)),
+            "a verified turn is never told to go and verify: {requests:?}"
+        );
+        assert!(
+            !notices
+                .iter()
+                .any(|notice| notice.contains("the turn ended with unverified edits")),
+            "a verified turn ends with no warning: {notices:?}"
+        );
+        assert!(
+            !carries_unverified_line(&requests[2]),
+            "the successful verify cleared the line from the prefix too"
+        );
+    }
+
+    /// The forcing round is a one-shot: a model that stops again is not asked a second time, the
+    /// extra scripted batch is never sent, and the turn ends with one warning.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_extra_round_is_offered_only_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let write = ToolCall::new("fs.write", serde_json::json!({"path": "src/lib.rs"}));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ProviderEvent::ToolCall(write), finished()],
+            vec![
+                ProviderEvent::TextDelta("wrote the parser, all good".into()),
+                finished(),
+            ],
+            vec![
+                ProviderEvent::TextDelta("no check, done".into()),
+                finished(),
+            ],
+            vec![
+                ProviderEvent::TextDelta("a third batch that must never be sent".into()),
+                finished(),
+            ],
+        ]));
+        let model: Arc<dyn Provider> = provider.clone();
+        let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
+            .await
+            .expect("runtime starts");
+        let handle = runtime.handle();
+        handle
+            .inner
+            .tools
+            .register(Box::new(NamedProbeTool("fs.write")));
+        let mut events = handle.events();
+        let session = named_session(&handle);
+        handle
+            .submit(&session, "write the parser".into())
+            .expect("the turn is accepted");
+        let notices = drain_turn_notices(&mut events).await;
+
+        let requests = provider.taken();
+        assert_eq!(
+            requests.len(),
+            3,
+            "the second stop ends the turn instead of buying another round"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|messages| carries_verify_nudge(messages))
+                .count(),
+            1,
+            "exactly one round carries the instruction"
+        );
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|notice| notice.contains("the turn ended with unverified edits"))
+                .count(),
+            1,
+            "the operator is warned once, not once per stop: {notices:?}"
+        );
+    }
+
+    /// The warning a still-unverified turn ends with is a `Warn` notice, and it names the file the
+    /// turn wrote so the operator knows what to look at.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_warning_names_the_unverified_edits_when_the_model_still_does_not_verify() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let write = ToolCall::new("fs.write", serde_json::json!({"path": "src/lib.rs"}));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ProviderEvent::ToolCall(write), finished()],
+            vec![
+                ProviderEvent::TextDelta("wrote the parser, all good".into()),
+                finished(),
+            ],
+            vec![
+                ProviderEvent::TextDelta("no check, done".into()),
+                finished(),
+            ],
+        ]));
+        let model: Arc<dyn Provider> = provider.clone();
+        let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
+            .await
+            .expect("runtime starts");
+        let handle = runtime.handle();
+        handle
+            .inner
+            .tools
+            .register(Box::new(NamedProbeTool("fs.write")));
+        let mut events = handle.events();
+        let session = named_session(&handle);
+        handle
+            .submit(&session, "write the parser".into())
+            .expect("the turn is accepted");
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut seen: Vec<(NoticeLevel, String)> = Vec::new();
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                panic!("the turn never finished; saw {seen:?}");
+            }
+            let Ok(Ok(event)) =
+                tokio::time::timeout(std::time::Duration::from_millis(100), events.recv()).await
+            else {
+                continue;
+            };
+            match event {
+                RuntimeEvent::Notice { level, text } => seen.push((level, text)),
+                RuntimeEvent::TurnFinished { .. } => break,
+                _ => {}
+            }
+        }
+
+        let warnings: Vec<&(NoticeLevel, String)> = seen
+            .iter()
+            .filter(|(level, text)| {
+                *level == NoticeLevel::Warn && text.contains("the turn ended with unverified edits")
+            })
+            .collect();
+        assert_eq!(warnings.len(), 1, "one warning for the turn: {seen:?}");
+        assert!(
+            warnings[0].1.contains("src/lib.rs"),
+            "the warning names the file the turn wrote: {}",
+            warnings[0].1
+        );
+        let live = handle.inner.session(&session).expect("session survives");
+        assert_eq!(
+            live.turn(),
+            TurnState::Idle,
+            "the turn finished normally, it was not failed or blocked"
         );
     }
 

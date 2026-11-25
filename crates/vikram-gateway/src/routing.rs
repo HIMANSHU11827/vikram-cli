@@ -2,7 +2,7 @@
 //! (gateway/session.py) and WhatsApp identity canonicalisation
 //! (gateway/whatsapp_identity.py).
 //!
-//! The session key is a stable, deterministic `<ns>:<platform>:<slot>[:<scope>][:<chat_id>][:<thread_id>][:<user>]`
+//! The session key is a stable, deterministic `<ns>:<platform>:<slot>[:<scope>][:<chat_id>][:<thread_id>][:<user>][:<device>]`
 //! string. Hermes uses it as the routing index into the session store, so keys
 //! produced here must byte-match hermes for every source they share.
 //!
@@ -119,14 +119,27 @@ pub fn shared_session_participant(source: &SessionSource, opts: &SessionKeyOptio
     })
 }
 
+/// The device discriminator, when the platform supplied one and it is usable.
+/// Trimmed like the pairing store's record side, so a key and its device list
+/// always name the device the same way.
+fn device_of(source: &SessionSource) -> Option<&str> {
+    source
+        .device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+}
+
 /// Build a deterministic session key from a message source.
 ///
-/// Layout: `<ns>:<platform>:<slot>[:<scope_id>][:<chat_id>][:<thread_id>][:<user>]`.
+/// Layout: `<ns>:<platform>:<slot>[:<scope_id>][:<chat_id>][:<thread_id>][:<user>][:<device>]`.
 /// Slack `scope_id` precedes chat ids (Discord guild scope is deliberately NOT
 /// added, for key compatibility). DMs are isolated per chat_id, falling back to
 /// the sender id, then to one session per platform. Groups add the participant
 /// id only when `group_sessions_per_user` and not in a thread (threads are
-/// shared unless `thread_sessions_per_user`).
+/// shared unless `thread_sessions_per_user`). A platform-supplied device
+/// discriminator trails everything, splitting one human's devices into distinct
+/// sessions without disturbing any key that predates it.
 pub fn build_session_key(
     source: &SessionSource,
     opts: &SessionKeyOptions,
@@ -188,6 +201,17 @@ pub fn build_session_key(
     } else {
         parts.extend(thread_part);
         parts.extend(user_part);
+    }
+    // Multi-device presence: a sender's device discriminator lands in distinct
+    // sessions because the key is the caller's whole routing index into its
+    // session map — in-session attribution would need every consumer to grow a
+    // parallel channel. The part is optional and trailing so every key produced
+    // before it existed stays byte-identical (shared non-DM sessions deliberately
+    // mix senders, so they never split).
+    if (is_dm || isolate_user)
+        && let Some(device) = device_of(source)
+    {
+        parts.push(device.to_string());
     }
     parts.join(":")
 }
@@ -388,6 +412,72 @@ mod tests {
         assert_eq!(
             build_session_key(&s, &SessionKeyOptions::default(), None),
             "agent:rob:detached:sess_9"
+        );
+    }
+
+    #[test]
+    fn a_second_device_of_a_paired_sender_gets_its_own_attribution() {
+        // The paired human: one chat, no device tag — the historical session.
+        let paired = src("telegram", "dm", "42");
+        assert_eq!(
+            build_session_key(&paired, &SessionKeyOptions::default(), None),
+            "agent:main:telegram:dm:42"
+        );
+        // A second device of the same human lands in its own session; the first
+        // device's key is untouched, so nothing is merged or stolen.
+        let mut phone = src("telegram", "dm", "42");
+        phone.device_id = Some("phone".to_string());
+        let mut desktop = src("telegram", "dm", "42");
+        desktop.device_id = Some("desktop".to_string());
+        let phone_key = build_session_key(&phone, &SessionKeyOptions::default(), None);
+        assert_eq!(phone_key, "agent:main:telegram:dm:42:phone");
+        assert_ne!(
+            phone_key,
+            build_session_key(&desktop, &SessionKeyOptions::default(), None)
+        );
+        // Per-user isolated groups attribute the device after the participant.
+        let mut group_phone = src("telegram", "group", "g1");
+        group_phone.user_id = Some("7".to_string());
+        group_phone.device_id = Some("phone".to_string());
+        assert_eq!(
+            build_session_key(&group_phone, &SessionKeyOptions::default(), None),
+            "agent:main:telegram:group:g1:7:phone"
+        );
+    }
+
+    #[test]
+    fn a_message_from_a_known_device_keeps_its_session() {
+        let mut first = src("telegram", "dm", "42");
+        first.device_id = Some("phone".to_string());
+        let mut again = src("telegram", "dm", "42");
+        again.device_id = Some("phone".to_string());
+        assert_eq!(
+            build_session_key(&first, &SessionKeyOptions::default(), None),
+            build_session_key(&again, &SessionKeyOptions::default(), None)
+        );
+        // A blank discriminator is no discriminator: it must not drift onto a
+        // device part.
+        let mut blank = src("telegram", "dm", "42");
+        blank.device_id = Some("   ".to_string());
+        assert_eq!(
+            build_session_key(&blank, &SessionKeyOptions::default(), None),
+            "agent:main:telegram:dm:42"
+        );
+    }
+
+    #[test]
+    fn a_shared_group_session_does_not_split_per_device() {
+        let mut shared = src("telegram", "group", "42");
+        shared.user_id = Some("7".to_string());
+        shared.device_id = Some("phone".to_string());
+        let opts = SessionKeyOptions {
+            group_sessions_per_user: false,
+            ..SessionKeyOptions::default()
+        };
+        assert_eq!(
+            build_session_key(&shared, &opts, None),
+            "agent:main:telegram:group:42",
+            "a deliberately shared session keeps senders mixed, devices included"
         );
     }
 

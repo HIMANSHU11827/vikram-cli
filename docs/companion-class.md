@@ -1,7 +1,7 @@
-# The JARVIS class — what we are actually building
+# The companion class — what we are actually building
 
 Status: 2026-11-21. Scope: definitions of LLM, chatbot, AI agent, Alexa-class assistant and
-film JARVIS; what VIKRAM must become; where VIKRAM stands today; what is missing.
+the film's on-screen assistant; what VIKRAM must become; where VIKRAM stands today; what is missing.
 
 This document exists because "AI assistant" is used for five different things, and a project
 that confuses them builds the wrong one. Everything below is either quoted from a primary
@@ -87,18 +87,18 @@ device layer, not the model.
 IBM's tell for the whole industry shift: Watson renamed the unit of work from **intent** to
 **action** — "an action represents a discrete outcome you want your assistant to accomplish."
 
-### 1.5 Film JARVIS — a character, not a specification
+### 1.5 The film assistant — a character, not a specification
 
 Verified from the films:
 
-- **He is explicitly not a person.** In *Age of Ultron*, Tony calls him "a UI"; JARVIS says to
+- **He is explicitly not a person.** In *Age of Ultron*, Tony calls him "a UI"; he says to
   Ultron: **"I am a program. I am without form."**
 - **He has no permission model.** He reroutes Tony unasked, flies the suit, pulls him off the
   seafloor, runs offensive cyber operations. Irreversible real-world state, zero confirmation.
 - **He does not self-improve.** No film shows learning or self-modification; *Age of Ultron* states
   the opposite — "our sentience integration trials have been unsuccessful."
 - **There is no architecture literature.** Published papers using the name are student clone
-  projects. Any "JARVIS architecture" online is unvetted.
+  projects. Any architecture claiming that name online is unvetted.
 
 The film is from 2008-2010 and guessed the *interface* wrong (holograms; phones won). It guessed the
 *relationship* right. We take the relationship, not the interface.
@@ -114,14 +114,14 @@ LLM         → the engine          (stateless function)
 Agent       → engine + tools + loop + memory   (the architecture)
 Chatbot     → a mouth             (the modality)
 Alexa-class → ears + mouth + a phone book of skills   (the product)
-JARVIS      → all of it + standing authority + lifelong memory + judgement + presence
+Companion   → all of it + standing authority + lifelong memory + judgement + presence
 ```
 
 ---
 
 ## 3. Side by side
 
-| Property | LLM | Chatbot | Agent | Alexa-class | Film JARVIS | VIKRAM target |
+| Property | LLM | Chatbot | Agent | Alexa-class | Film assistant | VIKRAM target |
 |---|---|---|---|---|---|---|
 | Remembers you across months | no | usually no | partial | limited | yes | **yes** |
 | Has tools / hands | no | no | yes | fixed skill list | yes | **yes** |
@@ -135,7 +135,7 @@ JARVIS      → all of it + standing authority + lifelong memory + judgement + p
 
 ---
 
-## 4. What "JARVIS-class" means here
+## 4. What "companion-class" means here
 
 One sentence:
 
@@ -162,7 +162,7 @@ Four of these carry the whole thing: **memory, hands, personality, safety**. The
 unbounded self-modification. All three are film-only or dangerous.
 
 **Deliberately added, against the film:** scoped permissions, audit log, undo, kill switch,
-confirmation on irreversible actions. Film JARVIS has none of these; copying him exactly would be
+confirmation on irreversible actions. The film assistant has none of these; copying him exactly would be
 negligent.
 
 Full 55-item specification: see `docs/concepts.md` (§ Main Agent) and the memory/policy sections of
@@ -172,13 +172,14 @@ this repository. The nine above are the acceptance criteria.
 
 ## 5. Where VIKRAM stands today — repo evidence
 
-| JARVIS property | VIKRAM component | State |
+| Companion property | VIKRAM component | State |
 |---|---|---|
 | Memory | `crates/vikram-store` — SQLite, per user/profile/entity isolation, hybrid recall | **built** |
 | Personality continuity | `SOUL.md` / `INSTRUCTIONS.md` context files (`crates/vikram-runtime/src/context.rs`, `config.rs`) | **built (files); measured (`vikram bench personality`, deterministic local consistency scoring — `crates/vikram-bench/src/personality.rs`, landed `196f731`)** |
 | Hands | `crates/vikram-skills`, `crates/vikram-mcp`, runtime tool exec, browser + computer use | **built** |
 | Safety | `crates/vikram-policy` — deny-first, non-widenable floor; sandbox crate | **built (stronger than film)** |
-| Presence | `crates/vikram-daemon/src/presence.rs` — awake / dozing / asleep, audited, `/sleep` `/wake` in the CLI and TUI; `crates/vikram-gateway` for reach across 28 platforms | **built (liveness + reach)** |
+| Presence | `crates/vikram-daemon/src/presence.rs` — awake / dozing / asleep, audited, `/sleep` `/wake` in the CLI and TUI; `crates/vikram-gateway` for reach across 27 platform adapters | **built (liveness + reach)** |
+| Desktop presence | `crates/vikram-companion` — CPU renderer for the companion sphere and HUD reticle (pure `std`, testable without a display); `crates/vikram-companion-overlay` — a transparent, click-through `wlr-layer-shell` surface at 60 fps, following the pointer through Hyprland IPC and the mood through `vikram link serve`'s event stream | **built (Linux/Wayland)** |
 | Proactivity | `crates/vikram-daemon` — cron jobs **+ event triggers** (`on <trigger>` schedules, EventBus, quiet hours, audit) | **built (scheduled + event-driven, landed `196f731`)** |
 | Self-evaluation / improvement | `crates/vikram-evolution` — experience → reflection → gated proposals → verify | **partial: operator-gated, no semantic verification** |
 | Voice | `crates/vikram-voice` — `cpal` 0.18 capture, `wavo` 0.6 (GGUF whisper on wgpu), piper/espeak-ng synthesis, live captions, sentence streaming, `tts_language` | **built (not interruptible: the mic is closed while speaking)** |
@@ -217,14 +218,14 @@ model, and an improvement loop whose self-editing is still operator-gated.
 6. **Always-on session** — a resident process that keeps working memory warm instead of paying cold
    start every turn.
 
-Sequencing rationale: voice and relationship are what make it feel like JARVIS; proactivity without
+Sequencing rationale: voice and relationship are what make it feel like a companion; proactivity without
 them is noise; proactivity without policy is dangerous, and policy is already built.
 
 ---
 
 ## 7. What we refuse to claim
 
-- That VIKRAM is JARVIS. It is aiming at the class; the class is defined above.
+- That VIKRAM is the film's assistant. It is aiming at the class; the class is defined above.
 - That any benchmark here proves assistant quality. Agent benchmarks measure task success:
   OSWorld human 72.4% vs best agent 12.2%; WebArena 78.2% vs 14.4%; GAIA 92% vs 15%;
   τ-bench pass^8 below 25% in retail. Delegated authority inherits that failure rate, which is

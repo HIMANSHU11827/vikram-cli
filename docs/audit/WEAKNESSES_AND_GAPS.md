@@ -1,5 +1,21 @@
 # Weaknesses & Gaps
 
+> **Status 2026-11-24 (verified against this working tree):** historical audit of
+> 2026-11-03, corrected once on 2026-11-22. The P0 list is resolved or refuted as
+> marked. Since that pass, four P1/P2 items in this file have also closed and the
+> entries below are stale where they say otherwise:
+> **presence/liveness** exists (`vikram-daemon/src/presence.rs`: awake/dozing/asleep,
+> `starts_work`, `speaks(priority)`); **semantic verification** exists — a turn's
+> final reply is compared with the paths its mutating tools actually touched
+> (`turn.rs`, tests `a_claim_about_a_file_the_diff_does_not_touch_is_flagged` /
+> `a_claim_the_diff_supports_is_not_flagged`); **model routing** is measured rather
+> than guessed (`vikram-evolution/src/routing.rs` `score_models`/`best_model`);
+> **file-integrity watch** exists (`mapek.rs` `configure_integrity_watch`, shipped
+> off by default). Semantic memory is no longer a gap: `crates/vikram-runtime/src/embed.rs`
+> gives recall a live cosine leg. Scale today: 21 crates, 320 Rust files, 301,839
+> Rust lines. W-006 and the unmarked P1–P3 bullets were **not** re-verified in this
+> pass. Live status: `CONTINUE.md`.
+
 > Corrected 2026-11-22 against tree `5a12d42`. This page summarized the 2026-11-03
 > audit; refuted/fixed P0 items are marked inline. W-006 and the P1–P3 lists were
 > not re-verified and may still stand. Live status: `CONTINUE.md`.

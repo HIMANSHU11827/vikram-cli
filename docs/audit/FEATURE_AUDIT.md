@@ -3,6 +3,22 @@
 Classification: Implemented · Partially implemented · Broken · Missing ·
 Needs improvement · Not applicable.
 
+> **Status 2026-11-24 (verified against this working tree):** still a historical
+> 2026-11-03 audit with a 2026-11-22 correction pass. Scale today: **21 crates,
+> 320 Rust files, 301,839 Rust lines, 4,248 `#[test]`/`#[tokio::test]`
+> functions** (`find`/`grep` counts, not a suite run). Three rows below are flatly
+> wrong today and are corrected in place: **semantic memory now exists** — every
+> `memory.save` stores a local f32 embedding (`crates/vikram-runtime/src/embed.rs`,
+> 256-dimension feature hashing, stored as `f32` LE bytes in the `embedding` column)
+> and recall scores it (`memory.rs` `cosine`) — and
+> **hybrid search now has the vector leg**, so the "no embeddings" gap is closed.
+> Crates added since this table was written and absent from it: `vikram-daemon`,
+> `vikram-sandbox`, `vikram-codeindex`, `vikram-acp`, `vikram-terminals`,
+> `vikram-gateway`, `vikram-voice`, `vikram-link`, `vikram-bench`,
+> `vikram-companion`, `vikram-companion-overlay`. Live status:
+> `CONTINUE.md`, `docs/comparison.md`; the newest work order is
+> `docs/plans/2026-11-23-companion-build-plan.md`.
+
 > **Correction (2026-11-22, verified against tree `5a12d42`):** rows below are
 > corrected in place where re-verified against current source in this pass —
 > MCP serve (real, not a stub), MCP runtime stdio (piped), trust propagation
@@ -69,9 +85,9 @@ Needs improvement · Not applicable.
 | SQLite KV memory | Implemented | per user/profile/entity |
 | Learning proposals | Partially implemented | instruction/identity policies write-only |
 | Evolution engine | ~~Partially implemented~~ Implemented (wired) | not dormant: runtime tick runs bounded auto-cycles (`runtime.rs` `EVOLUTION_CYCLE_NAMESPACE`, dedup across restarts); CLI runs benchmarks/cycles; several engines still process-local (`vikram-evolution/src/lib.rs`) |
-| Memory consolidation | Missing | dedup/conflict/forgetting |
-| Semantic memory | Missing | no embeddings |
-| Hybrid search | ~~Missing~~ Partially implemented | BM25 over FTS5 is real (`memory.rs`: `memory_fts` virtual table, porter tokenizer, `bm25` score field); no vector/embedding leg yet |
+| Memory consolidation | ~~Missing~~ Implemented (2026-11-24) | `crates/vikram-runtime/src/consolidation.rs`: capture → stage → dedup → contradiction supersession → aging/expiry, pure `consolidate()` over the store |
+| Semantic memory | ~~Missing~~ Implemented (2026-11-24) | local embeddings: `crates/vikram-runtime/src/embed.rs` (feature hashing, 256 dims, FNV-1a, L2-normalised); every `memory.save` stores one (`memory.rs` `save_with_embedding`), recall scores cosine — not a cloud embedding API |
+| Hybrid search | ~~Missing~~ Implemented | BM25 over FTS5 (`memory_fts`, porter tokenizer) **plus** the cosine leg above; `hybrid_recall` fuses BM25, token overlap, recency × importance and cosine, then reranks with MMR (λ = 0.7) |
 
 ## Context
 

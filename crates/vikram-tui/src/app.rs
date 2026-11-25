@@ -218,9 +218,17 @@ pub enum InspectorKind {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Overlay {
-    Help,
-    Approvals,
-    Inspector(InspectorKind),
+    /// `scroll` is how many lines sit above the top of the panel; the render clamps it.
+    Help {
+        scroll: usize,
+    },
+    Approvals {
+        scroll: usize,
+    },
+    Inspector {
+        kind: InspectorKind,
+        scroll: usize,
+    },
     AddBot {
         selected: usize,
     },
@@ -246,6 +254,7 @@ pub enum Overlay {
     Info {
         title: String,
         lines: Vec<String>,
+        scroll: usize,
     },
     /// A panel that asks before something irreversible happens. `yes` is the command the host
     /// executes if the operator answers Enter.
@@ -253,6 +262,7 @@ pub enum Overlay {
         title: String,
         lines: Vec<String>,
         yes: Box<UiCommand>,
+        scroll: usize,
     },
     /// A one-line field for the values a chooser cannot express: a model id the endpoint does not
     /// list, a rule to save. Enter commits it; Esc leaves everything as it was.
@@ -267,17 +277,56 @@ pub enum Overlay {
     HistorySearch {
         query: String,
         selected: usize,
+        scroll: usize,
     },
     /// Alias of [`Overlay::HistorySearch`] kept for callers that name it after the keystroke.
     ReverseSearch {
         query: String,
         selected: usize,
+        scroll: usize,
     },
     /// Alias used by callers that spell out the full feature name.
     ReverseHistorySearch {
         query: String,
         selected: usize,
+        scroll: usize,
     },
+}
+
+impl Overlay {
+    /// The scroll offset of a panel that draws a scrolling body. Panels with their own navigation
+    /// (pickers, prompts, the spawn list) have none and answer `None`.
+    pub fn scroll_offset(&self) -> Option<usize> {
+        match self {
+            Overlay::Help { scroll }
+            | Overlay::Approvals { scroll }
+            | Overlay::Skills { scroll }
+            | Overlay::Info { scroll, .. }
+            | Overlay::Confirm { scroll, .. }
+            | Overlay::HistorySearch { scroll, .. }
+            | Overlay::ReverseSearch { scroll, .. }
+            | Overlay::ReverseHistorySearch { scroll, .. } => Some(*scroll),
+            Overlay::Inspector { scroll, .. } => Some(*scroll),
+            _ => None,
+        }
+    }
+
+    /// The mutable slot behind [`Overlay::scroll_offset`], so a clamped render can write the
+    /// largest offset that still fills the panel back for the next keypress.
+    pub fn scroll_offset_mut(&mut self) -> Option<&mut usize> {
+        match self {
+            Overlay::Help { scroll }
+            | Overlay::Approvals { scroll }
+            | Overlay::Skills { scroll }
+            | Overlay::Info { scroll, .. }
+            | Overlay::Confirm { scroll, .. }
+            | Overlay::HistorySearch { scroll, .. }
+            | Overlay::ReverseSearch { scroll, .. }
+            | Overlay::ReverseHistorySearch { scroll, .. } => Some(scroll),
+            Overlay::Inspector { scroll, .. } => Some(scroll),
+            _ => None,
+        }
+    }
 }
 
 /// What a text panel's Enter means. A closed set, so a prompt can never submit something the host
@@ -1334,7 +1383,7 @@ impl App {
     /// Put the approval panel's cursor on the answer button a press named.
     pub fn select_approval_action(&mut self, index: usize) -> bool {
         if index < crate::widgets::APPROVAL_ACTIONS.len()
-            && matches!(self.overlay, Some(Overlay::Approvals))
+            && matches!(self.overlay, Some(Overlay::Approvals { .. }))
         {
             self.approval_action = index;
             true
@@ -1364,9 +1413,9 @@ impl App {
         matches!(
             self.overlay,
             Some(
-                Overlay::Help
+                Overlay::Help { .. }
                     | Overlay::Info { .. }
-                    | Overlay::Inspector(_)
+                    | Overlay::Inspector { .. }
                     | Overlay::Skills { .. },
             )
         )
@@ -1376,6 +1425,7 @@ impl App {
         self.overlay = Some(Overlay::Info {
             title: title.into(),
             lines,
+            scroll: 0,
         });
     }
 
@@ -1384,6 +1434,7 @@ impl App {
             title: title.into(),
             lines,
             yes: Box::new(yes),
+            scroll: 0,
         });
     }
 
@@ -1799,7 +1850,7 @@ impl App {
                 // Do not clobber an overlay the operator is mid-edit in — the approval is
                 // still listed; the Approvals panel opens on the next request or keypress.
                 if self.overlay.is_none() {
-                    self.overlay = Some(Overlay::Approvals);
+                    self.overlay = Some(Overlay::Approvals { scroll: 0 });
                     self.approval_selection = 0;
                     self.approval_action = 0;
                 }

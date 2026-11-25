@@ -2,7 +2,8 @@
 
 ## Crate tests
 
-`cargo test -p vikram-skills` runs 190 tests covering:
+`cargo test -p vikram-skills` runs the crate's unit tests plus the four integration files in
+`crates/vikram-skills/tests/`, covering:
 
 - Frontmatter parsing: missing fence, malformed YAML, duplicate keys, over-long name/description,
   name/dir mismatch, unknown-key round trip, hash determinism.
@@ -25,18 +26,18 @@
 
 ## Runtime tests
 
-`cargo test -p vikram-runtime` runs 143 tests including the `every_builtin_declares_a_permission_shape`
-test that verifies every builtin tool declares a permission shape, including `skill.search` and
-`skill.read`.
+`cargo test -p vikram-runtime` runs the crate's unit tests (including
+`every_builtin_declares_a_permission_shape`, which verifies every builtin tool declares a permission
+shape, including `skill.search` and `skill.read`) plus the integration files under `tests/`.
 
 ## CLI tests
 
-`cargo test -p vikram-cli --bins` runs 10 tests covering row truncation, JSON output, scope
-arguments, and character (not byte) counting.
+`cargo test -p vikram-cli --bins` runs the CLI unit tests, covering row truncation, JSON output,
+scope arguments, and character (not byte) counting.
 
 ## TUI tests
 
-`cargo test -p vikram-tui` runs 71 tests including the skills overlay rendering.
+`cargo test -p vikram-tui` runs the TUI unit tests, including the skills overlay rendering.
 
 ## Verification commands
 

@@ -23,11 +23,11 @@ Remembers and understands the user, helps with many tasks, and never sugarcoats 
 direct, like a true friend. Chats politely and clearly. Receives user requests and decides:
 respond directly, delegate to a sub-agent, invoke a bot, or run a Hive team.
 
-**Target class: JARVIS.** A voice-first AI that knows the user as a person, remembers their life,
+**Target class: the companion.** A voice-first AI that knows the user as a person, remembers their life,
 and acts on their behalf without being briefed — with a personality that stays the same and
 judgement of its own. This is not a chatbot with tools, and not an Alexa-class skill router; the
 distinction, the acceptance criteria and the remaining gap are in
-[`jarvis-class.md`](jarvis-class.md). Vikram is aiming at the class, not claiming it.
+[`companion-class.md`](companion-class.md). Vikram is aiming at the class, not claiming it.
 
 ## Agent (sub-agent)
 
@@ -50,8 +50,9 @@ collaboration strategies.
 
 ## Team
 
-A reusable group configuration (members). A Hive may reference a team; teams can be saved
-and reused.
+A reusable roster of member entity ids (JSON at `~/.vikram/hive-roster.json`, managed by
+`HiveRosterManager`; the store also has `hive_rosters` / `hive_roster_members` tables). A Hive may
+reference a roster; rosters are saved and reused.
 
 ## Ticket
 
@@ -78,8 +79,9 @@ overridden.
 
 ## Memory
 
-Isolated per user/profile/entity in SQLite. Controlled creation, retrieval and update with
-ownership.
+Isolated per user/profile/entity in SQLite, with hybrid recall — BM25 over FTS5, recency,
+importance and local-embedding cosine, fused per turn under a token budget. Controlled creation,
+retrieval and update with ownership.
 
 ## Journal
 

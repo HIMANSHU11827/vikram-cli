@@ -9,7 +9,7 @@ return `Result<(), String>` and exit 1 with `vikram: <message>`.
 | Command | Purpose |
 | - | - |
 | `vikram skills` (no subcommand) | `list` |
-| `list [--json] [--all] [--scope S] [--search Q]` | list skills; `--scope` is builtin/user/project/imported/external |
+| `list [--json] [--all] [--scope S] [--search Q]` | list skills; `--scope` is persona/builtin/user/project/imported/external |
 | `search <q>` | substring search over name/description/tags/categories |
 | `show <name> [--lines 40]` | show one skill's metadata and body (first N lines) |
 | `validate [<path>]` | validate a skill dir or the whole catalog; exit 1 on Error-level diagnostics |
@@ -25,6 +25,7 @@ return `Result<(), String>` and exit 1 with `vikram: <message>`.
 | `history <name>` | show change history |
 | `rollback <name> [--yes]` | roll back to the previous snapshot |
 | `doctor` | health check of the skills dir; exit 1 when missing/unwritable |
+| `reload` | re-scan the skill directories and print the new count |
 
 ## Conventions
 
@@ -33,7 +34,7 @@ return `Result<(), String>` and exit 1 with `vikram: <message>`.
 - `edit` refuses to open `$EDITOR` when the loader truncated the body, to avoid silently rewriting a skill down to the
   24 KB cap.
 - `delete` and `edit` require the skill to exist; `enable`/`disable` do not (D8).
-- `install` from git pins via `--branch` and sets `GIT_TERMINAL_PROMPT=0`; raw SHAs are refused with git's own
+- `install` from git pins via `--rev` and sets `GIT_TERMINAL_PROMPT=0`; raw SHAs are refused with git's own
   message (D7).
 - `doctor` lists only project dirs that exist (the crate returns the full preferred-path list even for absent dirs).
 

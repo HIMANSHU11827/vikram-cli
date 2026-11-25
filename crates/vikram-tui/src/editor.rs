@@ -4,7 +4,7 @@
 //! surface, so its semantics (submit vs newline, cursor movement, paste, history) need to be
 //! deterministic and testable without a real terminal.
 
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Editor {
@@ -49,6 +49,13 @@ impl Editor {
 
     pub fn cursor(&self) -> (usize, usize) {
         (self.row, self.col)
+    }
+
+    /// Terminal cells the cursor sits at on its line: the display width of the text before it.
+    /// `col` counts chars, which is not where a wide glyph (CJK, emoji) puts the cursor.
+    pub fn cursor_x(&self) -> usize {
+        let before: String = self.current().chars().take(self.col).collect();
+        UnicodeWidthStr::width(before.as_str())
     }
 
     pub fn set_text(&mut self, text: &str) {

@@ -159,7 +159,9 @@ impl PickerKind {
                 (Verb::Prompt, 'i', "install path"),
                 (Verb::Remove, 'x', "uninstall"),
             ],
-            Self::Setting => &[(Verb::Toggle, '\n', "flip")],
+            // Settings are not all two-state: glyphs, the companion and the approval posture each
+            // cycle through more than two values, so the key says `change` rather than `flip`.
+            Self::Setting => &[(Verb::Toggle, '\n', "change")],
             Self::Mcp => &[(Verb::Toggle, '\n', "flip visibility")],
             Self::Skill => &[
                 (Verb::Choose, '\n', "read"),

@@ -290,7 +290,7 @@ author (CONTRACT and VERIFIED-IN-SOURCE, `crates/vikram-skills/src/skill.rs:137-
 | `Untrusted` | no | no |
 
 The level comes from `TrustPolicy::level_for(scope, compat, dir)`, read from
-`<state_dir>/trust.json` with defaults when the file is missing (CONTRACT). The policy has exactly
+`<state_dir>/trust-policy.json` with defaults when the file is missing. The policy has exactly
 three inputs: `project_trusted: bool`, `trusted_sources: Vec<String>`, `deny: Vec<String>`.
 
 The contract defines those inputs but **does not enumerate the root-to-level mapping**. What can be
@@ -339,24 +339,23 @@ What a skill can therefore never do, at any level:
       prints the fields you meant to set.
 
 The last item is the runnable check. The CLI surface is wired in `crates/vikram-cli/src/skills.rs`;
-it does not build until the Phase 2 modules land, so treat the command as the target of the check
-rather than something available today.
+`cargo check -p vikram-cli` is clean, so `vikram skills validate` and `show` are runnable today.
 
 ## Known drift
 
 Disagreements between the contract, the source, and the open standard, recorded rather than smoothed
 over:
 
-1. **Validation is contract-only right now.** `metadata.rs` (which holds `NAME_MAX`,
-   `DESCRIPTION_MAX`, `validate_name`, `from_frontmatter`) does not exist yet, and `lib.rs:33` still
-   declares it. Nothing in this guide was observed being enforced by a build.
+1. **Validation is implemented.** `metadata.rs` holds `NAME_MAX`, `DESCRIPTION_MAX`,
+   `validate_name` and `from_frontmatter`; `Manager::validate` and `Catalog` diagnostics enforce it,
+   and `vikram skills validate` exposes it. (Resolved since this section was first written.)
 2. **Name/directory match strength.** The open standard makes the match mandatory (DOCUMENTED); the
-   contract downgrades it to a warning (CONTRACT, `from_frontmatter`). Follow the standard, expect a
+   crate downgrades it to a warning (CONTRACT, `from_frontmatter`). Follow the standard, expect a
    warning rather than a rejection.
-3. **`Scope::Imported` has no documented source root.** Precedence 20 exists in `skill.rs`, but
-   neither the contract's `paths.rs` nor `discovery.rs` names a directory that produces an
-   `Imported` skill. `Manager::import` writes into the user skills root, which is `Scope::User` on
-   the next scan (INFERRED from `manager.rs` and `paths.rs`).
+3. **`Scope::Imported` has no default source root.** Precedence 20 exists in `skill.rs`, but
+   `paths::user_skill_dirs()` names no directory that produces an `Imported` skill. `Manager::import`
+   writes into the user skills root, which is `Scope::User` on the next scan (verified in
+   `manager.rs` and `paths.rs`).
 4. **The trust mapping is not enumerated.** `TrustPolicy::level_for(scope, compat, dir)` is in the
    contract with three policy fields and no table. The trust table above is partly INFERRED for that
    reason.

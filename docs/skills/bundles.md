@@ -1,40 +1,43 @@
 # Bundles
 
-A **bundle** is a named group of skills that are meant to be installed and enabled together. Bundles are
-declared in a `bundles.toml` file under the state directory and resolved against the current catalog.
+A **bundle** is a named group of skills that are meant to be installed and enabled together. A bundle
+is a file, never a copy: it lists members by name and resolves them against the current catalog, so
+it cannot drift out of sync with the skills it names.
 
 ## Where bundles live
 
-- State dir: `<VIKRAM_HOME>/skills/.vikram` (or `<root>/.vikram` for a project root).
-- File: `bundles.toml` inside that dir.
-- `BundleIndex::load()` reads the default state dir; `BundleIndex::load_in(dir)` reads a custom one.
+- Directory: `<VIKRAM_HOME>/bundles/` (`paths::bundles_dir()`), i.e. `~/.vikram/bundles/`.
+- One file per bundle, with a `.yaml`, `.yml` or `.json` extension.
+- `BundleIndex::load()` reads the real home; `BundleIndex::load_in(dir)` reads a custom one. A
+  missing directory is an empty index, not an error — bundles are optional.
 
 ## Bundle shape
 
-```toml
-[[bundle]]
-name = "starter"
-description = "A minimal starter set"
-members = ["skill-a", "skill-b"]
+```yaml
+name: starter
+description: A minimal starter set
+skills: [skill-a, skill-b]
+optional: [skill-c]
 ```
 
-Each member is a skill name. `BundleIndex::resolve(name)` returns the bundle plus a per-member
-`installed: bool` flag computed against the catalog. `resolve_in(name, &Catalog)` does the same with
-an explicit catalog.
+`skills:` is required and must be non-empty; an empty bundle is treated as a broken file. `optional:`
+members are included by `resolve` only when the catalog has them. A duplicate bundle name keeps the
+first definition and records a `Warning`.
+
+## Resolution semantics
+
+- `BundleIndex::resolve(name)` returns `Vec<SkillId>` for a bundle against the default catalog;
+  `resolve_in(name, &Catalog)` takes an explicit one.
+- A required member missing from the catalog is a `SkillError::MissingDependency` — the bundle does
+  not resolve into a partial set.
+- A bundle is **not** auto-installed. It is a declaration; `install`/`enable` are still per-skill.
+- There is no implicit dependency resolution beyond membership.
 
 ## CLI
 
 - `vikram skills bundles` — list all bundles with member counts.
 - `vikram skills bundle show <name>` — list members with `installed`/`not installed` and a
-  `resolved: N required member(s)` summary. Exit 0 even when members are missing; the CLI reports
-  `nope not installed` per member.
-
-## Resolution semantics
-
-- A bundle is **not** auto-installed. It is a declaration; `install`/`enable` are still per-skill.
-- `resolve` reports `installed: false` for any member not present in the catalog. The bundle itself
-  can still be shown.
-- There is no implicit dependency resolution beyond membership.
+  `resolved: N required member(s)` summary.
 
 ## Non-negotiables
 

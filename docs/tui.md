@@ -76,6 +76,7 @@ Three outcomes:
 | `/memory` | | What the model has remembered |
 | `/bot` | `/bots`, `/agents`, `/agent` | Bots in this session |
 | `/hive` | `/hives`, `/team`, `/teams` | HIVE chats and their members |
+| `/workers` | | Delegated workers, including the ones the last run left unfinished |
 | `/skills` | | Skills discovered on this machine |
 | `/tools` | | Tools this runtime can call |
 | `/plugins` | | Plugins installed and loaded |
@@ -97,6 +98,11 @@ Three outcomes:
 | `/help` | `/?` | Browse every command |
 | `/exit` | `/quit` | Quit VIKRAM |
 | `/schedule` | `/cron` | Scheduled jobs and the daemon that runs them |
+| `/presence` | `/liveness` | Whether the assistant is awake, dozing or asleep |
+| `/sleep` | | Start no new work and hold back routine reports |
+| `/doze` | | Keep working but only speak up for what matters |
+| `/wake` | | Work and speak normally again |
+| `/voice` | `/dictate`, `/mic` | Talk hands-free: speak, hear the answer (`Ctrl+G` dictates once) |
 | `/copy` | `/copy-last`, `/copylast` | Copy the last assistant reply to the clipboard |
 
 Near misses resolve: `/session` finds `/sessions`, `/ski` finds `/skills`.

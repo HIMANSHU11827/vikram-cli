@@ -1,5 +1,15 @@
 # Vikram A-to-Z Upgrade — Report
 
+> **Status 2026-11-24:** still accurate as a record of that pass. The five crates are
+> present (`vikram-sandbox`, `vikram-codeindex`, `vikram-acp`, `vikram-terminals`,
+> plus the later `vikram-daemon`), `vikram-runtime` depends on sandbox, codeindex and
+> terminals, and `session.search` / `codeindex` are registered tools. The follow-ups
+> named below are still follow-ups: `vikram-acp` says in its own crate docs that
+> nothing in the workspace depends on it, and the cloud terminal backends
+> (Modal/Daytona/Vercel) do not exist. A `MemoryProvider` trait now exists
+> (`crates/vikram-runtime/src/memory_provider.rs`); there is still no Honcho
+> integration behind it.
+
 ## Existing architecture assessment
 Vikram is a Rust-native, deny-first, journal-first agent runtime with SQLite state, unified Ticket System (Hive/bots/sub-agents), context compaction, memory KV, skills, MCP, plugins, browser/PTY/computer/LSP, self-evolution, daemon/cron. Gaps identified in `COMPETITOR_COMPARISON.md` / `WEAKNESSES_AND_GAPS.md`: OS sandbox (policy-only), no FTS session search, no code indexing, no ACP, no remote terminal backends, MCP serve stub, evolution dormant, silent errors.
 

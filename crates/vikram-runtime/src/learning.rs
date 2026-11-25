@@ -476,6 +476,8 @@ pub struct TurnGrowth {
     pub errors: Vec<String>,
     /// The `verify` tool's verdict this turn; `None` when verification never ran.
     pub verification: Option<Verification>,
+    /// The model that served the turn's first provider request; `None` when no request was sent.
+    pub model: Option<String>,
 }
 
 /// A failure note points at a result; it does not copy it.
@@ -1081,6 +1083,9 @@ fn experience_metadata(
                 report
             }
         };
+    }
+    if let Some(model) = &growth.model {
+        metadata[vikram_evolution::routing::META_MODEL] = serde_json::json!(model);
     }
     let mut texts = Vec::with_capacity(corrections.len() + 1);
     texts.push(request.to_owned());
