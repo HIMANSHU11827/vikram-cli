@@ -23,7 +23,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   transparent `wlr-layer-shell` surface at 60 fps, with 158 tests that need no compositor. Two
   modes: `cursor` follows the pointer, `docked` pins to an output corner. The sphere can be dragged
   and the pinned position persists to `$VIKRAM_HOME/companion/pin.json`; a double click re-docks it.
-  The presence auto-hides after 1.5 s idle and returns on the next event, bounces on a successful
+  The presence auto-hides after 1.5 s idle when `--auto-hide` is passed (off by default: an idle sphere stays put) and returns on the next event, bounces on a successful
   tool and dims for 120 ms on a failed or cancelled turn. The `.wl_region` input region is the
   sphere's rect alone, so a click anywhere else falls through to the window underneath.
 - **Settings hub in the TUI.** `/settings` is now one list of every feature that can be turned on,

@@ -94,6 +94,9 @@ pub struct Spec {
     pub size: Option<u32>,
     /// Forget the saved pin: delete the file and dock bottom-right.
     pub reset_pin: bool,
+    /// Fade the sphere away when nothing has happened for [`presence::IDLE_AFTER`]. Off by
+    /// default: a sphere the user asked for stays where they put it.
+    pub auto_hide: bool,
 }
 
 /// What actually happened, for the caller to report.
@@ -268,7 +271,11 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
         next_frame: now + FRAME_INTERVAL,
         spring: Spring::new(Point::default()),
         side_memory: SideMemory::default(),
-        presence: Presence::new(now, spec.entrance, spec.mode),
+        presence: {
+            let mut presence = Presence::new(now, spec.entrance, spec.mode);
+            presence.set_auto_hide(spec.auto_hide);
+            presence
+        },
         cleared: false,
         last_mood: Mood::Neutral,
         tracker,

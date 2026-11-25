@@ -95,14 +95,16 @@ impl Tool for CrossCheck {
             });
         }
 
-        // The fallback wrapper would answer under a third model when one side fails, which is
-        // exactly what a cross-check must not do silently.
+        // The fallback wrappers would answer under a third provider when one side fails,
+        // which is exactly what a cross-check must not do silently.
         let mut primary_config = config.clone();
         primary_config.model = primary_model.clone();
         primary_config.fallback_model = String::new();
+        primary_config.fallback_endpoints.clear();
         let mut other_config = config;
         other_config.model = other_model.to_owned();
         other_config.fallback_model = String::new();
+        other_config.fallback_endpoints.clear();
 
         let primary = match crate::provider::for_config(&primary_config) {
             Ok(Some(provider)) => provider,

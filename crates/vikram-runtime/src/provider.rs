@@ -6,6 +6,7 @@
 
 use futures_util::Stream;
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -69,28 +70,77 @@ pub trait Provider: Send + Sync {
     /// window would corrupt the context metric.
     fn context_window(&self) -> Option<u64>;
     fn stream(&self, request: CompletionRequest) -> ProviderStream;
+    /// Downcasting hook for wrappers ([`EndpointChainProvider`] and tests). Providers that do
+    /// not need it keep the default `None`.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
 }
 
 /// Build the provider `config.provider` names. An unknown kind is an error, not a silent
 /// default: a typo in `provider` must fail at startup rather than bill the wrong endpoint.
 /// When `config.fallback_model` is set, the result wraps the primary in a [`FallbackProvider`]
 /// that retries the same request against that model before any output has been produced.
+/// `config.fallback_endpoints` then wraps everything built so far in an
+/// [`EndpointChainProvider`]: each configured endpoint is tried, in order, only when the one
+/// before it fails *transiently* before producing any output — a refusal (`ProviderRejected`)
+/// or a half-written answer ends the turn instead of being replayed elsewhere.
 pub fn for_config(config: &crate::config::Config) -> crate::Result<Option<Arc<dyn Provider>>> {
     let Some(primary) = build(config)? else {
         return Ok(None);
     };
+    let mut providers = vec![with_model_fallback(primary, config)?];
+    for endpoint in &config.fallback_endpoints {
+        if let Some(provider) = build(&endpoint_config(config, endpoint))? {
+            providers.push(provider);
+        }
+    }
+    if providers.len() == 1 {
+        return Ok(providers.pop());
+    }
+    Ok(Some(Arc::new(EndpointChainProvider::new(providers))))
+}
+
+/// The primary plus its same-endpoint `fallback_model`, when one is configured.
+fn with_model_fallback(
+    primary: Arc<dyn Provider>,
+    config: &crate::config::Config,
+) -> crate::Result<Arc<dyn Provider>> {
     let fallback_model = config.fallback_model.trim();
     if fallback_model.is_empty() {
-        return Ok(Some(primary));
+        return Ok(primary);
     }
     let mut fallback_config = config.clone();
     fallback_config.model = fallback_model.to_owned();
     match build(&fallback_config)? {
-        Some(fallback) => Ok(Some(Arc::new(FallbackProvider::new(primary, fallback)))),
+        Some(fallback) => Ok(Arc::new(FallbackProvider::new(primary, fallback))),
         // Same endpoint, key and kind as the primary, so a non-empty fallback model builds;
         // if it somehow did not, the primary still answers rather than failing the boot.
-        None => Ok(Some(primary)),
+        None => Ok(primary),
     }
+}
+
+/// A [`Config`] view of one `fallback_endpoints` entry: empty fields inherit the primary's,
+/// so "same gateway, different key" is a one-field entry.
+fn endpoint_config(
+    config: &crate::config::Config,
+    endpoint: &crate::config::FallbackEndpoint,
+) -> crate::config::Config {
+    let mut merged = config.clone();
+    if !endpoint.provider.trim().is_empty() {
+        merged.provider = endpoint.provider.clone();
+    }
+    if !endpoint.base_url.trim().is_empty() {
+        merged.base_url = endpoint.base_url.clone();
+    }
+    merged.model = endpoint.model.clone();
+    if !endpoint.api_key_env.trim().is_empty() {
+        merged.api_key_env = endpoint.api_key_env.clone();
+    }
+    if endpoint.context_window.is_some() {
+        merged.context_window = endpoint.context_window;
+    }
+    merged
 }
 
 fn build(config: &crate::config::Config) -> crate::Result<Option<Arc<dyn Provider>>> {
@@ -159,7 +209,11 @@ impl Stream for FallbackStream {
         loop {
             match self.current.as_mut().poll_next(cx) {
                 Poll::Ready(Some(Ok(event))) => {
-                    self.started = true;
+                    // A `Retrying` notice is the endpoint asking for time, not output: the
+                    // request is still replayable, so it must not close the fallback window.
+                    if !matches!(event, ProviderEvent::Retrying { .. }) {
+                        self.started = true;
+                    }
                     return Poll::Ready(Some(Ok(event)));
                 }
                 Poll::Ready(Some(Err(err))) => {
@@ -167,6 +221,103 @@ impl Stream for FallbackStream {
                         return Poll::Ready(Some(Err(err)));
                     }
                     let Some((provider, request)) = self.pending.take() else {
+                        return Poll::Ready(Some(Err(err)));
+                    };
+                    self.current = provider.stream(request);
+                }
+                other => return other,
+            }
+        }
+    }
+}
+
+/// Ordered failover across *endpoints*: the providers `config.fallback_endpoints` names,
+/// behind the primary. Stricter than [`FallbackProvider`] in what may trigger the move —
+/// only a [`VikramError::ProviderTransient`] before any output does. A `ProviderRejected`
+/// (bad request, refused credentials, spent quota) is the endpoint's final word and is not
+/// replayed against a different account; nor is an error once output has started, for the
+/// same reason the model fallback refuses: a half-written answer cannot be continued under
+/// another endpoint without corrupting the transcript.
+pub struct EndpointChainProvider {
+    providers: Vec<Arc<dyn Provider>>,
+}
+
+impl EndpointChainProvider {
+    pub fn new(providers: Vec<Arc<dyn Provider>>) -> Self {
+        debug_assert!(!providers.is_empty());
+        Self { providers }
+    }
+
+    /// How many endpoints the chain can try, primary first.
+    pub fn len(&self) -> usize {
+        self.providers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.providers.is_empty()
+    }
+}
+
+impl Provider for EndpointChainProvider {
+    fn name(&self) -> &str {
+        self.providers[0].name()
+    }
+
+    fn model(&self) -> &str {
+        self.providers[0].model()
+    }
+
+    fn context_window(&self) -> Option<u64> {
+        self.providers[0].context_window()
+    }
+
+    fn stream(&self, request: CompletionRequest) -> ProviderStream {
+        let mut pending = VecDeque::new();
+        for provider in self.providers.iter().skip(1) {
+            // Each endpoint answers with the model it was configured for — the request's own
+            // model name belongs to the primary.
+            let mut endpoint_request = request.clone();
+            endpoint_request.model = provider.model().to_owned();
+            pending.push_back((Arc::clone(provider), endpoint_request));
+        }
+        Box::pin(EndpointChainStream {
+            current: self.providers[0].stream(request),
+            pending,
+            started: false,
+        })
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+}
+
+struct EndpointChainStream {
+    current: ProviderStream,
+    /// Held until needed: `Provider::stream` spawns the request eagerly, so building the
+    /// fallbacks up front would send every endpoint the same prompt.
+    pending: VecDeque<(Arc<dyn Provider>, CompletionRequest)>,
+    started: bool,
+}
+
+impl Stream for EndpointChainStream {
+    type Item = std::result::Result<ProviderEvent, VikramError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        loop {
+            match self.current.as_mut().poll_next(cx) {
+                Poll::Ready(Some(Ok(event))) => {
+                    if !matches!(event, ProviderEvent::Retrying { .. }) {
+                        self.started = true;
+                    }
+                    return Poll::Ready(Some(Ok(event)));
+                }
+                Poll::Ready(Some(Err(err))) => {
+                    let transient = matches!(err, VikramError::ProviderTransient(_));
+                    let Some((provider, request)) = (!self.started && transient)
+                        .then(|| self.pending.pop_front())
+                        .flatten()
+                    else {
                         return Poll::Ready(Some(Err(err)));
                     };
                     self.current = provider.stream(request);
@@ -225,6 +376,10 @@ mod tests {
         VikramError::ProviderRejected("endpoint said no".into())
     }
 
+    fn transient() -> VikramError {
+        VikramError::ProviderTransient("endpoint is down".into())
+    }
+
     #[tokio::test]
     async fn fallback_takes_over_when_the_primary_fails_before_output() {
         let primary = Arc::new(MockProvider::new("primary-model", vec![Err(boom())]));
@@ -273,6 +428,180 @@ mod tests {
             fallback.seen_model.lock().unwrap().is_empty(),
             "a half-written answer must not be replayed under another model"
         );
+    }
+
+    #[tokio::test]
+    async fn endpoint_chain_falls_back_in_order_on_transient_failures() {
+        let first = Arc::new(MockProvider::new("first-model", vec![Err(transient())]));
+        let second = Arc::new(MockProvider::new("second-model", vec![Err(transient())]));
+        let third = Arc::new(MockProvider::new(
+            "third-model",
+            vec![
+                Ok(ProviderEvent::TextDelta("hi".into())),
+                Ok(ProviderEvent::Finished {
+                    input_tokens: None,
+                    output_tokens: None,
+                }),
+            ],
+        ));
+        let chain = EndpointChainProvider::new(vec![first.clone(), second.clone(), third.clone()]);
+        let events: Vec<ProviderEvent> = chain
+            .stream(request())
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(chain.model(), "first-model");
+        assert_eq!(
+            third.seen_model.lock().unwrap().as_slice(),
+            &["third-model".to_owned()],
+            "the last endpoint answers with its own configured model"
+        );
+        assert_eq!(second.seen_model.lock().unwrap().len(), 1);
+        assert_eq!(first.seen_model.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn endpoint_chain_does_not_fall_back_on_a_rejection() {
+        let first = Arc::new(MockProvider::new("first-model", vec![Err(boom())]));
+        let second = Arc::new(MockProvider::new(
+            "second-model",
+            vec![Ok(ProviderEvent::Finished {
+                input_tokens: None,
+                output_tokens: None,
+            })],
+        ));
+        let chain = EndpointChainProvider::new(vec![first, second.clone()]);
+        let mut stream = chain.stream(request());
+        assert!(matches!(stream.next().await, Some(Err(_))));
+        assert!(
+            second.seen_model.lock().unwrap().is_empty(),
+            "a refusal is the endpoint's final word; it is not replayed elsewhere"
+        );
+    }
+
+    #[tokio::test]
+    async fn endpoint_chain_does_not_fall_back_once_output_started() {
+        let first = Arc::new(MockProvider::new(
+            "first-model",
+            vec![
+                Ok(ProviderEvent::TextDelta("partial".into())),
+                Err(transient()),
+            ],
+        ));
+        let second = Arc::new(MockProvider::new("second-model", vec![]));
+        let chain = EndpointChainProvider::new(vec![first, second.clone()]);
+        let mut stream = chain.stream(request());
+        assert!(matches!(
+            stream.next().await,
+            Some(Ok(ProviderEvent::TextDelta(_)))
+        ));
+        assert!(matches!(stream.next().await, Some(Err(_))));
+        assert!(second.seen_model.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_retrying_notice_does_not_close_the_fallback_window() {
+        let first = Arc::new(MockProvider::new(
+            "first-model",
+            vec![
+                Ok(ProviderEvent::Retrying {
+                    attempt: 1,
+                    of: 3,
+                    wait_ms: 500,
+                    status: 503,
+                }),
+                Err(transient()),
+            ],
+        ));
+        let second = Arc::new(MockProvider::new(
+            "second-model",
+            vec![Ok(ProviderEvent::Finished {
+                input_tokens: None,
+                output_tokens: None,
+            })],
+        ));
+        let chain = EndpointChainProvider::new(vec![first, second.clone()]);
+        let mut stream = chain.stream(request());
+        assert!(matches!(
+            stream.next().await,
+            Some(Ok(ProviderEvent::Retrying { .. }))
+        ));
+        assert!(matches!(
+            stream.next().await,
+            Some(Ok(ProviderEvent::Finished { .. }))
+        ));
+        assert_eq!(second.seen_model.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn endpoint_config_inherits_the_primary_and_overrides_what_is_set() {
+        let config = crate::config::Config {
+            provider: "anthropic".into(),
+            base_url: "https://primary.example.com".into(),
+            model: "primary-model".into(),
+            api_key_env: "PRIMARY_KEY".into(),
+            context_window: Some(100_000),
+            ..Default::default()
+        };
+        let endpoint = crate::config::FallbackEndpoint {
+            model: "backup-model".into(),
+            api_key_env: "BACKUP_KEY".into(),
+            ..Default::default()
+        };
+        let merged = endpoint_config(&config, &endpoint);
+        assert_eq!(merged.provider, "anthropic");
+        assert_eq!(merged.base_url, "https://primary.example.com");
+        assert_eq!(merged.model, "backup-model");
+        assert_eq!(merged.api_key_env, "BACKUP_KEY");
+        assert_eq!(merged.context_window, Some(100_000));
+
+        let explicit = crate::config::FallbackEndpoint {
+            provider: "openai".into(),
+            base_url: "https://relay.example.com".into(),
+            model: "relay-model".into(),
+            context_window: Some(32_000),
+            ..Default::default()
+        };
+        let merged = endpoint_config(&config, &explicit);
+        assert_eq!(merged.provider, "openai");
+        assert_eq!(merged.base_url, "https://relay.example.com");
+        assert_eq!(merged.model, "relay-model");
+        assert_eq!(merged.api_key_env, "PRIMARY_KEY");
+        assert_eq!(merged.context_window, Some(32_000));
+    }
+
+    #[test]
+    fn for_config_skips_fallback_endpoints_without_a_model_or_key() {
+        unsafe { std::env::set_var("VIKRAM_PROVIDER_TEST_KEY", "test-key") };
+        let config = crate::config::Config {
+            model: "primary-model".into(),
+            api_key_env: "VIKRAM_PROVIDER_TEST_KEY".into(),
+            base_url: "http://127.0.0.1:9".into(),
+            fallback_endpoints: vec![
+                // No model: skipped rather than guessed at.
+                crate::config::FallbackEndpoint::default(),
+                // Inherits the primary's key variable, which resolves: this entry is usable
+                // and makes the result a two-endpoint chain.
+                crate::config::FallbackEndpoint {
+                    model: "backup-model".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let provider = for_config(&config)
+            .unwrap()
+            .expect("a configured model builds");
+        assert_eq!(provider.model(), "primary-model");
+        let chain = provider
+            .as_any()
+            .and_then(|any| any.downcast_ref::<EndpointChainProvider>())
+            .expect("a usable fallback endpoint makes the result a chain");
+        assert_eq!(chain.len(), 2);
+        unsafe { std::env::remove_var("VIKRAM_PROVIDER_TEST_KEY") };
     }
 
     #[test]

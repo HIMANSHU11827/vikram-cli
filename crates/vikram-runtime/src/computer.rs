@@ -608,6 +608,7 @@ struct RgbFrame {
 /// sensor, not a UI element classifier: its boxes are approximate and use a 0–1000 scale, and it
 /// names photographic objects that a flat interface does not contain.
 pub fn look(workspace_root: &Path) -> Result<String, String> {
+    cactus_gate()?;
     require_tool("grim")?;
     let path = temp_look_path(workspace_root);
     if let Some(parent) = path.parent() {
@@ -630,6 +631,7 @@ pub fn look(workspace_root: &Path) -> Result<String, String> {
 /// scaled, and invented objects are possible. Treat the record as evidence to check, not as a
 /// widget tree.
 pub fn look_at(path: &Path) -> Result<String, String> {
+    cactus_gate()?;
     let bytes = std::fs::read(path)
         .map_err(|error| format!("cannot read image {}: {error}", path.display()))?;
     let frame = parse_ppm(&bytes)?;
@@ -749,6 +751,41 @@ fn ppm_field(token: &[u8], field: &str) -> Result<u32, String> {
         .ok()
         .and_then(|text| text.parse::<u32>().ok())
         .ok_or_else(|| format!("invalid PPM {field}: {:?}", String::from_utf8_lossy(token)))
+}
+
+/// The master switch every Cactus model shares, read from the voice config
+/// (`$VIKRAM_HOME/voice.json`, else `~/.vikram/voice.json` — the same path `vikram voice config`
+/// writes). A missing file or key is off, so a fresh install downloads and loads no Cactus model.
+fn cactus_enabled() -> bool {
+    cactus_enabled_in(&crate::config::vikram_home().join("voice.json"))
+}
+
+/// The read itself, with its path passed in so a test never depends on the operator's home.
+fn cactus_enabled_in(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|document| {
+            document
+                .get("cactus_enabled")
+                .and_then(serde_json::Value::as_bool)
+        })
+        .unwrap_or(false)
+}
+
+/// Refuse `computer.look` before it resolves an archive while the switch is off. Said as itself,
+/// never as a download hint: downloading a model the operator did not allow is not the fix.
+fn cactus_gate() -> Result<(), String> {
+    if cactus_enabled() {
+        return Ok(());
+    }
+    Err(
+        "computer.look needs the Cactus Mirage vision model, but the cactus models are switched \
+         off; run `vikram voice config set cactus_enabled true` to use them"
+            .to_owned(),
+    )
 }
 
 /// The Mirage weights to load, resolved like the voice engine resolves Whisper's.
@@ -2673,6 +2710,37 @@ mod tests {
         let found = mirage_weights_in(&[dir.path().to_path_buf()], None).expect("ready");
 
         assert_eq!(found, path);
+    }
+
+    #[test]
+    fn look_refuses_before_capturing_when_the_cactus_switch_is_off() {
+        let _guard = crate::config::lock_security_env();
+        let home = tempfile::tempdir().expect("home");
+        let previous = std::env::var_os("VIKRAM_HOME");
+        // SAFETY: the security env lock serialises every test that touches VIKRAM_HOME.
+        unsafe { std::env::set_var("VIKRAM_HOME", home.path()) };
+
+        // No voice.json at all is the fresh-install default: off.
+        let err = look(&home.path().join("workspace")).expect_err("the switch is off");
+        assert!(err.contains("cactus_enabled"), "{err}");
+        assert!(
+            err.contains("vikram voice config set cactus_enabled true"),
+            "{err}"
+        );
+
+        // An explicit false is off as well, and `look_at` refuses before reading the image.
+        std::fs::write(
+            home.path().join("voice.json"),
+            r#"{"cactus_enabled": false}"#,
+        )
+        .unwrap();
+        let err = look_at(&home.path().join("missing.ppm")).expect_err("still off");
+        assert!(err.contains("cactus_enabled"), "{err}");
+
+        match previous {
+            Some(value) => unsafe { std::env::set_var("VIKRAM_HOME", value) },
+            None => unsafe { std::env::remove_var("VIKRAM_HOME") },
+        }
     }
 
     #[test]

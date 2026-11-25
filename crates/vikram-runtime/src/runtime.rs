@@ -712,6 +712,21 @@ pub(crate) struct RuntimeInner {
     /// Monotonic sequence for `RuntimeEvent::Activity`; ids derive from it so a consumer can order
     /// the stream without relying on arrival order.
     pub activity_seq: AtomicU64,
+    /// The endpoint's `/models` listing as last fetched, shared by every session because it
+    /// describes the server rather than the conversation. Model routing validates a learned
+    /// model against it; the entry expires so a model the endpoint adds later is not locked out
+    /// for the life of the process, and a failed listing is remembered briefly so an endpoint
+    /// that cannot answer is not re-asked every turn.
+    pub served_models: Mutex<Option<ServedModels>>,
+}
+
+/// One cached answer to "what does this endpoint serve". `models: None` records a listing that
+/// could not be read, which routing treats as unverifiable rather than as an empty list.
+#[derive(Debug)]
+pub(crate) struct ServedModels {
+    pub base_url: String,
+    pub models: Option<Vec<String>>,
+    pub fetched: std::time::Instant,
 }
 
 impl RuntimeInner {
@@ -3342,6 +3357,7 @@ impl Runtime {
             boot_resumed: Mutex::new(HashSet::new()),
             self_check_ticks: AtomicU64::new(0),
             activity_seq: AtomicU64::new(0),
+            served_models: Mutex::new(None),
         });
 
         if let Some(reason) = evolution_fallback {

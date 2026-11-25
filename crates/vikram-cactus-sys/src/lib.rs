@@ -73,7 +73,11 @@ type FnEmbed = unsafe extern "C" fn(*const c_char, *const f32, i32, *mut f32, i3
 /// Every field is the exact prototype exported by the engine; the safe wrapper
 /// in `vikram-cactus` is responsible for pointer and buffer discipline.
 pub struct Engine {
-    _library: libloading::Library,
+    /// Kept only so the symbols above stay resolvable. It is deliberately never
+    /// unloaded: libcactus runs worker threads of its own, and closing the shared
+    /// object under them segfaults the process at exit (observed as SIGSEGV after
+    /// a passing test). One mapping for the life of the process costs a few KB.
+    _library: Option<libloading::Library>,
     /// `int cactus_load(const unsigned char *cact, unsigned long long n)`
     pub load: FnLoad,
     /// `int cactus_models(void)`
@@ -100,6 +104,16 @@ pub struct Engine {
     pub describe: FnDescribe,
     /// `int cactus_embed(const char *input, const float *pcm, int samples, float *out, int cap)`
     pub embed: FnEmbed,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // `dlclose` under libcactus's own threads crashes the process, and the API has
+        // no shutdown call, so the mapping outlives every handle on purpose.
+        if let Some(library) = self._library.take() {
+            std::mem::forget(library);
+        }
+    }
 }
 
 impl Engine {
@@ -158,7 +172,7 @@ impl Engine {
             stream_stop: symbol!("cactus_stream_transcribe_stop", FnStreamStop),
             describe: symbol!("cactus_describe", FnDescribe),
             embed: symbol!("cactus_embed", FnEmbed),
-            _library: library,
+            _library: Some(library),
         })
     }
 
@@ -212,6 +226,51 @@ impl Engine {
         unsafe { (self.init)(system.as_ptr(), tools.as_ptr(), std::ptr::null()) }
     }
 
+    /// `int cactus_complete(const char *input, const float *pcm, int samples, int max_new_tokens, char *out, int cap)`
+    /// — one completion turn. `pcm` is optional audio context and `max_new_tokens` caps how far
+    /// the engine may decode.
+    ///
+    /// The returned `int` is a **token count**, and `out` holds a NUL-terminated document. A
+    /// negative value is a failure whose reason [`Engine::last_error_text`] reports; a message
+    /// shaped like `"output buffer is too small: N bytes needed"` is a request for more room
+    /// rather than a fault.
+    ///
+    /// Returns [`ERR_INVALID_ARGUMENT`] without calling the engine for a NUL in `input` or a
+    /// length wider than `int`.
+    pub fn complete_into(
+        &self,
+        input: &str,
+        pcm: Option<&[f32]>,
+        max_new_tokens: i32,
+        out: &mut [u8],
+    ) -> i32 {
+        let Some(capacity) = int_len(out.len()) else {
+            return ERR_INVALID_ARGUMENT;
+        };
+        let Ok(input) = CString::new(input) else {
+            return ERR_INVALID_ARGUMENT;
+        };
+        let (pcm, samples) = match pcm {
+            Some(pcm) => {
+                let Some(samples) = int_len(pcm.len()) else {
+                    return ERR_INVALID_ARGUMENT;
+                };
+                (pcm.as_ptr(), samples)
+            }
+            None => (std::ptr::null(), 0),
+        };
+        unsafe {
+            (self.complete)(
+                input.as_ptr(),
+                pcm,
+                samples,
+                max_new_tokens,
+                out.as_mut_ptr().cast::<c_char>(),
+                capacity,
+            )
+        }
+    }
+
     /// `void cactus_reset(void)` — drop the conversation's history, keeping the model loaded.
     pub fn reset_conversation(&self) {
         unsafe { (self.reset)() };
@@ -223,6 +282,22 @@ impl Engine {
     /// Returns [`ERR_INVALID_ARGUMENT`] without calling the engine for a NUL in `language` or a
     /// count wider than `int`.
     pub fn transcribe_into(&self, pcm: &[f32], language: Option<&str>, out: &mut [u8]) -> i32 {
+        self.transcribe_with_into(pcm, language, None, false, out)
+    }
+
+    /// `int cactus_transcribe(...)` with keyword biasing.
+    ///
+    /// `keywords` is the engine's own wire format: the words or phrases separated by newlines
+    /// (`"Vikram\nKubernetes"`), not a JSON array. The engine biases its beam search towards
+    /// them, which is what rescues proper nouns an acoustic model has never heard.
+    pub fn transcribe_with_into(
+        &self,
+        pcm: &[f32],
+        language: Option<&str>,
+        keywords: Option<&str>,
+        word_timestamps: bool,
+        out: &mut [u8],
+    ) -> i32 {
         let Some(samples) = int_len(pcm.len()) else {
             return ERR_INVALID_ARGUMENT;
         };
@@ -232,6 +307,9 @@ impl Engine {
         let Ok(language) = optional_c_string(language) else {
             return ERR_INVALID_ARGUMENT;
         };
+        let Ok(keywords) = optional_c_string(keywords) else {
+            return ERR_INVALID_ARGUMENT;
+        };
         unsafe {
             (self.transcribe)(
                 pcm.as_ptr(),
@@ -239,8 +317,10 @@ impl Engine {
                 language
                     .as_ref()
                     .map_or(std::ptr::null(), |value| value.as_ptr()),
-                std::ptr::null(),
-                0,
+                keywords
+                    .as_ref()
+                    .map_or(std::ptr::null(), |value| value.as_ptr()),
+                i32::from(word_timestamps),
                 out.as_mut_ptr().cast::<c_char>(),
                 capacity,
             )

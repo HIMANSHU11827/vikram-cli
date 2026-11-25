@@ -208,14 +208,15 @@ impl SttProvider {
     }
 }
 
-/// Which local ASR engine transcribes. Cactus (Whistle) is the default local engine; `wavo` is
-/// the pure-Rust alternative that runs Whisper/Moonshine/Parakeet GGUF models on the GPU. Only one
-/// of the two is ever resident: selecting the other releases the first.
+/// Which local ASR engine transcribes. `wavo` is the default for a fresh install because it needs
+/// no separate engine library or archive; `cactus` (Whistle) is a fully first-class choice once
+/// [`VoiceConfig::cactus_enabled`] is on. Only one of the two is ever resident: selecting the
+/// other releases the first.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AsrEngineChoice {
-    #[default]
     Cactus,
+    #[default]
     Wavo,
 }
 
@@ -271,13 +272,18 @@ pub struct VoiceConfig {
     /// nothing, calls no cloud provider, and hands the refusal back instead of audio. Set it
     /// with `vikram voice config set tts_enabled on|off`.
     pub tts_enabled: bool,
+    /// The single switch that lets any Cactus model run at all: Whistle (speech), Mirage (vision)
+    /// and Needle 3 (routing). Off by default, so a fresh install uses no Cactus model and
+    /// downloads nothing. Turning it on is `vikram voice config set cactus_enabled true`.
+    pub cactus_enabled: bool,
     pub capture_helper: String,
     pub capture_fallback: String,
     pub asr_model: PathBuf,
-    /// Which local engine transcribes: `cactus` (the default — Whistle) or `wavo` (the pure-Rust
-    /// engine that runs Whisper/Moonshine/Parakeet GGUF models on the GPU). Exactly one engine is
-    /// resident at a time: selecting the other releases the first, and nothing loads until the
-    /// first utterance. Set it with `vikram voice config set asr_engine wavo`.
+    /// Which local engine transcribes: `wavo` (the default — the pure-Rust engine that runs
+    /// Whisper/Moonshine/Parakeet GGUF models on the GPU) or `cactus` (Whistle, usable once
+    /// `cactus_enabled` is on). Exactly one engine is resident at a time: selecting the other
+    /// releases the first, and nothing loads until the first utterance. Set it with
+    /// `vikram voice config set asr_engine cactus|wavo`.
     pub asr_engine: AsrEngineChoice,
     /// The quantization a hub download asks for: `q8_0` (the default), `q4_k_m`, `q5_k_m`,
     /// `q6_k` or `f16`. It only applies to a model named by hub, never to an explicit
@@ -290,6 +296,11 @@ pub struct VoiceConfig {
     pub models_dir: Option<PathBuf>,
     /// None lets wavo auto-detect the spoken language.
     pub asr_language: Option<String>,
+    /// Words and phrases the beam search should lean towards, separated by newlines (a comma
+    /// also works). This is what rescues proper nouns: measured here, Whistle hears the name
+    /// "Vikram" as "Thecrem" until it is listed, and hears it correctly once it is. Only the
+    /// Cactus engine consumes this; wavo ignores it.
+    pub asr_keywords: String,
     pub asr_timeout_secs: u64,
     /// Which engine transcribes: `local` (the default — the built-in wavo model, no key, no
     /// network), `webspeech` (free and keyless: the browser's Chrome speech engine, with the
@@ -370,14 +381,21 @@ impl Default for VoiceConfig {
             enabled: false,
             stt_enabled: true,
             tts_enabled: true,
+            cactus_enabled: false,
             capture_helper: "parecord".into(),
             capture_fallback: "arecord".into(),
             asr_model: PathBuf::new(),
-            asr_engine: AsrEngineChoice::Cactus,
+            // A fresh install may not load a Cactus model, so it must not be configured to use
+            // one either: a config that ships broken is worse than a config that ships working.
+            // `cactus` stays a first-class value once `cactus_enabled` is on.
+            asr_engine: AsrEngineChoice::Wavo,
             asr_quant: "q8_0".into(),
             asr_backend: "vulkan".into(),
             models_dir: None,
             asr_language: None,
+            // The assistant's own name is the one proper noun it is guaranteed to hear and the
+            // one an acoustic model is least likely to know.
+            asr_keywords: "Vikram".into(),
             asr_timeout_secs: 120,
             stt_provider: "local".into(),
             stt_base_url: String::new(),
@@ -706,22 +724,34 @@ mod tests {
     }
 
     #[test]
-    fn cactus_is_the_default_local_engine_and_wavo_is_the_alternative() {
+    fn a_fresh_install_uses_no_cactus_model_and_the_wavo_engine() {
         let config = VoiceConfig::default();
-        assert_eq!(config.asr_engine, AsrEngineChoice::Cactus);
+        assert!(
+            !config.cactus_enabled,
+            "the cactus switch is off out of the box"
+        );
+        assert_eq!(
+            config.asr_engine,
+            AsrEngineChoice::Wavo,
+            "an install that may not load cactus must not be configured to use it"
+        );
         assert_eq!(
             serde_json::to_value(&config).unwrap()["asr_engine"],
-            serde_json::json!("cactus")
+            serde_json::json!("wavo")
         );
         assert_eq!(AsrEngineChoice::Wavo.to_string(), "wavo");
         assert_eq!(
             AsrEngineChoice::parse("  WAVO "),
             Some(AsrEngineChoice::Wavo)
         );
+        assert_eq!(
+            AsrEngineChoice::parse("Cactus"),
+            Some(AsrEngineChoice::Cactus)
+        );
         assert_eq!(AsrEngineChoice::parse("whistle"), None);
         assert!(
             AsrEngineChoice::Cactus.unavailable().is_none(),
-            "cactus is wired, so it is never refused by the choice alone"
+            "cactus stays first-class once the switch is on"
         );
         assert!(AsrEngineChoice::Wavo.unavailable().is_none());
     }
@@ -744,9 +774,28 @@ mod tests {
         let older: VoiceConfig = serde_json::from_str(r#"{"enabled": true}"#).unwrap();
         assert_eq!(
             older.asr_engine,
-            AsrEngineChoice::Cactus,
-            "a voice.json written before the switch keeps the default engine"
+            AsrEngineChoice::Wavo,
+            "an older voice.json falls back to the engine a fresh install can run"
         );
+        assert!(
+            !older.cactus_enabled,
+            "and it does not switch the cactus models on behind the operator's back"
+        );
+    }
+
+    #[test]
+    fn the_cactus_switch_and_engine_round_trip_through_the_config_file() {
+        let config = VoiceConfig {
+            cactus_enabled: true,
+            asr_engine: AsrEngineChoice::Cactus,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains("\"cactus_enabled\":true"), "{json}");
+        assert!(json.contains("\"asr_engine\":\"cactus\""), "{json}");
+        let parsed: VoiceConfig = serde_json::from_str(&json).unwrap();
+        assert!(parsed.cactus_enabled);
+        assert_eq!(parsed.asr_engine, AsrEngineChoice::Cactus);
     }
 
     #[test]

@@ -369,7 +369,7 @@ fn handle_input(app: &mut App, key: KeyEvent) -> bool {
             if app.send_mode == crate::app::SendMode::Steer {
                 steer(app);
             } else {
-                submit(app, true);
+                submit(app);
             }
             true
         }
@@ -1013,7 +1013,7 @@ fn steer(app: &mut App) {
     });
 }
 
-fn submit(app: &mut App, queue: bool) {
+fn submit(app: &mut App) {
     let Some(session) = app.display_session_mut() else {
         return;
     };
@@ -1064,7 +1064,10 @@ fn submit(app: &mut App, queue: bool) {
     // Resolve @file references: read file content and append as context.
     let resolved = resolve_references(&trimmed, session.cwd.clone());
 
-    if queue || busy {
+    // An idle session is a submit: the host marks the turn working the moment Enter lands,
+    // so the clock and spinner start with the keystroke rather than the first token. A busy
+    // one queues behind the running turn, which `Queue` says honestly.
+    if busy {
         app.commands.push(UiCommand::Queue {
             session: id,
             text: resolved,
@@ -1532,83 +1535,112 @@ fn handle_overlay(app: &mut App, key: KeyEvent) -> bool {
                         });
                         return true;
                     }
-                    if let Some(session) = session_id {
-                        let owner = action.owner_panel();
-                        let command = match action {
-                            PromptAction::SetModel => UiCommand::SlashCommand {
+                    let owner = action.owner_panel();
+                    // Most prompts name the session on screen; the rest — a URL, a bot, a
+                    // memory key — commit whether or not one is open. Only the first group
+                    // can come back `None`, and then the draft stays: closing on the text
+                    // would lose it without a word.
+                    let command = match action.clone() {
+                        PromptAction::SetModel => {
+                            session_id.map(|session| UiCommand::SlashCommand {
                                 session,
                                 command: "model".to_owned(),
                                 args: text,
-                            },
-                            PromptAction::SetEndpoint => UiCommand::SetEndpoint { base_url: text },
-                            PromptAction::AddAllowRule => UiCommand::AllowRule {
+                            })
+                        }
+                        PromptAction::SetEndpoint => {
+                            Some(UiCommand::SetEndpoint { base_url: text })
+                        }
+                        PromptAction::AddAllowRule => {
+                            session_id.map(|session| UiCommand::AllowRule {
                                 session,
                                 rule: text,
-                            },
-                            PromptAction::CreateSkill => UiCommand::CreateSkill { session, text },
-                            PromptAction::ImportSkill => UiCommand::ImportSkill {
+                            })
+                        }
+                        PromptAction::CreateSkill => {
+                            session_id.map(|session| UiCommand::CreateSkill { session, text })
+                        }
+                        PromptAction::ImportSkill => {
+                            session_id.map(|session| UiCommand::ImportSkill {
                                 session,
                                 path: text,
-                            },
-                            PromptAction::CreateHiveRoster => {
-                                UiCommand::CreateHiveRoster { name: text }
+                            })
+                        }
+                        PromptAction::CreateHiveRoster => {
+                            Some(UiCommand::CreateHiveRoster { name: text })
+                        }
+                        PromptAction::EditPending { session: s, target } => {
+                            Some(UiCommand::EditPending {
+                                session: s,
+                                target,
+                                text,
+                            })
+                        }
+                        PromptAction::CreateBot => {
+                            let mut parts = text.splitn(3, ':');
+                            let name = parts.next().unwrap_or("").trim().to_owned();
+                            let role = parts.next().unwrap_or("").trim().to_owned();
+                            let description = parts.next().unwrap_or("").trim().to_owned();
+                            Some(UiCommand::CreateBot {
+                                name,
+                                // No invented tag. This used to write `assistant` into every
+                                // profile, so a bot announced a role nobody gave it — the tag
+                                // is the operator's word or nothing at all.
+                                role,
+                                description,
+                            })
+                        }
+                        PromptAction::SetBotTag { bot } => Some(UiCommand::SetBotRole {
+                            bot,
+                            role: text.trim().to_owned(),
+                        }),
+                        PromptAction::SetBotSoul { bot } => Some(UiCommand::SetBotSoul {
+                            bot,
+                            soul: text.trim().to_owned(),
+                        }),
+                        PromptAction::RenameBot { bot } => Some(UiCommand::RenameBot {
+                            bot,
+                            name: text.trim().to_owned(),
+                        }),
+                        PromptAction::RenameSkill { skill } => Some(UiCommand::RenameSkill {
+                            skill,
+                            new_name: text.trim().to_owned(),
+                        }),
+                        PromptAction::InstallPlugin => Some(UiCommand::InstallPlugin {
+                            path: text.trim().to_owned(),
+                        }),
+                        PromptAction::SaveMemory => {
+                            let (key, value) = text
+                                .split_once(':')
+                                .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+                                .unwrap_or_else(|| (text.trim().to_owned(), String::new()));
+                            Some(UiCommand::SaveMemory { key, value })
+                        }
+                    };
+                    match command {
+                        Some(command) => {
+                            app.commands.push(command);
+                            // The list the operator was working in comes back, so the row
+                            // they just added is on screen instead of a notice over an empty
+                            // terminal.
+                            if let Some(kind) = owner {
+                                app.commands.push(UiCommand::OpenPicker { kind });
                             }
-                            PromptAction::EditPending { session: s, target } => {
-                                UiCommand::EditPending {
-                                    session: s,
-                                    target,
-                                    text,
-                                }
-                            }
-                            PromptAction::CreateBot => {
-                                let mut parts = text.splitn(3, ':');
-                                let name = parts.next().unwrap_or("").trim().to_owned();
-                                let role = parts.next().unwrap_or("").trim().to_owned();
-                                let description = parts.next().unwrap_or("").trim().to_owned();
-                                UiCommand::CreateBot {
-                                    name,
-                                    // No invented tag. This used to write `assistant` into every
-                                    // profile, so a bot announced a role nobody gave it — the tag
-                                    // is the operator's word or nothing at all.
-                                    role,
-                                    description,
-                                }
-                            }
-                            PromptAction::SetBotTag { bot } => UiCommand::SetBotRole {
-                                bot,
-                                role: text.trim().to_owned(),
-                            },
-                            PromptAction::SetBotSoul { bot } => UiCommand::SetBotSoul {
-                                bot,
-                                soul: text.trim().to_owned(),
-                            },
-                            PromptAction::RenameBot { bot } => UiCommand::RenameBot {
-                                bot,
-                                name: text.trim().to_owned(),
-                            },
-                            PromptAction::RenameSkill { skill } => UiCommand::RenameSkill {
-                                skill,
-                                new_name: text.trim().to_owned(),
-                            },
-                            PromptAction::InstallPlugin => UiCommand::InstallPlugin {
-                                path: text.trim().to_owned(),
-                            },
-                            PromptAction::SaveMemory => {
-                                let (key, value) = text
-                                    .split_once(':')
-                                    .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
-                                    .unwrap_or_else(|| (text.trim().to_owned(), String::new()));
-                                UiCommand::SaveMemory { key, value }
-                            }
-                        };
-                        app.commands.push(command);
-                        // The list the operator was working in comes back, so the row they just
-                        // added is on screen instead of a notice over an empty terminal.
-                        if let Some(kind) = owner {
-                            app.commands.push(UiCommand::OpenPicker { kind });
+                            app.overlay = None;
+                        }
+                        None => {
+                            app.push_notice(
+                                vikram_runtime::types::NoticeLevel::Warn,
+                                "no session is open — the draft stays in the panel",
+                            );
+                            app.overlay = Some(Overlay::Prompt {
+                                title,
+                                hint,
+                                editor,
+                                action,
+                            });
                         }
                     }
-                    app.overlay = None;
                     true
                 }
                 KeyCode::Backspace => {
@@ -2523,7 +2555,7 @@ mod tests {
     }
 
     #[test]
-    fn typing_edits_the_draft_and_enter_emits_one_queue_command() {
+    fn typing_edits_the_draft_and_enter_emits_one_submit_command() {
         let mut app = app_with_session();
         for ch in "hello".chars() {
             assert!(handle_key(&mut app, key(KeyCode::Char(ch))));
@@ -2532,8 +2564,24 @@ mod tests {
         handle_key(&mut app, key(KeyCode::Enter));
         let commands = app.take_commands();
         assert_eq!(commands.len(), 1);
-        assert!(matches!(commands[0], UiCommand::Queue { .. }));
+        assert!(
+            matches!(commands[0], UiCommand::Submit { .. }),
+            "an idle session submits: the turn clock starts with the keystroke"
+        );
         assert!(app.display_session().unwrap().editor.is_empty());
+    }
+
+    #[test]
+    fn enter_while_a_turn_runs_emits_queue_instead_of_submit() {
+        let mut app = app_with_session();
+        app.sessions[0].turn = vikram_runtime::types::TurnState::Streaming;
+        for ch in "later".chars() {
+            handle_key(&mut app, key(KeyCode::Char(ch)));
+        }
+        handle_key(&mut app, key(KeyCode::Enter));
+        let commands = app.take_commands();
+        assert_eq!(commands.len(), 1);
+        assert!(matches!(commands[0], UiCommand::Queue { .. }));
     }
 
     #[test]

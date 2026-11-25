@@ -46,6 +46,8 @@ usage: vikram-companion-overlay [--mode cursor|docked] [--connect [URL]] [--exit
   --size PX              side of the square window in logical pixels (32..4096)
   --unit U               renderer unit, which sets the sphere radius (64..2000, default: 340)
   --reset-pin            ignore and delete the saved pin, docking bottom-right
+  --auto-hide            fade the sphere away after a while with nothing happening
+                         (default: it stays where it is)
   -h, --help             print this text and exit
 ";
 
@@ -64,6 +66,9 @@ pub struct Args {
     pub unit: f32,
     /// Forget the saved pin: the sphere docks bottom-right, and the file is deleted.
     pub reset_pin: bool,
+    /// Fade away when nothing has happened for a while. Off by default: a companion that was
+    /// turned on is meant to stay visible.
+    pub auto_hide: bool,
     pub help: bool,
 }
 
@@ -77,6 +82,7 @@ impl Default for Args {
             size: None,
             unit: DEFAULT_UNIT,
             reset_pin: false,
+            auto_hide: false,
             help: false,
         }
     }
@@ -155,6 +161,7 @@ where
         match argument.as_str() {
             "-h" | "--help" => parsed.help = true,
             "--reset-pin" => parsed.reset_pin = true,
+            "--auto-hide" => parsed.auto_hide = true,
             "--mode" => {
                 let value = value(&args, &mut index, "--mode")?;
                 parsed.mode = Mode::parse(&value).ok_or(UnknownMode(value))?;

@@ -218,6 +218,10 @@ pub struct Presence {
     bounce_at: Option<Instant>,
     /// When the last dim began.
     dim_at: Option<Instant>,
+    /// Whether an idle sphere fades away. Off unless asked for: a companion the user turned on
+    /// is meant to stay where they put it, and vanishing one and a half seconds later reads as a
+    /// crash, not as presence.
+    auto_hide: bool,
 }
 
 impl Presence {
@@ -236,7 +240,18 @@ impl Presence {
             last_activity: now,
             bounce_at: None,
             dim_at: None,
+            auto_hide: false,
         }
+    }
+
+    /// Ask the idle sphere to fade away (or stop doing that). Turning it back on does not hide a
+    /// visible sphere: the idle clock is read only from the next frame on.
+    pub fn set_auto_hide(&mut self, on: bool) {
+        self.auto_hide = on;
+    }
+
+    pub fn auto_hide(&self) -> bool {
+        self.auto_hide
     }
 
     pub fn entrance(&self) -> Entrance {
@@ -292,7 +307,8 @@ impl Presence {
                 }
             }
             Phase::Showing => {
-                if now.saturating_duration_since(self.last_activity) > IDLE_AFTER {
+                if self.auto_hide && now.saturating_duration_since(self.last_activity) > IDLE_AFTER
+                {
                     self.phase = Phase::Exiting;
                     self.exit_at = Some(now);
                 }
@@ -407,6 +423,7 @@ mod tests {
     fn showing(entrance: Entrance) -> (Instant, Presence) {
         let base = base();
         let mut presence = Presence::new(base, entrance, Mode::Docked);
+        presence.set_auto_hide(true);
         // The first frame starts the entrance; then it is run to its end.
         presence.observe(base, false);
         presence.observe(at(base, entrance.duration().as_millis() as u64 + 1), false);
@@ -465,6 +482,29 @@ mod tests {
         assert_eq!(back.phase, Phase::Showing);
         assert_eq!(back.alpha, 1.0);
         assert!(back.draw());
+    }
+
+    #[test]
+    fn an_idle_sphere_stays_put_unless_auto_hide_is_asked_for() {
+        // The default: a companion the user turned on is still there a minute later.
+        let base = base();
+        let mut presence = Presence::new(base, Entrance::None, Mode::Docked);
+        assert!(!presence.auto_hide(), "auto-hide is opt-in");
+        for minute in 0..=60u64 {
+            let frame = presence.observe(base + Duration::from_secs(minute), false);
+            assert_eq!(frame.phase, Phase::Showing, "after {minute}s");
+            assert_eq!(frame.alpha, 1.0, "after {minute}s");
+            assert!(frame.draw(), "after {minute}s");
+        }
+
+        // Asked for, the same idle minute puts it away within the fade.
+        presence.set_auto_hide(true);
+        assert!(presence.auto_hide());
+        let faded = presence.observe(base + Duration::from_secs(62), false);
+        assert_eq!(faded.phase, Phase::Exiting);
+        let gone = presence.observe(base + Duration::from_secs(62) + EXIT_DURATION, false);
+        assert_eq!(gone.phase, Phase::Hidden);
+        assert!(!gone.draw());
     }
 
     #[test]
@@ -613,6 +653,7 @@ mod tests {
     fn a_none_entrance_is_todays_static_start() {
         let base = base();
         let mut presence = Presence::new(base, Entrance::None, Mode::Docked);
+        presence.set_auto_hide(true);
         assert_eq!(presence.phase(), Phase::Showing);
         let first = presence.observe(base, false);
         assert_eq!(first.entrance_t, 1.0, "nothing plays");

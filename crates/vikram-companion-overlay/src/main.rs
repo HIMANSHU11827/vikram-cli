@@ -59,6 +59,7 @@ fn main() -> ExitCode {
             unit: parsed.unit,
             size: parsed.size,
             reset_pin: parsed.reset_pin,
+            auto_hide: parsed.auto_hide,
         };
         let started = Instant::now();
         match vikram_companion_overlay::surface::run(spec) {

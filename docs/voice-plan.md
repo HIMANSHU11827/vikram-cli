@@ -71,8 +71,8 @@ Honest position: **no reliable open wake-word engine exists for Rust**. Options:
 
 | Option | Mechanism | Verdict |
 |---|---|---|
-| Cactus / Whistle | Local, through the `vikram-cactus` C ABI | **Default local engine** (`asr_engine = cactus`). Wired and measured: 39.0 ms to the first token, 221 tok/s decode, ~120 ms for 3.74 s of audio on a CPU-only i3-1315U. |
-| wavo 0.6 (pure Rust) | Local, wgpu (Vulkan, CPU fallback built in), GGUF weights | **The shipped local alternative** (`asr_engine = wavo`). No C/C++, no ONNX runtime; `whisper-base.en-Q8_0.gguf` (~80 MB) pulled once into `<home>/.vikram/models` on the first utterance. |
+| Cactus / Whistle | Local, through the `vikram-cactus` C ABI | **Opt-in local engine** (`asr_engine = cactus`, usable only with `cactus_enabled = true`). Wired and measured: 39.0 ms to the first token, 221 tok/s decode, ~120 ms for 3.74 s of audio on a CPU-only i3-1315U. |
+| wavo 0.6 (pure Rust) | Local, wgpu (Vulkan, CPU fallback built in), GGUF weights | **The default local engine** (`asr_engine = wavo`). No C/C++, no ONNX runtime; `whisper-base.en-Q8_0.gguf` (~80 MB) pulled once into `<home>/.vikram/models` on the first utterance. |
 | Cloud ASR (provider APIs) | Network | Optional provider seam — but voice must work offline; never the only path. |
 
 The external ASR tiers are gone: the two local engines are the only ones, and the
@@ -121,7 +121,7 @@ identity the text persona uses, not a second personality.
 |---|---|---|
 | Capture | built-in `cpal` 0.18 with the `pipewire` feature; `parecord`/`arecord` only when cpal sees no device | one stream opened per utterance, not kept warm |
 | VAD | energy gate: 10 ms RMS frames, noise floor = 10th percentile of the take, gate = whichever is higher of `noise_floor × floor_ratio` (2.5) and `rms_threshold`, `min_speech_ms` 250, hangover 200 ms | energy only — a door slam or music can open the gate; it cannot separate speech from loud non-steady noise |
-| ASR | the engine `asr_engine` selects (§3.9): **cactus** (Whistle) by default, or **wavo 0.6** — pure Rust, GGUF on wgpu, default hub model `whisper-base.en` (Q8_0, ~80 MB) downloaded once into `<home>/.vikram/models` on the **first utterance**. Only one of the two is resident | batch transcription underneath: no confidence, no word timestamps. Live captions exist (`listen_live` re-transcribes a trailing window every ~400 ms) on the wavo partial path, and the final text is still one batch pass. The cactus path re-transcribes the caption window each pass, since Whistle's stream entry point takes ordered chunks the caption loop does not produce |
+| ASR | the engine `asr_engine` selects (§3.9): **wavo 0.6** by default — pure Rust, GGUF on wgpu, default hub model `whisper-base.en` (Q8_0, ~80 MB) downloaded once into `<home>/.vikram/models` on the **first utterance** — or **cactus** (Whistle) once `cactus_enabled` is on (§3.10). Only one of the two is resident | batch transcription underneath: no confidence, no word timestamps. Live captions exist (`listen_live` re-transcribes a trailing window every ~400 ms) on the wavo partial path, and the final text is still one batch pass. The cactus path re-transcribes the caption window each pass, since Whistle's stream entry point takes ordered chunks the caption loop does not produce |
 | TTS | `piper` when a voice `.onnx` is configured or discovered, otherwise **espeak-ng** — the honest fallback, robotic, and reported as `degraded` in `voice status`. `tts_language` picks the espeak voice tag and the piper voice whose file name carries it | whole file synthesized before a single sample plays; no streaming |
 | Playback | built-in `cpal` output; `paplay`/`aplay` only as fallback | abort only — no duck, no resume |
 
@@ -193,7 +193,8 @@ Keys that matter day to day:
 
 | Key | Default | What it does |
 |---|---|---|
-| `asr_engine` | `cactus` | which local ASR engine transcribes: `cactus` (Whistle) or `wavo`; one resident at a time, see §3.9 |
+| `asr_engine` | `wavo` | which local ASR engine transcribes: `wavo` or `cactus` (Whistle, needs `cactus_enabled`); one resident at a time, see §3.9 |
+| `cactus_enabled` | `false` | the master switch for every Cactus model — Whistle, Mirage, Needle 3; §3.10 |
 | `asr_model` | empty → `whisper-base.en` | a `.gguf` path, or a wavo hub name |
 | `models_dir` | empty → `<home>/.vikram/models` | where models are looked up and downloaded |
 | `asr_language` | none (auto-detect) | pin the spoken language |
@@ -398,20 +399,32 @@ Two local ASR engines sit behind one operator key, `asr_engine`:
 
 | Value | Engine | State |
 |---|---|---|
-| `cactus` (default) | Cactus / Whistle, driven through the `vikram-cactus` C ABI | wired and measured: 3.74 s of speech in ~120 ms on an i3-1315U, 39.0 ms to the first token, 221 tok/s decode, `whistle.cact` 16.9 MB, CPU only, 6 threads. Needs `libcactus` (4.1.4, `CACTUS_LIB_PATH` or `~/.cache/cactus/engine/4.1.4/`) and `whistle.cact` (`cactus download whistle`, or `CACTUS_MODELS_DIR` / `~/.cache/cactus/models`) |
-| `wavo` | wavo 0.6, pure Rust, GGUF on wgpu | shipped: Whisper/Moonshine/Parakeet GGUF models, `whisper-base.en` by default, runs its matmuls on the iGPU through wgpu |
+| `wavo` (default) | wavo 0.6, pure Rust, GGUF on wgpu | shipped: Whisper/Moonshine/Parakeet GGUF models, `whisper-base.en` by default, runs its matmuls on the iGPU through wgpu |
+| `cactus` (opt-in) | Cactus / Whistle, driven through the `vikram-cactus` C ABI | wired and measured: 3.74 s of speech in ~120 ms on an i3-1315U, 39.0 ms to the first token, 221 tok/s decode, `whistle.cact` 16.9 MB, CPU only, 6 threads. Needs `libcactus` (4.1.4, `CACTUS_LIB_PATH` or `~/.cache/cactus/engine/4.1.4/`) and `whistle.cact` (`cactus download whistle`, or `CACTUS_MODELS_DIR` / `~/.cache/cactus/models`) |
 
 `vikram voice config set asr_engine wavo` switches, `... cactus` switches back; the
 value is case-insensitive and either spelling of the key (`asr_engine`, `asr-engine`)
 works. Anything else is refused with the two valid values named, and the file is left
 untouched.
 
-Only one engine is resident at a time. The holder owns at most one, and `select`
-unloads and drops the previous engine before it installs the new one, so peak memory
-never holds both sets of weights. Selection is lazy: nothing is built or loaded until
-the first utterance (or the first caption pre-warm), so `voice status` still costs no
-model read; switching releases the model and the next use loads the newly selected
-one.
+Only one engine is resident at a time, as far as the holder can arrange it. The holder
+owns at most one, and `select` unloads and drops the previous engine before it installs
+the new one. Selection is lazy: nothing is built or loaded until the first utterance (or
+the first caption pre-warm), so `voice status` still costs no model read; switching
+releases the model and the next use loads the newly selected one.
+
+The Cactus side cannot fully honour that, and the code does not pretend otherwise.
+`libcactus` 4.1.4 exports no "unload a model" call — `cactus_reset` clears the
+conversation, `cactus_load` only adds — so once Whistle's archive is loaded its 16.9 MB
+stays mapped for the life of the process, even after the Rust handle is dropped. What
+switching to `wavo` frees is the *selection*: no further Cactus work happens, and wavo's
+own weights are the only ones the voice path loads on top. In the other direction wavo
+does release properly, because its model is a plain file the recogniser owns.
+
+The engine library itself is never unloaded either. `libcactus` runs its own worker
+threads, and closing the shared object under them segfaults the process at exit — observed
+as a SIGSEGV after a passing test. `vikram-cactus-sys` therefore keeps the mapping alive
+until the process exits on purpose, a few hundred KB that are cheaper than a crash.
 
 `voice status` reports the engine that was selected, never the other one: a `cactus`
 selection cannot show a ready wavo line.
@@ -426,6 +439,30 @@ One thing a single process cannot do: Cactus keeps one loaded archive per proces
 (`Cactus::open` takes a process-global slot and returns `Busy` if it is taken), so the
 speech engine and the vision engine need separate processes when both are wanted at
 once. That is a daemon concern, not a voice one.
+
+### 3.10 The Cactus master switch — `cactus_enabled`
+
+Every Cactus model sits behind one switch, `cactus_enabled` in `voice.json`:
+
+```
+vikram voice config set cactus_enabled true     # opt in
+vikram voice config set cactus_enabled false    # opt out (the default)
+```
+
+It covers all three Cactus models: Whistle (`asr_engine = cactus`), Mirage
+(`computer.look`) and Needle 3 (routing). It is `false` out of the box, so a fresh
+install uses none of them and downloads nothing: no archive is resolved, no engine
+library is opened. `asr_engine` also defaults to `wavo`, so the default config is one
+the machine can actually run.
+
+With the switch off, a Cactus entry point refuses rather than substituting another
+engine: `voice status` reports the ASR stage as
+``missing: the cactus models are switched off; run `vikram voice config set cactus_enabled true` to use them``,
+a `cactus` turn fails with the same reason, and `computer.look` returns that reason
+before it captures the screen. wavo is unaffected by the switch — it needs no
+download beyond its own GGUF model and is not a Cactus model. Switching it on makes
+`cactus` a first-class value again; a missing engine library or archive is then
+reported as the model's own error, as in §3.9.
 
 ## 4. Phases and acceptance criteria
 

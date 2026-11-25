@@ -80,7 +80,7 @@ as the foreground process rather than a child of the TUI.
 - **Two modes.** `cursor` follows the pointer on a spring; `docked` sits in a corner.
 - **A pin that persists.** Drag the sphere to reposition it; the centre is written to
   `$VIKRAM_HOME/companion/pin.json` and restored next launch. Double-click re-docks it.
-- **Auto-hide.** After 1.5 s with nothing happening the presence fades out; the next event brings
+- **Auto-hide (opt-in).** With `--auto-hide`, 1.5 s with nothing happening fades the presence out; the next event brings
   it back. The surface stays mapped and transparent, so nothing flickers.
 - **Reactions.** A successful tool bounces the sphere; a failed or cancelled turn dims the panel for
   120 ms. Moods colour the sphere and drive the bubble and card text as events stream in.

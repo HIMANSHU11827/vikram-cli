@@ -72,7 +72,8 @@ pub use compaction::{
     is_compaction_summary, project_from_journal, should_compact,
 };
 pub use config::{
-    Config, McpConfig, McpServerConfig, SearchBackend, SearchConfig, database_path, vikram_home,
+    Config, FallbackEndpoint, McpConfig, McpServerConfig, SearchBackend, SearchConfig,
+    database_path, vikram_home,
 };
 pub use context::{ContextBundle, ContextLoader};
 pub use context_engine::*;

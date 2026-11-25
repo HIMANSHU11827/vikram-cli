@@ -25,12 +25,14 @@
 mod cactus;
 mod engine;
 mod model;
+mod route;
 
 pub use cactus::{Cactus, ENGINE_VERSION, Transcript};
 pub use engine::{CactusError, ENGINE_ENV, Engine};
 pub use model::{
     Availability, DEFAULT_DIR_ENV, ModelFile, ModelKind, models_root, resolve_model, weights_env,
 };
+pub use route::{CONFIDENCE_FLOOR, FunctionCall, Route};
 
 /// The name the engine binary is looked up under when nothing is configured.
 pub const DEFAULT_ENGINE_NAME: &str = "cactus";

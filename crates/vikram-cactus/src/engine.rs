@@ -56,6 +56,13 @@ pub enum CactusError {
         path.display()
     )]
     Capability { path: PathBuf, capabilities: i32 },
+    /// The archive loaded but holds no text model, which is the one thing a router cannot do
+    /// without.
+    #[error(
+        "{} loaded but advertises no text capability (models bitmask {capabilities}); tool routing needs a text model",
+        path.display()
+    )]
+    TextCapability { path: PathBuf, capabilities: i32 },
     /// A call answered with a negative status; the reason is the engine's own message.
     #[error("{call} failed with {code}: {reason}")]
     Engine {

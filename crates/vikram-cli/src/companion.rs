@@ -218,8 +218,18 @@ pub fn as_wire(event: &RuntimeEvent) -> WireEvent {
 /// `From<&RuntimeEvent>`, which is what keeps the two feeds from drifting — with no socket in
 /// between. The thread ends when the runtime's bus does, and the overlay then behaves exactly as it
 /// does for a stream that closed.
+///
+/// The queue is bounded because the surface drains it once per frame: an unbounded channel let a
+/// stalled Wayland loop pile up every `StreamDelta` the runtime ever emitted. A full queue now
+/// applies backpressure instead — `send` parks this thread until the surface catches up, the bus
+/// subscription lags behind it, and the `Lagged` arm below reports the gap exactly as it does for
+/// a slow socket reader. Nothing is dropped silently and nothing grows without limit; a surface
+/// that never drains parks one thread, which is the honest cost of a feed with no consumer.
 pub fn direct(handle: &vikram_runtime::RuntimeHandle) -> Receiver<WireEvent> {
-    let (sender, receiver) = std::sync::mpsc::channel();
+    /// Events allowed to wait for the surface. Generous on purpose: at ~60 fps the drain keeps
+    /// pace with any real token stream, so hitting the cap means the surface is not keeping up.
+    const QUEUE: usize = 1024;
+    let (sender, receiver) = std::sync::mpsc::sync_channel(QUEUE);
     let mut bus = handle.events();
     let _ = std::thread::Builder::new()
         .name("vikram-companion-direct".to_owned())
@@ -382,6 +392,9 @@ fn spec_for(args: &CompanionArgs, mode: CompanionMode, source: Source) -> Spec {
         unit: args.unit,
         size: args.size,
         reset_pin: args.reset_pin,
+        // A sphere a terminal owns stays visible: hiding it would leave the user with a window
+        // that has nothing in it. `--auto-hide` on the overlay binary is the opt-in.
+        auto_hide: false,
     }
 }
 

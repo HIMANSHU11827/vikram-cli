@@ -1509,7 +1509,26 @@ fn open_command(
     }
 
     match command.outcome {
-        Outcome::Picker(kind) => open_panel(handle, app, kind),
+        Outcome::Picker(kind) => {
+            open_panel(handle, app, kind);
+            // An argument is a filter the chooser can narrow on: `/sessions work` opens the
+            // catalogue already showing `work`. A panel that is a report rather than a
+            // collection has nothing to narrow, so the argument is refused out loud
+            // instead of dropped.
+            let arg = args.trim();
+            if !arg.is_empty() {
+                if picker_takes_filter(kind) {
+                    if let Some(Overlay::Picker(picker)) = app.overlay.as_mut() {
+                        picker.query = arg.to_owned();
+                    }
+                } else {
+                    app.push_notice(
+                        NoticeLevel::Warn,
+                        format!("`/{}` takes no argument — `{arg}` ignored", command.name),
+                    );
+                }
+            }
+        }
         Outcome::Info => {
             // No command in the table uses this outcome: a read-only answer is a picker too, so the
             // text reaches the screen. Kept so the match stays exhaustive.
@@ -1518,8 +1537,35 @@ fn open_command(
                 format!("`/{}` has no panel", command.name),
             );
         }
-        Outcome::Action => run_action(app, session, command.name),
+        Outcome::Action => {
+            // These commands do one thing; an argument has nowhere to go, so say it was
+            // ignored rather than dropping it.
+            let arg = args.trim();
+            if !arg.is_empty() {
+                app.push_notice(
+                    NoticeLevel::Warn,
+                    format!("`/{}` takes no argument — `{arg}` ignored", command.name),
+                );
+            }
+            run_action(app, session, command.name);
+        }
     }
+}
+
+/// Whether `kind`'s panel is a collection the filter line can narrow. The report panels —
+/// status, usage, context, doctor, version, keys, approvals — answer one question each, so
+/// an argument has nothing to match and the command says it was ignored instead.
+fn picker_takes_filter(kind: PickerKind) -> bool {
+    !matches!(
+        kind,
+        PickerKind::Status
+            | PickerKind::Usage
+            | PickerKind::Context
+            | PickerKind::Doctor
+            | PickerKind::Version
+            | PickerKind::Keys
+            | PickerKind::Approvals
+    )
 }
 
 /// Build the chooser for `kind` from what the runtime actually knows.
@@ -2318,7 +2364,13 @@ fn open_panel(handle: &RuntimeHandle, app: &mut App, kind: PickerKind) {
                     "reverse search input history",
                     "ctrl_r".to_owned(),
                 ),
-                PickerItem::new("r", "resume selected bot", "r".to_owned()),
+                // `r` only answers while the BOTS pane has focus — anywhere else it types into
+                // the draft — so the row names the pane instead of implying a global chord.
+                PickerItem::new(
+                    "r",
+                    "resume the selected bot (BOTS pane focused)",
+                    "r".to_owned(),
+                ),
                 PickerItem::new("F2", "background tasks", "f2".to_owned()),
                 PickerItem::new("F3", "MCP servers", "f3".to_owned()),
                 PickerItem::new("F4", "plugins", "f4".to_owned()),

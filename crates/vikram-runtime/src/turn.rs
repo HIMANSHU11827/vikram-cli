@@ -24,7 +24,7 @@ use crate::pipeline::{
     StagePayload, StagePoint, ToolDispatchPayload, TurnEndPayload, UserInputPayload,
 };
 use crate::provider::{CompletionRequest, ProviderEvent};
-use crate::runtime::{PendingApproval, RuntimeInner};
+use crate::runtime::{PendingApproval, RuntimeInner, ServedModels};
 use crate::session::SessionRuntime;
 use crate::skills::SkillRegistry;
 use crate::types::{
@@ -175,6 +175,74 @@ You changed files this turn and stopped without checking them. The operator cann
 you have in mind, so an edit nothing ran against is a claim, not a result. Run `verify` now — or \
 `test.run` / `build.run` if that is what this change needs — then answer from what it reports.";
 
+/// What the model is told when it reports a check it never ran. The tree may be clean — the edits
+/// could be an older turn's, already verified — so this names the claim, not the files.
+const UNVERIFIED_CLAIM_NUDGE: &str = "\
+You reported that the work is verified or passing, but no `verify`, `test.run` or `build.run` \
+ran successfully this turn. The operator cannot see whether a check happened, so a pass you did \
+not watch is a claim, not a result. Run the check now — `verify`, or `test.run` / `build.run` — \
+and answer from what it reports, or say plainly that it was not run.";
+
+/// Whether the reply claims a check ran and passed. Negations are blanked first so "not verified"
+/// and "unverified" cannot read as claims; the needles stay narrow on purpose — a false positive
+/// costs the model one extra round, a false negative lets an unproved claim stand.
+fn claims_verification_success(reply: &str) -> bool {
+    let mut text = reply.to_lowercase();
+    for negated in [
+        "unverified",
+        "not verified",
+        "never verified",
+        "didn't verify",
+        "did not verify",
+        "without verifying",
+        "no verification",
+        "isn't verified",
+        "wasn't verified",
+        "not tested",
+        "never tested",
+        "didn't test",
+        "did not test",
+        "without testing",
+        "not run",
+        "never run",
+        "didn't run",
+        "did not run",
+    ] {
+        text = text.replace(negated, " ");
+    }
+    const CLAIMS: &[&str] = &[
+        "tests pass",
+        "test passes",
+        "tests passed",
+        "all tests pass",
+        "test suite passes",
+        "tests are passing",
+        "tests succeed",
+        "tests are green",
+        "build passes",
+        "build passed",
+        "build succeeded",
+        "build succeeds",
+        "build is green",
+        "build is passing",
+        "compiles cleanly",
+        "compiles successfully",
+        "compilation succeeds",
+        "verified",
+        "verification passed",
+        "verify passed",
+        "passes verification",
+        "passing verification",
+        "everything passes",
+        "all green",
+        "it works",
+        "works now",
+        "works correctly",
+        "the fix works",
+    ];
+    CLAIMS.iter().any(|claim| text.contains(claim))
+}
+
 /// What the operator is told when the model was given the nudge above and still ended the turn
 /// without a successful check. It names the files the turn wrote when it knows them.
 fn unverified_turn_warning(root: &std::path::Path, written: &[std::path::PathBuf]) -> String {
@@ -207,8 +275,53 @@ struct TreeCheck {
     reminder_sent: bool,
 }
 
-fn tree_checks() -> &'static Mutex<HashMap<SessionId, TreeCheck>> {
-    static CHECKS: OnceLock<Mutex<HashMap<SessionId, TreeCheck>>> = OnceLock::new();
+/// How many verification attempts the per-session ledger keeps. It is evidence for "did a check
+/// run", not an audit log: the journal already holds every tool result in full.
+const VERIFY_LEDGER_LIMIT: usize = 8;
+
+/// One verification the session actually attempted, as this runtime watched it run: the tool,
+/// the command it was asked to run when it took one, the outcome, and when. Kept so a later
+/// claim can be checked against what ran rather than what the model remembers.
+#[derive(Clone, Debug)]
+pub(crate) struct VerifyAttempt {
+    pub turn: TurnId,
+    pub tool: String,
+    pub command: String,
+    pub ok: bool,
+    pub ts_ms: u64,
+}
+
+/// The checks a session has run, oldest first, bounded. Process-local like [`TreeCheck`]: it
+/// records what this runtime observed, so a restarted process starts empty rather than
+/// inheriting a proof it cannot see.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct VerifyLedger {
+    attempts: std::collections::VecDeque<VerifyAttempt>,
+}
+
+impl VerifyLedger {
+    fn record(&mut self, attempt: VerifyAttempt) {
+        self.attempts.push_back(attempt);
+        while self.attempts.len() > VERIFY_LEDGER_LIMIT {
+            self.attempts.pop_front();
+        }
+    }
+
+    /// Every recorded attempt, oldest first.
+    pub(crate) fn attempts(&self) -> Vec<VerifyAttempt> {
+        self.attempts.iter().cloned().collect()
+    }
+}
+
+/// The verification evidence a session carries, alongside the tree mark it explains.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SessionEvidence {
+    tree: TreeCheck,
+    ledger: VerifyLedger,
+}
+
+fn tree_checks() -> &'static Mutex<HashMap<SessionId, SessionEvidence>> {
+    static CHECKS: OnceLock<Mutex<HashMap<SessionId, SessionEvidence>>> = OnceLock::new();
     CHECKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -222,15 +335,83 @@ fn checks_the_tree(name: &str) -> bool {
     matches!(name, "verify" | "test.run" | "build.run")
 }
 
+/// Tools that are checks by construction: they run the project's own verify/test/build plan
+/// rather than an arbitrary command the model named.
+fn named_check_tool(name: &str) -> bool {
+    checks_the_tree(name)
+}
+
+/// Tools that run whatever command the model hands them. They count as verification evidence
+/// only when the command itself reads as a test or a build — `shell.run "ls"` proves nothing.
+fn command_check_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "test_run" | "build_check" | "shell.run" | "terminal.exec" | "terminal"
+    )
+}
+
+/// Whether a command string reads as a check: a test, build or compile invocation rather than
+/// arbitrary shell work. Token-wise so `git checkout` cannot pass for `check`.
+fn command_looks_like_check(command: &str) -> bool {
+    command
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|token| {
+            matches!(
+                token,
+                "test" | "tests" | "build" | "check" | "pytest" | "jest" | "vitest" | "make"
+            )
+        })
+}
+
+/// Whether a call is a verification attempt at all, whatever its outcome: the named check tools,
+/// or a command runner aimed at a test/build command. The ledger records these; `ok` on the
+/// outcome says whether the check passed.
+fn is_verification_call(call: &ToolCall) -> bool {
+    if named_check_tool(&call.name) {
+        return true;
+    }
+    if !command_check_tool(&call.name) {
+        return false;
+    }
+    match call
+        .arguments
+        .get("command")
+        .or_else(|| call.arguments.get("cmd"))
+        .and_then(|value| value.as_str())
+    {
+        // `test_run`/`build_check` default to `cargo test`/`cargo build` when no command is
+        // given, so an absent command is still a check. `shell.run` with no command is not.
+        None => matches!(call.name.as_str(), "test_run" | "build_check"),
+        Some(command) => command_looks_like_check(command),
+    }
+}
+
+/// The command a verification call was asked to run, for the ledger: the `command`/`cmd`
+/// argument when the tool takes one, the compact arguments otherwise, bounded.
+fn verification_command(call: &ToolCall) -> String {
+    let detail = call
+        .arguments
+        .get("command")
+        .or_else(|| call.arguments.get("cmd"))
+        .and_then(|value| value.as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| call.arguments.to_string());
+    detail.chars().take(160).collect()
+}
+
 /// A tool batch finished. A successful edit marks the session's tree unverified and tells the
 /// operator once; a successful check clears the mark. A failed edit changed nothing, and a failed
-/// check proved nothing, so neither settles the state either way.
+/// check proved nothing, so neither settles the state either way. Every verification attempt —
+/// pass or fail — is appended to the session's ledger, which is the evidence a later "tests
+/// pass" claim is checked against.
 ///
 /// An edit and a check in the same batch do not cancel: the check was dispatched beside the edit
 /// and cannot have read what it wrote, so the batch leaves the tree unverified.
 fn record_tree_work(
     inner: &Arc<RuntimeInner>,
     session: &SessionRuntime,
+    turn: &TurnId,
     calls: &[ToolCall],
     outcomes: &[(String, bool)],
 ) {
@@ -242,17 +423,34 @@ fn record_tree_work(
     };
     let edited = ran(edits_the_tree);
     let checked = ran(checks_the_tree);
-    if !edited && !checked {
+    let attempts: Vec<VerifyAttempt> = calls
+        .iter()
+        .zip(outcomes)
+        .filter(|(call, _)| is_verification_call(call))
+        .map(|(call, (_, ok))| VerifyAttempt {
+            turn: turn.clone(),
+            tool: call.name.clone(),
+            command: verification_command(call),
+            ok: *ok,
+            ts_ms: now_ms(),
+        })
+        .collect();
+    if !edited && !checked && attempts.is_empty() {
         return;
     }
     let remind = {
         let mut checks = tree_checks().lock().unwrap_or_else(|e| e.into_inner());
-        let check = checks.entry(session.id.clone()).or_default();
+        let evidence = checks.entry(session.id.clone()).or_default();
+        for attempt in attempts {
+            evidence.ledger.record(attempt);
+        }
         if edited {
-            check.unverified = true;
-            !std::mem::replace(&mut check.reminder_sent, true)
+            evidence.tree.unverified = true;
+            !std::mem::replace(&mut evidence.tree.reminder_sent, true)
+        } else if checked {
+            evidence.tree.unverified = false;
+            false
         } else {
-            check.unverified = false;
             false
         }
     };
@@ -269,7 +467,18 @@ fn tree_is_unverified(session: &SessionRuntime) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&session.id)
-        .is_some_and(|check| check.unverified)
+        .is_some_and(|evidence| evidence.tree.unverified)
+}
+
+/// The verification attempts the session's ledger holds, oldest first. Process-local evidence:
+/// what this runtime watched run, not a durable audit.
+pub(crate) fn verify_attempts(session: &SessionId) -> Vec<VerifyAttempt> {
+    tree_checks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(session)
+        .map(|evidence| evidence.ledger.attempts())
+        .unwrap_or_default()
 }
 
 /// Extensions that make a token in the reply read as a file the assistant says it changed. A name
@@ -614,6 +823,9 @@ pub(crate) async fn run_turn(
     // One forcing round per turn, no matter how many times the model tries to stop: the second
     // stop is answered with a warning, not another chance.
     let mut verify_nudge_sent = false;
+    // Whether a verification actually passed this turn — the evidence a closing claim is checked
+    // against. Only a successful check counts; a failed run is an attempt, not proof.
+    let mut verified_this_turn = false;
 
     // Stage: user_input — accept, normalize and journal the operator's message before any model
     // work begins. The `user_input` hooks run inside the builtin; a native module can replace
@@ -1333,34 +1545,86 @@ pub(crate) async fn run_turn(
             return;
         }
         if calls.is_empty() {
-            // A turn that changed files and stops before anything checked them gets one more
-            // provider round with the instruction spelled out. The line in the prefix says the
-            // tree is unverified; this says what to do about it at the moment the model tried to
-            // finish, which is the only moment it will act. Offered once, never recursively: a
+            // A turn that changed files and stops before anything checked them — or that claims
+            // a check it never ran — gets one more provider round with the instruction spelled
+            // out. The summary is all the operator receives, so both are the same failure: the
+            // model's private belief dressed as a result. Offered once, never recursively: a
             // second stop ends the turn and tells the operator instead of asking again.
-            if tree_is_unverified(&session) {
+            let unverified_tree = tree_is_unverified(&session);
+            let unverified_claim = !verified_this_turn && claims_verification_success(&text_buffer);
+            if unverified_tree || unverified_claim {
                 if !verify_nudge_sent {
                     verify_nudge_sent = true;
                     // The answer that tried to finish is kept as the turn's answer in case the
                     // forcing round says nothing more; a later non-empty round replaces it.
                     final_text = std::mem::take(&mut text_buffer);
-                    let msg = Message::system(UNVERIFIED_TURN_NUDGE);
-                    session.push_message(msg.clone(), now_ms());
+                    let (nudge, kind) = if unverified_tree {
+                        (UNVERIFIED_TURN_NUDGE, "unverified_turn")
+                    } else {
+                        (UNVERIFIED_CLAIM_NUDGE, "unverified_claim")
+                    };
+                    // Turn-scoped, never persisted: a system message in the transcript would be
+                    // hoisted into the provider's system prompt for the rest of the session. The
+                    // instruction rides the next request only; the journal keeps a status
+                    // record, which replay ignores.
+                    queue_instruction(
+                        &session.id,
+                        &turn,
+                        Message::text(Role::User, nudge, Trust::Host),
+                    );
                     inner.journal(
                         &session.id,
-                        RecordKind::Message,
-                        serde_json::json!({"message": msg}),
+                        RecordKind::Status,
+                        serde_json::json!({
+                            "turn": turn.as_str(),
+                            "verification_nudge": kind,
+                        }),
                     );
-                    inner.emit(RuntimeEvent::MessageCommitted {
-                        session: session.id.clone(),
-                        message: msg,
+                    inner.emit(RuntimeEvent::Notice {
+                        level: NoticeLevel::Info,
+                        text: "the turn tried to finish without a check — asked the model to \
+                               verify once"
+                            .into(),
                     });
                     continue;
                 }
-                inner.emit(RuntimeEvent::Notice {
-                    level: NoticeLevel::Warn,
-                    text: unverified_turn_warning(&inner.workspace_root, &written),
-                });
+                if unverified_tree {
+                    inner.emit(RuntimeEvent::Notice {
+                        level: NoticeLevel::Warn,
+                        text: unverified_turn_warning(&inner.workspace_root, &written),
+                    });
+                } else {
+                    // The ledger says which it was: a check that ran and failed, or no check at
+                    // all. The operator deserves the difference — one is a bug report, the other
+                    // is an unproved claim.
+                    let detail = verify_attempts(&session.id)
+                        .iter()
+                        .rev()
+                        .find(|attempt| attempt.turn == turn)
+                        .map(|attempt| {
+                            if attempt.ok {
+                                format!(
+                                    " — `{}` ({}) passed, so the claim may stand on it",
+                                    attempt.tool, attempt.command
+                                )
+                            } else {
+                                format!(
+                                    " — `{}` ({}) failed {}s ago",
+                                    attempt.tool,
+                                    attempt.command,
+                                    now_ms().saturating_sub(attempt.ts_ms) / 1000
+                                )
+                            }
+                        })
+                        .unwrap_or_else(|| " — no check ran".to_owned());
+                    inner.emit(RuntimeEvent::Notice {
+                        level: NoticeLevel::Warn,
+                        text: format!(
+                            "the reply claims the work was verified, but no check passed this \
+                             turn{detail}"
+                        ),
+                    });
+                }
             }
             // A silent forcing round does not erase what the model already said: the turn's answer
             // stays the last thing it actually wrote, so the claim check still reads it.
@@ -1481,8 +1745,17 @@ pub(crate) async fn run_turn(
         }
         // The batch's tool names are here and gone by the time the results are committed, so the
         // tree check is recorded before the loop that consumes them.
-        record_tree_work(&inner, &session, &calls, &outcomes);
+        record_tree_work(&inner, &session, &turn, &calls, &outcomes);
         written.extend(written_files(&inner, &calls, &outcomes));
+        // A successful check is the turn's verification evidence: it is what a closing "tests
+        // pass" claim is later checked against. A failed run is an attempt, not proof.
+        if calls
+            .iter()
+            .zip(&outcomes)
+            .any(|(call, (_, ok))| *ok && is_verification_call(call))
+        {
+            verified_this_turn = true;
+        }
         for (call, (content, ok)) in calls.iter().zip(outcomes) {
             guard.record(call, ok);
             growth.record_call(&call.name);
@@ -2365,6 +2638,53 @@ fn take_pending_screenshot(session: &SessionId, turn: &TurnId) -> Option<Pending
     };
     let pending = shots.remove(session)?;
     (!expired).then_some(pending)
+}
+
+/// An instruction the host wants the model to read on exactly one request and then forget. It is
+/// deliberately *not* pushed into the session transcript: a persisted `Role::System` message is
+/// replayed into every later request — on Anthropic it is hoisted into the top-level `system`
+/// field — so a one-turn instruction would become permanent system context. Queued instructions
+/// ride the next `CompletionRequest` only; the turn journals a status record of the nudge, which
+/// transcript replay ignores, keeping the instruction ephemeral without losing the audit trail.
+struct PendingInstructions {
+    turn: TurnId,
+    messages: Vec<Message>,
+}
+
+fn pending_instructions() -> &'static Mutex<HashMap<SessionId, PendingInstructions>> {
+    static PENDING: OnceLock<Mutex<HashMap<SessionId, PendingInstructions>>> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn queue_instruction(session: &SessionId, turn: &TurnId, message: Message) {
+    let mut pending = pending_instructions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = pending
+        .entry(session.clone())
+        .or_insert_with(|| PendingInstructions {
+            turn: turn.clone(),
+            messages: Vec::new(),
+        });
+    // A queue left behind by an earlier turn is stale: its forcing round is gone, so the new
+    // instruction replaces it rather than answering a question nobody is still asking.
+    if entry.turn != *turn {
+        entry.turn = turn.clone();
+        entry.messages.clear();
+    }
+    entry.messages.push(message);
+}
+
+/// Take a session's queued instructions for this turn. They are handed over exactly once; an entry
+/// stamped by a different turn belonged to a turn that is over, so it is dropped with them.
+fn take_instructions(session: &SessionId, turn: &TurnId) -> Vec<Message> {
+    let mut pending = pending_instructions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match pending.remove(session) {
+        Some(entry) if entry.turn == *turn => entry.messages,
+        _ => Vec::new(),
+    }
 }
 
 /// Model families documented to accept image input. Deliberately a positive list: a model not
@@ -3518,15 +3838,42 @@ async fn build_completion_request(
     mut messages: Vec<Message>,
 ) -> Result<CompletionRequest, String> {
     // An explicit session model wins outright. Without one, the agent's own recorded
-    // outcomes route the turn, and only a category no model has proven falls back to
-    // the runtime default.
-    let model = session.model().unwrap_or_else(|| {
-        let agent_id = session
-            .bot()
-            .map(|id| id.to_string())
-            .unwrap_or_else(|| "main".to_owned());
-        routed_model(inner, &agent_id, session.id.as_str()).unwrap_or_else(|| inner.default_model())
-    });
+    // outcomes route the turn — but only to a model the endpoint says it serves: experience
+    // outlives the provider it was recorded against, and a name the server does not list is a
+    // request that fails the same way every time. Anything unverifiable falls back to the
+    // runtime default rather than guessing.
+    let model = match session.model() {
+        Some(model) => model,
+        None => {
+            let agent_id = session
+                .bot()
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "main".to_owned());
+            let routed = routed_model(inner, &agent_id, session.id.as_str());
+            match routed {
+                // The configured choices need no listing: the provider was built to serve them.
+                Some(candidate) if servable_without_lookup(inner, &candidate) => candidate,
+                Some(candidate) => match served_models(inner).await {
+                    Some(models) if model_is_served(&models, &candidate) => candidate,
+                    outcome => {
+                        let reason = match outcome {
+                            Some(_) => format!("the endpoint does not list `{candidate}`"),
+                            None => "the endpoint's model list could not be read".to_owned(),
+                        };
+                        inner.emit(RuntimeEvent::Notice {
+                            level: NoticeLevel::Warn,
+                            text: format!(
+                                "{reason} — the turn runs on `{}` instead",
+                                inner.default_model()
+                            ),
+                        });
+                        inner.default_model()
+                    }
+                },
+                None => inner.default_model(),
+            }
+        }
+    };
     let model_hook = run_hook(
         inner,
         session,
@@ -3580,6 +3927,10 @@ async fn build_completion_request(
     for text in &model_hook.effect.append {
         messages.push(Message::text(Role::System, text.clone(), Trust::External));
     }
+    // Turn-scoped instructions queued mid-turn (the verify nudge) ride this request only. They
+    // are `Role::User` on purpose: a `Role::System` message anywhere in the list is hoisted
+    // into the provider's system prompt, which is exactly the persistence they must not have.
+    messages.extend(take_instructions(&session.id, turn));
     // A worker's brief may name its own model; that choice is stamped on its session at spawn
     // and is the one its requests carry. Ordinary sessions keep the runtime's live choice. The
     // decision is made once, above, so the hook and the request can never disagree about it.
@@ -3635,6 +3986,92 @@ fn routed_model(inner: &RuntimeInner, agent_id: &str, session_id: &str) -> Optio
         .map(|e| e.task_category.clone())?;
     vikram_evolution::routing::best_model(&experiences, &category, ROUTED_MODEL_MIN_SAMPLES)
         .map(|score| score.model)
+}
+
+/// How long a `/models` listing is trusted before it is asked again. Long enough that routing
+/// never pays for it twice in one conversation, short enough that a model the endpoint adds is
+/// routable within minutes rather than at the next restart.
+const SERVED_MODELS_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The models the configured endpoint says it serves, or `None` when the listing cannot be had —
+/// no key, an unreachable server, a body the reader does not know. `None` is "unverifiable",
+/// never "serves nothing": routing treats the two differently and only the first falls back.
+///
+/// The Anthropic backend answers on `{base}/v1/models` while OpenAI-compatible endpoints carry
+/// the version in `base_url` already, so the listing base differs by provider kind. The reply
+/// shapes are the same (`data[].id`), which is what `openai::list_models` reads.
+async fn served_models(inner: &Arc<RuntimeInner>) -> Option<Vec<String>> {
+    let (base_url, anthropic, api_key) = {
+        let config = inner.config.read().unwrap_or_else(|e| e.into_inner());
+        (
+            config.base_url.trim().trim_end_matches('/').to_owned(),
+            config.provider.trim() == "anthropic",
+            config.api_key(),
+        )
+    };
+    {
+        let cache = inner
+            .served_models
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.as_ref()
+            && entry.base_url == base_url
+            && entry.fetched.elapsed() < SERVED_MODELS_TTL
+        {
+            return entry.models.clone();
+        }
+    }
+    let fetched = if base_url.is_empty() {
+        None
+    } else {
+        match api_key {
+            Some(key) => {
+                let listing_base = if anthropic {
+                    format!("{base_url}/v1")
+                } else {
+                    base_url.clone()
+                };
+                crate::openai::list_models(&listing_base, &key).await.ok()
+            }
+            None => None,
+        }
+    };
+    *inner
+        .served_models
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(ServedModels {
+        base_url,
+        models: fetched.clone(),
+        fetched: Instant::now(),
+    });
+    fetched
+}
+
+/// Whether a routed candidate is one of the models this deployment is already configured to
+/// ask for — the live choice, the persona-or-global default, or the configured failover. These
+/// need no `/models` round-trip: the provider was built to serve them.
+fn servable_without_lookup(inner: &Arc<RuntimeInner>, candidate: &str) -> bool {
+    candidate == inner.model()
+        || candidate == inner.default_model()
+        || inner
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .fallback_model
+            .trim()
+            == candidate
+}
+
+/// Whether the endpoint's listing names this model. Matching is exact first, then by the last
+/// `/`-segment so a routed `openai/o3` is recognised against a listing that carries `o3` — the
+/// same judgement [`crate::context_engine::ModelLimits::lookup`] makes for registry keys.
+fn model_is_served(models: &[String], candidate: &str) -> bool {
+    fn tail(name: &str) -> &str {
+        name.rsplit('/').next().unwrap_or(name)
+    }
+    models
+        .iter()
+        .any(|served| served == candidate || tail(served) == tail(candidate))
 }
 
 /// The `tool_dispatch` stage's builtin body: run one round of calls across conflict lanes —
@@ -7885,6 +8322,28 @@ mod tests {
         }
     }
 
+    /// Install a served-model listing so routing's validation sees `models` without a fetch.
+    fn serve_models(handle: &crate::runtime::RuntimeHandle, models: &[&str]) {
+        let base_url = handle
+            .inner
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .base_url
+            .trim()
+            .trim_end_matches('/')
+            .to_owned();
+        *handle
+            .inner
+            .served_models
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(crate::runtime::ServedModels {
+            base_url,
+            models: Some(models.iter().map(|model| (*model).to_owned()).collect()),
+            fetched: std::time::Instant::now(),
+        });
+    }
+
     #[tokio::test]
     async fn the_recorded_experience_names_the_model_that_served_the_turn() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -7952,6 +8411,7 @@ mod tests {
             .session(&id)
             .expect("the session exists")
             .set_model(None, now_ms());
+        serve_models(&handle, &["routed-model", "test-model"]);
         let mut events = handle.events();
         handle
             .submit(&id, "run the probe".into())
@@ -8007,6 +8467,112 @@ mod tests {
         );
     }
 
+    /// Experience outlives the provider it was recorded against: a model the endpoint does not
+    /// list is never routed to, however well it scored — the turn falls back to the default
+    /// rather than sending a request that fails the same way every time.
+    #[tokio::test]
+    async fn a_routed_model_the_endpoint_does_not_serve_is_rejected() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            ProviderEvent::TextDelta("ok".into()),
+            finished(),
+        ]]));
+        let runtime = Runtime::start_with_provider(config_for(dir.path()), provider.clone())
+            .await
+            .expect("runtime starts");
+        let handle = runtime.handle();
+        {
+            let engine = handle.evolution();
+            for _ in 0..ROUTED_MODEL_MIN_SAMPLES {
+                engine
+                    .experience
+                    .record(routed_turn("seed", "probe", 0, "retired-model"))
+                    .expect("the seed experience is recorded");
+            }
+        }
+        let id = handle
+            .create_session(Some("Routed probe".into()))
+            .expect("the session is created");
+        handle
+            .inner
+            .session(&id)
+            .expect("the session exists")
+            .set_model(None, now_ms());
+        // The endpoint serves other models, but not the one the record argues for.
+        serve_models(&handle, &["test-model", "other-model"]);
+        let mut events = handle.events();
+        handle
+            .submit(&id, "run the probe".into())
+            .expect("the turn is accepted");
+        drain_turn(&mut events).await;
+        assert_eq!(
+            provider.models(),
+            vec!["test-model".to_owned()],
+            "an unserved routed model falls back to the default"
+        );
+    }
+
+    /// When the endpoint's listing cannot be read at all, routing refuses to guess: the same
+    /// fallback as an explicit rejection, because unverifiable is not served.
+    #[tokio::test]
+    async fn an_unverifiable_model_list_falls_back_to_the_default() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            ProviderEvent::TextDelta("ok".into()),
+            finished(),
+        ]]));
+        let runtime = Runtime::start_with_provider(config_for(dir.path()), provider.clone())
+            .await
+            .expect("runtime starts");
+        let handle = runtime.handle();
+        {
+            let engine = handle.evolution();
+            for _ in 0..ROUTED_MODEL_MIN_SAMPLES {
+                engine
+                    .experience
+                    .record(routed_turn("seed", "probe", 0, "routed-model"))
+                    .expect("the seed experience is recorded");
+            }
+        }
+        let id = handle
+            .create_session(Some("Routed probe".into()))
+            .expect("the session is created");
+        handle
+            .inner
+            .session(&id)
+            .expect("the session exists")
+            .set_model(None, now_ms());
+        // A listing that failed: `models: None` is "could not read", not "serves nothing".
+        let base_url = handle
+            .inner
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .base_url
+            .clone();
+        *handle
+            .inner
+            .served_models
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(crate::runtime::ServedModels {
+            base_url,
+            models: None,
+            fetched: std::time::Instant::now(),
+        });
+        let mut events = handle.events();
+        handle
+            .submit(&id, "run the probe".into())
+            .expect("the turn is accepted");
+        drain_turn(&mut events).await;
+        assert_eq!(
+            provider.models(),
+            vec!["test-model".to_owned()],
+            "an unreadable listing falls back rather than guessing"
+        );
+    }
+
     #[tokio::test]
     async fn a_session_routes_on_its_own_last_task_not_another_sessions() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -8057,6 +8623,7 @@ mod tests {
             .session(&id)
             .expect("the session exists")
             .set_model(None, now_ms());
+        serve_models(&handle, &["fs-model", "shell-model", "test-model"]);
         let mut events = handle.events();
         handle
             .submit(&id, "run the probe".into())
@@ -8940,10 +9507,20 @@ mod tests {
             .any(|message| message.text_body().starts_with("unverified edits:"))
     }
 
-    /// Whether a provider round was sent the per-turn instruction to go and verify.
+    /// Whether a provider round was sent the per-turn instruction to go and verify. It travels as
+    /// a user-role message on purpose: a system message would be hoisted into the provider's
+    /// system prompt, which is the persistence the nudge must not have.
     fn carries_verify_nudge(messages: &[Message]) -> bool {
         messages.iter().any(|message| {
-            message.role == Role::System && message.text_body() == UNVERIFIED_TURN_NUDGE
+            message.role == Role::User && message.text_body() == UNVERIFIED_TURN_NUDGE
+        })
+    }
+
+    /// Whether a provider round was sent the claim nudge — the same forcing round, aimed at a
+    /// "tests pass" the turn never ran.
+    fn carries_claim_nudge(messages: &[Message]) -> bool {
+        messages.iter().any(|message| {
+            message.role == Role::User && message.text_body() == UNVERIFIED_CLAIM_NUDGE
         })
     }
 
@@ -9262,6 +9839,146 @@ mod tests {
                 .map(Message::text_body)
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// The nudge is turn-scoped: it rides the forcing round's request and is never committed to
+    /// the transcript, so no later request — this session's or a replayed one — can carry it as
+    /// system context.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_verify_nudge_is_never_persisted_into_the_transcript() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let write = ToolCall::new("fs.write", serde_json::json!({"path": "src/lib.rs"}));
+        let read = ToolCall::new("fs.read", serde_json::json!({"path": "src/lib.rs"}));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ProviderEvent::ToolCall(write), finished()],
+            vec![
+                ProviderEvent::TextDelta("wrote the parser, all good".into()),
+                finished(),
+            ],
+            vec![
+                ProviderEvent::TextDelta("stopped without a check".into()),
+                finished(),
+            ],
+            vec![ProviderEvent::ToolCall(read), finished()],
+            vec![ProviderEvent::TextDelta("read it back".into()), finished()],
+        ]));
+        let (handle, requests) = run_turns(
+            dir.path(),
+            provider,
+            vec![
+                Box::new(NamedProbeTool("fs.write")),
+                Box::new(NamedProbeTool("fs.read")),
+            ],
+            &["write the parser", "read it back"],
+        )
+        .await;
+
+        let session_id = handle.snapshot().sessions[0].id.clone();
+        let session = handle.inner.session(&session_id).expect("session");
+        let persisted = session.messages();
+        assert!(
+            !persisted.iter().any(|message| {
+                message.text_body() == UNVERIFIED_TURN_NUDGE
+                    || message.text_body() == UNVERIFIED_CLAIM_NUDGE
+            }),
+            "the nudge must not persist: {:?}",
+            persisted.iter().map(Message::text_body).collect::<Vec<_>>()
+        );
+        // Turn one's forcing round is request 2; the tree is still unverified in turn two, so
+        // its own forcing round — request 5, after the read and its answer — carries a fresh
+        // nudge. Each is queued for one request and forgotten; nothing in between carries it
+        // because nothing persisted it.
+        let carrying: Vec<usize> = requests
+            .iter()
+            .enumerate()
+            .filter_map(|(index, messages)| carries_verify_nudge(messages).then_some(index))
+            .collect();
+        assert_eq!(
+            carrying,
+            vec![2, 5],
+            "each turn's forcing round carries the nudge once, never a persisted copy: {:?}",
+            requests
+                .iter()
+                .map(|messages| messages.iter().map(Message::text_body).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// A reply that claims the work passes while no check ran is the same unproved claim as an
+    /// unverified edit: the turn gets one forcing round carrying the claim nudge, once.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_claimed_pass_without_a_check_gets_one_nudge_round() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                ProviderEvent::TextDelta("all tests pass, verified".into()),
+                finished(),
+            ],
+            vec![
+                ProviderEvent::TextDelta("ran verify, still green".into()),
+                finished(),
+            ],
+            vec![
+                ProviderEvent::TextDelta("a third batch that must never be sent".into()),
+                finished(),
+            ],
+        ]));
+        let (handle, requests) =
+            run_turns(dir.path(), provider, vec![], &["are the tests green?"]).await;
+
+        assert_eq!(
+            requests.len(),
+            2,
+            "the claim, then exactly one forcing round: {requests:?}"
+        );
+        assert!(
+            !carries_claim_nudge(&requests[0]),
+            "the first answer is not accompanied by the instruction"
+        );
+        assert!(
+            carries_claim_nudge(&requests[1]),
+            "the forcing round is told the claim was never checked: {:?}",
+            requests[1]
+                .iter()
+                .map(Message::text_body)
+                .collect::<Vec<_>>()
+        );
+        let _ = handle;
+    }
+
+    /// The ledger records what actually ran: a successful `verify` lands as one attempt with the
+    /// tool and outcome, and a failed one is kept too — evidence is both directions.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_ledger_records_verification_attempts() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                ProviderEvent::ToolCall(ToolCall::new("verify", serde_json::json!({}))),
+                finished(),
+            ],
+            vec![ProviderEvent::TextDelta("done".into()), finished()],
+        ]));
+        let (handle, _requests) = run_turns(
+            dir.path(),
+            provider,
+            vec![Box::new(NamedProbeTool("verify"))],
+            &["check it"],
+        )
+        .await;
+        let session_id = handle.snapshot().sessions[0].id.clone();
+        let session = handle.inner.session(&session_id).expect("session");
+        let attempts = verify_attempts(&session.id);
+        assert_eq!(attempts.len(), 1, "one verify call, one ledger entry");
+        assert_eq!(attempts[0].tool, "verify");
+        assert!(attempts[0].ok);
+        assert!(!attempts[0].turn.as_str().is_empty());
+        assert!(attempts[0].ts_ms > 0);
     }
 
     /// An edit followed by a successful check clears the mark, so the answering round ends the

@@ -201,7 +201,7 @@ output is pulled back so the panel fits. `--reset-pin` deletes the file and igno
 A pin wins over the mode: `docked` honours it, and `--mode cursor` starts unpinned but switches to the
 pin on the first drag. A legacy `jarvis/pin.json` from before the rename is migrated on read.
 
-Presence (`presence.rs`, pure, no clock and no Wayland) owns every timer: `IDLE_AFTER` 1500 ms,
+Presence (`presence.rs`, pure, no clock and no Wayland) owns every timer: `IDLE_AFTER` 1500 ms (read only when auto-hide was asked for),
 `EXIT_DURATION` 200 ms, `BOUNCE_DURATION` 240 ms / 6 px, `DIM_DURATION` 120 ms / depth 0.45. Busy —
 thinking, an approval or a question, an unexpired upset hold, an open bubble — pins the idle clock at
 zero, so the sphere never fades mid-turn. Hiding uploads one blank frame and keeps the surface
@@ -237,7 +237,7 @@ here so the next reader does not assume it exists:
 | Subject in `ui-language.md` | Reality in this tree |
 |---|---|
 | click-through "except where an interactive rect is open" | the input region is the sphere's own grab rect (`surface.rs:468-489`, disc + 6 px margin, top 12 px clipped so the bubble tail stays click-through); everything else — panels included — is click-through |
-| "Auto-presence: hide after 1.5 s idle, return on summon" | implemented (`presence.rs:36`, `IDLE_AFTER = 1500 ms`): a 200 ms fade, then the surface stays mapped and blank; any event wakes it and replays the entrance. Busy states hold the clock at zero |
+| "Auto-presence: hide after 1.5 s idle, return on summon" | implemented but **opt-in** (`presence.rs:36` `IDLE_AFTER = 1500 ms`, `Presence::set_auto_hide`): with `--auto-hide` the presence runs a 200 ms fade, then the surface stays mapped and blank, and any event wakes it and replays the entrance; busy states hold the clock at zero. Without the flag an idle sphere stays exactly where it is, because a companion the user just turned on must not look like it crashed |
 | "Ink and pen — drawn marks … closed loops pulse, open lines fade" | no ink module; `bubble.rs` and `card.rs` are the only panel primitives |
 | "Reduced motion: freeze spin, ripple and breath" | no reduced-motion setting is read; the renderer always animates from `t` |
 

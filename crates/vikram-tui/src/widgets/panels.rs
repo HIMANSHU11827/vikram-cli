@@ -39,7 +39,7 @@ const HELP_ROWS: [(&str, &str); 19] = [
     ("Ctrl+T", "show or fold the thinking"),
     ("Ctrl+O", "approvals"),
     ("Ctrl+R", "reverse-search input history"),
-    ("r", "resume selected bot"),
+    ("r", "resume the selected bot (BOTS pane focused)"),
     ("F2", "background tasks"),
     ("F3", "MCP servers"),
     ("F4", "plugins"),

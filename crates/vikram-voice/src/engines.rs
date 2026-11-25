@@ -6,7 +6,7 @@
 
 use crate::asr::WavoRecognizer;
 use crate::{AsrEngineChoice, Result, VoiceConfig, VoiceError};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use vikram_cactus::{Availability, Cactus, ModelKind, models_root, resolve_model, weights_env};
 
 /// A local ASR engine a session can hold. One method for each thing the session asks of it, and
@@ -77,7 +77,7 @@ impl SpeechEngine for WavoSpeechEngine {
     }
 }
 
-/// Cactus (Whistle) behind [`SpeechEngine`], the default local engine.
+/// Cactus (Whistle) behind [`SpeechEngine`], a first-class engine once `cactus_enabled` is on.
 ///
 /// The weight archive is resolved when the engine is built, but nothing is read until the first
 /// utterance: `Cactus::open` is what loads the ~17 MB archive and takes the slot the C API keeps
@@ -85,6 +85,7 @@ impl SpeechEngine for WavoSpeechEngine {
 pub struct CactusSpeechEngine {
     weights: PathBuf,
     language: Option<String>,
+    keywords: Vec<String>,
     engine: Option<Cactus>,
 }
 
@@ -94,11 +95,14 @@ pub struct CactusSpeechEngine {
 const CACTUS_THREADS: usize = 6;
 
 impl CactusSpeechEngine {
-    /// Build from a config. A missing archive is an error here, before any audio is captured.
+    /// Build from a config. A missing archive is an error here, before any audio is captured, and
+    /// a switched-off Cactus is refused before the filesystem is even searched.
     pub fn from_config(config: &VoiceConfig) -> Result<Self> {
+        cactus_guard(config)?;
         Ok(Self {
             weights: cactus_weights(config)?,
             language: config.asr_language.clone(),
+            keywords: split_keywords(&config.asr_keywords),
             engine: None,
         })
     }
@@ -125,9 +129,11 @@ impl SpeechEngine for CactusSpeechEngine {
 
     fn transcribe(&mut self, pcm: &[f32]) -> Result<String> {
         let language = self.language.clone();
+        let keywords = self.keywords.clone();
+        let keywords: Vec<&str> = keywords.iter().map(String::as_str).collect();
         let transcript = self
             .resident()?
-            .transcribe(pcm, language.as_deref())
+            .transcribe_with(pcm, language.as_deref(), Some(&keywords))
             .map_err(|error| VoiceError::Helper(format!("cactus: {error}")))?;
         Ok(transcript.text)
     }
@@ -148,28 +154,60 @@ impl SpeechEngine for CactusSpeechEngine {
     }
 }
 
+/// The refusal every Cactus entry point gives when the operator has not switched the models on.
+/// One sentence, so `voice status`, a spoken turn and the vision tool tell the same truth.
+pub(crate) const CACTUS_DISABLED: &str = "the cactus models are switched off; run `vikram voice config set cactus_enabled true` to use them";
+
+/// Gate a Cactus entry point on [`VoiceConfig::cactus_enabled`]. Nothing is resolved or loaded
+/// while the switch is off: no download, no archive search, no engine library.
+pub(crate) fn cactus_guard(config: &VoiceConfig) -> Result<()> {
+    if config.cactus_enabled {
+        Ok(())
+    } else {
+        Err(VoiceError::EngineUnavailable(CACTUS_DISABLED.to_owned()))
+    }
+}
+
+/// Split the configured keywords into the list the engine takes. Both newlines and commas
+/// separate, because the config file shows a newline-separated list badly and a comma-separated
+/// one well, while the engine's own wire format is newline-separated.
+pub(crate) fn split_keywords(configured: &str) -> Vec<String> {
+    configured
+        .split(['\n', ','])
+        .map(str::trim)
+        .filter(|word| !word.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Where the Whistle archive is: `models_dir` from the config first, then the engine's own
 /// `CACTUS_MODELS_DIR`, then `~/.cache/cactus/models`, with a `CACTUS_WHISTLE_WEIGHTS` file
 /// overriding all of them. Nothing is downloaded here: a missing archive names the command.
 pub(crate) fn cactus_weights(config: &VoiceConfig) -> Result<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    let mut push = |dir: PathBuf| {
-        if !dirs.contains(&dir) {
-            dirs.push(dir);
-        }
-    };
     if let Some(dir) = config.models_dir.clone() {
-        push(dir);
+        dirs.push(dir);
     }
     if let Some(dir) = std::env::var_os(vikram_cactus::DEFAULT_DIR_ENV) {
-        push(PathBuf::from(dir));
+        dirs.push(PathBuf::from(dir));
     }
     if let Some(root) = models_root(std::env::var_os("HOME").map(PathBuf::from).as_deref()) {
-        push(root);
+        dirs.push(root);
     }
 
     let override_file = std::env::var_os(weights_env(ModelKind::Whistle)).map(PathBuf::from);
-    match resolve_model(ModelKind::Whistle, &dirs, override_file.as_deref()) {
+    cactus_weights_in(&dirs, override_file.as_deref())
+}
+
+/// The resolver without the environment, so a test can decide what exists.
+pub(crate) fn cactus_weights_in(dirs: &[PathBuf], override_file: Option<&Path>) -> Result<PathBuf> {
+    let mut searched: Vec<PathBuf> = Vec::new();
+    for dir in dirs {
+        if !searched.contains(dir) {
+            searched.push(dir.clone());
+        }
+    }
+    match resolve_model(ModelKind::Whistle, &searched, override_file) {
         Availability::Ready(file) => Ok(file.path),
         Availability::Missing(reason) => Err(VoiceError::ModelMissing(reason)),
     }
@@ -418,5 +456,25 @@ mod tests {
             .transcribe(&[0.0; 4])
             .unwrap();
         assert_eq!(text, "wavo words for 4 samples");
+    }
+
+    #[test]
+    fn a_switched_off_cactus_is_refused_before_any_archive_is_looked_for() {
+        let off = VoiceConfig::default();
+        assert!(!off.cactus_enabled, "the switch is off out of the box");
+        let err = cactus_guard(&off).expect_err("a default config may not run cactus");
+        assert!(matches!(err, VoiceError::EngineUnavailable(_)), "{err}");
+        assert!(err.to_string().contains("cactus_enabled"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("vikram voice config set cactus_enabled true"),
+            "{err}"
+        );
+
+        let on = VoiceConfig {
+            cactus_enabled: true,
+            ..Default::default()
+        };
+        cactus_guard(&on).expect("switching it on opens the gate");
     }
 }

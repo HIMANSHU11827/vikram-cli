@@ -467,6 +467,11 @@ pub(crate) fn apply_setting(
         "tts_enabled" => set_field(&mut config.tts_enabled, parse_bool(key, value)?, |v| {
             v.to_string()
         }),
+        // The switch that lets Whistle, Mirage and Needle 3 run at all. A value that is not a
+        // bool is refused before anything is written.
+        "cactus_enabled" => set_field(&mut config.cactus_enabled, parse_bool(key, value)?, |v| {
+            v.to_string()
+        }),
         "capture_helper" => set_field(
             &mut config.capture_helper,
             required_text(key, value)?,
@@ -513,6 +518,11 @@ pub(crate) fn apply_setting(
             optional_text(value),
             render_optional_text,
         ),
+        // Not `required_text`: clearing the list is a legitimate choice, and an empty value is
+        // how you clear it.
+        "asr_keywords" => set_field(&mut config.asr_keywords, value.trim().to_string(), |v| {
+            v.clone()
+        }),
         "asr_timeout_secs" => {
             set_field(&mut config.asr_timeout_secs, parse_u64(key, value)?, |v| {
                 v.to_string()
@@ -782,10 +792,25 @@ fn webspeech_line(config: &VoiceConfig) -> String {
     )
 }
 
+/// The master switch for every Cactus model, and the engine that will actually transcribe. With
+/// the switch off and `cactus` selected there is no effective engine: the voice path refuses
+/// rather than silently answering with wavo.
+fn cactus_line(config: &VoiceConfig) -> String {
+    let state = if config.cactus_enabled {
+        "on (Whistle, Mirage, Needle 3)"
+    } else {
+        "off (vikram voice config set cactus_enabled true)"
+    };
+    let engine = match (config.cactus_enabled, config.asr_engine) {
+        (false, AsrEngineChoice::Cactus) => "none — cactus is switched off".to_string(),
+        (_, choice) => choice.to_string(),
+    };
+    format!("cactus models: {state}; asr engine: {engine}")
+}
+
 fn render_path_line() -> String {
     VoiceConfig::config_path().display().to_string()
 }
-
 fn render_show() -> Result<String, String> {
     let config = VoiceConfig::load().map_err(|err| err.to_string())?;
     let json = serde_json::to_string_pretty(&config).map_err(|err| err.to_string())?;
@@ -972,6 +997,7 @@ pub fn run(action: VoiceAction) -> Result<(), String> {
             println!("{}", tts_backend_line(&config));
             println!("{}", stt_backend_line(&config));
             println!("{}", webspeech_line(&config));
+            println!("{}", cactus_line(&config));
             if !status.enabled {
                 println!("voice I/O is off; pass --enable to `voice listen` or `voice say`");
             }
@@ -1111,6 +1137,59 @@ pub fn run(action: VoiceAction) -> Result<(), String> {
         }
         VoiceAction::Chat { .. } => Err("voice chat runs through the async path".into()),
     }
+}
+
+/// The samples of a 16 kHz mono 16-bit WAV. Anything else is refused by name rather than silently
+/// resampled: comparing two models is only meaningful on identical audio.
+fn wav_pcm(bytes: &[u8]) -> Result<Vec<i16>, String> {
+    if bytes.len() < 44 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("not a RIFF/WAVE file".into());
+    }
+    let mut channels = 0u16;
+    let mut rate = 0u32;
+    let mut bits = 0u16;
+    let mut offset = 12usize;
+    while offset + 8 <= bytes.len() {
+        let id = &bytes[offset..offset + 4];
+        let size = u32::from_le_bytes(
+            bytes[offset + 4..offset + 8]
+                .try_into()
+                .map_err(|_| "truncated chunk header".to_owned())?,
+        ) as usize;
+        let body = offset + 8;
+        match id {
+            b"fmt " => {
+                if body + 16 > bytes.len() {
+                    return Err("truncated fmt chunk".into());
+                }
+                channels = u16::from_le_bytes([bytes[body + 2], bytes[body + 3]]);
+                rate = u32::from_le_bytes([
+                    bytes[body + 4],
+                    bytes[body + 5],
+                    bytes[body + 6],
+                    bytes[body + 7],
+                ]);
+                bits = u16::from_le_bytes([bytes[body + 14], bytes[body + 15]]);
+            }
+            b"data" => {
+                if channels != 1 || rate != 16_000 || bits != 16 {
+                    return Err(format!(
+                        "need 16 kHz mono 16-bit audio, got {rate} Hz, {channels} channel(s), {bits}-bit"
+                    ));
+                }
+                let end = (body + size).min(bytes.len());
+                return Ok(bytes[body..end]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| i16::from_le_bytes(*pair))
+                    .collect());
+            }
+            _ => {}
+        }
+        offset = body + size + (size & 1);
+    }
+    Err("no data chunk in the wav".into())
 }
 
 #[cfg(test)]
@@ -1353,6 +1432,56 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             before,
             "a refused value writes nothing"
+        );
+    }
+
+    #[test]
+    fn the_cactus_switch_is_set_and_a_bad_value_writes_nothing() {
+        let (_home, _guard) = temp_home();
+        set("cactus_enabled", "true").expect("a bool saves");
+        assert!(VoiceConfig::load().unwrap().cactus_enabled);
+        set("cactus-enabled", "off").expect("the kebab spelling and the word are accepted");
+        assert!(!VoiceConfig::load().unwrap().cactus_enabled);
+
+        let path = VoiceConfig::config_path();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let err = set("cactus_enabled", "maybe").expect_err("a word is not a bool");
+        assert!(err.contains("cactus_enabled"), "{err}");
+        assert!(err.contains("true or false"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            before,
+            "a refused value writes nothing"
+        );
+    }
+
+    #[test]
+    fn status_shows_the_cactus_switch_and_the_effective_engine() {
+        let off = VoiceConfig::default();
+        let line = cactus_line(&off);
+        assert!(
+            line.starts_with("cactus models: off (vikram voice config set cactus_enabled true)"),
+            "{line}"
+        );
+        assert!(line.contains("asr engine: wavo"), "{line}");
+
+        let on = VoiceConfig {
+            cactus_enabled: true,
+            asr_engine: AsrEngineChoice::Cactus,
+            ..Default::default()
+        };
+        let line = cactus_line(&on);
+        assert!(line.contains("cactus models: on"), "{line}");
+        assert!(line.contains("asr engine: cactus"), "{line}");
+
+        let blocked = VoiceConfig {
+            cactus_enabled: false,
+            asr_engine: AsrEngineChoice::Cactus,
+            ..Default::default()
+        };
+        assert!(
+            cactus_line(&blocked).contains("asr engine: none — cactus is switched off"),
+            "{blocked:?}"
         );
     }
 
@@ -1675,57 +1804,4 @@ mod tests {
         assert!(spoken.len() <= SPOKEN_MAX_BYTES);
         assert!(spoken.chars().all(|c| c == 'é'));
     }
-}
-
-/// The samples of a 16 kHz mono 16-bit WAV. Anything else is refused by name rather than silently
-/// resampled: comparing two models is only meaningful on identical audio.
-fn wav_pcm(bytes: &[u8]) -> Result<Vec<i16>, String> {
-    if bytes.len() < 44 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return Err("not a RIFF/WAVE file".into());
-    }
-    let mut channels = 0u16;
-    let mut rate = 0u32;
-    let mut bits = 0u16;
-    let mut offset = 12usize;
-    while offset + 8 <= bytes.len() {
-        let id = &bytes[offset..offset + 4];
-        let size = u32::from_le_bytes(
-            bytes[offset + 4..offset + 8]
-                .try_into()
-                .map_err(|_| "truncated chunk header".to_owned())?,
-        ) as usize;
-        let body = offset + 8;
-        match id {
-            b"fmt " => {
-                if body + 16 > bytes.len() {
-                    return Err("truncated fmt chunk".into());
-                }
-                channels = u16::from_le_bytes([bytes[body + 2], bytes[body + 3]]);
-                rate = u32::from_le_bytes([
-                    bytes[body + 4],
-                    bytes[body + 5],
-                    bytes[body + 6],
-                    bytes[body + 7],
-                ]);
-                bits = u16::from_le_bytes([bytes[body + 14], bytes[body + 15]]);
-            }
-            b"data" => {
-                if channels != 1 || rate != 16_000 || bits != 16 {
-                    return Err(format!(
-                        "need 16 kHz mono 16-bit audio, got {rate} Hz, {channels} channel(s), {bits}-bit"
-                    ));
-                }
-                let end = (body + size).min(bytes.len());
-                return Ok(bytes[body..end]
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|pair| i16::from_le_bytes(*pair))
-                    .collect());
-            }
-            _ => {}
-        }
-        offset = body + size + (size & 1);
-    }
-    Err("no data chunk in the wav".into())
 }

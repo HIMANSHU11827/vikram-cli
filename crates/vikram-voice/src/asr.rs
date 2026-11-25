@@ -1,7 +1,9 @@
-//! Built-in ASR: Cactus (Whistle) by default, wavo as the operator's alternative.
+//! Built-in ASR: wavo by default, Cactus (Whistle) as an engine the operator can switch on.
 //!
-//! The default engine is Cactus's Whistle archive (`whistle.cact`, 16.9 MB, CPU, no GPU path in
-//! the published engine), reached through `vikram-cactus`; `asr_engine = "wavo"` selects the
+//! With `cactus_enabled` off, a fresh install runs wavo, the pure-Rust engine, and no Cactus
+//! archive is resolved or downloaded. Turning the switch on makes Cactus's Whistle archive
+//! (`whistle.cact`, 16.9 MB, CPU, no GPU path in the published engine) a first-class choice,
+//! reached through `vikram-cactus`; `asr_engine = "wavo"` selects the
 //! pure-Rust Whisper/Parakeet/Moonshine engine on wgpu instead, whose models are GGUF files from
 //! wavo's hub (`handy-computer/*-gguf`). Both are local, exactly one is resident, and only the
 //! chosen one is ever opened. The repo's durable-home convention (`$VIKRAM_HOME`, else
@@ -13,7 +15,8 @@
 
 use crate::cancel::CancelToken;
 use crate::engines::{
-    CactusSpeechEngine, EngineSet, SpeechEngine, WavoSpeechEngine, cactus_weights,
+    CACTUS_DISABLED, CactusSpeechEngine, EngineSet, SpeechEngine, WavoSpeechEngine, cactus_guard,
+    cactus_weights,
 };
 use crate::session::Recognizer;
 use crate::{AsrEngineChoice, Result, StageStatus, VoiceConfig, VoiceError};
@@ -172,13 +175,20 @@ pub fn probe_asr(config: &VoiceConfig) -> StageStatus {
         return StageStatus::Degraded(reason.to_owned());
     }
     match config.asr_engine {
-        AsrEngineChoice::Cactus => match cactus_weights(config) {
-            Ok(weights) => StageStatus::Ready(format!(
-                "built-in cactus (Whistle) at {}",
-                weights.display()
-            )),
-            Err(err) => StageStatus::Missing(err.to_string()),
-        },
+        AsrEngineChoice::Cactus => {
+            // The master switch comes first, so `voice status` never promises a model an operator
+            // has not allowed and never reports the other engine's readiness instead.
+            if !config.cactus_enabled {
+                return StageStatus::Missing(CACTUS_DISABLED.to_owned());
+            }
+            match cactus_weights(config) {
+                Ok(weights) => StageStatus::Ready(format!(
+                    "built-in cactus (Whistle) at {}",
+                    weights.display()
+                )),
+                Err(err) => StageStatus::Missing(err.to_string()),
+            }
+        }
         AsrEngineChoice::Wavo => {
             // A backend or quant the engine cannot use is the ASR stage's problem, said here
             // rather than at the first utterance.
@@ -471,6 +481,10 @@ pub struct AsrEngine {
 impl AsrEngine {
     pub fn new(config: &VoiceConfig) -> Self {
         let model_error = match config.asr_engine {
+            // A switched-off Cactus has no model reason to report: the guard in `unavailable`
+            // owns that answer, and resolving weights here would touch the filesystem for a model
+            // the operator has not allowed.
+            AsrEngineChoice::Cactus if cactus_guard(config).is_err() => None,
             AsrEngineChoice::Cactus => cactus_weights(config).err().map(|err| err.to_string()),
             AsrEngineChoice::Wavo => wavo_model_error(config),
         };
@@ -520,6 +534,13 @@ impl AsrEngine {
         if self.engines.active().is_some() {
             return;
         }
+        // The switch is checked before any engine is built, so a Cactus selection that is off
+        // leaves no resident engine and the turn fails with the gate's own message.
+        if self.config.asr_engine == AsrEngineChoice::Cactus && cactus_guard(&self.config).is_err()
+        {
+            self.engines.select(AsrEngineChoice::Cactus, None);
+            return;
+        }
         let engine = match self.config.asr_engine {
             AsrEngineChoice::Cactus if self.model_error.is_none() => {
                 match CactusSpeechEngine::from_config(&self.config) {
@@ -547,6 +568,13 @@ impl AsrEngine {
     /// The error for a selection with nothing resident: the model's own reason when there is one,
     /// otherwise the engine's.
     fn unavailable(&self) -> VoiceError {
+        // The gate is the first answer, so a switched-off Cactus fails as an unavailable engine
+        // rather than as a missing archive and never invites a retry that cannot work.
+        if self.config.asr_engine == AsrEngineChoice::Cactus
+            && let Err(err) = cactus_guard(&self.config)
+        {
+            return err;
+        }
         if let Some(err) = self.model_error.clone() {
             return VoiceError::ModelMissing(err);
         }
@@ -744,7 +772,7 @@ mod tests {
         assert!(detail.contains("Q4_K_M.gguf"), "{detail}");
     }
 
-    /// A wavo config: the engine these tests drive. Cactus is the shipped default and has its own
+    /// A wavo config: the engine these tests drive. Cactus is the opt-in engine and has its own
     /// test below.
     fn config_with_dir(dir: &Path) -> VoiceConfig {
         VoiceConfig {
@@ -870,10 +898,11 @@ mod tests {
         };
         assert!(ready.contains("built-in wavo"), "{ready}");
 
-        // No whistle.cact in this directory, so the default engine says what is missing instead
+        // No whistle.cact in this directory, so the selected engine says what is missing instead
         // of reporting the engine nobody chose.
         if let StageStatus::Missing(reason) = probe_asr(&VoiceConfig {
             asr_engine: AsrEngineChoice::Cactus,
+            cactus_enabled: true,
             ..config_with_dir(dir.path())
         }) {
             assert!(reason.contains("whistle.cact"), "{reason}");
@@ -894,6 +923,7 @@ mod tests {
 
         let StageStatus::Ready(detail) = probe_asr(&VoiceConfig {
             asr_engine: AsrEngineChoice::Cactus,
+            cactus_enabled: true,
             ..config_with_dir(dir.path())
         }) else {
             panic!("whistle.cact is in models_dir, so cactus must probe ready")
@@ -904,13 +934,11 @@ mod tests {
 
     #[test]
     fn a_cactus_selection_without_weights_names_the_missing_archive() {
+        // Resolved without the environment: `whistle.cact` really is installed in this
+        // machine's cache, so asking the environment would test the cache, not the resolver.
         let dir = tempfile::tempdir().unwrap();
-        let config = VoiceConfig {
-            asr_engine: AsrEngineChoice::Cactus,
-            ..config_with_dir(dir.path())
-        };
-        let mut engine = AsrEngine::new(&config);
-        let err = engine.transcribe(&[0i16; 160]).unwrap_err();
+        let err = crate::engines::cactus_weights_in(&[dir.path().to_path_buf()], None)
+            .expect_err("an empty directory holds no archive");
         assert!(
             matches!(err, VoiceError::ModelMissing(_)),
             "a missing archive is the model's own error: {err}"
@@ -920,8 +948,8 @@ mod tests {
             "the error names the file to fetch: {err}"
         );
         assert!(
-            engine.engines.active().is_none(),
-            "nothing is resident when the archive is absent"
+            err.to_string().contains("cactus download whistle"),
+            "the error names the command that fetches it: {err}"
         );
     }
 
@@ -987,6 +1015,62 @@ mod tests {
             .transcribe_partial(&vec![0i16; MIN_PARTIAL_SAMPLES])
             .unwrap_err();
         assert!(err.to_string().contains(DEFAULT_MODEL), "{err}");
+    }
+
+    #[test]
+    fn a_cactus_selection_switched_off_is_refused_and_never_transcribed_by_wavo() {
+        let dir = tempfile::tempdir().unwrap();
+        // A real-looking archive is present, so the only reason to refuse is the switch.
+        std::fs::File::create(dir.path().join("whistle.cact"))
+            .unwrap()
+            .set_len(17_000_000)
+            .unwrap();
+        let config = VoiceConfig {
+            asr_engine: AsrEngineChoice::Cactus,
+            cactus_enabled: false,
+            ..config_with_dir(dir.path())
+        };
+        let mut engine = AsrEngine::new(&config);
+        let err = engine.transcribe(&[0i16; 160]).unwrap_err();
+        assert!(matches!(err, VoiceError::EngineUnavailable(_)), "{err}");
+        assert!(err.to_string().contains("cactus_enabled"), "{err}");
+        assert!(
+            engine.engines.active().is_none(),
+            "a switched-off cactus must leave no engine resident"
+        );
+        assert_eq!(
+            engine.engines.choice(),
+            AsrEngineChoice::Cactus,
+            "the selection is never swapped for another engine"
+        );
+        assert!(
+            engine.notes().iter().all(|note| !note.contains("wavo")),
+            "wavo must not have run: {:?}",
+            engine.notes()
+        );
+    }
+
+    #[test]
+    fn probe_reports_a_switched_off_cactus_as_off_even_when_the_archive_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::File::create(dir.path().join("whistle.cact"))
+            .unwrap()
+            .set_len(17_000_000)
+            .unwrap();
+        let status = probe_asr(&VoiceConfig {
+            asr_engine: AsrEngineChoice::Cactus,
+            cactus_enabled: false,
+            ..config_with_dir(dir.path())
+        });
+        let StageStatus::Missing(reason) = status else {
+            panic!("a switched-off cactus must not probe ready: {status:?}")
+        };
+        assert!(reason.contains("cactus_enabled"), "{reason}");
+        assert!(
+            reason.contains("vikram voice config set cactus_enabled true"),
+            "{reason}"
+        );
+        assert!(!reason.contains("wavo"), "{reason}");
     }
 
     #[test]

@@ -24,6 +24,13 @@ pub struct Config {
     /// endpoint, key and kind — only the model name changes.
     #[serde(default)]
     pub fallback_model: String,
+    /// Ordered fallback *endpoints* tried, in order, when the provider before them fails
+    /// transiently before producing any output. Where `fallback_model` is a second model on
+    /// the same endpoint, these entries can name a different kind, gateway and key entirely —
+    /// an OpenAI-compatible relay behind the primary, an Anthropic endpoint behind that, and
+    /// so on. Entries whose `model` is empty or whose key cannot be resolved are skipped.
+    #[serde(default)]
+    pub fallback_endpoints: Vec<FallbackEndpoint>,
     /// Which memory backend feeds recall and prompt hooks: "builtin" (default) or the name of
     /// another compiled-in provider. Unknown names are refused at startup.
     #[serde(default = "default_memory_provider")]
@@ -101,6 +108,31 @@ pub struct Config {
     /// a sphere is on screen — the interface asks the process, not the file.
     #[serde(default)]
     pub companion: CompanionMode,
+}
+
+/// One entry in [`Config::fallback_endpoints`]: a complete endpoint specification.
+///
+/// Empty fields inherit the primary configuration's value — `provider`, `base_url` and
+/// `api_key_env` default to whatever the primary uses — so the common case ("same gateway,
+/// different key or model") needs only the fields that differ. `model` is the exception: it
+/// has no inherited default that makes sense, and an entry without one is skipped rather than
+/// guessed at.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FallbackEndpoint {
+    /// Provider kind: `openai` or `anthropic`. Empty inherits the primary's.
+    pub provider: String,
+    /// Endpoint base URL (`/chat/completions` or `/v1/messages` is appended). Empty inherits
+    /// the primary's.
+    pub base_url: String,
+    /// Model this endpoint answers with. Empty disables the entry.
+    pub model: String,
+    /// Environment variable holding this endpoint's key, resolved like `api_key_env`. Empty
+    /// inherits the primary's.
+    pub api_key_env: String,
+    /// Context window this endpoint's model advertises, if the operator knows it. `None`
+    /// inherits the primary's.
+    pub context_window: Option<u64>,
 }
 
 /// The desktop companion's placement, as the operator last chose it in `/settings`.
@@ -567,6 +599,7 @@ impl Default for Config {
         Self {
             provider: default_provider_kind(),
             fallback_model: String::new(),
+            fallback_endpoints: Vec::new(),
             memory_provider: default_memory_provider(),
             base_url: "https://api.openai.com/v1".into(),
             model: String::new(),
@@ -1326,6 +1359,26 @@ mod tests {
         assert_eq!(cfg.provider, "anthropic");
         assert_eq!(cfg.fallback_model, "claude-haiku");
         assert_eq!(cfg.memory_provider, "builtin");
+    }
+
+    #[test]
+    fn fallback_endpoints_round_trip_and_default_to_empty() {
+        assert!(Config::default().fallback_endpoints.is_empty());
+        let cfg: Config = serde_json::from_str(
+            r#"{"model":"m","fallback_endpoints":[
+                {"model":"gpt-4o-mini","api_key_env":"OPENAI_API_KEY"},
+                {"provider":"anthropic","base_url":"https://proxy.example.com","model":"claude-haiku","api_key_env":"ANTHROPIC_API_KEY","context_window":200000}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.fallback_endpoints.len(), 2);
+        assert_eq!(cfg.fallback_endpoints[0].model, "gpt-4o-mini");
+        assert_eq!(cfg.fallback_endpoints[0].provider, "");
+        assert_eq!(cfg.fallback_endpoints[1].provider, "anthropic");
+        assert_eq!(cfg.fallback_endpoints[1].context_window, Some(200_000));
+        let body = serde_json::to_string(&cfg).unwrap();
+        let again: Config = serde_json::from_str(&body).unwrap();
+        assert_eq!(again.fallback_endpoints, cfg.fallback_endpoints);
     }
 
     #[test]

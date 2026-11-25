@@ -294,6 +294,7 @@ fn gate_for(name: &str) -> Option<ToolGate> {
         | "computer.status"
         | "computer.ocr"
         | "computer.read_screen"
+        | "computer.look"
         | "computer.clipboard_read"
         | "system.status"
         | "system.threats" => gate(ActionKind::Read, false, false),
@@ -939,13 +940,13 @@ mod gate_tests {
         assert_eq!(
             counts,
             vec![
-                ("ask", 117),
-                ("edit-ok", 117),
-                ("allow-list", 117),
-                ("smart", 117),
-                ("unattended", 106),
-                ("yolo", 117),
-                ("plan", 54),
+                ("ask", 118),
+                ("edit-ok", 118),
+                ("allow-list", 118),
+                ("smart", 118),
+                ("unattended", 107),
+                ("yolo", 118),
+                ("plan", 55),
             ]
         );
     }
@@ -960,7 +961,7 @@ mod gate_tests {
         assert!(unknown.is_empty(), "unclassified tools: {unknown:?}");
         assert_eq!(
             names.len(),
-            117,
+            118,
             "the builtin tool surface changed; classify the new tool in `gate_for` and update this \
              number only when the change is deliberate"
         );
