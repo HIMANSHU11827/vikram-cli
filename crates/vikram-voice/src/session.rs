@@ -4,7 +4,6 @@ use crate::cloud_stt::CloudRecognizer;
 use crate::cloud_tts::{CloudSynth, OpenAiSynth};
 use crate::helpers::{
     Scratch, first_available, missing_tool_message, pcm_from_bytes, run_cancellable, which,
-    write_wav,
 };
 use crate::player::DevicePlayer;
 use crate::vad::{detect_speech, is_loud};
@@ -98,9 +97,9 @@ pub trait Recognizer: Send {
 /// An engine that can caption a growing buffer while the operator is still speaking.
 ///
 /// Kept apart from [`Recognizer`] on purpose: captioning is only honest on an engine that can
-/// run on a partial take, and the helper paths (whisper-cli, the voxtype CLI) re-transcribe a
-/// whole file per call, so they cannot. A session whose recognizer does not implement this has
-/// no [`VoiceSession::listen_live`] at all rather than one that never fires.
+/// run on a partial take, and wavo is the only engine, with a partial path of its own. A session
+/// whose recognizer does not implement this has no [`VoiceSession::listen_live`] at all rather
+/// than one that never fires.
 pub trait Captioner {
     /// The transcript of the audio so far. A buffer too short to hold a word is an empty
     /// caption, not an error.
@@ -206,73 +205,6 @@ impl AudioSource for HelperSource {
             cancel,
         )?;
         pcm_from_bytes(&bytes)
-    }
-}
-
-pub struct HelperRecognizer {
-    helper: String,
-    model: PathBuf,
-    timeout_secs: u64,
-    sample_rate: u16,
-}
-
-impl HelperRecognizer {
-    pub fn new(config: &VoiceConfig) -> Self {
-        Self {
-            helper: config.asr_helper.clone(),
-            model: config.asr_model.clone(),
-            timeout_secs: config.asr_timeout_secs,
-            sample_rate: config.sample_rate,
-        }
-    }
-}
-
-impl Recognizer for HelperRecognizer {
-    fn transcribe(&mut self, pcm: &[i16]) -> Result<Option<String>> {
-        self.transcribe_cancellable(pcm, &CancelToken::new())
-    }
-
-    fn transcribe_cancellable(
-        &mut self,
-        pcm: &[i16],
-        cancel: &CancelToken,
-    ) -> Result<Option<String>> {
-        cancel.check()?;
-        if self.model.as_os_str().is_empty() || !self.model.is_file() {
-            let reason = if self.model.as_os_str().is_empty() {
-                "asr_model is not configured".into()
-            } else {
-                format!("asr_model {} is not a file", self.model.display())
-            };
-            return Err(VoiceError::ModelMissing(reason));
-        }
-        if which(&self.helper).is_none() {
-            return Err(VoiceError::MissingHelper(missing_tool_message(
-                &self.helper,
-            )));
-        }
-        let scratch = Scratch::new()?;
-        let wav = scratch.path().join("utterance.wav");
-        write_wav(&wav, pcm, self.sample_rate)?;
-        let model = self.model.to_string_lossy();
-        let wav = wav.to_string_lossy();
-        let output = scratch.path().join("transcript");
-        let output_name = output.to_string_lossy();
-        let args = [
-            "-m",
-            &model,
-            "-f",
-            &wav,
-            "-otxt",
-            "-of",
-            &output_name,
-            "--no-prints",
-        ];
-        run_cancellable(&self.helper, &args, None, self.timeout_secs, cancel)?;
-        let text = fs::read_to_string(output.with_extension("txt"))
-            .map_err(|err| VoiceError::Helper(format!("read transcript: {err}")))?;
-        let text = text.trim();
-        Ok((!text.is_empty()).then(|| text.to_owned()))
     }
 }
 
@@ -1152,9 +1084,9 @@ fn samples_for(sample_rate: u16, ms: u64) -> usize {
 }
 
 /// A push-to-talk loop. The four stages are traits so tests run without a microphone or model.
-/// The default source is the built-in cpal engine, the default recognizer the built-in whisper
-/// chain, and the default player the built-in cpal output; helper binaries are only fallback
-/// tiers inside those engines.
+/// The default source is the built-in cpal engine, the default recognizer the built-in wavo
+/// engine, and the default player the built-in cpal output; helper binaries are only fallback
+/// tiers inside capture and synthesis.
 pub struct VoiceSession<S = DeviceSource, R = VoiceRecognizer, Y = VoiceSynth, P = DevicePlayer> {
     config: VoiceConfig,
     cancel: CancelToken,

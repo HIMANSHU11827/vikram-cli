@@ -78,6 +78,13 @@ CREATE TABLE IF NOT EXISTS gateway_delivery_ledger (
 );
 CREATE INDEX IF NOT EXISTS gateway_delivery_ledger_due
     ON gateway_delivery_ledger (state, flood_not_before, created_at);
+CREATE TABLE IF NOT EXISTS gateway_cursors (
+    platform    TEXT    NOT NULL,
+    scope       TEXT    NOT NULL,
+    cursor      TEXT    NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    PRIMARY KEY (platform, scope)
+);
 ";
 
 /// Column list in the order [`row_to_entry`] reads it.
@@ -379,6 +386,45 @@ impl DeliveryLedger {
             )?;
         }
         self.get(&delivery.ledger_id)
+    }
+
+    /// Every persisted inbound cursor for one platform as `(scope, cursor)` pairs.
+    ///
+    /// `scope` namespaces cursors that are per-chat (a Mattermost channel id); platform-global
+    /// cursors (Telegram's update offset, a Matrix `next_batch` token) use `""`.
+    pub fn cursors(&self, platform: &str) -> Result<Vec<(String, String)>, DeliveryError> {
+        let conn = self.lock();
+        let mut statement = conn.prepare(
+            "SELECT scope, cursor FROM gateway_cursors WHERE platform = ?1 ORDER BY scope",
+        )?;
+        let rows = statement.query_map(params![platform], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Upsert one inbound cursor. Called as the poll cursor advances so a restart resumes at the
+    /// last handled update instead of replaying the platform's backlog.
+    pub fn set_cursor(
+        &self,
+        platform: &str,
+        scope: &str,
+        cursor: &str,
+        now: i64,
+    ) -> Result<(), DeliveryError> {
+        self.lock().execute(
+            "INSERT INTO gateway_cursors (platform, scope, cursor, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(platform, scope) DO UPDATE SET
+                 cursor = excluded.cursor,
+                 updated_at = excluded.updated_at",
+            params![platform, scope, cursor, now],
+        )?;
+        Ok(())
     }
 
     /// Read one row.

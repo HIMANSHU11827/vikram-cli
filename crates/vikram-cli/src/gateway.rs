@@ -24,8 +24,8 @@ use vikram_gateway::event::MessageEvent;
 use vikram_gateway::host::{
     BuzzPlatform, ChannelPlatform, DingTalkStreamPlatform, DiscordPlatform, EmailPlatform,
     GatewayPlatform, IrcPlatform, MatrixPlatform, MattermostPlatform, NtfyPlatform, PhotonPlatform,
-    SignalPlatform, SimplexPlatform, TelegramPlatform, WeComPlatform, WeixinPlatform,
-    WhatsAppPlatform, YuanbaoPlatform, deliver_verb, serve_with_ledger,
+    ReconnectablePlatform, SignalPlatform, SimplexPlatform, TelegramPlatform, WeComPlatform,
+    WeixinPlatform, WhatsAppPlatform, YuanbaoPlatform, deliver_verb, serve_with_ledger,
 };
 use vikram_gateway::ingress::{
     WebhookHandler, WebhookHub, WebhookPlatform, event_route, serve as serve_webhooks,
@@ -63,7 +63,9 @@ use vikram_gateway::platforms::whatsapp::WhatsAppAdapter;
 use vikram_gateway::platforms::whatsapp_cloud::WhatsAppCloudAdapter;
 use vikram_gateway::platforms::yuanbao::{YuanbaoAdapter, YuanbaoConfig};
 use vikram_gateway::routing::{SessionKeyOptions, build_session_key};
-use vikram_gateway::socket::{TcpLineSocket, TlsLineSocket, WsBinarySocket, WsSocket};
+use vikram_gateway::socket::{
+    SharedLineSocket, TcpLineSocket, TlsLineSocket, WsBinarySocket, WsSocket,
+};
 use vikram_gateway::transport::{ReqwestTransport, SharedTransport};
 use vikram_runtime::config::{Config, vikram_home};
 use vikram_runtime::types::RuntimeEvent;
@@ -147,6 +149,20 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     difference == 0
 }
 
+/// Wrap a built platform in the reconnect supervisor. `rebuild` re-dials the transport and
+/// re-runs `connect(true)`; it must return `Err` when the failure is credential-shaped so the
+/// host keeps failing loudly instead of mistaking a refused token for a dropped socket.
+fn supervised(
+    platform: Arc<dyn GatewayPlatform>,
+    rebuild: impl Fn() -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Arc<dyn GatewayPlatform>, String>> + Send>,
+    > + Send
+    + Sync
+    + 'static,
+) -> Arc<dyn GatewayPlatform> {
+    ReconnectablePlatform::new(platform, Arc::new(rebuild))
+}
+
 pub async fn run(config: Config) -> Result<(), String> {
     let runtime = Runtime::start(config)
         .await
@@ -163,13 +179,31 @@ pub async fn run(config: Config) -> Result<(), String> {
         disabled.push("telegram");
     } else if let Some(token) = env("TELEGRAM_BOT_TOKEN") {
         let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
-        let adapter = TelegramAdapter::new(transport.into_shared(), token);
+        let api_base = env("TELEGRAM_API_BASE");
+        let adapter = TelegramAdapter::new(transport.into_shared(), token.clone());
         // A mirror or a local Bot API server; unset means the public endpoint.
-        let adapter = match env("TELEGRAM_API_BASE") {
+        let adapter = match api_base.clone() {
             Some(base) => adapter.with_api_base(base),
             None => adapter,
         };
-        platforms.push(Arc::new(TelegramPlatform::new(adapter)));
+        platforms.push(supervised(
+            Arc::new(TelegramPlatform::new(adapter)),
+            move || {
+                let token = token.clone();
+                let api_base = api_base.clone();
+                Box::pin(async move {
+                    let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
+                    let mut adapter = TelegramAdapter::new(transport.into_shared(), token);
+                    if let Some(base) = api_base {
+                        adapter = adapter.with_api_base(base);
+                    }
+                    if !adapter.connect(true).await {
+                        return Err("telegram connect probe failed".to_string());
+                    }
+                    Ok(Arc::new(TelegramPlatform::new(adapter)) as Arc<dyn GatewayPlatform>)
+                })
+            },
+        ));
     } else {
         skipped.push("telegram (TELEGRAM_BOT_TOKEN)".into());
     }
@@ -185,9 +219,39 @@ pub async fn run(config: Config) -> Result<(), String> {
         let gateway_url = env("DISCORD_GATEWAY_URL")
             .unwrap_or_else(|| vikram_gateway::platforms::discord::DISCORD_GATEWAY_URL.to_string());
         let socket = WsSocket::connect(&gateway_url).map_err(|err| err.to_string())?;
-        let gateway = DiscordGateway::new(socket.into_shared(), token);
+        let gateway = DiscordGateway::new(socket.into_shared(), token.clone());
         match gateway.identify().await {
-            Ok(()) => platforms.push(Arc::new(DiscordPlatform::new(adapter, gateway))),
+            Ok(()) => {
+                let rebuild_token = token.clone();
+                let rebuild_url = gateway_url.clone();
+                let rebuild_base = env("DISCORD_API_BASE");
+                platforms.push(supervised(
+                    Arc::new(DiscordPlatform::new(adapter, gateway)),
+                    move || {
+                        let token = rebuild_token.clone();
+                        let gateway_url = rebuild_url.clone();
+                        let api_base = rebuild_base.clone();
+                        Box::pin(async move {
+                            let transport =
+                                ReqwestTransport::new().map_err(|err| err.to_string())?;
+                            let mut adapter =
+                                DiscordAdapter::new(transport.into_shared(), token.clone());
+                            if let Some(base) = api_base {
+                                adapter = adapter.with_api_base(base);
+                            }
+                            let socket =
+                                WsSocket::connect(&gateway_url).map_err(|err| err.to_string())?;
+                            let gateway = DiscordGateway::new(socket.into_shared(), token.clone());
+                            gateway
+                                .identify()
+                                .await
+                                .map_err(|err| format!("discord identify: {err}"))?;
+                            Ok(Arc::new(DiscordPlatform::new(adapter, gateway))
+                                as Arc<dyn GatewayPlatform>)
+                        })
+                    },
+                ));
+            }
             Err(err) => eprintln!("[gateway] discord identify failed: {err}"),
         }
     } else {
@@ -202,11 +266,28 @@ pub async fn run(config: Config) -> Result<(), String> {
         (true, _, _) => disabled.push("signal"),
         (false, Some(base), Some(account)) => {
             let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
-            platforms.push(Arc::new(SignalPlatform::new(SignalAdapter::new(
-                transport.into_shared(),
-                base,
-                account,
-            ))));
+            let rebuild_base = base.clone();
+            let rebuild_account = account.clone();
+            platforms.push(supervised(
+                Arc::new(SignalPlatform::new(SignalAdapter::new(
+                    transport.into_shared(),
+                    base,
+                    account,
+                ))),
+                move || {
+                    let base = rebuild_base.clone();
+                    let account = rebuild_account.clone();
+                    Box::pin(async move {
+                        let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
+                        let mut adapter =
+                            SignalAdapter::new(transport.into_shared(), base, account);
+                        if !adapter.connect(true).await {
+                            return Err("signal connect probe failed".to_string());
+                        }
+                        Ok(Arc::new(SignalPlatform::new(adapter)) as Arc<dyn GatewayPlatform>)
+                    })
+                },
+            ));
         }
         _ => skipped.push("signal (SIGNAL_HTTP_URL, SIGNAL_ACCOUNT)".into()),
     }
@@ -216,12 +297,31 @@ pub async fn run(config: Config) -> Result<(), String> {
         (false, Some(topic)) => {
             let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
             let server = env("NTFY_SERVER_URL").unwrap_or_else(|| "https://ntfy.sh".into());
-            platforms.push(Arc::new(NtfyPlatform::new(NtfyAdapter::new(
-                transport.into_shared(),
-                server,
-                topic,
-                env("NTFY_TOKEN"),
-            ))));
+            let rebuild_server = server.clone();
+            let rebuild_topic = topic.clone();
+            let rebuild_token = env("NTFY_TOKEN");
+            platforms.push(supervised(
+                Arc::new(NtfyPlatform::new(NtfyAdapter::new(
+                    transport.into_shared(),
+                    server,
+                    topic,
+                    env("NTFY_TOKEN"),
+                ))),
+                move || {
+                    let server = rebuild_server.clone();
+                    let topic = rebuild_topic.clone();
+                    let token = rebuild_token.clone();
+                    Box::pin(async move {
+                        let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
+                        let mut adapter =
+                            NtfyAdapter::new(transport.into_shared(), server, topic, token);
+                        if !adapter.connect(true).await {
+                            return Err("ntfy connect probe failed".to_string());
+                        }
+                        Ok(Arc::new(NtfyPlatform::new(adapter)) as Arc<dyn GatewayPlatform>)
+                    })
+                },
+            ));
         }
         _ => skipped.push("ntfy (NTFY_TOPIC)".into()),
     }
@@ -236,12 +336,31 @@ pub async fn run(config: Config) -> Result<(), String> {
             let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
             let base =
                 env("WEIXIN_BASE_URL").unwrap_or_else(|| "https://ilinkai.weixin.qq.com".into());
-            platforms.push(Arc::new(WeixinPlatform::new(WeixinAdapter::new(
-                transport.into_shared(),
-                base,
-                account,
-                token,
-            ))));
+            let rebuild_base = base.clone();
+            let rebuild_account = account.clone();
+            let rebuild_token = token.clone();
+            platforms.push(supervised(
+                Arc::new(WeixinPlatform::new(WeixinAdapter::new(
+                    transport.into_shared(),
+                    base,
+                    account,
+                    token,
+                ))),
+                move || {
+                    let base = rebuild_base.clone();
+                    let account = rebuild_account.clone();
+                    let token = rebuild_token.clone();
+                    Box::pin(async move {
+                        let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
+                        let mut adapter =
+                            WeixinAdapter::new(transport.into_shared(), base, account, token);
+                        if !adapter.connect(true).await {
+                            return Err("weixin connect probe failed".to_string());
+                        }
+                        Ok(Arc::new(WeixinPlatform::new(adapter)) as Arc<dyn GatewayPlatform>)
+                    })
+                },
+            ));
         }
         _ => skipped.push("weixin (WEIXIN_ACCOUNT_ID, WEIXIN_TOKEN)".into()),
     }
@@ -250,9 +369,23 @@ pub async fn run(config: Config) -> Result<(), String> {
         disabled.push("simplex");
     } else if let Some(url) = env("SIMPLEX_WS_URL") {
         let socket = WsSocket::connect(&url).map_err(|err| err.to_string())?;
-        platforms.push(Arc::new(SimplexPlatform::new(SimplexAdapter::new(
-            socket.into_shared(),
-        ))));
+        let rebuild_url = url.clone();
+        platforms.push(supervised(
+            Arc::new(SimplexPlatform::new(SimplexAdapter::new(
+                socket.into_shared(),
+            ))),
+            move || {
+                let url = rebuild_url.clone();
+                Box::pin(async move {
+                    let socket = WsSocket::connect(&url).map_err(|err| err.to_string())?;
+                    let mut adapter = SimplexAdapter::new(socket.into_shared());
+                    if !adapter.connect(true).await {
+                        return Err("simplex connect probe failed".to_string());
+                    }
+                    Ok(Arc::new(SimplexPlatform::new(adapter)) as Arc<dyn GatewayPlatform>)
+                })
+            },
+        ));
     } else {
         skipped.push("simplex (SIMPLEX_WS_URL)".into());
     }
@@ -271,11 +404,34 @@ pub async fn run(config: Config) -> Result<(), String> {
                 .await
                 .map_err(|err| err.to_string())?;
             let channel = env("IRC_CHANNEL").unwrap_or_default();
-            platforms.push(Arc::new(IrcPlatform::new(IrcAdapter::new(
-                socket.into_shared(),
-                nickname,
-                channel,
-            ))));
+            let rebuild_server = server.clone();
+            let rebuild_nick = nickname.clone();
+            let rebuild_channel = channel.clone();
+            let rebuild_port = port;
+            platforms.push(supervised(
+                Arc::new(IrcPlatform::new(IrcAdapter::new(
+                    socket.into_shared(),
+                    nickname,
+                    channel,
+                ))),
+                move || {
+                    let server = rebuild_server.clone();
+                    let nickname = rebuild_nick.clone();
+                    let channel = rebuild_channel.clone();
+                    Box::pin(async move {
+                        let socket = TcpLineSocket::connect(&server, rebuild_port)
+                            .await
+                            .map_err(|err| err.to_string())?;
+                        let mut adapter = IrcAdapter::new(socket.into_shared(), nickname, channel);
+                        // connect(true) re-sends NICK/USER/JOIN — the handshake a fresh
+                        // socket needs before any PRIVMSG arrives.
+                        if !adapter.connect(true).await {
+                            return Err("irc registration failed".to_string());
+                        }
+                        Ok(Arc::new(IrcPlatform::new(adapter)) as Arc<dyn GatewayPlatform>)
+                    })
+                },
+            ));
         }
         _ => skipped.push("irc (IRC_SERVER, IRC_NICKNAME)".into()),
     }
@@ -288,8 +444,28 @@ pub async fn run(config: Config) -> Result<(), String> {
         (true, _, _) => disabled.push("matrix"),
         (false, Some(homeserver), Some(token)) => {
             let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
-            let adapter = MatrixAdapter::new(transport.into_shared(), homeserver, token);
-            platforms.push(Arc::new(MatrixPlatform::new(adapter)));
+            let rebuild_home = homeserver.clone();
+            let rebuild_token = token.clone();
+            platforms.push(supervised(
+                Arc::new(MatrixPlatform::new(MatrixAdapter::new(
+                    transport.into_shared(),
+                    homeserver,
+                    token,
+                ))),
+                move || {
+                    let homeserver = rebuild_home.clone();
+                    let token = rebuild_token.clone();
+                    Box::pin(async move {
+                        let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
+                        let mut adapter =
+                            MatrixAdapter::new(transport.into_shared(), homeserver, token);
+                        if !adapter.connect(true).await {
+                            return Err("matrix connect probe failed".to_string());
+                        }
+                        Ok(Arc::new(MatrixPlatform::new(adapter)) as Arc<dyn GatewayPlatform>)
+                    })
+                },
+            ));
         }
         _ => skipped.push("matrix (MATRIX_HOMESERVER, MATRIX_ACCESS_TOKEN)".into()),
     }
@@ -303,8 +479,30 @@ pub async fn run(config: Config) -> Result<(), String> {
         (true, _, _, _) => disabled.push("mattermost"),
         (false, Some(base), Some(token), Some(channel)) => {
             let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
-            let adapter = MattermostAdapter::new(transport.into_shared(), base, token);
-            platforms.push(Arc::new(MattermostPlatform::new(adapter, channel)));
+            let rebuild_base = base.clone();
+            let rebuild_token = token.clone();
+            let rebuild_channel = channel.clone();
+            platforms.push(supervised(
+                Arc::new(MattermostPlatform::new(
+                    MattermostAdapter::new(transport.into_shared(), base, token),
+                    channel.clone(),
+                )),
+                move || {
+                    let base = rebuild_base.clone();
+                    let token = rebuild_token.clone();
+                    let channel = rebuild_channel.clone();
+                    Box::pin(async move {
+                        let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
+                        let mut adapter =
+                            MattermostAdapter::new(transport.into_shared(), base, token);
+                        if !adapter.connect(true).await {
+                            return Err("mattermost connect probe failed".to_string());
+                        }
+                        Ok(Arc::new(MattermostPlatform::new(adapter, channel))
+                            as Arc<dyn GatewayPlatform>)
+                    })
+                },
+            ));
         }
         _ => skipped
             .push("mattermost (MATTERMOST_URL, MATTERMOST_TOKEN, MATTERMOST_CHANNEL_ID)".into()),
@@ -314,10 +512,24 @@ pub async fn run(config: Config) -> Result<(), String> {
         disabled.push("whatsapp");
     } else if let Some(base) = env("WHATSAPP_BRIDGE_URL") {
         let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
-        platforms.push(Arc::new(WhatsAppPlatform::new(WhatsAppAdapter::new(
-            transport.into_shared(),
-            base,
-        ))));
+        let rebuild_base = base.clone();
+        platforms.push(supervised(
+            Arc::new(WhatsAppPlatform::new(WhatsAppAdapter::new(
+                transport.into_shared(),
+                base,
+            ))),
+            move || {
+                let base = rebuild_base.clone();
+                Box::pin(async move {
+                    let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
+                    let mut adapter = WhatsAppAdapter::new(transport.into_shared(), base);
+                    if !adapter.connect(true).await {
+                        return Err("whatsapp connect probe failed".to_string());
+                    }
+                    Ok(Arc::new(WhatsAppPlatform::new(adapter)) as Arc<dyn GatewayPlatform>)
+                })
+            },
+        ));
     } else {
         skipped.push("whatsapp (WHATSAPP_BRIDGE_URL)".into());
     }
@@ -333,9 +545,37 @@ pub async fn run(config: Config) -> Result<(), String> {
                 .unwrap_or_else(|| vikram_gateway::platforms::wecom::WECOM_WS_URL.to_string());
             let socket = WsSocket::connect(&url).map_err(|err| err.to_string())?;
             let device = env("WECOM_DEVICE_ID").unwrap_or_else(|| "vikram".to_string());
-            let mut adapter = WeComAdapter::new(socket.into_shared(), bot_id, secret, device);
+            let mut adapter = WeComAdapter::new(
+                socket.into_shared(),
+                bot_id.clone(),
+                secret.clone(),
+                device.clone(),
+            );
             if adapter.connect(false).await {
-                platforms.push(Arc::new(WeComPlatform::new(adapter)));
+                let rebuild_url = url.clone();
+                let rebuild_bot = bot_id;
+                let rebuild_secret = secret;
+                let rebuild_device = device;
+                platforms.push(supervised(
+                    Arc::new(WeComPlatform::new(adapter)),
+                    move || {
+                        let url = rebuild_url.clone();
+                        let bot_id = rebuild_bot.clone();
+                        let secret = rebuild_secret.clone();
+                        let device = rebuild_device.clone();
+                        Box::pin(async move {
+                            let socket = WsSocket::connect(&url).map_err(|err| err.to_string())?;
+                            let mut adapter =
+                                WeComAdapter::new(socket.into_shared(), bot_id, secret, device);
+                            // connect(true) re-sends the subscribe frame — the handshake a
+                            // fresh socket needs before callbacks arrive.
+                            if !adapter.connect(true).await {
+                                return Err("wecom subscribe failed".to_string());
+                            }
+                            Ok(Arc::new(WeComPlatform::new(adapter)) as Arc<dyn GatewayPlatform>)
+                        })
+                    },
+                ));
             } else {
                 eprintln!("[gateway] wecom subscription failed; platform skipped");
             }
@@ -388,14 +628,68 @@ pub async fn run(config: Config) -> Result<(), String> {
             let mut adapter = EmailAdapter::new(
                 smtp,
                 Some(imap),
-                from,
+                from.clone(),
                 env("EMAIL_MAILBOX").unwrap_or_else(|| "INBOX".into()),
             );
             if let (Some(user), Some(password)) = (env("EMAIL_USERNAME"), env("EMAIL_PASSWORD")) {
                 adapter = adapter.with_credentials(user, password);
             }
             if adapter.connect(false).await {
-                platforms.push(Arc::new(EmailPlatform::new(adapter)));
+                let rebuild_from = from;
+                let rebuild_smtp = (smtp_host.clone(), smtp_port, tls);
+                let rebuild_imap = (imap_host.clone(), imap_port, tls);
+                let rebuild_user = env("EMAIL_USERNAME");
+                let rebuild_pass = env("EMAIL_PASSWORD");
+                let rebuild_mailbox = env("EMAIL_MAILBOX")
+                    .unwrap_or_else(|| "INBOX".to_string());
+                platforms.push(supervised(
+                    Arc::new(EmailPlatform::new(adapter)),
+                    move || {
+                        let from = rebuild_from.clone();
+                        let (smtp_host, smtp_port, tls) = rebuild_smtp.clone();
+                        let (imap_host, imap_port, _) = rebuild_imap.clone();
+                        let user = rebuild_user.clone();
+                        let pass = rebuild_pass.clone();
+                        let mailbox = rebuild_mailbox.clone();
+                        Box::pin(async move {
+                            let connect_line: SharedLineSocket = if tls {
+                                Arc::new(
+                                    TlsLineSocket::connect(&smtp_host, smtp_port)
+                                        .await
+                                        .map_err(|err| format!("email smtp: {err}"))?,
+                                )
+                            } else {
+                                Arc::new(
+                                    TcpLineSocket::connect(&smtp_host, smtp_port)
+                                        .await
+                                        .map_err(|err| format!("email smtp: {err}"))?,
+                                )
+                            };
+                            let imap: SharedLineSocket = if tls {
+                                Arc::new(
+                                    TlsLineSocket::connect(&imap_host, imap_port)
+                                        .await
+                                        .map_err(|err| format!("email imap: {err}"))?,
+                                )
+                            } else {
+                                Arc::new(
+                                    TcpLineSocket::connect(&imap_host, imap_port)
+                                        .await
+                                        .map_err(|err| format!("email imap: {err}"))?,
+                                )
+                            };
+                            let mut adapter =
+                                EmailAdapter::new(connect_line, Some(imap), from, mailbox);
+                            if let (Some(user), Some(password)) = (user, pass) {
+                                adapter = adapter.with_credentials(user, password);
+                            }
+                            if !adapter.connect(true).await {
+                                return Err("email handshake failed".to_string());
+                            }
+                            Ok(Arc::new(EmailPlatform::new(adapter)) as Arc<dyn GatewayPlatform>)
+                        })
+                    },
+                ));
             } else {
                 eprintln!("[gateway] email SMTP handshake failed; platform skipped");
             }
@@ -429,7 +723,39 @@ pub async fn run(config: Config) -> Result<(), String> {
             );
             let mut adapter = YuanbaoAdapter::new(config, socket, transport.into_shared());
             if adapter.connect(false).await {
-                platforms.push(Arc::new(YuanbaoPlatform::new(adapter)));
+                let rebuild_ws =
+                    env("YUANBAO_WS_URL").unwrap_or_else(|| YuanbaoConfig::default().ws_url);
+                let rebuild_config = YuanbaoConfig {
+                    app_id: env("YUANBAO_APP_ID").unwrap_or_default(),
+                    app_secret: env("YUANBAO_APP_SECRET").unwrap_or_default(),
+                    bot_id: env("YUANBAO_BOT_ID").unwrap_or_default(),
+                    ws_url: rebuild_ws.clone(),
+                    api_domain: env("YUANBAO_API_DOMAIN")
+                        .unwrap_or_else(|| YuanbaoConfig::default().api_domain),
+                    ..YuanbaoConfig::default()
+                };
+                platforms.push(supervised(
+                    Arc::new(YuanbaoPlatform::new(adapter)),
+                    move || {
+                        let config = rebuild_config.clone();
+                        let ws_url = rebuild_ws.clone();
+                        Box::pin(async move {
+                            let socket = Arc::new(
+                                WsBinarySocket::connect(&ws_url)
+                                    .map_err(|err| format!("yuanbao socket: {err}"))?,
+                            );
+                            let transport =
+                                ReqwestTransport::new().map_err(|err| err.to_string())?;
+                            let mut adapter =
+                                YuanbaoAdapter::new(config, socket, transport.into_shared());
+                            // connect(true) re-runs the sign-token + AUTH_BIND handshake.
+                            if !adapter.connect(true).await {
+                                return Err("yuanbao auth bind failed".to_string());
+                            }
+                            Ok(Arc::new(YuanbaoPlatform::new(adapter)) as Arc<dyn GatewayPlatform>)
+                        })
+                    },
+                ));
             } else {
                 eprintln!("[gateway] yuanbao auth bind failed; platform skipped");
             }
@@ -447,10 +773,29 @@ pub async fn run(config: Config) -> Result<(), String> {
     ) {
         (true, _, _) => disabled.push("buzz"),
         (false, Some(_), Some(_)) => match BuzzKeypair::from_env() {
-            Ok(keys) => match BuzzAdapter::dial(keys, BuzzConfig::from_env()) {
+            Ok(keys) => match BuzzAdapter::dial(keys.clone(), BuzzConfig::from_env()) {
                 Ok(mut adapter) => {
                     if adapter.connect(false).await {
-                        platforms.push(Arc::new(BuzzPlatform::new(adapter)));
+                        let rebuild_keys = keys.clone();
+                        let rebuild_config = BuzzConfig::from_env();
+                        platforms.push(supervised(
+                            Arc::new(BuzzPlatform::new(adapter)),
+                            move || {
+                                let keys = rebuild_keys.clone();
+                                let config = rebuild_config.clone();
+                                Box::pin(async move {
+                                    let mut adapter = BuzzAdapter::dial(keys, config)
+                                        .map_err(|err| err.to_string())?;
+                                    // connect(true) re-authenticates (NIP-42) and re-sends the
+                                    // REQ subscriptions from the restored cursors.
+                                    if !adapter.connect(true).await {
+                                        return Err("buzz relay rejected the session".to_string());
+                                    }
+                                    Ok(Arc::new(BuzzPlatform::new(adapter))
+                                        as Arc<dyn GatewayPlatform>)
+                                })
+                            },
+                        ));
                     } else {
                         eprintln!("[gateway] buzz relay rejected the session; platform skipped");
                     }
@@ -471,11 +816,33 @@ pub async fn run(config: Config) -> Result<(), String> {
         (false, Some(client_id), Some(client_secret)) => {
             let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
             let stream = vikram_gateway::platforms::dingtalk_stream::DingTalkStream::new(
-                DingTalkCredential::new(client_id, client_secret),
+                DingTalkCredential::new(client_id.clone(), client_secret.clone()),
                 transport.into_shared(),
             );
             match stream.connect().await {
-                Ok(_) => platforms.push(Arc::new(DingTalkStreamPlatform::new(stream))),
+                Ok(_) => {
+                    let rebuild_client = client_id;
+                    let rebuild_secret = client_secret;
+                    platforms.push(supervised(
+                        Arc::new(DingTalkStreamPlatform::new(stream)),
+                        move || {
+                            let client_id = rebuild_client.clone();
+                            let client_secret = rebuild_secret.clone();
+                            Box::pin(async move {
+                                let transport =
+                                    ReqwestTransport::new().map_err(|err| err.to_string())?;
+                                let stream =
+                                    vikram_gateway::platforms::dingtalk_stream::DingTalkStream::new(
+                                        DingTalkCredential::new(client_id, client_secret),
+                                        transport.into_shared(),
+                                    );
+                                stream.connect().await.map_err(|err| err.to_string())?;
+                                Ok(Arc::new(DingTalkStreamPlatform::new(stream))
+                                    as Arc<dyn GatewayPlatform>)
+                            })
+                        },
+                    ));
+                }
                 Err(err) => {
                     eprintln!("[gateway] dingtalk stream connect failed: {err}; platform skipped")
                 }

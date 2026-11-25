@@ -920,13 +920,38 @@ impl Store {
         Ok(out)
     }
 
-    /// FTS5-backed session message search with optional agent/project/time filters, joining
-    /// `session_fts` to `sessions`. `since_ms == 0` disables the time filter.
+    /// The (user, profile) a session was stamped with at creation. `None` for either dimension
+    /// means the session predates identity stamping — it is unscoped, the same convention
+    /// `entities.profile_id IS NULL` follows for machine-wide rows.
+    pub fn session_ownership(&self, id: &SessionId) -> Result<(Option<UserId>, Option<ProfileId>)> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT user_id, profile_id FROM sessions WHERE id = ?1",
+            params![id.as_str()],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?.map(UserId::new),
+                    r.get::<_, Option<String>>(1)?.map(ProfileId::new),
+                ))
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+        .map(|row| row.unwrap_or((None, None)))
+    }
+
+    /// FTS5-backed session message search with optional agent/project/owner/time filters, joining
+    /// `session_fts` to `sessions`. A `None` filter disables that dimension; a `Some` filter admits
+    /// sessions stamped with that owner *or* left unscoped (`NULL`), matching how unscoped entities
+    /// stay machine-wide. `since_ms == 0` disables the time filter.
+    #[allow(clippy::too_many_arguments)]
     pub fn search_session_text_filtered(
         &self,
         query: &str,
         bot_filter: Option<&BotId>,
         project_filter: Option<&ProjectId>,
+        user_filter: Option<&UserId>,
+        profile_filter: Option<&ProfileId>,
         since_ms: u64,
         limit: usize,
     ) -> Result<Vec<(SessionId, String)>> {
@@ -937,13 +962,25 @@ impl Store {
                    WHERE session_fts MATCH ?1 \
                      AND (?2 IS NULL OR s.bot_id = ?2) \
                      AND (?3 IS NULL OR s.project_id = ?3) \
-                     AND (?4 = 0 OR s.updated_ms >= ?4) \
-                   ORDER BY rank LIMIT ?5";
+                     AND (?4 IS NULL OR s.user_id IS NULL OR s.user_id = ?4) \
+                     AND (?5 IS NULL OR s.profile_id IS NULL OR s.profile_id = ?5) \
+                     AND (?6 = 0 OR s.updated_ms >= ?6) \
+                   ORDER BY rank LIMIT ?7";
         let agent = bot_filter.map(|a| a.as_str().to_owned());
         let project = project_filter.map(|p| p.as_str().to_owned());
+        let user = user_filter.map(|u| u.as_str().to_owned());
+        let profile = profile_filter.map(|p| p.as_str().to_owned());
         if let Ok(mut stmt) = conn.prepare(sql)
             && let Ok(rows) = stmt.query_map(
-                params![query, agent, project, since_ms as i64, limit as i64],
+                params![
+                    query,
+                    agent,
+                    project,
+                    user,
+                    profile,
+                    since_ms as i64,
+                    limit as i64
+                ],
                 |r| {
                     Ok((
                         SessionId::new(r.get::<_, String>(0)?),

@@ -94,7 +94,8 @@ impl SimplexAdapter {
                 .await
                 .map_err(|err| err.to_string())?
             else {
-                return Ok(None);
+                // End of stream means the socket died; surface it so the host re-dials.
+                return Err("simplex socket closed".to_string());
             };
             let Ok(value) = serde_json::from_str::<Value>(&line) else {
                 continue;

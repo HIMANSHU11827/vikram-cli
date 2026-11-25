@@ -20,6 +20,9 @@ ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 # Pure Rust on wgpu: Vulkan on this machine, and it falls back to CPU by itself when no GPU
 # device exists. `hub` adds model downloads; the CLI features of the crate stay off.
 wavo = { path = "../../vendor/wavo", default-features = false, features = ["hub"] }
+# The default local engine: Whistle for speech. Safe handle only — every `unsafe` call into
+# libcactus lives in `vikram-cactus-sys`, so this crate's `unsafe_code = "forbid"` still holds.
+vikram-cactus = { path = "../vikram-cactus" }
 
 [dev-dependencies]
 tempfile.workspace = true

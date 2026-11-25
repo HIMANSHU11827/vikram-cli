@@ -1,0 +1,22 @@
+[package]
+name = "vikram-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Preprocessing on the integrated GPU (wgpu/Vulkan) for VIKRAM's vision and audio plumbing"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+# Pinned to the version vendor/wavo already resolves (Cargo.lock), so the
+# workspace keeps a single wgpu copy. Same feature set wavo enables on Linux.
+wgpu = { version = "30.0.2", default-features = false, features = [
+    "std",
+    "wgsl",
+    "vulkan",
+] }
+# Already in Cargo.lock via vendor/wavo; used only to block on wgpu's futures.
+pollster = "1.0.3"

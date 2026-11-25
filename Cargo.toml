@@ -18,13 +18,16 @@ members = [
     "crates/vikram-terminals",
     "crates/vikram-gateway",
     "crates/vikram-voice",
+    "crates/vikram-cactus",
+    "crates/vikram-cactus-sys",
     "crates/vikram-link",
     "crates/vikram-companion",
     "crates/vikram-companion-overlay",
+    "crates/vikram-gpu",
 ]
 
 [workspace.package]
-version = "2.0.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/VIKRAM-CLI/vikram"
@@ -46,6 +49,7 @@ vikram-acp = { path = "crates/vikram-acp" }
 vikram-terminals = { path = "crates/vikram-terminals" }
 vikram-gateway = { path = "crates/vikram-gateway" }
 vikram-voice = { path = "crates/vikram-voice" }
+vikram-cactus = { path = "crates/vikram-cactus" }
 vikram-link = { path = "crates/vikram-link" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

@@ -1,17 +1,22 @@
-//! Built-in ASR: wavo, a pure-Rust Whisper/Parakeet/Moonshine engine on wgpu.
+//! Built-in ASR: Cactus (Whistle) by default, wavo as the operator's alternative.
 //!
-//! Models are GGUF files from wavo's hub (`handy-computer/*-gguf`). The repo's durable-home
-//! convention (`$VIKRAM_HOME`, else `~/.vikram`) holds them under `<home>/models`, so a fresh
-//! machine downloads the default model on the first utterance, not at `status` time. An explicit
-//! `asr_model` may be a downloaded `.gguf` path or any wavo hub name. A missing model is a real
-//! error naming what to fetch — never a silent pass. The whisper-cli helper stays as a last-resort
-//! fallback tier, and a wavo failure that reaches it is recorded as a degrade note for
-//! `VoiceStatus`.
+//! The default engine is Cactus's Whistle archive (`whistle.cact`, 16.9 MB, CPU, no GPU path in
+//! the published engine), reached through `vikram-cactus`; `asr_engine = "wavo"` selects the
+//! pure-Rust Whisper/Parakeet/Moonshine engine on wgpu instead, whose models are GGUF files from
+//! wavo's hub (`handy-computer/*-gguf`). Both are local, exactly one is resident, and only the
+//! chosen one is ever opened. The repo's durable-home convention (`$VIKRAM_HOME`, else
+//! `~/.vikram`) holds the wavo models under `<home>/models`, so a fresh machine downloads the
+//! default model on the first utterance, not at `status` time; Cactus archives are looked for
+//! under the config's `models_dir`, `CACTUS_MODELS_DIR` and `~/.cache/cactus/models`. A missing
+//! model is a real error naming what to fetch — never a silent pass. There is no external
+//! fallback tier, and an engine failure is recorded as a degrade note for `VoiceStatus`.
 
 use crate::cancel::CancelToken;
-use crate::helpers::{Scratch, run_cancellable, which, write_wav};
+use crate::engines::{
+    CactusSpeechEngine, EngineSet, SpeechEngine, WavoSpeechEngine, cactus_weights,
+};
 use crate::session::Recognizer;
-use crate::{Result, StageStatus, VoiceConfig, VoiceError};
+use crate::{AsrEngineChoice, Result, StageStatus, VoiceConfig, VoiceError};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -161,32 +166,35 @@ pub fn resolve_model(config: &VoiceConfig) -> Result<PathBuf> {
 }
 
 pub fn probe_asr(config: &VoiceConfig) -> StageStatus {
-    let fast_path = config.voxtype_fast_path && which(VOXTYPE).is_some();
-    // A backend or quant the engine cannot use is the ASR stage's problem, said here rather
-    // than at the first utterance.
-    if let Err(err) = backend_of(config).and_then(|_| quant_of(config)) {
-        return StageStatus::Missing(err.to_string());
+    // A selected engine this build cannot run is said here, so `voice status` never reports the
+    // other engine as if it were the one the operator chose.
+    if let Some(reason) = config.asr_engine.unavailable() {
+        return StageStatus::Degraded(reason.to_owned());
     }
-    let detail = match resolve_model(config) {
-        Ok(model) => format!(
-            "built-in wavo ({}) at {}",
-            describe(config),
-            model.display()
-        ),
-        Err(err) => {
-            if fast_path {
-                return StageStatus::Degraded(format!(
-                    "voxtype fast path only; built-in wavo model missing: {err}"
-                ));
+    match config.asr_engine {
+        AsrEngineChoice::Cactus => match cactus_weights(config) {
+            Ok(weights) => StageStatus::Ready(format!(
+                "built-in cactus (Whistle) at {}",
+                weights.display()
+            )),
+            Err(err) => StageStatus::Missing(err.to_string()),
+        },
+        AsrEngineChoice::Wavo => {
+            // A backend or quant the engine cannot use is the ASR stage's problem, said here
+            // rather than at the first utterance.
+            if let Err(err) = backend_of(config).and_then(|_| quant_of(config)) {
+                return StageStatus::Missing(err.to_string());
             }
-            return StageStatus::Missing(err.to_string());
+            match resolve_model(config) {
+                Ok(model) => StageStatus::Ready(format!(
+                    "built-in wavo ({}) at {}",
+                    describe(config),
+                    model.display()
+                )),
+                Err(err) => StageStatus::Missing(err.to_string()),
+            }
         }
-    };
-    StageStatus::Ready(if fast_path {
-        format!("voxtype fast path; {detail}")
-    } else {
-        detail
-    })
+    }
 }
 
 /// `whisper-base.en, quant q4_k_m, backend vulkan` for a model named by hub; `backend vulkan`
@@ -245,6 +253,17 @@ impl WavoRecognizer {
     /// The adapter the model is running on, or `None` before the first utterance.
     pub fn adapter(&self) -> Option<&str> {
         self.adapter.as_deref()
+    }
+
+    /// True once the model is in memory.
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.model.is_some()
+    }
+
+    /// Drop the model and its adapter label. The next transcription loads it again.
+    pub(crate) fn unload(&mut self) {
+        self.model = None;
+        self.adapter = None;
     }
 
     /// Build from a resolved config: the same source rules the rest of the module uses. An
@@ -344,19 +363,23 @@ impl WavoRecognizer {
         options
     }
 
-    fn transcribe_impl(&mut self, pcm: &[i16], cancel: &CancelToken) -> Result<Option<String>> {
-        cancel.check()?;
+    /// A transcript of already-decoded 16 kHz mono audio. wavo takes f32, so the i16 entry points
+    /// convert once and land here.
+    pub(crate) fn transcribe_audio(&mut self, audio: &[f32]) -> Result<String> {
         let options = self.options();
         let model = self.ensure_loaded()?;
+        let transcript = model.transcribe_with(audio, &options).map_err(wavo_error)?;
+        Ok(transcript.text.trim().to_owned())
+    }
+
+    fn transcribe_impl(&mut self, pcm: &[i16], cancel: &CancelToken) -> Result<Option<String>> {
+        cancel.check()?;
         let audio: Vec<f32> = pcm.iter().map(|sample| *sample as f32 / 32768.0).collect();
-        let transcript = model
-            .transcribe_with(&audio, &options)
-            .map_err(wavo_error)?;
+        let text = self.transcribe_audio(&audio)?;
         // wavo has no abort hook; cancellation lands before inference and on its completion.
         if cancel.is_cancelled() {
             return Err(VoiceError::Cancelled);
         }
-        let text = transcript.text.trim();
         Ok((!text.is_empty()).then(|| text.to_owned()))
     }
 
@@ -395,16 +418,25 @@ impl WavoRecognizer {
     /// A buffer under 100 ms is an empty caption, not an error, and the model must already be on
     /// disk: a caption must never stall on a download or a model that is still missing.
     pub fn transcribe_partial(&mut self, pcm: &[i16]) -> Result<String> {
-        if pcm.len() < MIN_PARTIAL_SAMPLES {
+        let audio: Vec<f32> = pcm.iter().map(|sample| *sample as f32 / 32768.0).collect();
+        self.transcribe_partial_audio(&audio)
+    }
+
+    /// [`WavoRecognizer::transcribe_partial`] for audio already decoded to f32.
+    pub(crate) fn transcribe_partial_audio(&mut self, audio: &[f32]) -> Result<String> {
+        if audio.len() < MIN_PARTIAL_SAMPLES {
             return Ok(String::new());
         }
         let options = self.options();
         let model = self.ensure_resolved()?;
-        let audio: Vec<f32> = pcm.iter().map(|sample| *sample as f32 / 32768.0).collect();
-        let transcript = model
-            .transcribe_with(&audio, &options)
-            .map_err(wavo_error)?;
+        let transcript = model.transcribe_with(audio, &options).map_err(wavo_error)?;
         Ok(transcript.text.trim().to_owned())
+    }
+
+    /// Load the caption model if it is already on disk, so the first caption does not pay for a
+    /// GPU kernel compile while the operator is talking.
+    pub(crate) fn warm(&mut self) -> Result<()> {
+        self.ensure_resolved().map(|_| ())
     }
 }
 
@@ -422,134 +454,29 @@ impl Recognizer for WavoRecognizer {
     }
 }
 
-/// The voxtype CLI's name, the one external binary this crate may call — only when it is
-/// already on PATH, never as a requirement.
-pub const VOXTYPE: &str = "voxtype";
-
-/// The transcript is the last paragraph of stdout that is not progress output: `voxtype -q
-/// transcribe` prints VAD and whisper.cpp diagnostics around the text, and the order is not
-/// fixed — a run that ended with `VAD: 2.56s speech (79.5% of audio)` used to return that line
-/// as the transcript. So paragraphs are scanned from the end and the first one that does not
-/// look like a log line wins.
-fn last_paragraph(stdout: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(stdout);
-    let paragraphs: Vec<&str> = text.split("\n\n").map(str::trim).collect();
-    paragraphs
-        .into_iter()
-        .rev()
-        .find(|paragraph| !paragraph.is_empty() && !is_progress_output(paragraph))
-        .map(str::to_owned)
-}
-
-/// Progress lines voxtype prints around the transcript: VAD summaries, whisper.cpp diagnostics
-/// (`whisper_model_load:`, `whisper_backend_init_gpu:`, …), and bracketed status lines.
-fn is_progress_output(paragraph: &str) -> bool {
-    // A transcript paragraph never carries engine chatter. `any` rather than `all` because
-    // voxtype prints its diagnostics in one block: "Loading audio file: …" followed by
-    // "Audio format: …" and "Processing N samples" is a paragraph whose first line is a log
-    // line and whose rest are too, and the old `all` test let it through as a transcript.
-    paragraph.lines().any(|line| {
-        let line = line.trim_start();
-        line.starts_with("VAD")
-            || line.starts_with("Loading audio file")
-            || line.starts_with("Audio format:")
-            || line.starts_with("Processing ")
-            || line.starts_with("Detected language")
-            || line.starts_with("Transcrib")
-            || line.starts_with("whisper_")
-            || line.starts_with("ggml_")
-            || line.starts_with("main:")
-            || line.starts_with("system_info")
-            || line.starts_with('[')
-    })
-}
-
-/// The optional fast path: voxtype's own engine stack (GPU-accelerated where available) over
-/// the same 16 kHz mono WAV. Present only when the binary is detected; absence never affects
-/// the built-in path.
-pub struct VoxtypeRecognizer {
-    timeout_secs: u64,
-    sample_rate: u16,
-}
-
-impl VoxtypeRecognizer {
-    /// `None` when the operator disabled the fast path or the binary is not on PATH.
-    pub fn detect(config: &VoiceConfig) -> Option<Self> {
-        if !config.voxtype_fast_path || which(VOXTYPE).is_none() {
-            return None;
-        }
-        Some(Self {
-            timeout_secs: config.asr_timeout_secs,
-            sample_rate: config.sample_rate,
-        })
-    }
-}
-
-impl Recognizer for VoxtypeRecognizer {
-    fn transcribe(&mut self, pcm: &[i16]) -> Result<Option<String>> {
-        self.transcribe_cancellable(pcm, &CancelToken::new())
-    }
-
-    fn transcribe_cancellable(
-        &mut self,
-        pcm: &[i16],
-        cancel: &CancelToken,
-    ) -> Result<Option<String>> {
-        cancel.check()?;
-        let scratch = Scratch::new()?;
-        let wav = scratch.path().join("utterance.wav");
-        write_wav(&wav, pcm, self.sample_rate)?;
-        let wav = wav.to_string_lossy().into_owned();
-        let stdout = run_cancellable(
-            VOXTYPE,
-            &["-q", "transcribe", &wav],
-            None,
-            self.timeout_secs,
-            cancel,
-        )?;
-        Ok(last_paragraph(&stdout))
-    }
-}
-
-/// The ASR chain: the detected voxtype fast path first, built-in wavo second, the
-/// whisper-cli helper only as a runtime fallback. Every handoff is recorded as a degrade
-/// note for `VoiceStatus`, and a missing model is reported as the model's own error —
-/// whisper-cli needs the same model file, so a missing model is never rescued by the helper.
+/// The ASR engine behind a session: the operator's selected local engine, held through
+/// [`EngineSet`] so only one model is ever resident. Nothing is built until the first utterance
+/// asks for it. A failure is recorded as a degrade note for `VoiceStatus`, a missing model is
+/// reported as the model's own error, and a selection with no implementation is reported as such
+/// rather than transcribed by the other engine.
 pub struct AsrEngine {
-    voxtype: Option<VoxtypeRecognizer>,
-    wavo: Option<WavoRecognizer>,
-    helper: crate::HelperRecognizer,
-    helper_name: String,
+    config: VoiceConfig,
+    engines: EngineSet,
+    /// A wavo model this build cannot use at all (an unknown quant or backend, a file that is not
+    /// there): found at construction so the first utterance fails with the real reason.
     model_error: Option<String>,
     notes: Vec<String>,
 }
 
 impl AsrEngine {
     pub fn new(config: &VoiceConfig) -> Self {
-        let (wavo, model_error) = match WavoRecognizer::from_config(config) {
-            // A config the engine cannot use (an unknown quant or backend) is the model's own
-            // error: there is nothing to try.
-            Err(err) => (None, Some(err.to_string())),
-            Ok(recognizer) => match resolve_model(config) {
-                Ok(_) => (Some(recognizer), None),
-                Err(err) => {
-                    // A hub model that is known but not downloaded is armed: the first
-                    // utterance downloads it. Only an unknown or missing file is an error.
-                    let armed = matches!(source_of(config), ModelSource::Hub(name)
-                        if wavo::hub::lookup(&name).is_ok());
-                    if armed {
-                        (Some(recognizer), None)
-                    } else {
-                        (None, Some(err.to_string()))
-                    }
-                }
-            },
+        let model_error = match config.asr_engine {
+            AsrEngineChoice::Cactus => cactus_weights(config).err().map(|err| err.to_string()),
+            AsrEngineChoice::Wavo => wavo_model_error(config),
         };
         Self {
-            voxtype: VoxtypeRecognizer::detect(config),
-            wavo,
-            helper: crate::HelperRecognizer::new(config),
-            helper_name: config.asr_helper.clone(),
+            config: config.clone(),
+            engines: EngineSet::new(config.asr_engine),
             model_error,
             notes: Vec::new(),
         }
@@ -559,24 +486,88 @@ impl AsrEngine {
     /// while the operator is already talking. A missing model is not an error here: the mode can
     /// run without captions, and the utterance path reports the real problem when it is used.
     pub fn warm(&mut self) -> Result<()> {
-        match self.wavo.as_mut() {
-            Some(wavo) => wavo.ensure_resolved().map(|_| ()),
+        self.ensure_resident();
+        match self.engines.active_mut() {
+            Some(engine) => engine.warm(),
             None => Ok(()),
         }
     }
 
-    /// A caption for the audio so far: the built-in wavo engine only, never the voxtype CLI
-    /// (it transcribes whole utterances) and never a mid-stream model download.
+    /// A caption for the audio so far: the selected engine's partial path only, never a mid-stream
+    /// model download, and an empty caption from an engine that has no partial path.
     pub fn transcribe_partial(&mut self, pcm: &[i16]) -> Result<String> {
         if pcm.len() < MIN_PARTIAL_SAMPLES {
             return Ok(String::new());
         }
-        match self.wavo.as_mut() {
-            Some(wavo) => wavo.transcribe_partial(pcm),
+        self.ensure_resident();
+        let audio: Vec<f32> = pcm.iter().map(|sample| *sample as f32 / 32768.0).collect();
+        match self
+            .engines
+            .active_mut()
+            .and_then(|engine| engine.transcribe_partial(&audio))
+        {
+            Some(result) => result,
             None => match self.model_error.clone() {
                 Some(err) => Err(VoiceError::ModelMissing(err)),
                 None => Ok(String::new()),
             },
+        }
+    }
+
+    /// Build and install the selected engine on first use, so nothing is read for a status line
+    /// and only the chosen engine ever holds a model.
+    fn ensure_resident(&mut self) {
+        if self.engines.active().is_some() {
+            return;
+        }
+        let engine = match self.config.asr_engine {
+            AsrEngineChoice::Cactus if self.model_error.is_none() => {
+                match CactusSpeechEngine::from_config(&self.config) {
+                    Ok(engine) => Some(Box::new(engine) as Box<dyn SpeechEngine>),
+                    Err(err) => {
+                        self.model_error = Some(err.to_string());
+                        None
+                    }
+                }
+            }
+            AsrEngineChoice::Wavo if self.model_error.is_none() => {
+                match WavoSpeechEngine::from_config(&self.config) {
+                    Ok(engine) => Some(Box::new(engine) as Box<dyn SpeechEngine>),
+                    Err(err) => {
+                        self.model_error = Some(err.to_string());
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        self.engines.select(self.config.asr_engine, engine);
+    }
+
+    /// The error for a selection with nothing resident: the model's own reason when there is one,
+    /// otherwise the engine's.
+    fn unavailable(&self) -> VoiceError {
+        if let Some(err) = self.model_error.clone() {
+            return VoiceError::ModelMissing(err);
+        }
+        VoiceError::EngineUnavailable(self.engines.unavailable().unwrap_or(
+            "the selected ASR engine is not resident; check `vikram voice config set asr_engine`",
+        ).to_owned())
+    }
+}
+
+/// The reason a wavo selection cannot run at all: a config the engine cannot use, or a model file
+/// that is not there. A hub model that is known but not downloaded is armed, not an error.
+fn wavo_model_error(config: &VoiceConfig) -> Option<String> {
+    if let Err(err) = quant_of(config).and_then(|_| backend_of(config)) {
+        return Some(err.to_string());
+    }
+    match resolve_model(config) {
+        Ok(_) => None,
+        Err(err) => {
+            let armed = matches!(source_of(config), ModelSource::Hub(name)
+                if wavo::hub::lookup(&name).is_ok());
+            (!armed).then(|| err.to_string())
         }
     }
 }
@@ -592,29 +583,27 @@ impl Recognizer for AsrEngine {
         cancel: &CancelToken,
     ) -> Result<Option<String>> {
         cancel.check()?;
-        if let Some(voxtype) = self.voxtype.as_mut() {
-            match voxtype.transcribe_cancellable(pcm, cancel) {
-                Ok(text) => return Ok(text),
-                Err(VoiceError::Cancelled) => return Err(VoiceError::Cancelled),
-                Err(err) => self.notes.push(format!(
-                    "voxtype fast path failed: {err}; trying built-in wavo"
-                )),
+        self.ensure_resident();
+        let audio: Vec<f32> = pcm.iter().map(|sample| *sample as f32 / 32768.0).collect();
+        let outcome = match self.engines.active_mut() {
+            Some(engine) => engine.transcribe(&audio),
+            None => Err(self.unavailable()),
+        };
+        match outcome {
+            // wavo has no abort hook; the engines check before inference and here on its
+            // completion, so a cancel is reported rather than a transcript nobody is waiting for.
+            Ok(_) if cancel.is_cancelled() => Err(VoiceError::Cancelled),
+            Ok(text) => Ok((!text.is_empty()).then_some(text)),
+            Err(VoiceError::Cancelled) => Err(VoiceError::Cancelled),
+            Err(err) => {
+                let engine = self.engines.choice();
+                self.notes.push(format!("{engine} engine failed: {err}"));
+                Err(match self.model_error.clone() {
+                    Some(model_err) => VoiceError::ModelMissing(model_err),
+                    None => err,
+                })
             }
         }
-        if let Some(wavo) = self.wavo.as_mut() {
-            match wavo.transcribe_cancellable(pcm, cancel) {
-                Ok(text) => return Ok(text),
-                Err(VoiceError::Cancelled) => return Err(VoiceError::Cancelled),
-                Err(err) => self.notes.push(format!(
-                    "built-in wavo failed: {err}; falling back to {helper_name}",
-                    helper_name = self.helper_name
-                )),
-            }
-        }
-        if let Some(err) = self.model_error.clone() {
-            return Err(VoiceError::ModelMissing(err));
-        }
-        self.helper.transcribe(pcm)
     }
 
     fn notes(&mut self) -> Vec<String> {
@@ -719,7 +708,6 @@ mod tests {
 
         let bad_backend = VoiceConfig {
             asr_backend: "vulcan".into(),
-            voxtype_fast_path: false,
             ..config_with_dir(dir.path())
         };
         let err = WavoRecognizer::from_config(&bad_backend)
@@ -744,7 +732,6 @@ mod tests {
         let config = VoiceConfig {
             asr_quant: "q4_k_m".into(),
             asr_backend: "cpu".into(),
-            voxtype_fast_path: false,
             ..config_with_dir(dir.path())
         };
         let StageStatus::Ready(detail) = probe_asr(&config) else {
@@ -757,8 +744,11 @@ mod tests {
         assert!(detail.contains("Q4_K_M.gguf"), "{detail}");
     }
 
+    /// A wavo config: the engine these tests drive. Cactus is the shipped default and has its own
+    /// test below.
     fn config_with_dir(dir: &Path) -> VoiceConfig {
         VoiceConfig {
+            asr_engine: AsrEngineChoice::Wavo,
             models_dir: Some(dir.to_path_buf()),
             ..Default::default()
         }
@@ -818,17 +808,15 @@ mod tests {
     fn probe_reports_wavo_ready_only_when_the_model_is_on_disk() {
         let missing_dir = tempfile::tempdir().unwrap();
         match probe_asr(&config_with_dir(missing_dir.path())) {
-            StageStatus::Degraded(reason) => assert!(reason.contains("voxtype fast path only")),
             StageStatus::Missing(reason) => assert!(reason.contains(DEFAULT_MODEL), "{reason}"),
             other => panic!("a missing model must not look ready: {other:?}"),
         }
     }
 
     #[test]
-    fn a_chain_without_a_model_fails_with_the_model_error_not_the_helper() {
+    fn a_chain_without_a_model_fails_with_the_model_error() {
         let dir = tempfile::tempdir().unwrap();
         let config = VoiceConfig {
-            voxtype_fast_path: false,
             asr_model: dir.path().join("missing.gguf"),
             ..config_with_dir(dir.path())
         };
@@ -836,44 +824,26 @@ mod tests {
         let err = engine.transcribe(&[0i16; 160]).unwrap_err();
         assert!(matches!(err, VoiceError::ModelMissing(_)));
         assert!(err.to_string().contains("missing.gguf"));
-        assert!(
-            engine.notes().is_empty(),
-            "no degrade note: nothing was tried and silently failed"
-        );
+        let notes = engine.notes();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("missing.gguf"), "{notes:?}");
     }
 
     #[test]
     fn a_known_model_that_is_not_downloaded_still_arms_the_engine() {
         let dir = tempfile::tempdir().unwrap();
         let config = config_with_dir(dir.path());
-        let engine = AsrEngine::new(&config);
+        let mut engine = AsrEngine::new(&config);
+        assert!(engine.model_error.is_none());
+        engine.ensure_resident();
         assert!(
-            engine.wavo.is_some(),
+            engine.engines.active().is_some(),
             "the first utterance downloads the default model"
         );
-        assert!(engine.model_error.is_none());
     }
 
     #[test]
-    fn the_voxtype_fast_path_can_be_switched_off_entirely() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("model.gguf"), b"weights").unwrap();
-        let config = VoiceConfig {
-            voxtype_fast_path: false,
-            asr_model: dir.path().join("model.gguf"),
-            ..config_with_dir(dir.path())
-        };
-        assert!(VoxtypeRecognizer::detect(&config).is_none());
-        let engine = AsrEngine::new(&config);
-        assert!(
-            engine.voxtype.is_none(),
-            "disabled fast path must not be armed"
-        );
-        let _ = engine.wavo.expect("built-in engine must still arm");
-    }
-
-    #[test]
-    fn probe_names_the_engines_the_machine_actually_has() {
+    fn probe_names_the_built_in_wavo_engine() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("model.gguf"), b"weights").unwrap();
         let config = VoiceConfig {
@@ -884,9 +854,75 @@ mod tests {
             panic!("model resolves, so ASR must be ready")
         };
         assert!(detail.contains("built-in wavo"), "{detail}");
-        if VoxtypeRecognizer::detect(&config).is_some() {
-            assert!(detail.contains("voxtype fast path"), "{detail}");
+    }
+
+    #[test]
+    fn probe_reports_the_selected_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("model.gguf"), b"weights").unwrap();
+
+        let StageStatus::Ready(ready) = probe_asr(&VoiceConfig {
+            asr_model: dir.path().join("model.gguf"),
+            asr_engine: AsrEngineChoice::Wavo,
+            ..config_with_dir(dir.path())
+        }) else {
+            panic!("the wavo model resolves, so wavo must probe ready")
+        };
+        assert!(ready.contains("built-in wavo"), "{ready}");
+
+        // No whistle.cact in this directory, so the default engine says what is missing instead
+        // of reporting the engine nobody chose.
+        if let StageStatus::Missing(reason) = probe_asr(&VoiceConfig {
+            asr_engine: AsrEngineChoice::Cactus,
+            ..config_with_dir(dir.path())
+        }) {
+            assert!(reason.contains("whistle.cact"), "{reason}");
+            assert!(reason.contains("cactus download whistle"), "{reason}");
         }
+    }
+
+    #[test]
+    fn probe_finds_the_whistle_archive_the_operator_put_in_models_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let weights = dir.path().join("whistle.cact");
+        // Sparse on purpose: the resolver judges the byte count, and 17 MB of real bytes would
+        // make this test slow for nothing.
+        std::fs::File::create(&weights)
+            .unwrap()
+            .set_len(17_000_000)
+            .unwrap();
+
+        let StageStatus::Ready(detail) = probe_asr(&VoiceConfig {
+            asr_engine: AsrEngineChoice::Cactus,
+            ..config_with_dir(dir.path())
+        }) else {
+            panic!("whistle.cact is in models_dir, so cactus must probe ready")
+        };
+        assert!(detail.contains("cactus (Whistle)"), "{detail}");
+        assert!(detail.contains("whistle.cact"), "{detail}");
+    }
+
+    #[test]
+    fn a_cactus_selection_without_weights_names_the_missing_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = VoiceConfig {
+            asr_engine: AsrEngineChoice::Cactus,
+            ..config_with_dir(dir.path())
+        };
+        let mut engine = AsrEngine::new(&config);
+        let err = engine.transcribe(&[0i16; 160]).unwrap_err();
+        assert!(
+            matches!(err, VoiceError::ModelMissing(_)),
+            "a missing archive is the model's own error: {err}"
+        );
+        assert!(
+            err.to_string().contains("whistle.cact"),
+            "the error names the file to fetch: {err}"
+        );
+        assert!(
+            engine.engines.active().is_none(),
+            "nothing is resident when the archive is absent"
+        );
     }
 
     #[test]
@@ -898,8 +934,8 @@ mod tests {
             asr_language: Some("en".into()),
             ..config_with_dir(dir.path())
         };
-        let engine = AsrEngine::new(&config);
-        let recognizer = engine.wavo.expect("a model file arms the built-in engine");
+        let recognizer =
+            WavoRecognizer::from_config(&config).expect("a model file is a valid config");
         assert_eq!(recognizer.options().language.as_deref(), Some("en"));
     }
 
@@ -913,9 +949,6 @@ mod tests {
             ..config_with_dir(dir.path())
         };
         let recognizer = WavoRecognizer::from_config(&config).expect("a valid config");
-        assert!(recognizer.options().language.is_none());
-        let engine = AsrEngine::new(&config);
-        let recognizer = engine.wavo.expect("a model file arms the built-in engine");
         assert!(recognizer.options().language.is_none());
     }
 
@@ -975,34 +1008,6 @@ mod tests {
     }
 
     #[test]
-    fn voxtype_stdout_parses_to_the_last_paragraph() {
-        let observed = "Loading audio file: \"/tmp/x.wav\"\n\
-                        Processing 176000 samples (11.00s)...\n\
-                        VAD: 8.22s speech (74.7% of audio)\n\n\
-                        And so my fellow Americans, ask not what your country can do for you.\n";
-        assert_eq!(
-            last_paragraph(observed.as_bytes()).as_deref(),
-            Some("And so my fellow Americans, ask not what your country can do for you.")
-        );
-        assert_eq!(last_paragraph(b"\n\n\n"), None);
-        assert_eq!(last_paragraph(b""), None);
-    }
-
-    #[test]
-    fn voxtype_progress_after_the_transcript_is_not_the_transcript() {
-        let observed = "Hello Vikram, this is a voice test.\n\n\
-                        VAD: 2.10s speech (100.0% of audio)\n";
-        assert_eq!(
-            last_paragraph(observed.as_bytes()).as_deref(),
-            Some("Hello Vikram, this is a voice test.")
-        );
-        let logs = "whisper_model_load: n_mels = 80\n\n\
-                    whisper_backend_init_gpu: using Vulkan0 backend\n\n\
-                    VAD backend: Energy\n";
-        assert_eq!(last_paragraph(logs.as_bytes()), None);
-    }
-
-    #[test]
     #[ignore = "hardware/model test: needs a downloaded wavo model and VIKRAM_VOICE_TEST_WAV"]
     fn transcribes_real_speech_with_a_downloaded_model() {
         let Ok(wav) = std::env::var("VIKRAM_VOICE_TEST_WAV") else {
@@ -1024,31 +1029,5 @@ mod tests {
             .expect("real speech must produce a transcript");
         eprintln!("transcript ({:?}): {text}", started.elapsed());
         assert!(text.split_whitespace().count() >= 3);
-    }
-
-    #[test]
-    #[ignore = "hardware/model test: needs VIKRAM_VOICE_TEST_WAV; exercises the detected voxtype fast path"]
-    fn the_voxtype_fast_path_transcribes_real_speech() {
-        let Ok(wav) = std::env::var("VIKRAM_VOICE_TEST_WAV") else {
-            return;
-        };
-        let config = VoiceConfig::default();
-        let mut engine = AsrEngine::new(&config);
-        if engine.voxtype.is_none() {
-            return;
-        }
-        let mut reader = hound::WavReader::open(&wav).expect("fixture wav must decode");
-        let pcm: Vec<i16> = reader.samples::<i16>().map(|s| s.unwrap()).collect();
-        let started = std::time::Instant::now();
-        let text = engine
-            .transcribe(&pcm)
-            .expect("voxtype must run")
-            .expect("real speech must produce a transcript");
-        eprintln!("fast path ({:?}): {text}", started.elapsed());
-        assert!(text.split_whitespace().count() >= 3);
-        assert!(
-            engine.notes().is_empty(),
-            "a healthy fast path leaves no degrade notes"
-        );
     }
 }

@@ -57,8 +57,9 @@ origin/master is still at `196f731`. Architecture is production-grade.
 - [x] Phase D: vikram-voice transport landed at `5a12d42` — `vikram voice
       status|listen|say`, session state machine, energy-gate VAD, helper
       discovery (`crates/vikram-voice`, `crates/vikram-cli/src/voice.rs`).
-      Audio engines (cpal / whisper-rs / piper) are not yet dependencies, so
-      Phase 1 acceptance in voice-plan.md is NOT met — transport only.
+      Audio engines are dependencies now — cpal for capture/playback and wavo
+      for ASR (vendored at `vendor/wavo`); piper is an optional helper. Phase 1
+      acceptance in voice-plan.md remains a separate, later check.
 
 ### Verification
 ```bash

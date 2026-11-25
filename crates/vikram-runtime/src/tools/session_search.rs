@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
 use vikram_contracts::{
-    ActionKind, BotId, PermissionRequest, ProjectId, SideEffect, Trust, VikramError,
+    ActionKind, BotId, PermissionRequest, ProfileId, ProjectId, SideEffect, Trust, UserId,
+    VikramError,
 };
 use vikram_store::Store;
 
@@ -62,8 +63,22 @@ impl Tool for SessionSearch {
             Some(id) => Some(id),
             None => args.get("agent").and_then(Value::as_str).map(BotId::new),
         };
+        // Ownership is the active identity's, never an argument's: sessions stamped with another
+        // user or profile are out of reach, and unscoped (`NULL`) sessions stay visible the same
+        // way unscoped entities do. With no identity selected there is nothing to confine to.
+        let identity = store.get_active_identity().unwrap_or_default();
+        let user = identity.user.as_ref();
+        let profile = identity.profile.as_ref();
         let hits = store
-            .search_session_text_filtered(&q, agent.as_ref(), project.as_ref(), since, limit)
+            .search_session_text_filtered(
+                &q,
+                agent.as_ref(),
+                project.as_ref(),
+                user,
+                profile,
+                since,
+                limit,
+            )
             .map_err(|e| VikramError::Storage(e.to_string()))?;
         if hits.is_empty() {
             // Fallback to LIKE-based search_sessions_page. It searches titles and journal
@@ -83,6 +98,7 @@ impl Tool for SessionSearch {
                 out.extend(
                     page.iter()
                         .filter(|r| agent.as_ref().is_none_or(|a| r.bot.as_ref() == Some(a)))
+                        .filter(|r| owned_by_caller(&store, &r.id, user, profile))
                         .filter(|r| {
                             project
                                 .as_ref()
@@ -116,6 +132,23 @@ impl Tool for SessionSearch {
             ok: true,
         })
     }
+}
+
+/// The LIKE fallback returns `SessionRow`s, which carry no owner columns, so ownership is checked
+/// per row against the same rule the FTS query applies: a session stamped with a different user or
+/// profile is refused, an unstamped one is unscoped. A row whose ownership cannot be read is
+/// denied rather than assumed shared.
+fn owned_by_caller(
+    store: &Store,
+    id: &vikram_contracts::SessionId,
+    user: Option<&UserId>,
+    profile: Option<&ProfileId>,
+) -> bool {
+    let Ok((session_user, session_profile)) = store.session_ownership(id) else {
+        return false;
+    };
+    user.is_none_or(|u| session_user.as_ref().is_none_or(|s| s == u))
+        && profile.is_none_or(|p| session_profile.as_ref().is_none_or(|s| s == p))
 }
 
 /// The bot this call runs as, when it runs as one. `ctx.bot` already carries the session's
@@ -182,6 +215,35 @@ mod tests {
         let out = SessionSearch
             .run(&json!({"query": "sharedneedle", "agent": "bot-b"}), &ctx)
             .unwrap();
+        assert!(out.content.contains(mine.as_str()), "{}", out.content);
+        assert!(!out.content.contains(theirs.as_str()), "{}", out.content);
+    }
+
+    #[test]
+    fn sessions_stamped_with_another_user_are_not_searchable() {
+        let home = tempfile::tempdir().unwrap();
+        let (_guard, ctx) = isolated_ctx(home.path());
+        let db = crate::config::database_path();
+        let store = Store::open(&db).unwrap();
+        let user_a = UserId::new("user-a");
+        let user_b = UserId::new("user-b");
+        let mine = seed_session(&store, None, "crossuserneedle mine");
+        store.set_session_user(&mine, &user_a).unwrap();
+        let theirs = seed_session(&store, None, "crossuserneedle theirs");
+        store.set_session_user(&theirs, &user_b).unwrap();
+        store
+            .set_active_identity(&vikram_store::ActiveIdentity {
+                user: Some(user_a),
+                profile: None,
+                main_agent: None,
+            })
+            .unwrap();
+
+        // The main agent — no bot, no agent — is still confined to its own user's sessions.
+        let out = SessionSearch
+            .run(&json!({"query": "crossuserneedle"}), &ctx)
+            .unwrap();
+        assert!(out.ok, "{}", out.content);
         assert!(out.content.contains(mine.as_str()), "{}", out.content);
         assert!(!out.content.contains(theirs.as_str()), "{}", out.content);
     }

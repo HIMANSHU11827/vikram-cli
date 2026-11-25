@@ -443,13 +443,13 @@ fn session_fts_filtered_and_browse() {
     store.index_session_text(&s2.id, "kafka again").unwrap();
 
     let hits = store
-        .search_session_text_filtered("kafka", Some(&agent), Some(&p.id), 0, 10)
+        .search_session_text_filtered("kafka", Some(&agent), Some(&p.id), None, None, 0, 10)
         .unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].0, s1.id);
 
     let hits = store
-        .search_session_text_filtered("kafka", None, None, now + 5, 10)
+        .search_session_text_filtered("kafka", None, None, None, None, now + 5, 10)
         .unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].0, s2.id);
@@ -458,6 +458,72 @@ fn session_fts_filtered_and_browse() {
     assert_eq!(browsed.len(), 2);
     let total: u64 = browsed.iter().map(|(_, c)| *c).sum();
     assert_eq!(total, 2);
+}
+
+#[test]
+fn session_fts_filtered_respects_session_ownership() {
+    use vikram_contracts::{ProfileId, UserId};
+    let store = Store::open_in_memory().unwrap();
+    let now = now();
+    let user_a = UserId::new("user-a");
+    let user_b = UserId::new("user-b");
+    let profile_a = ProfileId::new("profile-a");
+
+    let mine = store
+        .create_session("Mine", Path::new("/work"), None, now)
+        .unwrap();
+    store.set_session_user(&mine.id, &user_a).unwrap();
+    store.set_session_profile(&mine.id, &profile_a).unwrap();
+    store
+        .index_session_text(&mine.id, "ownershipneedle mine")
+        .unwrap();
+
+    let theirs = store
+        .create_session("Theirs", Path::new("/work"), None, now)
+        .unwrap();
+    store.set_session_user(&theirs.id, &user_b).unwrap();
+    store
+        .index_session_text(&theirs.id, "ownershipneedle theirs")
+        .unwrap();
+
+    let unscoped = store
+        .create_session("Legacy", Path::new("/work"), None, now)
+        .unwrap();
+    store
+        .index_session_text(&unscoped.id, "ownershipneedle legacy")
+        .unwrap();
+
+    assert_eq!(
+        store.session_ownership(&mine.id).unwrap(),
+        (Some(user_a.clone()), Some(profile_a.clone()))
+    );
+    assert_eq!(store.session_ownership(&unscoped.id).unwrap(), (None, None));
+
+    // The caller's own user/profile sees its session plus the unscoped legacy one.
+    let hits = store
+        .search_session_text_filtered(
+            "ownershipneedle",
+            None,
+            None,
+            Some(&user_a),
+            Some(&profile_a),
+            0,
+            10,
+        )
+        .unwrap();
+    let ids: Vec<_> = hits.iter().map(|(id, _)| id.clone()).collect();
+    assert!(ids.contains(&mine.id));
+    assert!(ids.contains(&unscoped.id));
+    assert!(!ids.contains(&theirs.id));
+
+    // Another user sees its own session plus the unscoped one, never user A's.
+    let hits = store
+        .search_session_text_filtered("ownershipneedle", None, None, Some(&user_b), None, 0, 10)
+        .unwrap();
+    let ids: Vec<_> = hits.iter().map(|(id, _)| id.clone()).collect();
+    assert!(ids.contains(&theirs.id));
+    assert!(ids.contains(&unscoped.id));
+    assert!(!ids.contains(&mine.id));
 }
 
 fn journal_message(store: &Store, session: &SessionId, text: &str) {

@@ -668,21 +668,23 @@ impl SseSource for ReqwestSse {
             let Some(response) = slot.as_mut() else {
                 return Ok(None);
             };
-            match response
-                .chunk()
-                .await
-                .map_err(|err| format!("photon sse read: {err}"))?
-            {
-                Some(bytes) => {
+            match response.chunk().await {
+                Ok(Some(bytes)) => {
                     let text = String::from_utf8_lossy(&bytes);
                     self.buffer
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .push_str(&text);
                 }
-                None => {
+                Ok(None) => {
                     *slot = None;
                     return Ok(None);
+                }
+                // A read error leaves a dead response in the slot; drop it so the next call
+                // re-opens the stream instead of failing on the same corpse forever.
+                Err(err) => {
+                    *slot = None;
+                    return Err(format!("photon sse read: {err}"));
                 }
             }
         }

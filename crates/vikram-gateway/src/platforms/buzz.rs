@@ -2136,7 +2136,9 @@ impl BuzzAdapter {
                 .await
                 .map_err(|error| BuzzError::Socket(error.to_string()))?
             else {
-                return Ok(None);
+                // End of stream means the relay socket died; surface it so the host's
+                // reconnect loop re-dials and re-authenticates.
+                return Err(BuzzError::Socket("connection closed".to_string()));
             };
             // A frame that is not a NIP-01 message is ignored, exactly like
             // "_ws_read_loop: ignoring malformed WebSocket frame" (adapter.py:1171).
@@ -3720,7 +3722,7 @@ mod tests {
             json!(["NOTICE", "welcome to the relay"]).to_string(),
             json!(["COUNT", subscription_id(0), {"count": 3}]).to_string(),
         ]);
-        assert!(adapter.next_event().await.expect("no error").is_none());
+        assert!(adapter.next_event().await.is_err());
         assert!(adapter.reached_eose());
         assert_eq!(
             adapter.last_notice().as_deref(),
@@ -3742,13 +3744,7 @@ mod tests {
             .to_string(),
             json!(["EOSE", subscription_id(0)]).to_string(),
         ]);
-        assert!(
-            adapter
-                .next_event()
-                .await
-                .expect("no stream error")
-                .is_none()
-        );
+        assert!(adapter.next_event().await.is_err());
         assert_eq!(adapter.restricted_channels(), vec![CHANNEL.to_string()]);
         assert!(adapter.subscriptions().is_empty());
         // Its cursor is gone, so a late event for it cannot be mistaken for a live conversation.
@@ -3823,7 +3819,7 @@ mod tests {
             event_frame(&subscription_id(0), &event),
         ]);
         assert!(adapter.next_event().await.expect("no error").is_some());
-        assert!(adapter.next_event().await.expect("no error").is_none());
+        assert!(adapter.next_event().await.is_err());
     }
 
     #[tokio::test]
@@ -3909,7 +3905,7 @@ mod tests {
             &subscription_id(0),
             &from_other(BUZZ_CHAT_KIND, vec![channel_tag()], "just chatting", NOW),
         )]);
-        assert!(adapter.next_event().await.expect("no error").is_none());
+        assert!(adapter.next_event().await.is_err());
 
         // `@Name` addresses us; the leading mention is stripped so a command survives.
         socket.script(vec![event_frame(
@@ -3979,7 +3975,7 @@ mod tests {
                 NOW + 4,
             ),
         )]);
-        assert!(adapter.next_event().await.expect("no error").is_none());
+        assert!(adapter.next_event().await.is_err());
     }
 
     #[tokio::test]
@@ -4039,7 +4035,7 @@ mod tests {
         )
         .expect("own event");
         socket.script(vec![event_frame(&subscription_id(0), &echo)]);
-        assert!(adapter.next_event().await.expect("no error").is_none());
+        assert!(adapter.next_event().await.is_err());
         // The echo still advanced the cursor: it is our own event, not an unseen one.
         assert_eq!(
             adapter
@@ -4120,7 +4116,7 @@ mod tests {
             .expect("event");
         assert_eq!(dispatched.source.chat_type, "group");
         assert_eq!(dispatched.text, "hey");
-        assert!(adapter.next_event().await.expect("no error").is_none());
+        assert!(adapter.next_event().await.is_err());
         assert_eq!(adapter.get_chat_info(CHANNEL).await.chat_type, "group");
     }
 
@@ -4130,7 +4126,7 @@ mod tests {
         let adapter = connected(&socket, test_config()).await;
         let housekeeping = from_other(44_100, vec![channel_tag(), p_tag_self()], "", NOW + 5);
         socket.script(vec![event_frame(&subscription_id(0), &housekeeping)]);
-        assert!(adapter.next_event().await.expect("no error").is_none());
+        assert!(adapter.next_event().await.is_err());
         assert_eq!(
             adapter
                 .cursors()
@@ -4164,7 +4160,7 @@ mod tests {
             ),
         )]);
         // Not dispatched from a non-allowed sender...
-        assert!(adapter.next_event().await.expect("no error").is_none());
+        assert!(adapter.next_event().await.is_err());
         // ...but a reaction-only sender that addresses us gets the reference's 👀.
         let reactions: Vec<Value> = socket
             .sent_of("EVENT")

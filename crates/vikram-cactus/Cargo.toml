@@ -1,0 +1,20 @@
+[package]
+name = "vikram-cactus"
+description = "Cactus Compute as VIKRAM's default local engine: Whistle for speech, Mirage for vision, Needle 3 for tool routing."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+vikram-cactus-sys = { path = "../vikram-cactus-sys" }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"

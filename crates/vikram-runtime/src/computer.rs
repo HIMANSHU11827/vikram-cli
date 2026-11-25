@@ -16,8 +16,11 @@
 //!
 //! Text can be read back out of an image, but that is the whole of the "understanding" here:
 //! [`ocr`] runs `tesseract` over a file and [`ocr_screen`] screenshots first, so the model can read
-//! what is on screen instead of guessing from window titles. Nothing *locates* anything: there is no
-//! element search, no widget tree and no coordinates suggestion, so the model still has to work out
+//! what is on screen instead of guessing from window titles. [`look`] goes one step further through
+//! the Cactus Mirage vision engine, which returns text, coarse regions and object boxes. Those boxes
+//! are approximate, they use a 0–1000 scale, and Mirage invents photographic detail on flat
+//! interfaces: it is an OCR and coarse-region sensor, not a UI element classifier. Nothing here
+//! exposes a widget tree or a reliable clickable rectangle, so the model still has to work out
 //! where things are and say what to click.
 //!
 //! X11 support is complete; Wayland is partial by construction, because a Wayland compositor does
@@ -32,6 +35,9 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use vikram_cactus::{
+    Availability, Cactus, CactusError, ModelKind, models_root, resolve_model, weights_env,
+};
 use vikram_contracts::{ActionKind, PermissionRequest, SideEffect, Trust, VikramError};
 
 use crate::tools::{Tool, ToolContext, ToolOutput, ToolRegistry, ToolSpec, canonical_resource};
@@ -42,6 +48,10 @@ pub const TIMEOUT_SECS: u64 = 10;
 /// OCR is not an input event: `tesseract` may load a language model and work over a full-screen
 /// image, so it gets its own, longer budget instead of [`TIMEOUT_SECS`].
 pub const OCR_TIMEOUT_SECS: u64 = 30;
+
+/// The thread count the Mirage engine is given, matching the voice engine's measured default: six
+/// of the eight threads, leaving two for the interface.
+const LOOK_THREADS: usize = 6;
 
 /// Longer than this and `xdotool type` is measured in minutes rather than seconds.
 const MAX_TYPED_CHARS: usize = 10_000;
@@ -579,6 +589,232 @@ fn keep_screen_shot(temp: &Path, workspace_root: &Path) -> Option<String> {
     Some(shot.to_string_lossy().into_owned())
 }
 
+/// A binary PPM (P6) frame: 8-bit RGB, three bytes per pixel, row-major, no padding.
+#[derive(Debug)]
+struct RgbFrame {
+    width: u32,
+    height: u32,
+    rgb: Vec<u8>,
+}
+
+/// Screenshot the whole screen and read it with the Cactus Mirage vision engine.
+///
+/// `grim` is checked before the capture, so a machine without it writes no file and gets the install
+/// hint instead of a dangling path. The capture is a binary PPM written under the workspace and
+/// deleted afterwards: PPM is `grim`'s own output format, so no image decoder is involved.
+///
+/// The answer is Mirage's JSON record of the frame — `scene`, `objects`, `regions`, `text`,
+/// `relations`, `events` and `reasoning` — returned whole. Mirage is an OCR and coarse-region
+/// sensor, not a UI element classifier: its boxes are approximate and use a 0–1000 scale, and it
+/// names photographic objects that a flat interface does not contain.
+pub fn look(workspace_root: &Path) -> Result<String, String> {
+    require_tool("grim")?;
+    let path = temp_look_path(workspace_root);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let target = path.to_string_lossy().into_owned();
+    let captured = run_command("grim", &["-t", "ppm", &target], None);
+    if captured.is_err() {
+        let _ = std::fs::remove_file(&path);
+    }
+    captured?;
+    let looked = look_at(&path);
+    let _ = std::fs::remove_file(&path);
+    looked
+}
+
+/// Read one binary PPM (P6) image with the Cactus Mirage vision engine.
+///
+/// Same sensor, same caveat as [`look`]: real text is read well, boxes are coarse and 0–1000
+/// scaled, and invented objects are possible. Treat the record as evidence to check, not as a
+/// widget tree.
+pub fn look_at(path: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|error| format!("cannot read image {}: {error}", path.display()))?;
+    let frame = parse_ppm(&bytes)?;
+    let weights = mirage_weights()?;
+    describe_frame(&weights, &frame)
+}
+
+/// A fresh PPM path for the vision capture, kept inside the workspace's shots directory.
+///
+/// The file is written by `grim` and removed after the read, so a normal run leaves nothing behind.
+/// The workspace is preferred over the system temp directory because the file is screen content;
+/// when the workspace cannot hold it, the system temp directory is the fallback, as for the other
+/// captures in this module.
+fn temp_look_path(workspace_root: &Path) -> PathBuf {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let name = format!(".vikram/shots/look-{}-{stamp}.ppm", std::process::id());
+    crate::config::resolve_within(workspace_root, Path::new(&name)).unwrap_or_else(|| {
+        std::env::temp_dir().join(format!("vikram-look-{}-{stamp}.ppm", std::process::id()))
+    })
+}
+
+/// Parse the P6 header of a binary PPM and take its pixels.
+///
+/// The header is whitespace-separated fields with `#` comments allowed between them, and exactly one
+/// whitespace byte separates the maximum value from the pixels. After that the body is taken
+/// verbatim: a sample byte may be `0x0A` or `0x23`, so nothing skips whitespace past the header.
+/// Only 8-bit samples are accepted, and the body must be exactly `width * height * 3` bytes — a
+/// short or over-long body means the file is corrupt, and passing it to the engine would either
+/// read past the buffer or describe the wrong frame.
+fn parse_ppm(bytes: &[u8]) -> Result<RgbFrame, String> {
+    let (magic, at) = ppm_token(bytes, 0)?;
+    if magic != b"P6" {
+        return Err(format!(
+            "not a binary PPM (P6) file: magic is {:?}",
+            String::from_utf8_lossy(magic)
+        ));
+    }
+    let (width, at) = ppm_token(bytes, at)?;
+    let width = ppm_field(width, "width")?;
+    let (height, at) = ppm_token(bytes, at)?;
+    let height = ppm_field(height, "height")?;
+    let (maxval, mut at) = ppm_token(bytes, at)?;
+    let maxval = ppm_field(maxval, "maximum value")?;
+
+    if maxval != 255 {
+        return Err(format!(
+            "unsupported PPM maximum value {maxval}; only 8-bit samples (255) are read"
+        ));
+    }
+    if width == 0 || height == 0 {
+        return Err(format!("empty PPM frame: {width}x{height}"));
+    }
+
+    // Exactly one whitespace byte ends the header; `\r\n` still counts as one separator.
+    match bytes.get(at) {
+        Some(b'\r') if bytes.get(at + 1) == Some(&b'\n') => at += 2,
+        Some(byte) if byte.is_ascii_whitespace() => at += 1,
+        _ => return Err("truncated PPM header: no whitespace after the maximum value".to_string()),
+    }
+
+    let expected = u64::from(width) * u64::from(height) * 3;
+    let body = &bytes[at..];
+    if (body.len() as u64) < expected {
+        return Err(format!(
+            "truncated PPM body: {width}x{height} needs {expected} RGB bytes, got {}",
+            body.len()
+        ));
+    }
+    if (body.len() as u64) > expected {
+        return Err(format!(
+            "PPM body is {} bytes, expected exactly {expected} for {width}x{height}",
+            body.len()
+        ));
+    }
+
+    Ok(RgbFrame {
+        width,
+        height,
+        rgb: body.to_vec(),
+    })
+}
+
+/// The next header field, skipping whitespace and `#` comments.
+///
+/// Returns the field and the index just past it, so the caller decides what separates it from the
+/// body.
+fn ppm_token(bytes: &[u8], from: usize) -> Result<(&[u8], usize), String> {
+    let mut at = from;
+    loop {
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        if bytes.get(at) == Some(&b'#') {
+            while at < bytes.len() && bytes[at] != b'\n' {
+                at += 1;
+            }
+            continue;
+        }
+        break;
+    }
+
+    let start = at;
+    while at < bytes.len() && !bytes[at].is_ascii_whitespace() && bytes[at] != b'#' {
+        at += 1;
+    }
+    if start == at {
+        return Err("truncated PPM header: a field is missing".to_string());
+    }
+    Ok((&bytes[start..at], at))
+}
+
+fn ppm_field(token: &[u8], field: &str) -> Result<u32, String> {
+    std::str::from_utf8(token)
+        .ok()
+        .and_then(|text| text.parse::<u32>().ok())
+        .ok_or_else(|| format!("invalid PPM {field}: {:?}", String::from_utf8_lossy(token)))
+}
+
+/// The Mirage weights to load, resolved like the voice engine resolves Whisper's.
+fn mirage_weights() -> Result<PathBuf, String> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push = |dir: PathBuf| {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+    if let Some(dir) = std::env::var_os(vikram_cactus::DEFAULT_DIR_ENV) {
+        push(PathBuf::from(dir));
+    }
+    if let Some(root) = models_root(std::env::var_os("HOME").map(PathBuf::from).as_deref()) {
+        push(root);
+    }
+
+    let override_file = std::env::var_os(weights_env(ModelKind::Mirage)).map(PathBuf::from);
+    mirage_weights_in(&dirs, override_file.as_deref())
+}
+
+/// The search itself, with its inputs passed in so a test never has to mutate the environment.
+fn mirage_weights_in(dirs: &[PathBuf], override_file: Option<&Path>) -> Result<PathBuf, String> {
+    match resolve_model(ModelKind::Mirage, dirs, override_file) {
+        Availability::Ready(file) => Ok(file.path),
+        Availability::Missing(reason) => Err(format!(
+            "computer.look needs the Cactus Mirage vision model: {reason}"
+        )),
+    }
+}
+
+/// Load Mirage over one frame and return its JSON record.
+fn describe_frame(weights: &Path, frame: &RgbFrame) -> Result<String, String> {
+    let engine = Cactus::open(weights, LOOK_THREADS).map_err(|error| match error {
+        CactusError::Busy { loaded } => format!(
+            "Cactus Mirage cannot load: the engine is already open from {} and the C ABI keeps one \
+             model per process; retry once that model is released",
+            loaded.display()
+        ),
+        other => format!("Cactus Mirage cannot open {}: {other}", weights.display()),
+    })?;
+    engine
+        .describe(&frame.rgb, frame.width, frame.height)
+        .map_err(describe_failure)
+}
+
+/// Tell the engine's "needs more room" answer apart from a real failure.
+///
+/// `vikram-cactus` starts its output buffer at 4096 bytes and grows it only when a call returns a
+/// positive count without a NUL terminator. `cactus_describe` instead returns -1 with the size it
+/// needs, which the wrapper currently treats as fatal; every measured Mirage record is larger than
+/// 4096 (5.7 KB for a 1920x1080 desktop). Nothing is wrong with the model or the frame, so the
+/// message names the one constant that fixes it rather than blaming the image.
+fn describe_failure(error: CactusError) -> String {
+    match &error {
+        CactusError::Engine { reason, .. } if reason.contains("output buffer is too small") => {
+            format!(
+                "Cactus Mirage needs a larger output buffer than the 4096 bytes vikram-cactus \
+                 allocates first ({reason}), and that wrapper treats the answer as fatal; raising \
+                 its INITIAL_CAPACITY in crates/vikram-cactus/src/cactus.rs is the fix"
+            )
+        }
+        _ => format!("Cactus Mirage could not describe the frame: {error}"),
+    }
+}
+
 /// Move the pointer to `(x, y)` and click `button` (1 left, 2 middle, 3 right, 4/5 wheel).
 ///
 /// On a Wayland session with `ydotool` installed, the move and the click go through `ydotool`
@@ -887,6 +1123,13 @@ pub fn status() -> String {
         }
     ));
     out.push_str(&format!(
+        "\nvision: {}",
+        match mirage_weights() {
+            Ok(path) => format!("Cactus Mirage (computer.look) from {}", path.display()),
+            Err(reason) => format!("unavailable ({reason})"),
+        }
+    ));
+    out.push_str(&format!(
         "\nwindows: {}",
         window_helper().unwrap_or("unavailable (no wmctrl or xdotool)")
     ));
@@ -971,6 +1214,19 @@ fn truncated(mut text: String) -> String {
         text.push_str("\n… [output truncated]");
     }
     text
+}
+
+/// Like [`reported`], but whole: Mirage answers with a JSON document, and a cut in the middle of it
+/// is a record no caller can parse. A 1920x1080 desktop measured ~6 KB, so returning it whole costs
+/// little; a genuinely huge answer is still a valid document, unlike a truncated one.
+fn reported_json(result: Result<String, String>) -> ToolOutput {
+    match result {
+        Ok(content) => ToolOutput { content, ok: true },
+        Err(err) => ToolOutput {
+            content: err,
+            ok: false,
+        },
+    }
 }
 
 fn arg_str(args: &Value, key: &str) -> Result<String, VikramError> {
@@ -1349,6 +1605,56 @@ impl Tool for ReadScreen {
     }
 }
 
+struct Look;
+
+impl Tool for Look {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "computer.look".into(),
+            description: "Read the screen, or an image file, with the Cactus Mirage vision engine \
+                          and return its JSON record of what it sees: recognised text, coarse \
+                          object and text regions, relations and a reasoning field. It is an OCR \
+                          plus coarse-region sensor, not a UI element classifier: boxes are \
+                          approximate and use a 0–1000 scale (multiply by width/1000 and \
+                          height/1000 for pixels), and objects may be named that are not there."
+                .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Optional image file to read instead of the screen; a relative path is resolved against the workspace root."
+                    }
+                }
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let resource = if args.get("path").is_some() {
+            arg_str(args, "path")?
+        } else {
+            "display".to_string()
+        };
+        Ok(PermissionRequest::new(
+            ActionKind::Read,
+            "computer.look",
+            resource,
+            SideEffect::None,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        if args.get("path").is_none() {
+            return Ok(reported_json(look(&ctx.workspace_root)));
+        }
+        let raw = arg_str(args, "path")?;
+        let (_path, display) = canonical_resource(&ctx.workspace_root, &raw)?;
+        Ok(reported_json(look_at(Path::new(&display))))
+    }
+}
+
 struct ClipboardRead;
 
 impl Tool for ClipboardRead {
@@ -1452,7 +1758,8 @@ impl Tool for Notify {
 /// Register the desktop tools. Registered unconditionally: a machine without `xdotool` still gets
 /// `computer.status`, and the input tools fail with an install hint rather than disappearing from
 /// the tool list — a model that cannot see a tool cannot report that it is missing. The same holds
-/// for `computer.ocr` and `computer.read_screen` without `tesseract`.
+/// for `computer.ocr` and `computer.read_screen` without `tesseract`, and for `computer.look`
+/// without the Mirage archive or a `libcactus` to load it.
 pub fn register(registry: &ToolRegistry) {
     registry.register(Box::new(Screenshot));
     registry.register(Box::new(Click));
@@ -1463,6 +1770,7 @@ pub fn register(registry: &ToolRegistry) {
     registry.register(Box::new(Status));
     registry.register(Box::new(Ocr));
     registry.register(Box::new(ReadScreen));
+    registry.register(Box::new(Look));
     registry.register(Box::new(ClipboardRead));
     registry.register(Box::new(ClipboardWrite));
     registry.register(Box::new(Notify));
@@ -1475,7 +1783,7 @@ mod tests {
     /// A name no package manager, PATH entry or test fixture will ever provide.
     const ABSENT: &str = "vikram-definitely-not-installed-9f3c";
 
-    const ALL: [&str; 12] = [
+    const ALL: [&str; 13] = [
         "computer.screenshot",
         "computer.click",
         "computer.type",
@@ -1485,6 +1793,7 @@ mod tests {
         "computer.status",
         "computer.ocr",
         "computer.read_screen",
+        "computer.look",
         "computer.clipboard_read",
         "computer.clipboard_write",
         "computer.notify",
@@ -2256,5 +2565,234 @@ mod tests {
         assert!(matches!(err, VikramError::ProviderRejected(_)), "{err:?}");
         let err = Notify.run(&json!({}), &ctx()).unwrap_err();
         assert!(matches!(err, VikramError::ProviderRejected(_)), "{err:?}");
+    }
+
+    // --- PPM parsing and the vision path --------------------------------------------------------
+    //
+    // None of these need a GPU, `libcactus` or a real `.cact` archive: the frame parser is pure
+    // bytes, and the archive lookup is given its directories instead of reading the environment.
+
+    /// The header and body `grim -t ppm` writes: `P6`, width, height, `255`, one newline, pixels.
+    fn ppm(width: u32, height: u32, body: &[u8]) -> Vec<u8> {
+        let mut bytes = format!("P6\n{width} {height}\n255\n").into_bytes();
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    #[test]
+    fn a_p6_header_is_read_with_its_dimensions() {
+        let frame = parse_ppm(&ppm(2, 1, &[1, 2, 3, 4, 5, 6])).expect("valid PPM");
+
+        assert_eq!(frame.width, 2);
+        assert_eq!(frame.height, 1);
+        assert_eq!(frame.rgb, vec![1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn comment_lines_between_header_fields_are_skipped() {
+        let mut bytes = b"P6\n# a comment\n2 # another\n1\n255\n".to_vec();
+        bytes.extend_from_slice(&[9, 8, 7, 6, 5, 4]);
+
+        let frame = parse_ppm(&bytes).expect("valid PPM with comments");
+
+        assert_eq!((frame.width, frame.height), (2, 1));
+        assert_eq!(frame.rgb, vec![9, 8, 7, 6, 5, 4]);
+    }
+
+    #[test]
+    fn a_truncated_body_is_refused_with_both_sizes() {
+        let err = parse_ppm(&ppm(2, 2, &[0; 11])).expect_err("short body");
+
+        assert!(err.contains("truncated"), "{err}");
+        assert!(err.contains("12"), "{err}");
+        assert!(err.contains("11"), "{err}");
+    }
+
+    #[test]
+    fn a_wrong_magic_is_not_a_binary_ppm() {
+        let mut bytes = b"P3\n1 1\n255\n".to_vec();
+        bytes.push(0);
+
+        let err = parse_ppm(&bytes).expect_err("P3 is ASCII, not the binary form");
+
+        assert!(err.contains("P6"), "{err}");
+        assert!(err.contains("P3"), "{err}");
+    }
+
+    #[test]
+    fn a_non_8_bit_maxval_is_refused_rather_than_misread() {
+        let mut bytes = b"P6\n1 1\n65535\n".to_vec();
+        bytes.extend_from_slice(&[0; 6]);
+
+        let err = parse_ppm(&bytes).expect_err("16-bit samples");
+
+        assert!(err.contains("65535"), "{err}");
+        assert!(err.contains("255"), "{err}");
+    }
+
+    #[test]
+    fn trailing_bytes_after_the_frame_are_refused() {
+        let err = parse_ppm(&ppm(1, 1, &[1, 2, 3, 4])).expect_err("one byte too many");
+
+        assert!(err.contains('4'), "{err}");
+    }
+
+    #[test]
+    fn the_pixels_are_taken_verbatim_even_when_they_look_like_header_syntax() {
+        // `0x0A` and `0x23` are whitespace and a comment marker in the header, ordinary samples
+        // here; skipping them would shift every following pixel.
+        let frame = parse_ppm(&ppm(1, 1, &[b'\n', b'#', 0])).expect("valid PPM");
+
+        assert_eq!(frame.rgb, vec![b'\n', b'#', 0]);
+    }
+
+    #[test]
+    fn a_header_that_ends_early_is_refused() {
+        let err = parse_ppm(b"P6\n1920 1080\n").expect_err("no maxval, no body");
+
+        assert!(err.contains("truncated"), "{err}");
+    }
+
+    #[test]
+    fn the_missing_archive_names_the_file_and_the_download_command() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let err = mirage_weights_in(&[dir.path().to_path_buf()], None).expect_err("no archive");
+
+        assert!(err.contains("mirage.cact"), "{err}");
+        assert!(err.contains("cactus download mirage"), "{err}");
+    }
+
+    #[test]
+    fn a_present_archive_is_resolved_without_reading_the_environment() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mirage.cact");
+        // The resolver only checks the size floor, so a file of the right length will do.
+        std::fs::write(&path, vec![0_u8; 12 * 1024 * 1024]).expect("fixture archive");
+
+        let found = mirage_weights_in(&[dir.path().to_path_buf()], None).expect("ready");
+
+        assert_eq!(found, path);
+    }
+
+    #[test]
+    fn look_is_registered_as_a_read_of_the_display_or_a_named_file() {
+        let registry = ToolRegistry::with_builtins();
+
+        let req = registry
+            .get("computer.look")
+            .unwrap()
+            .permission(&json!({}))
+            .unwrap();
+        assert_eq!(req.action, ActionKind::Read);
+        assert_eq!(req.verb, "computer.look");
+        assert_eq!(req.resource, "display");
+        assert_eq!(req.side_effect, SideEffect::None);
+        assert_eq!(req.originating_trust, Trust::Model);
+
+        let req = registry
+            .get("computer.look")
+            .unwrap()
+            .permission(&json!({"path": "shots/a.ppm"}))
+            .unwrap();
+        assert_eq!(req.resource, "shots/a.ppm");
+        assert_eq!(req.action, ActionKind::Read);
+
+        // A present but non-string path is a rejection, not a silent capture of the screen.
+        let err = registry
+            .get("computer.look")
+            .unwrap()
+            .permission(&json!({"path": 7}))
+            .unwrap_err();
+        assert!(matches!(err, VikramError::ProviderRejected(_)), "{err:?}");
+    }
+
+    #[test]
+    fn the_look_schema_makes_the_image_optional_and_warns_what_the_boxes_mean() {
+        let registry = ToolRegistry::with_builtins();
+        let spec = registry.get("computer.look").unwrap().spec();
+
+        assert_eq!(spec.name, "computer.look");
+        assert_eq!(spec.schema["type"], "object");
+        assert!(spec.schema["properties"]["path"].is_object());
+        assert!(
+            spec.schema.get("required").is_none(),
+            "the screen is the default, so nothing is required"
+        );
+        assert!(spec.description.contains("0–1000"), "{}", spec.description);
+        assert!(
+            spec.description.contains("not a UI element classifier"),
+            "{}",
+            spec.description
+        );
+    }
+
+    #[test]
+    fn status_reports_the_vision_sensor_present_or_missing() {
+        let out = status();
+
+        assert!(out.contains("\nvision: "), "{out}");
+        if mirage_weights().is_ok() {
+            assert!(out.contains("Cactus Mirage"), "{out}");
+        } else {
+            assert!(out.contains("mirage.cact"), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_full_buffer_is_reported_as_the_wrapper_limit_not_a_model_failure() {
+        let error = CactusError::Engine {
+            call: "cactus_describe",
+            code: -1,
+            reason: "output buffer is too small: 5708 bytes needed".to_string(),
+        };
+
+        let text = describe_failure(error);
+
+        assert!(text.contains("5708"), "{text}");
+        assert!(text.contains("INITIAL_CAPACITY"), "{text}");
+        assert!(text.contains("vikram-cactus/src/cactus.rs"), "{text}");
+    }
+
+    #[test]
+    fn any_other_engine_answering_badly_keeps_the_engine_message() {
+        let error = CactusError::Engine {
+            call: "cactus_describe",
+            code: -7,
+            reason: "the frame is not one of ours".to_string(),
+        };
+
+        let text = describe_failure(error);
+
+        assert!(text.contains("the frame is not one of ours"), "{text}");
+        assert!(text.contains("-7"), "{text}");
+    }
+
+    /// Not part of the default run: it needs `libcactus`, the Mirage archive and a live desktop.
+    ///
+    /// Set `VIKRAM_LOOK_TEST_IMAGE` to read a file instead of capturing the screen.
+    ///
+    /// As of today this FAILS by design of the code it exercises: every measured Mirage record
+    /// exceeds the 4096-byte first buffer `vikram-cactus` allocates, and that crate treats the
+    /// engine's "output buffer is too small" as fatal. The same frame read through
+    /// `vikram-cactus-sys/examples/describe` (which starts at 8192) returns 5708 bytes of JSON, so
+    /// this test is the proof harness for the day that constant is raised.
+    ///
+    /// `CACTUS_LIB_PATH=~/.cache/cactus/engine/4.1.4/libcactus.so \
+    ///  CACTUS_MIRAGE_WEIGHTS=/tmp/opencode/models/mirage.cact \
+    ///  cargo test -p vikram-runtime look_reads_the_real_screen -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs libcactus, mirage.cact and a live desktop"]
+    fn look_reads_the_real_screen() {
+        let json = match std::env::var_os("VIKRAM_LOOK_TEST_IMAGE") {
+            Some(path) => look_at(Path::new(&path)).expect("an image read"),
+            None => look(Path::new(".")).expect("a screen read"),
+        };
+
+        println!("{json}");
+        assert!(
+            json.trim_start().starts_with('{'),
+            "not a JSON record: {json}"
+        );
     }
 }

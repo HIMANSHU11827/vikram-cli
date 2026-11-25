@@ -1167,7 +1167,9 @@ impl DiscordGateway {
                     continue;
                 }
                 Ok(Ok(Some(line))) => line,
-                Ok(Ok(None)) => return Ok(None),
+                // End of stream means the socket thread died: surface it as an error so the
+                // host's reconnect supervisor re-dials instead of polling a dead gateway forever.
+                Ok(Ok(None)) => return Err("discord gateway socket closed".into()),
                 Ok(Err(err)) => return Err(err.to_string()),
             };
             let Ok(value) = serde_json::from_str::<Value>(&line) else {

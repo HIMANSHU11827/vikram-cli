@@ -6,9 +6,11 @@
 //! - [`SandboxProfile::Off`] — no isolation; policy still applies.
 //! - [`SandboxProfile::Build`] — the toolchain, `$CARGO_HOME`, `$RUSTUP_HOME` and the workspace
 //!   target directory are writable and outbound network is shared for the registry; the rest of
-//!   `$HOME` is replaced with an empty tmpfs so the build cannot read private files.
+//!   `$HOME` is replaced with an empty tmpfs so the build cannot read private files. Under
+//!   Seatbelt (macOS) there is no tmpfs, so reads of well-known credential subtrees are denied
+//!   explicitly instead — general `$HOME` reads still work.
 //! - [`SandboxProfile::Strict`] — the workspace is writable, network is unshared, the rest of
-//!   `$HOME` is hidden.
+//!   `$HOME` is hidden (tmpfs under bubblewrap; the same sensitive-subtree denies under Seatbelt).
 //!
 //! [`SandboxProfile::Strict`] is the default, so an existing call site keeps the reach it had.
 //! A denial is reported as a [`SandboxDenial`] that the caller can turn into a one-command
@@ -518,6 +520,10 @@ pub struct Sandbox {
     extra_read_only: Vec<PathBuf>,
     grants: Vec<SandboxGrant>,
     passthrough_reason: Option<String>,
+    /// Set when an enforcing mechanism fails at wrap time (e.g. the Seatbelt profile
+    /// cannot be written): the command then runs on the host and must say so. Shared
+    /// across clones because an escalated copy faces the same wrap path.
+    degraded: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     profile_path: Option<PathBuf>,
     resource_limits: ResourceLimits,
 }
@@ -572,6 +578,7 @@ impl Sandbox {
                 extra_read_only: Vec::new(),
                 grants: Vec::new(),
                 passthrough_reason: Some("sandbox disabled by profile (off)".into()),
+                degraded: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 profile_path: None,
                 resource_limits: limits,
             };
@@ -591,6 +598,7 @@ impl Sandbox {
             extra_read_only,
             grants: Vec::new(),
             passthrough_reason,
+            degraded: std::sync::Arc::new(std::sync::Mutex::new(None)),
             profile_path,
             resource_limits: limits,
         }
@@ -606,6 +614,7 @@ impl Sandbox {
             extra_read_only: Vec::new(),
             grants: Vec::new(),
             passthrough_reason: Some(reason.into()),
+            degraded: std::sync::Arc::new(std::sync::Mutex::new(None)),
             profile_path: None,
             resource_limits: ResourceLimits::default(),
         }
@@ -739,17 +748,39 @@ impl Sandbox {
             ));
         }
         lines.push(landlock_line());
-        if let Some(reason) = &self.passthrough_reason {
+        if let Some(reason) = self
+            .degraded_reason()
+            .or_else(|| self.passthrough_reason.clone())
+        {
             lines.push(format!(
-                "unenforced: {reason} — commands run on the host; policy still applies"
+                "unenforced: {reason} — commands run UNSANDBOXED on the host; \
+                 permission policy still applies"
             ));
         }
         lines.join("\n")
     }
 
-    /// True only when an OS mechanism is actually armed, not a pass-through or the
-    /// Windows Job-Objects stub. Callers gate degraded messaging on this.
+    /// Record that an enforcing mechanism failed while wrapping a command, so the
+    /// command that is about to run on the host is reported as unsandboxed.
+    fn mark_degraded(&self, reason: &str) {
+        if let Ok(mut guard) = self.degraded.lock()
+            && guard.is_none()
+        {
+            *guard = Some(reason.to_string());
+        }
+    }
+
+    fn degraded_reason(&self) -> Option<String> {
+        self.degraded.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    /// True only when an OS mechanism is actually armed, not a pass-through, the
+    /// Windows Job-Objects stub, or a wrap-time degradation. Callers gate degraded
+    /// messaging on this.
     pub fn is_enforced(&self) -> bool {
+        if self.degraded_reason().is_some() {
+            return false;
+        }
         matches!(
             self.mechanism,
             SandboxMechanism::Bubblewrap | SandboxMechanism::Seatbelt
@@ -757,13 +788,24 @@ impl Sandbox {
     }
 
     /// Human-readable degradation notice, or None when enforced / no reason given.
+    /// The wording is deliberately blunt: a pass-through sandbox means the command
+    /// ran with full host filesystem and network access, and the model reading the
+    /// tool result must not mistake that for isolation.
     pub fn enforcement_notice(&self) -> Option<String> {
         if self.is_enforced() {
             return None;
         }
-        let reason = self.passthrough_reason.clone()?;
+        let reason = self
+            .degraded_reason()
+            .or_else(|| self.passthrough_reason.clone())?;
+        let state = if self.profile == SandboxProfile::Off {
+            "disabled"
+        } else {
+            "unavailable"
+        };
         Some(format!(
-            "OS sandbox not enforced ({reason}): running on host; policy still applies."
+            "sandbox {state} ({reason}) — command ran UNSANDBOXED on the host; \
+             no filesystem or network isolation was applied"
         ))
     }
 
@@ -788,17 +830,24 @@ impl Sandbox {
         match self.mechanism {
             SandboxMechanism::Bubblewrap => self.wrap_bubblewrap(cmd, &rules),
             SandboxMechanism::Seatbelt => {
-                let Some(profile) = self.profile_path.clone() else {
-                    return;
-                };
-                if self.write_seatbelt_profile(&rules, &profile).is_err() {
-                    return;
+                let profile = self.profile_path.clone();
+                let written = profile
+                    .as_ref()
+                    .is_some_and(|path| self.write_seatbelt_profile(&rules, path).is_ok());
+                match (profile, written) {
+                    (Some(profile), true) => rewrap(
+                        cmd,
+                        "/usr/bin/sandbox-exec",
+                        vec!["-f".to_string(), profile.display().to_string()],
+                    ),
+                    // Failing open here would run the command with full host access
+                    // while `mechanism` still claims Seatbelt — record the degradation
+                    // so `is_enforced`/`enforcement_notice` report it honestly.
+                    (Some(_), false) => {
+                        self.mark_degraded("seatbelt profile could not be written; running on host")
+                    }
+                    (None, _) => self.mark_degraded("no seatbelt profile path; running on host"),
                 }
-                rewrap(
-                    cmd,
-                    "/usr/bin/sandbox-exec",
-                    vec!["-f".to_string(), profile.display().to_string()],
-                );
             }
             SandboxMechanism::Landlock => {
                 // Landlock is applied from inside a wrapper binary that this crate does not ship.
@@ -817,6 +866,16 @@ impl Sandbox {
     }
 
     fn write_seatbelt_profile(&self, rules: &SandboxRules, path: &Path) -> std::io::Result<()> {
+        std::fs::write(path, self.seatbelt_profile_text(rules))
+    }
+
+    /// The SBPL document for these rules. `file-read*` is allowed globally so
+    /// toolchains, system libraries, and `/usr` work; the deny rules generated
+    /// from [`SENSITIVE_HOME_DIRS`]/[`SENSITIVE_HOME_FILES`] carve credential
+    /// stores back out. In SBPL a `deny` always wins over an `allow` for the
+    /// same operation, so order in the file does not matter — they are grouped
+    /// together for readability.
+    fn seatbelt_profile_text(&self, rules: &SandboxRules) -> String {
         let network = if rules.network {
             "\n(allow network*)"
         } else {
@@ -838,14 +897,33 @@ impl Sandbox {
             .map(|p| format!("(allow file-read* (subpath \"{}\"))", p.display()))
             .collect::<Vec<_>>()
             .join("\n");
-        let profile = format!(
-            "(version 1)\n(deny default)\n(allow process-fork)\n(allow sysctl-read)\n(allow file-read*)\n(allow file-write* {writable})\n(allow signal (target self))\n(allow iokit-open)\n{network}\n{extras}\n"
-        );
-        std::fs::write(path, profile)
+        let mut denies = String::new();
+        for path in seatbelt_sensitive_dirs(self.paths.home.as_deref()) {
+            denies.push_str(&format!(
+                "(deny file-read* (subpath \"{}\"))\n",
+                sbpl_path(&path)
+            ));
+        }
+        for path in seatbelt_sensitive_files(self.paths.home.as_deref()) {
+            let quoted = sbpl_path(&path);
+            // Files get a write deny too: `.cargo/credentials.toml` sits inside a
+            // writable root under Build, so a sandboxed command could otherwise
+            // plant or rewrite registry credentials.
+            denies.push_str(&format!(
+                "(deny file-read* (literal \"{quoted}\"))\n\
+                 (deny file-write* (literal \"{quoted}\"))\n"
+            ));
+        }
+        format!(
+            "(version 1)\n(deny default)\n(allow process-fork)\n(allow sysctl-read)\n(allow file-read*)\n(allow file-write* {writable})\n(allow signal (target self))\n(allow iokit-open)\n{denies}{network}\n{extras}\n"
+        )
     }
 
     /// Verify that isolation is actually enforced by checking the mechanism is available.
     pub fn verify(&self) -> (bool, String) {
+        if let Some(reason) = self.degraded_reason() {
+            return (false, format!("sandbox degraded at wrap time: {reason}"));
+        }
         match self.mechanism {
             SandboxMechanism::Bubblewrap => (bwrap_available(), "bubblewrap available".into()),
             SandboxMechanism::Seatbelt => {
@@ -967,6 +1045,112 @@ fn env_path(var: &str) -> Option<PathBuf> {
     std::env::var_os(var)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
+}
+
+/// `$HOME`-relative directories a sandboxed command must never read, even though the
+/// Seatbelt profile allows `file-read*` generally: SSH/GPG keys, cloud and cluster
+/// credentials, browser profiles, and the runtime's own state (`.vikram` holds the
+/// `.env` with provider keys). Threat model: a build script or a prompt-injected
+/// `shell.run` command could otherwise `cat ~/.ssh/id_rsa` and exfiltrate it — under
+/// bubblewrap the whole of `$HOME` is a tmpfs, but Seatbelt has no equivalent hide, so
+/// these subtrees are denied explicitly. Keep this list small and well-known; anything
+/// broader belongs in the profile, not here.
+const SENSITIVE_HOME_DIRS: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".azure",
+    ".kube",
+    ".docker",
+    ".password-store",
+    ".terraform.d",
+    ".minikube",
+    ".mozilla",
+    ".thunderbird",
+    ".config/gh",
+    ".config/gcloud",
+    ".config/hub",
+    ".config/gcp",
+    // Browser profiles and the macOS keychain live under ~/Library.
+    "Library/Keychains",
+    "Library/Application Support/Google/Chrome",
+    "Library/Application Support/Google/Chrome Beta",
+    "Library/Application Support/Chromium",
+    "Library/Application Support/BraveSoftware",
+    "Library/Application Support/Microsoft Edge",
+    "Library/Application Support/Firefox",
+    "Library/Application Support/Arc",
+    ".vikram",
+];
+
+/// `$HOME`-relative credential *files*. These get a `file-write*` deny as well as a
+/// read deny because some sit inside a writable root (`$CARGO_HOME` is writable under
+/// Build) where the allow-list would otherwise let a sandboxed command rewrite them.
+const SENSITIVE_HOME_FILES: &[&str] = &[
+    ".netrc",
+    ".git-credentials",
+    ".npmrc",
+    ".pypirc",
+    ".dockercfg",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+];
+
+/// Directories the Seatbelt profile denies reads on: the sensitive `$HOME` subtrees,
+/// every other user's home directory, and a `VIKRAM_HOME` that lives outside `$HOME`.
+fn seatbelt_sensitive_dirs(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = home {
+        dirs.extend(SENSITIVE_HOME_DIRS.iter().map(|rel| home.join(rel)));
+    }
+    // Other login homes: a sandboxed command has no business reading another user's
+    // files. `/Users` is macOS — the only platform Seatbelt runs on — and `/home`
+    // keeps the rule list honest if the profile is ever generated elsewhere.
+    for root in [Path::new("/Users"), Path::new("/home")] {
+        dirs.extend(other_user_homes(root, home));
+    }
+    // `VIKRAM_HOME` may be relocated outside `$HOME`; its `.env` carries provider keys.
+    if let Some(custom) = env_path("VIKRAM_HOME")
+        && custom.is_absolute()
+        && home.is_none_or(|home| !custom.starts_with(home))
+    {
+        dirs.push(custom);
+    }
+    dirs
+}
+
+fn seatbelt_sensitive_files(home: Option<&Path>) -> Vec<PathBuf> {
+    home.map(|home| {
+        SENSITIVE_HOME_FILES
+            .iter()
+            .map(|rel| home.join(rel))
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// Every home directory under `users_root` except the caller's own and `Shared`.
+/// A missing or unreadable root (non-macOS host, restricted `/Users`) yields an
+/// empty list rather than failing profile generation.
+fn other_user_homes(users_root: &Path, current_home: Option<&Path>) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(users_root) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.is_dir())
+        .filter(|path| Some(path.as_path()) != current_home)
+        .filter(|path| path.file_name().is_some_and(|name| name != "Shared"))
+        .collect()
+}
+
+/// Quote a path for SBPL: backslashes and double quotes are the only escapes the
+/// profile language needs inside a string literal.
+fn sbpl_path(path: &Path) -> String {
+    path.display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
 }
 
 fn landlock_line() -> String {
@@ -1638,12 +1822,137 @@ mod tests {
     fn disabled_is_not_enforced_and_has_notice() {
         let sandbox = Sandbox::disabled("off");
         assert!(!sandbox.is_enforced());
+        let notice = sandbox.enforcement_notice().unwrap();
+        assert!(notice.contains("sandbox disabled"));
+        assert!(notice.contains("UNSANDBOXED"));
+        assert!(notice.contains("no filesystem or network isolation"));
+    }
+
+    /// A `Sandbox` literal with a fake home so the Seatbelt profile text can be
+    /// asserted without depending on the host's real `$HOME`.
+    fn seatbelt_sandbox(home: &Path) -> Sandbox {
+        Sandbox {
+            mode: SandboxMode::Full,
+            profile: SandboxProfile::Strict,
+            mechanism: SandboxMechanism::Seatbelt,
+            paths: SandboxPaths {
+                workspace_root: PathBuf::from("/work/project"),
+                home: Some(home.to_path_buf()),
+                cargo_home: None,
+                rustup_home: None,
+                target_dir: PathBuf::from("/work/project/target"),
+            },
+            network_requested: false,
+            extra_read_only: Vec::new(),
+            grants: Vec::new(),
+            passthrough_reason: None,
+            degraded: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            profile_path: None,
+            resource_limits: ResourceLimits::default(),
+        }
+    }
+
+    #[test]
+    fn seatbelt_profile_denies_sensitive_home_subtrees() {
+        let sandbox = seatbelt_sandbox(Path::new("/home/dev"));
+        let rules = SandboxRules::for_profile(SandboxProfile::Strict, &sandbox.paths);
+        let text = sandbox.seatbelt_profile_text(&rules);
+
+        // General reads still work — the toolchain depends on them.
+        assert!(text.contains("(allow file-read*)"));
+        // Credential stores are carved back out; deny wins over allow in SBPL.
+        for dir in [
+            ".ssh",
+            ".gnupg",
+            ".aws",
+            ".kube",
+            ".docker",
+            ".config/gh",
+            ".vikram",
+            "Library/Keychains",
+        ] {
+            let rule = format!("(deny file-read* (subpath \"/home/dev/{dir}\"))");
+            assert!(text.contains(&rule), "missing deny for {dir}");
+        }
+        // Credential files deny reads and writes (they can sit inside $CARGO_HOME).
+        assert!(text.contains("(deny file-read* (literal \"/home/dev/.netrc\"))"));
+        assert!(text.contains("(deny file-write* (literal \"/home/dev/.netrc\"))"));
+        assert!(text.contains("(deny file-read* (literal \"/home/dev/.cargo/credentials.toml\"))"));
         assert!(
-            sandbox
-                .enforcement_notice()
-                .unwrap()
-                .contains("not enforced")
+            text.contains("(deny file-write* (literal \"/home/dev/.cargo/credentials.toml\"))")
         );
+    }
+
+    #[test]
+    fn seatbelt_sensitive_paths_expand_under_home() {
+        let dirs = seatbelt_sensitive_dirs(Some(Path::new("/Users/alice")));
+        assert!(dirs.contains(&PathBuf::from("/Users/alice/.ssh")));
+        assert!(dirs.contains(&PathBuf::from("/Users/alice/.gnupg")));
+        assert!(dirs.contains(&PathBuf::from("/Users/alice/.vikram")));
+        let files = seatbelt_sensitive_files(Some(Path::new("/Users/alice")));
+        assert!(files.contains(&PathBuf::from("/Users/alice/.netrc")));
+        assert!(files.contains(&PathBuf::from("/Users/alice/.cargo/credentials.toml")));
+        // No home means no $HOME-relative denies, only other users' homes.
+        assert!(seatbelt_sensitive_files(None).is_empty());
+    }
+
+    #[test]
+    fn other_user_homes_excludes_self_and_shared() {
+        let root = std::env::temp_dir().join(format!("vikram-users-{}", std::process::id()));
+        for name in ["alice", "bob", "Shared"] {
+            std::fs::create_dir_all(root.join(name)).expect("create fake user home");
+        }
+        std::fs::write(root.join("not-a-dir"), b"x").expect("create non-dir entry");
+
+        let homes = other_user_homes(&root, Some(&root.join("alice")));
+        assert!(homes.contains(&root.join("bob")));
+        assert!(
+            !homes.contains(&root.join("alice")),
+            "own home stays readable"
+        );
+        assert!(!homes.contains(&root.join("Shared")));
+        assert!(!homes.contains(&root.join("not-a-dir")));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_wrap_time_failure_is_reported_as_unsandboxed() {
+        let sandbox = seatbelt_sandbox(Path::new("/home/dev"));
+        sandbox.mark_degraded("seatbelt profile could not be written; running on host");
+        assert!(!sandbox.is_enforced());
+        let notice = sandbox.enforcement_notice().expect("a degradation notice");
+        assert!(notice.contains("sandbox unavailable"));
+        assert!(notice.contains("UNSANDBOXED"));
+        assert!(notice.contains("could not be written"));
+        let (ok, message) = sandbox.verify();
+        assert!(!ok);
+        assert!(message.contains("degraded"));
+        // The degraded flag is shared with clones, like an escalated copy would be.
+        let clone = sandbox.clone();
+        assert!(!clone.is_enforced());
+    }
+
+    #[test]
+    fn a_pass_through_profile_says_unavailable_not_disabled() {
+        let sandbox = Sandbox {
+            mode: SandboxMode::Full,
+            profile: SandboxProfile::Strict,
+            mechanism: SandboxMechanism::PassThrough,
+            paths: SandboxPaths::from_env("."),
+            network_requested: false,
+            extra_read_only: Vec::new(),
+            grants: Vec::new(),
+            passthrough_reason: Some("bubblewrap not installed".into()),
+            degraded: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            profile_path: None,
+            resource_limits: ResourceLimits::default(),
+        };
+        let notice = sandbox.enforcement_notice().expect("a degradation notice");
+        assert!(notice.contains("sandbox unavailable"));
+        assert!(notice.contains("bubblewrap not installed"));
+        assert!(notice.contains("UNSANDBOXED"));
+        assert!(!notice.contains("sandbox disabled"));
     }
 
     #[test]

@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 use clap::{Args, Subcommand};
 use vikram_runtime::config::Config;
 use vikram_voice::{
-    AsrBackend, Hub, OPENAI_PATH, Quant, Recognizer, SttProvider, TtsProvider, VoiceConfig,
-    VoiceError, VoiceRecognizer, VoiceSession, probe, stt_endpoint_of, stt_model_of, tts_base_of,
-    tts_model_of, tts_voice_of,
+    AsrBackend, AsrEngineChoice, Hub, OPENAI_PATH, Quant, Recognizer, SttProvider, TtsProvider,
+    VoiceConfig, VoiceError, VoiceRecognizer, VoiceSession, probe, stt_endpoint_of, stt_model_of,
+    tts_base_of, tts_model_of, tts_voice_of,
 };
 
 use crate::chat;
@@ -477,12 +477,18 @@ pub(crate) fn apply_setting(
             required_text(key, value)?,
             |v| v.clone(),
         ),
-        "asr_helper" => set_field(&mut config.asr_helper, required_text(key, value)?, |v| {
-            v.clone()
-        }),
         "asr_model" => set_field(&mut config.asr_model, PathBuf::from(value.trim()), |v| {
             render_path(v)
         }),
+        "asr_engine" => {
+            let engine = AsrEngineChoice::parse(value).ok_or_else(|| {
+                format!(
+                    "asr_engine: expected one of {}, got {value:?}",
+                    AsrEngineChoice::NAMES
+                )
+            })?;
+            set_field(&mut config.asr_engine, engine, |v| v.to_string())
+        }
         "asr_quant" => {
             let quant = Quant::parse(value).map_err(|err| err.to_string())?;
             set_field(&mut config.asr_quant, quant.as_str().to_string(), |v| {
@@ -506,11 +512,6 @@ pub(crate) fn apply_setting(
             &mut config.asr_language,
             optional_text(value),
             render_optional_text,
-        ),
-        "voxtype_fast_path" => set_field(
-            &mut config.voxtype_fast_path,
-            parse_bool(key, value)?,
-            |v| v.to_string(),
         ),
         "asr_timeout_secs" => {
             set_field(&mut config.asr_timeout_secs, parse_u64(key, value)?, |v| {
@@ -1261,8 +1262,8 @@ mod tests {
         assert!(err.contains("rms_threshold"), "{err}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
 
-        let err = set("asr_helper", "   ").expect_err("a required helper cannot be blank");
-        assert!(err.contains("asr_helper"), "{err}");
+        let err = set("tts_helper", "   ").expect_err("a required helper cannot be blank");
+        assert!(err.contains("tts_helper"), "{err}");
         assert!(err.contains("non-empty"), "{err}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     }
@@ -1288,6 +1289,7 @@ mod tests {
             _ => match key {
                 "asr_quant" => "q4_k_m".to_string(),
                 "asr_backend" => "cpu".to_string(),
+                "asr_engine" => "wavo".to_string(),
                 "stt_provider" => "google".to_string(),
                 "tts_provider" => "elevenlabs".to_string(),
                 "stt_base_url" | "tts_base_url" => "https://example.test/v1".to_string(),
@@ -1324,6 +1326,32 @@ mod tests {
         assert_eq!(
             VoiceConfig::load().unwrap().asr_quant,
             "q4_k_m",
+            "a refused value writes nothing"
+        );
+    }
+
+    #[test]
+    fn the_asr_engine_is_set_and_an_unknown_one_is_refused() {
+        let (_home, _guard) = temp_home();
+        set("asr_engine", " WAVO ").expect("a known engine saves");
+        assert_eq!(
+            VoiceConfig::load().unwrap().asr_engine,
+            AsrEngineChoice::Wavo
+        );
+        set("asr-engine", "Cactus").expect("case and the kebab spelling are accepted");
+        assert_eq!(
+            VoiceConfig::load().unwrap().asr_engine,
+            AsrEngineChoice::Cactus
+        );
+
+        let path = VoiceConfig::config_path();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let err = set("asr_engine", "whistle").expect_err("an unknown engine is refused");
+        assert!(err.contains("whistle"), "{err}");
+        assert!(err.contains("cactus, wavo"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            before,
             "a refused value writes nothing"
         );
     }

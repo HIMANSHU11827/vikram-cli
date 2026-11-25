@@ -71,10 +71,13 @@ Honest position: **no reliable open wake-word engine exists for Rust**. Options:
 
 | Option | Mechanism | Verdict |
 |---|---|---|
-| wavo 0.6 (pure Rust) | Local, wgpu (Vulkan, CPU fallback built in), GGUF weights | **Chosen engine.** No C/C++, no ONNX runtime; `whisper-base.en-Q8_0.gguf` (~80 MB) pulled once into `<home>/.vikram/models` on the first utterance. |
-| Voxtype (if installed) | External CLI fast path | Optional accelerator, never required — Vikram works without it, and `voxtype_fast_path = false` turns it off. |
-| `whisper-cli` binary | Shelled out on a temp WAV | Last-resort helper when the built-in engine cannot run; no accuracy gain. |
+| Cactus / Whistle | Local, through the `vikram-cactus` C ABI | **Default local engine** (`asr_engine = cactus`). Wired and measured: 39.0 ms to the first token, 221 tok/s decode, ~120 ms for 3.74 s of audio on a CPU-only i3-1315U. |
+| wavo 0.6 (pure Rust) | Local, wgpu (Vulkan, CPU fallback built in), GGUF weights | **The shipped local alternative** (`asr_engine = wavo`). No C/C++, no ONNX runtime; `whisper-base.en-Q8_0.gguf` (~80 MB) pulled once into `<home>/.vikram/models` on the first utterance. |
 | Cloud ASR (provider APIs) | Network | Optional provider seam — but voice must work offline; never the only path. |
+
+The external ASR tiers are gone: the two local engines are the only ones, and the
+`voxtype` CLI and the `whisper-cli` helper were removed on 2026-11-25. Exactly one of
+them is resident at a time — see §3.9.
 
 Model choice is one config key, `asr_model`: a wavo hub name (`whisper-base.en`
 is the default; larger hub models trade latency for accuracy) or a downloaded
@@ -118,9 +121,7 @@ identity the text persona uses, not a second personality.
 |---|---|---|
 | Capture | built-in `cpal` 0.18 with the `pipewire` feature; `parecord`/`arecord` only when cpal sees no device | one stream opened per utterance, not kept warm |
 | VAD | energy gate: 10 ms RMS frames, noise floor = 10th percentile of the take, gate = whichever is higher of `noise_floor × floor_ratio` (2.5) and `rms_threshold`, `min_speech_ms` 250, hangover 200 ms | energy only — a door slam or music can open the gate; it cannot separate speech from loud non-steady noise |
-| ASR | **wavo 0.6**, pure Rust, GGUF on wgpu. Default hub model `whisper-base.en` (Q8_0, ~80 MB), downloaded once into `<home>/.vikram/models` on the **first utterance** | batch transcription underneath: no confidence, no word timestamps. Live captions exist (`listen_live` re-transcribes a trailing window every ~400 ms) but the final text is still one batch pass |
-| ASR fast path | `voxtype` CLI, used only when it is already on PATH **and** `voxtype_fast_path` is true | optional accelerator; never required, and its absence changes nothing |
-| ASR last resort | `whisper-cli` helper on a temp WAV | needs whisper.cpp installed; no accuracy gain over wavo |
+| ASR | the engine `asr_engine` selects (§3.9): **cactus** (Whistle) by default, or **wavo 0.6** — pure Rust, GGUF on wgpu, default hub model `whisper-base.en` (Q8_0, ~80 MB) downloaded once into `<home>/.vikram/models` on the **first utterance**. Only one of the two is resident | batch transcription underneath: no confidence, no word timestamps. Live captions exist (`listen_live` re-transcribes a trailing window every ~400 ms) on the wavo partial path, and the final text is still one batch pass. The cactus path re-transcribes the caption window each pass, since Whistle's stream entry point takes ordered chunks the caption loop does not produce |
 | TTS | `piper` when a voice `.onnx` is configured or discovered, otherwise **espeak-ng** — the honest fallback, robotic, and reported as `degraded` in `voice status`. `tts_language` picks the espeak voice tag and the piper voice whose file name carries it | whole file synthesized before a single sample plays; no streaming |
 | Playback | built-in `cpal` output; `paplay`/`aplay` only as fallback | abort only — no duck, no resume |
 
@@ -192,10 +193,10 @@ Keys that matter day to day:
 
 | Key | Default | What it does |
 |---|---|---|
+| `asr_engine` | `cactus` | which local ASR engine transcribes: `cactus` (Whistle) or `wavo`; one resident at a time, see §3.9 |
 | `asr_model` | empty → `whisper-base.en` | a `.gguf` path, or a wavo hub name |
 | `models_dir` | empty → `<home>/.vikram/models` | where models are looked up and downloaded |
 | `asr_language` | none (auto-detect) | pin the spoken language |
-| `voxtype_fast_path` | `true` | use the `voxtype` CLI when it is installed |
 | `tts_voice` | none → espeak-ng | piper `.onnx` voice |
 | `tts_language` | none → the helper's default | espeak voice tag (`en`, `en-gb`, `de`); also picks the piper voice whose file name carries the tag |
 | `rate` | 175 | words per minute, 80–450; piper gets `175/rate` as `--length_scale` |
@@ -208,7 +209,7 @@ Keys that matter day to day:
 | `hangover_ms` | 200 | silence kept after the last voiced frame |
 | `sample_rate` | 16 000 | ASR rate; capture resamples to it |
 
-`capture_helper`/`capture_fallback`, `asr_helper`, `tts_helper`/`tts_fallback`,
+`capture_helper`/`capture_fallback`, `tts_helper`/`tts_fallback`,
 `player_helper`/`player_fallback`, `asr_timeout_secs`, `enabled` are also
 settable; the helper names are the fallback tiers, not the primary engines.
 
@@ -229,7 +230,8 @@ crates/vikram-voice/src/
   lib.rs        — public API surface, VoiceConfig, VoiceStatus
   capture.rs    — mic → frames (cpal; parecord/arecord fallback)
   vad.rs        — energy gate with an adaptive noise floor
-  asr.rs        — wavo engine, Voxtype fast path, whisper-cli last resort
+  asr.rs        — wavo engine, the `probe_asr` selection
+  engines.rs    — the `asr_engine` switch: one resident engine at a time
   player.rs     — speaker out (cpal; paplay/aplay fallback)
   session.rs    — voice loop: listen → transcribe → send → speak
   helpers.rs    — helper discovery, scratch dirs, WAV write
@@ -390,13 +392,48 @@ stt backend: local (available: local | webspeech | google | openai | custom)
 webspeech: available — free, keyless, uses your browser's Chrome speech engine; needs Chrome or Edge with Google speech enabled, and the audio goes to Google from the browser (local never leaves the machine)
 ```
 
+### 3.9 The local engine switch — `asr_engine`
+
+Two local ASR engines sit behind one operator key, `asr_engine`:
+
+| Value | Engine | State |
+|---|---|---|
+| `cactus` (default) | Cactus / Whistle, driven through the `vikram-cactus` C ABI | wired and measured: 3.74 s of speech in ~120 ms on an i3-1315U, 39.0 ms to the first token, 221 tok/s decode, `whistle.cact` 16.9 MB, CPU only, 6 threads. Needs `libcactus` (4.1.4, `CACTUS_LIB_PATH` or `~/.cache/cactus/engine/4.1.4/`) and `whistle.cact` (`cactus download whistle`, or `CACTUS_MODELS_DIR` / `~/.cache/cactus/models`) |
+| `wavo` | wavo 0.6, pure Rust, GGUF on wgpu | shipped: Whisper/Moonshine/Parakeet GGUF models, `whisper-base.en` by default, runs its matmuls on the iGPU through wgpu |
+
+`vikram voice config set asr_engine wavo` switches, `... cactus` switches back; the
+value is case-insensitive and either spelling of the key (`asr_engine`, `asr-engine`)
+works. Anything else is refused with the two valid values named, and the file is left
+untouched.
+
+Only one engine is resident at a time. The holder owns at most one, and `select`
+unloads and drops the previous engine before it installs the new one, so peak memory
+never holds both sets of weights. Selection is lazy: nothing is built or loaded until
+the first utterance (or the first caption pre-warm), so `voice status` still costs no
+model read; switching releases the model and the next use loads the newly selected
+one.
+
+`voice status` reports the engine that was selected, never the other one: a `cactus`
+selection cannot show a ready wavo line.
+
+A missing archive is named where it is missed: `voice status` prints the `whistle.cact`
+path it found, or the reason it could not (`cactus download whistle` plus the three
+directories it searched), and a turn fails with `selected ASR engine is unavailable: …`
+or the model reason instead of silently transcribing through the other engine. A
+`cactus` selection never falls back to wavo, and the reverse holds too.
+
+One thing a single process cannot do: Cactus keeps one loaded archive per process
+(`Cactus::open` takes a process-global slot and returns `Busy` if it is taken), so the
+speech engine and the vision engine need separate processes when both are wanted at
+once. That is a daemon concern, not a voice one.
+
 ## 4. Phases and acceptance criteria
 
 ### Phase 1 — push-to-talk loop (the honest MVP)
 
 - `vikram voice` command: press key → record → VAD-trim → ASR → send → TTS reply.
 - Deps: `cpal` + `wavo` (as shipped; the original sketch said `whisper-rs`) +
-  piper/espeak helpers. The `whisper-cli` helper remains a last-resort path.
+  piper/espeak helpers.
 - **Accept:** on a machine with a mic+speaker and downloaded models,
   `vikram voice` completes one utterance→reply round-trip; `vikram voice
   status` reports each stage Ready/Missing with reasons; with no mic the

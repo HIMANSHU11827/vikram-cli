@@ -3,8 +3,8 @@
 #
 # What it does
 #   1. Generates a spoken phrase with espeak-ng (or uses the wav you pass as $1).
-#   2. Runs `vikram voice listen --enable --max-record-ms 12000` with a PATH that does not
-#      contain `voxtype`, so the built-in wavo engine is exercised instead of the fast path.
+#   2. Runs `vikram voice listen --enable --max-record-ms 12000` with a shimmed PATH, so the
+#      built-in wavo engine — the only ASR engine — is what transcribes.
 #   3. Plays the wav into the default sink while that recording is open.
 #   4. Asserts the transcript is non-empty, is not a known Whisper hallucination, is not a
 #      repetition loop, has at least three words, and — when the script generated the phrase —
@@ -78,8 +78,8 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# A PATH without voxtype. `which("voxtype")` is how the crate decides to use the fast path, so a
-# PATH that cannot see it is what forces the built-in engine. Symlink only what is needed.
+# A PATH without external ASR binaries. wavo is the only ASR engine, so the shim keeps the run
+# hermetic: only the tools the run needs are visible. Symlink only what is needed.
 mkdir -p "$WORK/bin"
 for tool in paplay pw-play aplay parecord arecord pactl espeak-ng; do
     if path=$(command -v "$tool" 2>/dev/null); then
@@ -171,10 +171,9 @@ if [[ -s $WORK/err.txt ]]; then
     sed -e 's/^/  /' "$WORK/err.txt"
 fi
 
-# voxtype prints its own progress to stdout; seeing it means the shim PATH did not take effect
-# and the built-in engine was never exercised.
+# Engine chatter on stdout means the built-in wavo engine was not the one that transcribed.
 if grep -qiE 'VAD backend|Processing [0-9]+ samples|Loading audio file' <<<"$TRANSCRIPT"; then
-    echo "FAIL: voxtype ran anyway — the built-in wavo engine was not exercised" >&2
+    echo "FAIL: an external ASR engine ran — the built-in wavo engine was not exercised" >&2
     exit 1
 fi
 

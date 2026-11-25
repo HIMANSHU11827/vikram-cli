@@ -319,7 +319,9 @@ impl WeComAdapter {
                     .map_err(|err| err.to_string())?
                 {
                     Some(line) => line,
-                    None => return Ok(None),
+                    // End of stream means the socket thread died; surface it so the host's
+                    // reconnect supervisor re-subscribes on a fresh socket.
+                    None => return Err("wecom socket closed".to_string()),
                 },
             };
             let Ok(payload) = serde_json::from_str::<Value>(&line) else {
@@ -1601,9 +1603,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn end_of_stream_is_none() {
+    async fn end_of_stream_is_an_error() {
         let (adapter, _) = build(vec![]);
-        assert!(adapter.next_event().await.unwrap().is_none());
+        assert!(adapter.next_event().await.is_err());
     }
 
     // ----- media: capability -----
@@ -2314,7 +2316,7 @@ mod tests {
         let event = adapter.next_event().await.unwrap().expect("stashed event");
         assert_eq!(event.text, "while uploading");
         assert_eq!(event.metadata["req_id"], "r-in");
-        assert!(adapter.next_event().await.unwrap().is_none());
+        assert!(adapter.next_event().await.is_err());
     }
 
     // ----- encoders -----

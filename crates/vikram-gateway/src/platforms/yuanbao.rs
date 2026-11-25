@@ -3524,7 +3524,11 @@ impl YuanbaoAdapter {
                 .map_err(|error| YuanbaoError::Socket(error.to_string()))?
             {
                 Some(frame) => frame,
-                None => return Ok(None),
+                // End of stream means the socket died; surface it so the host re-dials and
+                // re-runs the AUTH_BIND handshake on a fresh connection.
+                None => {
+                    return Err(YuanbaoError::Socket("connection closed".to_string()));
+                }
             };
             self.handle_frame(&frame).await?;
         }
@@ -5385,7 +5389,7 @@ mod tests {
         assert_eq!(ack.head.module, BIZ_PACKAGE);
 
         // Nothing else is queued.
-        assert!(adapter.next_event().await.expect("no error").is_none());
+        assert!(adapter.next_event().await.is_err());
     }
 
     #[tokio::test]
@@ -5400,7 +5404,7 @@ mod tests {
         // The same message id again: deduplicated.
         socket.script(hex_to_bytes(GOLDEN_DIRECTED_PUSH));
         assert!(
-            adapter.next_event().await.expect("decodes").is_none(),
+            adapter.next_event().await.is_err(),
             "the second delivery is a duplicate"
         );
 
@@ -5421,7 +5425,7 @@ mod tests {
             },
             data: encode_push_msg(&own),
         }));
-        assert!(adapter.next_event().await.expect("decodes").is_none());
+        assert!(adapter.next_event().await.is_err());
 
         // A push with no text at all produces no event either.
         let empty = PushMsg {
@@ -5439,7 +5443,7 @@ mod tests {
             },
             data: encode_push_msg(&empty),
         }));
-        assert!(adapter.next_event().await.expect("decodes").is_none());
+        assert!(adapter.next_event().await.is_err());
     }
 
     #[tokio::test]
@@ -5784,7 +5788,7 @@ mod tests {
         assert!(!adapter.is_connected());
         assert_eq!(adapter.connect_id(), None);
         // The queued event did not survive the disconnect.
-        assert!(adapter.next_event().await.expect("no error").is_none());
+        assert!(adapter.next_event().await.is_err());
     }
 
     #[test]

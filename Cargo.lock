@@ -4419,7 +4419,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vikram-acp"
-version = "2.0.0"
+version = "0.2.0"
 dependencies = [
  "futures-util",
  "portable-pty",
@@ -4431,7 +4431,7 @@ dependencies = [
 
 [[package]]
 name = "vikram-bench"
-version = "2.0.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "rusqlite",
@@ -4447,8 +4447,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "vikram-cactus"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "vikram-cactus-sys",
+]
+
+[[package]]
+name = "vikram-cactus-sys"
+version = "0.2.0"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
 name = "vikram-cli"
-version = "2.0.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "clap",
@@ -4479,7 +4497,7 @@ dependencies = [
 
 [[package]]
 name = "vikram-codeindex"
-version = "2.0.0"
+version = "0.2.0"
 dependencies = [
  "rusqlite",
  "serde",
@@ -4496,11 +4514,11 @@ dependencies = [
 
 [[package]]
 name = "vikram-companion"
-version = "2.0.0"
+version = "0.2.0"
 
 [[package]]
 name = "vikram-companion-overlay"
-version = "2.0.0"
+version = "0.2.0"
 dependencies = [
  "calloop",
  "serde_json",
@@ -4514,7 +4532,7 @@ dependencies = [
 
 [[package]]
 name = "vikram-contracts"
-version = "2.0.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4523,7 +4541,7 @@ dependencies = [
 
 [[package]]
 name = "vikram-daemon"
-version = "2.0.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "reqwest",
@@ -4544,7 +4562,7 @@ dependencies = [
 
 [[package]]
 name = "vikram-evolution"
-version = "2.0.0"
+version = "0.2.0"
 dependencies = [
  "rusqlite",
  "serde",
@@ -4555,7 +4573,7 @@ dependencies = [
 
 [[package]]
 name = "vikram-gateway"
-version = "2.0.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "async-trait",
@@ -4580,8 +4598,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "vikram-gpu"
+version = "0.2.0"
+dependencies = [
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
 name = "vikram-link"
-version = "2.0.0"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.3.4",
  "rustls",
@@ -4596,7 +4622,7 @@ dependencies = [
 
 [[package]]
 name = "vikram-mcp"
-version = "2.0.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4607,7 +4633,7 @@ dependencies = [
 
 [[package]]
 name = "vikram-policy"
-version = "2.0.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4616,7 +4642,7 @@ dependencies = [
 
 [[package]]
 name = "vikram-runtime"
-version = "2.0.0"
+version = "0.2.0"
 dependencies = [
  "futures-util",
  "libc",
@@ -4632,6 +4658,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tungstenite",
+ "vikram-cactus",
  "vikram-codeindex",
  "vikram-contracts",
  "vikram-evolution",
@@ -4648,7 +4675,7 @@ dependencies = [
 
 [[package]]
 name = "vikram-sandbox"
-version = "2.0.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4657,7 +4684,7 @@ dependencies = [
 
 [[package]]
 name = "vikram-skills"
-version = "2.0.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4668,7 +4695,7 @@ dependencies = [
 
 [[package]]
 name = "vikram-store"
-version = "2.0.0"
+version = "0.2.0"
 dependencies = [
  "rusqlite",
  "serde",
@@ -4680,7 +4707,7 @@ dependencies = [
 
 [[package]]
 name = "vikram-terminals"
-version = "2.0.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "serde",
@@ -4691,7 +4718,7 @@ dependencies = [
 
 [[package]]
 name = "vikram-tui"
-version = "2.0.0"
+version = "0.2.0"
 dependencies = [
  "arboard",
  "crossterm",
@@ -4706,7 +4733,7 @@ dependencies = [
 
 [[package]]
 name = "vikram-voice"
-version = "2.0.0"
+version = "0.2.0"
 dependencies = [
  "cpal",
  "hound",
@@ -4715,6 +4742,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "ureq",
+ "vikram-cactus",
  "wavo",
 ]
 

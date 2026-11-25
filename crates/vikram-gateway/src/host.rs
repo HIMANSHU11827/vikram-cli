@@ -68,6 +68,32 @@ pub trait GatewayPlatform: Send + Sync {
         None
     }
 
+    /// Re-establish the inbound transport after `next_events` failed repeatedly.
+    ///
+    /// `Ok(())` means polling may resume; `Err(reason)` means the platform could not heal —
+    /// including auth/credential failures, which must keep failing loudly rather than being
+    /// mistaken for a recovered transport. The default reports no reconnect path; polling
+    /// platforms wrap themselves in [`ReconnectablePlatform`] to get a real one.
+    async fn reconnect(&self) -> Result<(), String> {
+        Err("this platform has no reconnect path".to_string())
+    }
+
+    /// The platform's inbound cursor as `(scope, value)`, when the adapter exposes one.
+    ///
+    /// `scope` namespaces cursors that are per-chat (a Mattermost channel id); platform-global
+    /// cursors (Telegram's update offset, a Matrix `next_batch` token, an ntfy `since` id) use
+    /// `""`. Returning `None` means the platform has no resumable cursor — socket-driven
+    /// platforms replay nothing on their own, and adapters whose cursor lives server-side
+    /// (Signal's daemon, the WhatsApp bridge queue, IMAP `\Seen` flags) need no client copy.
+    /// The host persists the value so a restart resumes instead of replaying the backlog.
+    fn cursor(&self) -> Option<(String, String)> {
+        None
+    }
+
+    /// Seed a persisted cursor before the first poll. `scope` is the same namespace
+    /// [`cursor`](Self::cursor) reports; platforms whose cursor is global ignore it.
+    fn seed_cursor(&self, _scope: &str, _value: &str) {}
+
     /// Send one outbound verb. The default dispatches through [`adapter`](Self::adapter) when
     /// the platform wraps one — reaching media, reactions, polls, cards and drafts exactly as
     /// the adapter implements them — and otherwise handles text and media through
@@ -142,6 +168,77 @@ const LEDGER_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_sec
 /// Rows one sweep may claim.
 const LEDGER_SWEEP_BATCH: usize = 16;
 
+/// Consecutive `next_events` failures before a reconnect is attempted. A lone transport blip is
+/// already covered by the read backoff, so re-dialling a socket waits for a pattern, not one
+/// error — and a platform whose failure is auth-shaped keeps failing loudly either way.
+const RECONNECT_AFTER_FAILURES: u32 = 2;
+/// Read-failure backoff mirrors the provider retry ladder in `vikram-runtime`: 0.5s doubling to
+/// a 4s ceiling, with the same ±20% wobble so parallel platforms do not retry in lockstep.
+const READ_BACKOFF_BASE_MS: u64 = 500;
+const READ_BACKOFF_MAX_MS: u64 = 4000;
+
+/// Exponential backoff for a failed `next_events`: 0.5s, 1s, 2s, then 4s.
+fn read_backoff(failures: u32) -> std::time::Duration {
+    let doublings = failures.saturating_sub(1).min(3);
+    std::time::Duration::from_millis(
+        READ_BACKOFF_BASE_MS
+            .saturating_mul(1u64 << doublings)
+            .min(READ_BACKOFF_MAX_MS),
+    )
+}
+
+/// ±20% jitter on a backoff, applied where the sleep happens (same shape as
+/// `vikram-runtime`'s `jittered`).
+fn jittered(delay: std::time::Duration) -> std::time::Duration {
+    let millis = delay.as_millis() as u64;
+    let spread = (millis / 5).max(1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let offset = (nanos % (spread * 2 + 1)) as i64 - spread as i64;
+    std::time::Duration::from_millis((millis as i64 + offset).max(1) as u64)
+}
+
+/// Write the platform's current inbound cursor to the ledger when it changed. `last` tracks the
+/// last value written so an unchanged cursor costs no statement.
+fn persist_cursor(
+    platform: &Arc<dyn GatewayPlatform>,
+    ledger: &DeliveryLedger,
+    last: &mut Option<(String, String)>,
+) {
+    let Some((scope, value)) = platform.cursor() else {
+        return;
+    };
+    if last.as_ref() == Some(&(scope.clone(), value.clone())) {
+        return;
+    }
+    match ledger.set_cursor(platform.name(), &scope, &value, now_unix()) {
+        Ok(()) => *last = Some((scope, value)),
+        Err(err) => eprintln!("[gateway:{}] cursor persist failed: {err}", platform.name()),
+    }
+}
+
+/// Load every persisted cursor for the platform into it before the first poll, and return the
+/// platform's current cursor so the caller can skip rewriting it unchanged.
+fn seed_cursors(
+    platform: &Arc<dyn GatewayPlatform>,
+    ledger: Option<&DeliveryLedger>,
+) -> Option<(String, String)> {
+    let Some(ledger) = ledger else {
+        return platform.cursor();
+    };
+    match ledger.cursors(platform.name()) {
+        Ok(saved) => {
+            for (scope, value) in saved {
+                platform.seed_cursor(&scope, &value);
+            }
+        }
+        Err(err) => eprintln!("[gateway:{}] cursor restore failed: {err}", platform.name()),
+    }
+    platform.cursor()
+}
+
 /// Serve one platform until `stop` flips to `true`.
 ///
 /// Replies go through an in-memory [`DeliveryLedger`]: a failed send is recorded and retried by
@@ -177,16 +274,42 @@ pub async fn serve_with_ledger(
         .map(|ledger| spawn_ledger_sweep(Arc::clone(&platform), Arc::clone(ledger), stop.clone()));
     let mut stats = HostStats::default();
     let mut reply_seq = 0u64;
+    // Resume from the persisted inbound cursor so a restart does not replay the platform's
+    // backlog (Telegram replays getUpdates, ntfy reads since=all, Matrix does a full /sync).
+    let mut last_cursor = seed_cursors(&platform, ledger.as_deref());
+    let mut read_failures = 0u32;
     loop {
         if *stop.borrow() {
             break;
         }
         let events = match platform.next_events().await {
-            Ok(events) => events,
+            Ok(events) => {
+                read_failures = 0;
+                events
+            }
             Err(err) => {
                 stats.errors += 1;
+                read_failures = read_failures.saturating_add(1);
                 eprintln!("[gateway:{}] read failed: {err}", platform.name());
-                if wait_or_stop(&mut stop, std::time::Duration::from_secs(1)).await {
+                if read_failures >= RECONNECT_AFTER_FAILURES {
+                    // Flush cursor progress first so a rebuilt transport resumes at the last
+                    // handled update, not the last persisted batch.
+                    if let Some(ledger) = ledger.as_deref() {
+                        persist_cursor(&platform, ledger, &mut last_cursor);
+                    }
+                    // A dead socket needs more than a pause: give the platform a chance to
+                    // re-dial. Auth/credential failures come back as `Err` here and simply
+                    // keep backing off — they are reported, never swallowed.
+                    match platform.reconnect().await {
+                        Ok(()) => {
+                            eprintln!("[gateway:{}] transport re-established", platform.name())
+                        }
+                        Err(reason) => {
+                            eprintln!("[gateway:{}] reconnect failed: {reason}", platform.name())
+                        }
+                    }
+                }
+                if wait_or_stop(&mut stop, jittered(read_backoff(read_failures))).await {
                     break;
                 }
                 continue;
@@ -234,6 +357,14 @@ pub async fn serve_with_ledger(
                 )
                 .await;
             }
+        }
+        // The batch was fully handled, so its cursor is safe to persist: a crash now replays at
+        // most nothing, while persisting earlier could skip events the handler never saw. A stop
+        // mid-batch skips the write on purpose — the unprocessed tail is refetched next run.
+        if !*stop.borrow()
+            && let Some(ledger) = ledger.as_deref()
+        {
+            persist_cursor(&platform, ledger, &mut last_cursor);
         }
     }
     if let Some(task) = sweep {
@@ -426,6 +557,95 @@ async fn wait_or_stop(stop: &mut watch::Receiver<bool>, duration: std::time::Dur
 // Adapter wrappers. Each owns the cursor the adapter's poll method needs.
 // ---------------------------------------------------------------------------------------------
 
+/// Rebuilds a platform's inbound transport after a fatal read error. The closure re-runs the
+/// platform's dial-and-handshake (socket connect plus `connect(true)`), so a dead WebSocket or
+/// dropped stream is replaced instead of leaving the platform dead until restart. It must return
+/// `Err` when the failure is not transport-shaped — a rejected credential stays a loud failure.
+pub type PlatformRebuild = Arc<
+    dyn Fn() -> Pin<Box<dyn Future<Output = Result<Arc<dyn GatewayPlatform>, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// A platform plus its rebuild closure: the reconnect supervisor's half. `next_events`, `send`
+/// and friends delegate to the current inner platform; [`reconnect`](GatewayPlatform::reconnect)
+/// swaps in a freshly built one, carrying the inbound cursor across so a re-dialed transport
+/// resumes at the last handled update instead of replaying the backlog.
+///
+/// `adapter()` stays `None` on purpose: it cannot hand out a reference into the mutex, and
+/// `send_verb` delegates to the inner platform, which dispatches through its own adapter.
+pub struct ReconnectablePlatform {
+    name: String,
+    current: Mutex<Arc<dyn GatewayPlatform>>,
+    rebuild: PlatformRebuild,
+}
+
+impl ReconnectablePlatform {
+    pub fn new(platform: Arc<dyn GatewayPlatform>, rebuild: PlatformRebuild) -> Arc<Self> {
+        Arc::new(Self {
+            name: platform.name().to_string(),
+            current: Mutex::new(platform),
+            rebuild,
+        })
+    }
+
+    fn current(&self) -> Arc<dyn GatewayPlatform> {
+        Arc::clone(&self.current.lock().unwrap_or_else(|err| err.into_inner()))
+    }
+}
+
+#[async_trait]
+impl GatewayPlatform for ReconnectablePlatform {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    async fn next_events(&self) -> Result<Vec<MessageEvent>, String> {
+        self.current().next_events().await
+    }
+
+    async fn send(&self, chat_id: &str, content: &str) -> SendResult {
+        self.current().send(chat_id, content).await
+    }
+
+    async fn send_media(
+        &self,
+        chat_id: &str,
+        media: &OutboundMedia,
+        reply_to: Option<&str>,
+    ) -> SendResult {
+        self.current().send_media(chat_id, media, reply_to).await
+    }
+
+    async fn send_verb(
+        &self,
+        chat_id: &str,
+        verb: &OutboundVerb,
+        reply_to: Option<&str>,
+    ) -> SendResult {
+        self.current().send_verb(chat_id, verb, reply_to).await
+    }
+
+    async fn reconnect(&self) -> Result<(), String> {
+        let previous = self.current();
+        let cursor = previous.cursor();
+        let rebuilt = (self.rebuild)().await?;
+        if let Some((scope, value)) = cursor {
+            rebuilt.seed_cursor(&scope, &value);
+        }
+        *self.current.lock().unwrap_or_else(|err| err.into_inner()) = rebuilt;
+        Ok(())
+    }
+
+    fn cursor(&self) -> Option<(String, String)> {
+        self.current().cursor()
+    }
+
+    fn seed_cursor(&self, scope: &str, value: &str) {
+        self.current().seed_cursor(scope, value);
+    }
+}
+
 pub struct TelegramPlatform {
     adapter: TelegramAdapter,
     cursor: Mutex<Option<i64>>,
@@ -466,6 +686,20 @@ impl GatewayPlatform for TelegramPlatform {
             *self.cursor.lock().unwrap_or_else(|err| err.into_inner()) = next;
         }
         Ok(events)
+    }
+
+    /// The `getUpdates` offset (next `update_id`), platform-global: `""` scope.
+    fn cursor(&self) -> Option<(String, String)> {
+        self.cursor
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .map(|offset| (String::new(), offset.to_string()))
+    }
+
+    fn seed_cursor(&self, _scope: &str, value: &str) {
+        if let Ok(offset) = value.parse::<i64>() {
+            *self.cursor.lock().unwrap_or_else(|err| err.into_inner()) = Some(offset);
+        }
     }
 
     async fn send(&self, chat_id: &str, content: &str) -> SendResult {
@@ -560,6 +794,21 @@ impl GatewayPlatform for NtfyPlatform {
         Ok(events)
     }
 
+    /// The ntfy `since` cursor (last message id), platform-global: `""` scope.
+    fn cursor(&self) -> Option<(String, String)> {
+        self.cursor
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+            .map(|id| (String::new(), id))
+    }
+
+    fn seed_cursor(&self, _scope: &str, value: &str) {
+        if !value.trim().is_empty() {
+            *self.cursor.lock().unwrap_or_else(|err| err.into_inner()) = Some(value.to_string());
+        }
+    }
+
     async fn send(&self, chat_id: &str, content: &str) -> SendResult {
         self.adapter.send(chat_id, content, None, None).await
     }
@@ -598,6 +847,19 @@ impl GatewayPlatform for WeixinPlatform {
         let (events, next) = self.adapter.poll_once(since.as_deref()).await?;
         *self.cursor.lock().unwrap_or_else(|err| err.into_inner()) = Some(next);
         Ok(events)
+    }
+
+    /// The `get_updates_buf` sync cursor, platform-global: `""` scope.
+    fn cursor(&self) -> Option<(String, String)> {
+        self.cursor
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+            .map(|buf| (String::new(), buf))
+    }
+
+    fn seed_cursor(&self, _scope: &str, value: &str) {
+        *self.cursor.lock().unwrap_or_else(|err| err.into_inner()) = Some(value.to_string());
     }
 
     async fn send(&self, chat_id: &str, content: &str) -> SendResult {
@@ -781,6 +1043,23 @@ impl GatewayPlatform for BuzzPlatform {
             .map_err(|err| err.to_string())?
             .into_iter()
             .collect())
+    }
+
+    /// The whole [`BuzzCursorStore`] as JSON under the `""` scope: the store already carries
+    /// per-channel `last_ts`/`seen` state keyed to this identity and relay, which is exactly
+    /// what `restore_cursors` needs to close the restart gap.
+    fn cursor(&self) -> Option<(String, String)> {
+        let store = self.adapter.cursors();
+        (!store.channels.is_empty()).then(|| (String::new(), store.to_json().to_string()))
+    }
+
+    fn seed_cursor(&self, _scope: &str, value: &str) {
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(value) else {
+            return;
+        };
+        if let Some(store) = crate::platforms::buzz::BuzzCursorStore::from_json(&json) {
+            self.adapter.restore_cursors(&store);
+        }
     }
 
     async fn send(&self, chat_id: &str, content: &str) -> SendResult {
@@ -1095,6 +1374,22 @@ impl GatewayPlatform for MattermostPlatform {
         Ok(events)
     }
 
+    /// The channel's `since` high-water mark, scoped to the watched channel id: the REST poll
+    /// is per-channel, so the cursor is too. `0` (never polled) reports `None`.
+    fn cursor(&self) -> Option<(String, String)> {
+        let since = *self.cursor.lock().unwrap_or_else(|err| err.into_inner());
+        (since > 0).then(|| (self.channel_id.clone(), since.to_string()))
+    }
+
+    fn seed_cursor(&self, scope: &str, value: &str) {
+        if scope != self.channel_id {
+            return;
+        }
+        if let Ok(since) = value.parse::<u64>() {
+            *self.cursor.lock().unwrap_or_else(|err| err.into_inner()) = since;
+        }
+    }
+
     async fn send(&self, chat_id: &str, content: &str) -> SendResult {
         self.adapter.send(chat_id, content, None, None).await
     }
@@ -1144,6 +1439,21 @@ impl GatewayPlatform for MatrixPlatform {
             *self.cursor.lock().unwrap_or_else(|err| err.into_inner()) = Some(next);
         }
         Ok(events)
+    }
+
+    /// The `/sync` `next_batch` token, platform-global: `""` scope.
+    fn cursor(&self) -> Option<(String, String)> {
+        self.cursor
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+            .map(|token| (String::new(), token))
+    }
+
+    fn seed_cursor(&self, _scope: &str, value: &str) {
+        if !value.trim().is_empty() {
+            *self.cursor.lock().unwrap_or_else(|err| err.into_inner()) = Some(value.to_string());
+        }
     }
 
     async fn send(&self, chat_id: &str, content: &str) -> SendResult {
@@ -1725,5 +2035,228 @@ mod tests {
         assert_eq!(result.error_kind.as_deref(), Some("bad_format"));
         let poll = OutboundVerb::poll("q", vec!["a".to_string()]);
         assert!(!platform.send_verb("c", &poll, None).await.success);
+    }
+
+    /// A platform whose `next_events` fails a scripted number of times, then recovers — the
+    /// shape a dead socket takes before the supervisor re-dials it.
+    struct FlakyPlatform {
+        inner: FakePlatform,
+        failures_left: std::sync::atomic::AtomicU32,
+        reconnects: std::sync::atomic::AtomicU32,
+    }
+
+    impl FlakyPlatform {
+        fn new(events: Vec<MessageEvent>, failures: u32) -> Arc<Self> {
+            Arc::new(Self {
+                inner: FakePlatform {
+                    events: Mutex::new(events),
+                    sent: Mutex::new(Vec::new()),
+                    fail_sends: std::sync::atomic::AtomicBool::new(false),
+                    wake: Notify::new(),
+                },
+                failures_left: std::sync::atomic::AtomicU32::new(failures),
+                reconnects: std::sync::atomic::AtomicU32::new(0),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl GatewayPlatform for FlakyPlatform {
+        fn name(&self) -> &str {
+            "flaky"
+        }
+
+        async fn next_events(&self) -> Result<Vec<MessageEvent>, String> {
+            if self
+                .failures_left
+                .try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |left| left.checked_sub(1),
+                )
+                .is_ok()
+            {
+                return Err("transport dropped".to_string());
+            }
+            self.inner.next_events().await
+        }
+
+        async fn send(&self, chat_id: &str, content: &str) -> SendResult {
+            self.inner.send(chat_id, content).await
+        }
+
+        async fn reconnect(&self) -> Result<(), String> {
+            self.reconnects
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failing_platform_is_retried_with_backoff_and_recovers() {
+        let platform = FlakyPlatform::new(vec![event("chat-1", "back")], 2);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(serve(platform.clone(), echo(), stop_rx));
+        wait_until(|| !platform.inner.sent.lock().unwrap().is_empty()).await;
+        stop_tx.send(true).unwrap();
+        platform.inner.wake.notify_waiters();
+        let stats = task.await.unwrap();
+        assert_eq!(stats.events, 1);
+        assert_eq!(stats.replies, 1);
+        assert_eq!(stats.errors, 2);
+        // Reconnect is attempted only from the second consecutive failure on.
+        assert_eq!(
+            platform
+                .reconnects
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_platform_without_a_reconnect_path_keeps_failing() {
+        struct AlwaysFails;
+        #[async_trait]
+        impl GatewayPlatform for AlwaysFails {
+            fn name(&self) -> &str {
+                "down"
+            }
+            async fn next_events(&self) -> Result<Vec<MessageEvent>, String> {
+                Err("gone".to_string())
+            }
+            async fn send(&self, _chat_id: &str, _content: &str) -> SendResult {
+                SendResult::failed("down", None)
+            }
+        }
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(serve(Arc::new(AlwaysFails), echo(), stop_rx));
+        tokio::time::sleep(std::time::Duration::from_millis(1400)).await;
+        stop_tx.send(true).unwrap();
+        let stats = task.await.unwrap();
+        assert!(stats.errors >= 2, "errors: {}", stats.errors);
+        assert_eq!(stats.events, 0);
+    }
+
+    /// A cursor-bearing fake: reports a fixed cursor and records seeds.
+    struct CursorPlatform {
+        inner: FakePlatform,
+        cursor: Mutex<Option<String>>,
+        seeds: Mutex<Vec<(String, String)>>,
+    }
+
+    impl CursorPlatform {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: FakePlatform {
+                    events: Mutex::new(Vec::new()),
+                    sent: Mutex::new(Vec::new()),
+                    fail_sends: std::sync::atomic::AtomicBool::new(false),
+                    wake: Notify::new(),
+                },
+                cursor: Mutex::new(None),
+                seeds: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl GatewayPlatform for CursorPlatform {
+        fn name(&self) -> &str {
+            "cursorfake"
+        }
+
+        async fn next_events(&self) -> Result<Vec<MessageEvent>, String> {
+            // Simulate a poll that advances the cursor on every batch.
+            *self.cursor.lock().unwrap() = Some("42".to_string());
+            self.inner.next_events().await
+        }
+
+        async fn send(&self, chat_id: &str, content: &str) -> SendResult {
+            self.inner.send(chat_id, content).await
+        }
+
+        fn cursor(&self) -> Option<(String, String)> {
+            self.cursor
+                .lock()
+                .unwrap()
+                .clone()
+                .map(|value| (String::new(), value))
+        }
+
+        fn seed_cursor(&self, scope: &str, value: &str) {
+            self.seeds
+                .lock()
+                .unwrap()
+                .push((scope.to_string(), value.to_string()));
+            *self.cursor.lock().unwrap() = Some(value.to_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn cursors_are_seeded_from_the_ledger_and_persisted_as_they_advance() {
+        let ledger = crate::delivery::DeliveryLedger::in_memory().unwrap();
+        ledger.set_cursor("cursorfake", "", "7", 1).unwrap();
+        let platform = CursorPlatform::new();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(serve_with_ledger(
+            platform.clone(),
+            Arc::new(|_| Box::pin(async { None })),
+            stop_rx,
+            Some(Arc::new(ledger)),
+        ));
+        // The seeded cursor is installed before the first poll; the first poll then advances
+        // it to 42, which the host persists.
+        wait_until(|| {
+            platform
+                .seeds
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(scope, value)| scope.is_empty() && value == "7")
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        stop_tx.send(true).unwrap();
+        platform.inner.wake.notify_waiters();
+        let _ = task.await.unwrap();
+        assert_eq!(*platform.cursor.lock().unwrap(), Some("42".to_string()));
+    }
+
+    #[tokio::test]
+    async fn reconnectable_platform_swaps_the_inner_and_carries_the_cursor() {
+        let builds = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let first = CursorPlatform::new();
+        *first.cursor.lock().unwrap() = Some("11".to_string());
+        let first: Arc<dyn GatewayPlatform> = first;
+        let rebuild: PlatformRebuild = {
+            let builds = Arc::clone(&builds);
+            Arc::new(move || {
+                builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let platform = CursorPlatform::new();
+                let platform: Arc<dyn GatewayPlatform> = platform;
+                Box::pin(async move { Ok::<_, String>(platform) })
+            })
+        };
+        let supervised = ReconnectablePlatform::new(first, rebuild);
+        assert_eq!(supervised.name(), "cursorfake");
+        assert_eq!(supervised.cursor(), Some((String::new(), "11".to_string())));
+        supervised.reconnect().await.unwrap();
+        assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // The cursor survived the swap: the rebuilt platform was seeded with "11".
+        assert_eq!(supervised.cursor(), Some((String::new(), "11".to_string())));
+    }
+
+    #[tokio::test]
+    async fn reconnectable_platform_propagates_a_rebuild_failure() {
+        let platform: Arc<dyn GatewayPlatform> = FakePlatform::new(vec![]);
+        let rebuild: PlatformRebuild =
+            Arc::new(|| Box::pin(async { Err("auth refused".to_string()) }));
+        let supervised = ReconnectablePlatform::new(platform, rebuild);
+        assert_eq!(
+            supervised.reconnect().await,
+            Err("auth refused".to_string())
+        );
+        // The inner platform is untouched, so polling resumes on the old transport.
+        assert_eq!(supervised.name(), "fake");
     }
 }

@@ -238,6 +238,10 @@ impl Tool for TerminalTool {
 
     fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         let action = arg_str(args, "action")?;
+        // A terminal belongs to the session that opened it: PTY output can carry secrets, so
+        // read/write/resize/close/list are all confined to `ctx.session`. A call with no session
+        // (a direct tool invocation) only ever sees ownerless terminals.
+        let owner = ctx.session.as_ref().map(|s| s.as_str());
         let result = match action.as_str() {
             "open" => {
                 let shell = args.get("shell").and_then(Value::as_str);
@@ -251,9 +255,10 @@ impl Tool for TerminalTool {
                 let name = args.get("session").and_then(Value::as_str);
                 // Reopening a live name is the caller asking for the session it already has. It is
                 // answered as a success with the session to use, because an error here reads to a
-                // model as "that name is taken" and sends it off inventing new ones.
+                // model as "that name is taken" and sends it off inventing new ones. A name live
+                // under another session is not "already open" for this caller — open refuses it.
                 if let Some(name) = name.map(str::trim).filter(|n| !n.is_empty())
-                    && crate::pty::is_open(name)
+                    && crate::pty::is_open_for(name, owner)
                 {
                     Ok(format!(
                         "terminal session `{name}` is already open — reuse it with action=write/read (no second shell started)"
@@ -267,6 +272,7 @@ impl Tool for TerminalTool {
                         Some(&cwd),
                         rows,
                         cols,
+                        owner,
                     ) {
                         Ok(id) => {
                             let mut msg = format!("opened terminal session `{id}` in {cwd}");
@@ -282,26 +288,27 @@ impl Tool for TerminalTool {
             "write" => {
                 let session = arg_str(args, "session")?;
                 let input = arg_str(args, "input")?;
-                crate::pty::write(&session, &input).map(|_| format!("wrote {} bytes", input.len()))
+                crate::pty::write(&session, &input, owner)
+                    .map(|_| format!("wrote {} bytes", input.len()))
             }
             "read" => {
                 let session = arg_str(args, "session")?;
                 let drain = args.get("drain").and_then(Value::as_bool).unwrap_or(false);
-                crate::pty::read(&session, drain)
+                crate::pty::read(&session, drain, owner)
             }
             "resize" => {
                 let session = arg_str(args, "session")?;
                 let rows = args.get("rows").and_then(Value::as_u64).unwrap_or(24) as u16;
                 let cols = args.get("cols").and_then(Value::as_u64).unwrap_or(80) as u16;
-                crate::pty::resize(&session, rows, cols)
+                crate::pty::resize(&session, rows, cols, owner)
                     .map(|_| format!("resized to {cols}x{rows}"))
             }
             "close" => {
                 let session = arg_str(args, "session")?;
-                crate::pty::close(&session).map(|_| format!("closed session `{session}`"))
+                crate::pty::close(&session, owner).map(|_| format!("closed session `{session}`"))
             }
             "list" => {
-                let sessions = crate::pty::list();
+                let sessions = crate::pty::list(owner);
                 if sessions.is_empty() {
                     Ok("no live terminal sessions".to_owned())
                 } else {

@@ -15,7 +15,7 @@ what is still missing.
 
 [![Rust](https://img.shields.io/badge/rust-1.89%2B-orange?logo=rust)](https://www.rust-lang.org/)
 [![Edition](https://img.shields.io/badge/edition-2024-blue)]()
-[![Status](https://img.shields.io/badge/status-2.0.0-brightgreen)]()
+[![Status](https://img.shields.io/badge/status-0.2.0-brightgreen)]()
 [![Tests](https://img.shields.io/badge/tests-4300%2B-brightgreen)]()
 
 ---
@@ -73,11 +73,11 @@ session list the TUI shows, and the companion reacts to the same runtime's event
 | **CLI** | `vikram chat "…"` + `vikram <verb> …` | one-shot turns and every operator command (sessions, bots, cron, gateway, link, evolution) |
 | **Companion** | `vikram companion` | the sphere on a desktop overlay — a presence over your work, not a separate assistant to talk to instead of the TUI |
 
-### Release 2.0.0 — build and run
+### Release 0.2.0 — build and run
 
 ```sh
 cargo build --release
-./target/release/vikram --version     # 2.0.0
+./target/release/vikram --version     # 0.2.0
 ./target/release/vikram               # the TUI, from the one `vikram` binary
 ```
 

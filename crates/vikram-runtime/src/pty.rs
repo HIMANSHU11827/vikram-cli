@@ -60,6 +60,11 @@ pub struct TerminalSession {
     pub id: String,
     pub shell: String,
     pub cwd: String,
+    /// The session that opened this terminal, stamped at open time. `None` is a terminal opened
+    /// outside any session (a direct tool call); only another ownerless caller may touch it.
+    /// Output can carry secrets, so ownership is deny-first: a foreign session sees the terminal
+    /// as unknown rather than merely forbidden.
+    pub owner: Option<String>,
     pub master: Box<dyn MasterPty + Send>,
     pub writer: Box<dyn Write + Send>,
     pub child: Box<dyn Child + Send + Sync>,
@@ -92,6 +97,7 @@ fn counter() -> &'static AtomicU64 {
 /// tool uses: `bwrap -- <shell>` / `sandbox-exec -f <profile> -- <shell>`. When it
 /// is not enforced we run on the host and surface the degradation in the spawn
 /// result string count (logged by the caller via `Sandbox::enforcement_notice`).
+#[allow(clippy::too_many_arguments)]
 pub fn open_sandboxed(
     sandbox: &crate::sandbox::Sandbox,
     workspace_root: &std::path::Path,
@@ -100,6 +106,7 @@ pub fn open_sandboxed(
     cwd: Option<&str>,
     rows: u16,
     cols: u16,
+    owner: Option<&str>,
 ) -> Result<String, String> {
     // `cwd` is model-supplied and becomes the child process's working directory, so it gets the
     // same workspace containment the fs tools apply: anything resolving outside the root is
@@ -169,30 +176,34 @@ pub fn open_sandboxed(
         if let Some(cwd) = cwd {
             cmd.cwd(cwd);
         }
-        return open_named_cmd(name, cmd, cwd, rows, cols);
+        return open_named_cmd(name, cmd, cwd, rows, cols, owner);
     }
-    open_named(name, Some(&cmd_shell), cwd, rows, cols)
+    open_named(name, Some(&cmd_shell), cwd, rows, cols, owner)
 }
 
 /// Open a new PTY session and return its id. The shell defaults to `$SHELL` or `sh`.
+/// `owner` is the session id the terminal belongs to; `None` marks an ownerless terminal.
 pub fn open(
     shell: Option<&str>,
     cwd: Option<&str>,
     rows: u16,
     cols: u16,
+    owner: Option<&str>,
 ) -> Result<String, String> {
-    open_named(None, shell, cwd, rows, cols)
+    open_named(None, shell, cwd, rows, cols, owner)
 }
 
 /// The same terminal, under a name the caller chose. A session a model can name twice — open
 /// `build`, then write to `build` — is the difference between a second call working and an
 /// `unknown session` answer, so the name is taken at open time rather than parsed out of prose.
+/// `owner` scopes the name: reopening it under a different owner is a conflict, not a reuse.
 pub fn open_named(
     name: Option<&str>,
     shell: Option<&str>,
     cwd: Option<&str>,
     rows: u16,
     cols: u16,
+    owner: Option<&str>,
 ) -> Result<String, String> {
     let pty_system = native_pty_system();
     let _pair = pty_system
@@ -215,7 +226,7 @@ pub fn open_named(
     if let Some(cwd) = cwd {
         cmd.cwd(cwd);
     }
-    open_named_cmd(name, cmd, cwd, rows, cols)
+    open_named_cmd(name, cmd, cwd, rows, cols, owner)
 }
 
 fn open_named_cmd(
@@ -224,16 +235,23 @@ fn open_named_cmd(
     cwd: Option<&str>,
     rows: u16,
     cols: u16,
+    owner: Option<&str>,
 ) -> Result<String, String> {
     // Opening a name that is already live is the same session, not a failure: a model that is told
     // "already open" answers by inventing a fresh name (`snake`, `snake-run`, `snake-play`) and
-    // never gets back to the session it wanted. Handing back the live id is the idempotent answer.
+    // never gets back to the session it wanted. Handing back the live id is the idempotent answer —
+    // but only to the session that owns it; a foreign owner gets a conflict, never the id.
     if let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) {
         let reg = registry()
             .lock()
             .map_err(|_| "terminal registry poisoned")?;
-        if reg.contains_key(name) {
-            return Ok(name.to_owned());
+        if let Some(existing) = reg.get(name) {
+            if existing.owner.as_deref() == owner {
+                return Ok(name.to_owned());
+            }
+            return Err(format!(
+                "terminal session `{name}` is already open under another session"
+            ));
         }
     }
 
@@ -295,12 +313,20 @@ fn open_named_cmd(
         None => format!("term-{}-{}", std::process::id(), seq),
     };
     // The name was taken between the check above and here. The session that already exists wins;
-    // this one is stopped rather than dropped, so its shell does not outlive the call.
+    // this one is stopped rather than dropped, so its shell does not outlive the call. A foreign
+    // owner never gets the live id handed back.
     if reg.contains_key(&id) {
+        let same_owner = reg.get(&id).is_some_and(|s| s.owner.as_deref() == owner);
         drop(reg);
         let _ = child.kill();
         let _ = child.wait();
-        return Ok(id);
+        return if same_owner {
+            Ok(id)
+        } else {
+            Err(format!(
+                "terminal session `{id}` is already open under another session"
+            ))
+        };
     }
     if reg.len() >= MAX_SESSIONS {
         drop(reg);
@@ -317,6 +343,7 @@ fn open_named_cmd(
             id: id.clone(),
             shell,
             cwd,
+            owner: owner.map(str::to_owned),
             master,
             writer,
             child,
@@ -328,14 +355,21 @@ fn open_named_cmd(
     Ok(id)
 }
 
-/// Write raw input to a session.
-pub fn write(id: &str, input: &str) -> Result<(), String> {
+/// Whether the live session belongs to `owner`. A foreign-owned terminal answers `false`, which
+/// callers turn into the same "unknown session" a missing id gets — its existence is not confirmed.
+fn owned(session: &TerminalSession, owner: Option<&str>) -> bool {
+    session.owner.as_deref() == owner
+}
+
+/// Write raw input to a session the caller owns.
+pub fn write(id: &str, input: &str, owner: Option<&str>) -> Result<(), String> {
     let mut reg = registry()
         .lock()
         .map_err(|_| "terminal registry poisoned")?;
-    let session = reg
-        .get_mut(id)
-        .ok_or_else(|| format!("unknown session `{id}`"))?;
+    let session = match reg.get_mut(id) {
+        Some(s) if owned(s, owner) => s,
+        _ => return Err(format!("unknown session `{id}`")),
+    };
     session
         .writer
         .write_all(input.as_bytes())
@@ -344,14 +378,16 @@ pub fn write(id: &str, input: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Read buffered output. When `drain` is true, the buffer is cleared after reading.
-pub fn read(id: &str, drain: bool) -> Result<String, String> {
+/// Read buffered output from a session the caller owns. When `drain` is true, the buffer is
+/// cleared after reading.
+pub fn read(id: &str, drain: bool, owner: Option<&str>) -> Result<String, String> {
     let reg = registry()
         .lock()
         .map_err(|_| "terminal registry poisoned")?;
-    let session = reg
-        .get(id)
-        .ok_or_else(|| format!("unknown session `{id}`"))?;
+    let session = match reg.get(id) {
+        Some(s) if owned(s, owner) => s,
+        _ => return Err(format!("unknown session `{id}`")),
+    };
     let mut out = session.output.lock().map_err(|_| "output poisoned")?;
     let text = String::from_utf8_lossy(&out).into_owned();
     if drain {
@@ -360,13 +396,14 @@ pub fn read(id: &str, drain: bool) -> Result<String, String> {
     Ok(text)
 }
 
-pub fn resize(id: &str, rows: u16, cols: u16) -> Result<(), String> {
+pub fn resize(id: &str, rows: u16, cols: u16, owner: Option<&str>) -> Result<(), String> {
     let mut reg = registry()
         .lock()
         .map_err(|_| "terminal registry poisoned")?;
-    let session = reg
-        .get_mut(id)
-        .ok_or_else(|| format!("unknown session `{id}`"))?;
+    let session = match reg.get_mut(id) {
+        Some(s) if owned(s, owner) => s,
+        _ => return Err(format!("unknown session `{id}`")),
+    };
     session
         .master
         .resize(PtySize {
@@ -379,10 +416,13 @@ pub fn resize(id: &str, rows: u16, cols: u16) -> Result<(), String> {
     Ok(())
 }
 
-pub fn close(id: &str) -> Result<(), String> {
+pub fn close(id: &str, owner: Option<&str>) -> Result<(), String> {
     let mut reg = registry()
         .lock()
         .map_err(|_| "terminal registry poisoned")?;
+    if !reg.get(id).is_some_and(|s| owned(s, owner)) {
+        return Err(format!("unknown session `{id}`"));
+    }
     let mut session = reg
         .remove(id)
         .ok_or_else(|| format!("unknown session `{id}`"))?;
@@ -401,13 +441,15 @@ pub fn close(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// List live session ids with their shell and working directory.
-pub fn list() -> Vec<(String, String, String)> {
+/// List live session ids with their shell and working directory, restricted to the terminals
+/// `owner` may see — a caller is never shown another session's terminals.
+pub fn list(owner: Option<&str>) -> Vec<(String, String, String)> {
     let reg = match registry().lock() {
         Ok(reg) => reg,
         Err(_) => return Vec::new(),
     };
     reg.values()
+        .filter(|s| owned(s, owner))
         .map(|s| (s.id.clone(), s.shell.clone(), s.cwd.clone()))
         .collect()
 }
@@ -425,37 +467,90 @@ pub fn is_open(id: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether a session with this id is live *and* belongs to `owner`.
+pub fn is_open_for(id: &str, owner: Option<&str>) -> bool {
+    registry()
+        .lock()
+        .map(|reg| reg.get(id).is_some_and(|s| owned(s, owner)))
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn open_write_read_close_round_trip() {
-        let id = match open(Some("sh"), None, 24, 80) {
+        let id = match open(Some("sh"), None, 24, 80, None) {
             Ok(id) => id,
             Err(_) => return, // no PTY support in this environment
         };
-        let _ = write(&id, "echo vikram-pty-test\n");
+        let _ = write(&id, "echo vikram-pty-test\n", None);
         // Give the shell a moment to echo and execute.
         for _ in 0..40 {
             std::thread::sleep(std::time::Duration::from_millis(25));
-            let out = read(&id, false).unwrap_or_default();
+            let out = read(&id, false, None).unwrap_or_default();
             if out.contains("vikram-pty-test") {
                 break;
             }
         }
-        let out = read(&id, false).unwrap_or_default();
+        let out = read(&id, false, None).unwrap_or_default();
         assert!(out.contains("vikram-pty-test"), "output was {out:?}");
-        assert!(list().iter().any(|(sid, _, _)| sid == &id));
-        close(&id).expect("close");
-        assert!(!list().iter().any(|(sid, _, _)| sid == &id));
+        assert!(list(None).iter().any(|(sid, _, _)| sid == &id));
+        close(&id, None).expect("close");
+        assert!(!list(None).iter().any(|(sid, _, _)| sid == &id));
+    }
+
+    #[test]
+    fn a_foreign_session_cannot_touch_another_sessions_terminal() {
+        let name = "vikram-pty-owned";
+        let id = match open_named(Some(name), Some("sh"), None, 24, 80, Some("session-a")) {
+            Ok(id) => id,
+            Err(_) => return, // no PTY support in this environment
+        };
+        let _ = write(&id, "echo owned-secret\n", Some("session-a"));
+        for _ in 0..40 {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            if read(&id, false, Some("session-a"))
+                .unwrap_or_default()
+                .contains("owned-secret")
+            {
+                break;
+            }
+        }
+
+        // Another session — and an ownerless caller — sees the terminal as unknown, not forbidden.
+        for owner in [Some("session-b"), None] {
+            assert!(read(&id, false, owner).is_err());
+            assert!(write(&id, "x", owner).is_err());
+            assert!(resize(&id, 24, 80, owner).is_err());
+            assert!(close(&id, owner).is_err());
+            assert!(!is_open_for(&id, owner));
+        }
+        for owner in [Some("session-b"), None] {
+            assert!(!list(owner).iter().any(|(sid, _, _)| sid == &id));
+        }
+        assert!(list(Some("session-a")).iter().any(|(sid, _, _)| sid == &id));
+
+        // Reopening the name under a foreign owner is a conflict, not a hand-back of the id.
+        let err = open_named(Some(name), Some("sh"), None, 24, 80, Some("session-b"))
+            .expect_err("a foreign owner must not reuse the name");
+        assert!(err.contains("another session"), "{err}");
+        // The owner still gets its own session back.
+        let again = open_named(Some(name), Some("sh"), None, 24, 80, Some("session-a"))
+            .expect("the owner reopens its own terminal");
+        assert_eq!(again, id);
+
+        close(&id, Some("session-a")).expect("close");
+        assert!(!is_open(&id));
     }
 
     #[test]
     fn unknown_session_is_an_error() {
-        assert!(write("no-such-session", "x").is_err());
-        assert!(read("no-such-session", false).is_err());
-        assert!(close("no-such-session").is_err());
+        assert!(write("no-such-session", "x", None).is_err());
+        assert!(read("no-such-session", false, None).is_err());
+        assert!(resize("no-such-session", 24, 80, None).is_err());
+        assert!(close("no-such-session", None).is_err());
     }
 
     #[test]
@@ -465,11 +560,20 @@ mod tests {
             Err(_) => return,
         };
         let sandbox = crate::sandbox::Sandbox::disabled("test");
-        let err = open_sandboxed(&sandbox, &dir, None, Some("sh"), Some("/etc"), 24, 80)
+        let err = open_sandboxed(&sandbox, &dir, None, Some("sh"), Some("/etc"), 24, 80, None)
             .expect_err("cwd outside the workspace must be refused");
         assert!(err.contains("outside the workspace"), "{err}");
-        let err = open_sandboxed(&sandbox, &dir, None, Some("sh"), Some("../.."), 24, 80)
-            .expect_err("cwd climbing out must be refused");
+        let err = open_sandboxed(
+            &sandbox,
+            &dir,
+            None,
+            Some("sh"),
+            Some("../.."),
+            24,
+            80,
+            None,
+        )
+        .expect_err("cwd climbing out must be refused");
         assert!(err.contains("outside the workspace"), "{err}");
     }
 
@@ -479,33 +583,33 @@ mod tests {
         let root = std::env::temp_dir();
         let mut opened = Vec::new();
         for _ in 0..MAX_SESSIONS {
-            match open_sandboxed(&sandbox, &root, None, Some("sh"), None, 24, 80) {
+            match open_sandboxed(&sandbox, &root, None, Some("sh"), None, 24, 80, None) {
                 Ok(id) => opened.push(id),
                 Err(_) => return, // no PTY support in this environment
             }
         }
-        let err = open_sandboxed(&sandbox, &root, None, Some("sh"), None, 24, 80)
+        let err = open_sandboxed(&sandbox, &root, None, Some("sh"), None, 24, 80, None)
             .expect_err("the session cap must refuse further opens");
         assert!(err.contains("session limit"), "{err}");
         for id in opened {
-            let _ = close(&id);
+            let _ = close(&id, None);
         }
     }
 
     #[test]
     fn reopening_a_live_name_returns_the_same_session() {
         let name = "vikram-pty-idempotent";
-        let first = match open_named(Some(name), Some("sh"), None, 24, 80) {
+        let first = match open_named(Some(name), Some("sh"), None, 24, 80, None) {
             Ok(id) => id,
             Err(_) => return, // no PTY support in this environment
         };
-        let second = open_named(Some(name), Some("sh"), None, 24, 80)
+        let second = open_named(Some(name), Some("sh"), None, 24, 80, None)
             .expect("reopening a live name is not an error");
         assert_eq!(
             first, second,
             "the live session is handed back, not a new one"
         );
-        close(&first).expect("close");
+        close(&first, None).expect("close");
         assert!(!is_open(name), "nothing is left behind under that name");
     }
 }

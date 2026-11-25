@@ -57,7 +57,9 @@ impl IrcAdapter {
                 .await
                 .map_err(|err| err.to_string())?
             else {
-                return Ok(None);
+                // End of stream means the connection died; surface it so the host re-dials and
+                // re-registers instead of polling a dead socket forever.
+                return Err("irc connection closed".to_string());
             };
             // Keep the connection alive while we are only reading.
             if let Some(token) = line.strip_prefix("PING ") {
@@ -323,9 +325,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn end_of_stream_is_none() {
+    async fn end_of_stream_is_an_error() {
         let (adapter, _) = build(vec![]);
-        assert!(adapter.next_event().await.unwrap().is_none());
+        assert!(adapter.next_event().await.is_err());
     }
 
     #[tokio::test]

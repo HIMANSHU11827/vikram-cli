@@ -10,7 +10,6 @@ pub fn install_hint(name: &str) -> &'static str {
     match name {
         "parecord" | "paplay" => "apt install pulseaudio-utils",
         "arecord" | "aplay" => "apt install alsa-utils",
-        "whisper-cli" => "build whisper.cpp and put whisper-cli on PATH",
         "piper" => "install piper and put it on PATH (operator-supplied voice model)",
         "espeak-ng" => "apt install espeak-ng",
         "timeout" => "install GNU coreutils",
@@ -240,13 +239,15 @@ pub(crate) fn pcm_from_bytes(bytes: &[u8]) -> Result<Vec<i16>, VoiceError> {
         .collect())
 }
 
+/// Test-only now that ASR writes no temporary WAV: the engine takes samples in memory.
+#[cfg(test)]
 pub(crate) fn write_wav(path: &Path, pcm: &[i16], sample_rate: u16) -> Result<(), VoiceError> {
     fs::write(path, wav_bytes(pcm, sample_rate))
         .map_err(|err| VoiceError::Helper(format!("write {}: {err}", path.display())))
 }
 
-/// The same WAV `write_wav` puts on disk, in memory: a cloud reply arrives as raw PCM and has to
-/// become WAV bytes for the player without a scratch file in between.
+/// WAV bytes in memory: a cloud reply arrives as raw PCM and has to become WAV bytes for the
+/// player without a scratch file in between.
 pub(crate) fn wav_bytes(pcm: &[i16], sample_rate: u16) -> Vec<u8> {
     let data_len = pcm.len() * 2;
     let mut bytes = Vec::with_capacity(44 + data_len);
@@ -332,7 +333,8 @@ mod tests {
 
     #[test]
     fn missing_helper_names_an_install_hint() {
-        let text = missing_tool_message("whisper-cli");
-        assert!(text.contains("whisper.cpp"));
+        let text = missing_tool_message("piper");
+        assert!(text.contains("piper"));
+        assert!(text.contains("install"));
     }
 }

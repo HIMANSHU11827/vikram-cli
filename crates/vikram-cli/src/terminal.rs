@@ -1449,13 +1449,22 @@ fn open_command(
         // The live placement, not the saved one: a sphere the desktop closed is already `off` here,
         // so `/companion` cannot restart what is on screen or claim what is not.
         let current = crate::settings::state();
+        // `vikram companion --with-tui` draws its sphere on a thread of this process and never
+        // enters the slot `state()` reads; `settings::restore` already refuses to double it for the
+        // same reason, and that answer is the only one that cannot put two spheres on the desktop.
+        let beside_this_command = std::env::args().nth(1).as_deref() == Some("companion");
         match companion_target(args, Some(current)) {
             Err(usage) => app.push_notice(NoticeLevel::Warn, usage),
             Ok(None) => app.push_notice(
                 NoticeLevel::Info,
-                match current {
-                    CompanionMode::Off => "companion: off — no sphere is on screen".to_owned(),
-                    on => format!("companion: {} — the sphere is on screen", on.as_str()),
+                if beside_this_command {
+                    "companion: on screen from `vikram companion` — this interface does not own it"
+                        .to_owned()
+                } else {
+                    match current {
+                        CompanionMode::Off => "companion: off — no sphere is on screen".to_owned(),
+                        on => format!("companion: {} — the sphere is on screen", on.as_str()),
+                    }
                 },
             ),
             // Asking for the placement already in force: say so rather than close the window the
@@ -1463,6 +1472,11 @@ fn open_command(
             Ok(Some(target)) if target == current => app.push_notice(
                 NoticeLevel::Info,
                 format!("companion: already {}", target.as_str()),
+            ),
+            Ok(Some(_)) if beside_this_command => app.push_notice(
+                NoticeLevel::Warn,
+                "companion: `vikram companion` is already drawing one — this interface would be \
+                 a second",
             ),
             Ok(Some(target)) => {
                 // One notice either way: the mode it landed in, or `off` with the real reason.
@@ -3813,5 +3827,70 @@ mod tests {
             matches!(jobs.try_recv(), Ok(VoiceJob::Done)),
             "a turn with no session can never speak, so it must not hold the worker"
         );
+    }
+
+    #[test]
+    fn a_bare_companion_word_turns_a_sphere_off_and_starts_one_when_there_is_none() {
+        assert_eq!(
+            companion_target("", Some(CompanionMode::Docked)),
+            Ok(Some(CompanionMode::Off)),
+            "a sphere on screen is what the toggle turns off"
+        );
+        assert_eq!(
+            companion_target("  ", Some(CompanionMode::Off)),
+            Ok(Some(CompanionMode::Docked)),
+            "nothing on screen means the toggle brings the docked one back"
+        );
+        assert_eq!(
+            companion_target("", None),
+            Ok(Some(CompanionMode::Docked)),
+            "no live placement is the same as off"
+        );
+    }
+
+    #[test]
+    fn each_companion_word_is_the_placement_it_names_and_nothing_else() {
+        assert_eq!(
+            companion_target("on", Some(CompanionMode::Off)),
+            Ok(Some(CompanionMode::Docked))
+        );
+        assert_eq!(
+            companion_target("off", Some(CompanionMode::Docked)),
+            Ok(Some(CompanionMode::Off))
+        );
+        assert_eq!(
+            companion_target("docked", Some(CompanionMode::Cursor)),
+            Ok(Some(CompanionMode::Docked))
+        );
+        assert_eq!(
+            companion_target("cursor", Some(CompanionMode::Off)),
+            Ok(Some(CompanionMode::Cursor))
+        );
+        assert_eq!(
+            companion_target(" DOCKED ", Some(CompanionMode::Off)),
+            Ok(Some(CompanionMode::Docked)),
+            "case and padding are not a different mode"
+        );
+    }
+
+    #[test]
+    fn an_unknown_companion_word_names_the_ones_that_work() {
+        let usage = companion_target("floating", Some(CompanionMode::Off));
+        assert_eq!(usage, Err(COMPANION_USAGE.to_owned()));
+        for word in ["on", "off", "docked", "cursor", "status"] {
+            assert!(
+                COMPANION_USAGE.contains(word),
+                "the refusal has to name `{word}`"
+            );
+        }
+    }
+
+    #[test]
+    fn the_status_word_reports_and_asks_for_no_change() {
+        assert_eq!(
+            companion_target("status", Some(CompanionMode::Cursor)),
+            Ok(None)
+        );
+        assert_eq!(companion_target(" Status ", None), Ok(None));
     }
 }

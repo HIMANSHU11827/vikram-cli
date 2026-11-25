@@ -14,6 +14,7 @@ mod cancel;
 mod capture;
 mod cloud_stt;
 mod cloud_tts;
+mod engines;
 mod helpers;
 mod player;
 mod session;
@@ -21,8 +22,8 @@ mod vad;
 mod webspeech;
 
 pub use asr::{
-    AsrBackend, AsrEngine, DEFAULT_MODEL, VoxtypeRecognizer, WavoRecognizer, models_dir, probe_asr,
-    resolve_model, resolve_model_in,
+    AsrBackend, AsrEngine, DEFAULT_MODEL, WavoRecognizer, models_dir, probe_asr, resolve_model,
+    resolve_model_in,
 };
 pub use cancel::CancelToken;
 pub use capture::{CpalSource, DeviceSource, input_devices, probe_capture};
@@ -34,12 +35,12 @@ pub use cloud_tts::{
     CloudAuth, CloudRequest, CloudSynth, CloudTransport, HttpTransport, OPENAI_PATH, OpenAiSynth,
     probe_cloud_tts, probe_openai_tts, tts_base_of, tts_model_of, tts_voice_of,
 };
+pub use engines::{EngineSet, SpeechEngine, WavoSpeechEngine};
 pub use helpers::{first_available, missing_tool_message, probe, which};
 pub use player::{CpalPlayer, DevicePlayer, output_devices, probe_playback};
 pub use session::{
-    AudioSource, Captioner, HelperPlayer, HelperRecognizer, HelperSource, HelperSynth, Player,
-    Recognizer, Synthesizer, VoiceRecognizer, VoiceSession, VoiceSynth, pick_voice, piper_voices,
-    spoken_text,
+    AudioSource, Captioner, HelperPlayer, HelperSource, HelperSynth, Player, Recognizer,
+    Synthesizer, VoiceRecognizer, VoiceSession, VoiceSynth, pick_voice, piper_voices, spoken_text,
 };
 pub use vad::{detect_speech, is_silent, noise_floor, speech_gate, trim_silence};
 /// The download types the CLI needs to pull a model by name: `Hub` and its `Quant`.
@@ -74,6 +75,10 @@ pub enum VoiceError {
     MissingHelper(String),
     #[error("no usable ASR model: {0}")]
     ModelMissing(String),
+    /// The operator selected a local engine this build cannot run. Reported as itself rather than
+    /// answered by the other engine, which would be a transcript from an engine nobody chose.
+    #[error("selected ASR engine is unavailable: {0}")]
+    EngineUnavailable(String),
     #[error("voice helper failed: {0}")]
     Helper(String),
     #[error("voice helper timed out after {0}s")]
@@ -203,6 +208,54 @@ impl SttProvider {
     }
 }
 
+/// Which local ASR engine transcribes. Cactus (Whistle) is the default local engine; `wavo` is
+/// the pure-Rust alternative that runs Whisper/Moonshine/Parakeet GGUF models on the GPU. Only one
+/// of the two is ever resident: selecting the other releases the first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AsrEngineChoice {
+    #[default]
+    Cactus,
+    Wavo,
+}
+
+impl AsrEngineChoice {
+    /// `cactus` or `wavo`; case and surrounding spaces don't matter.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "cactus" => Some(Self::Cactus),
+            "wavo" => Some(Self::Wavo),
+            _ => None,
+        }
+    }
+
+    /// The name `parse` takes and `asr_engine` holds.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cactus => "cactus",
+            Self::Wavo => "wavo",
+        }
+    }
+
+    /// Every name `parse` accepts, for an error that tells the operator what to type.
+    pub const NAMES: &'static str = "cactus, wavo";
+
+    /// Why this engine cannot run on this build, or `None` when it is implemented. Both engines
+    /// are: what can still stop one is a missing weight archive or engine library, which probing
+    /// and the first utterance report with the reason the engine itself gives.
+    pub fn unavailable(self) -> Option<&'static str> {
+        match self {
+            Self::Cactus | Self::Wavo => None,
+        }
+    }
+}
+
+impl std::fmt::Display for AsrEngineChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// The knob set an operator can set without recompiling. Defaults describe what is probed, not
 /// what is claimed to work: `enabled` is false until the operator opts in.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -220,8 +273,12 @@ pub struct VoiceConfig {
     pub tts_enabled: bool,
     pub capture_helper: String,
     pub capture_fallback: String,
-    pub asr_helper: String,
     pub asr_model: PathBuf,
+    /// Which local engine transcribes: `cactus` (the default — Whistle) or `wavo` (the pure-Rust
+    /// engine that runs Whisper/Moonshine/Parakeet GGUF models on the GPU). Exactly one engine is
+    /// resident at a time: selecting the other releases the first, and nothing loads until the
+    /// first utterance. Set it with `vikram voice config set asr_engine wavo`.
+    pub asr_engine: AsrEngineChoice,
     /// The quantization a hub download asks for: `q8_0` (the default), `q4_k_m`, `q5_k_m`,
     /// `q6_k` or `f16`. It only applies to a model named by hub, never to an explicit
     /// `asr_model` file, which is used as it is.
@@ -231,11 +288,8 @@ pub struct VoiceConfig {
     pub asr_backend: String,
     /// None resolves under `models_dir` (or `<vikram home>/models` when unset).
     pub models_dir: Option<PathBuf>,
-    /// None lets whisper auto-detect the spoken language.
+    /// None lets wavo auto-detect the spoken language.
     pub asr_language: Option<String>,
-    /// Use the detected voxtype CLI as the ASR fast path. Absence changes nothing: the
-    /// built-in whisper engine is the primary path either way.
-    pub voxtype_fast_path: bool,
     pub asr_timeout_secs: u64,
     /// Which engine transcribes: `local` (the default — the built-in wavo model, no key, no
     /// network), `webspeech` (free and keyless: the browser's Chrome speech engine, with the
@@ -318,13 +372,12 @@ impl Default for VoiceConfig {
             tts_enabled: true,
             capture_helper: "parecord".into(),
             capture_fallback: "arecord".into(),
-            asr_helper: "whisper-cli".into(),
             asr_model: PathBuf::new(),
+            asr_engine: AsrEngineChoice::Cactus,
             asr_quant: "q8_0".into(),
             asr_backend: "vulkan".into(),
             models_dir: None,
             asr_language: None,
-            voxtype_fast_path: true,
             asr_timeout_secs: 120,
             stt_provider: "local".into(),
             stt_base_url: String::new(),
@@ -653,6 +706,50 @@ mod tests {
     }
 
     #[test]
+    fn cactus_is_the_default_local_engine_and_wavo_is_the_alternative() {
+        let config = VoiceConfig::default();
+        assert_eq!(config.asr_engine, AsrEngineChoice::Cactus);
+        assert_eq!(
+            serde_json::to_value(&config).unwrap()["asr_engine"],
+            serde_json::json!("cactus")
+        );
+        assert_eq!(AsrEngineChoice::Wavo.to_string(), "wavo");
+        assert_eq!(
+            AsrEngineChoice::parse("  WAVO "),
+            Some(AsrEngineChoice::Wavo)
+        );
+        assert_eq!(AsrEngineChoice::parse("whistle"), None);
+        assert!(
+            AsrEngineChoice::Cactus.unavailable().is_none(),
+            "cactus is wired, so it is never refused by the choice alone"
+        );
+        assert!(AsrEngineChoice::Wavo.unavailable().is_none());
+    }
+
+    #[test]
+    fn both_engine_names_round_trip_through_the_config_file() {
+        for (name, choice) in [
+            ("cactus", AsrEngineChoice::Cactus),
+            ("wavo", AsrEngineChoice::Wavo),
+        ] {
+            let json = format!(r#"{{"asr_engine": "{name}"}}"#);
+            let config: VoiceConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(config.asr_engine, choice, "{name}");
+            let written = serde_json::to_string(&config).unwrap();
+            assert!(
+                written.contains(&format!("\"asr_engine\":\"{name}\"")),
+                "{written}"
+            );
+        }
+        let older: VoiceConfig = serde_json::from_str(r#"{"enabled": true}"#).unwrap();
+        assert_eq!(
+            older.asr_engine,
+            AsrEngineChoice::Cactus,
+            "a voice.json written before the switch keeps the default engine"
+        );
+    }
+
+    #[test]
     fn bad_config_is_rejected_before_any_device_is_opened() {
         let config = VoiceConfig {
             max_record_ms: 0,
@@ -696,8 +793,8 @@ mod tests {
             "degraded: no cpal device; using parec"
         );
         assert_eq!(
-            StageStatus::Missing("no whisper-cli".into()).label(),
-            "missing: no whisper-cli"
+            StageStatus::Missing("no piper".into()).label(),
+            "missing: no piper"
         );
         assert_eq!(
             StageStatus::Disabled("operator opt-in".into()).label(),
@@ -713,15 +810,15 @@ mod tests {
         let status = VoiceStatus {
             enabled: true,
             capture: StageStatus::Ready("built-in cpal".into()),
-            asr: StageStatus::Ready("whisper".into()),
+            asr: StageStatus::Ready("built-in wavo".into()),
             tts: StageStatus::Degraded("no piper voice; using espeak-ng".into()),
             playback: StageStatus::Ready("built-in cpal".into()),
             degraded: true,
-            notes: vec!["voxtype fast path failed; fell back to whisper".into()],
+            notes: vec!["cloud stt failed; used local wavo".into()],
         };
         let lines = status.lines().join("\n");
         assert!(status.is_ready());
-        assert!(lines.contains("voxtype fast path failed"));
+        assert!(lines.contains("cloud stt failed; used local wavo"));
         assert!(lines.contains("degraded: true"));
     }
 
