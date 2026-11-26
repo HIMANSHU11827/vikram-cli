@@ -18,7 +18,7 @@ use std::process::Command;
 
 use vikram_contracts::PermissionMode;
 use vikram_runtime::RuntimeHandle;
-use vikram_runtime::config::{CompanionMode, Config, ModeAvailability};
+use vikram_runtime::config::{CompanionMode, Config, FallbackEndpoint, ModeAvailability};
 use vikram_voice::VoiceConfig;
 
 /// Apply one `key = value` to a configuration in memory.
@@ -41,6 +41,10 @@ pub fn apply_setting(config: &mut Config, key: &str, value: &str) -> Result<(), 
         }
         "api_key_env" => {
             config.api_key_env = value.to_owned();
+            Ok(())
+        }
+        "fallback_endpoints" => {
+            config.fallback_endpoints = parse_fallback_endpoints(value)?;
             Ok(())
         }
         "context_window" => value
@@ -146,6 +150,35 @@ pub fn apply_setting(config: &mut Config, key: &str, value: &str) -> Result<(), 
         },
         other => Err(format!("unknown key `{other}`")),
     }
+}
+
+/// Parse the `fallback_endpoints` JSON array `config set` (and `presets --set`) accepts.
+///
+/// Every entry must name a `model`: provider, `base_url` and `api_key_env` inherit the primary
+/// when empty, so the model is the one field that cannot be guessed — the provider layer skips
+/// a model-less entry silently, which would leave the operator thinking a fallback exists when
+/// none does. `provider`, when given, must be a kind the runtime can build. `[]` clears the
+/// list.
+pub(crate) fn parse_fallback_endpoints(value: &str) -> Result<Vec<FallbackEndpoint>, String> {
+    let endpoints: Vec<FallbackEndpoint> = serde_json::from_str(value.trim()).map_err(|err| {
+        format!("fallback_endpoints must be a JSON array of endpoint objects: {err}")
+    })?;
+    for (index, endpoint) in endpoints.iter().enumerate() {
+        if endpoint.model.trim().is_empty() {
+            return Err(format!(
+                "fallback_endpoints[{index}]: `model` is required; `provider`, `base_url` and \
+                 `api_key_env` inherit the primary when empty"
+            ));
+        }
+        if !matches!(endpoint.provider.trim(), "" | "openai" | "anthropic") {
+            return Err(format!(
+                "fallback_endpoints[{index}]: unknown provider `{}`; expected `openai` or \
+                 `anthropic`",
+                endpoint.provider
+            ));
+        }
+    }
+    Ok(endpoints)
 }
 
 /// The spelling the config keys use for a boolean. One place, so a voice row and a config row
@@ -590,17 +623,95 @@ pub fn state() -> CompanionMode {
     CompanionMode::Off
 }
 
-/// Stop the overlay if this process is running one. Turning off what is already off is not an
-/// error and says nothing.
+/// Stop the overlay if this process is running one, and any sphere another process left on the
+/// desktop. Turning off what is already off is not an error and says nothing.
 pub fn deactivate() -> bool {
-    let running = slot().take();
-    match running {
+    let owned = match slot().take() {
         Some(run) => {
             run.stop();
             true
         }
         None => false,
+    };
+    // The slot only knows children this process spawned. A sphere started by a previous terminal,
+    // by `vikram companion`, or by hand is recorded on disk instead, so switching the row off means
+    // off rather than "not mine to touch".
+    let recorded = stop_recorded().is_some();
+    owned || recorded
+}
+
+/// Where the overlay records the sphere it is drawing: one file for the whole machine.
+///
+/// The overlay owns writing it — it is the process that knows it has a surface — and this side only
+/// reads it, so any interface can stop a sphere it did not start.
+fn recorded_pid_path() -> PathBuf {
+    vikram_runtime::config::vikram_home()
+        .join("companion")
+        .join("pid")
+}
+
+/// Whether `pid` is a companion overlay rather than a stranger wearing a recycled pid.
+#[cfg(target_os = "linux")]
+fn is_overlay(pid: u32) -> bool {
+    match std::fs::read(format!("/proc/{pid}/cmdline")) {
+        // NUL-separated argv; the binary's own name is enough to recognise it.
+        Ok(cmdline) => String::from_utf8_lossy(&cmdline).contains("vikram-companion-overlay"),
+        Err(_) => false,
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_overlay(_pid: u32) -> bool {
+    // Nowhere to check a process's identity, so a recorded pid is never trusted enough to signal.
+    false
+}
+
+/// The pid of a sphere this process did not start, when one is alive.
+pub fn recorded() -> Option<u32> {
+    let pid: u32 = std::fs::read_to_string(recorded_pid_path())
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    (pid != 0 && pid != std::process::id() && is_overlay(pid)).then_some(pid)
+}
+
+/// Whether any sphere is on screen, whoever started it.
+pub fn on_screen() -> bool {
+    state().is_on() || recorded().is_some()
+}
+
+/// Stop the sphere recorded on disk, whoever started it.
+///
+/// SIGTERM first so the overlay destroys its own Wayland surface, a bounded wait, then SIGKILL: an
+/// overlay that ignores the polite signal must not outlive the switch that turned it off. The
+/// record is removed either way, so a stale pid cannot make the next read claim a sphere.
+pub fn stop_recorded() -> Option<u32> {
+    let pid = match recorded() {
+        Some(pid) => pid,
+        None => {
+            let _ = std::fs::remove_file(recorded_pid_path());
+            return None;
+        }
+    };
+    #[cfg(unix)]
+    // SAFETY: a plain signal to a pid just checked to be our own overlay binary.
+    unsafe {
+        libc::kill(pid as i32, libc::SIGTERM);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline && is_overlay(pid) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if is_overlay(pid) {
+        #[cfg(unix)]
+        // SAFETY: as above; the polite request was ignored, so the surface is being taken down.
+        unsafe {
+            libc::kill(pid as i32, libc::SIGKILL);
+        }
+    }
+    let _ = std::fs::remove_file(recorded_pid_path());
+    Some(pid)
 }
 
 /// Put the companion on screen in `mode`, and hand back the URL it follows.
@@ -1117,5 +1228,63 @@ mod tests {
             "off",
             "the row reports the process, not the file"
         );
+    }
+
+    #[test]
+    fn fallback_endpoints_accepts_a_json_array_and_keeps_inheritance() {
+        let mut config = base_config();
+        apply_setting(
+            &mut config,
+            "fallback_endpoints",
+            r#"[{"model":"gpt-4o-mini"},{"provider":"anthropic","model":"claude-haiku","api_key_env":"ANTHROPIC_KEY","context_window":200000}]"#,
+        )
+        .expect("a JSON array of endpoints is a valid value");
+        assert_eq!(config.fallback_endpoints.len(), 2);
+        let first = &config.fallback_endpoints[0];
+        assert_eq!(first.model, "gpt-4o-mini");
+        assert!(
+            first.provider.is_empty() && first.base_url.is_empty() && first.api_key_env.is_empty(),
+            "empty fields stay empty so the provider layer inherits the primary: {first:?}"
+        );
+        let second = &config.fallback_endpoints[1];
+        assert_eq!(second.provider, "anthropic");
+        assert_eq!(second.api_key_env, "ANTHROPIC_KEY");
+        assert_eq!(second.context_window, Some(200_000));
+    }
+
+    #[test]
+    fn fallback_endpoints_rejects_malformed_and_model_less_entries() {
+        let mut config = base_config();
+        for bad in [
+            "not json",
+            r#"{"model":"x"}"#,
+            r#"[{"provider":"openai"}]"#,
+            r#"[{"model":"  "}]"#,
+            r#"[{"model":"x","provider":"gemini"}]"#,
+            r#"[{"model":"x","context_window":"big"}]"#,
+        ] {
+            let error = apply_setting(&mut config, "fallback_endpoints", bad).unwrap_err();
+            assert!(
+                error.contains("fallback_endpoints"),
+                "the refusal names the key: {error:?}"
+            );
+        }
+        assert!(
+            config.fallback_endpoints.is_empty(),
+            "a refused value left the configuration alone"
+        );
+    }
+
+    #[test]
+    fn fallback_endpoints_empty_array_clears_the_list() {
+        let mut config = base_config();
+        apply_setting(
+            &mut config,
+            "fallback_endpoints",
+            r#"[{"model":"gpt-4o-mini"}]"#,
+        )
+        .unwrap();
+        apply_setting(&mut config, "fallback_endpoints", "[]").unwrap();
+        assert!(config.fallback_endpoints.is_empty());
     }
 }

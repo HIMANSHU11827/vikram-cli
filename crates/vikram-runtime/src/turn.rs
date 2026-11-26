@@ -13,7 +13,7 @@ use tokio::sync::oneshot;
 use vikram_contracts::policy::Decision;
 use vikram_contracts::{
     ActionKind, ApprovalId, Block, ImageSource, Message, PermissionMode, PermissionRequest,
-    RecordKind, Role, SessionId, SideEffect, ToolCall, ToolCallId, Trust, TurnId,
+    RecordKind, Role, SessionId, SideEffect, ToolCall, ToolCallId, Trust, TurnId, VikramError,
 };
 
 use crate::bots::ManagedBot;
@@ -463,10 +463,16 @@ fn record_tree_work(
 }
 
 fn tree_is_unverified(session: &SessionRuntime) -> bool {
+    session_tree_unverified(&session.id)
+}
+
+/// Whether the session's tree currently carries edits no successful check has covered, keyed by
+/// session alone so tools outside a turn (`verify.status`) can read it.
+pub(crate) fn session_tree_unverified(session: &SessionId) -> bool {
     tree_checks()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&session.id)
+        .get(session)
         .is_some_and(|evidence| evidence.tree.unverified)
 }
 
@@ -479,6 +485,22 @@ pub(crate) fn verify_attempts(session: &SessionId) -> Vec<VerifyAttempt> {
         .get(session)
         .map(|evidence| evidence.ledger.attempts())
         .unwrap_or_default()
+}
+
+/// Test seam: seed a session's ledger and tree mark the way `record_tree_work` would, so
+/// readers like `verify.status` can be exercised without running a whole turn.
+#[cfg(test)]
+pub(crate) fn seed_verify_evidence(
+    session: &SessionId,
+    attempts: Vec<VerifyAttempt>,
+    unverified: bool,
+) {
+    let mut checks = tree_checks().lock().unwrap_or_else(|e| e.into_inner());
+    let evidence = checks.entry(session.clone()).or_default();
+    for attempt in attempts {
+        evidence.ledger.record(attempt);
+    }
+    evidence.tree.unverified = unverified;
 }
 
 /// Extensions that make a token in the reply read as a file the assistant says it changed. A name
@@ -1243,6 +1265,10 @@ pub(crate) async fn run_turn(
         let mut text_buffer = String::new();
         let mut reasoning_buffer = String::new();
         let mut calls: Vec<ToolCall> = Vec::new();
+        // Calls the provider assembled but could not parse. They belong in the transcript because
+        // the model asked for them, but they are answered from this map instead of being run: a
+        // tool must never receive arguments nobody could read.
+        let mut rejected: HashMap<ToolCallId, String> = HashMap::new();
         let mut stream_failed = false;
         // Set once per step when the provider says the answer did not end normally. It is not an
         // error: the text that did arrive is real and is kept, but it is incomplete and the turn
@@ -1373,6 +1399,13 @@ pub(crate) async fn run_turn(
                 }
                 Ok(ProviderEvent::ToolCall(call)) => {
                     last_progress = Instant::now();
+                    calls.push(call);
+                }
+                Ok(ProviderEvent::ToolCallRejected { call, content }) => {
+                    // The model's call still goes in the transcript — the result has to answer
+                    // something the transcript shows — but no tool runs on unreadable arguments.
+                    last_progress = Instant::now();
+                    rejected.insert(call.id.clone(), content);
                     calls.push(call);
                 }
                 Ok(ProviderEvent::Finished {
@@ -1668,7 +1701,11 @@ pub(crate) async fn run_turn(
             &turn,
             &request_text,
             StagePayload::ToolDispatch(ToolDispatchPayload {
-                calls: calls.clone(),
+                calls: calls
+                    .iter()
+                    .filter(|call| !rejected.contains_key(&call.id))
+                    .cloned()
+                    .collect(),
                 cancel: cancel.clone(),
                 agent: agent.as_ref().map(|run| AgentRun {
                     agent: Arc::clone(&run.agent),
@@ -1699,13 +1736,13 @@ pub(crate) async fn run_turn(
             StagePayload::ToolDispatch(payload) => payload.outcomes,
             _ => Vec::new(),
         };
-        if outcomes.len() != calls.len() {
+        let runnable = calls.len() - rejected.len();
+        if outcomes.len() != runnable {
             // A stage that reports Done with the wrong arity is a bug, not a fallback case.
             inner.emit(RuntimeEvent::Error {
                 text: format!(
-                    "the `tool_dispatch` stage returned {} outcomes for {} calls",
+                    "the `tool_dispatch` stage returned {} outcomes for {runnable} calls",
                     outcomes.len(),
-                    calls.len()
                 ),
             });
             turn_end_hook(
@@ -1743,6 +1780,18 @@ pub(crate) async fn run_turn(
             claim_guard.disarm();
             return;
         }
+        // A refused call matched one outcome in the right position: the calls it skipped were
+        // answered by the provider layer, so they are placed back in call order here.
+        let mut dispatched = outcomes.into_iter();
+        let outcomes: Vec<(String, bool)> = calls
+            .iter()
+            .map(|call| match rejected.get(&call.id) {
+                Some(content) => (content.clone(), false),
+                None => dispatched
+                    .next()
+                    .expect("the dispatch arity check guarantees one outcome per runnable call"),
+            })
+            .collect();
         // The batch's tool names are here and gone by the time the results are committed, so the
         // tree check is recorded before the loop that consumes them.
         record_tree_work(&inner, &session, &turn, &calls, &outcomes);
@@ -2995,6 +3044,15 @@ fn retryable_on_transient(inner: &Arc<RuntimeInner>, call: &ToolCall) -> bool {
         .is_some_and(|request| request.side_effect == SideEffect::None)
 }
 
+/// An error a tool raised, in the words the model reads. A refused call names the tool: "missing
+/// required argument `path`" on its own does not say which call was malformed.
+fn tool_error_text(name: &str, err: &VikramError) -> String {
+    match err {
+        VikramError::ToolInput(detail) => format!("the call to `{name}` was refused: {detail}"),
+        other => other.to_string(),
+    }
+}
+
 /// Run one call, giving a request that never completed up to three attempts. The retry lives here
 /// rather than in the turn loop so the model is never handed a failure that was only the network
 /// hiccuping — it would answer that with a promise instead of a result.
@@ -3180,19 +3238,20 @@ async fn run_tool_once(
             ..request
         },
         Err(err) => {
+            let text = tool_error_text(&call.name, &err);
             inner.emit(RuntimeEvent::ToolFinished {
                 session: session.id.clone(),
                 call: call.id.clone(),
                 name: call.name.clone(),
                 ok: false,
-                summary: err.to_string(),
-                content: err.to_string(),
+                summary: text.clone(),
+                content: text.clone(),
                 resource: String::new(),
                 arguments: arguments_text.clone(),
                 cwd: cwd.clone(),
                 duration_ms: elapsed(),
             });
-            return (err.to_string(), false);
+            return (text, false);
         }
     };
 
@@ -3413,7 +3472,7 @@ async fn run_tool_once(
 
     let (mut content, mut ok) = match joined {
         Ok(Ok(output)) => (output.content, output.ok),
-        Ok(Err(err)) => (err.to_string(), false),
+        Ok(Err(err)) => (tool_error_text(&call.name, &err), false),
         Err(err) => (format!("tool task failed: {err}"), false),
     };
 
@@ -3731,10 +3790,8 @@ async fn assemble_context(
     }
     // The contract travels with the voice, in its own message and immediately after it: the voice
     // says how the model sounds, this says what counts as work. It is `Trust::Host` because the
-    // host wrote it. The capability note follows it and is the last of the stable host-authored
-    // blocks, so the pair is the boundary the provider's prompt cache ends at. The unverified-tree
-    // line below is the one host message that can follow, and it appears only after an edit
-    // nothing has checked.
+    // host wrote it. The capability note follows it and is the last rule stated before the host
+    // facts the model needs to act on those rules.
     labels.push("work contract");
     prefix.push(Message::text(Role::System, WORK_CONTRACT, Trust::Host));
     // What can be done with the tools that exist, in the model's own words when it has to choose
@@ -3742,9 +3799,22 @@ async fn assemble_context(
     // because it is a standing rule, identical on every turn.
     labels.push("capability note");
     prefix.push(Message::text(Role::System, CAPABILITY_NOTE, Trust::Host));
+    // Where and when the model is: working directory, platform, git state and the top of the tree,
+    // so it does not spend tool calls discovering them. The stable part is computed once per turn
+    // and is byte-identical across steps, which is what lets it close the cached prefix; the clock,
+    // which moves, is sent last (`Trust::External`) so it cannot invalidate that prefix.
+    let environment =
+        crate::context::environment_block_for_turn(turn.as_str(), &inner.workspace_root);
+    labels.push("environment");
+    prefix.push(Message::text(
+        Role::System,
+        environment.stable.clone(),
+        Trust::Host,
+    ));
     // An edit nothing has checked is a fact the model must not forget between turns, and one the
-    // host observed rather than the model claimed. It follows the capability note because it is the
-    // one host message that can change after it: every other turn sends a byte-identical prefix.
+    // host observed rather than the model claimed. It follows the environment block because it is
+    // the one host message that can change after it: every other turn sends a byte-identical
+    // prefix.
     if tree_is_unverified(session) {
         labels.push("unverified edits");
         prefix.push(Message::text(
@@ -3824,6 +3894,16 @@ async fn assemble_context(
         prefix.push(Message::text(Role::System, text.clone(), Trust::External));
         labels.push("plugin context");
     }
+    // The clock is the one environment fact that moves, so it is sent last, after every stable
+    // host-authored block. The provider's cache breakpoint sits on the last host block; a changing
+    // line before it would invalidate the prefix on every step. `Trust::External` keeps it outside
+    // that breakpoint on purpose.
+    labels.push("clock");
+    prefix.push(Message::text(
+        Role::System,
+        environment.clock,
+        Trust::External,
+    ));
     Ok((prefix, labels))
 }
 
@@ -5373,6 +5453,75 @@ mod tests {
                 .iter()
                 .all(|message| message.images().next().is_none()),
             "no message may carry an image the allowlist did not produce"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_call_is_answered_with_a_failed_result_not_assistant_speech() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let id = ToolCallId::new("call_with_bad_json");
+        let turn = start_sight_turn(
+            dir.path(),
+            "gpt-4o",
+            vec![
+                vec![
+                    ProviderEvent::ToolCallRejected {
+                        call: ToolCall {
+                            id: id.clone(),
+                            name: "probe".into(),
+                            arguments: serde_json::json!({}),
+                        },
+                        content: "the call to `probe` was not executed: its arguments were not \
+                                  valid JSON (key must be a string at line 1 column 2). Re-issue \
+                                  the call with valid JSON arguments."
+                            .into(),
+                    },
+                    finished(),
+                ],
+                vec![
+                    ProviderEvent::TextDelta("i will re-issue it".into()),
+                    finished(),
+                ],
+            ],
+            vec![Box::new(ProbeTool)],
+        )
+        .await;
+
+        let messages = turn
+            .handle
+            .inner
+            .session(&turn.session)
+            .expect("the session survives the turn")
+            .messages();
+        let asking = messages
+            .iter()
+            .find(|message| message.tool_calls().next().is_some())
+            .expect("the malformed call is still what the model asked for");
+        assert_eq!(asking.role, Role::Assistant);
+        assert_eq!(
+            asking.text_body(),
+            "",
+            "the failure is never put into the assistant's mouth: {asking:?}"
+        );
+
+        let result = messages
+            .iter()
+            .find_map(|message| match message.blocks.first() {
+                Some(Block::ToolResult {
+                    call, content, ok, ..
+                }) => Some((call.clone(), content.clone(), *ok)),
+                _ => None,
+            })
+            .expect("the call is answered");
+        assert_eq!(result.0, id, "the result answers the call the model made");
+        assert!(!result.2, "a refused call is a failed result, not output");
+        assert!(result.1.contains("Re-issue"), "{}", result.1);
+        assert!(
+            messages
+                .iter()
+                .all(|message| !message.text_body().contains("invalid JSON")),
+            "the parse error belongs in the result, never in the transcript's speech: {messages:?}"
         );
     }
 
@@ -8161,6 +8310,86 @@ mod tests {
                 .flatten()
                 .any(|message| message.text_body().contains(&line)),
             "the prompt carries the machine line: {sent:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_environment_block_reaches_the_prompt_with_the_working_directory() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            ProviderEvent::TextDelta("ok".into()),
+            finished(),
+        ]]));
+        let model: Arc<dyn Provider> = provider.clone();
+        let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
+            .await
+            .expect("runtime starts");
+        let handle = runtime.handle();
+        let id = handle
+            .create_session(Some("Environment probe".into()))
+            .expect("the session is created");
+        let mut events = handle.events();
+        handle
+            .submit(&id, "where are you working".into())
+            .expect("the turn is accepted");
+        drain_turn(&mut events).await;
+
+        let sent = provider.taken();
+        let body = sent
+            .iter()
+            .flatten()
+            .map(|message| message.text_body())
+            .find(|text| text.contains("Environment:"))
+            .expect("the assembled prompt carries an environment block");
+        let canonical = std::fs::canonicalize(dir.path()).expect("the temp dir has a real path");
+        assert!(
+            body.contains(&canonical.display().to_string()),
+            "the block names the absolute working directory:\n{body}"
+        );
+        assert!(
+            body.contains(std::env::consts::OS),
+            "the block names the platform:\n{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_clock_line_is_the_last_system_part_of_the_request() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            ProviderEvent::TextDelta("ok".into()),
+            finished(),
+        ]]));
+        let model: Arc<dyn Provider> = provider.clone();
+        let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
+            .await
+            .expect("runtime starts");
+        let handle = runtime.handle();
+        let id = handle
+            .create_session(Some("Clock probe".into()))
+            .expect("the session is created");
+        let mut events = handle.events();
+        handle
+            .submit(&id, "what time is it".into())
+            .expect("the turn is accepted");
+        drain_turn(&mut events).await;
+
+        let sent = provider.taken();
+        let first = sent.first().expect("at least one request");
+        let system: Vec<String> = first
+            .iter()
+            .filter(|message| message.role == Role::System)
+            .map(|message| message.text_body())
+            .collect();
+        let last = system.last().expect("the request has a system prefix");
+        assert!(
+            last.starts_with("Date: "),
+            "the clock is the last system part, after the cacheable prefix: {last:?}"
+        );
+        assert!(
+            system.iter().any(|text| text.starts_with("Environment:")),
+            "the stable environment block is in the prefix too: {system:?}"
         );
     }
     #[tokio::test]

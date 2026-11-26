@@ -30,7 +30,7 @@ const APPROVAL_PANEL_MAX: u16 = 32;
 /// The column a request's body starts at, so a preview reads as part of the question above it.
 const APPROVAL_INDENT: &str = "   ";
 
-const HELP_ROWS: [(&str, &str); 19] = [
+const HELP_ROWS: [(&str, &str); 20] = [
     ("Enter", "send the message"),
     ("Shift+Enter", "insert a newline"),
     ("Ctrl+N", "new session"),
@@ -38,6 +38,7 @@ const HELP_ROWS: [(&str, &str); 19] = [
     ("Ctrl+B", "toggle the BOTS panel"),
     ("Ctrl+T", "show or fold the thinking"),
     ("Ctrl+O", "approvals"),
+    ("Ctrl+J", "show or hide the desktop companion"),
     ("Ctrl+R", "reverse-search input history"),
     ("r", "resume the selected bot (BOTS pane focused)"),
     ("F2", "background tasks"),

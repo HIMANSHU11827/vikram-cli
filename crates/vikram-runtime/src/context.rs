@@ -113,8 +113,303 @@ fn fit_content(content: &str, token_budget: u64) -> Option<(String, u64)> {
     Some((fitted, tokens))
 }
 
-/// Instruction files read in every directory of the ladder, in the order they are tried. `AGENTS.md`
-/// is this project's own convention; `CLAUDE.md` and the two harness directories are read because
+/// Ceiling on the environment block, in bytes and in the shared structural token estimate. The
+/// block is facts the model would otherwise spend tool calls discovering, so it is cheap by
+/// construction; anything that does not fit is dropped rather than truncated mid-line.
+pub const ENVIRONMENT_BYTE_CAP: usize = 2_400;
+pub const ENVIRONMENT_TOKEN_CAP: u64 = 600;
+
+/// How many top-level entries the listing names before it stops. A longer listing costs more than
+/// the `ls` it saves.
+pub const MAX_LISTING_ENTRIES: usize = 40;
+
+/// Top-level entries never worth a line in the prompt: version control, build output and tool
+/// caches. `.vikram` is the one dot-directory kept, because it is where the harness's own files
+/// live.
+const LISTING_SKIP: [&str; 4] = [".git", "target", "node_modules", ".venv"];
+
+/// How many turns' rendered blocks are remembered before the oldest one is dropped.
+const MAX_ENVIRONMENT_MEMO: usize = 64;
+
+/// What the model is told about the machine it is working on, split into the part that must stay
+/// byte-identical across steps and the one line that moves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvironmentBlock {
+    /// Working directory, platform, git state and the top-level listing. Computed once per turn
+    /// and reused for every step, so it can sit in the provider's cached prefix.
+    pub stable: String,
+    /// The local date and UTC time. It changes, so it is sent after every stable block.
+    pub clock: String,
+}
+
+/// Per-turn memo of rendered blocks: the listing and git state are read once per turn, never once
+/// per step and never per tool call. Bounded, oldest first, so one long-running process cannot
+/// grow it without limit.
+static ENVIRONMENT_MEMO: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// The environment block for one turn of one workspace. The stable part is computed on the turn's
+/// first step and returned unchanged for the rest of the turn, even if the agent writes files in
+/// between; the clock is read fresh on every call and travels last.
+pub fn environment_block_for_turn(turn: &str, workspace: &Path) -> EnvironmentBlock {
+    let key = format!("{turn}\u{0}{}", workspace.display());
+    let cached = {
+        let guard = ENVIRONMENT_MEMO
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .iter()
+            .find(|(seen, _)| seen == &key)
+            .map(|(_, stable)| stable.clone())
+    };
+    match cached {
+        Some(stable) => EnvironmentBlock {
+            stable,
+            clock: clock_line(),
+        },
+        None => {
+            let block = environment_block(workspace);
+            let mut guard = ENVIRONMENT_MEMO
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.len() >= MAX_ENVIRONMENT_MEMO {
+                guard.remove(0);
+            }
+            guard.retain(|(seen, _)| seen != &key);
+            guard.push((key, block.stable.clone()));
+            block
+        }
+    }
+}
+
+/// Build the block from the machine as it is now. The listing is dropped first when the block is
+/// over the cap, then the git line; the working directory and platform are never dropped.
+pub fn environment_block(workspace: &Path) -> EnvironmentBlock {
+    let cwd = working_directory(workspace);
+    let platform = platform_line();
+    let git = git_line(workspace);
+    let listing = listing_entries(workspace);
+    let clock = clock_line();
+
+    let mut stable = render_environment(&cwd, &platform, Some(&git), Some(&listing));
+    if !fits_environment(&stable, &clock) {
+        stable = render_environment(&cwd, &platform, Some(&git), None);
+    }
+    if !fits_environment(&stable, &clock) {
+        stable = render_environment(&cwd, &platform, None, None);
+    }
+    EnvironmentBlock { stable, clock }
+}
+
+fn render_environment(
+    cwd: &str,
+    platform: &str,
+    git: Option<&str>,
+    listing: Option<&[String]>,
+) -> String {
+    let mut out = String::from("Environment:\n");
+    out.push_str(&format!("- Working directory: {cwd}\n"));
+    out.push_str(&format!("- Platform: {platform}\n"));
+    if let Some(git) = git {
+        out.push_str(&format!("- Git: {git}\n"));
+    }
+    if let Some(entries) = listing
+        && !entries.is_empty()
+    {
+        out.push_str("- Top-level: ");
+        out.push_str(&entries.join("  "));
+        out.push('\n');
+    }
+    out.trim_end().to_owned()
+}
+
+fn fits_environment(stable: &str, clock: &str) -> bool {
+    stable.len() + clock.len() <= ENVIRONMENT_BYTE_CAP
+        && vikram_contracts::TokenMeter::estimate(stable)
+            + vikram_contracts::TokenMeter::estimate(clock)
+            <= ENVIRONMENT_TOKEN_CAP
+}
+
+/// The canonical path when it resolves, the configured path marked missing when it does not, and
+/// the configured path as written when it exists but cannot be canonicalized. A configured path is
+/// never silently rewritten.
+fn working_directory(workspace: &Path) -> String {
+    match fs::canonicalize(workspace) {
+        Ok(path) => path.display().to_string(),
+        Err(_) if !workspace.exists() => format!("{} (missing)", workspace.display()),
+        Err(_) => workspace.display().to_string(),
+    }
+}
+
+fn platform_line() -> String {
+    let mut line = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
+    if let Ok(shell) = std::env::var("SHELL")
+        && let Some(name) = Path::new(&shell).file_name().and_then(|name| name.to_str())
+        && !name.is_empty()
+    {
+        line.push_str(&format!(", shell {name}"));
+    }
+    line
+}
+
+/// One `git status` per turn: the v2 format carries the branch and every entry, so the branch and
+/// the counts come from the same call. No repository, or no `git` on the machine, reads as "not a
+/// git repository" rather than as a silent omission.
+fn git_line(dir: &Path) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["status", "--porcelain=v2", "--branch"])
+        .output();
+    let Ok(output) = output else {
+        return "not a git repository".to_owned();
+    };
+    if !output.status.success() {
+        return "not a git repository".to_owned();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    match git_summary(&text) {
+        Some(summary) => summary,
+        None => match branch_name(dir) {
+            Some(branch) => format!("branch {branch}"),
+            None => "branch unknown".to_owned(),
+        },
+    }
+}
+
+/// The branch and counts carried by `git status --porcelain=v2 --branch`. `None` when the output
+/// has no `# branch.head` line, so the caller can fall back rather than invent a branch.
+fn git_summary(porcelain: &str) -> Option<String> {
+    let mut branch = None;
+    let mut modified = 0usize;
+    let mut untracked = 0usize;
+    for line in porcelain.lines() {
+        if let Some(head) = line.strip_prefix("# branch.head ") {
+            branch = Some(head.trim().to_owned());
+        } else if line.starts_with("1 ") || line.starts_with("2 ") || line.starts_with("u ") {
+            modified += 1;
+        } else if line.starts_with("? ") {
+            untracked += 1;
+        }
+    }
+    let branch = branch?;
+    let branch = if branch == "(detached)" {
+        "detached HEAD".to_owned()
+    } else {
+        branch
+    };
+    Some(format!(
+        "branch {branch}, {modified} modified, {untracked} untracked"
+    ))
+}
+
+fn branch_name(dir: &Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!name.is_empty()).then_some(name)
+}
+
+/// The top-level names, sorted so the block is stable, directories marked with a trailing slash.
+fn listing_entries(dir: &Path) -> Vec<String> {
+    let Ok(read) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<(String, bool)> = Vec::new();
+    for entry in read.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+        if LISTING_SKIP.contains(&name.as_str()) {
+            continue;
+        }
+        if is_dir && name.starts_with('.') && name != ".vikram" {
+            continue;
+        }
+        names.push((name, is_dir));
+    }
+    names.sort_by(|left, right| left.0.cmp(&right.0));
+    names
+        .iter()
+        .take(MAX_LISTING_ENTRIES)
+        .map(|(name, is_dir)| {
+            if *is_dir {
+                format!("{name}/")
+            } else {
+                name.clone()
+            }
+        })
+        .collect()
+}
+
+/// The local date and the UTC time to the minute, in one short line. It is the only part of the
+/// environment that moves, which is why it travels after every stable block.
+fn clock_line() -> String {
+    let seconds = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0);
+    let (year, month, day, hour, minute) = utc_parts(seconds);
+    match local_date(seconds) {
+        Some(date) => format!("Date: {date} local, {hour:02}:{minute:02} UTC"),
+        None => format!("Date: {year:04}-{month:02}-{day:02} UTC, {hour:02}:{minute:02} UTC"),
+    }
+}
+
+/// The machine's local calendar date for a Unix timestamp, or `None` when libc cannot resolve it.
+fn local_date(seconds: i64) -> Option<String> {
+    let mut moment: libc::tm = unsafe { std::mem::zeroed() };
+    // Safety: `localtime_r` writes only through the two pointers it is handed.
+    let resolved = unsafe { libc::localtime_r(&seconds, &mut moment) };
+    if resolved.is_null() {
+        return None;
+    }
+    Some(format!(
+        "{:04}-{:02}-{:02}",
+        moment.tm_year + 1900,
+        moment.tm_mon + 1,
+        moment.tm_mday
+    ))
+}
+
+fn utc_parts(seconds: i64) -> (i64, u32, u32, u32, u32) {
+    let days = seconds.div_euclid(86_400);
+    let rest = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    (
+        year,
+        month,
+        day,
+        (rest / 3_600) as u32,
+        ((rest % 3_600) / 60) as u32,
+    )
+}
+
+/// Days since 1970-01-01 to a civil date (Howard Hinnant's `civil_from_days`).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * month_prime + 2) / 5 + 1) as u32;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+/// Instruction files read in every directory of the ladder, in the order they are tried. `AGENTS.md`/// is this project's own convention; `CLAUDE.md` and the two harness directories are read because
 /// they already exist on real machines. Vikram reads them, it never writes them.
 const INSTRUCTION_FILES: [&str; 4] = [
     "AGENTS.md",
@@ -712,5 +1007,212 @@ mod ladder_tests {
             text.contains("harness-rule"),
             "the .vikram/AGENTS.md convention is part of the ladder:\n{text}"
         );
+    }
+}
+
+#[cfg(test)]
+mod environment_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// A turn key nothing else in the process uses, so the per-turn memo cannot hand one test
+    /// another test's block.
+    fn unique_turn() -> String {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        format!(
+            "env-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    fn listing_line(stable: &str) -> &str {
+        stable
+            .lines()
+            .find(|line| line.starts_with("- Top-level:"))
+            .expect("the listing is in the block")
+    }
+
+    #[test]
+    fn the_block_names_the_working_directory_and_the_platform() {
+        let dir = tempfile::tempdir().unwrap();
+        let block = environment_block(dir.path());
+        let canonical = fs::canonicalize(dir.path()).unwrap();
+
+        assert!(block.stable.starts_with("Environment:"), "{}", block.stable);
+        assert!(
+            block.stable.contains(&canonical.display().to_string()),
+            "the absolute working directory is named:\n{}",
+            block.stable
+        );
+        assert!(
+            block.stable.contains(std::env::consts::OS)
+                && block.stable.contains(std::env::consts::ARCH),
+            "the platform is named:\n{}",
+            block.stable
+        );
+    }
+
+    #[test]
+    fn the_listing_is_capped_and_skips_build_output() {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..50 {
+            fs::write(dir.path().join(format!("file-{index:02}.txt")), "x").unwrap();
+        }
+        for name in ["target", "node_modules", ".venv", ".git", ".hidden"] {
+            fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        fs::create_dir(dir.path().join(".vikram")).unwrap();
+
+        let block = environment_block(dir.path());
+        let listing = listing_line(&block.stable);
+        let entries: Vec<&str> = listing["- Top-level:".len()..].split_whitespace().collect();
+
+        assert_eq!(
+            entries.len(),
+            MAX_LISTING_ENTRIES,
+            "the listing stops at the cap:\n{listing}"
+        );
+        for absent in [
+            "target",
+            "node_modules",
+            ".venv",
+            ".git",
+            ".hidden",
+            ".hidden/",
+        ] {
+            assert!(
+                !entries.contains(&absent),
+                "`{absent}` is never listed:\n{listing}"
+            );
+        }
+        assert!(
+            entries.contains(&".vikram/"),
+            "the harness directory is the one dotdir that is listed:\n{listing}"
+        );
+        assert!(
+            entries.contains(&"file-00.txt"),
+            "the listing is sorted so it is stable:\n{listing}"
+        );
+    }
+
+    #[test]
+    fn an_oversized_block_drops_the_listing_before_the_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = "x".repeat(80);
+        for index in 0..60 {
+            fs::write(dir.path().join(format!("{long}-{index:02}")), "x").unwrap();
+        }
+
+        let block = environment_block(dir.path());
+        assert!(
+            block.stable.len() <= ENVIRONMENT_BYTE_CAP,
+            "the block stays inside the byte cap, was {} bytes",
+            block.stable.len()
+        );
+        assert!(
+            vikram_contracts::TokenMeter::estimate(&block.stable) <= ENVIRONMENT_TOKEN_CAP,
+            "the block stays inside the token cap"
+        );
+        assert!(
+            block.stable.contains("Working directory"),
+            "the working directory is never dropped:\n{}",
+            block.stable
+        );
+        assert!(
+            !block.stable.contains("Top-level"),
+            "the listing is the first thing dropped:\n{}",
+            block.stable
+        );
+    }
+
+    #[test]
+    fn the_block_is_byte_identical_across_steps_of_one_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "x").unwrap();
+        let turn = unique_turn();
+
+        let first = environment_block_for_turn(&turn, dir.path());
+        // A file the agent wrote during the turn must not change the block on the next step.
+        fs::write(dir.path().join("b.txt"), "x").unwrap();
+        let second = environment_block_for_turn(&turn, dir.path());
+
+        assert_eq!(
+            first.stable, second.stable,
+            "the block is computed once per turn, not once per step"
+        );
+    }
+
+    #[test]
+    fn a_missing_working_directory_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist");
+
+        let block = environment_block(&missing);
+
+        assert!(
+            block.stable.contains(&missing.display().to_string()),
+            "the configured path is echoed, not silently rewritten:\n{}",
+            block.stable
+        );
+        assert!(
+            block.stable.contains("(missing)"),
+            "a missing directory is called out loudly:\n{}",
+            block.stable
+        );
+    }
+
+    #[test]
+    fn a_directory_outside_a_repository_says_not_a_git_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let block = environment_block(dir.path());
+        if block.stable.contains("- Git: branch ") {
+            // A temp directory that happens to sit inside a checkout still gets a branch line;
+            // the absence case is asserted below on the parser.
+            return;
+        }
+        assert!(
+            block.stable.contains("- Git: not a git repository"),
+            "the git line is emitted, not omitted:\n{}",
+            block.stable
+        );
+    }
+
+    #[test]
+    fn the_git_summary_counts_modified_and_untracked_files() {
+        let porcelain = "# branch.oid 0123456\n# branch.head main\n\
+                         1 .M N... 100644 100644 100644 a b src/lib.rs\n\
+                         2 R. N... 100644 100644 100644 c d old -> new\n\
+                         ? notes.txt\n";
+        assert_eq!(
+            git_summary(porcelain).as_deref(),
+            Some("branch main, 2 modified, 1 untracked")
+        );
+        assert_eq!(git_summary("# branch.oid abc\n"), None);
+    }
+
+    #[test]
+    fn the_clock_line_names_the_local_date_and_utc_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let block = environment_block(dir.path());
+
+        assert!(block.clock.starts_with("Date: "), "{}", block.clock);
+        assert!(block.clock.contains(" UTC"), "{}", block.clock);
+        assert!(
+            block.clock.chars().filter(char::is_ascii_digit).count() >= 12,
+            "a full date and to-the-minute time: {}",
+            block.clock
+        );
+        assert!(
+            block.clock.len() < 96,
+            "the clock line stays a line: {}",
+            block.clock
+        );
+    }
+
+    #[test]
+    fn the_utc_date_arithmetic_lands_on_the_epoch() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(20_000), (2024, 10, 4));
     }
 }

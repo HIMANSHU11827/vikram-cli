@@ -7,7 +7,9 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 use vikram_contracts::error::{Result as ContractResult, VikramError};
 use vikram_contracts::{
     Appended, AssignmentId, BotId, ContractDecl, EffectId, EntityId, HiveId, HiveMessageId,
@@ -517,6 +519,68 @@ pub struct TicketEventRow {
     pub kind: String,
     pub actor_key: Option<String>,
     pub payload: serde_json::Value,
+}
+
+/// Identifier for one kanban card. Same `<kind>-<nanos>-<seq>` shape as the contract id
+/// newtypes; it lives here because the board is store-owned state, not a wire contract.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct KanbanCardId(String);
+
+impl KanbanCardId {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn generate() -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        Self(format!("kanban-{nanos:020}-{seq:06}"))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for KanbanCardId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// `status` values for [`KanbanCardRow`]. `todo` is reserved for work that is not yet
+/// claimable (e.g. gated on a parent card); `ready` is the only status a claim can take.
+pub const KANBAN_TODO: &str = "todo";
+pub const KANBAN_READY: &str = "ready";
+pub const KANBAN_RUNNING: &str = "running";
+pub const KANBAN_REVIEW: &str = "review";
+pub const KANBAN_DONE: &str = "done";
+pub const KANBAN_FAILED: &str = "failed";
+
+/// One durable kanban card. `assignee` is the worker/bot the card is intended for — a soft
+/// hint the claim enforces — while `session_id` records which session actually claimed it.
+/// `attempts` counts claims, so a card that keeps failing is visible without a separate ledger.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KanbanCardRow {
+    pub id: KanbanCardId,
+    pub title: String,
+    pub description: String,
+    pub status: String,
+    pub assignee: Option<String>,
+    pub session_id: Option<SessionId>,
+    /// Higher claims the card sooner in listings; `0` is normal priority.
+    pub priority: i64,
+    /// Worker notes appended by `kanban.update`; newline-separated, oldest first.
+    pub notes: String,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+    pub attempts: u32,
+    pub last_error: Option<String>,
 }
 
 /// A spawned orchestrator worker, durable across restarts. `session`, `parent` and `status` are
@@ -4317,6 +4381,146 @@ impl Store {
         Ok(rows)
     }
 
+    // ---- kanban ------------------------------------------------------------
+
+    /// Write one card. The id is the caller's — `KanbanCardId::generate()` in the tool and CLI
+    /// layers — so a retried create cannot duplicate a card the way an auto-id insert could.
+    pub fn create_kanban_card(&self, row: &KanbanCardRow) -> Result<KanbanCardRow> {
+        ensure_kanban_status(&row.status)?;
+        self.lock().execute(
+            "INSERT INTO kanban_cards (id, title, description, status, assignee, session_id, priority, notes, created_ms, updated_ms, attempts, last_error)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                row.id.as_str(),
+                row.title,
+                row.description,
+                row.status,
+                row.assignee,
+                row.session_id.as_ref().map(|s| s.as_str().to_owned()),
+                row.priority,
+                row.notes,
+                row.created_ms as i64,
+                row.updated_ms as i64,
+                row.attempts as i64,
+                row.last_error,
+            ],
+        )?;
+        Ok(row.clone())
+    }
+
+    pub fn get_kanban_card(&self, id: &KanbanCardId) -> Result<Option<KanbanCardRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {KANBAN_COLS} FROM kanban_cards WHERE id = ?1"
+        ))?;
+        let mut rows = stmt.query(params![id.as_str()])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(parse_kanban_card_row(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Cards filtered by status and/or assignee; `None` leaves that filter open. Higher
+    /// priority first, oldest first inside a priority.
+    pub fn list_kanban_cards(
+        &self,
+        status: Option<&str>,
+        assignee: Option<&str>,
+    ) -> Result<Vec<KanbanCardRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {KANBAN_COLS} FROM kanban_cards
+             WHERE (?1 IS NULL OR status = ?1) AND (?2 IS NULL OR assignee = ?2)
+             ORDER BY priority DESC, created_ms ASC"
+        ))?;
+        let rows = stmt
+            .query_map(params![status, assignee], parse_kanban_card_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// CAS claim: `ready` → `running` in one UPDATE, so two claimants racing the same card
+    /// cannot both win — the loser's UPDATE matches zero rows and reports `false`. A card
+    /// assigned to someone else refuses the claim even while it sits `ready`; `assignee`
+    /// doubles as the claimant identity, so an unassigned card adopts the claimant's name.
+    pub fn claim_kanban_card(
+        &self,
+        id: &KanbanCardId,
+        claimant: &str,
+        session: Option<&SessionId>,
+        now_ms: u64,
+    ) -> Result<bool> {
+        let changed = self.lock().execute(
+            "UPDATE kanban_cards
+             SET status = 'running', assignee = ?2, session_id = ?3,
+                 attempts = attempts + 1, updated_ms = ?4
+             WHERE id = ?1 AND status = 'ready'
+               AND (assignee IS NULL OR assignee = ?2)",
+            params![
+                id.as_str(),
+                claimant,
+                session.map(|s| s.as_str().to_owned()),
+                now_ms as i64,
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Move a card to `status` (when given), append `notes` to its worker notes, and record
+    /// `last_error`. Which transitions are legal is the callers' rule — the tool and the CLI
+    /// enforce them — the store only refuses a status outside the known set. Returns the
+    /// updated row, or `None` when no card has that id.
+    pub fn update_kanban_card(
+        &self,
+        id: &KanbanCardId,
+        status: Option<&str>,
+        notes: Option<&str>,
+        last_error: Option<&str>,
+        now_ms: u64,
+    ) -> Result<Option<KanbanCardRow>> {
+        if let Some(status) = status {
+            ensure_kanban_status(status)?;
+        }
+        let conn = self.lock();
+        let mut row = {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {KANBAN_COLS} FROM kanban_cards WHERE id = ?1"
+            ))?;
+            let mut rows = stmt.query(params![id.as_str()])?;
+            match rows.next()? {
+                Some(row) => parse_kanban_card_row(row)?,
+                None => return Ok(None),
+            }
+        };
+        if let Some(status) = status {
+            row.status = status.to_owned();
+        }
+        if let Some(notes) = notes.map(str::trim).filter(|n| !n.is_empty()) {
+            if row.notes.is_empty() {
+                row.notes = notes.to_owned();
+            } else {
+                row.notes.push('\n');
+                row.notes.push_str(notes);
+            }
+        }
+        if let Some(error) = last_error {
+            row.last_error = Some(error.to_owned());
+        }
+        row.updated_ms = now_ms;
+        conn.execute(
+            "UPDATE kanban_cards SET status = ?2, notes = ?3, last_error = ?4, updated_ms = ?5
+             WHERE id = ?1",
+            params![
+                row.id.as_str(),
+                row.status,
+                row.notes,
+                row.last_error,
+                row.updated_ms as i64,
+            ],
+        )?;
+        Ok(Some(row))
+    }
+
     // ---- retention --------------------------------------------------------
 
     /// Delete rows older than `max_age_ms` before `now_ms` from the append-only side tables
@@ -4441,6 +4645,40 @@ fn parse_worker_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkerRow> {
         record: row.get(5)?,
         created_ms: row.get::<_, i64>(6)? as u64,
         updated_ms: row.get::<_, i64>(7)? as u64,
+    })
+}
+
+/// The projection every kanban read uses; the positional parser below depends on this order.
+const KANBAN_COLS: &str = "id, title, description, status, assignee, session_id, priority, \
+                            notes, created_ms, updated_ms, attempts, last_error";
+
+fn ensure_kanban_status(status: &str) -> Result<()> {
+    if matches!(
+        status,
+        KANBAN_TODO | KANBAN_READY | KANBAN_RUNNING | KANBAN_REVIEW | KANBAN_DONE | KANBAN_FAILED
+    ) {
+        Ok(())
+    } else {
+        Err(StoreError::Parse(format!(
+            "unknown kanban status `{status}`"
+        )))
+    }
+}
+
+fn parse_kanban_card_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<KanbanCardRow> {
+    Ok(KanbanCardRow {
+        id: KanbanCardId::new(row.get::<_, String>(0)?),
+        title: row.get(1)?,
+        description: row.get(2)?,
+        status: row.get(3)?,
+        assignee: row.get(4)?,
+        session_id: row.get::<_, Option<String>>(5)?.map(SessionId::new),
+        priority: row.get(6)?,
+        notes: row.get(7)?,
+        created_ms: row.get::<_, i64>(8)? as u64,
+        updated_ms: row.get::<_, i64>(9)? as u64,
+        attempts: row.get::<_, i64>(10)? as u32,
+        last_error: row.get(11)?,
     })
 }
 
@@ -4942,6 +5180,26 @@ fn migrate(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS workers_session ON workers(session);
         CREATE INDEX IF NOT EXISTS workers_parent ON workers(parent);
         CREATE INDEX IF NOT EXISTS workers_status ON workers(status);
+
+        -- Durable kanban board. Claims are CAS (`UPDATE ... WHERE status='ready'`), so two
+        -- sessions racing one card cannot both win; `attempts`/`last_error` keep the failure
+        -- accounting a dispatcher would need without a separate ledger.
+        CREATE TABLE IF NOT EXISTS kanban_cards (
+            id           TEXT PRIMARY KEY,
+            title        TEXT NOT NULL,
+            description  TEXT NOT NULL DEFAULT '',
+            status       TEXT NOT NULL DEFAULT 'ready',
+            assignee     TEXT,
+            session_id   TEXT,
+            priority     INTEGER NOT NULL DEFAULT 0,
+            notes        TEXT NOT NULL DEFAULT '',
+            created_ms   INTEGER NOT NULL,
+            updated_ms   INTEGER NOT NULL,
+            attempts     INTEGER NOT NULL DEFAULT 0,
+            last_error   TEXT
+        );
+        CREATE INDEX IF NOT EXISTS kanban_cards_status ON kanban_cards(status);
+        CREATE INDEX IF NOT EXISTS kanban_cards_assignee ON kanban_cards(assignee);
         "#,
     )?;
     // Columns added after the first release. SQLite has no `ADD COLUMN IF NOT EXISTS`, so each
@@ -7078,5 +7336,177 @@ mod tests {
         );
         assert!(store.remove_artifact("art-1").unwrap());
         assert_eq!(store.get_artifact("art-1").unwrap(), None);
+    }
+
+    fn kanban_card(id: &str, title: &str, status: &str) -> KanbanCardRow {
+        KanbanCardRow {
+            id: KanbanCardId::new(id),
+            title: title.into(),
+            description: String::new(),
+            status: status.into(),
+            assignee: None,
+            session_id: None,
+            priority: 0,
+            notes: String::new(),
+            created_ms: 1,
+            updated_ms: 1,
+            attempts: 0,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn kanban_cards_round_trip_and_filter_by_status_and_assignee() {
+        let store = Store::open_in_memory().unwrap();
+        let mut high = kanban_card("kanban-a", "urgent fix", KANBAN_READY);
+        high.priority = 5;
+        high.assignee = Some("bot-a".into());
+        let mut low = kanban_card("kanban-b", "later chore", KANBAN_TODO);
+        low.priority = -1;
+        store.create_kanban_card(&high).unwrap();
+        store.create_kanban_card(&low).unwrap();
+
+        let all = store.list_kanban_cards(None, None).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(
+            all[0].id.as_str(),
+            "kanban-a",
+            "higher priority lists first"
+        );
+
+        let ready = store.list_kanban_cards(Some(KANBAN_READY), None).unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].title, "urgent fix");
+
+        let mine = store.list_kanban_cards(None, Some("bot-a")).unwrap();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].assignee.as_deref(), Some("bot-a"));
+
+        let found = store
+            .get_kanban_card(&KanbanCardId::new("kanban-b"))
+            .unwrap()
+            .expect("the card exists");
+        assert_eq!(found.status, KANBAN_TODO);
+        assert_eq!(
+            store
+                .get_kanban_card(&KanbanCardId::new("kanban-x"))
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn kanban_claim_is_cas_so_only_one_claimant_wins() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .create_kanban_card(&kanban_card("kanban-a", "race me", KANBAN_READY))
+            .unwrap();
+        let id = KanbanCardId::new("kanban-a");
+
+        assert!(
+            store
+                .claim_kanban_card(&id, "worker-a", Some(&SessionId::new("ses-a")), 10)
+                .unwrap(),
+            "the first claimant wins"
+        );
+        assert!(
+            !store
+                .claim_kanban_card(&id, "worker-b", Some(&SessionId::new("ses-b")), 11)
+                .unwrap(),
+            "the second claimant loses the CAS"
+        );
+
+        let card = store.get_kanban_card(&id).unwrap().unwrap();
+        assert_eq!(card.status, KANBAN_RUNNING);
+        assert_eq!(card.assignee.as_deref(), Some("worker-a"));
+        assert_eq!(card.session_id, Some(SessionId::new("ses-a")));
+        assert_eq!(card.attempts, 1, "one claim, one attempt");
+    }
+
+    #[test]
+    fn kanban_claim_refuses_a_card_assigned_to_someone_else() {
+        let store = Store::open_in_memory().unwrap();
+        let mut card = kanban_card("kanban-a", "theirs", KANBAN_READY);
+        card.assignee = Some("bot-a".into());
+        store.create_kanban_card(&card).unwrap();
+        let id = KanbanCardId::new("kanban-a");
+
+        assert!(
+            !store.claim_kanban_card(&id, "bot-b", None, 10).unwrap(),
+            "an assigned card is not free for the taking"
+        );
+        assert!(
+            store.claim_kanban_card(&id, "bot-a", None, 11).unwrap(),
+            "the assignee can still claim it"
+        );
+    }
+
+    #[test]
+    fn kanban_update_moves_status_appends_notes_and_records_errors() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .create_kanban_card(&kanban_card("kanban-a", "work", KANBAN_READY))
+            .unwrap();
+        let id = KanbanCardId::new("kanban-a");
+        store.claim_kanban_card(&id, "worker-a", None, 10).unwrap();
+
+        let updated = store
+            .update_kanban_card(&id, Some(KANBAN_REVIEW), Some("half done"), None, 20)
+            .unwrap()
+            .expect("the card exists");
+        assert_eq!(updated.status, KANBAN_REVIEW);
+        assert_eq!(updated.notes, "half done");
+
+        let updated = store
+            .update_kanban_card(
+                &id,
+                Some(KANBAN_FAILED),
+                Some("tests still red"),
+                Some("cargo test failed"),
+                30,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.status, KANBAN_FAILED);
+        assert_eq!(updated.notes, "half done\ntests still red");
+        assert_eq!(updated.last_error.as_deref(), Some("cargo test failed"));
+        assert_eq!(updated.updated_ms, 30);
+
+        assert!(
+            store
+                .update_kanban_card(
+                    &KanbanCardId::new("kanban-x"),
+                    Some(KANBAN_DONE),
+                    None,
+                    None,
+                    40
+                )
+                .unwrap()
+                .is_none(),
+            "an unknown id updates nothing"
+        );
+        assert!(
+            store
+                .update_kanban_card(&id, Some("bogus"), None, None, 40)
+                .is_err(),
+            "a status outside the known set is refused"
+        );
+    }
+
+    #[test]
+    fn kanban_cards_survive_reopening_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vikram.db");
+        {
+            let store = Store::open(&path).unwrap();
+            store
+                .create_kanban_card(&kanban_card("kanban-a", "durable", KANBAN_READY))
+                .unwrap();
+        }
+        let reopened = Store::open(&path).unwrap();
+        let rows = reopened.list_kanban_cards(None, None).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id.as_str(), "kanban-a");
+        assert_eq!(rows[0].status, KANBAN_READY);
     }
 }

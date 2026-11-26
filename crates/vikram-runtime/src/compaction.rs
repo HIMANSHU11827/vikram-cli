@@ -85,7 +85,7 @@ pub const COMPACTION_FOLDED_KEY: &str = "folded_messages";
 /// session must replace that summary, never stack a summary of a summary.
 ///
 /// The fold writes exactly one host-trusted text block whose first line has a fixed shape
-/// (`FoldNote::render`). A message that merely quotes the header — a report the postbox delivered,
+/// (`FoldNote::render_degraded`). A message that merely quotes the header — a report the postbox delivered,
 /// a delegation brief, a pasted transcript — is content, not a marker, and must not be folded
 /// away as one.
 pub fn is_compaction_summary(message: &Message) -> bool {
@@ -106,7 +106,7 @@ pub fn is_compaction_summary(message: &Message) -> bool {
 
 const SUMMARY_HEADER: &str = "[VIKRAM context summary]";
 
-/// The sentence `FoldNote::render` writes after the header, with its three numbers:
+/// The sentence `FoldNote::render_degraded` writes after the header, with its three numbers:
 /// `" N earlier messages folded; the M most recent are verbatim below. Originals are durable in
 /// the journal through seq S and can be re-read."` Anything else is a quote, not a fold.
 fn is_fold_header(rest: &str) -> bool {
@@ -243,7 +243,7 @@ pub fn pairing_is_consistent(messages: &[Message]) -> bool {
 
 /// The smallest relief a fold has to buy to be worth doing at all.
 fn made_progress(before: u64, after: u64) -> bool {
-    before == 0 || after <= before.saturating_sub(before / 10)
+    before == 0 || after <= before.saturating_sub(before * 15 / 100)
 }
 
 /// The fixed opening sentence of a fold. `is_fold_header` parses it and replay identifies a
@@ -342,12 +342,12 @@ pub fn compact(
     let goal = summary_ceiling(budget);
     let mut note = FoldNote::default();
     note.collect(plan.old, estimator);
-    let mut summary = note.render(plan.old.len(), plan.recent.len(), through_seq);
+    let mut summary = note.render_degraded(plan.old.len(), plan.recent.len(), through_seq);
 
     // The summary has to fit too. If a long session produced more sections than the ceiling can
     // carry, drop the least load-bearing ones before the transcript does.
     while estimator.estimate_text(&summary) > goal && note.trim_least_important() {
-        summary = note.render(plan.old.len(), plan.recent.len(), through_seq);
+        summary = note.render_degraded(plan.old.len(), plan.recent.len(), through_seq);
     }
     finish_fold(estimator, &plan, summary)
 }
@@ -384,9 +384,14 @@ pub struct FoldOutcome {
 
 /// What a summarizer is asked to do: the instruction, the span being folded, and the ceiling the
 /// answer has to fit.
+///
+/// `instruction` is owned because a fold that continues an earlier one carries that checkpoint's
+/// text inside it. A caller that forwards only `instruction` and `transcript` — the runtime does
+/// exactly that — must still send the checkpoint, so it has to travel in one of the two fields it
+/// actually reads.
 #[derive(Clone, Debug)]
 pub struct SummaryRequest {
-    pub instruction: &'static str,
+    pub instruction: String,
     pub transcript: String,
     pub max_tokens: u64,
 }
@@ -409,6 +414,59 @@ are still open; the next step. Drop: pleasantries, acknowledgements, restated pl
 superseded, and tool output that has already been acted on. Write terse markdown under these \
 headings, omitting any heading with nothing under it: Live objective, Decisions, Work completed, \
 Relevant files, Errors and blocked, Next steps. No preamble, no closing remark.";
+
+/// The same instruction for a fold that has a predecessor: update it, do not re-derive it.
+///
+/// A second fold covers a span *after* the first one while the first one's summary is dropped from
+/// the transcript, so a fresh summary silently discards everything the previous fold established.
+/// Heading set is deliberately identical to [`SUMMARY_INSTRUCTION`]: replay and the keyword fold
+/// both expect the same sections, and a merge that renamed them would produce a checkpoint nothing
+/// downstream can read.
+pub const SUMMARY_MERGE_INSTRUCTION: &str = "\
+Update and extend the existing checkpoint below instead of writing a fresh summary. Keep every \
+entry that is still true, add what the newly folded span establishes, and mark entries that span \
+resolved as done rather than deleting them. Keep: decisions taken and the reason for them; every \
+file path and symbol touched; problems that are still open; the next step. Drop: pleasantries, \
+acknowledgements, restated plans that were superseded, and tool output that has already been acted \
+on. Write terse markdown under these headings, omitting any heading with nothing under it: Live \
+objective, Decisions, Work completed, Relevant files, Errors and blocked, Next steps. Return the \
+whole updated checkpoint, not a diff. No preamble, no closing remark.";
+
+/// Marks a summary the deterministic keyword fold wrote. The model reading the injected checkpoint
+/// has no other way to know its sections were matched on keywords rather than understood.
+const DEGRADED_NOTE: &str = "SUMMARY DEGRADED (model summarizer unavailable) — verify file contents before relying on this.\n";
+
+/// The checkpoint a previous fold left at the front of the transcript, if any, as body text.
+///
+/// The fold header is dropped: it names the counts and seq of the fold that wrote it, and this fold
+/// writes its own. The degraded marker is dropped too, so a keyword fold that is later extended by
+/// a model does not inherit a warning that no longer applies.
+fn previous_checkpoint(messages: &[Message]) -> Option<String> {
+    let first = messages.first()?;
+    if !is_compaction_summary(first) {
+        return None;
+    }
+    let text = first.text_body();
+    let (_, body) = text.split_once('\n')?;
+    let body = body.trim_start();
+    let body = body
+        .strip_prefix(DEGRADED_NOTE)
+        .unwrap_or(body)
+        .trim_start();
+    if body.trim().is_empty() {
+        None
+    } else {
+        Some(body.to_owned())
+    }
+}
+
+/// The merge instruction with the previous checkpoint quoted into it.
+fn merge_instruction(checkpoint: &str) -> String {
+    format!(
+        "{SUMMARY_MERGE_INSTRUCTION}\n\n--- checkpoint written by the previous fold ---\n\n\
+         {checkpoint}"
+    )
+}
 
 /// The span being folded, as text a model can read. Each block is clipped so one enormous tool
 /// result cannot crowd out the decisions that follow it.
@@ -456,10 +514,14 @@ pub fn compact_deterministic(
 /// Fold with a model in the loop, and fall back to the keyword fold when it cannot deliver.
 ///
 /// `summarize` is handed the pre-fold transcript under an explicit retention instruction and must
-/// return the summary body within `SummaryRequest::max_tokens`. Anything that does not qualify —
-/// an error, an empty answer, an answer over the ceiling, or one that frees too little context —
-/// is replaced by `compact`, and `FoldOutcome::source`/`fallback_reason` say which path ran. The
-/// fold header stays this module's: replay identifies a summary by its opening sentence.
+/// return the summary body within `SummaryRequest::max_tokens`. When the transcript already starts
+/// with a checkpoint, that checkpoint is quoted into the instruction and the model is asked to
+/// update and extend it rather than summarise from scratch: the old span it covered is not in the
+/// new span, so a rewrite would silently drop everything the previous fold established.
+/// Anything that does not qualify — an error, an empty answer, an answer over the ceiling, or one
+/// that frees too little context — is replaced by `compact`, and `FoldOutcome::source`/
+/// `fallback_reason` say which path ran. The fold header stays this module's: replay identifies a
+/// summary by its opening sentence.
 pub async fn compact_with_summarizer<F, Fut>(
     estimator: &TokenEstimator,
     messages: &[Message],
@@ -472,10 +534,19 @@ where
     F: FnOnce(SummaryRequest) -> Fut,
     Fut: std::future::Future<Output = Result<String, String>>,
 {
+    // TODO(compaction-async): this fold runs inline in the turn, so the step blocks on a full
+    // provider round-trip before the next request can be built. The fix is to spawn this future as
+    // a background task and apply the fold at the next safe boundary. Exact call site:
+    // `Runtime::fold_once_with_model`, crates/vikram-runtime/src/runtime.rs:1948, where the turn
+    // awaits `compact_with_summarizer(...)`. Merging and correctness land first; nothing here is
+    // half-async.
     let plan = plan_fold(estimator, messages, policy, through_seq)?;
     let goal = summary_ceiling(budget);
     let request = SummaryRequest {
-        instruction: SUMMARY_INSTRUCTION,
+        instruction: match previous_checkpoint(messages) {
+            Some(checkpoint) => merge_instruction(&checkpoint),
+            None => SUMMARY_INSTRUCTION.to_owned(),
+        },
         transcript: render_span(plan.old),
         max_tokens: goal,
     };
@@ -520,10 +591,11 @@ where
     })
 }
 
-/// How large a summary may be: one twelfth of the usable window, bounded so it is never trivial on
-/// a million-token model and never dominant on a small local one.
+/// How large a summary may be: one eighth of the usable window, bounded so it is never trivial on a
+/// million-token model and never dominant on a small local one. A twelfth made every summary in a
+/// long session too small to carry the decisions it was written to preserve.
 fn summary_ceiling(budget: &ContextBudget) -> u64 {
-    (budget.usable_input() / 12).clamp(400, 6_000)
+    (budget.usable_input() / 8).clamp(800, 12_000)
 }
 
 /// Shrink a transcript without folding it, by digesting oversized tool results.
@@ -601,7 +673,7 @@ fn digest_blocks(estimator: &TokenEstimator, message: &Message, ceiling: usize) 
     for block in &mut blocks {
         if let Block::ToolResult { content, .. } = block {
             let digested = digest_tool_output(content, ceiling);
-            if digested.chars().count() < estimator.estimate_text(content) as usize * 4 {
+            if digest_is_smaller(estimator, content, &digested) {
                 *content = digested;
             }
         }
@@ -610,6 +682,14 @@ fn digest_blocks(estimator: &TokenEstimator, message: &Message, ceiling: usize) 
         role: message.role,
         blocks,
     }
+}
+
+/// Whether a digest is genuinely smaller than what it replaces, in the one unit this crate prices
+/// context in. `digest_tool_output` bounds characters while `estimate_text` returns tokens, so the
+/// old `digested.chars().count() < estimate_text(content) as usize * 4` compared two different
+/// units and its verdict depended on how the two conversions happened to scale.
+fn digest_is_smaller(estimator: &TokenEstimator, original: &str, digested: &str) -> bool {
+    estimator.estimate_text(digested) < estimator.estimate_text(original)
 }
 
 /// In-place digest for a kept tool result that is too large to carry but too recent to fold.
@@ -822,8 +902,9 @@ impl FoldNote {
         }
     }
 
-    fn render(&self, folded: usize, kept: usize, through_seq: u64) -> String {
+    fn render_degraded(&self, folded: usize, kept: usize, through_seq: u64) -> String {
         let mut out = fold_header(folded, kept, through_seq);
+        out.push_str(DEGRADED_NOTE);
         out.push_str(&self.sections());
         out
     }
@@ -1108,8 +1189,8 @@ mod tests {
         )
     }
 
-    /// Summary text in exactly the shape `FoldNote::render` emits, so journalled-marker fixtures
-    /// satisfy the tightened `is_compaction_summary` the way a real fold does.
+    /// Summary text in exactly the shape `FoldNote::render_degraded` emits, so journalled-marker
+    /// fixtures satisfy the tightened `is_compaction_summary` the way a real fold does.
     fn fold_summary(folded: u64, kept: u64, seq: u64, tag: &str) -> String {
         format!(
             "[VIKRAM context summary] {folded} earlier messages folded; the {kept} most recent \
@@ -1429,6 +1510,11 @@ mod tests {
         assert!(outcome.report.summary_tokens <= ceiling, "{outcome:?}");
         assert!(outcome.report.after_tokens < outcome.report.before_tokens);
         assert!(pairing_is_consistent(&outcome.messages));
+        assert!(
+            !outcome.messages[0].text_body().contains("SUMMARY DEGRADED"),
+            "a model-written fold is not degraded: {:?}",
+            outcome.messages[0].text_body()
+        );
     }
 
     #[test]
@@ -1894,10 +1980,11 @@ mod tests {
         }
         let (out, report) = compact(&e, &msgs, &budget(), &policy(), 200).unwrap();
         assert!(
-            report.summary_tokens < budget().usable_input() / 2,
-            "{}",
+            report.summary_tokens <= summary_ceiling(&budget()),
+            "the fold trims its own sections to the ceiling: {}",
             report.summary_tokens
         );
+        assert!(report.after_tokens < report.before_tokens);
         assert!(out[0].text_body().len() < 3_000);
     }
 
@@ -2119,5 +2206,264 @@ mod tests {
             record(3, 1_300, RecordKind::Compaction, Role::System, "folded"),
         ];
         assert!(turn_durations(&records).is_empty());
+    }
+
+    /// A window wide enough that the fold ceiling is driven by the ratio rather than the floor:
+    /// usable input is 60,000 - 8,000 - 4,000 = 48,000 tokens.
+    fn wide_budget() -> ContextBudget {
+        ContextBudget::new(
+            ModelLimits {
+                context_window: 60_000,
+                max_output_tokens: 8_000,
+                safety_margin: 4_000,
+                source: LimitsSource::Config,
+            },
+            0,
+            None,
+        )
+    }
+
+    #[test]
+    fn the_ceiling_is_an_eighth_of_the_window_so_a_long_session_keeps_what_it_learned() {
+        let b = wide_budget();
+        assert_eq!(b.usable_input(), 48_000);
+        // The old twelfth-of-the-window ceiling was 4,000 tokens for this window.
+        assert!((b.usable_input() / 12).clamp(400, 6_000) < 5_000);
+        assert_eq!(summary_ceiling(&b), 6_000);
+    }
+
+    #[tokio::test]
+    async fn a_summary_the_old_ceiling_refused_is_accepted_now() {
+        let e = TokenEstimator::default();
+        let b = wide_budget();
+        let mut msgs = vec![Message::user(
+            "Build the context engine end to end: budgeting, compaction, checkpoints.",
+        )];
+        for i in 0..240 {
+            msgs.push(Message::text(
+                Role::Assistant,
+                format!(
+                    "Step {i}: we will edit crates/vikram-runtime/src/turn.rs and wire the budget \
+                     gate before the request goes out, then run the narrowest check that proves \
+                     the change and record what it printed in the journal."
+                ),
+                Trust::Model,
+            ));
+        }
+        for i in 0..4 {
+            msgs.push(Message::user(format!("tail instruction {i}")));
+        }
+        let body = "x".repeat(25_000);
+        assert_eq!(e.estimate_text(&body), 5_000, "the fixture is 5,000 tokens");
+        let outcome = compact_with_summarizer(&e, &msgs, &b, &policy(), 90, |_| {
+            std::future::ready(Ok::<String, String>(body.clone()))
+        })
+        .await
+        .expect("the transcript folds");
+        assert_eq!(
+            outcome.source,
+            FoldSource::Model,
+            "a 5,000-token summary fits the new ceiling: {:?}",
+            outcome.fallback_reason
+        );
+    }
+
+    #[test]
+    fn a_fold_has_to_free_fifteen_percent_to_be_accepted() {
+        assert!(made_progress(1_000, 850), "15% freed is enough");
+        assert!(
+            !made_progress(1_000, 880),
+            "12% freed is not enough any more"
+        );
+        assert!(
+            !made_progress(1_000, 900),
+            "the old 10% bar no longer passes"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_model_summary_that_frees_too_little_is_replaced_by_the_fold() {
+        let e = TokenEstimator::default();
+        // A window whose ceiling is the 12,000-token cap, so the only thing that can reject a big
+        // summary here is the relief it buys, not its size.
+        let b = ContextBudget::new(
+            ModelLimits {
+                context_window: 110_000,
+                max_output_tokens: 8_000,
+                safety_margin: 6_000,
+                source: LimitsSource::Config,
+            },
+            0,
+            None,
+        );
+        assert_eq!(summary_ceiling(&b), 12_000);
+        let p = policy();
+        let mut msgs = Vec::new();
+        let mut step = 0;
+        while e.estimate_messages(&msgs) < 12_000 {
+            msgs.push(Message::text(
+                Role::Assistant,
+                format!(
+                    "Step {step}: decided we will edit crates/vikram-runtime/src/turn.rs and run \
+                     the narrowest check that proves the change"
+                ),
+                Trust::Model,
+            ));
+            step += 1;
+        }
+        let plan = plan_fold(&e, &msgs, &p, 90).expect("a fold is planned");
+        let before = plan.before_tokens;
+        let tail = e.estimate_messages(plan.recent);
+        let header = fold_header(plan.old.len(), plan.recent.len(), 90);
+        let header_tokens = e.estimate_text(&format!("{header}\n"));
+        // "alpha" is one token per repetition, so the body's token count is its word count: the
+        // summary can be sized exactly instead of searched for.
+        let highest_accepted = before.saturating_sub(before * 15 / 100);
+        let words = (highest_accepted + 1).saturating_sub(tail + 4 + header_tokens);
+        let body = "alpha ".repeat(words as usize);
+        let after = tail + 4 + e.estimate_text(&format!("{header}{body}\n"));
+        assert!(
+            !made_progress(before, after),
+            "fixture guard: the 15% rule must refuse this fold ({before} -> {after})"
+        );
+        assert!(
+            after <= before.saturating_sub(before / 10),
+            "fixture guard: the old 10% rule accepted this fold ({before} -> {after})"
+        );
+        let outcome = compact_with_summarizer(&e, &msgs, &b, &p, 90, move |_| {
+            std::future::ready(Ok::<String, String>(body.clone()))
+        })
+        .await
+        .expect("the fallback still folds");
+        assert_eq!(outcome.source, FoldSource::Deterministic);
+        assert!(
+            outcome
+                .fallback_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("freed too little")),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn a_keyword_fold_says_it_is_degraded() {
+        let e = TokenEstimator::default();
+        let outcome = compact_deterministic(&e, &long_transcript(), &budget(), &policy(), 90)
+            .expect("the transcript folds");
+        let text = outcome.messages[0].text_body();
+        assert!(text.contains("SUMMARY DEGRADED"), "{text}");
+        assert!(
+            is_compaction_summary(&outcome.messages[0]),
+            "the marker line must not break the fold header: {text}"
+        );
+        assert!(text.contains("### Live objective"), "{text}");
+        // The header line still comes first, so replay parses it exactly as before.
+        assert!(text.starts_with(SUMMARY_HEADER), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_second_fold_updates_the_previous_summary_instead_of_replacing_it() {
+        let e = TokenEstimator::default();
+        let mut msgs = vec![Message::text(
+            Role::System,
+            format!(
+                "{}### Live objective\n- prior checkpoint body\n### Decisions\n- keep the store \
+                 as the source of truth\n",
+                fold_header(20, 4, 40)
+            ),
+            Trust::Host,
+        )];
+        for i in 0..8 {
+            msgs.push(Message::text(
+                Role::Assistant,
+                format!("Step {i}: decided we will edit crates/vikram-runtime/src/turn.rs again"),
+                Trust::Model,
+            ));
+        }
+        msgs.push(Message::user("carry on"));
+        let seen = std::sync::Mutex::new(None::<String>);
+        let outcome = compact_with_summarizer(&e, &msgs, &budget(), &policy(), 90, |request| {
+            *seen.lock().unwrap() = Some(request.prompt());
+            std::future::ready(Ok::<String, String>(
+                "### Decisions\n- prior decision still holds\n### Next steps\n- carry on"
+                    .to_owned(),
+            ))
+        })
+        .await
+        .expect("the transcript folds");
+        assert_eq!(outcome.source, FoldSource::Model, "{outcome:?}");
+        let prompt = seen.lock().unwrap().take().expect("the summarizer ran");
+        assert!(
+            prompt.contains("prior checkpoint body")
+                && prompt.contains("keep the store as the source of truth"),
+            "the previous summary is handed back for merging: {prompt}"
+        );
+        assert!(
+            prompt.contains("Update and extend"),
+            "and the model is told to update rather than rewrite: {prompt}"
+        );
+        assert_eq!(
+            prompt.matches("prior checkpoint body").count(),
+            1,
+            "the checkpoint is carried once, not spliced in twice: {prompt}"
+        );
+        assert!(
+            prompt.contains("Step 0: decided we will edit"),
+            "the newly folded span travels too: {prompt}"
+        );
+        assert_eq!(
+            outcome
+                .messages
+                .iter()
+                .filter(|m| is_compaction_summary(m))
+                .count(),
+            1,
+            "one checkpoint, updated: {:?}",
+            outcome.messages
+        );
+    }
+
+    #[test]
+    fn the_merge_instruction_asks_for_the_same_headings() {
+        // Replay and the keyword fold both key off this section set; a merge that renamed a
+        // heading would produce a checkpoint nothing downstream can read.
+        for heading in [
+            "Live objective",
+            "Decisions",
+            "Work completed",
+            "Relevant files",
+            "Errors and blocked",
+            "Next steps",
+        ] {
+            assert!(
+                SUMMARY_INSTRUCTION.contains(heading),
+                "{heading} missing from the fresh instruction"
+            );
+            assert!(
+                SUMMARY_MERGE_INSTRUCTION.contains(heading),
+                "{heading} missing from the merge instruction"
+            );
+        }
+    }
+
+    #[test]
+    fn the_digest_guard_compares_tokens_with_tokens() {
+        let e = TokenEstimator::default();
+        // 1,002 characters of prose: 167 five-letter words, so about 167 tokens. The digest below
+        // is shorter but a *character* comparison against tokens-times-four would refuse it.
+        let content = "abcde ".repeat(167);
+        let digested = digest_tool_output(&content, 850);
+        assert!(
+            digested.chars().count() >= e.estimate_text(&content) as usize * 4,
+            "fixture guard: the old chars-vs-tokens comparison refused this digest"
+        );
+        let message = exchange(content, true).remove(1);
+        let out = digest_blocks(&e, &message, 850);
+        assert!(
+            out.text_body().contains("elided"),
+            "a smaller digest in tokens is applied: {}",
+            out.text_body()
+        );
+        assert!(e.estimate_text(&out.text_body()) < e.estimate_text(&message.text_body()));
     }
 }

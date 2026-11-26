@@ -18,7 +18,7 @@ use vikram_contracts::{
     ActionKind, ApprovalId, BotId, Decision, Message, PermissionMode, PermissionRequest, Posture,
     RecordKind, SessionId,
 };
-use vikram_policy::{CapabilityScope, MandatoryFloor, Policy, ResourcePattern, Rule};
+use vikram_policy::{CapabilityScope, Conventions, MandatoryFloor, Policy, ResourcePattern, Rule};
 use vikram_store::Store;
 
 use crate::bots::{BotManager, ManagedBot, TaskManager};
@@ -1028,20 +1028,46 @@ impl RuntimeInner {
             ],
             ..MandatoryFloor::default()
         };
-        let defaults = vec![
-            Rule::allow(ActionKind::Read, ResourcePattern::Any),
-            Rule::allow(ActionKind::Write, ResourcePattern::Subtree(root)),
+        let (ask_for_every_command, allow_push, sandbox_network) = {
+            let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+            (
+                cfg.security.ask_for_every_command,
+                cfg.security.allow_push,
+                cfg.security.sandbox.allow_network,
+            )
+        };
+        let execute_rule = if ask_for_every_command {
             Rule::ask(
                 ActionKind::Execute,
                 ResourcePattern::Any,
-                "commands run with your authority",
-            ),
+                "commands run with your authority; `security.ask_for_every_command` is set",
+            )
+        } else {
+            Rule::allow(ActionKind::Execute, ResourcePattern::Any)
+        };
+        // A headless run has nobody to answer a prompt, so a network read stays shut unless the
+        // sandbox profile already permits network. Every other posture reads freely.
+        let conventions = Conventions {
+            allow_network_read: self.mode() != PermissionMode::Unattended || sandbox_network,
+            allow_push,
+        };
+        let defaults = vec![
+            Rule::allow(ActionKind::Read, ResourcePattern::Any),
+            Rule::allow(ActionKind::Write, ResourcePattern::Subtree(root)),
+            // Commands run: a coding assistant that cannot build or test is an assistant that
+            // cannot do the job it was given. The denylist in the evaluator is what keeps a
+            // command whose effect leaves the workspace from riding along on this allowance.
+            execute_rule,
+            Rule::allow(ActionKind::Delegate, ResourcePattern::Any),
+            // Network stays a prompt, except for the read-only fetches the conventions allow
+            // above it. The message names the rule and what would run quietly, so a refused
+            // model knows which of the two it hit.
             Rule::ask(
                 ActionKind::Network,
                 ResourcePattern::Any,
-                "network access leaves this machine",
+                "network writes match the network-write denylist; only read-only fetches \
+                 (search, browser navigation) run quietly",
             ),
-            Rule::allow(ActionKind::Delegate, ResourcePattern::Any),
         ];
         let saved = self
             .rules
@@ -1051,18 +1077,20 @@ impl RuntimeInner {
                 e.into_inner()
             })
             .snapshot();
-        Policy::with_defaults(saved, defaults, floor).with_tool_permissions({
-            let mut merged = std::collections::HashMap::new();
-            if let Ok(cfg) = self.config.read() {
-                for (k, v) in &cfg.tool_permissions {
-                    merged.insert(k.clone(), v.clone());
+        Policy::with_defaults(saved, defaults, floor)
+            .with_conventions(conventions)
+            .with_tool_permissions({
+                let mut merged = std::collections::HashMap::new();
+                if let Ok(cfg) = self.config.read() {
+                    for (k, v) in &cfg.tool_permissions {
+                        merged.insert(k.clone(), v.clone());
+                    }
+                    for (k, v) in &cfg.security.tool_permissions {
+                        merged.insert(k.clone(), v.clone());
+                    }
                 }
-                for (k, v) in &cfg.security.tool_permissions {
-                    merged.insert(k.clone(), v.clone());
-                }
-            }
-            merged
-        })
+                merged
+            })
     }
 
     pub fn mode(&self) -> PermissionMode {
@@ -7075,7 +7103,12 @@ mod tests {
         };
 
         assert_eq!(handle.mode(), PermissionMode::Ask, "the default asks");
-        let command = request(ActionKind::Execute, "cargo test", SideEffect::LocalMutation);
+        // `git push` is on the command denylist, so it is the thing that still prompts.
+        let command = request(
+            ActionKind::Execute,
+            "git push origin main",
+            SideEffect::ExternalChange,
+        );
         assert!(
             matches!(inner.judge(&command), Decision::RequireApproval { .. }),
             "ask leaves the prompt alone"
@@ -7119,6 +7152,168 @@ mod tests {
             matches!(inner.judge(&command), Decision::Deny { reason } if reason.contains("do not retry")),
             "a headless posture answers its own prompts with no"
         );
+    }
+
+    #[tokio::test]
+    async fn a_default_install_can_build_and_test_but_not_erase_the_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let runtime = Runtime::start(config_for(dir.path())).await.unwrap();
+        let handle = runtime.handle();
+        let session = handle.create_session(Some("posture".into())).unwrap();
+        let inner = &handle.inner;
+        let command = |resource: &str| {
+            PermissionRequest::new(
+                ActionKind::Execute,
+                "shell.run",
+                resource,
+                SideEffect::LocalMutation,
+                Trust::Model,
+            )
+        };
+
+        assert_eq!(handle.mode(), PermissionMode::Ask, "the default asks");
+        for verb in ["cargo test -p vikram-policy", "cargo build", "git status"] {
+            assert!(
+                matches!(inner.judge(&command(verb)), Decision::Allow),
+                "`{verb}` must run on a fresh install"
+            );
+        }
+        for (verb, remedy) in [
+            ("rm -rf /", "delete inside the workspace instead"),
+            ("rm -rf ~", "delete inside the workspace instead"),
+            ("git push origin main", "set `security.allow_push`"),
+        ] {
+            match inner.judge(&command(verb)) {
+                Decision::RequireApproval { reason, .. } => {
+                    assert!(
+                        reason.contains("denylist"),
+                        "`{verb}` must name the rule: {reason}"
+                    );
+                    assert!(
+                        reason.contains(remedy),
+                        "`{verb}` must name the way out: {reason}"
+                    );
+                }
+                other => panic!("`{verb}` must ask, got {other:?}"),
+            }
+        }
+
+        // The same commands headless: the workspace ones run, the denylisted ones are refused
+        // with the reason instead of silently vanishing.
+        handle
+            .set_mode(&session, PermissionMode::Unattended)
+            .unwrap();
+        assert!(
+            matches!(inner.judge(&command("cargo test")), Decision::Allow),
+            "a headless run must be able to run the tests it was asked to fix"
+        );
+        match inner.judge(&command("rm -rf /")) {
+            Decision::Deny { reason } => {
+                assert!(reason.contains("destructive-delete"), "{reason}")
+            }
+            other => panic!("a denylisted delete must stay denied headless, got {other:?}"),
+        }
+        match inner.judge(&command("git push origin main")) {
+            Decision::Deny { reason } => {
+                assert!(reason.contains("network-write"), "{reason}");
+                assert!(reason.contains("security.allow_push"), "{reason}");
+            }
+            other => panic!("a push must stay denied headless, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn allow_push_opens_the_one_hatch_the_denylist_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let config = Config {
+            security: crate::config::SecurityConfig {
+                allow_push: true,
+                ..Default::default()
+            },
+            ..config_for(dir.path())
+        };
+        let runtime = Runtime::start(config).await.unwrap();
+        let inner = &runtime.handle().inner;
+        let push = PermissionRequest::new(
+            ActionKind::Execute,
+            "shell.run",
+            "git push origin main",
+            SideEffect::ExternalChange,
+            Trust::Model,
+        );
+        assert!(
+            inner.judge(&push).is_allowed(),
+            "security.allow_push must actually allow the push"
+        );
+        // It opens `git push`, not the rest of the denylist.
+        let erase = PermissionRequest::new(
+            ActionKind::Execute,
+            "shell.run",
+            "rm -rf /",
+            SideEffect::LocalMutation,
+            Trust::Model,
+        );
+        assert!(matches!(
+            inner.judge(&erase),
+            Decision::RequireApproval { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn ask_for_every_command_restores_the_pre_fix_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let config = Config {
+            security: crate::config::SecurityConfig {
+                ask_for_every_command: true,
+                ..Default::default()
+            },
+            ..config_for(dir.path())
+        };
+        let runtime = Runtime::start(config).await.unwrap();
+        let inner = &runtime.handle().inner;
+        let test = PermissionRequest::new(
+            ActionKind::Execute,
+            "shell.run",
+            "cargo test",
+            SideEffect::LocalMutation,
+            Trust::Model,
+        );
+        match inner.judge(&test) {
+            Decision::RequireApproval { reason, .. } => {
+                assert!(reason.contains("ask_for_every_command"), "{reason}")
+            }
+            other => panic!("the flag must restore the old prompt, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_network_runs_until_the_posture_cannot_answer_prompts() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let runtime = Runtime::start(config_for(dir.path())).await.unwrap();
+        let handle = runtime.handle();
+        let session = handle.create_session(Some("net".into())).unwrap();
+        let inner = &handle.inner;
+        let search = PermissionRequest::new(
+            ActionKind::Network,
+            "web.search",
+            "rust 2024 edition",
+            SideEffect::None,
+            Trust::Model,
+        );
+        assert!(
+            matches!(inner.judge(&search), Decision::Allow),
+            "a search is a read"
+        );
+        // The sandbox does not permit network by default, so a headless run (which cannot ask)
+        // refuses the read rather than leaving the machine quietly.
+        handle
+            .set_mode(&session, PermissionMode::Unattended)
+            .unwrap();
+        assert!(matches!(inner.judge(&search), Decision::Deny { .. }));
     }
 
     #[tokio::test]

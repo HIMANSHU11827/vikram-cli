@@ -102,6 +102,7 @@ pub mod bridge;
 pub mod buffer;
 pub mod drag;
 pub mod hypr;
+pub mod instance;
 pub mod layout;
 pub mod mode;
 pub mod panel;

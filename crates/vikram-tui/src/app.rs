@@ -597,6 +597,8 @@ pub enum UiCommand {
     /// Enter or leave hands-free voice mode: the host keeps the microphone open, sends each
     /// transcript as a turn, and speaks the reply. The view only shows that the mode is on.
     VoiceToggle,
+    /// Show the desktop companion, or take the one on screen away. The host owns the process.
+    ToggleCompanion,
     RefreshMetrics,
     /// Repaint the terminal from scratch. The interface cannot clear a screen it does not own, so
     /// it asks the host; the transcript itself is untouched, only the pixels are redrawn.
@@ -1100,6 +1102,9 @@ pub struct App {
     pub screen_cells: Vec<Vec<(u32, u32)>>,
     /// Text a copy produced, waiting for the host to hand it to the system clipboard.
     pub clipboard: Option<String>,
+    /// Rendered Markdown bodies, so a redraw of a transcript that did not change parses nothing.
+    /// It lives beside the conversation state because it is a view of it, not data of its own.
+    pub(crate) conversation_cache: crate::widgets::conversation::ConversationCache,
 }
 
 impl App {
@@ -1158,6 +1163,7 @@ impl App {
             screen: Vec::new(),
             screen_cells: Vec::new(),
             clipboard: None,
+            conversation_cache: crate::widgets::conversation::ConversationCache::default(),
         }
     }
 

@@ -153,6 +153,12 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             );
             return true;
         }
+        KeyCode::Char('j') if ctrl => {
+            // The companion is a process the host owns, so the key asks for the switch rather than
+            // reaching for the desktop itself.
+            app.commands.push(UiCommand::ToggleCompanion);
+            return true;
+        }
         KeyCode::Char('g') if ctrl => {
             // Push-to-talk: the host owns the microphone, so the interface only asks for one
             // utterance and shows what came back.

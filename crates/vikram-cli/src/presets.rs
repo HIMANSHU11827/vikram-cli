@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use vikram_contracts::PermissionMode;
-use vikram_runtime::config::{Config, SearchBackend, config_path, vikram_home};
+use vikram_runtime::config::{Config, FallbackEndpoint, SearchBackend, config_path, vikram_home};
 
 /// The only preset format this build reads and writes.
 const PRESET_VERSION: u64 = 1;
@@ -33,6 +33,7 @@ const ALLOWED_KEYS: &[&str] = &[
     "provider",
     "base_url",
     "fallback_model",
+    "fallback_endpoints",
     "memory_provider",
     "api_key_env",
     "context_window",
@@ -76,9 +77,10 @@ pub enum PresetsAction {
         #[arg(long)]
         from_current: bool,
         /// Set one field: key=value. Repeatable. Keys: see `vikram config set`
-        /// plus provider, fallback_model, memory_provider, title_model,
-        /// stream_silence_secs, learning_review_every, memory_nudge_interval,
-        /// search.*, context.project_budget_tokens.
+        /// plus provider, fallback_model, fallback_endpoints, memory_provider,
+        /// title_model, stream_silence_secs, learning_review_every,
+        /// memory_nudge_interval, search.*, context.project_budget_tokens.
+        /// `fallback_endpoints` takes the same JSON array `config set` does.
         #[arg(long = "set", value_name = "KEY=VALUE")]
         set: Vec<String>,
         /// Free-text note stored in the preset.
@@ -201,6 +203,10 @@ pub struct PresetConfig {
     pub provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_model: Option<String>,
+    /// The whole ordered endpoint list, applied wholesale like `model` — entries
+    /// inherit the primary's empty fields at provider build time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_endpoints: Option<Vec<FallbackEndpoint>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -351,6 +357,7 @@ fn capture(config: &Config) -> PresetConfig {
         base_url: Some(config.base_url.clone()),
         provider: Some(config.provider.clone()),
         fallback_model: Some(config.fallback_model.clone()),
+        fallback_endpoints: Some(config.fallback_endpoints.clone()),
         memory_provider: Some(config.memory_provider.clone()),
         model: Some(config.model.clone()),
         api_key_env: Some(config.api_key_env.clone()),
@@ -398,6 +405,9 @@ fn apply_to(config: &mut Config, preset: &PresetConfig) {
     }
     if let Some(v) = &preset.fallback_model {
         config.fallback_model = v.clone();
+    }
+    if let Some(v) = &preset.fallback_endpoints {
+        config.fallback_endpoints = v.clone();
     }
     if let Some(v) = &preset.memory_provider {
         config.memory_provider = v.clone();
@@ -595,6 +605,9 @@ fn set_field(pc: &mut PresetConfig, key: &str, raw: &str) -> Result<(), String> 
         "provider" => pc.provider = Some(raw.to_owned()),
         "base_url" => pc.base_url = Some(raw.to_owned()),
         "fallback_model" => pc.fallback_model = Some(raw.to_owned()),
+        "fallback_endpoints" => {
+            pc.fallback_endpoints = Some(crate::settings::parse_fallback_endpoints(raw)?);
+        }
         "memory_provider" => pc.memory_provider = Some(raw.to_owned()),
         "api_key_env" => pc.api_key_env = Some(raw.to_owned()),
         "context_window" => pc.context_window = Some(parse_opt(raw, parse_u64)?),
@@ -910,6 +923,7 @@ fn is_signal_key(key: &str) -> bool {
             | "provider"
             | "base_url"
             | "fallback_model"
+            | "fallback_endpoints"
             | "memory_provider"
             | "api_key_env"
             | "context_window"
@@ -1421,6 +1435,52 @@ mod tests {
         assert!(text.contains("context_window"), "{text}");
         assert!(text.contains("200000"), "{text}");
         assert!(text.contains("--set model=gpt-4o"), "{text}");
+    }
+
+    #[test]
+    fn fallback_endpoints_round_trip_through_create_and_apply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = home_guard(tmp.path());
+        write_config(tmp.path(), "gpt-base");
+
+        create(
+            "fallbacks",
+            false,
+            &[
+                "model=gpt-base".to_owned(),
+                r#"fallback_endpoints=[{"model":"gpt-4o-mini"},{"provider":"anthropic","model":"claude-haiku","api_key_env":"ANTHROPIC_KEY"}]"#
+                    .to_owned(),
+            ],
+            None,
+        )
+        .unwrap();
+        let preset = load_preset("fallbacks").unwrap();
+        let endpoints = preset.config.fallback_endpoints.as_ref().unwrap();
+        assert_eq!(endpoints.len(), 2);
+        assert_eq!(endpoints[0].model, "gpt-4o-mini");
+        assert_eq!(endpoints[1].provider, "anthropic");
+
+        apply("fallbacks", true).unwrap();
+        let applied = Config::load().unwrap();
+        assert_eq!(applied.fallback_endpoints, endpoints.clone());
+
+        // Malformed JSON and model-less entries are refused at --set time.
+        let err = create(
+            "bad-fallbacks",
+            false,
+            &[r#"fallback_endpoints=[{"provider":"openai"}]"#.to_owned()],
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("fallback_endpoints"), "{err}");
+        let err = create(
+            "bad-fallbacks",
+            false,
+            &["fallback_endpoints=not-json".to_owned()],
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("JSON array"), "{err}");
     }
 
     #[test]

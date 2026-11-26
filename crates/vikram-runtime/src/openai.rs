@@ -886,10 +886,18 @@ pub fn map_messages(messages: &[Message]) -> Vec<Value> {
                         "arguments": call.arguments.to_string(),
                     }
                 })),
-                Block::ToolResult { call, content, .. } => tool_results.push(json!({
+                Block::ToolResult {
+                    call, content, ok, ..
+                } => tool_results.push(json!({
                     "role": "tool",
                     "tool_call_id": call.as_str(),
-                    "content": content,
+                    // Chat-completions has no error flag: the first line carries it so the model
+                    // cannot read a failure as ordinary output.
+                    "content": if *ok {
+                        content.clone()
+                    } else {
+                        format!("ERROR: {content}")
+                    },
                 })),
             }
         }
@@ -1133,6 +1141,16 @@ fn truncation_note(state: &mut StreamState) -> Option<ProviderEvent> {
     Some(ProviderEvent::TextDelta(note.to_owned()))
 }
 
+/// What the model reads when its own call could not be read: the tool it asked for, the parser's
+/// reason, and the one thing that fixes it. Shared with the Anthropic provider so a malformed call
+/// is described the same way whichever wire carried it.
+pub(crate) fn unparsable_arguments(name: &str, error: &serde_json::Error) -> String {
+    format!(
+        "the call to `{name}` was not executed: its arguments were not valid JSON ({error}). \
+         Re-issue the call with valid JSON arguments."
+    )
+}
+
 /// Flush what the stream holds: assembled tool calls first, then a `Finished` that was waiting
 /// for them.
 fn finish_pending(state: &mut StreamState) -> Vec<ProviderEvent> {
@@ -1142,19 +1160,29 @@ fn finish_pending(state: &mut StreamState) -> Vec<ProviderEvent> {
     }
     for (_, entry) in std::mem::take(&mut state.calls) {
         let Some(name) = entry.name else { continue };
+        let id = entry
+            .id
+            .map(vikram_contracts::ToolCallId::new)
+            .unwrap_or_else(vikram_contracts::ToolCallId::generate);
         let arguments = match serde_json::from_str::<Value>(&entry.arguments) {
             Ok(value) => value,
-            Err(_) => {
-                events.push(ProviderEvent::TextDelta(format!(
-                    "\n[tool call `{name}` had invalid JSON arguments]"
-                )));
+            Err(error) => {
+                // The call is real — the model asked for it — but its arguments are unreadable.
+                // It is answered as a failed result, never replayed as something the assistant
+                // said, and never run on a guess.
+                events.push(ProviderEvent::ToolCallRejected {
+                    call: vikram_contracts::ToolCall {
+                        id,
+                        name: name.clone(),
+                        arguments: Value::Object(serde_json::Map::new()),
+                    },
+                    content: unparsable_arguments(&name, &error),
+                });
                 continue;
             }
         };
         let mut call = vikram_contracts::ToolCall::new(name, arguments);
-        if let Some(id) = entry.id {
-            call.id = vikram_contracts::ToolCallId::new(id);
-        }
+        call.id = id;
         events.push(ProviderEvent::ToolCall(call));
     }
     if let Some((input, output)) = state.finish.take() {
@@ -1582,6 +1610,23 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_tool_result_is_prefixed_so_the_model_can_tell_it_from_output() {
+        let ok = ToolCallId::new("call_ok");
+        let failed = ToolCallId::new("call_failed");
+        let mapped = map_messages(&[
+            Message::tool_result(ok, "fn main() {}", true),
+            Message::tool_result(failed, "no such file: a.rs", false),
+        ]);
+
+        assert_eq!(mapped[0]["content"], json!("fn main() {}"));
+        assert_eq!(
+            mapped[1]["content"],
+            json!("ERROR: no such file: a.rs"),
+            "the chat-completions wire has no error flag, so the first line carries it"
+        );
+    }
+
+    #[test]
     fn usage_produces_a_finished_event_without_inventing_counts() {
         let mut pending = stream_state();
         let events = parse_sse_line(
@@ -1671,7 +1716,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_tool_arguments_surface_instead_of_panicking() {
+    fn invalid_tool_arguments_become_a_failed_call_the_kernel_answers() {
         let mut pending = stream_state();
         pending.calls.insert(
             0,
@@ -1681,8 +1726,36 @@ mod tests {
                 arguments: "{not json".into(),
             },
         );
+        // A usage chunk can precede `[DONE]`; the failure must not swallow the finish that
+        // follows it.
+        pending.finish = Some((None, None));
         let events = finish_pending(&mut pending);
-        assert!(matches!(events[0], ProviderEvent::TextDelta(_)));
+        match events.first() {
+            Some(ProviderEvent::ToolCallRejected { call, content }) => {
+                assert_eq!(call.id, ToolCallId::new("c"), "{events:?}");
+                assert_eq!(call.name, "fs.read");
+                assert!(content.contains("fs.read"), "names the tool: {content}");
+                assert!(
+                    content.contains("line 1 column"),
+                    "quotes the parse error: {content}"
+                );
+                assert!(
+                    content.contains("Re-issue"),
+                    "tells the model what to do next: {content}"
+                );
+            }
+            other => panic!("a malformed call is never replayed as assistant speech: {other:?}"),
+        }
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event, ProviderEvent::TextDelta(_))),
+            "the assistant must not be made to say what the kernel thought: {events:?}"
+        );
+        assert!(
+            matches!(events.last(), Some(ProviderEvent::Finished { .. })),
+            "the failure still finishes the stream: {events:?}"
+        );
     }
 
     #[test]

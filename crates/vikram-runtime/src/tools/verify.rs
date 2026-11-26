@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use serde_json::{Value, json};
@@ -7,6 +7,9 @@ use vikram_contracts::{ActionKind, PermissionRequest, SideEffect, Trust, VikramE
 
 use crate::tools::*;
 use crate::verification::{FailureKind, VerificationPlan};
+
+mod stack;
+
 pub(crate) struct VerifyRun;
 
 impl Tool for VerifyRun {
@@ -42,7 +45,15 @@ impl Tool for VerifyRun {
 
     fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         let parsed = VerifyArgs::parse(args);
-        let plan = VerificationPlan::cargo();
+        let scope = changed_paths(ctx, &parsed.expected_changes);
+        let Some(detected) = stack::plan(&ctx.workspace_root, &scope) else {
+            return Ok(ToolOutput {
+                content: stack::NO_STACK.to_owned(),
+                ok: false,
+            });
+        };
+        let stack = detected.stack.label();
+        let plan = detected.plan;
         let repairs = Rc::new(RefCell::new(Vec::new()));
         let outcome = crate::verification::verify(
             &ctx.workspace_root,
@@ -52,7 +63,129 @@ impl Tool for VerifyRun {
             &parsed.expectations(),
             repair_hook(&plan, Rc::clone(&repairs)),
         )?;
-        Ok(render_outcome(&outcome, parsed.strict, &repairs.borrow()))
+        Ok(render_outcome(
+            &outcome,
+            parsed.strict,
+            &repairs.borrow(),
+            stack,
+        ))
+    }
+}
+
+/// The files this call knows were touched: what the caller declared plus the session's checkpoint
+/// ledger. Only these justify a scoped command — an unknown scope is the whole tree, never a guess.
+fn changed_paths(ctx: &ToolContext, declared: &[String]) -> Vec<String> {
+    let mut paths: Vec<String> = declared
+        .iter()
+        .filter_map(|path| workspace_relative(ctx, Path::new(path)))
+        .collect();
+    if let (Some(runtime), Some(session)) = (ctx.runtime.as_ref(), ctx.session.as_ref())
+        && let Ok(changes) = runtime.workspace.file_changes(session)
+    {
+        paths.extend(
+            changes
+                .iter()
+                .filter_map(|change| workspace_relative(ctx, &change.path)),
+        );
+    }
+    paths
+}
+
+fn workspace_relative(ctx: &ToolContext, path: &Path) -> Option<String> {
+    let relative = if path.is_absolute() {
+        match path.strip_prefix(&ctx.workspace_root) {
+            Ok(relative) => relative.to_path_buf(),
+            // The checkpoint ledger stores canonical paths; the workspace root may not be.
+            Err(_) => {
+                let root = std::fs::canonicalize(&ctx.workspace_root).ok()?;
+                path.strip_prefix(root).ok()?.to_path_buf()
+            }
+        }
+    } else {
+        path.to_path_buf()
+    };
+    let text = relative.to_string_lossy().replace('\\', "/");
+    (!text.is_empty()).then_some(text)
+}
+
+/// Read-only view of the session's verification ledger: which checks ran, whether they passed,
+/// and whether the working tree still carries edits no successful check has covered. Answers
+/// "did a check actually run" from what the runtime watched, not from what the model remembers.
+pub(crate) struct VerifyStatus;
+
+impl Tool for VerifyStatus {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "verify.status".into(),
+            description: "Report this session's recent verification attempts — tool, command, \
+                          outcome and when — and whether the working tree currently holds edits \
+                          no successful check has covered."
+                .into(),
+            schema: json!({"type": "object", "properties": {}}),
+        }
+    }
+
+    fn permission(&self, _args: &Value) -> Result<PermissionRequest, VikramError> {
+        Ok(PermissionRequest::new(
+            ActionKind::Read,
+            "verify.status",
+            "session",
+            SideEffect::None,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, _args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let Some(session) = ctx.session.as_ref() else {
+            return Ok(ToolOutput {
+                content: "verify.status needs a session; this call does not come from one".into(),
+                ok: false,
+            });
+        };
+        let attempts = crate::turn::verify_attempts(session);
+        let unverified = crate::turn::session_tree_unverified(session);
+        let payload = json!({
+            "unverified": unverified,
+            "attempts": attempts
+                .iter()
+                .map(|attempt| {
+                    json!({
+                        "turn": attempt.turn.as_str(),
+                        "tool": attempt.tool,
+                        "command": attempt.command,
+                        "ok": attempt.ok,
+                        "ts_ms": attempt.ts_ms,
+                        "when": ago(attempt.ts_ms),
+                    })
+                })
+                .collect::<Vec<_>>(),
+        });
+        let verdict = if attempts.is_empty() {
+            "verify.status: no verification attempts recorded this session".to_owned()
+        } else {
+            format!(
+                "verify.status: {} attempt(s); tree {}",
+                attempts.len(),
+                if unverified { "unverified" } else { "verified" }
+            )
+        };
+        Ok(ToolOutput {
+            content: truncated(format!("{verdict}\n{payload}")),
+            ok: true,
+        })
+    }
+}
+
+/// A compact "how long ago" for the ledger's millisecond timestamps.
+fn ago(ts_ms: u64) -> String {
+    let elapsed_ms = crate::types::now_ms().saturating_sub(ts_ms);
+    let secs = elapsed_ms / 1_000;
+    if secs < 60 {
+        format!("{secs}s ago")
+    } else if secs < 3_600 {
+        format!("{}m ago", secs / 60)
+    } else {
+        format!("{}h ago", secs / 3_600)
     }
 }
 
@@ -266,17 +399,25 @@ fn string_list(args: &Value, key: &str) -> Vec<String> {
 
 /// The model-visible report. The verdict leads on its own line: the growth pipeline reads it even
 /// when the JSON below is truncated or spooled, and under strict mode the line carries the reason
-/// the change could not be proven.
+/// the change could not be proven. Each step records the command and the exit code, so the ledger
+/// says what ran on this stack, not only that something did.
 fn render_outcome(
     outcome: &crate::verification::VerificationOutcome,
     strict: bool,
     repairs: &[RepairInstruction],
+    stack: &str,
 ) -> ToolOutput {
     let steps = outcome
         .steps
         .iter()
         .map(|s| {
-            let mut entry = json!({"name": s.name, "ok": s.ok, "duration_ms": s.duration_ms});
+            let mut entry = json!({
+                "name": s.name,
+                "command": s.command,
+                "ok": s.ok,
+                "exit_code": s.exit_code,
+                "duration_ms": s.duration_ms,
+            });
             if !s.ok {
                 entry["detail"] = json!(output_tail(&s.output, MAX_STEP_DETAIL));
             }
@@ -286,6 +427,7 @@ fn render_outcome(
     let payload = json!({
         "ok": outcome.ok,
         "strict": strict,
+        "stack": stack,
         "expectation_failure": outcome.expectation_failure,
         "attempts": outcome.attempts,
         "failure": outcome
@@ -694,7 +836,7 @@ mod cmd_check_tests {
                 "strict verification requires an expectation and none was declared".to_owned(),
             ),
         };
-        let out = render_outcome(&outcome, true, &[]);
+        let out = render_outcome(&outcome, true, &[], "cargo");
         assert!(!out.ok);
         assert!(
             out.content
@@ -720,7 +862,7 @@ mod cmd_check_tests {
             changes: crate::verification::ChangeReport::default(),
             expectation_failure: None,
         };
-        let out = render_outcome(&outcome, true, &[]);
+        let out = render_outcome(&outcome, true, &[], "cargo");
         assert!(out.ok);
         assert!(out.content.starts_with("verify: PASS"), "{}", out.content);
         assert!(!out.content.contains("expectation_missing"));
@@ -778,7 +920,7 @@ mod cmd_check_tests {
         assert_eq!(repairs.len(), 1, "the failed attempt is reported once");
         assert_eq!(repairs[0].files, vec![PathBuf::from("src/main.rs")]);
         assert_eq!(repairs[0].kind, FailureKind::CompileError);
-        let out = render_outcome(&outcome, false, &repairs);
+        let out = render_outcome(&outcome, false, &repairs, "cargo");
         assert!(out.ok, "{}", out.content);
         assert!(out.content.contains("\"repairs\""), "{}", out.content);
         assert!(out.content.contains("src/main.rs"), "{}", out.content);
@@ -868,6 +1010,94 @@ mod cmd_check_tests {
     }
 
     #[test]
+    fn an_unmarked_directory_reports_no_stack_instead_of_running_cargo() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = VerifyRun
+            .run(&json!({}), &scratch_context(dir.path()))
+            .unwrap();
+        assert!(!out.ok);
+        assert_eq!(
+            out.content,
+            stack::NO_STACK,
+            "the model must be told what was checked, not shown a cargo error"
+        );
+        assert!(!out.content.contains("cargo test"), "{}", out.content);
+    }
+
+    #[test]
+    fn the_ledger_records_the_command_and_exit_code_of_a_failed_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = scratch_context(dir.path());
+        let plan = VerificationPlan {
+            steps: vec![crate::verification::PlanStep::new(
+                "test",
+                "exit 3",
+                Duration::from_secs(5),
+            )],
+        };
+        let outcome = crate::verification::verify(
+            &ctx.workspace_root,
+            &plan,
+            &crate::verification::Budget::attempts(1),
+            &ctx.sandbox,
+            &crate::verification::ExpectationPolicy::default(),
+            |_, _| None,
+        )
+        .unwrap();
+        assert!(!outcome.ok, "{outcome:?}");
+        let out = render_outcome(&outcome, false, &[], "make");
+        assert!(
+            out.content.contains("\"command\":\"exit 3\""),
+            "{}",
+            out.content
+        );
+        assert!(out.content.contains("\"exit_code\":3"), "{}", out.content);
+        assert!(
+            out.content.contains("\"stack\":\"make\""),
+            "{}",
+            out.content
+        );
+    }
+
+    #[test]
+    fn declared_changes_scope_the_detected_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("crates/alpha/src")).unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/alpha\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("crates/alpha/Cargo.toml"),
+            "[package]\nname = \"alpha-crate\"\n",
+        )
+        .unwrap();
+        let ctx = scratch_context(dir.path());
+        let declared = vec!["crates/alpha/src/lib.rs".to_owned()];
+        let scope = changed_paths(&ctx, &declared);
+        assert_eq!(scope, declared, "the declared path is the known scope");
+        let detected = stack::plan(&ctx.workspace_root, &scope).expect("cargo is detected");
+        assert_eq!(
+            detected.plan.steps[1].command, "cargo test -p alpha-crate",
+            "the changed file's crate scopes the command"
+        );
+    }
+
+    #[test]
+    fn an_unscoped_run_keeps_the_whole_workspace_command() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+        let ctx = scratch_context(dir.path());
+        assert!(changed_paths(&ctx, &[]).is_empty());
+        let detected = stack::plan(&ctx.workspace_root, &[]).expect("cargo is detected");
+        assert_eq!(
+            detected.plan.steps[1].command, "cargo test --workspace",
+            "no known scope means the whole tree, never a guess"
+        );
+    }
+
+    #[test]
     fn build_check_runs_command() {
         use tempfile::tempdir;
         let dir = tempdir().unwrap();
@@ -889,5 +1119,98 @@ mod cmd_check_tests {
             .unwrap();
         assert!(out.ok, "{}", out.content);
         assert!(out.content.contains("hello-build"), "{}", out.content);
+    }
+
+    #[test]
+    fn verify_status_is_registered_and_reads() {
+        let registry = ToolRegistry::with_builtins();
+        let tool = registry
+            .get("verify.status")
+            .expect("verify.status registered");
+        assert_eq!(tool.spec().name, "verify.status");
+        let req = tool.permission(&json!({})).unwrap();
+        assert_eq!(req.action, ActionKind::Read);
+        assert_eq!(req.side_effect, SideEffect::None);
+        assert_eq!(gate_of("verify.status").action, ActionKind::Read);
+    }
+
+    #[test]
+    fn verify_status_reports_the_session_ledger_and_tree_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = vikram_contracts::SessionId::generate();
+        crate::turn::seed_verify_evidence(
+            &session,
+            vec![
+                crate::turn::VerifyAttempt {
+                    turn: vikram_contracts::TurnId::generate(),
+                    tool: "verify".to_owned(),
+                    command: "{\"strict\":true}".to_owned(),
+                    ok: true,
+                    ts_ms: crate::types::now_ms(),
+                },
+                crate::turn::VerifyAttempt {
+                    turn: vikram_contracts::TurnId::generate(),
+                    tool: "test_run".to_owned(),
+                    command: "cargo test".to_owned(),
+                    ok: false,
+                    ts_ms: crate::types::now_ms(),
+                },
+            ],
+            true,
+        );
+        let mut ctx = scratch_context(dir.path());
+        ctx.session = Some(session);
+        let out = VerifyStatus.run(&json!({}), &ctx).unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert!(
+            out.content
+                .contains("verify.status: 2 attempt(s); tree unverified"),
+            "{}",
+            out.content
+        );
+        assert!(
+            out.content.contains("\"unverified\":true"),
+            "{}",
+            out.content
+        );
+        assert!(
+            out.content.contains("\"tool\":\"verify\""),
+            "{}",
+            out.content
+        );
+        assert!(
+            out.content.contains("\"command\":\"cargo test\""),
+            "{}",
+            out.content
+        );
+        assert!(out.content.contains("\"ok\":false"), "{}", out.content);
+        assert!(out.content.contains("\"when\":"), "{}", out.content);
+    }
+
+    #[test]
+    fn verify_status_is_honest_about_an_empty_ledger_and_a_missing_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = vikram_contracts::SessionId::generate();
+        let mut ctx = scratch_context(dir.path());
+        ctx.session = Some(session);
+        let out = VerifyStatus.run(&json!({}), &ctx).unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert!(
+            out.content.contains("no verification attempts recorded"),
+            "{}",
+            out.content
+        );
+        assert!(
+            out.content.contains("\"unverified\":false"),
+            "{}",
+            out.content
+        );
+        assert!(out.content.contains("\"attempts\":[]"), "{}", out.content);
+
+        let out = VerifyStatus
+            .run(&json!({}), &scratch_context(dir.path()))
+            .unwrap();
+        assert!(!out.ok, "a call outside a session says so: {}", out.content);
+        assert!(out.content.contains("needs a session"), "{}", out.content);
     }
 }

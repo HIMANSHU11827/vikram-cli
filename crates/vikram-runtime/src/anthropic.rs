@@ -418,26 +418,33 @@ fn parse_sse_line(line: &str, pending: &mut StreamState) -> Option<Vec<ProviderE
                 .unwrap_or_default();
             pending.in_text = false;
             if let Some((id, name, input)) = pending.tools.remove(&index) {
+                let name = crate::openai::from_wire_name(&name);
+                let call_id = vikram_contracts::ToolCallId::new(id);
                 // Truncated/invalid JSON must not become a runnable call with null arguments —
-                // same refusal OpenAI's assembler makes.
+                // the kernel answers it with a failed result instead.
                 let arguments = if input.trim().is_empty() {
-                    Value::Object(serde_json::Map::new())
+                    Ok(Value::Object(serde_json::Map::new()))
                 } else {
-                    match serde_json::from_str(&input) {
-                        Ok(value) => value,
-                        Err(_) => {
-                            return Some(vec![ProviderEvent::TextDelta(format!(
-                                "\n[tool call `{name}` had invalid JSON arguments]"
-                            ))]);
-                        }
+                    serde_json::from_str::<Value>(&input)
+                };
+                return Some(match arguments {
+                    Ok(arguments) => vec![ProviderEvent::ToolCall(ToolCall {
+                        id: call_id,
+                        name,
+                        arguments,
+                    })],
+                    Err(error) => {
+                        let content = crate::openai::unparsable_arguments(&name, &error);
+                        vec![ProviderEvent::ToolCallRejected {
+                            call: ToolCall {
+                                id: call_id,
+                                name,
+                                arguments: Value::Object(serde_json::Map::new()),
+                            },
+                            content,
+                        }]
                     }
-                };
-                let call = ToolCall {
-                    id: vikram_contracts::ToolCallId::new(id),
-                    name: crate::openai::from_wire_name(&name),
-                    arguments,
-                };
-                return Some(vec![ProviderEvent::ToolCall(call)]);
+                });
             }
             Some(vec![])
         }
@@ -503,20 +510,30 @@ fn finish_pending(pending: &mut StreamState) -> Vec<ProviderEvent> {
         out.push(ProviderEvent::TextDelta(note));
     }
     for (_, (id, name, input)) in std::mem::take(&mut pending.tools) {
+        let name = crate::openai::from_wire_name(&name);
+        let call_id = vikram_contracts::ToolCallId::new(id);
         let arguments = if input.trim().is_empty() {
-            Some(Value::Object(serde_json::Map::new()))
+            Ok(Value::Object(serde_json::Map::new()))
         } else {
-            serde_json::from_str(&input).ok()
+            serde_json::from_str::<Value>(&input)
         };
         match arguments {
-            Some(arguments) => out.push(ProviderEvent::ToolCall(ToolCall {
-                id: vikram_contracts::ToolCallId::new(id),
-                name: crate::openai::from_wire_name(&name),
+            Ok(arguments) => out.push(ProviderEvent::ToolCall(ToolCall {
+                id: call_id,
+                name,
                 arguments,
             })),
-            None => out.push(ProviderEvent::TextDelta(format!(
-                "\n[tool call `{name}` had invalid JSON arguments]"
-            ))),
+            Err(error) => {
+                let content = crate::openai::unparsable_arguments(&name, &error);
+                out.push(ProviderEvent::ToolCallRejected {
+                    call: ToolCall {
+                        id: call_id,
+                        name,
+                        arguments: Value::Object(serde_json::Map::new()),
+                    },
+                    content,
+                });
+            }
         }
     }
     out.push(ProviderEvent::Finished {
@@ -614,13 +631,21 @@ fn build_request_body(request: &CompletionRequest) -> Value {
                     }));
                 }
                 Block::ToolResult {
-                    call, content: c, ..
+                    call,
+                    content: c,
+                    ok,
+                    ..
                 } => {
-                    content.push(json!({
+                    let mut block = json!({
                         "type": "tool_result",
                         "tool_use_id": call.as_str(),
                         "content": c,
-                    }));
+                    });
+                    // A failure must be marked, or the model reads it as the tool's output.
+                    if !*ok {
+                        block["is_error"] = json!(true);
+                    }
+                    content.push(block);
                 }
                 Block::Reasoning { .. } => {}
             }
@@ -1336,7 +1361,43 @@ mod tests {
     }
 
     #[test]
-    fn invalid_tool_arguments_do_not_panic_the_stream() {
+    fn only_a_failed_tool_result_carries_is_error() {
+        let call = ToolCall::new("fs.read", json!({"path": "a"}));
+        let body = build_request_body(&request(vec![
+            Message::user("read a"),
+            Message {
+                role: Role::Assistant,
+                blocks: vec![Block::ToolCall { call: call.clone() }],
+            },
+            Message::tool_result(call.id.clone(), "file body", true),
+            Message::tool_result(ToolCallId::new("call_failed"), "no such file", false),
+        ]));
+
+        let messages = body["messages"].as_array().expect("a message list");
+        let results = messages[2]["content"].as_array().expect("one user turn");
+        assert_eq!(
+            results[0],
+            json!({
+                "type": "tool_result",
+                "tool_use_id": call.id.as_str(),
+                "content": "file body",
+            }),
+            "a successful result must not be flagged as an error"
+        );
+        assert_eq!(
+            results[1],
+            json!({
+                "type": "tool_result",
+                "tool_use_id": "call_failed",
+                "content": "no such file",
+                "is_error": true,
+            }),
+            "a failed result must be marked so the model can tell it from output"
+        );
+    }
+
+    #[test]
+    fn invalid_tool_arguments_become_a_failed_call_the_kernel_answers() {
         let mut pending = StreamState::default();
         let events = feed(
             &mut pending,
@@ -1347,13 +1408,24 @@ mod tests {
             ],
         );
 
-        match &events[0] {
-            ProviderEvent::TextDelta(note) => assert!(
-                note.contains("invalid JSON arguments"),
-                "unparsable arguments are refused with a note, never emitted as a runnable call"
-            ),
-            other => panic!("{other:?}"),
+        match events.first() {
+            Some(ProviderEvent::ToolCallRejected { call, content }) => {
+                assert_eq!(call.id, ToolCallId::new("t1"), "{events:?}");
+                assert_eq!(call.name, "fs.read");
+                assert!(content.contains("fs.read"), "names the tool: {content}");
+                assert!(
+                    content.contains("Re-issue"),
+                    "tells the model what to do next: {content}"
+                );
+            }
+            other => panic!("a malformed call is never replayed as assistant speech: {other:?}"),
         }
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event, ProviderEvent::TextDelta(_))),
+            "the assistant must not be made to say what the kernel thought: {events:?}"
+        );
     }
 
     // ---- error mapping --------------------------------------------------------------------

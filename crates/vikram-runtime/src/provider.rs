@@ -45,6 +45,14 @@ pub enum ProviderEvent {
     ThinkingDelta(String),
     /// A complete tool call, emitted by the provider once its arguments are fully streamed.
     ToolCall(ToolCall),
+    /// A tool call the provider assembled but could not parse. The call is still the model's own
+    /// request — it belongs in the transcript — but its arguments are unreadable, so the kernel
+    /// answers it with a failed result instead of running a tool on a guess or quoting the failure
+    /// back as assistant speech. `content` is what the model reads as the result.
+    ToolCallRejected {
+        call: ToolCall,
+        content: String,
+    },
     /// The endpoint refused the request and it is being sent again. `status` is the HTTP code that
     /// caused it, or `0` when the connection never got that far. Reported so an interface can say
     /// why the clock is moving: without it, a backoff is indistinguishable from a hung turn.

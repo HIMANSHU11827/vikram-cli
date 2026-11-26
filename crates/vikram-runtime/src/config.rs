@@ -209,6 +209,15 @@ pub struct SecurityConfig {
     /// ordinary rules when evaluating a tool call. Empty by default.
     #[serde(default)]
     pub tool_permissions: std::collections::HashMap<String, String>,
+    /// Ask before every command, as the runtime did before commands whose effect stays inside the
+    /// workspace ran quietly. Saved allow-list entries still end their own prompts; this only
+    /// changes the default posture for commands no rule covers. Off by default.
+    #[serde(default)]
+    pub ask_for_every_command: bool,
+    /// Let `git push` through the command denylist. Off by default: a push publishes to a remote
+    /// that no sandbox contains, so opening it is an explicit operator decision.
+    #[serde(default)]
+    pub allow_push: bool,
 }
 
 /// Sandbox configuration. `enabled` defaults to true; the platform decides which mechanism to
@@ -471,8 +480,7 @@ fn env_requirements() -> SecurityConfig {
         disable_auto_approve: forbidden("VIKRAM_DISABLE_AUTO_APPROVE"),
         disable_always_allow: forbidden("VIKRAM_DISABLE_ALWAYS_ALLOW"),
         allowed_modes: allowed,
-        sandbox: SandboxSettings::default(),
-        tool_permissions: std::collections::HashMap::new(),
+        ..SecurityConfig::default()
     }
 }
 

@@ -167,6 +167,26 @@ async fn event_loop(
                 toggle_voice_mode(app, &voice_mode_tx, &mut voice_mode);
                 continue;
             }
+            // The companion is a process, not a value: the key stops whatever sphere is on screen,
+            // or draws the next placement when none is. Handled here because starting it needs the
+            // runtime handle and the notice belongs on the same turn as the key.
+            if matches!(command, UiCommand::ToggleCompanion) {
+                let target = if crate::settings::on_screen() {
+                    vikram_runtime::config::CompanionMode::Off
+                } else {
+                    crate::settings::state().next()
+                };
+                let (ok, text) = crate::settings::set_companion(handle, target);
+                app.push_notice(
+                    if ok {
+                        NoticeLevel::Info
+                    } else {
+                        NoticeLevel::Warn
+                    },
+                    text,
+                );
+                continue;
+            }
             // A new turn is the operator talking over the answer. Stop the speaker first so the
             // microphone is free by the time the next reply is ready to be read.
             if matches!(command, UiCommand::Submit { .. }) {
@@ -1259,6 +1279,9 @@ fn execute(handle: &RuntimeHandle, app: &mut App, command: UiCommand) {
                 report(app, err);
             }
         }
+        // Never reaches here: the event loop intercepts it, because showing or stopping the
+        // companion is a process the host owns.
+        UiCommand::ToggleCompanion => {}
         UiCommand::RefreshMetrics => {
             app.sync_snapshot(handle.snapshot());
         }

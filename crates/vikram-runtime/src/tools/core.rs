@@ -297,7 +297,10 @@ fn gate_for(name: &str) -> Option<ToolGate> {
         | "computer.look"
         | "computer.clipboard_read"
         | "system.status"
-        | "system.threats" => gate(ActionKind::Read, false, false),
+        | "system.threats"
+        | "verify.status"
+        | "kanban.list"
+        | "kanban.show" => gate(ActionKind::Read, false, false),
 
         // The plan is how a read-only posture says what it intends to do, so it stays everywhere.
         "update_plan" => gate(ActionKind::Read, false, false),
@@ -327,7 +330,10 @@ fn gate_for(name: &str) -> Option<ToolGate> {
         | "codeindex"
         | "task"
         | "computer.screenshot"
-        | "computer.clipboard_write" => gate(ActionKind::Write, false, false),
+        | "computer.clipboard_write"
+        | "kanban.create"
+        | "kanban.claim"
+        | "kanban.update" => gate(ActionKind::Write, false, false),
 
         // Runs something: a command, a build, a browser page, a virtual keyboard.
         "shell.run"
@@ -514,6 +520,7 @@ impl ToolRegistry {
         registry.register(Box::new(BuildRun));
         registry.register(Box::new(TestRun));
         registry.register(Box::new(VerifyRun));
+        registry.register(Box::new(VerifyStatus));
         registry.register(Box::new(TestRunTool));
         registry.register(Box::new(BuildCheck));
         registry.register(Box::new(MemorySave));
@@ -581,6 +588,11 @@ impl ToolRegistry {
         registry.register(Box::new(LspDiagnostics));
         registry.register(Box::new(CodeIndexTool));
         registry.register(Box::new(CodeSearch));
+        registry.register(Box::new(KanbanCreate));
+        registry.register(Box::new(KanbanList));
+        registry.register(Box::new(KanbanClaim));
+        registry.register(Box::new(KanbanUpdate));
+        registry.register(Box::new(KanbanShow));
         registry.register(Box::new(PluginExecute));
         registry.register(Box::new(PluginList));
         registry.register(Box::new(PluginInstall));
@@ -719,10 +731,28 @@ fn ceil_boundary(text: &str, target: usize) -> usize {
 }
 
 pub(crate) fn arg_str(args: &Value, key: &str) -> Result<String, VikramError> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| VikramError::ProviderRejected(format!("missing string argument `{key}`")))
+    match args.get(key) {
+        Some(Value::String(text)) => Ok(text.clone()),
+        Some(other) => Err(VikramError::ToolInput(format!(
+            "argument `{key}` must be a string, not {}",
+            json_kind(other)
+        ))),
+        None => Err(VikramError::ToolInput(format!(
+            "missing required argument `{key}` (expected a string)"
+        ))),
+    }
+}
+
+/// What a value is, in words, for an error that says what arrived instead of what was wanted.
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
 }
 
 pub(crate) fn canonical_resource(root: &Path, raw: &str) -> Result<(PathBuf, String), VikramError> {
@@ -940,13 +970,13 @@ mod gate_tests {
         assert_eq!(
             counts,
             vec![
-                ("ask", 118),
-                ("edit-ok", 118),
-                ("allow-list", 118),
-                ("smart", 118),
-                ("unattended", 107),
-                ("yolo", 118),
-                ("plan", 55),
+                ("ask", 124),
+                ("edit-ok", 124),
+                ("allow-list", 124),
+                ("smart", 124),
+                ("unattended", 113),
+                ("yolo", 124),
+                ("plan", 58),
             ]
         );
     }
@@ -961,7 +991,7 @@ mod gate_tests {
         assert!(unknown.is_empty(), "unclassified tools: {unknown:?}");
         assert_eq!(
             names.len(),
-            118,
+            124,
             "the builtin tool surface changed; classify the new tool in `gate_for` and update this \
              number only when the change is deliberate"
         );
@@ -971,5 +1001,32 @@ mod gate_tests {
                 "`{name}` has no gate; add it to `gate_for` so a mode cannot silently hide it"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod argument_tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_argument_is_a_tool_error_not_a_provider_rejection() {
+        let err = arg_str(&json!({"content": "x"}), "path").expect_err("`path` is absent");
+        assert!(
+            matches!(err, VikramError::ToolInput(_)),
+            "a malformed call is the model's mistake, not the endpoint's: {err:?}"
+        );
+        assert!(err.to_string().contains("`path`"), "{err}");
+        assert!(
+            !err.to_string().contains("provider"),
+            "this must never blame the provider: {err}"
+        );
+    }
+
+    #[test]
+    fn a_non_string_argument_says_it_is_the_wrong_type_rather_than_missing() {
+        let err = arg_str(&json!({"path": 3}), "path").expect_err("3 is not a string");
+        assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
+        assert!(err.to_string().contains("`path`"), "{err}");
+        assert!(err.to_string().contains("number"), "{err}");
     }
 }

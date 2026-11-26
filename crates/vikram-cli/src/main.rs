@@ -12,6 +12,7 @@ mod doctor;
 mod evolution;
 mod gateway;
 mod gateway_config;
+mod kanban;
 mod link;
 mod memory_cmd;
 mod module_sdk;
@@ -224,6 +225,11 @@ enum Command {
     Workers {
         #[command(subcommand)]
         action: WorkersAction,
+    },
+    /// Manage the durable kanban board sessions and bots claim work from.
+    Kanban {
+        #[command(subcommand)]
+        action: KanbanAction,
     },
     /// Run and supervise the background daemon.
     Daemon {
@@ -459,6 +465,60 @@ enum WorkersAction {
     Show {
         /// Worker id, as `vikram workers list` prints it.
         id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum KanbanAction {
+    /// Every card on the board, highest priority first.
+    List {
+        /// Only cards in this state (`todo`, `ready`, `running`, `review`, `done`, `failed`).
+        #[arg(long)]
+        status: Option<String>,
+        /// Only cards assigned to or claimed by this name.
+        #[arg(long)]
+        assignee: Option<String>,
+    },
+    /// Put a card on the board as `ready` work.
+    New {
+        title: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Higher claims the card sooner; 0 is normal.
+        #[arg(long, default_value_t = 0)]
+        priority: i64,
+        /// The bot or worker meant to take it; only that identity can claim it.
+        #[arg(long)]
+        assignee: Option<String>,
+    },
+    /// One card in full: status, assignee, notes and last error.
+    Show {
+        /// Card id, as `vikram kanban list` prints it.
+        id: String,
+    },
+    /// Claim a `ready` card — the same atomic claim `kanban.claim` runs in a session.
+    Claim {
+        /// Card id.
+        id: String,
+        /// The identity the card is claimed as.
+        #[arg(long = "as", default_value = "cli")]
+        name: String,
+    },
+    /// Mark a `running` or `review` card done.
+    Done {
+        /// Card id.
+        id: String,
+        /// A note appended to the card's worker notes.
+        #[arg(long)]
+        notes: Option<String>,
+    },
+    /// Mark a `running` or `review` card failed.
+    Fail {
+        /// Card id.
+        id: String,
+        /// Why it failed; stored as the card's last error.
+        #[arg(long)]
+        error: Option<String>,
     },
 }
 
@@ -1083,6 +1143,7 @@ fn main() -> std::process::ExitCode {
         Command::Evolution { action } => exit(evolution::run(action)),
         Command::Memory { action } => exit(memory_cmd::run(action, &database_path())),
         Command::Workers { action } => exit(workers::run(action, &database_path())),
+        Command::Kanban { action } => exit(kanban::run(action, &database_path())),
         Command::Tickets { action } => tickets(action),
         Command::Daemon { action } => daemon(action.unwrap_or(DaemonAction::Status)),
         Command::Heartbeat { action } => heartbeat(action.unwrap_or(HeartbeatAction::Status)),
@@ -3510,6 +3571,48 @@ mod tests {
     fn open_test_store(home: &Path) -> Store {
         std::fs::create_dir_all(home).unwrap();
         Store::open(&home.join("vikram.db")).unwrap()
+    }
+
+    #[test]
+    fn kanban_verbs_parse() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from(["vikram", "kanban", "list", "--status", "ready"]).unwrap();
+        match cli.command {
+            Some(Command::Kanban {
+                action: KanbanAction::List { status, assignee },
+            }) => {
+                assert_eq!(status.as_deref(), Some("ready"));
+                assert_eq!(assignee, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let cli = Cli::try_parse_from([
+            "vikram",
+            "kanban",
+            "new",
+            "audit the board",
+            "--priority",
+            "3",
+            "--assignee",
+            "bot-a",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Kanban {
+                action:
+                    KanbanAction::New {
+                        title,
+                        priority,
+                        assignee,
+                        ..
+                    },
+            }) => {
+                assert_eq!(title, "audit the board");
+                assert_eq!(priority, 3);
+                assert_eq!(assignee.as_deref(), Some("bot-a"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 
     #[test]

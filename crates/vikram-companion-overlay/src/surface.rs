@@ -41,6 +41,7 @@ use vikram_link::wire::WireEvent;
 use crate::buffer;
 use crate::drag::{self, Clicks, Drag};
 use crate::hypr::{Availability, CursorTracker, Hyprland};
+use crate::instance;
 use crate::layout::{self, Config, Point, Rect, SideMemory};
 use crate::mode::Mode;
 use crate::pin;
@@ -197,6 +198,12 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
     let pool = SlotPool::new(stride * panel_size.1 as usize * BUFFER_RING, &shm)
         .map_err(|error| OverlayError::Shm(format!("cannot create the buffer pool: {error}")))?;
 
+    // One sphere: claiming the record stops an overlay another launch path left running, and the
+    // guard releases it however this run ends — return, `?`, or a panic. See [`crate::instance`].
+    let instance = instance::claim();
+    if let Some(pid) = instance.replaced {
+        eprintln!("vikram-companion-overlay: replaced instance {pid}");
+    }
     let surface = compositor.create_surface(&qh);
     let layer =
         layer_shell.create_layer_surface(&qh, surface, Layer::Overlay, Some(NAMESPACE), None);

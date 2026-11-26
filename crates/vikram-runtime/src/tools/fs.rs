@@ -84,16 +84,118 @@ fn changed_lines(old: &str, new: &str, limit: usize) -> String {
     out
 }
 
+/// Lines `fs.read` returns when the caller does not page. A whole-file dump of a large source file
+/// costs the whole context for every call, and the rest is one `offset` away.
+const READ_DEFAULT_LINES: usize = 2000;
+
+/// Width the line number is right-aligned to before the `|` separator, so the column is stable and
+/// `file:line` citations paste back into the file.
+const READ_NUMBER_WIDTH: usize = 5;
+
+/// Room kept free for the trailing range announcement, so the announcement itself can never push a
+/// read of a file that fits the byte cap over it.
+const READ_NOTE_BYTES: usize = 128;
+
+/// Optional integer argument. Absent means the tool's default; a present non-integer is an error
+/// rather than a silently ignored page request.
+fn arg_count(args: &Value, key: &str) -> Result<Option<usize>, VikramError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let count = value.as_u64().ok_or_else(|| {
+                VikramError::ProviderRejected(format!("`{key}` must be a non-negative integer"))
+            })?;
+            Ok(Some(usize::try_from(count).unwrap_or(usize::MAX)))
+        }
+    }
+}
+
+/// One output line: a right-aligned 1-based number, `|`, then the line's text.
+fn numbered_line(number: usize, text: &str) -> String {
+    format!("{number:>width$}| {text}", width = READ_NUMBER_WIDTH)
+}
+
+/// The longest prefix of `text` that fits `max` bytes and does not split a character.
+fn clip_bytes(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut cut = max;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    &text[..cut]
+}
+
+/// The window one `fs.read` call returns: lines numbered from `offset` (1-based), at most `limit` of
+/// them, bounded by [`MAX_TOOL_OUTPUT`] so no single line can flood the context. A cut window says
+/// which lines it holds and which offset continues it — the caller never has to guess where it is.
+fn read_window(content: &str, offset: usize, limit: usize) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    let total = lines.len();
+    let first = offset.max(1);
+    if total == 0 {
+        return "… the file is empty".to_owned();
+    }
+    if first > total {
+        return format!("… no lines: offset {first} is past the last line of {total}");
+    }
+    let last = first.saturating_add(limit.max(1) - 1).min(total);
+    let budget = MAX_TOOL_OUTPUT.saturating_sub(READ_NOTE_BYTES);
+    let mut out = String::new();
+    let mut shown_through = first.saturating_sub(1);
+    for number in first..=last {
+        let text = lines[number - 1];
+        let rendered = numbered_line(number, text);
+        if out.len() + rendered.len() + 1 > budget {
+            if out.is_empty() {
+                let room = budget.saturating_sub(numbered_line(number, "").len() + 1);
+                out.push_str(&numbered_line(number, clip_bytes(text, room)));
+                out.push_str(&format!(
+                    "\n… [line {number} clipped at the {MAX_TOOL_OUTPUT}-byte read cap]"
+                ));
+                shown_through = number;
+            }
+            break;
+        }
+        out.push_str(&rendered);
+        out.push('\n');
+        shown_through = number;
+    }
+    if shown_through < total {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "… showing lines {first}-{shown_through} of {total}; call read with offset={}",
+            shown_through + 1
+        ));
+    }
+    out
+}
+
 pub(crate) struct ReadFile;
 
 impl Tool for ReadFile {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "fs.read".into(),
-            description: "Read a text file from the workspace.".into(),
+            description: format!(
+                "Read a text file from the workspace, one numbered line per line. Default: the first {READ_DEFAULT_LINES} lines; page with offset (1-based start line) and limit (line count)."
+            ),
             schema: json!({
                 "type": "object",
-                "properties": {"path": {"type": "string"}},
+                "properties": {
+                    "path": {"type": "string"},
+                    "offset": {
+                        "type": "integer",
+                        "description": "1-based line to start from (default 1)"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": format!("maximum lines to return (default {READ_DEFAULT_LINES})")
+                    }
+                },
                 "required": ["path"]
             }),
         }
@@ -112,10 +214,12 @@ impl Tool for ReadFile {
 
     fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         let raw = arg_str(args, "path")?;
+        let offset = arg_count(args, "offset")?.unwrap_or(1);
+        let limit = arg_count(args, "limit")?.unwrap_or(READ_DEFAULT_LINES);
         let (path, _) = canonical_resource(&ctx.workspace_root, &raw)?;
         match std::fs::read_to_string(&path) {
             Ok(text) => Ok(ToolOutput {
-                content: truncated(text),
+                content: read_window(&text, offset, limit),
                 ok: true,
             }),
             Err(e) => Ok(ToolOutput {
@@ -297,13 +401,109 @@ impl Tool for WriteFile {
     }
 }
 
+/// A line's byte span inside a file: `[start, end)` excludes the newline and any CR before it.
+fn line_spans(content: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start = 0;
+    for raw in content.split_inclusive('\n') {
+        let body = raw.strip_suffix('\n').unwrap_or(raw);
+        let body = body.strip_suffix('\r').unwrap_or(body);
+        spans.push((start, start + body.len()));
+        start += raw.len();
+    }
+    spans
+}
+
+/// Outcome of retrying a failed exact match line by line.
+enum WhitespaceMatch {
+    /// The one place it matches, as a byte span plus its 1-based line.
+    Unique {
+        start: usize,
+        end: usize,
+        line: usize,
+    },
+    /// Every 1-based line where it matches.
+    Ambiguous(Vec<usize>),
+    Absent,
+}
+
+/// Retry a failed exact match ignoring leading/trailing whitespace and CRLF. Whole lines are
+/// compared: an indentation difference is a match, a different expression on the same line is not.
+fn whitespace_match(content: &str, old: &str) -> WhitespaceMatch {
+    let spans = line_spans(content);
+    let wanted: Vec<&str> = old.lines().map(str::trim).collect();
+    if wanted.is_empty() || wanted.len() > spans.len() {
+        return WhitespaceMatch::Absent;
+    }
+    let mut hits: Vec<usize> = Vec::new();
+    for start in 0..=spans.len() - wanted.len() {
+        let same = spans[start..start + wanted.len()]
+            .iter()
+            .zip(&wanted)
+            .all(|((from, to), want)| content[*from..*to].trim() == *want);
+        if same {
+            hits.push(start);
+        }
+    }
+    match hits.as_slice() {
+        [] => WhitespaceMatch::Absent,
+        [only] => WhitespaceMatch::Unique {
+            start: spans[*only].0,
+            end: spans[only + wanted.len() - 1].1,
+            line: only + 1,
+        },
+        many => WhitespaceMatch::Ambiguous(many.iter().map(|start| start + 1).collect()),
+    }
+}
+
+/// The alphanumeric tokens of a line, so two lines can be compared by what they say rather than by
+/// how they are spaced.
+fn tokens(line: &str) -> Vec<&str> {
+    line.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+/// The line sharing the most tokens with `old`'s first line, as a last resort when nothing matched:
+/// a bare "not found" leaves the caller re-reading the whole file to find out where it was wrong.
+fn closest_line<'a>(content: &'a str, old: &str) -> Option<(usize, &'a str)> {
+    let wanted = tokens(old.lines().next().unwrap_or_default());
+    if wanted.is_empty() {
+        return None;
+    }
+    content
+        .lines()
+        .enumerate()
+        .map(|(index, line)| {
+            let have = tokens(line);
+            let score = wanted.iter().filter(|token| have.contains(token)).count();
+            (score, index, line)
+        })
+        .filter(|(score, _, _)| *score > 0)
+        .max_by_key(|(score, index, _)| (*score, std::cmp::Reverse(*index)))
+        .map(|(_, index, line)| (index + 1, line))
+}
+
+/// Why an edit found nothing, with the nearest region to re-read when one can be named.
+fn not_found(content: &str, raw: &str, old: &str) -> String {
+    let mut message = String::from("old_string not found in file");
+    match closest_line(content, old) {
+        Some((line, text)) => message.push_str(&format!(
+            "; closest region is line {line}: `{}` — read it with fs.read path={raw} offset={line}",
+            clip_bytes(text.trim(), 120)
+        )),
+        None => message.push_str("; no line in the file resembles its first line"),
+    }
+    message
+}
+
 pub(crate) struct EditFile;
 
 impl Tool for EditFile {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "fs.edit".into(),
-            description: "Edit a file by replacing an exact string.".into(),
+            description: "Edit a file by replacing an exact string; an exact match that is not found is retried ignoring leading/trailing whitespace and CRLF.".into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -360,19 +560,46 @@ impl Tool for EditFile {
             }
         };
         let count = content.matches(&old_string).count();
-        if count == 0 {
-            return Ok(ToolOutput {
-                content: "old_string not found in file".into(),
-                ok: false,
-            });
-        }
-        if count > 1 {
-            return Ok(ToolOutput {
-                content: format!("old_string appears {count} times, must be unique"),
-                ok: false,
-            });
-        }
-        let new_content = content.replace(&old_string, &new_string);
+        let mut note = String::new();
+        let new_content = match count {
+            1 => content.replacen(&old_string, &new_string, 1),
+            count if count > 1 => {
+                return Ok(ToolOutput {
+                    content: format!("old_string appears {count} times, must be unique"),
+                    ok: false,
+                });
+            }
+            _ => match whitespace_match(&content, &old_string) {
+                WhitespaceMatch::Unique { start, end, line } => {
+                    let mut replaced =
+                        String::with_capacity(content.len().saturating_add(new_string.len()));
+                    replaced.push_str(&content[..start]);
+                    replaced.push_str(&new_string);
+                    replaced.push_str(&content[end..]);
+                    note = format!(" (whitespace-tolerant match at line {line})");
+                    replaced
+                }
+                WhitespaceMatch::Ambiguous(lines) => {
+                    let lines = lines
+                        .iter()
+                        .map(usize::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Ok(ToolOutput {
+                        content: format!(
+                            "old_string is ambiguous: it matches several places after ignoring whitespace, at lines {lines}; include more surrounding text to make it unique"
+                        ),
+                        ok: false,
+                    });
+                }
+                WhitespaceMatch::Absent => {
+                    return Ok(ToolOutput {
+                        content: not_found(&content, &raw, &old_string),
+                        ok: false,
+                    });
+                }
+            },
+        };
         // The requested state already holds. Reporting "edited ... bytes" here would claim a change
         // that did not happen, and an empty diff would read as one.
         if new_content == content {
@@ -403,7 +630,7 @@ impl Tool for EditFile {
                 checkpoint(ctx, &path, "modify", Some(content.as_bytes()));
                 Ok(ToolOutput {
                     content: truncated(format!(
-                        "edited {raw}: {} -> {} lines\n{}",
+                        "edited {raw}: {} -> {} lines{note}\n{}",
                         old_string.lines().count(),
                         new_string.lines().count(),
                         changed_lines(&old_string, &new_string, RESULT_CHANGED_LINES)
@@ -708,6 +935,166 @@ mod tests {
         assert!(
             out.content.contains("- beta") && out.content.contains("+ BETA"),
             "the changed line is shown, not just byte counts: {}",
+            out.content
+        );
+    }
+
+    #[test]
+    fn read_numbers_every_line_from_one() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f.txt"), "alpha\nbeta\n").unwrap();
+        let ctx = workspace_ctx(dir.path());
+        let out = ReadFile.run(&json!({"path": "f.txt"}), &ctx).unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert_eq!(
+            out.content, "    1| alpha\n    2| beta\n",
+            "each line carries its 1-based number so the model can cite file:line"
+        );
+    }
+
+    #[test]
+    fn read_slices_by_offset_and_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let body: String = (1..=10).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(dir.path().join("f.txt"), &body).unwrap();
+        let ctx = workspace_ctx(dir.path());
+        let out = ReadFile
+            .run(&json!({"path": "f.txt", "offset": 3, "limit": 2}), &ctx)
+            .unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert!(
+            out.content.starts_with("    3| line 3\n    4| line 4\n"),
+            "the window starts at the 1-based offset: {}",
+            out.content
+        );
+        assert!(
+            !out.content.contains("line 2") && !out.content.contains("line 5"),
+            "only the requested lines are returned: {}",
+            out.content
+        );
+        assert!(
+            out.content.contains("showing lines 3-4 of 10"),
+            "the range is announced: {}",
+            out.content
+        );
+    }
+
+    #[test]
+    fn read_stops_at_the_default_window_and_says_how_to_continue() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f.txt"), "l\n".repeat(2500)).unwrap();
+        let ctx = workspace_ctx(dir.path());
+        let out = ReadFile.run(&json!({"path": "f.txt"}), &ctx).unwrap();
+        assert!(out.ok, "{}", out.content);
+        let lines: Vec<&str> = out.content.lines().collect();
+        assert_eq!(lines.len(), 2001, "2000 lines plus one announcement line");
+        assert!(
+            lines[1999].starts_with(" 2000| "),
+            "the last returned line is 2000: {}",
+            lines[1999]
+        );
+        assert!(
+            lines[2000].contains("showing lines 1-2000 of 2500")
+                && lines[2000].contains("offset=2001"),
+            "the cut says what was returned and how to continue: {}",
+            lines[2000]
+        );
+    }
+
+    #[test]
+    fn read_clips_a_single_line_that_exceeds_the_byte_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("one.txt"), "x".repeat(50_000)).unwrap();
+        let ctx = workspace_ctx(dir.path());
+        let out = ReadFile.run(&json!({"path": "one.txt"}), &ctx).unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert!(
+            out.content.len() <= 20_200,
+            "one giant line cannot push the result past the 20k cap: {} bytes",
+            out.content.len()
+        );
+        assert!(
+            out.content.contains("clipped"),
+            "the clip is announced: {}",
+            out.content
+        );
+    }
+
+    #[test]
+    fn edit_tolerates_indentation_and_crlf_when_the_exact_text_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.txt");
+        std::fs::write(&path, "fn main() {\r\n    let x = 1;\r\n}\r\n").unwrap();
+        let ctx = workspace_ctx(dir.path());
+        let out = EditFile
+            .run(
+                &json!({
+                    "path": "f.txt",
+                    "old_string": "\t\tlet x = 1;",
+                    "new_string": "    let x = 2;"
+                }),
+                &ctx,
+            )
+            .unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert!(
+            out.content.contains("whitespace-tolerant match at line 2"),
+            "a whitespace-tolerant match says so and names the line: {}",
+            out.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "fn main() {\r\n    let x = 2;\r\n}\r\n",
+            "the rest of the file, including its CRLF endings, is untouched"
+        );
+    }
+
+    #[test]
+    fn edit_that_matches_several_places_after_whitespace_lists_the_line_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.txt");
+        std::fs::write(&path, "\tfoo();\nintact\n    foo();\n").unwrap();
+        let ctx = workspace_ctx(dir.path());
+        let out = EditFile
+            .run(
+                &json!({"path": "f.txt", "old_string": "\t\tfoo();", "new_string": "bar();"}),
+                &ctx,
+            )
+            .unwrap();
+        assert!(!out.ok, "{}", out.content);
+        assert!(
+            out.content.contains("lines 1, 3"),
+            "an ambiguous whitespace match names every candidate line: {}",
+            out.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "\tfoo();\nintact\n    foo();\n",
+            "an ambiguous edit writes nothing"
+        );
+    }
+
+    #[test]
+    fn a_failed_edit_names_the_closest_line_to_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut body: String = (1..=50).map(|n| format!("line {n}\n")).collect();
+        body.push_str("fn main() {\n    run();\n}\n");
+        std::fs::write(dir.path().join("f.txt"), &body).unwrap();
+        let ctx = workspace_ctx(dir.path());
+        let out = EditFile
+            .run(
+                &json!({
+                    "path": "f.txt",
+                    "old_string": "fn main() {\n    println!(\"hi\");\n}",
+                    "new_string": "fn main() {}"
+                }),
+                &ctx,
+            )
+            .unwrap();
+        assert!(!out.ok, "{}", out.content);
+        assert!(
+            out.content.contains("line 51") && out.content.contains("offset=51"),
+            "the failure points at the region to re-read, not just 'not found': {}",
             out.content
         );
     }

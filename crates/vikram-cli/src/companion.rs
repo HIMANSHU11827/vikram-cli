@@ -146,6 +146,12 @@ pub struct CompanionArgs {
     /// Run the terminal interface beside the overlay: one runtime, one event bus, both surfaces.
     #[arg(long)]
     pub with_tui: bool,
+    /// Show the companion, or take the one on screen away, and exit.
+    ///
+    /// For a keyboard shortcut: on means "draw it and leave it", off means "stop it", whoever
+    /// started the sphere. The placement is remembered like the settings row's.
+    #[arg(long)]
+    pub toggle: bool,
 }
 
 /// Where the live feed comes from, decided before anything is started.
@@ -260,6 +266,11 @@ const ONE_RUNTIME: &str =
 
 /// Run the companion until the surface closes or `--exit-after-secs` elapses.
 pub fn run(config: Config, args: CompanionArgs) -> Result<(), String> {
+    // The switch comes before placement: a shortcut has no mode of its own, and the sphere it is
+    // turning off may be in either one.
+    if args.toggle {
+        return toggle();
+    }
     // Checked before anything is started: a typo in `--mode`, or a promised topology that cannot
     // be honoured, must not leave a runtime or a window behind.
     let mode = placement(Some(&args.mode))?;
@@ -289,6 +300,80 @@ pub fn run(config: Config, args: CompanionArgs) -> Result<(), String> {
         }
         standalone(config, args, mode)
     }
+}
+
+/// What `--toggle` says when it takes a sphere away, and when it draws one.
+const TOGGLE_OFF: &str = "companion: off";
+
+/// The on/off switch behind a keyboard shortcut.
+///
+/// Off means off: anything on screen is stopped, whoever started it — the overlay records itself on
+/// disk, so a sphere from a previous terminal or from `vikram companion` is reachable too. On draws
+/// the docked sphere detached from this shell, with no feed of its own: it idles honestly rather
+/// than animating a runtime it cannot see. Started from the terminal (`/settings`, `Ctrl+J`), the
+/// sphere is fed by that runtime's bus, which is the version that reacts to turns.
+#[cfg(target_os = "linux")]
+fn toggle() -> Result<(), String> {
+    let mut config = Config::load().map_err(|error| error.to_string())?;
+    if crate::settings::on_screen() {
+        crate::settings::deactivate();
+        crate::settings::apply_setting(
+            &mut config,
+            "companion",
+            vikram_runtime::config::CompanionMode::Off.as_str(),
+        )?;
+        // The file follows the process: a failed write does not bring the sphere back.
+        let _ = config.save();
+        println!("{TOGGLE_OFF}");
+        return Ok(());
+    }
+    let program = crate::settings::companion_binary()?;
+    let mut command = std::process::Command::new(&program);
+    command
+        .arg("--mode")
+        .arg(vikram_runtime::config::CompanionMode::Docked.as_str())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // Its own process group: the sphere must outlive the shell or the keybind that asked for it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("cannot start {}: {error}", program.display()))?;
+    // A binary that exists but cannot open a window exits within milliseconds; saying "on" about a
+    // sphere that never appeared is the one thing this switch must not do.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    while std::time::Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Err(format!(
+                    "{} exited at once ({status}), so nothing was started",
+                    program.display()
+                ));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+            Err(_) => break,
+        }
+    }
+    let pid = child.id();
+    // The handle is dropped, not waited on: the sphere is meant to outlive this command.
+    crate::settings::apply_setting(
+        &mut config,
+        "companion",
+        vikram_runtime::config::CompanionMode::Docked.as_str(),
+    )?;
+    let _ = config.save();
+    println!("companion: docked — overlay pid {pid} (idle: no feed from this shell)");
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn toggle() -> Result<(), String> {
+    Err("this host is not Linux, so there is no companion to toggle".to_owned())
 }
 
 /// `vikram companion` with no `--with-tui`: the runtime on a tokio runtime of its own, the overlay on

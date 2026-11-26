@@ -296,7 +296,7 @@ mod tests {
         let args = json!({"backend": "ssh", "command": "id"});
         let error = TerminalExec.permission(&args).unwrap_err();
         assert!(
-            matches!(error, VikramError::ProviderRejected(ref message) if message.contains("host")),
+            matches!(error, VikramError::ToolInput(ref message) if message.contains("host")),
             "{error:?}"
         );
         let out = run(args);
@@ -309,7 +309,7 @@ mod tests {
         let args = json!({"backend": "docker", "command": "id"});
         let error = TerminalExec.permission(&args).unwrap_err();
         assert!(
-            matches!(error, VikramError::ProviderRejected(ref message) if message.contains("image")),
+            matches!(error, VikramError::ToolInput(ref message) if message.contains("image")),
             "{error:?}"
         );
         let out = run(args);

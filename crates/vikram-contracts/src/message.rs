@@ -267,4 +267,33 @@ mod tests {
         assert_eq!(msg.images().count(), 0);
         assert_eq!(msg.blocks.len(), 1);
     }
+
+    #[test]
+    fn a_failed_tool_result_keeps_its_ok_flag_through_serde() {
+        let failed = Message::tool_result(ToolCallId::generate(), "no such file", false);
+        let encoded = serde_json::to_value(&failed).expect("serializes");
+        assert_eq!(
+            encoded["blocks"][0]["ok"],
+            serde_json::json!(false),
+            "a journal or request that loses `ok` cannot tell a failure from output"
+        );
+
+        let decoded: Message = serde_json::from_value(encoded).expect("round trips");
+        match decoded.blocks.first() {
+            Some(Block::ToolResult { ok, .. }) => assert!(!ok),
+            other => panic!("expected one tool result, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_successful_tool_result_keeps_its_ok_flag_through_serde() {
+        let ok = Message::tool_result(ToolCallId::generate(), "file body", true);
+        let decoded: Message =
+            serde_json::from_value(serde_json::to_value(&ok).expect("serializes"))
+                .expect("round trips");
+        match decoded.blocks.first() {
+            Some(Block::ToolResult { ok, .. }) => assert!(ok),
+            other => panic!("expected one tool result, got {other:?}"),
+        }
+    }
 }

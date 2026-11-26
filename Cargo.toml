@@ -83,6 +83,8 @@ clap = { version = "4.6", features = ["derive", "env"] }
 unicode-width = "0.2"
 insta = { version = "1.49", features = ["yaml"] }
 tempfile = "3"
+ignore = "0.4"
+regex = "1"
 
 [profile.release]
 lto = "thin"

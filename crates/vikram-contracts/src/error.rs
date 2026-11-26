@@ -44,6 +44,11 @@ pub enum VikramError {
     #[error("tool `{0}` is not registered")]
     UnknownTool(String),
 
+    /// The call itself was malformed — a missing or wrongly typed argument. It is the model's
+    /// mistake, not the endpoint's, so it must never render as a provider rejection.
+    #[error("invalid tool arguments: {0}")]
+    ToolInput(String),
+
     #[error("step budget exhausted after {0} steps")]
     BudgetExhausted(u32),
 }

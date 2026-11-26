@@ -258,13 +258,18 @@ async fn stream_turn(
 
     // A pipe has no human at it. `ask` in a headless run would block forever, and answering it by
     // approving everything would be the runtime granting permission to itself, so a headless run
-    // takes the refusing posture unless the operator chose another one with `--mode`. The
-    // interactive prompt has the same constraint: its answers are not wired to approvals.
+    // takes the refusing posture unless the operator chose another one with `--mode`. Commands
+    // whose effect stays inside the workspace still run; only prompts, denylisted commands and
+    // network writes are refused. The interactive prompt has the same constraint: its answers are
+    // not wired to approvals.
     if handle.mode() == PermissionMode::Ask {
         handle
             .set_mode(session, PermissionMode::Unattended)
             .map_err(|err| err.to_string())?;
-        eprintln!("[vikram] headless: running unattended; anything needing approval is refused");
+        eprintln!(
+            "[vikram] headless: running unattended; workspace commands run, prompts and network \
+             writes are refused"
+        );
     }
 
     loop {

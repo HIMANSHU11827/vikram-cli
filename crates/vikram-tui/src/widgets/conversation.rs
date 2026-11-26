@@ -1,18 +1,23 @@
 //! The conversation transcript.
 //!
-//! Rendering is a pure function of [`App`] and [`SessionView`]: nothing here mutates state, emits a
-//! command, or invents information. In particular there is no clock anywhere — a transcript line
-//! says who spoke and what was said, never when.
+//! Rendering is a pure function of [`App`] and [`SessionView`]: it never mutates the view, emits a
+//! command, or invents information. The one thing it writes is [`ConversationCache`], which holds
+//! bodies it has already rendered — derived state, never a fact — so a redraw of an unchanged
+//! transcript parses nothing. In particular there is no wall clock anywhere: a transcript line says
+//! who spoke and what was said, never when. The throttle reads a monotonic instant only to decide
+//! whether its last parse of the streaming buffer is still fresh enough to draw.
 
 // Each renderer receives the same small set of layout inputs; threading them through a struct
 // would add indirection to every call without making the call sites clearer.
 #![allow(clippy::too_many_arguments)]
 
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::Instant;
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::Style;
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -31,8 +36,165 @@ const TOOL_LINE_CAP: usize = 12;
 const SEPARATOR_CAP: usize = 72;
 /// Argument summaries are compacted to one short line.
 const ARGUMENT_CAP: usize = 80;
-/// A folded thinking block previews at most this much of one line.
-const THOUGHT_PREVIEW_CAP: usize = 64;
+
+/// How long the streaming buffer may keep the last parse on screen while more text arrives. The
+/// tick is 120ms, and runtime deltas can arrive several times between ticks; anything faster than
+/// this is the same frame redrawn, so parsing it again buys nothing the next tick will not show.
+pub(crate) const STREAM_REPARSE_INTERVAL_MS: u64 = 60;
+
+/// Bodies kept before the oldest is dropped. A long session is read, not stored: the cache exists
+/// so a redraw is cheap, not so history is kept out of the transcript.
+const MARKDOWN_CACHE_CAP: usize = 512;
+
+/// The rendered Markdown behind what the transcript shows, kept across frames.
+///
+/// The transcript is redrawn on every runtime event and on the 120ms tick, and rendering it used to
+/// re-parse every visible body each time: O(buffer) work per frame, all of it producing the same
+/// lines it produced the frame before. A body is now parsed once and reused until its text, width,
+/// theme or tint changes — which, for every message but the one being streamed, is never.
+///
+/// The cache is keyed by what a body depends on, not by where it sits, so appending a message does
+/// not invalidate the ones above it.
+#[derive(Debug, Default)]
+pub(crate) struct ConversationCache {
+    inner: RefCell<CacheInner>,
+}
+
+#[derive(Debug, Default)]
+struct CacheInner {
+    bodies: HashMap<MarkdownKey, Vec<Line<'static>>>,
+    /// Insertion order, so the oldest body is the one dropped when the cache is full.
+    order: VecDeque<MarkdownKey>,
+    /// The one body that may still be changing. It has its own slot so throttle state cannot leak
+    /// into a committed message, and so partial parses never occupy the body map.
+    stream: Option<StreamSlot>,
+    parses: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct MarkdownKey {
+    /// A cheap hash of the body's text, which stands in for the message's identity: a body moved
+    /// to another index is still the same body and must still hit.
+    fingerprint: u64,
+    len: usize,
+    width: usize,
+    ascii: bool,
+    accent: Color,
+    background: Color,
+    /// The base style a message is tinted with. Speech is untinted; a request, a system note and a
+    /// tool payload are not, and the same words must not be served one for the other.
+    tint: Option<Style>,
+}
+
+#[derive(Debug)]
+struct StreamSlot {
+    key: MarkdownKey,
+    lines: Vec<Line<'static>>,
+    parsed_at: Instant,
+}
+
+impl ConversationCache {
+    fn key(text: &str, width: usize, theme: &Theme, tint: Option<Style>) -> MarkdownKey {
+        MarkdownKey {
+            fingerprint: fingerprint(text),
+            len: text.len(),
+            width,
+            ascii: theme.ascii,
+            accent: theme.accent,
+            background: theme.bg,
+            tint,
+        }
+    }
+
+    /// The rendered body for `text`, parsed once and reused while the same text, width and theme
+    /// come back. This is the fix for a redraw re-parsing history it has already rendered.
+    pub(crate) fn markdown(
+        &self,
+        text: &str,
+        width: usize,
+        theme: &Theme,
+        tint: Option<Style>,
+    ) -> Vec<Line<'static>> {
+        let key = Self::key(text, width, theme, tint);
+        if let Some(hit) = self.inner.borrow().bodies.get(&key) {
+            return hit.clone();
+        }
+        let lines = match tint {
+            Some(tint) => markdown::markdown_lines_styled(text, width, theme, tint),
+            None => markdown::markdown_lines(text, width, theme),
+        };
+        let mut inner = self.inner.borrow_mut();
+        inner.parses += 1;
+        while inner.bodies.len() >= MARKDOWN_CACHE_CAP {
+            let Some(old) = inner.order.pop_front() else {
+                break;
+            };
+            inner.bodies.remove(&old);
+        }
+        inner.order.push_back(key);
+        inner.bodies.insert(key, lines.clone());
+        lines
+    }
+
+    /// The body of the buffer that is still arriving. Text that changed inside the interval draws
+    /// the previous parse: the operator loses at most one tick, and a burst of deltas costs one
+    /// parse instead of one per delta. Text that did not change always hits.
+    pub(crate) fn streaming(
+        &self,
+        text: &str,
+        width: usize,
+        theme: &Theme,
+        now: Instant,
+    ) -> Vec<Line<'static>> {
+        let key = Self::key(text, width, theme, None);
+        let previous = {
+            let inner = self.inner.borrow();
+            inner.stream.as_ref().map(|slot| {
+                let due = now.saturating_duration_since(slot.parsed_at).as_millis()
+                    >= u128::from(STREAM_REPARSE_INTERVAL_MS);
+                (slot.key == key, due, slot.lines.clone())
+            })
+        };
+        if let Some((hit, due, lines)) = previous
+            && (hit || !due)
+        {
+            return lines;
+        }
+        let lines = markdown::markdown_lines(text, width, theme);
+        let mut inner = self.inner.borrow_mut();
+        inner.parses += 1;
+        inner.stream = Some(StreamSlot {
+            key,
+            lines: lines.clone(),
+            parsed_at: now,
+        });
+        lines
+    }
+
+    /// The turn stopped streaming. The next body is parsed whatever the clock says, so the final
+    /// words are never the ones the throttle held back.
+    pub(crate) fn end_stream(&self) {
+        self.inner.borrow_mut().stream = None;
+    }
+
+    /// How many bodies were actually parsed. A redraw that parses nothing is the whole point, and
+    /// this is how a test proves it without a terminal.
+    #[allow(dead_code)]
+    pub(crate) fn parse_count(&self) -> usize {
+        self.inner.borrow().parses
+    }
+}
+
+/// FNV-1a over the text: a fast fingerprint of a body, so the same words are found again without
+/// holding a second copy of every message in the view.
+fn fingerprint(text: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
 
 /// A folding header: where it was drawn, how wide its label is, which block it folds, and whether
 /// that block is a tool call or a thinking block. Both live in the same key space but fold
@@ -189,6 +351,12 @@ fn conversation_lines_with_hits(
     let width = width.max(4);
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut marks: Vec<Mark> = Vec::new();
+    let cache = &app.conversation_cache;
+    // A turn that is not streaming has no body that can still change. Clearing the throttle now
+    // means the next turn's first frame is parsed at once instead of inheriting a stale slot.
+    if session.streaming.is_none() {
+        cache.end_stream();
+    }
     let index = ToolIndex::scan(&session.messages, &session.activity);
     // A call with no result yet may be waiting on a permission answer; the row says so rather
     // than reading as a call that is still running.
@@ -249,6 +417,7 @@ fn conversation_lines_with_hits(
                 &mut marks,
                 width,
                 theme,
+                cache,
             ),
             Role::Assistant => push_assistant(
                 &mut lines,
@@ -260,6 +429,7 @@ fn conversation_lines_with_hits(
                 &mut marks,
                 width,
                 theme,
+                cache,
             ),
             Role::System => push_system(
                 &mut lines,
@@ -269,8 +439,9 @@ fn conversation_lines_with_hits(
                 &mut marks,
                 width,
                 theme,
+                cache,
             ),
-            Role::Tool => push_tool(&mut lines, message, &index, width, theme),
+            Role::Tool => push_tool(&mut lines, message, &index, width, theme, cache),
         }
 
         if turn_start == Some(message_index) {
@@ -283,6 +454,7 @@ fn conversation_lines_with_hits(
                 answer: None,
                 inline_answer: false,
                 inline_tail: None,
+                cache,
             };
             drew_turn = push_turn(
                 &mut lines,
@@ -314,6 +486,7 @@ fn conversation_lines_with_hits(
                 theme,
                 *position,
                 session.selected_activity,
+                cache,
             );
         }
     }
@@ -349,17 +522,18 @@ fn conversation_lines_with_hits(
                 &mut lines,
                 thought,
                 session.thought_expanded(STREAMING_THOUGHT),
-                true,
                 STREAMING_THOUGHT,
                 &mut marks,
                 width,
                 theme,
+                cache,
             );
         }
         if let Some(stream) = &session.streaming {
             // Words the model is saying right now, drawn under the header that already names the
-            // speaker, so the operator sees VIKRAM talking the moment it starts talking.
-            push_speech(&mut lines, &stream.text, width, theme, false, false);
+            // speaker, so the operator sees VIKRAM talking the moment it starts talking. The body
+            // is the only one on screen that may still change, so it is the only one throttled.
+            push_streaming_speech(&mut lines, &stream.text, width, theme, cache);
         }
         // No status line down here: the header at the top of the turn already carries the state and
         // the clock, and a second "Working" at the foot of the screen reads as a second turn.
@@ -377,7 +551,15 @@ fn conversation_lines_with_hits(
         } else {
             "queued".to_owned()
         };
-        push_waiting(&mut lines, queue_marker, badge, waiting, width, theme);
+        push_waiting(
+            &mut lines,
+            queue_marker,
+            badge,
+            waiting,
+            width,
+            theme,
+            cache,
+        );
     }
     // A steer is held the same way, for a shorter and less visible wait: it is injected at the next
     // safe point, which can be several tool calls away, and until then it is written down nowhere.
@@ -389,11 +571,12 @@ fn conversation_lines_with_hits(
             steering,
             width,
             theme,
+            cache,
         );
     }
 
     if let Some(pending) = &app.pending_question {
-        push_question_prompt(&mut lines, pending, width, theme);
+        push_question_prompt(&mut lines, pending, width, theme, cache);
     }
 
     (lines, marks)
@@ -409,6 +592,7 @@ fn push_waiting(
     text: &str,
     width: usize,
     theme: &Theme,
+    cache: &ConversationCache,
 ) {
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
@@ -421,6 +605,7 @@ fn push_waiting(
         width,
         theme,
         Some(Style::default().fg(theme.dim)),
+        cache,
     );
 }
 
@@ -431,10 +616,11 @@ fn push_question_prompt(
     pending: &PendingQuestion,
     width: usize,
     theme: &Theme,
+    cache: &ConversationCache,
 ) {
     lines.push(Line::from(""));
     lines.push(Line::styled("VIKRAM asks", theme.title()));
-    lines.extend(markdown::markdown_lines(&pending.question, width, theme));
+    lines.extend(cache.markdown(&pending.question, width, theme, None));
     if !pending.choices.is_empty() {
         let separator = format!(" {} ", theme.bullet());
         let choices = pending.choices.join(separator.as_str());
@@ -460,6 +646,7 @@ fn push_user(
     marks: &mut Vec<Mark>,
     width: usize,
     theme: &Theme,
+    cache: &ConversationCache,
 ) {
     let base = Style::default().fg(theme.user);
     lines.push(Line::from(""));
@@ -474,17 +661,17 @@ fn push_user(
         match block {
             Block::Text { text, .. } => {
                 first_body.get_or_insert(lines.len());
-                push_message_body(lines, text, width, theme, Some(base));
+                push_message_body(lines, text, width, theme, Some(base), cache);
             }
             Block::Reasoning { text, .. } => push_reasoning(
                 lines,
                 text,
                 session.thought_expanded(key),
-                false,
                 key,
                 marks,
                 width,
                 theme,
+                cache,
             ),
             Block::ToolCall { call } => push_tool_call(lines, call, width, theme),
             Block::ToolResult { content, ok, .. } => {
@@ -493,7 +680,7 @@ fn push_user(
                 } else {
                     Style::default().fg(theme.error)
                 };
-                push_message_body(lines, content, width, theme, Some(style));
+                push_message_body(lines, content, width, theme, Some(style), cache);
             }
             Block::Image { source, .. } => lines.push(image::line(source, theme)),
         }
@@ -558,6 +745,7 @@ fn push_assistant(
     marks: &mut Vec<Mark>,
     width: usize,
     theme: &Theme,
+    cache: &ConversationCache,
 ) {
     let answer = message
         .blocks
@@ -591,7 +779,7 @@ fn push_assistant(
         })
         .and_then(|(_, block_index)| message.blocks.get(block_index))
         .and_then(|block| match block {
-            Block::Text { text, .. } => lead_line(text, width, theme, &clock),
+            Block::Text { text, .. } => lead_line(text, width, theme, &clock, cache),
             _ => None,
         });
     let (lead, tail) = match lead {
@@ -606,6 +794,7 @@ fn push_assistant(
         answer,
         inline_answer: lead.is_some(),
         inline_tail: tail,
+        cache,
     };
     let has_lead = lead.is_some();
     let folded = push_turn_header(
@@ -627,8 +816,8 @@ fn push_assistant(
             && let Some(Block::Text { text, .. }) = message.blocks.get(block_index)
         {
             match &ctx.inline_tail {
-                Some(rest) => push_speech_after(lines, text, rest.clone(), width, theme),
-                None => push_speech(lines, text, width, theme, false, has_lead),
+                Some(rest) => push_speech_after(lines, text, rest.clone(), width, theme, cache),
+                None => push_speech(lines, text, width, theme, false, has_lead, cache),
             }
         }
         lines.push(separator_line(width, theme));
@@ -646,6 +835,8 @@ struct TurnCtx<'a> {
     waiting: &'a HashSet<&'a str>,
     width: usize,
     theme: &'a Theme,
+    /// Rendered bodies, shared by every row of the turn so each is parsed once per frame at most.
+    cache: &'a ConversationCache,
     /// The block that is the turn's answer, which is the last thing it said. Everything the turn
     /// said before that was progress, and progress is labelled with the speaker's name.
     answer: Option<(usize, usize)>,
@@ -682,20 +873,20 @@ fn push_blocks(
                 // the name there reads as a second agent joining. Speech between two tool rows
                 // still needs it: without a name it looks like part of the tool's own output.
                 if inline && let Some(rest) = &ctx.inline_tail {
-                    push_speech_after(lines, text, rest.clone(), width, theme);
+                    push_speech_after(lines, text, rest.clone(), width, theme, ctx.cache);
                 } else {
-                    push_speech(lines, text, width, theme, !answer, inline);
+                    push_speech(lines, text, width, theme, !answer, inline, ctx.cache);
                 }
             }
             Block::Reasoning { text, .. } => push_reasoning(
                 lines,
                 text,
                 ctx.session.thought_expanded(key),
-                false,
                 key,
                 marks,
                 width,
                 theme,
+                ctx.cache,
             ),
             Block::ToolCall { call } => push_tool_row(
                 lines,
@@ -707,6 +898,7 @@ fn push_blocks(
                 marks,
                 width,
                 theme,
+                ctx.cache,
             ),
             Block::ToolResult {
                 call, content, ok, ..
@@ -720,6 +912,7 @@ fn push_blocks(
                         width,
                         theme,
                         indent::nested(indent::TURN),
+                        ctx.cache,
                     );
                 }
             }
@@ -815,7 +1008,7 @@ fn push_turn(
                 .and_then(|message| message.blocks.get(block_index))
         })
         .and_then(|block| match block {
-            Block::Text { text, .. } => lead_line(text, ctx.width, ctx.theme, &clock),
+            Block::Text { text, .. } => lead_line(text, ctx.width, ctx.theme, &clock, ctx.cache),
             _ => None,
         });
     let (lead, tail) = match lead {
@@ -827,6 +1020,7 @@ fn push_turn(
         waiting: ctx.waiting,
         width: ctx.width,
         theme: ctx.theme,
+        cache: ctx.cache,
         answer,
         inline_answer: lead.is_some(),
         inline_tail: tail,
@@ -869,9 +1063,11 @@ fn push_turn(
             let _ = (message_index, block_index);
             match &ctx.inline_tail {
                 Some(rest) => {
-                    push_speech_after(lines, text, rest.clone(), ctx.width, ctx.theme);
+                    push_speech_after(lines, text, rest.clone(), ctx.width, ctx.theme, ctx.cache);
                 }
-                None => push_speech(lines, text, ctx.width, ctx.theme, false, has_lead),
+                None => push_speech(
+                    lines, text, ctx.width, ctx.theme, false, has_lead, ctx.cache,
+                ),
             }
         }
         lines.push(separator_line(ctx.width, ctx.theme));
@@ -913,6 +1109,7 @@ fn push_turn(
                             ctx.theme,
                             position,
                             ctx.session.selected_activity,
+                            ctx.cache,
                         );
                         drawn.insert(position);
                         continue;
@@ -924,6 +1121,7 @@ fn push_turn(
                         ctx.width,
                         ctx.theme,
                         indent::nested(indent::TURN),
+                        ctx.cache,
                     );
                 }
             }
@@ -935,6 +1133,7 @@ fn push_turn(
                 marks,
                 ctx.width,
                 ctx.theme,
+                ctx.cache,
             ),
             // A request cannot follow the last request: it would have been the turn's start.
             Role::User => {}
@@ -967,6 +1166,7 @@ fn push_turn(
             ctx.theme,
             *position,
             ctx.session.selected_activity,
+            ctx.cache,
         );
     }
     // A live turn that has said nothing yet keeps its header and nothing else. The clock there is
@@ -1087,13 +1287,15 @@ fn push_speech(
     theme: &Theme,
     speaker: bool,
     skip_first: bool,
+    cache: &ConversationCache,
 ) {
     if text.trim().is_empty() {
         return;
     }
     let inner = width.saturating_sub(indent::row(indent::TURN)).max(1);
     let prefix = indent::row_prefix(indent::TURN);
-    for (index, line) in markdown::markdown_lines(text, inner, theme)
+    for (index, line) in cache
+        .markdown(text, inner, theme, None)
         .into_iter()
         .enumerate()
     {
@@ -1105,6 +1307,28 @@ fn push_speech(
         } else {
             lines.push(indent_line(line, &prefix));
         }
+    }
+}
+
+/// What the model is saying while it is still saying it.
+///
+/// This is the one body in the transcript that changes between frames. It is rendered through the
+/// throttle in [`ConversationCache::streaming`], so a burst of deltas inside one interval draws the
+/// previous parse and the next tick catches up. Every committed message around it is a cache hit.
+fn push_streaming_speech(
+    lines: &mut Vec<Line<'static>>,
+    text: &str,
+    width: usize,
+    theme: &Theme,
+    cache: &ConversationCache,
+) {
+    if text.trim().is_empty() {
+        return;
+    }
+    let inner = width.saturating_sub(indent::row(indent::TURN)).max(1);
+    let prefix = indent::row_prefix(indent::TURN);
+    for line in cache.streaming(text, inner, theme, Instant::now()) {
+        lines.push(indent_line(line, &prefix));
     }
 }
 
@@ -1144,9 +1368,11 @@ fn lead_line(
     width: usize,
     theme: &Theme,
     clock: &str,
+    cache: &ConversationCache,
 ) -> Option<(Line<'static>, Option<Line<'static>>)> {
     let inner = width.saturating_sub(indent::row(indent::TURN)).max(1);
-    let first = markdown::markdown_lines(text, inner, theme)
+    let first = cache
+        .markdown(text, inner, theme, None)
         .into_iter()
         .next()?;
     let room = fit_room(theme, clock, width);
@@ -1176,13 +1402,14 @@ fn push_speech_after(
     beyond: Line<'static>,
     width: usize,
     theme: &Theme,
+    cache: &ConversationCache,
 ) {
     if text.trim().is_empty() {
         return;
     }
     let inner = width.saturating_sub(indent::row(indent::TURN)).max(1);
     let prefix = indent::row_prefix(indent::TURN);
-    let mut rendered = markdown::markdown_lines(text, inner, theme).into_iter();
+    let mut rendered = cache.markdown(text, inner, theme, None).into_iter();
     rendered.next();
     let rest: Vec<Line<'static>> = rendered.collect();
     let mut cells = cells_of(beyond);
@@ -1334,6 +1561,7 @@ fn push_system(
     marks: &mut Vec<Mark>,
     width: usize,
     theme: &Theme,
+    cache: &ConversationCache,
 ) {
     lines.push(Line::from(""));
     lines.push(Line::styled(dim_label(theme, "system"), theme.muted()));
@@ -1341,10 +1569,10 @@ fn push_system(
         let key = (message_index, block_index);
         match block {
             Block::Text { text, .. } => {
-                push_message_body(lines, text, width, theme, Some(theme.muted()))
+                push_message_body(lines, text, width, theme, Some(theme.muted()), cache)
             }
             Block::Reasoning { text, .. } => {
-                push_reasoning(lines, text, false, false, key, marks, width, theme)
+                push_reasoning(lines, text, false, key, marks, width, theme, cache)
             }
             Block::ToolCall { call } => push_tool_row(
                 lines,
@@ -1356,6 +1584,7 @@ fn push_system(
                 marks,
                 width,
                 theme,
+                cache,
             ),
             Block::ToolResult {
                 call, content, ok, ..
@@ -1368,6 +1597,7 @@ fn push_system(
                         width,
                         theme,
                         indent::nested(indent::TURN),
+                        cache,
                     );
                 }
             }
@@ -1384,6 +1614,7 @@ fn push_tool(
     index: &ToolIndex,
     width: usize,
     theme: &Theme,
+    cache: &ConversationCache,
 ) {
     for block in &message.blocks {
         match block {
@@ -1400,11 +1631,12 @@ fn push_tool(
                     width,
                     theme,
                     indent::nested(indent::TURN),
+                    cache,
                 );
             }
             Block::Text { text, .. } | Block::Reasoning { text, .. } => {
                 if !text.trim().is_empty() {
-                    push_message_body(lines, text, width, theme, Some(theme.muted()));
+                    push_message_body(lines, text, width, theme, Some(theme.muted()), cache);
                 }
             }
             Block::Image { source, .. } => lines.push(image::line(source, theme)),
@@ -1448,6 +1680,7 @@ fn push_tool_row(
     marks: &mut Vec<Mark>,
     width: usize,
     theme: &Theme,
+    cache: &ConversationCache,
 ) {
     let (glyph, style) = match outcome {
         Some((_, true)) => (theme.check().to_owned(), Style::default().fg(theme.tool)),
@@ -1511,6 +1744,7 @@ fn push_tool_row(
             width,
             theme,
             indent::nested(indent::TURN),
+            cache,
         );
     }
 }
@@ -1527,6 +1761,7 @@ fn push_activity_tool_row(
     marks: &mut Vec<Mark>,
     width: usize,
     theme: &Theme,
+    cache: &ConversationCache,
 ) {
     let (glyph, style) = match activity.ok {
         Some(true) => (theme.check().to_owned(), Style::default().fg(theme.tool)),
@@ -1589,6 +1824,7 @@ fn push_activity_tool_row(
             width,
             theme,
             indent::nested(indent::TURN),
+            cache,
         );
     }
 }
@@ -1706,6 +1942,7 @@ fn push_tool_payload(
     width: usize,
     theme: &Theme,
     column: usize,
+    cache: &ConversationCache,
 ) {
     let inner = width.saturating_sub(column).max(1);
     let style = if ok {
@@ -1713,7 +1950,7 @@ fn push_tool_payload(
     } else {
         Style::default().fg(theme.error)
     };
-    let body = markdown::markdown_lines_styled(content, inner, theme, style);
+    let body = cache.markdown(content, inner, theme, Some(style));
     let total = body.len();
     let prefix = indent::spaces(column);
     for line in body.into_iter().take(TOOL_LINE_CAP) {
@@ -1731,74 +1968,44 @@ fn push_tool_payload(
     }
 }
 
-/// A thinking block, folded to the one line it should have taken in the first place.
+/// A thinking block, folded to the one row it should have taken in the first place.
 ///
 /// Reasoning is the longest and least actionable text in a transcript, so it does not get to push
-/// the answer off the screen. Folded, the line names the block, previews one line of it and says
-/// what opens it; `Ctrl+T` renders the whole block. Nothing is discarded — the text stays on the
-/// message either way. `live` previews the newest line of a stream rather than its opening, so a
-/// folded thought still reads as moving.
+/// the answer off the screen. Folded, the row is a count — `▸ reasoning (24 lines)` — and nothing
+/// else; the body is one keystroke (`Ctrl+T`) or one click away. Nothing is discarded: the text
+/// stays on the message either way.
 fn push_reasoning(
     lines: &mut Vec<Line<'static>>,
     text: &str,
     expanded: bool,
-    live: bool,
     key: ThoughtKey,
     marks: &mut Vec<Mark>,
     width: usize,
     theme: &Theme,
+    cache: &ConversationCache,
 ) {
-    let label = Style::default().fg(theme.accent_dim);
     if text.trim().is_empty() {
         return;
     }
-    let heading = if expanded { "Thoughts" } else { "Thought" };
-    // The receipt a tool row carries, so the two read as one column: `→` while the thought is
-    // still being written, `✓` once it is done. A thought block records no success flag of its
-    // own, so `✕` stays on the tool rows that do.
-    let (glyph, glyph_style) = if live {
-        (if theme.ascii { "->" } else { "→" }, theme.secondary())
-    } else {
-        (theme.check(), Style::default().fg(theme.tool))
-    };
-    let head = format!("{glyph} {heading}");
-    // Only the label folds the block, so a drag that starts on the text after it is still a copy.
-    marks.push((
-        lines.len(),
-        (indent::row(indent::TURN) + head.width()) as u16,
-        key,
-        false,
-    ));
-    let mut spans = vec![
+    let count = text.lines().filter(|line| !line.trim().is_empty()).count();
+    let noun = if count == 1 { "line" } else { "lines" };
+    let arrow = ellipsis_pointing(theme, expanded);
+    let label = format!("{arrow} reasoning ({count} {noun})");
+    // The whole row opens the block: a count is a door, and a door drawn narrower than the row it
+    // sits on is a lie about where it can be pressed.
+    let row_width = (indent::row(indent::TURN) + label.width()).min(width);
+    marks.push((lines.len(), row_width as u16, key, false));
+    lines.push(Line::from(vec![
         Span::raw(indent::row_prefix(indent::TURN)),
-        Span::styled(format!("{glyph} "), glyph_style),
-        Span::styled(heading.to_string(), label),
-    ];
+        Span::styled(label, Style::default().fg(theme.accent_dim)),
+    ]));
     if expanded {
-        spans.push(Span::styled(
-            format!("   {}", ellipsis_pointing(theme, true)),
-            theme.muted(),
-        ));
-        lines.push(Line::from(spans));
-        let column = indent::body(indent::TURN, glyph);
-        let text = markdown::markdown_lines(text, width.saturating_sub(column).max(1), theme);
-        for line in text {
-            lines.push(indent_line(line, &indent::spaces(column)));
+        let column = indent::body(indent::TURN, arrow);
+        let prefix = indent::spaces(column);
+        for line in cache.markdown(text, width.saturating_sub(column).max(1), theme, None) {
+            lines.push(indent_line(line, &prefix));
         }
-        return;
     }
-    let mut row = text.lines().map(str::trim).filter(|line| !line.is_empty());
-    let preview = if live {
-        row.next_back().unwrap_or_default()
-    } else {
-        row.next().unwrap_or_default()
-    };
-    // What was thought, and the way to open the rest of it. Counting the lines was a third thing
-    // on a one-line row and pushed the fold away from the preview it belongs to.
-    let mut detail = truncate(preview, THOUGHT_PREVIEW_CAP, ellipsis(theme));
-    detail.push_str(&format!("   {}", ellipsis_pointing(theme, false)));
-    spans.push(Span::styled(format!("  {detail}"), theme.muted()));
-    lines.push(Line::from(spans));
 }
 
 fn push_tool_call(
@@ -1842,6 +2049,7 @@ fn push_activity(
     theme: &Theme,
     position: usize,
     selected_activity: Option<usize>,
+    cache: &ConversationCache,
 ) {
     // A tool that already has a call block in the transcript is drawn there, as one row. Its
     // activity line is the same event a second time, so it is dropped rather than repeated.
@@ -1894,6 +2102,7 @@ fn push_activity(
                     marks,
                     width,
                     theme,
+                    cache,
                 );
                 return;
             }
@@ -2063,15 +2272,12 @@ fn push_message_body(
     width: usize,
     theme: &Theme,
     style: Option<Style>,
+    cache: &ConversationCache,
 ) {
     let column = indent::row(indent::TURN);
     let prefix = indent::spaces(column);
     let inner = width.saturating_sub(column).max(1);
-    let body = match style {
-        Some(style) => markdown::markdown_lines_styled(text, inner, theme, style),
-        None => markdown::markdown_lines(text, inner, theme),
-    };
-    for line in body {
+    for line in cache.markdown(text, inner, theme, style) {
         lines.push(indent_line(line, &prefix));
     }
 }
@@ -3190,23 +3396,22 @@ mod tests {
 
         assert!(all.contains('▶'), "no way to open it: {all}");
         assert!(
-            !all.contains("lines"),
-            "the fold is a chevron, not a line count: {all}"
+            all.contains(&format!(
+                "{} reasoning (24 lines)",
+                ellipsis_pointing(&theme, false)
+            )),
+            "a folded block says exactly how much it hides: {all}"
         );
         assert!(
-            all.contains("thought line 1"),
-            "the preview should show what it is thinking about: {all}"
-        );
-        assert!(
-            !all.contains("thought line 7"),
-            "a folded block must not print its body: {all}"
+            !all.contains("thought line 1") && !all.contains("thought line 7"),
+            "a folded block must not print any of its body: {all}"
         );
         assert_eq!(
             all.lines()
-                .filter(|line| line.contains("thought line"))
+                .filter(|line| line.contains("reasoning"))
                 .count(),
             1,
-            "folding is one line per block, not one per thought: {all}"
+            "folding is one row per block, not one per thought: {all}"
         );
         assert!(all.contains("the answer"), "the answer must survive: {all}");
     }
@@ -3228,7 +3433,7 @@ mod tests {
     }
 
     #[test]
-    fn a_folded_live_thought_shows_the_newest_line_rather_than_the_whole_stream() {
+    fn a_folded_live_thought_counts_what_it_has_without_printing_it() {
         let app = App::new(false);
         let mut session = sample_session();
         session.streaming_thought = Some(
@@ -3238,14 +3443,18 @@ mod tests {
         let all = transcript(&shown(&app, &mut session, 76, &theme)).join("\n");
 
         assert!(
-            all.contains("weighing the third option here"),
-            "a folded thought still has to move: {all}"
+            all.contains(&format!(
+                "{} reasoning (3 lines)",
+                ellipsis_pointing(&theme, false)
+            )),
+            "a live block counts what has arrived so far: {all}"
         );
         assert!(
-            !all.contains("oldest line") && !all.contains("second thought line"),
-            "the whole buffer leaked through the fold: {all}"
+            !all.contains("oldest line")
+                && !all.contains("second thought line")
+                && !all.contains("weighing the third option here"),
+            "the whole stream leaked through the fold: {all}"
         );
-        assert!(all.contains('▶'), "no way to open it: {all}");
     }
 
     #[test]
@@ -3277,14 +3486,17 @@ mod tests {
         let all = transcript(&shown(&app, &mut session, 76, &theme)).join("\n");
 
         assert!(
+            all.contains("reasoning (1 line)"),
+            "one line is singular: {all}"
+        );
+        assert!(
             !all.contains("1 lines"),
             "singular counted as plural: {all}"
         );
-        assert!(all.contains("thought line 1"), "{all}");
     }
 
     #[test]
-    fn a_thought_row_carries_the_same_receipt_a_tool_row_does() {
+    fn a_thought_row_says_how_much_it_hides_whether_it_is_live_or_settled() {
         let app = App::new(false);
         let theme = Theme::new(false);
 
@@ -3292,16 +3504,22 @@ mod tests {
         thinking.streaming_thought = Some("weighing the options".into());
         let live = transcript(&shown(&app, &mut thinking, 76, &theme)).join("\n");
         assert!(
-            live.contains("→ Thought"),
-            "a thought still being written has no running mark: {live}"
+            live.contains(&format!(
+                "{} reasoning (1 line)",
+                ellipsis_pointing(&theme, false)
+            )),
+            "a thought still being written is a counted row too: {live}"
         );
 
         let mut settled = sample_session();
         settled.messages.push(thinking_then_answer(1));
         let done = transcript(&shown(&app, &mut settled, 76, &theme)).join("\n");
         assert!(
-            done.contains("✓ Thought"),
-            "a finished thought has no tick: {done}"
+            done.contains(&format!(
+                "{} reasoning (1 line)",
+                ellipsis_pointing(&theme, false)
+            )),
+            "a finished thought keeps the same shape: {done}"
         );
         assert!(
             !done.contains('💭') && !done.contains('💬'),
@@ -3620,7 +3838,7 @@ mod tests {
         assert!(
             folded
                 .iter()
-                .any(|row| row.contains("Thought") && row.contains('▶')),
+                .any(|row| row.contains("reasoning") && row.contains('▶')),
             "the thought row starts folded: {folded:#?}"
         );
         assert!(
@@ -4072,22 +4290,179 @@ mod tests {
         // Both turns start folded, so the first thing a click does is open one of them.
         let quiet = transcript(&conversation_lines(&app, &session, 80, &theme)).join("\n");
         assert!(
-            !quiet.contains("first thought") && !quiet.contains("second thought"),
+            !quiet.contains("reasoning"),
             "a finished turn starts folded: {quiet}"
         );
         session.toggle_thought(headers[0]);
         let all = transcript(&conversation_lines(&app, &session, 80, &theme)).join("\n");
         assert!(
-            all.contains("first thought"),
+            all.contains("reasoning"),
             "the opened turn shows its work: {all}"
         );
-        assert!(
-            !all.contains("second thought"),
+        assert_eq!(
+            all.matches("reasoning").count(),
+            1,
             "the turn nobody touched stays folded: {all}"
         );
         assert!(
             all.contains("first answer") && all.contains("second answer"),
             "a fold hides the work, never the answer: {all}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // the markdown cache
+    //
+    // A transcript is redrawn on every runtime event and on a 120ms tick. Re-parsing the whole
+    // visible history each time was O(buffer) work per frame, and it is what made a long turn feel
+    // frozen. These tests pin the two halves of the fix: a redraw that changed nothing parses
+    // nothing, and a redraw that changed only the tail parses only the tail.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn a_second_render_of_an_unchanged_transcript_reuses_every_parsed_body() {
+        let app = App::new(false);
+        let theme = Theme::new(false);
+        let mut session = sample_session();
+        session.messages.push(Message::user("what is a monad"));
+        session.messages.push(Message::text(
+            Role::Assistant,
+            "A **monad** is a way to chain work.\n\n- one\n- two",
+            Trust::Host,
+        ));
+
+        let first = conversation_lines(&app, &session, 76, &theme);
+        let parsed = app.conversation_cache.parse_count();
+        assert!(parsed > 0, "the first render has to parse something");
+
+        let second = conversation_lines(&app, &session, 76, &theme);
+
+        assert_eq!(
+            app.conversation_cache.parse_count(),
+            parsed,
+            "a redraw of an unchanged transcript must not re-parse a single body"
+        );
+        assert_eq!(
+            transcript(&first),
+            transcript(&second),
+            "the cached rows are the rows the first render drew"
+        );
+    }
+
+    #[test]
+    fn a_render_after_the_tail_changed_parses_only_the_new_message() {
+        let app = App::new(false);
+        let theme = Theme::new(false);
+        let mut session = sample_session();
+        session.messages.push(Message::user("first question"));
+
+        conversation_lines(&app, &session, 76, &theme);
+        let parsed = app.conversation_cache.parse_count();
+
+        session.messages.push(Message::user("second question"));
+        let rows = transcript(&conversation_lines(&app, &session, 76, &theme));
+
+        assert_eq!(
+            app.conversation_cache.parse_count(),
+            parsed + 1,
+            "only the message that changed is parsed again, not the whole transcript"
+        );
+        assert!(rows.iter().any(|row| row.contains("first question")));
+        assert!(rows.iter().any(|row| row.contains("second question")));
+    }
+
+    #[test]
+    fn the_streaming_buffer_is_reparsed_at_most_once_per_interval_and_forced_once_it_ends() {
+        let app = App::new(false);
+        let theme = Theme::new(false);
+        let cache = &app.conversation_cache;
+        let start = std::time::Instant::now();
+
+        let first = cache.streaming("one", 40, &theme, start);
+        assert_eq!(transcript(&first), vec!["one".to_owned()]);
+        let parsed = cache.parse_count();
+
+        let early = cache.streaming(
+            "one two",
+            40,
+            &theme,
+            start + std::time::Duration::from_millis(10),
+        );
+        assert_eq!(
+            cache.parse_count(),
+            parsed,
+            "a delta inside the interval draws the last parse instead of starting another"
+        );
+        assert_eq!(
+            transcript(&early),
+            vec!["one".to_owned()],
+            "the operator sees the previous frame for one tick; the tick catches up"
+        );
+
+        cache.end_stream();
+        let flushed = cache.streaming(
+            "one two",
+            40,
+            &theme,
+            start + std::time::Duration::from_millis(10),
+        );
+        assert_eq!(
+            cache.parse_count(),
+            parsed + 1,
+            "the end of a stream forces the final text through the parser"
+        );
+        assert_eq!(
+            transcript(&flushed),
+            vec!["one two".to_owned()],
+            "the final state is never dropped"
+        );
+    }
+
+    #[test]
+    fn reasoning_collapses_to_one_counted_row_and_opens_from_it() {
+        let app = App::new(false);
+        let mut session = sample_session();
+        session.messages.push(Message::user("why"));
+        session.messages.push(thinking_then_answer(24));
+        let theme = Theme::new(false);
+        open_turns(&mut session);
+
+        let folded = transcript(&conversation_lines(&app, &session, 80, &theme));
+        let summary = folded
+            .iter()
+            .find(|row| row.contains("reasoning"))
+            .unwrap_or_else(|| panic!("the reasoning row is drawn: {folded:#?}"));
+        assert!(
+            summary.contains(&format!(
+                "{} reasoning (24 lines)",
+                ellipsis_pointing(&theme, false)
+            )),
+            "a folded thought is one row that says how much it hides: {folded:#?}"
+        );
+        assert_eq!(
+            folded
+                .iter()
+                .filter(|row| row.contains("reasoning"))
+                .count(),
+            1,
+            "folding is one row per block: {folded:#?}"
+        );
+        assert!(
+            !folded.iter().any(|row| row.contains("thought line 2")),
+            "a folded block prints none of its body: {folded:#?}"
+        );
+
+        session.toggle_thought((1, 0));
+        let opened = transcript(&conversation_lines(&app, &session, 80, &theme));
+        assert!(
+            opened.iter().any(|row| row.contains("thought line 24")),
+            "the key opens the whole block: {opened:#?}"
+        );
+        assert!(
+            opened
+                .iter()
+                .any(|row| row.contains(&format!("{} reasoning", ellipsis_pointing(&theme, true)))),
+            "the opened row says it can be folded again: {opened:#?}"
         );
     }
 

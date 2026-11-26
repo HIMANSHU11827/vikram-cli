@@ -101,7 +101,12 @@ impl VerificationPlan {
 #[derive(Clone, Debug)]
 pub struct StepResult {
     pub name: String,
+    /// The exact command a stack's plan ran, so the ledger says what was proven rather than only
+    /// that something was.
+    pub command: String,
     pub ok: bool,
+    /// The shell's exit code, or `None` when the command never started.
+    pub exit_code: Option<i32>,
     pub output: String,
     pub duration_ms: u64,
     pub timed_out: bool,
@@ -493,7 +498,9 @@ fn run_step(workspace_root: &Path, step: &PlanStep, sandbox: &Sandbox) -> StepRe
             // A spawn or wait failure is not a timeout; report what happened.
             return StepResult {
                 name: step.name.clone(),
+                command: step.command.clone(),
                 ok: false,
+                exit_code: None,
                 output: e,
                 duration_ms: started.elapsed().as_millis() as u64,
                 timed_out: false,
@@ -510,7 +517,9 @@ fn run_step(workspace_root: &Path, step: &PlanStep, sandbox: &Sandbox) -> StepRe
     }
     StepResult {
         name: step.name.clone(),
+        command: step.command.clone(),
         ok: output.status.success(),
+        exit_code: output.status.code(),
         output: text,
         duration_ms: started.elapsed().as_millis() as u64,
         timed_out,
