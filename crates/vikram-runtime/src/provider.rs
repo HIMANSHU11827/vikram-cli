@@ -10,13 +10,164 @@ use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use vikram_contracts::{Message, ToolCall, VikramError};
+use vikram_contracts::{Block, Message, ToolCall, VikramError};
+
+use crate::config::ThinkingEffort;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ToolSpec {
     pub name: String,
     pub description: String,
     pub schema: Value,
+}
+
+/// How much reasoning a model is asked to do. [`Self::disabled`] asks for nothing and sends no
+/// field at all, so a model that is not told to think behaves exactly as it did before this
+/// existed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThinkingConfig {
+    budget_tokens: u32,
+    effort: Option<ThinkingEffort>,
+}
+
+impl ThinkingConfig {
+    /// What a bare `"thinking": true` means: the documented floor plus room to use it, and small
+    /// enough to sit under the 4096-token `max_tokens` a request defaults to.
+    pub const DEFAULT_BUDGET_TOKENS: u32 = 2_048;
+    /// Anthropic rejects a `budget_tokens` under this.
+    pub const MIN_BUDGET_TOKENS: u32 = 1_024;
+
+    pub fn disabled() -> Self {
+        Self {
+            budget_tokens: 0,
+            effort: None,
+        }
+    }
+
+    /// Asking for reasoning, with the budget the providers that measure it in tokens get.
+    pub fn for_budget(tokens: u32) -> Self {
+        Self {
+            budget_tokens: tokens.max(1),
+            effort: None,
+        }
+    }
+
+    /// The level to ask for, for a provider whose models take a level instead of a budget. A
+    /// disabled setting stays disabled: a level alone is not a request to think.
+    pub fn with_effort(mut self, effort: ThinkingEffort) -> Self {
+        if self.is_enabled() {
+            self.effort = Some(effort);
+        }
+        self
+    }
+
+    /// From the operator's file. `thinking` is the switch; a file written when it was the only
+    /// field names no budget and gets the default, which is what "enabled" has always meant.
+    pub fn from_config(config: &crate::config::Config) -> Self {
+        if !config.thinking {
+            return Self::disabled();
+        }
+        Self {
+            budget_tokens: config
+                .thinking_budget_tokens
+                .unwrap_or(Self::DEFAULT_BUDGET_TOKENS)
+                .max(1),
+            effort: config.thinking_effort,
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.budget_tokens > 0
+    }
+
+    pub fn budget_tokens(&self) -> u32 {
+        self.budget_tokens
+    }
+
+    pub fn effort(&self) -> Option<ThinkingEffort> {
+        self.effort
+    }
+}
+
+/// How a model family accepts a request to think. Anthropic changed the shape: `enabled` with a
+/// token budget is what earlier families take, 4.6 and later take `adaptive` with an effort level,
+/// and 4.7 and later answer a budget body with a 400. A family absent from the table is asked for
+/// nothing — the table is the only place this is decided, so no caller guesses from a name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThinkingSupport {
+    /// `{"type": "enabled", "budget_tokens": n}`.
+    Budget,
+    /// `{"type": "adaptive"}`, with an effort level when one was chosen.
+    Adaptive,
+    /// Nothing is sent.
+    None,
+}
+
+/// Longest family first: an adaptive family is spelled like the broader budget family it grew
+/// out of (`claude-sonnet-4-6` before `claude-sonnet-4`), so it must be tested first.
+const ANTHROPIC_THINKING_FAMILIES: &[(&str, ThinkingSupport)] = &[
+    ("claude-opus-5", ThinkingSupport::Adaptive),
+    ("claude-sonnet-5", ThinkingSupport::Adaptive),
+    ("claude-haiku-5", ThinkingSupport::Adaptive),
+    ("claude-fable", ThinkingSupport::Adaptive),
+    ("claude-mythos", ThinkingSupport::Adaptive),
+    ("claude-opus-4-7", ThinkingSupport::Adaptive),
+    ("claude-sonnet-4-7", ThinkingSupport::Adaptive),
+    ("claude-opus-4-6", ThinkingSupport::Adaptive),
+    ("claude-sonnet-4-6", ThinkingSupport::Adaptive),
+    ("claude-opus-4-5", ThinkingSupport::Budget),
+    ("claude-sonnet-4-5", ThinkingSupport::Budget),
+    ("claude-haiku-4-5", ThinkingSupport::Budget),
+    ("claude-opus-4-1", ThinkingSupport::Budget),
+    ("claude-opus-4", ThinkingSupport::Budget),
+    ("claude-sonnet-4", ThinkingSupport::Budget),
+    ("claude-3-7", ThinkingSupport::Budget),
+];
+
+/// Which `thinking` shape this model takes, if any.
+pub fn anthropic_thinking_support(model: &str) -> ThinkingSupport {
+    let family = family_of(model);
+    ANTHROPIC_THINKING_FAMILIES
+        .iter()
+        .find(|(prefix, _)| family.starts_with(prefix))
+        .map(|(_, support)| *support)
+        .unwrap_or(ThinkingSupport::None)
+}
+
+/// The families whose OpenAI-compatible endpoints accept `reasoning_effort`.
+const REASONING_EFFORT_FAMILIES: &[&str] = &["o1", "o3", "o4", "gpt-5"];
+
+/// Whether `reasoning_effort` means anything to this model. A model outside the table gets no
+/// level rather than a field the endpoint would reject or ignore.
+pub fn accepts_reasoning_effort(model: &str) -> bool {
+    let family = family_of(model);
+    REASONING_EFFORT_FAMILIES
+        .iter()
+        .any(|prefix| family.starts_with(prefix))
+}
+
+/// A routed name like `openai/o3` is judged by its last segment, and case is a spelling of the
+/// same family — the rule `openai::prefers_completion_tokens` already follows.
+fn family_of(model: &str) -> String {
+    model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// Reasoning is bound to the model that produced it. Anthropic refuses a thinking signature it
+/// did not mint — replaying a foreign one is an HTTP 400 — and another model's scratchpad is
+/// instruction for no endpoint. A request replayed against a different model therefore carries
+/// the conversation and its tool results without the reasoning behind them.
+fn without_reasoning(mut request: CompletionRequest) -> CompletionRequest {
+    for message in &mut request.messages {
+        message
+            .blocks
+            .retain(|block| !matches!(block, Block::Reasoning { .. }));
+    }
+    request
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -151,6 +302,12 @@ fn endpoint_config(
     merged
 }
 
+/// Whether `kind` names a backend [`build`] can construct. `""` counts as `openai`, matching
+/// the config default; anything else is a typo the CLI should refuse before it reaches disk.
+pub fn is_provider_kind(kind: &str) -> bool {
+    matches!(kind.trim(), "" | "openai" | "anthropic")
+}
+
 fn build(config: &crate::config::Config) -> crate::Result<Option<Arc<dyn Provider>>> {
     match config.provider.trim() {
         "openai" | "" => Ok(crate::openai::OpenAiProvider::from_config(config)?
@@ -192,7 +349,7 @@ impl Provider for FallbackProvider {
     }
 
     fn stream(&self, request: CompletionRequest) -> ProviderStream {
-        let mut fallback_request = request.clone();
+        let mut fallback_request = without_reasoning(request.clone());
         fallback_request.model = self.fallback.model().to_owned();
         Box::pin(FallbackStream {
             current: self.primary.stream(request),
@@ -283,8 +440,8 @@ impl Provider for EndpointChainProvider {
         let mut pending = VecDeque::new();
         for provider in self.providers.iter().skip(1) {
             // Each endpoint answers with the model it was configured for — the request's own
-            // model name belongs to the primary.
-            let mut endpoint_request = request.clone();
+            // model name belongs to the primary, and so does its reasoning.
+            let mut endpoint_request = without_reasoning(request.clone());
             endpoint_request.model = provider.model().to_owned();
             pending.push_back((Arc::clone(provider), endpoint_request));
         }
@@ -345,6 +502,7 @@ mod tests {
         model: String,
         events: Vec<std::result::Result<ProviderEvent, VikramError>>,
         seen_model: std::sync::Mutex<Vec<String>>,
+        seen_messages: std::sync::Mutex<Vec<Vec<vikram_contracts::Block>>>,
     }
 
     impl MockProvider {
@@ -353,7 +511,23 @@ mod tests {
                 model: model.to_owned(),
                 events,
                 seen_model: std::sync::Mutex::new(Vec::new()),
+                seen_messages: std::sync::Mutex::new(Vec::new()),
             }
+        }
+
+        /// How many reasoning blocks each request this provider received carried.
+        fn reasoning_per_request(&self) -> Vec<usize> {
+            self.seen_messages
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|blocks| {
+                    blocks
+                        .iter()
+                        .filter(|block| matches!(block, vikram_contracts::Block::Reasoning { .. }))
+                        .count()
+                })
+                .collect()
         }
     }
 
@@ -371,6 +545,15 @@ mod tests {
             if let Ok(mut seen) = self.seen_model.lock() {
                 seen.push(request.model.clone());
             }
+            if let Ok(mut seen) = self.seen_messages.lock() {
+                seen.push(
+                    request
+                        .messages
+                        .iter()
+                        .flat_map(|message| message.blocks.iter().cloned())
+                        .collect(),
+                );
+            }
             let events = self.events.clone();
             Box::pin(futures_util::stream::iter(events))
         }
@@ -386,6 +569,149 @@ mod tests {
 
     fn transient() -> VikramError {
         VikramError::ProviderTransient("endpoint is down".into())
+    }
+
+    fn reasoning_turn() -> vikram_contracts::Message {
+        use vikram_contracts::{Block, Role, Trust};
+        vikram_contracts::Message {
+            role: Role::Assistant,
+            blocks: vec![
+                Block::Reasoning {
+                    text: "weighing the options".into(),
+                    trust: Trust::Model,
+                },
+                Block::Text {
+                    text: "the answer".into(),
+                    trust: Trust::Model,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn thinking_capability_is_an_explicit_table_not_a_guess() {
+        assert_eq!(
+            anthropic_thinking_support("claude-sonnet-4-5"),
+            ThinkingSupport::Budget
+        );
+        assert_eq!(
+            anthropic_thinking_support("claude-sonnet-4-5-20250929"),
+            ThinkingSupport::Budget,
+            "a dated identifier belongs to its family"
+        );
+        assert_eq!(
+            anthropic_thinking_support("anthropic/claude-opus-4-5"),
+            ThinkingSupport::Budget,
+            "a routed name is judged by its last segment"
+        );
+        assert_eq!(
+            anthropic_thinking_support("claude-sonnet-4-6"),
+            ThinkingSupport::Adaptive,
+            "4.6 rejects a budget and takes adaptive thinking"
+        );
+        assert_eq!(
+            anthropic_thinking_support("claude-opus-5-5"),
+            ThinkingSupport::Adaptive,
+            "4.7 and later answer a budget body with a 400"
+        );
+        assert_eq!(
+            anthropic_thinking_support("claude-3-5-sonnet-20241022"),
+            ThinkingSupport::None,
+            "a model with no thinking must not be asked to think"
+        );
+        assert_eq!(
+            anthropic_thinking_support("claude-2.1"),
+            ThinkingSupport::None
+        );
+
+        assert!(accepts_reasoning_effort("o3-mini"));
+        assert!(accepts_reasoning_effort("openai/gpt-5"));
+        assert!(!accepts_reasoning_effort("gpt-4o"));
+        assert!(
+            !accepts_reasoning_effort("claude-sonnet-4-5"),
+            "the Anthropic family takes its own `thinking` shape, not `reasoning_effort`"
+        );
+    }
+
+    #[test]
+    fn a_bare_thinking_switch_means_the_default_budget_and_nothing_means_off() {
+        let switched_on = crate::config::Config {
+            thinking: true,
+            ..Default::default()
+        };
+        let thinking = ThinkingConfig::from_config(&switched_on);
+        assert!(thinking.is_enabled());
+        assert_eq!(
+            thinking.budget_tokens(),
+            ThinkingConfig::DEFAULT_BUDGET_TOKENS
+        );
+        assert_eq!(thinking.effort(), None);
+        assert!(!ThinkingConfig::from_config(&crate::config::Config::default()).is_enabled());
+    }
+
+    #[test]
+    fn a_reasoning_block_survives_the_journal_payload_round_trip() {
+        let message = reasoning_turn();
+        let payload = serde_json::json!({"message": message});
+
+        let decoded: vikram_contracts::Message =
+            serde_json::from_value(payload["message"].clone()).expect("the journal stores json");
+
+        assert_eq!(
+            decoded, message,
+            "a session reload reads the message back out of this payload; a thought that does not \
+             come back is a thought the transcript lost"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fallback_model_never_receives_the_primary_models_reasoning() {
+        let primary = Arc::new(MockProvider::new("primary-model", vec![Err(transient())]));
+        let fallback = Arc::new(MockProvider::new(
+            "fallback-model",
+            vec![Ok(ProviderEvent::Finished {
+                input_tokens: None,
+                output_tokens: None,
+            })],
+        ));
+        let provider = FallbackProvider::new(primary.clone(), fallback.clone());
+        let mut request = request();
+        request.messages = vec![reasoning_turn()];
+        let _: Vec<_> = provider.stream(request).collect::<Vec<_>>().await;
+
+        assert_eq!(
+            primary.reasoning_per_request(),
+            vec![1],
+            "the model that wrote the thought still reads it back"
+        );
+        assert_eq!(
+            fallback.reasoning_per_request(),
+            vec![0],
+            "a thinking signature is minted for one model; another endpoint answers it with a 400"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fallback_endpoint_never_receives_the_primarys_reasoning() {
+        let first = Arc::new(MockProvider::new("first-model", vec![Err(transient())]));
+        let second = Arc::new(MockProvider::new(
+            "second-model",
+            vec![Ok(ProviderEvent::Finished {
+                input_tokens: None,
+                output_tokens: None,
+            })],
+        ));
+        let chain = EndpointChainProvider::new(vec![first.clone(), second.clone()]);
+        let mut request = request();
+        request.messages = vec![reasoning_turn()];
+        let _: Vec<_> = chain.stream(request).collect::<Vec<_>>().await;
+
+        assert_eq!(first.reasoning_per_request(), vec![1]);
+        assert_eq!(
+            second.reasoning_per_request(),
+            vec![0],
+            "reasoning crosses no endpoint boundary"
+        );
     }
 
     #[tokio::test]

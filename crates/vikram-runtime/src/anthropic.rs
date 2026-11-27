@@ -12,7 +12,10 @@ use vikram_contracts::{Block, Role, ToolCall, Trust, VikramError};
 
 use crate::config::Config;
 use crate::error::Result;
-use crate::provider::{CompletionRequest, Provider, ProviderEvent, ProviderStream};
+use crate::provider::{
+    CompletionRequest, Provider, ProviderEvent, ProviderStream, ThinkingConfig, ThinkingSupport,
+    anthropic_thinking_support,
+};
 
 pub struct AnthropicProvider {
     client: reqwest::Client,
@@ -20,6 +23,8 @@ pub struct AnthropicProvider {
     model: String,
     api_key: String,
     context_window: Option<u64>,
+    /// Whether this endpoint may be asked to think, and how much.
+    thinking: ThinkingConfig,
 }
 
 impl std::fmt::Debug for AnthropicProvider {
@@ -39,16 +44,19 @@ impl AnthropicProvider {
         let Some(api_key) = config.api_key() else {
             return Ok(None);
         };
-        Ok(Some(Self::new(
-            if config.base_url.trim().is_empty() {
-                "https://api.anthropic.com".to_string()
-            } else {
-                config.base_url.clone()
-            },
-            config.model.clone(),
-            api_key,
-            config.context_window,
-        )))
+        Ok(Some(
+            Self::new(
+                if config.base_url.trim().is_empty() {
+                    "https://api.anthropic.com".to_string()
+                } else {
+                    config.base_url.clone()
+                },
+                config.model.clone(),
+                api_key,
+                config.context_window,
+            )
+            .with_thinking(ThinkingConfig::from_config(config)),
+        ))
     }
 
     pub fn new(
@@ -78,7 +86,15 @@ impl AnthropicProvider {
             model: model.into(),
             api_key: api_key.into(),
             context_window,
+            thinking: ThinkingConfig::disabled(),
         }
+    }
+
+    /// Ask this endpoint to think, as the operator configured. Kept off `new` so the constructor
+    /// every caller and test already uses stays a constructor.
+    pub fn with_thinking(mut self, thinking: ThinkingConfig) -> Self {
+        self.thinking = thinking;
+        self
     }
 
     fn endpoint(&self) -> String {
@@ -105,7 +121,7 @@ impl Provider for AnthropicProvider {
         let client = self.client.clone();
         let endpoint = self.endpoint();
         let api_key = self.api_key.clone();
-        let body = build_request_body(&request);
+        let body = build_request_body(&request, self.thinking);
 
         tokio::spawn(async move {
             // The same retry policy `OpenAiProvider` runs: a transient status or a broken
@@ -572,7 +588,45 @@ fn cache_control() -> Value {
     json!({"type": "ephemeral"})
 }
 
-fn build_request_body(request: &CompletionRequest) -> Value {
+/// The `thinking` fields a request may carry, or `None` when it must carry none: the operator
+/// switched thinking off, the model has no extended thinking, or `max_tokens` leaves no room for
+/// a legal budget. Anthropic rejects a budget under 1024 and one that is not smaller than
+/// `max_tokens`, so a budget that cannot be honoured is dropped rather than clamped into an
+/// invalid range. The optional second value is `output_config`, which only adaptive thinking uses.
+fn thinking_fields(
+    model: &str,
+    thinking: ThinkingConfig,
+    max_tokens: u32,
+) -> Option<(Value, Option<Value>)> {
+    if !thinking.is_enabled() {
+        return None;
+    }
+    match anthropic_thinking_support(model) {
+        ThinkingSupport::None => None,
+        // Adaptive thinking decides its own depth; a level only narrows how far it may go, so
+        // omitting one keeps the model's default instead of inventing a level.
+        ThinkingSupport::Adaptive => Some((
+            json!({"type": "adaptive"}),
+            thinking
+                .effort()
+                .map(|effort| json!({"effort": effort.as_str()})),
+        )),
+        // Interleaved thinking is the one mode where a budget may exceed `max_tokens`, and this
+        // request does not ask for its beta header, so the ordinary rule applies.
+        ThinkingSupport::Budget => {
+            let room = max_tokens.saturating_sub(1);
+            if room < ThinkingConfig::MIN_BUDGET_TOKENS {
+                return None;
+            }
+            let budget = thinking
+                .budget_tokens()
+                .clamp(ThinkingConfig::MIN_BUDGET_TOKENS, room);
+            Some((json!({"type": "enabled", "budget_tokens": budget}), None))
+        }
+    }
+}
+
+fn build_request_body(request: &CompletionRequest, thinking: ThinkingConfig) -> Value {
     // System text is sent as blocks, not one string, because a cache breakpoint attaches to a
     // block and the breakpoint has to sit at the end of the stable prefix rather than at the end
     // of everything. `host_end` is the index of the last host-authored block: project
@@ -647,6 +701,10 @@ fn build_request_body(request: &CompletionRequest) -> Value {
                     }
                     content.push(block);
                 }
+                // A thinking block is only legal on the wire with the signature Anthropic minted
+                // for it, and the transcript has nowhere to keep one, so a thought is not
+                // replayed. Sending it unsigned is an HTTP 400, which loses more than the
+                // scratchpad.
                 Block::Reasoning { .. } => {}
             }
         }
@@ -673,12 +731,19 @@ fn build_request_body(request: &CompletionRequest) -> Value {
         messages.push(json!({"role": role, "content": content}));
     }
 
+    let max_tokens = request.max_output_tokens.unwrap_or(4096);
     let mut body = json!({
         "model": request.model,
         "messages": messages,
-        "max_tokens": request.max_output_tokens.unwrap_or(4096),
+        "max_tokens": max_tokens,
         "stream": true,
     });
+    if let Some((thinking, output_config)) = thinking_fields(&request.model, thinking, max_tokens) {
+        body["thinking"] = thinking;
+        if let Some(output_config) = output_config {
+            body["output_config"] = output_config;
+        }
+    }
     // Two breakpoints, never more: the last tool definition and the last host-authored system
     // block. Anthropic allows four; two is what this request shape can use, because the second
     // breakpoint already covers the tools that precede it in the cache order (tools -> system ->
@@ -713,6 +778,7 @@ fn build_request_body(request: &CompletionRequest) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ThinkingEffort;
     use crate::provider::ToolSpec;
     use vikram_contracts::{ImageSource, Message, ToolCallId, Trust};
 
@@ -721,6 +787,12 @@ mod tests {
 
     fn request(messages: Vec<Message>) -> CompletionRequest {
         CompletionRequest::new(MODEL, messages, Vec::new())
+    }
+
+    /// The body of a request from a provider with thinking switched off — the default for every
+    /// test that is not about thinking.
+    fn plain_body(request: &CompletionRequest) -> Value {
+        build_request_body(request, ThinkingConfig::disabled())
     }
 
     fn tool_spec(name: &str) -> ToolSpec {
@@ -750,7 +822,7 @@ mod tests {
         let mut request = request(vec![Message::system("be brief"), Message::user("hi")]);
         request.max_output_tokens = Some(1024);
 
-        let body = build_request_body(&request);
+        let body = plain_body(&request);
 
         assert_eq!(body["model"], json!(MODEL));
         assert_eq!(
@@ -774,7 +846,7 @@ mod tests {
 
     #[test]
     fn an_absent_system_prompt_is_left_out_and_max_tokens_is_always_present() {
-        let body = build_request_body(&request(vec![Message::user("hi")]));
+        let body = plain_body(&request(vec![Message::user("hi")]));
 
         assert!(
             body.get("system").is_none(),
@@ -789,7 +861,7 @@ mod tests {
 
     #[test]
     fn consecutive_same_role_turns_merge_so_the_alternation_the_api_requires_holds() {
-        let body = build_request_body(&request(vec![
+        let body = plain_body(&request(vec![
             Message::user("one"),
             Message::user("two"),
             Message::text(Role::Assistant, "three", Trust::Model),
@@ -813,7 +885,7 @@ mod tests {
     #[test]
     fn a_tool_call_and_its_result_become_tool_use_and_tool_result_blocks() {
         let call = ToolCall::new("fs.read", json!({"path": "a"}));
-        let body = build_request_body(&request(vec![
+        let body = plain_body(&request(vec![
             Message::user("read a"),
             Message {
                 role: Role::Assistant,
@@ -854,7 +926,7 @@ mod tests {
         let mut request = request(vec![Message::user("hi")]);
         request.tools = vec![tool_spec("fs.read"), tool_spec("shell.run")];
 
-        let body = build_request_body(&request);
+        let body = plain_body(&request);
         let tools = body["tools"].as_array().expect("the tool list");
 
         // The definition itself is untouched by caching: same name, description and schema.
@@ -888,7 +960,7 @@ mod tests {
 
     #[test]
     fn a_request_without_tools_carries_no_tools_field() {
-        let body = build_request_body(&request(vec![Message::user("hi")]));
+        let body = plain_body(&request(vec![Message::user("hi")]));
 
         assert!(body.get("tools").is_none(), "{body}");
     }
@@ -908,7 +980,7 @@ mod tests {
         ]);
         request.tools = vec![tool_spec("fs.read"), tool_spec("shell.run")];
 
-        let body = build_request_body(&request);
+        let body = plain_body(&request);
         let system = body["system"].as_array().expect("system blocks");
         let tools = body["tools"].as_array().expect("tool definitions");
 
@@ -947,7 +1019,7 @@ mod tests {
     /// claim a breakpoint it cannot honour.
     #[test]
     fn a_request_with_only_external_system_text_marks_no_system_block() {
-        let body = build_request_body(&request(vec![
+        let body = plain_body(&request(vec![
             Message::text(Role::System, "a scraped page", Trust::External),
             Message::user("hi"),
         ]));
@@ -961,7 +1033,7 @@ mod tests {
 
     #[test]
     fn images_use_the_anthropic_source_shapes() {
-        let body = build_request_body(&request(vec![Message::user_with_images(
+        let body = plain_body(&request(vec![Message::user_with_images(
             "describe",
             vec![
                 ImageSource::url("https://x/y.png"),
@@ -981,7 +1053,7 @@ mod tests {
 
     #[test]
     fn empty_text_and_reasoning_blocks_never_reach_the_wire() {
-        let body = build_request_body(&request(vec![
+        let body = plain_body(&request(vec![
             Message::user("real"),
             Message::text(Role::User, "", Trust::User),
             Message {
@@ -1005,7 +1077,7 @@ mod tests {
         let mut request = request(vec![Message::system("s"), Message::user("u")]);
         request.tools = vec![tool_spec("fs.read")];
 
-        let body = build_request_body(&request);
+        let body = plain_body(&request);
 
         let mut keys: Vec<&str> = body
             .as_object()
@@ -1029,7 +1101,98 @@ mod tests {
         );
     }
 
-    // ---- SSE translation ------------------------------------------------------------------
+    #[test]
+    fn a_supported_model_is_asked_to_think_for_the_configured_budget() {
+        let body = build_request_body(
+            &request(vec![Message::user("hi")]),
+            ThinkingConfig::for_budget(2_048),
+        );
+
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "enabled", "budget_tokens": 2_048}),
+            "the model is asked to think, with the budget the operator chose: {body}"
+        );
+    }
+
+    #[test]
+    fn thinking_is_absent_when_it_is_switched_off() {
+        let body = build_request_body(
+            &request(vec![Message::user("hi")]),
+            ThinkingConfig::disabled(),
+        );
+
+        assert!(
+            body.get("thinking").is_none(),
+            "a disabled setting sends no field at all: {body}"
+        );
+        assert!(body.get("output_config").is_none(), "{body}");
+    }
+
+    #[test]
+    fn a_model_without_thinking_is_never_asked_for_it() {
+        let mut request = request(vec![Message::user("hi")]);
+        request.model = "claude-3-5-sonnet-20241022".into();
+
+        let body = build_request_body(&request, ThinkingConfig::for_budget(2_048));
+
+        assert!(
+            body.get("thinking").is_none(),
+            "a model that cannot think must not be handed a budget: {body}"
+        );
+    }
+
+    #[test]
+    fn a_budget_is_clamped_under_max_tokens_and_dropped_when_it_cannot_fit() {
+        let mut request = request(vec![Message::user("hi")]);
+        request.max_output_tokens = Some(1_500);
+        let body = build_request_body(&request, ThinkingConfig::for_budget(8_192));
+        assert_eq!(
+            body["thinking"]["budget_tokens"],
+            json!(1_499),
+            "Anthropic rejects a budget that is not smaller than max_tokens: {body}"
+        );
+
+        request.max_output_tokens = Some(1_000);
+        let body = build_request_body(&request, ThinkingConfig::for_budget(8_192));
+        assert!(
+            body.get("thinking").is_none(),
+            "the 1024-token floor does not fit under 1000, so nothing is sent: {body}"
+        );
+    }
+
+    #[test]
+    fn an_adaptive_model_takes_a_type_and_an_effort_level_instead_of_a_budget() {
+        let mut request = request(vec![Message::user("hi")]);
+        request.model = "claude-sonnet-4-6".into();
+
+        let body = build_request_body(
+            &request,
+            ThinkingConfig::for_budget(2_048).with_effort(ThinkingEffort::High),
+        );
+
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "adaptive"}),
+            "4.6 rejects `enabled` with a budget: {body}"
+        );
+        assert!(body["thinking"].get("budget_tokens").is_none(), "{body}");
+        assert_eq!(body["output_config"], json!({"effort": "high"}));
+    }
+
+    #[test]
+    fn an_adaptive_model_without_a_chosen_effort_sends_no_output_config() {
+        let mut request = request(vec![Message::user("hi")]);
+        request.model = "claude-opus-4-6".into();
+
+        let body = build_request_body(&request, ThinkingConfig::for_budget(2_048));
+
+        assert_eq!(body["thinking"], json!({"type": "adaptive"}));
+        assert!(
+            body.get("output_config").is_none(),
+            "the server default is high; inventing a level would silently change it: {body}"
+        );
+    }
 
     #[test]
     fn a_text_answer_streams_as_deltas_and_finishes_with_the_reported_usage() {
@@ -1363,7 +1526,7 @@ mod tests {
     #[test]
     fn only_a_failed_tool_result_carries_is_error() {
         let call = ToolCall::new("fs.read", json!({"path": "a"}));
-        let body = build_request_body(&request(vec![
+        let body = plain_body(&request(vec![
             Message::user("read a"),
             Message {
                 role: Role::Assistant,

@@ -6647,6 +6647,19 @@ mod tests {
         }
     }
 
+    /// The opt-in posture where every typed command goes to the human. The approval tests are
+    /// about the prompt and about what a saved answer does to the next one, so they have to ask
+    /// for it; the default posture runs ordinary commands and is covered separately.
+    fn config_that_asks_for_every_command(dir: &std::path::Path) -> Config {
+        Config {
+            security: crate::config::SecurityConfig {
+                ask_for_every_command: true,
+                ..Default::default()
+            },
+            ..config_for(dir)
+        }
+    }
+
     #[tokio::test]
     async fn startup_creates_a_session_and_reports_real_metrics() {
         let dir = tempfile::tempdir().unwrap();
@@ -8019,7 +8032,9 @@ mod tests {
     async fn a_typed_command_stops_at_the_prompt_and_then_really_runs() {
         let dir = tempfile::tempdir().unwrap();
         let _home = isolated_home(dir.path());
-        let runtime = Runtime::start(config_for(dir.path())).await.unwrap();
+        let runtime = Runtime::start(config_that_asks_for_every_command(dir.path()))
+            .await
+            .unwrap();
         let handle = runtime.handle();
         let session = handle.snapshot().sessions[0].id.clone();
         let mut rec = Recorder::new(&handle);
@@ -8043,6 +8058,32 @@ mod tests {
             rec.wait_until(|_, _| dir.path().join("before-approval").exists())
                 .await,
             "answering yes has to run the command for real, not report that it did"
+        );
+    }
+
+    /// The default posture after the permission fix: an ordinary command inside the workspace is
+    /// not a decision the human has to make. Only hazard shapes and out-of-workspace writes are.
+    #[tokio::test]
+    async fn an_ordinary_command_runs_in_ask_mode_without_a_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let runtime = Runtime::start(config_for(dir.path())).await.unwrap();
+        let handle = runtime.handle();
+        let session = handle.snapshot().sessions[0].id.clone();
+        let mut rec = Recorder::new(&handle);
+
+        handle
+            .run_user_command(&session, "touch ran-unprompted".into())
+            .unwrap();
+
+        assert!(
+            rec.wait_until(|_, _| dir.path().join("ran-unprompted").exists())
+                .await,
+            "an ordinary command must run instead of waiting for the human"
+        );
+        assert!(
+            rec.approvals.is_empty(),
+            "asking for every command is opt-in; the default posture runs it"
         );
     }
 
@@ -8112,7 +8153,9 @@ mod tests {
     async fn keeping_a_typed_command_on_the_list_stops_the_next_one_asking() {
         let dir = tempfile::tempdir().unwrap();
         let _home = isolated_home(dir.path());
-        let runtime = Runtime::start(config_for(dir.path())).await.unwrap();
+        let runtime = Runtime::start(config_that_asks_for_every_command(dir.path()))
+            .await
+            .unwrap();
         let handle = runtime.handle();
         let session = handle.snapshot().sessions[0].id.clone();
         let mut rec = Recorder::new(&handle);
@@ -8160,7 +8203,9 @@ mod tests {
     async fn adding_to_the_list_without_approving_refuses_this_one_and_saves_the_rule() {
         let dir = tempfile::tempdir().unwrap();
         let _home = isolated_home(dir.path());
-        let runtime = Runtime::start(config_for(dir.path())).await.unwrap();
+        let runtime = Runtime::start(config_that_asks_for_every_command(dir.path()))
+            .await
+            .unwrap();
         let handle = runtime.handle();
         let session = handle.snapshot().sessions[0].id.clone();
         let mut rec = Recorder::new(&handle);

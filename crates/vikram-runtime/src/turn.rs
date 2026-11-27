@@ -173,7 +173,9 @@ const UNVERIFIED_TREE_NOTICE: &str =
 const UNVERIFIED_TURN_NUDGE: &str = "\
 You changed files this turn and stopped without checking them. The operator cannot see the diff \
 you have in mind, so an edit nothing ran against is a claim, not a result. Run `verify` now — or \
-`test.run` / `build.run` if that is what this change needs — then answer from what it reports.";
+`test.run` / `build.run` if that is what this change needs — then answer from what it reports. If \
+no check can run here, say plainly what is missing, for example \"no verification command \
+detected\", instead of reporting success.";
 
 /// What the model is told when it reports a check it never ran. The tree may be clean — the edits
 /// could be an older turn's, already verified — so this names the claim, not the files.
@@ -273,6 +275,13 @@ fn unverified_turn_warning(root: &std::path::Path, written: &[std::path::PathBuf
 struct TreeCheck {
     unverified: bool,
     reminder_sent: bool,
+    /// A passing verification call ran in a batch after the last edit, so those edits have fresh
+    /// evidence. Cleared whenever a new edit lands; a check dispatched beside an edit cannot have
+    /// read what the edit wrote, so the same batch never sets it.
+    evidence_since_edit: bool,
+    /// The workspace's own `verify` said there is no command to run here. Recorded so the stop
+    /// gate can accept that as a blocker instead of repeatedly asking for an impossible check.
+    verification_unavailable: bool,
 }
 
 /// How many verification attempts the per-session ledger keeps. It is evidence for "did a check
@@ -289,6 +298,40 @@ pub(crate) struct VerifyAttempt {
     pub command: String,
     pub ok: bool,
     pub ts_ms: u64,
+}
+
+/// The phrase the `verify` tool returns when no marker file names a stack. Kept as text because
+/// the tool's constant is private to its module; this is the one signal the stop gate reads from a
+/// failed attempt's output.
+const VERIFICATION_UNAVAILABLE_PHRASE: &str = "no verification command detected";
+
+/// Whether a passing check has run since the session's last edit. The tree mark is set by an edit
+/// and this flag by a later passing verification call, so together they are the evidence the stop
+/// gate checks before letting a text-only answer end the turn.
+pub(crate) fn has_evidence_since_last_edit(session: &SessionId) -> bool {
+    tree_checks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(session)
+        .is_some_and(|evidence| evidence.tree.evidence_since_edit)
+}
+
+/// Whether the workspace already said no verification command exists. The stop gate uses it to
+/// stop asking for an impossible check.
+fn verification_unavailable(session: &SessionId) -> bool {
+    tree_checks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(session)
+        .is_some_and(|evidence| evidence.tree.verification_unavailable)
+}
+
+/// Whether a reply names the workspace's missing verification command. A model given the nudge has
+/// a way out: state the concrete blocker. This is how the gate hears it.
+fn states_verification_blocked(reply: &str) -> bool {
+    reply
+        .to_lowercase()
+        .contains(VERIFICATION_UNAVAILABLE_PHRASE)
 }
 
 /// The checks a session has run, oldest first, bounded. Process-local like [`TreeCheck`]: it
@@ -423,6 +466,17 @@ fn record_tree_work(
     };
     let edited = ran(edits_the_tree);
     let checked = ran(checks_the_tree);
+    let now = now_ms();
+    let passed = calls
+        .iter()
+        .zip(outcomes)
+        .any(|(call, (_, ok))| *ok && is_verification_call(call));
+    // The `verify` tool answers "no verification command detected" when no marker file names a
+    // stack. That is not a failed check; it is the workspace saying no check exists, which the
+    // stop gate must accept as a blocker instead of asking for it again.
+    let blocked = calls.iter().zip(outcomes).any(|(call, (content, ok))| {
+        !ok && is_verification_call(call) && content.contains(VERIFICATION_UNAVAILABLE_PHRASE)
+    });
     let attempts: Vec<VerifyAttempt> = calls
         .iter()
         .zip(outcomes)
@@ -432,7 +486,7 @@ fn record_tree_work(
             tool: call.name.clone(),
             command: verification_command(call),
             ok: *ok,
-            ts_ms: now_ms(),
+            ts_ms: now,
         })
         .collect();
     if !edited && !checked && attempts.is_empty() {
@@ -444,15 +498,28 @@ fn record_tree_work(
         for attempt in attempts {
             evidence.ledger.record(attempt);
         }
-        if edited {
+        let remind = if edited {
             evidence.tree.unverified = true;
+            // A new edit invalidates whatever the last check proved about the tree.
+            evidence.tree.evidence_since_edit = false;
+            evidence.tree.verification_unavailable = false;
             !std::mem::replace(&mut evidence.tree.reminder_sent, true)
-        } else if checked {
-            evidence.tree.unverified = false;
-            false
         } else {
+            if checked {
+                evidence.tree.unverified = false;
+            }
+            if passed {
+                // Evidence from a later batch is exactly what the stop gate needs; a check in the
+                // edit's own batch never reaches here because `edited` takes the branch above.
+                evidence.tree.evidence_since_edit = true;
+                evidence.tree.verification_unavailable = false;
+            }
             false
+        };
+        if blocked && !passed {
+            evidence.tree.verification_unavailable = true;
         }
+        remind
     };
     if remind {
         inner.emit(RuntimeEvent::Notice {
@@ -842,8 +909,19 @@ pub(crate) async fn run_turn(
     let mut live_metrics = Instant::now();
     let mut written: Vec<std::path::PathBuf> = Vec::new();
     let mut final_text = String::new();
-    // One forcing round per turn, no matter how many times the model tries to stop: the second
-    // stop is answered with a warning, not another chance.
+    // How many times the stop gate has sent this turn back to verify. Bounded by the configured
+    // limit; the held answer is delivered when the budget runs out.
+    let mut verify_nudges = 0u32;
+    let verify_nudge_limit = inner
+        .config
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .verification_nudge_limit;
+    // Whether any successful edit landed this turn. The gate keys on the turn's own changes, not
+    // on a session-wide mark left by an older turn.
+    let mut edited_this_turn = false;
+    // The claim nudge is still a separate one-shot: a reply that reports a check it never ran is
+    // answered once, whether or not this turn changed anything.
     let mut verify_nudge_sent = false;
     // Whether a verification actually passed this turn — the evidence a closing claim is checked
     // against. Only a successful check counts; a failed run is an attempt, not proof.
@@ -1027,11 +1105,55 @@ pub(crate) async fn run_turn(
 
     loop {
         if cancel.is_cancelled() {
+            if !final_text.is_empty() {
+                let held = std::mem::take(&mut final_text);
+                if commit_assistant(
+                    &inner,
+                    &session,
+                    &agent,
+                    &turn,
+                    &request_text,
+                    &growth,
+                    started,
+                    output_tokens,
+                    steps_used,
+                    &held,
+                    "",
+                    &[],
+                )
+                .await
+                {
+                    claim_guard.disarm();
+                    return;
+                }
+            }
             outcome = TurnState::Cancelled;
             break;
         }
         wait_unpaused(&agent, &cancel).await;
         if cancel.is_cancelled() {
+            if !final_text.is_empty() {
+                let held = std::mem::take(&mut final_text);
+                if commit_assistant(
+                    &inner,
+                    &session,
+                    &agent,
+                    &turn,
+                    &request_text,
+                    &growth,
+                    started,
+                    output_tokens,
+                    steps_used,
+                    &held,
+                    "",
+                    &[],
+                )
+                .await
+                {
+                    claim_guard.disarm();
+                    return;
+                }
+            }
             outcome = TurnState::Cancelled;
             break;
         }
@@ -1497,7 +1619,14 @@ pub(crate) async fn run_turn(
             continue;
         }
         if cancel.is_cancelled() {
-            if !text_buffer.is_empty()
+            // A cancel between the veto and the next round still commits the answer the veto held:
+            // the turn must not end with nothing.
+            let held = if !text_buffer.is_empty() {
+                std::mem::take(&mut text_buffer)
+            } else {
+                std::mem::take(&mut final_text)
+            };
+            if !held.is_empty()
                 && commit_assistant(
                     &inner,
                     &session,
@@ -1508,7 +1637,7 @@ pub(crate) async fn run_turn(
                     started,
                     output_tokens,
                     steps_used,
-                    &text_buffer,
+                    &held,
                     &reasoning_buffer,
                     &[],
                 )
@@ -1522,7 +1651,12 @@ pub(crate) async fn run_turn(
             break;
         }
         if stream_failed {
-            if (!text_buffer.is_empty() || !reasoning_buffer.is_empty())
+            let held = if !text_buffer.is_empty() {
+                std::mem::take(&mut text_buffer)
+            } else {
+                std::mem::take(&mut final_text)
+            };
+            if (!held.is_empty() || !reasoning_buffer.is_empty())
                 && commit_assistant(
                     &inner,
                     &session,
@@ -1533,7 +1667,7 @@ pub(crate) async fn run_turn(
                     started,
                     output_tokens,
                     steps_used,
-                    &text_buffer,
+                    &held,
                     &reasoning_buffer,
                     &[],
                 )
@@ -1542,7 +1676,6 @@ pub(crate) async fn run_turn(
                 claim_guard.disarm();
                 return;
             }
-            text_buffer.clear();
             reasoning_buffer.clear();
             outcome = TurnState::Failed;
             break;
@@ -1557,60 +1690,80 @@ pub(crate) async fn run_turn(
         // assistant turn that asked for it carries the `tool_calls` it answers. Without them the
         // transcript says "assistant said nothing" followed by an unexplained result, and a model
         // that cannot see its own call runs the same tool again under a new name.
-        if (!text_buffer.is_empty() || !reasoning_buffer.is_empty() || !calls.is_empty())
-            && commit_assistant(
-                &inner,
-                &session,
-                &agent,
-                &turn,
-                &request_text,
-                &growth,
-                started,
-                output_tokens,
-                steps_used,
-                &text_buffer,
-                &reasoning_buffer,
-                &calls,
-            )
-            .await
-        {
-            claim_guard.disarm();
-            return;
-        }
         if calls.is_empty() {
-            // A turn that changed files and stops before anything checked them — or that claims
-            // a check it never ran — gets one more provider round with the instruction spelled
-            // out. The summary is all the operator receives, so both are the same failure: the
-            // model's private belief dressed as a result. Offered once, never recursively: a
-            // second stop ends the turn and tells the operator instead of asking again.
-            let unverified_tree = tree_is_unverified(&session);
+            // A text-only answer is the candidate end of the turn. If this turn changed files and
+            // nothing has passed since, the answer is held: the operator would otherwise read a
+            // summary the turn cannot back. The veto is bounded, and the held answer is committed
+            // when the budget runs out, so the turn never ends with nothing to show.
+            let unverified_edits = edited_this_turn && !has_evidence_since_last_edit(&session.id);
             let unverified_claim = !verified_this_turn && claims_verification_success(&text_buffer);
-            if unverified_tree || unverified_claim {
+            let mut vetoed = false;
+            if unverified_edits {
+                if !text_buffer.is_empty() {
+                    // The workspace already said no check exists: one nudge is the whole budget,
+                    // and a stated blocker is an answer rather than a reason to loop.
+                    let budget = if verification_unavailable(&session.id) {
+                        1
+                    } else {
+                        verify_nudge_limit
+                    };
+                    let blocker_stated =
+                        verify_nudges > 0 && states_verification_blocked(&text_buffer);
+                    if verify_nudges < budget && !blocker_stated {
+                        verify_nudges += 1;
+                        final_text = std::mem::take(&mut text_buffer);
+                        reasoning_buffer.clear();
+                        // Turn-scoped, never persisted: a system message in the transcript would
+                        // be hoisted into the provider's system prompt for the rest of the
+                        // session. The instruction rides the next request only; the journal keeps
+                        // a status record, which replay ignores.
+                        queue_instruction(
+                            &session.id,
+                            &turn,
+                            Message::text(Role::User, UNVERIFIED_TURN_NUDGE, Trust::Host),
+                        );
+                        inner.journal(
+                            &session.id,
+                            RecordKind::Status,
+                            serde_json::json!({
+                                "turn": turn.as_str(),
+                                "verification_nudge": "unverified_turn",
+                                "nudge": verify_nudges,
+                                "limit": budget,
+                            }),
+                        );
+                        inner.emit(RuntimeEvent::Notice {
+                            level: NoticeLevel::Info,
+                            text: format!(
+                                "the turn tried to finish without a check — asked the model to \
+                                 verify ({}/{budget})",
+                                verify_nudges
+                            ),
+                        });
+                        vetoed = true;
+                    } else {
+                        inner.emit(RuntimeEvent::Notice {
+                            level: NoticeLevel::Warn,
+                            text: unverified_turn_warning(&inner.workspace_root, &written),
+                        });
+                    }
+                }
+            } else if unverified_claim {
                 if !verify_nudge_sent {
                     verify_nudge_sent = true;
-                    // The answer that tried to finish is kept as the turn's answer in case the
-                    // forcing round says nothing more; a later non-empty round replaces it.
                     final_text = std::mem::take(&mut text_buffer);
-                    let (nudge, kind) = if unverified_tree {
-                        (UNVERIFIED_TURN_NUDGE, "unverified_turn")
-                    } else {
-                        (UNVERIFIED_CLAIM_NUDGE, "unverified_claim")
-                    };
-                    // Turn-scoped, never persisted: a system message in the transcript would be
-                    // hoisted into the provider's system prompt for the rest of the session. The
-                    // instruction rides the next request only; the journal keeps a status
-                    // record, which replay ignores.
+                    reasoning_buffer.clear();
                     queue_instruction(
                         &session.id,
                         &turn,
-                        Message::text(Role::User, nudge, Trust::Host),
+                        Message::text(Role::User, UNVERIFIED_CLAIM_NUDGE, Trust::Host),
                     );
                     inner.journal(
                         &session.id,
                         RecordKind::Status,
                         serde_json::json!({
                             "turn": turn.as_str(),
-                            "verification_nudge": kind,
+                            "verification_nudge": "unverified_claim",
                         }),
                     );
                     inner.emit(RuntimeEvent::Notice {
@@ -1619,13 +1772,7 @@ pub(crate) async fn run_turn(
                                verify once"
                             .into(),
                     });
-                    continue;
-                }
-                if unverified_tree {
-                    inner.emit(RuntimeEvent::Notice {
-                        level: NoticeLevel::Warn,
-                        text: unverified_turn_warning(&inner.workspace_root, &written),
-                    });
+                    vetoed = true;
                 } else {
                     // The ledger says which it was: a check that ran and failed, or no check at
                     // all. The operator deserves the difference — one is a bug report, the other
@@ -1659,12 +1806,63 @@ pub(crate) async fn run_turn(
                     });
                 }
             }
-            // A silent forcing round does not erase what the model already said: the turn's answer
-            // stays the last thing it actually wrote, so the claim check still reads it.
-            if !text_buffer.is_empty() {
-                final_text = std::mem::take(&mut text_buffer);
+            if vetoed {
+                continue;
             }
+            // Delivered: the current answer if this round produced one, otherwise the answer the
+            // last veto held. Either way the turn ends with the last thing the model wrote.
+            let answer = if !text_buffer.is_empty() {
+                std::mem::take(&mut text_buffer)
+            } else {
+                std::mem::take(&mut final_text)
+            };
+            let reasoning = if answer.is_empty() {
+                String::new()
+            } else {
+                std::mem::take(&mut reasoning_buffer)
+            };
+            if (!answer.is_empty() || !reasoning.is_empty())
+                && commit_assistant(
+                    &inner,
+                    &session,
+                    &agent,
+                    &turn,
+                    &request_text,
+                    &growth,
+                    started,
+                    output_tokens,
+                    steps_used,
+                    &answer,
+                    &reasoning,
+                    &[],
+                )
+                .await
+            {
+                claim_guard.disarm();
+                return;
+            }
+            final_text = answer;
             break;
+        }
+        if (!text_buffer.is_empty() || !reasoning_buffer.is_empty() || !calls.is_empty())
+            && commit_assistant(
+                &inner,
+                &session,
+                &agent,
+                &turn,
+                &request_text,
+                &growth,
+                started,
+                output_tokens,
+                steps_used,
+                &text_buffer,
+                &reasoning_buffer,
+                &calls,
+            )
+            .await
+        {
+            claim_guard.disarm();
+            return;
         }
         text_buffer.clear();
         reasoning_buffer.clear();
@@ -1796,6 +1994,10 @@ pub(crate) async fn run_turn(
         // tree check is recorded before the loop that consumes them.
         record_tree_work(&inner, &session, &turn, &calls, &outcomes);
         written.extend(written_files(&inner, &calls, &outcomes));
+        edited_this_turn |= calls
+            .iter()
+            .zip(&outcomes)
+            .any(|(call, (_, ok))| *ok && edits_the_tree(&call.name));
         // A successful check is the turn's verification evidence: it is what a closing "tests
         // pass" claim is later checked against. A failed run is an attempt, not proof.
         if calls
@@ -4081,12 +4283,15 @@ const SERVED_MODELS_TTL: std::time::Duration = std::time::Duration::from_secs(12
 /// the version in `base_url` already, so the listing base differs by provider kind. The reply
 /// shapes are the same (`data[].id`), which is what `openai::list_models` reads.
 async fn served_models(inner: &Arc<RuntimeInner>) -> Option<Vec<String>> {
-    let (base_url, anthropic, api_key) = {
+    let (base_url, anthropic, api_key, keyless) = {
         let config = inner.config.read().unwrap_or_else(|e| e.into_inner());
         (
             config.base_url.trim().trim_end_matches('/').to_owned(),
             config.provider.trim() == "anthropic",
             config.api_key(),
+            // An empty `api_key_env` names no variable: the openai kind then talks to a
+            // keyless local server, and its `/models` listing needs no credential either.
+            config.api_key_env.trim().is_empty() && config.provider.trim() != "anthropic",
         )
     };
     {
@@ -4104,6 +4309,7 @@ async fn served_models(inner: &Arc<RuntimeInner>) -> Option<Vec<String>> {
     let fetched = if base_url.is_empty() {
         None
     } else {
+        let api_key = api_key.or_else(|| keyless.then(String::new));
         match api_key {
             Some(key) => {
                 let listing_base = if anthropic {
@@ -7034,6 +7240,44 @@ mod tests {
         }
     }
 
+    /// A `verify` that answers the way the real tool does in a directory with no marker file:
+    /// no command to run, and that is the point. The stop gate must accept it as a blocker
+    /// instead of asking again.
+    struct StacklessVerifyTool;
+
+    impl Tool for StacklessVerifyTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "verify".into(),
+                description: "reports that there is nothing to run".into(),
+                schema: serde_json::json!({"type": "object", "properties": {}}),
+            }
+        }
+
+        fn permission(&self, _args: &serde_json::Value) -> Result<PermissionRequest, VikramError> {
+            Ok(PermissionRequest::new(
+                ActionKind::Read,
+                "verify",
+                "verify",
+                SideEffect::None,
+                Trust::Model,
+            ))
+        }
+
+        fn run(
+            &self,
+            _args: &serde_json::Value,
+            _ctx: &ToolContext,
+        ) -> Result<ToolOutput, VikramError> {
+            Ok(ToolOutput {
+                content: "no verification command detected for this directory; checked for \
+                          Cargo.toml, package.json, pyproject.toml, go.mod"
+                    .into(),
+                ok: false,
+            })
+        }
+    }
+
     /// A tool that stops the turn it is running in. The operator hitting cancel between two calls of
     /// one batch is the only way the loop can walk away from a call the model actually made.
     struct CancellingTool {
@@ -9949,10 +10193,12 @@ mod tests {
         let _home = isolated_home(dir.path());
         let write = ToolCall::new("fs.write", serde_json::json!({"path": "src/lib.rs"}));
         let read = ToolCall::new("fs.read", serde_json::json!({"path": "src/lib.rs"}));
+        let verify = ToolCall::new("verify", serde_json::json!({}));
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![ProviderEvent::ToolCall(write), finished()],
             vec![ProviderEvent::TextDelta("wrote it".into()), finished()],
-            vec![ProviderEvent::TextDelta("no check yet".into()), finished()],
+            vec![ProviderEvent::ToolCall(verify), finished()],
+            vec![ProviderEvent::TextDelta("verified".into()), finished()],
             vec![ProviderEvent::ToolCall(read), finished()],
             vec![ProviderEvent::TextDelta("read it".into()), finished()],
         ]));
@@ -9965,6 +10211,10 @@ mod tests {
             .inner
             .tools
             .register(Box::new(NamedProbeTool("fs.write")));
+        handle
+            .inner
+            .tools
+            .register(Box::new(NamedProbeTool("verify")));
         handle
             .inner
             .tools
@@ -9987,11 +10237,12 @@ mod tests {
 
         let requests = provider.taken();
         assert!(
-            requests.len() >= 5,
-            "two rounds plus one forcing round, then two rounds for the other session: {:?}",
+            requests.len() >= 6,
+            "the edit, its vetoed answer, the check and its answer, then two rounds for the \
+             other session: {:?}",
             requests
                 .iter()
-                .take(5)
+                .take(6)
                 .map(|messages| messages.iter().map(Message::text_body).collect::<Vec<_>>())
                 .collect::<Vec<_>>()
         );
@@ -10000,9 +10251,9 @@ mod tests {
             "the session that edited is still flagged"
         );
         assert!(
-            !carries_unverified_line(&requests[3]),
+            !carries_unverified_line(&requests[4]),
             "the session that did not edit starts clean: {:?}",
-            requests[3]
+            requests[4]
                 .iter()
                 .map(Message::text_body)
                 .collect::<Vec<_>>()
@@ -10011,24 +10262,23 @@ mod tests {
 
     // ---- a turn that tries to finish on unverified edits -------------------------------------
 
-    /// A turn that edited and then answered without a check is not allowed to just finish: it is
-    /// handed one more provider round whose transcript ends with a host instruction to verify.
+    /// A turn that edited and then answered without a check is not allowed to just finish: its
+    /// answer is held, and the next provider round carries a host instruction to verify.
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
-    async fn an_unverified_turn_gets_one_more_round_to_verify() {
+    async fn an_unverified_turn_is_told_to_verify_before_it_may_finish() {
         let dir = tempfile::tempdir().expect("temp dir");
         let _home = isolated_home(dir.path());
         let write = ToolCall::new("fs.write", serde_json::json!({"path": "src/lib.rs"}));
+        let verify = ToolCall::new("verify", serde_json::json!({}));
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![ProviderEvent::ToolCall(write), finished()],
             vec![
                 ProviderEvent::TextDelta("wrote the parser, all good".into()),
                 finished(),
             ],
-            vec![
-                ProviderEvent::TextDelta("stopped without a check".into()),
-                finished(),
-            ],
+            vec![ProviderEvent::ToolCall(verify), finished()],
+            vec![ProviderEvent::TextDelta("verified".into()), finished()],
         ]));
         let model: Arc<dyn Provider> = provider.clone();
         let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
@@ -10039,6 +10289,10 @@ mod tests {
             .inner
             .tools
             .register(Box::new(NamedProbeTool("fs.write")));
+        handle
+            .inner
+            .tools
+            .register(Box::new(NamedProbeTool("verify")));
         let mut events = handle.events();
         let session = named_session(&handle);
         handle
@@ -10049,8 +10303,8 @@ mod tests {
         let requests = provider.taken();
         assert_eq!(
             requests.len(),
-            3,
-            "the edit, the reply, and exactly one forcing round: {requests:?}"
+            4,
+            "the edit, the reply, the nudged verify, and the answer: {requests:?}"
         );
         assert!(
             !carries_verify_nudge(&requests[1]),
@@ -10062,11 +10316,15 @@ mod tests {
         );
         assert!(
             carries_verify_nudge(&requests[2]),
-            "the extra round is told to verify: {:?}",
+            "the round that follows the held answer is told to verify: {:?}",
             requests[2]
                 .iter()
                 .map(Message::text_body)
                 .collect::<Vec<_>>()
+        );
+        assert!(
+            !carries_verify_nudge(&requests[3]),
+            "the passing check ended the veto"
         );
     }
 
@@ -10079,6 +10337,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let _home = isolated_home(dir.path());
         let write = ToolCall::new("fs.write", serde_json::json!({"path": "src/lib.rs"}));
+        let verify = ToolCall::new("verify", serde_json::json!({}));
         let read = ToolCall::new("fs.read", serde_json::json!({"path": "src/lib.rs"}));
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![ProviderEvent::ToolCall(write), finished()],
@@ -10086,10 +10345,8 @@ mod tests {
                 ProviderEvent::TextDelta("wrote the parser, all good".into()),
                 finished(),
             ],
-            vec![
-                ProviderEvent::TextDelta("stopped without a check".into()),
-                finished(),
-            ],
+            vec![ProviderEvent::ToolCall(verify), finished()],
+            vec![ProviderEvent::TextDelta("verified".into()), finished()],
             vec![ProviderEvent::ToolCall(read), finished()],
             vec![ProviderEvent::TextDelta("read it back".into()), finished()],
         ]));
@@ -10098,6 +10355,7 @@ mod tests {
             provider,
             vec![
                 Box::new(NamedProbeTool("fs.write")),
+                Box::new(NamedProbeTool("verify")),
                 Box::new(NamedProbeTool("fs.read")),
             ],
             &["write the parser", "read it back"],
@@ -10115,10 +10373,9 @@ mod tests {
             "the nudge must not persist: {:?}",
             persisted.iter().map(Message::text_body).collect::<Vec<_>>()
         );
-        // Turn one's forcing round is request 2; the tree is still unverified in turn two, so
-        // its own forcing round — request 5, after the read and its answer — carries a fresh
-        // nudge. Each is queued for one request and forgotten; nothing in between carries it
-        // because nothing persisted it.
+        // Turn one's vetoed answer is request 1, so its next round — request 2 — carries the
+        // nudge. Turn two changed nothing, so none of its requests are vetoed. Nothing in between
+        // carries a stored copy because the instruction never became a transcript message.
         let carrying: Vec<usize> = requests
             .iter()
             .enumerate()
@@ -10126,8 +10383,8 @@ mod tests {
             .collect();
         assert_eq!(
             carrying,
-            vec![2, 5],
-            "each turn's forcing round carries the nudge once, never a persisted copy: {:?}",
+            vec![2],
+            "only the round after the vetoed answer carries the nudge: {:?}",
             requests
                 .iter()
                 .map(|messages| messages.iter().map(Message::text_body).collect::<Vec<_>>())
@@ -10268,11 +10525,10 @@ mod tests {
         );
     }
 
-    /// The forcing round is a one-shot: a model that stops again is not asked a second time, the
-    /// extra scripted batch is never sent, and the turn ends with one warning.
+    /// The budget is a setting: one nudge is one extra round, then the held answer is delivered.
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
-    async fn the_extra_round_is_offered_only_once() {
+    async fn the_verification_nudge_budget_is_configurable() {
         let dir = tempfile::tempdir().expect("temp dir");
         let _home = isolated_home(dir.path());
         let write = ToolCall::new("fs.write", serde_json::json!({"path": "src/lib.rs"}));
@@ -10292,7 +10548,9 @@ mod tests {
             ],
         ]));
         let model: Arc<dyn Provider> = provider.clone();
-        let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
+        let mut config = config_for(dir.path());
+        config.verification_nudge_limit = 1;
+        let runtime = Runtime::start_with_provider(config, model)
             .await
             .expect("runtime starts");
         let handle = runtime.handle();
@@ -10311,7 +10569,7 @@ mod tests {
         assert_eq!(
             requests.len(),
             3,
-            "the second stop ends the turn instead of buying another round"
+            "one nudge buys one extra round, then the answer is delivered"
         );
         assert_eq!(
             requests
@@ -10319,7 +10577,7 @@ mod tests {
                 .filter(|messages| carries_verify_nudge(messages))
                 .count(),
             1,
-            "exactly one round carries the instruction"
+            "the configured budget is one round carrying the instruction"
         );
         assert_eq!(
             notices
@@ -10327,7 +10585,7 @@ mod tests {
                 .filter(|notice| notice.contains("the turn ended with unverified edits"))
                 .count(),
             1,
-            "the operator is warned once, not once per stop: {notices:?}"
+            "the operator is warned once when the budget runs out: {notices:?}"
         );
     }
 
@@ -10343,6 +10601,14 @@ mod tests {
             vec![ProviderEvent::ToolCall(write), finished()],
             vec![
                 ProviderEvent::TextDelta("wrote the parser, all good".into()),
+                finished(),
+            ],
+            vec![
+                ProviderEvent::TextDelta("no check, still".into()),
+                finished(),
+            ],
+            vec![
+                ProviderEvent::TextDelta("no check, again".into()),
                 finished(),
             ],
             vec![
@@ -10401,6 +10667,333 @@ mod tests {
             TurnState::Idle,
             "the turn finished normally, it was not failed or blocked"
         );
+    }
+
+    // ---- the stop gate: a bounded veto loop ----------------------------------------------------
+
+    fn verify_nudges(requests: &[Vec<Message>]) -> usize {
+        requests
+            .iter()
+            .filter(|messages| carries_verify_nudge(messages))
+            .count()
+    }
+
+    fn assistant_texts(handle: &crate::runtime::RuntimeHandle, session: &SessionId) -> Vec<String> {
+        let live = handle.inner.session(session).expect("session survives");
+        live.messages()
+            .iter()
+            .filter(|message| message.role == Role::Assistant)
+            .map(Message::text_body)
+            .filter(|text| !text.is_empty())
+            .collect()
+    }
+
+    /// A text-only answer after an edit is vetoed and the loop continues, rather than being
+    /// delivered as the turn's answer.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_text_only_answer_after_an_edit_is_nudged_and_the_loop_continues() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let write = ToolCall::new("fs.write", serde_json::json!({"path": "src/lib.rs"}));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ProviderEvent::ToolCall(write), finished()],
+            vec![ProviderEvent::TextDelta("candidate one".into()), finished()],
+            vec![ProviderEvent::TextDelta("candidate two".into()), finished()],
+            vec![
+                ProviderEvent::TextDelta("candidate three".into()),
+                finished(),
+            ],
+            vec![
+                ProviderEvent::TextDelta("candidate four".into()),
+                finished(),
+            ],
+        ]));
+        let (handle, requests) = run_turns(
+            dir.path(),
+            provider,
+            vec![Box::new(NamedProbeTool("fs.write"))],
+            &["write the parser"],
+        )
+        .await;
+
+        assert_eq!(
+            requests.len(),
+            5,
+            "the edit, then four answers: three vetoed and one delivered: {:?}",
+            requests
+                .iter()
+                .map(|messages| messages.iter().map(Message::text_body).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            verify_nudges(&requests),
+            3,
+            "each vetoed answer carries the instruction"
+        );
+        assert_eq!(
+            assistant_texts(&handle, &requests_first_session(&handle)),
+            vec!["candidate four".to_owned()],
+            "only the answer that survived the gate is delivered"
+        );
+    }
+
+    /// A passing check after the edit is the evidence the gate wants: the next text-only answer
+    /// is delivered without a nudge.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_passing_verify_after_the_edit_does_not_nudge() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let write = ToolCall::new("fs.write", serde_json::json!({"path": "src/lib.rs"}));
+        let verify = ToolCall::new("verify", serde_json::json!({}));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ProviderEvent::ToolCall(write), finished()],
+            vec![ProviderEvent::ToolCall(verify), finished()],
+            vec![
+                ProviderEvent::TextDelta("verified, done".into()),
+                finished(),
+            ],
+        ]));
+        let (_handle, requests) = run_turns(
+            dir.path(),
+            provider,
+            vec![
+                Box::new(NamedProbeTool("fs.write")),
+                Box::new(NamedProbeTool("verify")),
+            ],
+            &["write and check the parser"],
+        )
+        .await;
+
+        assert_eq!(requests.len(), 3, "write, check, answer");
+        assert_eq!(
+            verify_nudges(&requests),
+            0,
+            "a fresh passing check is evidence, so nothing is vetoed"
+        );
+    }
+
+    /// The veto is bounded: three nudges, then the held answer is delivered.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_verification_nudge_budget_is_enforced() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let write = ToolCall::new("fs.write", serde_json::json!({"path": "src/lib.rs"}));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ProviderEvent::ToolCall(write), finished()],
+            vec![ProviderEvent::TextDelta("first stop".into()), finished()],
+            vec![ProviderEvent::TextDelta("second stop".into()), finished()],
+            vec![ProviderEvent::TextDelta("third stop".into()), finished()],
+            vec![ProviderEvent::TextDelta("fourth stop".into()), finished()],
+            vec![
+                ProviderEvent::TextDelta("a fifth batch that must never be sent".into()),
+                finished(),
+            ],
+        ]));
+        let (handle, requests) = run_turns(
+            dir.path(),
+            provider,
+            vec![Box::new(NamedProbeTool("fs.write"))],
+            &["write the parser"],
+        )
+        .await;
+
+        assert_eq!(
+            requests.len(),
+            5,
+            "three nudges buy three more rounds, then the answer is delivered"
+        );
+        assert_eq!(verify_nudges(&requests), 3, "the budget is exactly three");
+        assert_eq!(
+            assistant_texts(&handle, &requests_first_session(&handle)),
+            vec!["fourth stop".to_owned()],
+            "the collected final answer is delivered after the budget"
+        );
+    }
+
+    /// A turn that changed nothing has no edit to prove, so it is never vetoed — even when an
+    /// earlier turn left the session's tree marked unverified.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_turn_with_no_edits_never_nudges() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                ProviderEvent::TextDelta("just an answer".into()),
+                finished(),
+            ],
+            vec![
+                ProviderEvent::TextDelta("a forced round that must never be sent".into()),
+                finished(),
+            ],
+        ]));
+        let model: Arc<dyn Provider> = provider.clone();
+        let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
+            .await
+            .expect("runtime starts");
+        let handle = runtime.handle();
+        let mut events = handle.events();
+        let session = named_session(&handle);
+        seed_verify_evidence(&session, vec![], true);
+        handle
+            .submit(&session, "what is the plan?".into())
+            .expect("the turn is accepted");
+        let _ = drain_turn_notices(&mut events).await;
+
+        assert_eq!(
+            provider.taken().len(),
+            1,
+            "no edit this turn, so the answer is delivered without a nudge: {:?}",
+            provider
+                .taken()
+                .iter()
+                .map(|messages| messages.iter().map(Message::text_body).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// When the budget runs out the answer that was being held is still committed: a turn never
+    /// ends with nothing.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_held_answer_is_committed_when_the_budget_runs_out() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let write = ToolCall::new("fs.write", serde_json::json!({"path": "src/lib.rs"}));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ProviderEvent::ToolCall(write), finished()],
+            vec![
+                ProviderEvent::TextDelta("held candidate one".into()),
+                finished(),
+            ],
+            vec![
+                ProviderEvent::TextDelta("held candidate two".into()),
+                finished(),
+            ],
+            vec![
+                ProviderEvent::TextDelta("held candidate three".into()),
+                finished(),
+            ],
+            vec![
+                ProviderEvent::TextDelta("delivered answer".into()),
+                finished(),
+            ],
+        ]));
+        let (handle, _requests) = run_turns(
+            dir.path(),
+            provider,
+            vec![Box::new(NamedProbeTool("fs.write"))],
+            &["write the parser"],
+        )
+        .await;
+
+        let session = requests_first_session(&handle);
+        assert_eq!(
+            assistant_texts(&handle, &session),
+            vec!["delivered answer".to_owned()],
+            "the answer held at the budget's edge is committed, and the vetoed ones are not"
+        );
+    }
+
+    fn requests_first_session(handle: &crate::runtime::RuntimeHandle) -> SessionId {
+        handle.snapshot().sessions[0].id.clone()
+    }
+
+    /// The workspace said there is no check to run. That is a blocker, not a stop to veto again:
+    /// one nudge, then the answer that names it is delivered.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_workspace_with_no_verification_command_is_nudged_at_most_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let write = ToolCall::new("fs.write", serde_json::json!({"path": "src/lib.rs"}));
+        let verify = ToolCall::new("verify", serde_json::json!({}));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ProviderEvent::ToolCall(write), finished()],
+            vec![ProviderEvent::TextDelta("wrote it".into()), finished()],
+            vec![ProviderEvent::ToolCall(verify), finished()],
+            vec![
+                ProviderEvent::TextDelta("no verification command detected, so nothing ran".into()),
+                finished(),
+            ],
+            vec![
+                ProviderEvent::TextDelta("a further round that must never be sent".into()),
+                finished(),
+            ],
+        ]));
+        let (handle, requests) = run_turns(
+            dir.path(),
+            provider,
+            vec![
+                Box::new(NamedProbeTool("fs.write")),
+                Box::new(StacklessVerifyTool),
+            ],
+            &["write the parser"],
+        )
+        .await;
+
+        assert_eq!(
+            requests.len(),
+            4,
+            "one nudge, then the blocker is accepted: {:?}",
+            requests
+                .iter()
+                .map(|messages| messages.iter().map(Message::text_body).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            verify_nudges(&requests),
+            1,
+            "an impossible check buys one nudge, never a loop"
+        );
+        assert!(
+            assistant_texts(&handle, &requests_first_session(&handle))
+                .iter()
+                .any(|text| text.contains("no verification command detected")),
+            "the blocker the model stated is delivered as the answer"
+        );
+    }
+
+    /// The model can also state the blocker without running the tool. After the first nudge that
+    /// statement ends the veto: the answer is delivered instead of being asked for a check the
+    /// workspace cannot offer.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_stated_blocker_ends_the_veto_after_one_nudge() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let write = ToolCall::new("fs.write", serde_json::json!({"path": "src/lib.rs"}));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ProviderEvent::ToolCall(write), finished()],
+            vec![ProviderEvent::TextDelta("wrote it".into()), finished()],
+            vec![
+                ProviderEvent::TextDelta(
+                    "I cannot run a check: no verification command detected here".into(),
+                ),
+                finished(),
+            ],
+            vec![
+                ProviderEvent::TextDelta("a further round that must never be sent".into()),
+                finished(),
+            ],
+        ]));
+        let (_handle, requests) = run_turns(
+            dir.path(),
+            provider,
+            vec![Box::new(NamedProbeTool("fs.write"))],
+            &["write the parser"],
+        )
+        .await;
+
+        assert_eq!(
+            requests.len(),
+            3,
+            "the first answer is vetoed once; the stated blocker is then accepted"
+        );
+        assert_eq!(verify_nudges(&requests), 1);
     }
 
     // ---- what the reply claims against what the turn changed --------------------------------

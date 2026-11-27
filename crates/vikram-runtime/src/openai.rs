@@ -8,9 +8,12 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 use vikram_contracts::{Block, Message, Role, VikramError};
 
-use crate::config::Config;
+use crate::config::{Config, ThinkingEffort};
 use crate::error::Result;
-use crate::provider::{CompletionRequest, Provider, ProviderEvent, ProviderStream};
+use crate::provider::{
+    CompletionRequest, Provider, ProviderEvent, ProviderStream, ThinkingConfig,
+    accepts_reasoning_effort,
+};
 
 pub struct OpenAiProvider {
     client: reqwest::Client,
@@ -18,6 +21,8 @@ pub struct OpenAiProvider {
     model: String,
     api_key: String,
     context_window: Option<u64>,
+    /// Whether this endpoint may be asked to reason, and at which level.
+    thinking: ThinkingConfig,
 }
 
 impl std::fmt::Debug for OpenAiProvider {
@@ -35,15 +40,26 @@ impl OpenAiProvider {
         if config.model.trim().is_empty() {
             return Ok(None);
         }
-        let Some(api_key) = config.api_key() else {
-            return Ok(None);
+        // An empty `api_key_env` names no variable: the endpoint is a keyless local server
+        // and the provider sends no bearer token. A named-but-unset variable still means
+        // "not configured" — the operator has to supply the key.
+        let api_key = if config.api_key_env.trim().is_empty() {
+            String::new()
+        } else {
+            let Some(api_key) = config.api_key() else {
+                return Ok(None);
+            };
+            api_key
         };
-        Ok(Some(Self::new(
-            config.base_url.clone(),
-            config.model.clone(),
-            api_key,
-            config.context_window,
-        )))
+        Ok(Some(
+            Self::new(
+                config.base_url.clone(),
+                config.model.clone(),
+                api_key,
+                config.context_window,
+            )
+            .with_thinking(ThinkingConfig::from_config(config)),
+        ))
     }
 
     pub fn new(
@@ -74,7 +90,15 @@ impl OpenAiProvider {
             model: model.into(),
             api_key: api_key.into(),
             context_window,
+            thinking: ThinkingConfig::disabled(),
         }
+    }
+
+    /// Ask this endpoint to reason, as the operator configured. Kept off `new` so the constructor
+    /// every caller and test already uses stays a constructor.
+    pub fn with_thinking(mut self, thinking: ThinkingConfig) -> Self {
+        self.thinking = thinking;
+        self
     }
 
     fn endpoint(&self) -> String {
@@ -487,9 +511,11 @@ pub async fn list_models(
         .build()
         .map_err(|err| err.to_string())?;
     let url = format!("{}/models", base_url.trim_end_matches('/'));
-    let reply = client
-        .get(&url)
-        .bearer_auth(api_key)
+    let mut request = client.get(&url);
+    if !api_key.is_empty() {
+        request = request.bearer_auth(api_key);
+    }
+    let reply = request
         .send()
         .await
         .map_err(|err| format!("could not reach {url}: {err}"))?;
@@ -527,20 +553,18 @@ impl Provider for OpenAiProvider {
         let client = self.client.clone();
         let endpoint = self.endpoint();
         let api_key = self.api_key.clone();
-        let mut body = build_request_body(&request);
+        let mut body = build_request_body(&request, self.thinking);
         let mut stream_options_stripped = false;
 
         tokio::spawn(async move {
             let mut attempt = 0u32;
             let response = loop {
                 attempt += 1;
-                match client
-                    .post(&endpoint)
-                    .bearer_auth(&api_key)
-                    .json(&body)
-                    .send()
-                    .await
-                {
+                let mut outgoing = client.post(&endpoint).json(&body);
+                if !api_key.is_empty() {
+                    outgoing = outgoing.bearer_auth(&api_key);
+                }
+                match outgoing.send().await {
                     Ok(response) => {
                         let status = response.status();
                         if status.is_success() {
@@ -830,7 +854,18 @@ fn prefers_completion_tokens(model: &str) -> bool {
         .any(|prefix| name.starts_with(prefix))
 }
 
-fn build_request_body(request: &CompletionRequest) -> Value {
+/// The `reasoning_effort` a request may carry, or `None` when it must carry none: the operator
+/// switched thinking off, or the model has no reasoning level to set. A model outside the table
+/// gets no field rather than one the endpoint would reject or ignore. An enabled setting with no
+/// level chosen sends `medium` — the middle of the documented range — rather than the maximum.
+fn reasoning_effort(thinking: ThinkingConfig, model: &str) -> Option<&'static str> {
+    if !thinking.is_enabled() || !accepts_reasoning_effort(model) {
+        return None;
+    }
+    Some(thinking.effort().unwrap_or(ThinkingEffort::Medium).as_str())
+}
+
+fn build_request_body(request: &CompletionRequest, thinking: ThinkingConfig) -> Value {
     let mut body = json!({
         "model": request.model,
         "messages": map_messages(&request.messages),
@@ -843,6 +878,9 @@ fn build_request_body(request: &CompletionRequest) -> Value {
         } else {
             body["max_tokens"] = json!(max);
         }
+    }
+    if let Some(effort) = reasoning_effort(thinking, &request.model) {
+        body["reasoning_effort"] = json!(effort);
     }
     if !request.tools.is_empty() {
         let tools: Vec<Value> = request
@@ -1238,6 +1276,12 @@ mod tests {
     use crate::provider::ToolSpec;
     use vikram_contracts::{ToolCall, ToolCallId, Trust};
 
+    /// The body of a request from a provider with thinking switched off — the default for every
+    /// test that is not about thinking.
+    fn plain_body(request: &CompletionRequest) -> Value {
+        build_request_body(request, ThinkingConfig::disabled())
+    }
+
     #[test]
     fn a_payment_refusal_is_explained_as_no_credit_not_as_raw_json() {
         let status = reqwest::StatusCode::from_u16(402).unwrap();
@@ -1489,7 +1533,7 @@ mod tests {
                 schema: json!({"type": "object"}),
             }],
         );
-        let body = build_request_body(&request);
+        let body = plain_body(&request);
         assert_eq!(body["tools"][0]["function"]["name"], "fs-_read");
     }
 
@@ -1915,21 +1959,102 @@ mod tests {
     fn the_output_cap_field_follows_what_the_model_accepts() {
         let mut request = CompletionRequest::new("o3-mini", vec![Message::user("hi")], Vec::new());
         request.max_output_tokens = Some(1_000);
-        let body = build_request_body(&request);
+        let body = plain_body(&request);
         assert_eq!(body["max_completion_tokens"], json!(1_000));
         assert!(body.get("max_tokens").is_none(), "{body}");
 
         request.model = "gpt-4o".into();
-        let body = build_request_body(&request);
+        let body = plain_body(&request);
         assert_eq!(body["max_tokens"], json!(1_000));
         assert!(body.get("max_completion_tokens").is_none(), "{body}");
 
         request.model = "openai/gpt-5".into();
-        let body = build_request_body(&request);
+        let body = plain_body(&request);
         assert_eq!(
             body["max_completion_tokens"],
             json!(1_000),
             "a routed name is judged by its last segment"
+        );
+    }
+
+    #[test]
+    fn a_reasoning_model_is_asked_for_the_configured_effort_and_nobody_else_is() {
+        let thinking = ThinkingConfig::for_budget(2_048).with_effort(ThinkingEffort::Low);
+        let mut request = CompletionRequest::new("o3-mini", vec![Message::user("hi")], Vec::new());
+
+        let body = build_request_body(&request, thinking);
+        assert_eq!(
+            body["reasoning_effort"],
+            json!("low"),
+            "an o-series endpoint takes a level: {body}"
+        );
+
+        request.model = "gpt-4o".into();
+        let body = build_request_body(&request, thinking);
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "a model without reasoning must not be handed a level: {body}"
+        );
+    }
+
+    #[test]
+    fn no_effort_is_sent_when_thinking_is_switched_off() {
+        let mut request = CompletionRequest::new("o3-mini", vec![Message::user("hi")], Vec::new());
+        let body = build_request_body(&request, ThinkingConfig::disabled());
+        assert!(body.get("reasoning_effort").is_none(), "{body}");
+
+        request.model = "gpt-5".into();
+        let body = build_request_body(
+            &request,
+            ThinkingConfig::for_budget(2_048).with_effort(ThinkingEffort::High),
+        );
+        assert_eq!(
+            body["reasoning_effort"],
+            json!("high"),
+            "a gpt-5 endpoint named without a routing prefix takes a level too: {body}"
+        );
+    }
+
+    #[test]
+    fn an_enabled_setting_without_a_chosen_level_uses_the_documented_default() {
+        let request = CompletionRequest::new("o3-mini", vec![Message::user("hi")], Vec::new());
+        let body = build_request_body(&request, ThinkingConfig::for_budget(2_048));
+        assert_eq!(
+            body["reasoning_effort"],
+            json!("medium"),
+            "a switch with no level means the middle one, not an invented maximum: {body}"
+        );
+    }
+
+    #[test]
+    fn reasoning_is_never_replayed_as_instruction_text() {
+        let assistant = Message {
+            role: Role::Assistant,
+            blocks: vec![
+                Block::Reasoning {
+                    text: "the operator wants a number".into(),
+                    trust: Trust::Model,
+                },
+                Block::Text {
+                    text: "42".into(),
+                    trust: Trust::Model,
+                },
+            ],
+        };
+
+        let mapped = map_messages(&[assistant]);
+
+        assert_eq!(
+            mapped[0]["content"],
+            json!("42"),
+            "reasoning is model scratchpad, not something a user said: {mapped:?}"
+        );
+        assert!(
+            !mapped[0]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("operator wants a number"),
+            "reasoning must not leak into content: {mapped:?}"
         );
     }
 

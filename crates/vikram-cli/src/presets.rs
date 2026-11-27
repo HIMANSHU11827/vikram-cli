@@ -117,6 +117,17 @@ pub enum PresetsAction {
     },
     /// Validate a preset file and install it into the presets directory.
     Import { file: PathBuf },
+    /// List the built-in provider presets: curated OpenAI-compatible and native
+    /// endpoints, with the one matching the current config marked.
+    Providers,
+    /// Apply a built-in provider preset (`vikram presets providers` lists them) to
+    /// config.json in one shot: provider, base_url, api_key_env and a suggested model.
+    Use {
+        name: String,
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Scan recorded experiences and learning proposals for recurring
     /// model/provider/context patterns. Read-only; prints suggestions as text.
     Suggest,
@@ -142,6 +153,8 @@ pub fn run(action: PresetsAction) -> Result<(), String> {
         } => update(&name, from_current, &set, notes.as_deref()),
         PresetsAction::Export { name, out } => export(&name, out.as_deref()),
         PresetsAction::Import { file } => import(&file),
+        PresetsAction::Providers => providers(),
+        PresetsAction::Use { name, yes } => use_builtin(&name, yes),
         PresetsAction::Suggest => suggest(),
     }
 }
@@ -332,7 +345,9 @@ fn parse_preset(path: &Path, filename_must_match: bool) -> Result<Preset, String
 fn load_preset(name: &str) -> Result<Preset, String> {
     let path = preset_path(name)?;
     if !path.is_file() {
-        return Err(format!("no preset `{name}` (see `vikram presets list`)"));
+        return Err(format!(
+            "no preset `{name}` (see `vikram presets list`, or `vikram presets providers` for built-in endpoints)"
+        ));
     }
     load_preset_at(&path)
 }
@@ -602,7 +617,14 @@ fn search_of(pc: &mut PresetConfig) -> &mut PresetSearch {
 fn set_field(pc: &mut PresetConfig, key: &str, raw: &str) -> Result<(), String> {
     match key {
         "model" => pc.model = Some(raw.to_owned()),
-        "provider" => pc.provider = Some(raw.to_owned()),
+        "provider" => {
+            if !vikram_runtime::provider::is_provider_kind(raw) {
+                return Err(format!(
+                    "unknown provider `{raw}`; expected `openai` or `anthropic`"
+                ));
+            }
+            pc.provider = Some(raw.trim().to_owned());
+        }
         "base_url" => pc.base_url = Some(raw.to_owned()),
         "fallback_model" => pc.fallback_model = Some(raw.to_owned()),
         "fallback_endpoints" => {
@@ -802,7 +824,14 @@ fn apply(name: &str, yes: bool) -> Result<(), String> {
         crate::dist::confirm(&format!("write {}? [y/N] ", config_path().display()))?;
     }
     apply_to(&mut config, &preset.config);
-    // Back up before replacing, same convention `vikram dist import` uses.
+    let dst = persist_config(&config)?;
+    println!("applied preset `{name}` to {}", dst.display());
+    Ok(())
+}
+
+/// Back up config.json (same convention `vikram dist import` uses) and write `config`.
+/// Shared by preset apply and built-in provider `use` so both leave the same trail.
+fn persist_config(config: &Config) -> Result<PathBuf, String> {
     let dst = config_path();
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)
@@ -824,7 +853,106 @@ fn apply(name: &str, yes: bool) -> Result<(), String> {
     config
         .save()
         .map_err(|e| format!("cannot write {}: {e}", dst.display()))?;
-    println!("applied preset `{name}` to {}", dst.display());
+    Ok(dst)
+}
+
+/// The `PresetConfig` view of a built-in provider preset, so `use` goes through the same
+/// merge ([`apply_to`]) and diff ([`diff_lines`]) as a file preset.
+fn builtin_config(preset: &vikram_runtime::providers::ProviderPreset) -> PresetConfig {
+    PresetConfig {
+        base_url: Some(preset.base_url.to_owned()),
+        provider: Some(preset.kind.to_owned()),
+        api_key_env: Some(preset.api_key_env.to_owned()),
+        model: if preset.model.is_empty() {
+            None
+        } else {
+            Some(preset.model.to_owned())
+        },
+        ..PresetConfig::default()
+    }
+}
+
+/// Whether the durable config already points at this built-in preset's endpoint. The
+/// model is deliberately not compared: a preset's suggested model is a starting point,
+/// and an operator who picked another model on the same endpoint is still "on" it.
+fn builtin_is_active(config: &Config, preset: &vikram_runtime::providers::ProviderPreset) -> bool {
+    let kind = if config.provider.trim().is_empty() {
+        "openai"
+    } else {
+        config.provider.trim()
+    };
+    kind == preset.kind
+        && config.base_url.trim_end_matches('/') == preset.base_url.trim_end_matches('/')
+        && config.api_key_env == preset.api_key_env
+}
+
+fn providers() -> Result<(), String> {
+    let config = Config::load().map_err(|e| e.to_string())?;
+    println!(
+        "{:<10} {:<22} {:<10} {:<38} {:<24} model",
+        "id", "name", "kind", "base_url", "key env"
+    );
+    for preset in vikram_runtime::providers::PROVIDER_PRESETS {
+        let key_env = if preset.requires_key() {
+            preset.api_key_env
+        } else {
+            "(none — local)"
+        };
+        let model = if preset.model.is_empty() {
+            "(choose your own)"
+        } else {
+            preset.model
+        };
+        let marker = if builtin_is_active(&config, preset) {
+            "  <- active"
+        } else {
+            ""
+        };
+        println!(
+            "{:<10} {:<22} {:<10} {:<38} {:<24} {}{}",
+            preset.id, preset.name, preset.kind, preset.base_url, key_env, model, marker
+        );
+        println!("           {}", preset.notes);
+    }
+    println!(
+        "\napply one with `vikram presets use <id>`; keys are read from the named env var (or \
+         $VIKRAM_HOME/.env), never stored"
+    );
+    Ok(())
+}
+
+fn use_builtin(name: &str, yes: bool) -> Result<(), String> {
+    let preset = vikram_runtime::providers::provider_preset(name).ok_or_else(|| {
+        format!("no provider preset `{name}`; `vikram presets providers` lists them")
+    })?;
+    let preset_config = builtin_config(preset);
+    // Same rule as preset apply: work against the durable file, not flag overrides.
+    let mut config = Config::load().map_err(|e| e.to_string())?;
+    let lines = diff_lines(&config, &preset_config);
+    if lines.is_empty() {
+        println!(
+            "config already matches provider preset `{}`; nothing to do",
+            preset.id
+        );
+        return Ok(());
+    }
+    println!(
+        "applying provider preset `{}` ({}):",
+        preset.id, preset.name
+    );
+    for line in &lines {
+        println!("  {line}");
+    }
+    if !yes {
+        crate::dist::confirm(&format!("write {}? [y/N] ", config_path().display()))?;
+    }
+    apply_to(&mut config, &preset_config);
+    let dst = persist_config(&config)?;
+    println!(
+        "applied provider preset `{}` to {}",
+        preset.id,
+        dst.display()
+    );
     Ok(())
 }
 
@@ -874,7 +1002,9 @@ fn update(
 fn delete(name: &str) -> Result<(), String> {
     let path = preset_path(name)?;
     if !path.is_file() {
-        return Err(format!("no preset `{name}` (see `vikram presets list`)"));
+        return Err(format!(
+            "no preset `{name}` (see `vikram presets list`, or `vikram presets providers` for built-in endpoints)"
+        ));
     }
     std::fs::remove_file(&path).map_err(|e| format!("cannot delete {}: {e}", path.display()))?;
     println!("deleted preset `{name}`");
@@ -1481,6 +1611,67 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("JSON array"), "{err}");
+    }
+
+    #[test]
+    fn builtin_provider_presets_list_and_apply_round_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = home_guard(tmp.path());
+        write_config(tmp.path(), "gpt-old");
+
+        providers().unwrap();
+
+        use_builtin("groq", true).unwrap();
+        let applied = Config::load().unwrap();
+        assert_eq!(applied.provider, "openai");
+        assert_eq!(applied.base_url, "https://api.groq.com/openai/v1");
+        assert_eq!(applied.api_key_env, "GROQ_API_KEY");
+        assert_eq!(applied.model, "llama-3.3-70b-versatile");
+        // Untouched fields survive: the preset manages only the endpoint fields.
+        assert_eq!(applied.max_steps, 10);
+        assert!(
+            tmp.path().read_dir().unwrap().flatten().any(|e| e
+                .file_name()
+                .to_string_lossy()
+                .starts_with("config.json.bak-")),
+            "use backs up the old config like preset apply does"
+        );
+
+        // Applying the same preset again is an honest no-op.
+        use_builtin("groq", true).unwrap();
+
+        // A keyless local preset empties api_key_env — the sentinel the provider
+        // layer reads as "no key needed".
+        use_builtin("OLLAMA", true).unwrap();
+        let applied = Config::load().unwrap();
+        assert_eq!(applied.api_key_env, "");
+        assert_eq!(applied.base_url, "http://localhost:11434/v1");
+        // The model groq suggested stays: ollama names no model of its own.
+        assert_eq!(applied.model, "llama-3.3-70b-versatile");
+        assert!(applied.is_model_configured());
+
+        assert!(use_builtin("not-a-preset", true).is_err());
+        // The anthropic preset switches the provider kind, not just the URL.
+        use_builtin("anthropic", true).unwrap();
+        let applied = Config::load().unwrap();
+        assert_eq!(applied.provider, "anthropic");
+        assert_eq!(applied.api_key_env, "ANTHROPIC_API_KEY");
+    }
+
+    #[test]
+    fn builtin_config_marks_the_active_endpoint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = home_guard(tmp.path());
+        write_config(tmp.path(), "gpt-old");
+        let config = Config::load().unwrap();
+        let openai = vikram_runtime::providers::provider_preset("openai").unwrap();
+        assert!(builtin_is_active(&config, openai));
+        let groq = vikram_runtime::providers::provider_preset("groq").unwrap();
+        assert!(!builtin_is_active(&config, groq));
+        // A trailing slash on the configured URL is the same endpoint.
+        let mut slashed = config.clone();
+        slashed.base_url = format!("{}/", openai.base_url);
+        assert!(builtin_is_active(&slashed, openai));
     }
 
     #[test]

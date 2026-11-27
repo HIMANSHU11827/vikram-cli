@@ -1272,6 +1272,8 @@ pub enum StoreError {
     Io(#[from] std::io::Error),
     #[error("no job named `{0}`")]
     Missing(String),
+    #[error("kanban board: {0}")]
+    Kanban(#[from] vikram_store::StoreError),
 }
 
 #[cfg(test)]

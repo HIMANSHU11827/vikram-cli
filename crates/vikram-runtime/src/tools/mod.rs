@@ -12,6 +12,7 @@
 pub use crate::tools::core::*;
 
 pub use crate::tools::browser::*;
+pub(crate) use crate::tools::catalogue::*;
 pub(crate) use crate::tools::codeindex::*;
 pub(crate) use crate::tools::cross_check::*;
 pub(crate) use crate::tools::db::*;
@@ -43,12 +44,14 @@ pub(crate) use crate::tools::web::*;
 pub(crate) use crate::tools::worker_note::*;
 
 pub(crate) mod browser;
+pub(crate) mod catalogue;
 pub(crate) mod codeindex;
 pub(crate) mod core;
 pub(crate) mod cross_check;
 pub(crate) mod db;
 pub(crate) mod deploy;
 pub(crate) mod doc;
+pub(crate) mod families;
 pub(crate) mod fs;
 pub(crate) mod git;
 pub(crate) mod hive_roster;

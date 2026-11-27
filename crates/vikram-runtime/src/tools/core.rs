@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use vikram_contracts::{
@@ -7,6 +7,7 @@ use vikram_contracts::{
 };
 
 use crate::config::resolve_within;
+use crate::tools::families::SessionFacts;
 
 use crate::tools::*;
 
@@ -255,6 +256,7 @@ fn gate_for(name: &str) -> Option<ToolGate> {
         | "search.text"
         | "session.search"
         | "output.read"
+        | "tools.search"
         | "git"
         | "git.status"
         | "git.diff"
@@ -442,12 +444,21 @@ pub fn install_extension(factory: Extension) {
 }
 
 pub struct ToolRegistry {
-    tools: std::sync::Mutex<BTreeMap<String, Arc<dyn Tool>>>,
-    disabled: std::sync::Mutex<std::collections::HashSet<String>>,
+    tools: Arc<std::sync::Mutex<BTreeMap<String, Arc<dyn Tool>>>>,
+    disabled: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Tools the model has already been told about — by calling them, or by asking `tools.search`.
+    /// Sticky for the process lifetime: a tool that was callable a moment ago must not vanish from
+    /// the list and leave the model believing it hallucinated the capability.
+    sticky: Arc<std::sync::Mutex<BTreeSet<String>>>,
+    facts: SessionFacts,
 }
 
 impl ToolRegistry {
     pub fn new() -> Self {
+        Self::empty(SessionFacts::default())
+    }
+
+    fn empty(facts: SessionFacts) -> Self {
         let home = crate::config::vikram_home();
         let path = home.join("disabled_tools.json");
         let disabled = std::fs::read_to_string(&path)
@@ -456,20 +467,20 @@ impl ToolRegistry {
             .map(|v| v.into_iter().collect())
             .unwrap_or_default();
         Self {
-            tools: std::sync::Mutex::new(BTreeMap::new()),
-            disabled: std::sync::Mutex::new(disabled),
+            tools: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            disabled: Arc::new(std::sync::Mutex::new(disabled)),
+            sticky: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
+            facts,
         }
     }
 
-    /// The default set. Registering a tool is the only way to make it callable; there is no
-    /// dynamic loading from model output.
-    /// Built-ins plus one callable per tool a plugin declares in its manifest.
+    /// A registry with the shipped catalogue and the facts a workspace can offer.
     ///
-    /// A plugin that declares nothing changes nothing: the long tail of installed plugins keeps the
-    /// single generic `plugin.execute` door. Only installed and loaded plugins contribute, because a
-    /// plugin discovered in a cloned workspace must not gain a model-visible tool for free.
+    /// The factory is where inference starts: `with_plugins` is the production path and the only
+    /// one that looks at the machine. A bare registry (`with_builtins`) is deliberately fact-free,
+    /// so a test's answer never depends on whether the machine running it has a display.
     pub fn with_plugins(workspace: &std::path::Path) -> Self {
-        let registry = Self::with_builtins();
+        let mut declared: Vec<(String, crate::plugins::PluginTool)> = Vec::new();
         for plugin in crate::PluginRegistry::for_workspace(workspace).plugins() {
             if !plugin.installed || !plugin.loaded {
                 continue;
@@ -478,21 +489,35 @@ impl ToolRegistry {
                 continue;
             };
             for tool in manifest.tools {
-                let name = format!("plugin.{}", tool.name);
-                if registry.get(&name).is_some() {
-                    continue;
-                }
-                registry.register(Box::new(crate::tools::plugins::PluginToolCall::new(
-                    plugin.id(),
-                    tool,
-                )));
+                declared.push((plugin.id(), tool));
             }
+        }
+        let mut facts = crate::tools::families::detect(Some(workspace));
+        facts.plugins = !declared.is_empty();
+        let registry = Self::with_builtins_and(facts);
+        for (plugin, tool) in declared {
+            let name = format!("plugin.{}", tool.name);
+            if registry.contains(&name) {
+                continue;
+            }
+            registry.register(Box::new(crate::tools::plugins::PluginToolCall::new(
+                plugin, tool,
+            )));
         }
         registry
     }
 
     pub fn with_builtins() -> Self {
-        let registry = Self::new();
+        Self::with_builtins_and(SessionFacts::default())
+    }
+
+    fn with_builtins_and(facts: SessionFacts) -> Self {
+        let registry = Self::empty(facts);
+        registry.register(Box::new(ToolSearch::new(
+            Arc::clone(&registry.tools),
+            Arc::clone(&registry.disabled),
+            Arc::clone(&registry.sticky),
+        )));
         registry.register(Box::new(ReadFile));
         registry.register(Box::new(ListDir));
         registry.register(Box::new(DocRead));
@@ -618,9 +643,56 @@ impl ToolRegistry {
             .insert(tool.spec().name, Arc::from(tool));
     }
 
+    fn contains(&self, name: &str) -> bool {
+        self.tools.lock().expect("tools lock").contains_key(name)
+    }
+
     /// Cloned handle so a tool can be moved into a blocking task.
+    ///
+    /// Reading a tool is what makes it sticky: the execution path resolves every call through this
+    /// method, so a deferred tool that gets called anyway is in the next request's catalogue rather
+    /// than silently callable-but-unlisted.
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
-        self.tools.lock().expect("tools lock").get(name).cloned()
+        let tool = self.tools.lock().expect("tools lock").get(name).cloned();
+        if tool.is_some() {
+            self.sticky
+                .lock()
+                .expect("sticky lock")
+                .insert(name.to_owned());
+        }
+        tool
+    }
+
+    /// The discovery bridge over this registry's own maps, so it sees plugin callables and
+    /// extension families registered after it.
+    #[cfg(test)]
+    pub(crate) fn searcher(&self) -> ToolSearch {
+        ToolSearch::new(
+            Arc::clone(&self.tools),
+            Arc::clone(&self.disabled),
+            Arc::clone(&self.sticky),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sticky_names(&self) -> BTreeSet<String> {
+        self.sticky.lock().expect("sticky lock").clone()
+    }
+
+    /// A registry with explicit facts, so a test can ask what a display or an index would buy
+    /// without owning either.
+    #[cfg(test)]
+    pub(crate) fn with_session_facts(facts: SessionFacts) -> Self {
+        Self::with_builtins_and(facts)
+    }
+
+    /// A registry that ignores this machine's `disabled_tools.json`. The operator's own choices
+    /// must not decide whether a test passes.
+    #[cfg(test)]
+    pub(crate) fn with_builtins_ignoring_home() -> Self {
+        let registry = Self::with_builtins_and(SessionFacts::default());
+        registry.disabled.lock().expect("disabled lock").clear();
+        registry
     }
 
     pub fn specs(&self) -> Vec<ToolSpec> {
@@ -630,14 +702,17 @@ impl ToolRegistry {
             .expect("tools lock")
             .values()
             .filter(|t| !disabled.contains(&t.spec().name))
-            .map(|t| t.spec())
+            .map(|t| crate::tools::catalogue::refine(t.spec()))
             .collect()
     }
 
-    /// The schemas to send with a request in `mode`. What the model is told exists — not what the
-    /// host will run: every tool stays registered, and every call still passes policy.
+    /// The schemas to send with a request in `mode`: the posture's gate, then the families this
+    /// session needs, then the hard ceiling. What the model is told exists — not what the host will
+    /// run: every tool stays registered, and every call still passes policy.
     pub fn specs_for_mode(&self, mode: PermissionMode) -> Vec<ToolSpec> {
-        schemas_for_mode(mode, self.specs())
+        let specs = schemas_for_mode(mode, self.specs());
+        let sticky = self.sticky.lock().expect("sticky lock").clone();
+        crate::tools::families::admit(specs, self.facts, &sticky)
     }
 
     pub fn names(&self) -> Vec<String> {
@@ -970,13 +1045,13 @@ mod gate_tests {
         assert_eq!(
             counts,
             vec![
-                ("ask", 124),
-                ("edit-ok", 124),
-                ("allow-list", 124),
-                ("smart", 124),
-                ("unattended", 113),
-                ("yolo", 124),
-                ("plan", 58),
+                ("ask", 125),
+                ("edit-ok", 125),
+                ("allow-list", 125),
+                ("smart", 125),
+                ("unattended", 114),
+                ("yolo", 125),
+                ("plan", 59),
             ]
         );
     }
@@ -991,7 +1066,7 @@ mod gate_tests {
         assert!(unknown.is_empty(), "unclassified tools: {unknown:?}");
         assert_eq!(
             names.len(),
-            124,
+            125,
             "the builtin tool surface changed; classify the new tool in `gate_for` and update this \
              number only when the change is deliberate"
         );
@@ -1001,6 +1076,142 @@ mod gate_tests {
                 "`{name}` has no gate; add it to `gate_for` so a mode cannot silently hide it"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod surface_tests {
+    use super::*;
+    use crate::tools::families::schema_tokens;
+    use vikram_contracts::PermissionMode;
+
+    fn names(specs: &[ToolSpec]) -> Vec<&str> {
+        specs.iter().map(|spec| spec.name.as_str()).collect()
+    }
+
+    fn contains(names: &[&str], name: &str) -> bool {
+        names.contains(&name)
+    }
+
+    #[test]
+    fn the_default_request_fits_the_ceiling() {
+        let registry = ToolRegistry::with_builtins();
+        let specs = registry.specs_for_mode(PermissionMode::Ask);
+        let tokens = schema_tokens(&specs);
+        println!(
+            "default surface: {} tools, {tokens} schema tokens",
+            specs.len()
+        );
+        let names = names(&specs);
+
+        assert!(
+            specs.len() <= crate::tools::families::MAX_TOOLS,
+            "{} tools admitted: {names:?}",
+            specs.len()
+        );
+        assert!(
+            tokens <= crate::tools::families::MAX_SCHEMA_TOKENS,
+            "{tokens} schema tokens admitted"
+        );
+        for kept in [
+            "fs.read",
+            "fs.write",
+            "fs.edit",
+            "fs.list",
+            "search.text",
+            "shell.run",
+            "update_plan",
+            "ask_user",
+            "verify",
+            "git",
+            "tools.search",
+        ] {
+            assert!(contains(&names, kept), "the default surface lost `{kept}`");
+        }
+        for deferred in [
+            "media.play",
+            "computer.click",
+            "spawn_worker",
+            "terminal",
+            "plugin.execute",
+            "memory.save",
+            "lsp.hover",
+            "browser.fetch",
+            "message.poll",
+            "research",
+        ] {
+            assert!(
+                !contains(&names, deferred),
+                "`{deferred}` is deferred and must not cost schema tokens in a default request"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plan_request_is_still_a_bounded_read_only_surface() {
+        let specs = ToolRegistry::with_builtins().specs_for_mode(PermissionMode::Plan);
+        let names = names(&specs);
+
+        assert!(
+            specs.len() <= crate::tools::families::MAX_TOOLS,
+            "{} tools in plan",
+            specs.len()
+        );
+        assert!(contains(&names, "fs.read"));
+        assert!(contains(&names, "tools.search"));
+        assert!(!contains(&names, "shell.run"), "plan cannot execute");
+    }
+
+    #[test]
+    fn every_fact_at_once_still_fits_the_ceiling() {
+        let registry = ToolRegistry::with_session_facts(SessionFacts {
+            code_index: true,
+            display: true,
+            plugins: true,
+            gateway: true,
+            media: true,
+        });
+        let specs = registry.specs_for_mode(PermissionMode::Ask);
+        let tokens = schema_tokens(&specs);
+        println!(
+            "everything-on surface: {} tools, {tokens} schema tokens",
+            specs.len()
+        );
+
+        assert!(
+            specs.len() <= crate::tools::families::MAX_TOOLS,
+            "{} tools admitted with every family open",
+            specs.len()
+        );
+        assert!(
+            tokens <= crate::tools::families::MAX_SCHEMA_TOKENS,
+            "{tokens} schema tokens with every family open"
+        );
+        assert!(
+            names(&specs).contains(&"tools.search"),
+            "discovery survives the ceiling"
+        );
+    }
+
+    #[test]
+    fn inferred_families_ride_the_request_without_being_sticky() {
+        let registry = ToolRegistry::with_session_facts(SessionFacts {
+            code_index: true,
+            ..Default::default()
+        });
+        let names = {
+            let specs = registry.specs_for_mode(PermissionMode::Ask);
+            specs
+                .iter()
+                .map(|spec| spec.name.clone())
+                .collect::<Vec<_>>()
+        };
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+
+        assert!(contains(&names, "lsp.hover"));
+        assert!(contains(&names, "codeindex"));
+        assert!(!contains(&names, "computer.click"));
+        assert!(registry.sticky_names().is_empty());
     }
 }
 

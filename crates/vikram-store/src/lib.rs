@@ -4521,6 +4521,163 @@ impl Store {
         Ok(Some(row))
     }
 
+    /// Reclaim one `running` card whose last update is at or before `stale_before_ms`: it goes
+    /// back to `ready` so another claim can take it, or to `failed` once `attempts` has reached
+    /// `max_attempts` — a card that keeps losing its worker is a fact to surface, not a loop to
+    /// run forever. The UPDATE is still a compare-and-set on `status = 'running'`, so a worker
+    /// that reported in between keeps its card. Returns the reclaimed row, or `None` when the
+    /// card is not stale-running (or does not exist). Pass `u64::MAX` as `stale_before_ms` to
+    /// reclaim a running card regardless of age — the dead-session path uses that.
+    pub fn reclaim_kanban_card(
+        &self,
+        id: &KanbanCardId,
+        stale_before_ms: u64,
+        max_attempts: u32,
+        reason: &str,
+        now_ms: u64,
+    ) -> Result<Option<KanbanCardRow>> {
+        let conn = self.lock();
+        let mut row = {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {KANBAN_COLS} FROM kanban_cards WHERE id = ?1"
+            ))?;
+            let mut rows = stmt.query(params![id.as_str()])?;
+            match rows.next()? {
+                Some(row) => parse_kanban_card_row(row)?,
+                None => return Ok(None),
+            }
+        };
+        if row.status != KANBAN_RUNNING || row.updated_ms > stale_before_ms {
+            return Ok(None);
+        }
+        row.status = if row.attempts >= max_attempts.max(1) {
+            KANBAN_FAILED.to_owned()
+        } else {
+            KANBAN_READY.to_owned()
+        };
+        let note = format!("reclaimed: {reason}");
+        if row.notes.is_empty() {
+            row.notes = note;
+        } else {
+            row.notes.push('\n');
+            row.notes.push_str(&note);
+        }
+        if row.status == KANBAN_FAILED {
+            row.last_error = Some(format!("{reason} (attempts exhausted)"));
+        }
+        row.updated_ms = now_ms;
+        let changed = conn.execute(
+            "UPDATE kanban_cards SET status = ?2, notes = ?3, last_error = ?4, updated_ms = ?5
+             WHERE id = ?1 AND status = 'running'",
+            params![
+                row.id.as_str(),
+                row.status,
+                row.notes,
+                row.last_error,
+                row.updated_ms as i64,
+            ],
+        )?;
+        Ok((changed == 1).then_some(row))
+    }
+
+    /// Every `running` card stale past `stale_before_ms`, reclaimed in one pass. This is the
+    /// sweep the daemon runs each tick and `vikram kanban reclaim` runs on demand; the per-card
+    /// compare-and-set keeps it safe next to a live worker.
+    pub fn reclaim_stale_kanban_cards(
+        &self,
+        stale_before_ms: u64,
+        max_attempts: u32,
+        now_ms: u64,
+    ) -> Result<Vec<KanbanCardRow>> {
+        let ids: Vec<String> = {
+            let conn = self.lock();
+            let mut stmt = conn.prepare(
+                "SELECT id FROM kanban_cards WHERE status = 'running' AND updated_ms <= ?1",
+            )?;
+            stmt.query_map(params![stale_before_ms as i64], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut reclaimed = Vec::new();
+        for id in ids {
+            if let Some(row) = self.reclaim_kanban_card(
+                &KanbanCardId::new(id),
+                stale_before_ms,
+                max_attempts,
+                "no update past the stale window",
+                now_ms,
+            )? {
+                reclaimed.push(row);
+            }
+        }
+        Ok(reclaimed)
+    }
+
+    /// Return `failed` cards to `ready` while they still have claims left: `attempts` counts
+    /// claims, so a card under `max_attempts` earns another turn and one at the cap stays
+    /// `failed` — visible in `kanban list` rather than looping forever. This is the dispatcher's
+    /// retry path for a turn that ended badly; a worker that failed its own card on purpose gets
+    /// the same bounded retries.
+    pub fn requeue_failed_kanban_cards(
+        &self,
+        max_attempts: u32,
+        now_ms: u64,
+    ) -> Result<Vec<KanbanCardRow>> {
+        let ids: Vec<String> = {
+            let conn = self.lock();
+            let mut stmt = conn
+                .prepare("SELECT id FROM kanban_cards WHERE status = 'failed' AND attempts < ?1")?;
+            stmt.query_map(params![max_attempts.max(1) as i64], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut requeued = Vec::new();
+        for id in ids {
+            let id = KanbanCardId::new(id);
+            let Some(mut row) = self.get_kanban_card(&id)? else {
+                continue;
+            };
+            if row.status != KANBAN_FAILED || row.attempts >= max_attempts.max(1) {
+                continue;
+            }
+            row.status = KANBAN_READY.to_owned();
+            let note = "requeued for another attempt";
+            if row.notes.is_empty() {
+                row.notes = note.to_owned();
+            } else {
+                row.notes.push('\n');
+                row.notes.push_str(note);
+            }
+            row.updated_ms = now_ms;
+            let changed = self.lock().execute(
+                "UPDATE kanban_cards SET status = ?2, notes = ?3, updated_ms = ?4
+                 WHERE id = ?1 AND status = 'failed'",
+                params![
+                    row.id.as_str(),
+                    row.status,
+                    row.notes,
+                    row.updated_ms as i64,
+                ],
+            )?;
+            if changed == 1 {
+                requeued.push(row);
+            }
+        }
+        Ok(requeued)
+    }
+
+    /// Record which session is working a card. The daemon learns the session only after the
+    /// turn ends — `run_agent` creates it — so this is a post-hoc write, not part of the claim.
+    pub fn set_kanban_card_session(
+        &self,
+        id: &KanbanCardId,
+        session: Option<&SessionId>,
+    ) -> Result<bool> {
+        let changed = self.lock().execute(
+            "UPDATE kanban_cards SET session_id = ?2 WHERE id = ?1",
+            params![id.as_str(), session.map(|s| s.as_str().to_owned())],
+        )?;
+        Ok(changed == 1)
+    }
+
     // ---- retention --------------------------------------------------------
 
     /// Delete rows older than `max_age_ms` before `now_ms` from the append-only side tables
@@ -7508,5 +7665,169 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id.as_str(), "kanban-a");
         assert_eq!(rows[0].status, KANBAN_READY);
+    }
+
+    #[test]
+    fn a_stale_running_card_is_reclaimed_to_ready_and_the_cap_fails_it() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .create_kanban_card(&kanban_card("kanban-a", "crashed worker", KANBAN_READY))
+            .unwrap();
+        let id = KanbanCardId::new("kanban-a");
+        store.claim_kanban_card(&id, "worker-a", None, 10).unwrap();
+
+        // Fresh work is not stale: the sweep leaves it alone.
+        assert!(
+            store
+                .reclaim_kanban_card(&id, 5, 3, "test", 12)
+                .unwrap()
+                .is_none(),
+            "a card updated at ms 10 is not stale when the window ends at ms 5"
+        );
+
+        let reclaimed = store
+            .reclaim_kanban_card(&id, 15, 3, "worker gone", 20)
+            .unwrap()
+            .expect("the stale card is reclaimed");
+        assert_eq!(reclaimed.status, KANBAN_READY);
+        assert!(reclaimed.notes.contains("reclaimed: worker gone"));
+        assert_eq!(
+            reclaimed.attempts, 1,
+            "the claim already counted the attempt"
+        );
+
+        // Two more claims burn the cap; the third stale reclaim fails the card. The claim
+        // adopts the first claimant as assignee, so the retries come from the same worker.
+        store.claim_kanban_card(&id, "worker-a", None, 30).unwrap();
+        store
+            .reclaim_kanban_card(&id, 40, 3, "gone again", 50)
+            .unwrap();
+        store.claim_kanban_card(&id, "worker-a", None, 60).unwrap();
+        let failed = store
+            .reclaim_kanban_card(&id, 70, 3, "gone a third time", 80)
+            .unwrap()
+            .expect("attempts exhausted fails the card");
+        assert_eq!(failed.status, KANBAN_FAILED);
+        assert!(failed.last_error.is_some());
+    }
+
+    #[test]
+    fn reclaim_is_a_cas_so_a_reporting_worker_keeps_its_card() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .create_kanban_card(&kanban_card("kanban-a", "race the sweep", KANBAN_READY))
+            .unwrap();
+        let id = KanbanCardId::new("kanban-a");
+        store.claim_kanban_card(&id, "worker-a", None, 10).unwrap();
+
+        // The worker reports first; the reclaim's UPDATE then matches zero rows.
+        store
+            .update_kanban_card(&id, Some(KANBAN_REVIEW), None, None, 20)
+            .unwrap();
+        assert!(
+            store
+                .reclaim_kanban_card(&id, u64::MAX, 3, "sweep", 30)
+                .unwrap()
+                .is_none(),
+            "a card that left `running` cannot be reclaimed"
+        );
+        let card = store.get_kanban_card(&id).unwrap().unwrap();
+        assert_eq!(card.status, KANBAN_REVIEW);
+    }
+
+    #[test]
+    fn the_stale_sweep_only_touches_running_cards_past_the_window() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .create_kanban_card(&kanban_card("kanban-stale", "old", KANBAN_READY))
+            .unwrap();
+        store
+            .create_kanban_card(&kanban_card("kanban-fresh", "new", KANBAN_READY))
+            .unwrap();
+        store
+            .create_kanban_card(&kanban_card("kanban-done", "finished", KANBAN_DONE))
+            .unwrap();
+        let stale = KanbanCardId::new("kanban-stale");
+        let fresh = KanbanCardId::new("kanban-fresh");
+        store.claim_kanban_card(&stale, "w", None, 10).unwrap();
+        store.claim_kanban_card(&fresh, "w", None, 50).unwrap();
+
+        let reclaimed = store.reclaim_stale_kanban_cards(20, 3, 100).unwrap();
+        assert_eq!(reclaimed.len(), 1);
+        assert_eq!(reclaimed[0].id.as_str(), "kanban-stale");
+        assert_eq!(reclaimed[0].status, KANBAN_READY);
+        assert_eq!(
+            store.get_kanban_card(&fresh).unwrap().unwrap().status,
+            KANBAN_RUNNING
+        );
+    }
+
+    #[test]
+    fn failed_cards_requeue_only_while_claims_remain() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .create_kanban_card(&kanban_card("kanban-a", "retry me", KANBAN_READY))
+            .unwrap();
+        store
+            .create_kanban_card(&kanban_card("kanban-b", "spent", KANBAN_READY))
+            .unwrap();
+        let a = KanbanCardId::new("kanban-a");
+        let b = KanbanCardId::new("kanban-b");
+        store.claim_kanban_card(&a, "w", None, 10).unwrap();
+        store.claim_kanban_card(&b, "w", None, 10).unwrap();
+        store
+            .update_kanban_card(&a, Some(KANBAN_FAILED), Some("boom"), Some("err"), 20)
+            .unwrap();
+        store
+            .update_kanban_card(&b, Some(KANBAN_FAILED), None, Some("err"), 20)
+            .unwrap();
+        // Burn b's attempts to the cap: a claim only fires from `ready`, so each round
+        // requeues the card by hand the way an operator retry would.
+        for _ in 0..2 {
+            store
+                .update_kanban_card(&b, Some(KANBAN_READY), None, None, 30)
+                .unwrap();
+            store.claim_kanban_card(&b, "w", None, 31).unwrap();
+            store
+                .update_kanban_card(&b, Some(KANBAN_FAILED), None, None, 40)
+                .unwrap();
+        }
+
+        let requeued = store.requeue_failed_kanban_cards(3, 100).unwrap();
+        assert_eq!(requeued.len(), 1, "only the card under the cap requeues");
+        assert_eq!(requeued[0].id.as_str(), "kanban-a");
+        assert_eq!(requeued[0].status, KANBAN_READY);
+        assert!(requeued[0].notes.contains("requeued"));
+        assert_eq!(
+            store.get_kanban_card(&b).unwrap().unwrap().status,
+            KANBAN_FAILED,
+            "a card at the attempt cap stays failed"
+        );
+    }
+
+    #[test]
+    fn the_claiming_session_is_recorded_after_the_fact() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .create_kanban_card(&kanban_card("kanban-a", "tracked", KANBAN_READY))
+            .unwrap();
+        let id = KanbanCardId::new("kanban-a");
+        store.claim_kanban_card(&id, "daemon", None, 10).unwrap();
+        assert_eq!(
+            store.get_kanban_card(&id).unwrap().unwrap().session_id,
+            None
+        );
+
+        assert!(
+            store
+                .set_kanban_card_session(&id, Some(&SessionId::new("ses-1")))
+                .unwrap()
+        );
+        let card = store.get_kanban_card(&id).unwrap().unwrap();
+        assert_eq!(card.session_id, Some(SessionId::new("ses-1")));
+        assert_eq!(
+            card.updated_ms, 10,
+            "recording the session is not an update"
+        );
     }
 }

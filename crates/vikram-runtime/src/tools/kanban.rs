@@ -58,8 +58,10 @@ fn claimant(ctx: &ToolContext) -> Option<String> {
 fn transition_allowed(from: &str, to: &str) -> bool {
     matches!(
         (from, to),
-        (KANBAN_RUNNING, KANBAN_REVIEW | KANBAN_DONE | KANBAN_FAILED | KANBAN_READY)
-            | (KANBAN_REVIEW, KANBAN_DONE | KANBAN_FAILED)
+        (
+            KANBAN_RUNNING,
+            KANBAN_REVIEW | KANBAN_DONE | KANBAN_FAILED | KANBAN_READY
+        ) | (KANBAN_REVIEW, KANBAN_DONE | KANBAN_FAILED)
             | (KANBAN_FAILED, KANBAN_READY)
     )
 }

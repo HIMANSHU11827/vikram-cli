@@ -67,6 +67,11 @@ pub struct Config {
     /// memory. `0` disables the nudge. Defaults to 10.
     #[serde(default = "default_memory_nudge_interval")]
     pub memory_nudge_interval: u64,
+    /// How many times a turn that changed files is sent back to verify before its answer is
+    /// delivered. The answer being held is delivered when the budget runs out, so `0` is legal
+    /// and simply delivers the first text-only answer. Defaults to 3.
+    #[serde(default = "default_verification_nudge_limit")]
+    pub verification_nudge_limit: u32,
     /// A cheaper model used only to name sessions. Empty means the main model is used. Title
     /// generation is a few words of output, so spending the reasoning model on it is waste the
     /// operator pays for on every new conversation.
@@ -76,6 +81,16 @@ pub struct Config {
     /// Whether the selected model/provider has thinking/reasoning enabled. Drives Thinking vs Working labels.
     #[serde(default)]
     pub thinking: bool,
+    /// Token budget to ask for when `thinking` is on, for providers whose models take one.
+    /// `None` — the default — means [`crate::provider::ThinkingConfig::DEFAULT_BUDGET_TOKENS`],
+    /// so a file written when `thinking` was a bare boolean keeps its old meaning.
+    #[serde(default)]
+    pub thinking_budget_tokens: Option<u32>,
+    /// Reasoning level to ask for, for models that take a level instead of a token budget
+    /// (OpenAI's `reasoning_effort`, Anthropic's adaptive `output_config.effort`). `None` sends
+    /// nothing rather than a level the operator never chose.
+    #[serde(default)]
+    pub thinking_effort: Option<ThinkingEffort>,
     /// The posture toward prompts this process starts in. Changeable live in the terminal
     /// interface; the headless path takes it from here or from `--mode`.
     pub mode: PermissionMode,
@@ -188,6 +203,40 @@ impl CompanionMode {
     }
 }
 
+/// How much reasoning to ask a model for, on endpoints that take a level rather than a token
+/// budget. Kept as an enum so a typo in the file is a parse error the operator hears about rather
+/// than a level nothing honours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingEffort {
+    Low,
+    Medium,
+    High,
+}
+
+impl ThinkingEffort {
+    /// The three words the file accepts, in the order a cycle visits them.
+    pub const NAMES: &'static str = "low, medium, high";
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    /// Parse one of [`Self::NAMES`], ignoring surrounding whitespace and case.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
+}
+
 /// Restrictions on mode *availability*, as distinct from the mode itself. `mode` says what this
 /// process does; these say what it is allowed to say.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -266,6 +315,10 @@ fn default_true() -> bool {
 
 fn default_memory_nudge_interval() -> u64 {
     10
+}
+
+fn default_verification_nudge_limit() -> u32 {
+    3
 }
 
 /// A minute of silence from a model endpoint is already the wrong experience; ten is a hang.
@@ -621,9 +674,12 @@ impl Default for Config {
             stream_silence_secs: 60,
             learning_review_every: 0,
             memory_nudge_interval: 10,
+            verification_nudge_limit: 3,
             title_model: String::new(),
             ascii_fallback: false,
             thinking: false,
+            thinking_budget_tokens: None,
+            thinking_effort: None,
             mode: PermissionMode::default(),
             security: SecurityConfig::default(),
             theme: ThemeConfig::default(),
@@ -713,9 +769,18 @@ impl Config {
             .unwrap_or_else(|| PathBuf::from("."))
     }
 
-    /// A request is possible only when both an endpoint and a key exist.
+    /// A request is possible only when both an endpoint and a way to authenticate exist.
+    /// An *empty* `api_key_env` names no variable at all: the openai-compatible kind then
+    /// talks to a keyless local server (Ollama, LM Studio) and sends no bearer token. Every
+    /// other kind — and an unset-but-named variable — still needs the key to resolve.
     pub fn is_model_configured(&self) -> bool {
-        !self.model.trim().is_empty() && self.api_key().is_some()
+        if self.model.trim().is_empty() {
+            return false;
+        }
+        if self.api_key().is_some() {
+            return true;
+        }
+        self.api_key_env.trim().is_empty() && matches!(self.provider.trim(), "" | "openai")
     }
 }
 
@@ -1403,6 +1468,74 @@ mod tests {
         assert!(cfg.evolution.auto_cycle);
         assert!(cfg.evolution.auto_benchmark);
         assert_eq!(cfg.evolution.cycle_interval_hours, 6);
+    }
+
+    #[test]
+    fn a_bool_thinking_flag_still_loads_and_means_a_default_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"model":"m","api_key_env":"K","max_steps":8,"thinking":true}"#,
+        )
+        .unwrap();
+
+        let config = Config::load().unwrap();
+        let thinking = crate::provider::ThinkingConfig::from_config(&config);
+        assert!(thinking.is_enabled(), "a bare `thinking: true` turns it on");
+        assert_eq!(
+            thinking.budget_tokens(),
+            crate::provider::ThinkingConfig::DEFAULT_BUDGET_TOKENS,
+            "an old file names no budget, so the sane default is the one used"
+        );
+        assert_eq!(
+            thinking.effort(),
+            None,
+            "no level was chosen in the file, so none is invented"
+        );
+    }
+
+    #[test]
+    fn thinking_false_stays_disabled_whatever_budget_or_effort_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"model":"m","api_key_env":"K","thinking":false,"thinking_budget_tokens":8192,"thinking_effort":"high"}"#,
+        )
+        .unwrap();
+
+        let config = Config::load().unwrap();
+        assert_eq!(config.thinking_budget_tokens, Some(8192));
+        assert_eq!(config.thinking_effort, Some(ThinkingEffort::High));
+        assert!(
+            !crate::provider::ThinkingConfig::from_config(&config).is_enabled(),
+            "`thinking: false` is the switch, and it is off"
+        );
+    }
+
+    #[test]
+    fn an_explicit_budget_and_effort_reach_the_request_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"model":"m","api_key_env":"K","thinking":true,"thinking_budget_tokens":6144,"thinking_effort":"low"}"#,
+        )
+        .unwrap();
+
+        let thinking = crate::provider::ThinkingConfig::from_config(&Config::load().unwrap());
+        assert_eq!(thinking.budget_tokens(), 6144);
+        assert_eq!(thinking.effort(), Some(ThinkingEffort::Low));
+    }
+
+    #[test]
+    fn an_unknown_effort_level_is_refused_rather_than_dropped() {
+        let refused = serde_json::from_str::<Config>(r#"{"thinking_effort":"maximum"}"#);
+        assert!(
+            refused.is_err(),
+            "a typo must be a parse error the operator hears about, not a level nothing honours"
+        );
     }
 
     #[test]

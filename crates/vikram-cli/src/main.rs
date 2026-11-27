@@ -520,6 +520,19 @@ enum KanbanAction {
         #[arg(long)]
         error: Option<String>,
     },
+    /// Return `running` cards whose worker went quiet to `ready` — the same reclaim the
+    /// daemon's sweep runs each tick, on demand.
+    Reclaim {
+        /// Minutes a card may sit `running` without an update before it is reclaimed.
+        #[arg(long, default_value_t = 15)]
+        stale_minutes: u64,
+        /// Claims allowed before a stale card is failed instead of requeued.
+        #[arg(long, default_value_t = 3)]
+        max_attempts: u32,
+    },
+    /// What the daemon's dispatcher sees: cards by status, stale `running` work, and the
+    /// `ready` cards it would claim.
+    DispatchStatus,
 }
 
 #[derive(Debug, Subcommand)]

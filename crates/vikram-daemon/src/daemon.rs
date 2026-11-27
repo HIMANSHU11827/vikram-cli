@@ -25,6 +25,11 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
+use vikram_contracts::SessionId;
+use vikram_store::{
+    KANBAN_FAILED, KANBAN_READY, KANBAN_REVIEW, KANBAN_RUNNING, KanbanCardId, KanbanCardRow,
+    Store as Board,
+};
 
 use crate::heartbeat::{Beat, BeatKind, Heartbeat, Policy};
 use crate::jobs::{Claimed, JobManager};
@@ -44,6 +49,16 @@ pub const DEFAULT_JOB_TIMEOUT_MS: Millis = 10 * 60_000;
 /// How late a slot may be before it is skipped instead of run. A laptop closed overnight should not
 /// wake up and run every ten minute check it missed while it slept.
 pub const DEFAULT_CATCH_UP_MS: Millis = 30 * 60_000;
+
+/// The identity a daemon-claimed card is assigned to. The CAS claim adopts it like any worker
+/// name, and a card created `--assignee daemon` (or left unassigned) is the dispatcher's work.
+pub const KANBAN_DISPATCHER: &str = "daemon";
+/// A card `running` this long without an update is presumed abandoned — the agent-turn deadline
+/// plus the grace a `Finished` needs to be collected, so a live worker cannot be reclaimed
+/// underneath itself.
+pub const KANBAN_STALE_MS: Millis = DEFAULT_JOB_TIMEOUT_MS + 5 * 60_000;
+/// Claims a card may burn before the sweep stops requeueing it and leaves it `failed`.
+pub const KANBAN_MAX_ATTEMPTS: u32 = 3;
 
 /// The work a dispatch hands to the pool: one boxed future that owns everything it needs.
 type Work = Pin<Box<dyn Future<Output = RunOutcome> + Send>>;
@@ -262,6 +277,12 @@ pub struct TickReport {
     pub triggered: Vec<String>,
     /// Jobs and notifications quiet hours or presence held back this pass.
     pub suppressed: Vec<String>,
+    /// Cards the sweep claimed for a dispatcher turn this pass.
+    pub kanban_dispatched: Vec<String>,
+    /// Cards the sweep returned to `ready` or `failed` this pass.
+    pub kanban_reclaimed: Vec<String>,
+    /// Failed cards the sweep returned to `ready` for another attempt this pass.
+    pub kanban_requeued: Vec<String>,
 }
 
 impl TickReport {
@@ -272,6 +293,9 @@ impl TickReport {
             && self.refused.is_empty()
             && self.triggered.is_empty()
             && self.suppressed.is_empty()
+            && self.kanban_dispatched.is_empty()
+            && self.kanban_reclaimed.is_empty()
+            && self.kanban_requeued.is_empty()
     }
 }
 
@@ -291,6 +315,11 @@ pub struct Daemon {
     /// Woken by [`EventBus::emit`] so a signal does not wait out the tick interval.
     wake: Arc<Notify>,
     bus: EventBus,
+    /// The kanban board on the same `vikram.db`, opened lazily: a home that has never run the
+    /// runtime has no file to open, and the sweep stays out of its way until one exists.
+    board: Option<Board>,
+    /// Card ids with a dispatcher turn in flight; `Finished` results route by this set.
+    kanban_running: Vec<String>,
 }
 
 impl Daemon {
@@ -313,6 +342,8 @@ impl Daemon {
             results,
             wake,
             bus,
+            board: None,
+            kanban_running: Vec::new(),
         }
     }
 
@@ -444,6 +475,9 @@ impl Daemon {
             }
         }
 
+        // The board is swept before results are collected so a card reclaimed or dispatched
+        // this pass settles on the next one, same as a job.
+        self.kanban_sweep(now, &mut report)?;
         self.collect(&mut report, now).await?;
         self.reconcile_lost(now)?;
         self.sweep_state()?;
@@ -511,6 +545,187 @@ impl Daemon {
             if job.next_run_ms.is_none() {
                 self.store.set_enabled(&job.id, false, now)?;
             }
+        }
+        Ok(())
+    }
+
+    /// The board on the shared `vikram.db`, opened on first use. A home with no database yet
+    /// has no board to sweep, so the sweep is a no-op until the runtime writes one.
+    fn board(&mut self) -> Result<Option<Board>, StoreError> {
+        if let Some(board) = &self.board {
+            return Ok(Some(board.clone()));
+        }
+        let path = self.home.join("vikram.db");
+        if !path.exists() {
+            return Ok(None);
+        }
+        let board = Board::open(&path)?;
+        self.board = Some(board.clone());
+        Ok(Some(board))
+    }
+
+    /// The kanban half of a tick: reclaim cards whose worker is gone, requeue bounded retries,
+    /// then claim the `ready` cards the dispatcher owns and hand each one an agent turn through
+    /// the same pool and runner a cron `agent` job uses.
+    ///
+    /// What this does *not* do is invent a second executor: the work is `runner::run_agent`,
+    /// the ceiling is the pool's `Agent` class shared with scheduled turns, and the card's own
+    /// `kanban.*` tools are how the worker reports. A card the turn leaves `running` is
+    /// settled here; `todo` cards have no dependency model to promote on, and `review` cards
+    /// wait for a human by design.
+    fn kanban_sweep(&mut self, now: Millis, report: &mut TickReport) -> Result<(), StoreError> {
+        let Some(board) = self.board()? else {
+            return Ok(());
+        };
+        let stale_before = now.saturating_sub(KANBAN_STALE_MS).max(0) as u64;
+        let now_u64 = now.max(0) as u64;
+        for card in board.reclaim_stale_kanban_cards(stale_before, KANBAN_MAX_ATTEMPTS, now_u64)? {
+            self.store
+                .audit("kanban.reclaim", card.id.as_str(), &card.status, now)?;
+            report.kanban_reclaimed.push(card.id.as_str().to_owned());
+        }
+        // A card whose claiming session no longer exists is dead work however fresh its
+        // timestamp: reclaim it now instead of waiting out the stale window.
+        for card in board.list_kanban_cards(Some(KANBAN_RUNNING), None)? {
+            let Some(session) = &card.session_id else {
+                continue;
+            };
+            if board.get_session(session)?.is_some() {
+                continue;
+            }
+            if let Some(row) = board.reclaim_kanban_card(
+                &KanbanCardId::new(card.id.as_str()),
+                u64::MAX,
+                KANBAN_MAX_ATTEMPTS,
+                "claiming session is gone",
+                now_u64,
+            )? {
+                self.store
+                    .audit("kanban.reclaim", row.id.as_str(), &row.status, now)?;
+                report.kanban_reclaimed.push(row.id.as_str().to_owned());
+            }
+        }
+        // Bounded retry: a failed card under the attempt cap goes back to `ready`; at the cap
+        // it stays `failed` where `kanban list` shows it.
+        for card in board.requeue_failed_kanban_cards(KANBAN_MAX_ATTEMPTS, now_u64)? {
+            self.store
+                .audit("kanban.requeue", card.id.as_str(), "ready", now)?;
+            report.kanban_requeued.push(card.id.as_str().to_owned());
+        }
+        for card in board.list_kanban_cards(Some(KANBAN_READY), None)? {
+            // Only unassigned cards and cards addressed to the dispatcher are its work; a
+            // card assigned to a bot waits for that bot's claim.
+            let ours = card
+                .assignee
+                .as_deref()
+                .map(|assignee| assignee == KANBAN_DISPATCHER)
+                .unwrap_or(true);
+            if !ours || self.kanban_running.contains(&card.id.as_str().to_owned()) {
+                continue;
+            }
+            if !self.pool.has_room(TaskClass::Agent) {
+                break;
+            }
+            // The CAS claim is the same one `kanban.claim` runs: a card another worker took
+            // between the list and here simply does not dispatch.
+            if board.claim_kanban_card(
+                &KanbanCardId::new(card.id.as_str()),
+                KANBAN_DISPATCHER,
+                None,
+                now_u64,
+            )? {
+                self.dispatch_card(card, now, report)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Hand one claimed card to the pool as an agent turn. A pool that refuses the dispatch
+    /// releases the claim back to `ready` — no free slot is not a card failure.
+    fn dispatch_card(
+        &mut self,
+        card: KanbanCardRow,
+        now: Millis,
+        report: &mut TickReport,
+    ) -> Result<(), StoreError> {
+        let id = card.id.as_str().to_owned();
+        let card_id = KanbanCardId::new(id.clone());
+        let timeout = Duration::from_millis(DEFAULT_JOB_TIMEOUT_MS as u64);
+        match self
+            .pool
+            .dispatch(id.clone(), TaskClass::Agent, kanban_work(card, timeout))
+        {
+            Ok(()) => {
+                self.kanban_running.push(id.clone());
+                self.store
+                    .audit("kanban.dispatch", &id, KANBAN_DISPATCHER, now)?;
+                report.kanban_dispatched.push(id);
+                Ok(())
+            }
+            Err(err) => {
+                if let Some(board) = self.board()? {
+                    let _ = board.reclaim_kanban_card(
+                        &card_id,
+                        u64::MAX,
+                        KANBAN_MAX_ATTEMPTS,
+                        &format!("dispatch refused: {err}"),
+                        now.max(0) as u64,
+                    );
+                }
+                report.refused.push(format!("kanban {id}: {err}"));
+                Ok(())
+            }
+        }
+    }
+
+    /// Close out a card turn. The outcome decides only when the card is still `running` — a
+    /// worker that moved its own card through `kanban.update` already reported, and the sweep
+    /// does not overwrite it. An ok turn that never reported lands in `review`, not `done`:
+    /// the work finished but nobody said it was right.
+    fn settle_card(&mut self, done: &Finished, now: Millis) -> Result<(), StoreError> {
+        let Some(board) = self.board()? else {
+            return Ok(());
+        };
+        let id = KanbanCardId::new(done.id.clone());
+        if let Some(session) = &done.outcome.session {
+            let _ = board.set_kanban_card_session(&id, Some(&SessionId::new(session)));
+        }
+        if done.cancelled {
+            // A cancelled turn is not a failure: the claim goes back like a reclaim.
+            let _ = board.reclaim_kanban_card(
+                &id,
+                u64::MAX,
+                KANBAN_MAX_ATTEMPTS,
+                "worker cancelled",
+                now.max(0) as u64,
+            );
+            return Ok(());
+        }
+        let Ok(Some(card)) = board.get_kanban_card(&id) else {
+            return Ok(());
+        };
+        let ok = done.outcome.ok;
+        let update: Option<(&str, Option<String>, Option<String>)> =
+            match (ok, card.status.as_str()) {
+                (true, KANBAN_RUNNING) => Some((
+                    KANBAN_REVIEW,
+                    Some(format!("turn finished: {}", done.outcome.summary())),
+                    None,
+                )),
+                (false, KANBAN_RUNNING | KANBAN_REVIEW) => {
+                    Some((KANBAN_FAILED, None, done.outcome.error.clone()))
+                }
+                _ => None,
+            };
+        if let Some((status, notes, error)) = update {
+            board.update_kanban_card(
+                &id,
+                Some(status),
+                notes.as_deref(),
+                error.as_deref(),
+                now.max(0) as u64,
+            )?;
+            self.store.audit("kanban.settle", &done.id, status, now)?;
         }
         Ok(())
     }
@@ -799,6 +1014,9 @@ impl Daemon {
             {
                 let running = self.running.remove(index);
                 self.settle(&running, done, now, report).await?;
+            } else if let Some(index) = self.kanban_running.iter().position(|id| id == &done.id) {
+                self.kanban_running.remove(index);
+                self.settle_card(done, now)?;
             }
         }
         report.finished = finished;
@@ -1100,6 +1318,39 @@ fn work_for(job: &Job, timeout: Millis, stop: Option<runner::StopProbe>) -> Work
             }
         }
     })
+}
+
+/// One card's turn: the same unattended agent runtime a cron `agent` job gets, prompted with
+/// the card's brief. The session it opens carries the `kanban.*` tools, so the worker reports
+/// its own card; the sweep only settles what the turn left `running`.
+fn kanban_work(card: KanbanCardRow, timeout: Duration) -> Work {
+    Box::pin(async move {
+        let config = match vikram_runtime::config::Config::load() {
+            Ok(config) => config,
+            Err(err) => return RunOutcome::failed(format!("config: {err}")),
+        };
+        let request = AgentRequest::new(kanban_prompt(&card)).title(card.title.clone());
+        runner::run_agent(config, request, timeout).await
+    })
+}
+
+/// The brief a dispatcher turn starts from: the card's own words plus where the answer goes.
+fn kanban_prompt(card: &KanbanCardRow) -> String {
+    let mut prompt = format!(
+        "Work kanban card `{}`.\n\nTitle: {}\n",
+        card.id.as_str(),
+        card.title
+    );
+    if !card.description.trim().is_empty() {
+        prompt.push_str(&format!("\nBrief:\n{}\n", card.description.trim()));
+    }
+    prompt.push_str(
+        "\nThe card is already claimed and `running` under the daemon. Do the work, then report \
+         where it stands with the `kanban.update` tool — `done` when finished, `review` when it \
+         needs a human look, `failed` with `error` when it cannot be completed. `kanban.show` \
+         reads the card back if you need its notes.",
+    );
+    prompt
 }
 
 fn class_of(mode: JobMode) -> TaskClass {
@@ -2145,5 +2396,169 @@ mod tests {
         let idle = daemon.tick(time::now_ms()).await.unwrap();
         assert!(idle.triggered.is_empty(), "{:?}", idle.triggered);
         assert_eq!(store.runs_for(&job.id, 5).unwrap().len(), 1);
+    }
+
+    fn kanban_row(id: &str, status: &str) -> KanbanCardRow {
+        KanbanCardRow {
+            id: KanbanCardId::new(id),
+            title: format!("card {id}"),
+            description: String::new(),
+            status: status.to_string(),
+            assignee: None,
+            session_id: None,
+            priority: 0,
+            notes: String::new(),
+            created_ms: 1,
+            updated_ms: 1,
+            attempts: 0,
+            last_error: None,
+        }
+    }
+
+    fn board(home: &Path) -> Board {
+        Board::open(&home.join("vikram.db")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_stale_running_card_is_reclaimed_by_the_sweep() {
+        let store = store();
+        let dir = home();
+        let board = board(dir.path());
+        let now = time::now_ms();
+        board
+            .create_kanban_card(&kanban_row("kanban-stale", KANBAN_READY))
+            .unwrap();
+        // Claimed long enough ago that the whole stale window has passed.
+        let claimed_at = (now - 2 * KANBAN_STALE_MS).max(0) as u64;
+        assert!(
+            board
+                .claim_kanban_card(
+                    &KanbanCardId::new("kanban-stale"),
+                    "worker-a",
+                    None,
+                    claimed_at,
+                )
+                .unwrap()
+        );
+
+        let mut daemon = Daemon::new(store, dir.path()).with_tick_ms(50);
+        let report = daemon.tick(now).await.unwrap();
+        assert_eq!(report.kanban_reclaimed, vec!["kanban-stale".to_string()]);
+        let card = board
+            .get_kanban_card(&KanbanCardId::new("kanban-stale"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(card.status, KANBAN_READY);
+        assert_eq!(card.assignee.as_deref(), Some("worker-a"));
+        assert!(card.notes.contains("reclaimed"), "{}", card.notes);
+    }
+
+    #[tokio::test]
+    async fn a_running_card_whose_session_is_gone_is_reclaimed() {
+        let store = store();
+        let dir = home();
+        let board = board(dir.path());
+        let now = time::now_ms();
+        let mut card = kanban_row("kanban-dead", KANBAN_RUNNING);
+        card.assignee = Some("worker-a".into());
+        card.session_id = Some(SessionId::new("ses-gone"));
+        card.updated_ms = now.max(0) as u64;
+        board.create_kanban_card(&card).unwrap();
+
+        let mut daemon = Daemon::new(store, dir.path()).with_tick_ms(50);
+        let report = daemon.tick(now).await.unwrap();
+        assert_eq!(report.kanban_reclaimed, vec!["kanban-dead".to_string()]);
+        let card = board
+            .get_kanban_card(&KanbanCardId::new("kanban-dead"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(card.status, KANBAN_READY);
+        assert!(card.notes.contains("session is gone"), "{}", card.notes);
+    }
+
+    // The env lock must span the whole test: the dispatched turn reads VIKRAM_HOME from a
+    // spawned task while the test is still awaiting ticks.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_ready_card_is_claimed_dispatched_and_settled_without_a_model() {
+        let _guard = crate::HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = home();
+        // No config.json under this home: the turn fails fast on "model not configured",
+        // which is exactly the failure path a dispatcher must settle honestly.
+        unsafe { std::env::set_var("VIKRAM_HOME", dir.path()) };
+        let store = store();
+        let board = board(dir.path());
+        board
+            .create_kanban_card(&kanban_row("kanban-job", KANBAN_READY))
+            .unwrap();
+
+        let mut daemon = Daemon::new(store, dir.path()).with_tick_ms(50);
+        let first = daemon.tick(time::now_ms()).await.unwrap();
+        assert_eq!(first.kanban_dispatched, vec!["kanban-job".to_string()]);
+        let claimed = board
+            .get_kanban_card(&KanbanCardId::new("kanban-job"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.status, KANBAN_RUNNING);
+        assert_eq!(claimed.assignee.as_deref(), Some(KANBAN_DISPATCHER));
+        assert_eq!(claimed.attempts, 1);
+
+        // Each failed turn is requeued while attempts remain, so the card burns the cap and
+        // stays `failed` — the bounded retry the sweep promises.
+        let mut settled = None;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            daemon.tick(time::now_ms()).await.unwrap();
+            let card = board
+                .get_kanban_card(&KanbanCardId::new("kanban-job"))
+                .unwrap()
+                .unwrap();
+            if card.status == KANBAN_FAILED && card.attempts >= KANBAN_MAX_ATTEMPTS {
+                settled = Some(card);
+                break;
+            }
+        }
+        let card = settled.expect("the card settles failed at the attempt cap");
+        assert!(card.last_error.is_some(), "the failure says why");
+        assert!(daemon.kanban_running.is_empty());
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_card_assigned_to_a_bot_is_not_the_dispatchers_work() {
+        let _guard = crate::HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = home();
+        // The dispatched card's turn must not read the operator's real config.
+        unsafe { std::env::set_var("VIKRAM_HOME", dir.path()) };
+        let store = store();
+        let board = board(dir.path());
+        let mut card = kanban_row("kanban-bot", KANBAN_READY);
+        card.assignee = Some("bot-a".into());
+        board.create_kanban_card(&card).unwrap();
+        // A card for the dispatcher itself is claimed like an unassigned one.
+        board
+            .create_kanban_card(&kanban_row("kanban-daemon", KANBAN_READY))
+            .unwrap();
+        let ours = board
+            .get_kanban_card(&KanbanCardId::new("kanban-daemon"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(ours.assignee, None);
+
+        let mut daemon = Daemon::new(store, dir.path()).with_tick_ms(50);
+        let report = daemon.tick(time::now_ms()).await.unwrap();
+        assert_eq!(report.kanban_dispatched, vec!["kanban-daemon".to_string()]);
+        let bot_card = board
+            .get_kanban_card(&KanbanCardId::new("kanban-bot"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            bot_card.status, KANBAN_READY,
+            "a bot's card waits for the bot"
+        );
     }
 }

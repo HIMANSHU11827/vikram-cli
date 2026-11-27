@@ -19,6 +19,7 @@ use std::process::Command;
 use vikram_contracts::PermissionMode;
 use vikram_runtime::RuntimeHandle;
 use vikram_runtime::config::{CompanionMode, Config, FallbackEndpoint, ModeAvailability};
+use vikram_runtime::provider::is_provider_kind;
 use vikram_voice::VoiceConfig;
 
 /// Apply one `key = value` to a configuration in memory.
@@ -43,6 +44,40 @@ pub fn apply_setting(config: &mut Config, key: &str, value: &str) -> Result<(), 
             config.api_key_env = value.to_owned();
             Ok(())
         }
+        "provider" => {
+            let kind = value.trim();
+            if !is_provider_kind(kind) {
+                return Err(format!(
+                    "unknown provider `{value}`; expected `openai` or `anthropic`"
+                ));
+            }
+            config.provider = if kind.is_empty() {
+                "openai".to_owned()
+            } else {
+                kind.to_owned()
+            };
+            Ok(())
+        }
+        "fallback_model" => {
+            config.fallback_model = value.to_owned();
+            Ok(())
+        }
+        "memory_provider" => {
+            config.memory_provider = value.to_owned();
+            Ok(())
+        }
+        "stream_silence_secs" => value
+            .parse::<u64>()
+            .map(|v| config.stream_silence_secs = v)
+            .map_err(|_| "expected an integer".to_owned()),
+        "learning_review_every" => value
+            .parse::<u64>()
+            .map(|v| config.learning_review_every = v)
+            .map_err(|_| "expected an integer".to_owned()),
+        "memory_nudge_interval" => value
+            .parse::<u64>()
+            .map(|v| config.memory_nudge_interval = v)
+            .map_err(|_| "expected an integer".to_owned()),
         "fallback_endpoints" => {
             config.fallback_endpoints = parse_fallback_endpoints(value)?;
             Ok(())
@@ -138,6 +173,27 @@ pub fn apply_setting(config: &mut Config, key: &str, value: &str) -> Result<(), 
             .parse::<u64>()
             .map(|v| config.context.hive_budget_tokens = v)
             .map_err(|_| "expected an integer".to_owned()),
+        "context.project_budget_tokens" => value
+            .parse::<u64>()
+            .map(|v| config.context.project_budget_tokens = v)
+            .map_err(|_| "expected an integer".to_owned()),
+        "search.backend" => serde_json::from_value::<vikram_runtime::config::SearchBackend>(
+            serde_json::Value::String(value.to_owned()),
+        )
+        .map(|v| config.search.backend = v)
+        .map_err(|_| "unknown search backend (auto | brave | bing)".to_owned()),
+        "search.api_key_env" => {
+            config.search.api_key_env = value.to_owned();
+            Ok(())
+        }
+        "search.brave_endpoint" => {
+            config.search.brave_endpoint = value.to_owned();
+            Ok(())
+        }
+        "search.bing_endpoint" => {
+            config.search.bing_endpoint = value.to_owned();
+            Ok(())
+        }
         "companion" => match CompanionMode::parse(value) {
             Some(mode) => {
                 config.companion = mode;
@@ -170,7 +226,7 @@ pub(crate) fn parse_fallback_endpoints(value: &str) -> Result<Vec<FallbackEndpoi
                  `api_key_env` inherit the primary when empty"
             ));
         }
-        if !matches!(endpoint.provider.trim(), "" | "openai" | "anthropic") {
+        if !is_provider_kind(&endpoint.provider) {
             return Err(format!(
                 "fallback_endpoints[{index}]: unknown provider `{}`; expected `openai` or \
                  `anthropic`",
@@ -1286,5 +1342,67 @@ mod tests {
         .unwrap();
         apply_setting(&mut config, "fallback_endpoints", "[]").unwrap();
         assert!(config.fallback_endpoints.is_empty());
+    }
+
+    #[test]
+    fn provider_and_preset_shaped_keys_round_trip() {
+        let mut config = base_config();
+        apply_setting(&mut config, "provider", "anthropic").unwrap();
+        assert_eq!(config.provider, "anthropic");
+        apply_setting(&mut config, "provider", "openai").unwrap();
+        assert_eq!(config.provider, "openai");
+        // An empty value normalizes to the default kind rather than storing "".
+        apply_setting(&mut config, "provider", "  ").unwrap();
+        assert_eq!(config.provider, "openai");
+        for bad in ["gemini", "openai-compat", "claude"] {
+            assert!(
+                apply_setting(&mut config, "provider", bad).is_err(),
+                "`{bad}` is not a kind the provider layer can build"
+            );
+        }
+
+        apply_setting(&mut config, "fallback_model", "gpt-4o-mini").unwrap();
+        assert_eq!(config.fallback_model, "gpt-4o-mini");
+        apply_setting(&mut config, "memory_provider", "builtin").unwrap();
+        assert_eq!(config.memory_provider, "builtin");
+        apply_setting(&mut config, "stream_silence_secs", "90").unwrap();
+        assert_eq!(config.stream_silence_secs, 90);
+        apply_setting(&mut config, "memory_nudge_interval", "5").unwrap();
+        assert_eq!(config.memory_nudge_interval, 5);
+        apply_setting(&mut config, "context.project_budget_tokens", "4000").unwrap();
+        assert_eq!(config.context.project_budget_tokens, 4000);
+        apply_setting(&mut config, "search.backend", "brave").unwrap();
+        assert_eq!(
+            config.search.backend,
+            vikram_runtime::config::SearchBackend::Brave
+        );
+        apply_setting(&mut config, "search.api_key_env", "VIKRAM_SEARCH_KEY").unwrap();
+        assert_eq!(config.search.api_key_env, "VIKRAM_SEARCH_KEY");
+        apply_setting(
+            &mut config,
+            "search.brave_endpoint",
+            "https://example.test/search",
+        )
+        .unwrap();
+        assert_eq!(config.search.brave_endpoint, "https://example.test/search");
+        assert!(
+            apply_setting(&mut config, "search.backend", "google").is_err(),
+            "an unknown backend is refused like the presets path refuses it"
+        );
+    }
+
+    #[test]
+    fn keyless_local_endpoint_counts_as_configured() {
+        let mut config = base_config();
+        config.model = "qwen3:32b".to_owned();
+        // Named-but-unset variable: not configured.
+        config.api_key_env = "VIKRAM_DEFINITELY_UNSET_KEY".to_owned();
+        assert!(!config.is_model_configured());
+        // Empty name on the openai kind: a local server needs no key.
+        config.api_key_env = String::new();
+        assert!(config.is_model_configured());
+        // The anthropic kind still needs a real key even when the name is empty.
+        config.provider = "anthropic".to_owned();
+        assert!(!config.is_model_configured());
     }
 }
