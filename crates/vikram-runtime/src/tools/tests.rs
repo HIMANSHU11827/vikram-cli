@@ -31,7 +31,7 @@ fn write_then_read_round_trips_inside_the_workspace() {
         .unwrap();
     assert!(out.ok, "{}", out.content);
     let back = read.run(&json!({"path": "notes/a.txt"}), &ctx).unwrap();
-    assert_eq!(back.content, "hello");
+    assert_eq!(back.content, "    1| hello\n");
 }
 
 #[test]
@@ -362,7 +362,7 @@ fn edit_replaces_exact_string() {
         .unwrap();
     assert!(out.ok, "{}", out.content);
     let back = read.run(&json!({"path": "a.txt"}), &ctx).unwrap();
-    assert_eq!(back.content, "hello rust");
+    assert_eq!(back.content, "    1| hello rust\n");
 }
 
 #[test]
@@ -380,7 +380,10 @@ fn edit_old_string_not_found_returns_false() {
         )
         .unwrap();
     assert!(!out.ok);
-    assert_eq!(out.content, "old_string not found in file");
+    assert_eq!(
+        out.content,
+        "old_string not found in file; no line in the file resembles its first line"
+    );
 }
 
 #[test]
@@ -1467,7 +1470,7 @@ fn the_file_tools_create_edit_list_and_delete_for_real() {
             .run(&json!({"path": "notes/todo.md"}), &ctx)
             .unwrap()
             .content,
-        "# two\n",
+        "    1| # two\n",
         "reading back shows the edit, not the original"
     );
 

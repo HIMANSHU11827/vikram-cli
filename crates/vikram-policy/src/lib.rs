@@ -1163,8 +1163,9 @@ impl Policy {
         }
 
         // The command denylist sits above prompts and quiet allows but below every deny: a saved
-        // `cargo *` prefix must not re-open `rm -rf /`, while an operator remove still wins. The
-        // prompt carries no amendment on purpose — the one thing worth saving here is not a rule.
+        // `cargo *` prefix must not re-open `rm -rf /`, while an operator's own deny still wins.
+        // The prompt carries no amendment on purpose — the one thing worth saving here is not a
+        // rule.
         if is_command_verb(&req.verb)
             && let Some(hazard) = command_hazard(
                 &req.resource,
