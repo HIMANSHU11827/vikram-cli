@@ -806,7 +806,10 @@ mod tests {
         );
 
         let shown = WorkerInspect
-            .run(&json!({"worker": "wrk-live"}), &ctx(&handle, Some("ses-parent")))
+            .run(
+                &json!({"worker": "wrk-live"}),
+                &ctx(&handle, Some("ses-parent")),
+            )
             .unwrap();
         assert!(shown.ok, "{}", shown.content);
         assert!(
