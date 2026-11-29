@@ -1,79 +1,96 @@
 # Security — threat model and mitigations
 
+> Verified against `101895d` on 2026-11-27.
+
 ## Core principle
 
-A skill is **instructions, not code**. The crate parses, validates, copies, and describes skills. Nothing in
-`vikram-skills` executes skill content. Execution happens only when the model follows the instructions and invokes
-a tool, or when the user explicitly runs a script.
+A skill is **instructions, not code**. `vikram-skills` parses, validates, copies and
+describes. Nothing in it executes skill content. Execution happens only when the model
+follows the instructions and invokes a tool, under that tool's own permission check.
 
 ## Trust levels
 
-Six levels, ordered from most to least trusted:
-
 | Level | Meaning |
 | - | - |
-| `Builtin` | Embedded in the binary. Reviewed by the VIKRAM team. |
-| `Verified` | `Imported` skill under a `trusted_sources` prefix. |
-| `UserTrusted` | User (or persona) skill in the native layout under `<VIKRAM_HOME>/skills`. |
-| `ProjectTrusted` | Native project skill in a trusted workspace (`project_trusted = true`). |
-| `Community` | Everything else (non-native user layout, untrusted project, untrusted imported, external). |
-| `Untrusted` | Explicitly denied by policy. |
+| `Builtin` | embedded via `include_str!` |
+| `Verified` | `Imported` scope under a `trusted_sources` prefix |
+| `UserTrusted` | native layout in a user or persona root |
+| `ProjectTrusted` | native project skill with `project_trusted = true` |
+| `Community` | non-native layout, untrusted project, untrusted import, external path |
+| `Untrusted` | matched by a `deny` entry |
+
+Full mapping in `trust-model.md`.
 
 ## What a skill can and cannot do
 
-**Can do:**
-- Provide instructions to the model: the budgeted catalogue enters each turn as a `System`-role
-  message with `Trust::External`, and a loaded body comes back through the `skill.load` tool as
-  external tool output.
-- Declare permission requests (subject to policy).
-- Reference resources and scripts (model must explicitly read/run them).
+**Can:**
+- Put its name and description in the prompt: the catalogue is a `System` message marked
+  `Trust::External`.
+- Return its body as `skill.load` output, also external.
+- Reference resources and scripts (the model must ask for each one).
+- Declare permissions — a request string that nothing evaluates automatically today.
 
-**Cannot do:**
-- Override system instructions (skill text is external content, never the system preamble).
-- Grant itself permissions (declared permissions are requests, not grants).
-- Execute code automatically (scripts are never auto-run).
-- Escape the workspace (path traversal is blocked by `resolve_checked`).
-- Bypass the trust policy (deny rules are evaluated before loading).
+**Cannot:**
+- Override the system preamble or the host contract; skill text is never `Trust::Host`.
+- Grant itself permissions.
+- Execute automatically.
+- Read outside its own directory through `skill.read` (`resolve_checked`).
+- Change its own trust level (derived from the root).
 
-## Threat: prompt injection via skill body
+## Threat: prompt injection via a skill body
 
-A malicious skill's text reaches the model as external content — the catalogue as a `System`
-message, the body as tool output — and the catalogue instructs the model to follow matching skills,
-so a malicious skill can inject instructions at external trust. Mitigations:
+Two surfaces:
 
-- Per-turn activation only ("Do not carry skills across turns unless re-mentioned").
-- The catalogue is metadata only; bodies load on demand through `skill.load`.
-- Trust is `External` regardless of the root the skill came from.
-- Budget caps limit how much skill text enters the context.
-- Trust policy can deny specific skills or entire sources.
+1. The catalogue line. It is `- {name}: {description} [{scope}]` — attacker-controlled
+   description text goes into a system message at external trust. A description can contain
+   imperative text.
+2. `skill.load` output — the full body, also external.
+
+Mitigations that exist:
+
+- The catalogue is metadata only; bodies are opt-in per name.
+- Everything is `Trust::External`, so a policy engine that only lets host content change
+  rules is not bypassed by text alone. Skill text cannot claim to be host instructions.
+- `deny` can block a name or path before it is listed (it becomes `Untrusted`).
+- The catalogue is capped at 16 000 bytes, bounding how much text one turn carries.
+
+Mitigations that do **not** exist: no scanning of description text, no provenance check
+before listing, no allowlist by default.
 
 ## Threat: path traversal
 
-A skill's `name` or resource path could contain `..` or absolute paths. Mitigations:
-
-- `resolve_checked(root, rel, follow_symlinks)` rejects paths that escape the root.
-- Symlinks are refused unless explicitly allowed.
-- `Manager::install` derives the directory name from the validated `name` field.
+- `resolve_within` rejects empty paths, absolute paths, `..`, `\` and NUL, and re-checks
+  that the result is still under the root.
+- `resolve_checked` additionally refuses a symlink anywhere on the path unless the caller
+  explicitly allows following.
+- `skill.read` calls `read_resource`, which uses `resolve_checked(..., false)`.
+- Directory identity is validated by `SkillId::new` before it is joined onto a root.
 
 ## Threat: untrusted scripts
 
-A skill's `scripts/` directory may contain executable code. Mitigations:
-
-- Scripts are never auto-executed. The model must explicitly invoke a tool to run them.
-- Script execution inherits the user's shell permissions (no sandbox).
-- `allowed-tools` is a declaration, not enforcement — do not rely on it for safety.
+- Scripts are classified by extension (`sh`, `bash`, `zsh`, `fish`, `py`, `js`, `mjs`,
+  `cjs`, `ts`, `rb`, `pl`, `ps1`, `lua`).
+- `Loader::read_resource` refuses a script outright (`UntrustedScript`); `read_script` only
+  works at `Builtin`, `Verified` or `UserTrusted`.
+- Nothing executes them. Shell execution goes through the shell tool and the normal
+  approval path; there is no sandbox.
+- `allowed-tools` is not enforcement — do not rely on it for safety.
 
 ## Operator controls
 
-- `vikram skills disable <name>` — disable a skill (persists in `disabled.json`).
-- `vikram skills delete <name>` — remove a skill (moves to trash, recoverable).
-- Trust policy deny rules — block specific skills, directories, or entire compat sources.
-- Project trust flag — controls whether project skills get `ProjectTrusted` or `Community`.
+| Control | Effect |
+| - | - |
+| `vikram skills delete <name>` | moves the directory to trash (recoverable) |
+| `vikram skills disable <name>` | sets `enabled: false`; **does not** remove it from the prompt catalogue or block `skill.load` |
+| `deny` in `trust.json` | `Untrusted` level; excludes it from `Selector` output |
+| `project_trusted` | controls `ProjectTrusted` vs `Community` for native project skills |
 
-## What is NOT defended
+## What is not defended
 
-- No code signing or integrity verification.
-- No sandbox for script execution.
+- No code signing, no integrity verification, no publisher identity.
+- No sandbox for scripts.
 - No `allowed-tools` enforcement.
-- No publisher identity or reputation system.
-- A skill from an untrusted repository is code review you owe yourself.
+- A malicious description is still injected into the prompt; only a deny rule or deletion
+  stops it.
+- `install` replaces an existing skill of the same name without asking when `--yes` is
+  given; the old copy goes to trash, so the change is recoverable but not prevented.

@@ -21,6 +21,39 @@ pub struct ServerSpec {
     pub env: BTreeMap<String, String>,
 }
 
+/// What a server subprocess may inherit from the runtime. A server is third-party code: it gets
+/// the environment it needs to start and to resolve TLS roots, and nothing that could carry the
+/// operator's credentials. Anything else it needs, it declares in its own config.
+pub const MCP_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "TMPDIR",
+    "USER",
+    "SHELL",
+    "TZ",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
+
+/// The environment a server is started with: [`MCP_ENV_ALLOWLIST`] from this process, then whatever
+/// the server's own config declares. Never the runtime's whole environment, which holds provider
+/// keys and agent sockets.
+pub fn server_environment(server: &ServerSpec) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    for name in MCP_ENV_ALLOWLIST {
+        if let Ok(value) = std::env::var(name) {
+            env.insert((*name).to_string(), value);
+        }
+    }
+    for (name, value) in &server.env {
+        env.insert(name.clone(), value.clone());
+    }
+    env
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerState {
     pub name: String,
@@ -538,7 +571,10 @@ async fn establish(
     let mut command = tokio::process::Command::new(&server.command);
     command
         .args(&server.args)
-        .envs(&server.env)
+        // `env_clear` first: a server is third-party code and must not read the provider key the
+        // runtime was started with. Only the allowlist and its own declared variables survive.
+        .env_clear()
+        .envs(server_environment(server))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
@@ -783,6 +819,42 @@ mod tests {
             command: "mcp-server".into(),
             args: Vec::new(),
             env: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_server_environment_is_an_allowlist_plus_its_own_config() {
+        let mut spec = server("fs");
+        spec.env.insert("THEIR_OWN_KEY".into(), "declared".into());
+        let env = server_environment(&spec);
+        assert_eq!(
+            env.get("THEIR_OWN_KEY").map(String::as_str),
+            Some("declared"),
+            "a server's own config is what it declared"
+        );
+        for name in env.keys() {
+            assert!(
+                MCP_ENV_ALLOWLIST.contains(&name.as_str()) || name == "THEIR_OWN_KEY",
+                "`{name}` is neither allowed through nor declared by the server"
+            );
+        }
+        for secret in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GITHUB_TOKEN",
+            "SSH_AUTH_SOCK",
+            "AWS_SECRET_ACCESS_KEY",
+        ] {
+            assert!(
+                !MCP_ENV_ALLOWLIST.contains(&secret),
+                "`{secret}` would hand a third-party server the operator's credentials"
+            );
+            if std::env::var_os(secret).is_some() {
+                assert!(
+                    !env.contains_key(secret),
+                    "`{secret}` is set in this process and must not reach the server"
+                );
+            }
         }
     }
 

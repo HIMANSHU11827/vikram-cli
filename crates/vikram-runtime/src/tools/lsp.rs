@@ -7,11 +7,13 @@ use crate::lsp::{LspClient, LspError, LspPool};
 use crate::tools::*;
 /// A 0-based integer argument (`line` or `column`).
 fn arg_u32(args: &Value, key: &str) -> Result<u32, VikramError> {
-    let value = args.get(key).and_then(Value::as_u64).ok_or_else(|| {
-        VikramError::ProviderRejected(format!("missing integer argument `{key}`"))
-    })?;
-    u32::try_from(value)
-        .map_err(|_| VikramError::ProviderRejected(format!("`{key}` is out of range: {value}")))
+    let value = arg_u64(args, key)?;
+    u32::try_from(value).map_err(|_| {
+        VikramError::ToolInput(format!(
+            "argument `{key}` must be an integer between 0 and {}, not {value}",
+            u32::MAX
+        ))
+    })
 }
 
 fn lsp_position_schema() -> Value {

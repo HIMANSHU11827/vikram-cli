@@ -1,5 +1,8 @@
 # VIKRAM MCP Ecosystem — Repository Audit
 
+> **Partial (historical baseline)** — an audit taken before `vikram-mcp` was built; seven of its twelve "Missing" items have since landed, the rest have not, and `architecture.md` is the current description rather than this file.
+> Verified against `101895d` on 2026-11-27.
+
 > **Status (2026-11-24): historical baseline.** This is the audit taken *before* `vikram-mcp` was
 > built, kept because it records what was reusable and what was false at the time. Of the twelve
 > items under "Missing", seven have since landed: MCP Server mode (`server.rs`), `resources/list`,

@@ -1,7 +1,7 @@
 # The companion class — what we are actually building
 
-Status: 2026-11-21. Scope: definitions of LLM, chatbot, AI agent, Alexa-class assistant and
-the film's on-screen assistant; what VIKRAM must become; where VIKRAM stands today; what is missing.
+**Partial** — the components named below are real code and were checked one by one, but the class itself (a voice-first assistant that acts unasked, remembers a life, and keeps one personality) is a target: there is no presence session, no wake word, no speaker identification and no proactive turn into a designated conversation.
+> Verified against `101895d` on 2026-11-27.
 
 This document exists because "AI assistant" is used for five different things, and a project
 that confuses them builds the wrong one. Everything below is either quoted from a primary
@@ -12,9 +12,72 @@ no evidence; treated as unknown, never as fact.
 
 ---
 
-## 1. The five things
+## 1. What exists (repo evidence)
 
-### 1.1 LLM — a model, not a product
+| Companion property | Where it lives | State, as of `101895d` |
+|---|---|---|
+| Memory | `crates/vikram-store` — SQLite, per user/profile/entity isolation, hybrid recall; scopes `user:` / `project:` / `session:` / `hive:` in `crates/vikram-runtime/src/memory.rs` | **built** |
+| Personality continuity | `SOUL.md` / `INSTRUCTIONS.md` context files (`crates/vikram-runtime/src/context.rs`, `config.rs`); consistency measured by `vikram bench personality` (`crates/vikram-bench/src/personality.rs`, wired at `crates/vikram-cli/src/bench.rs:22`) | **built** |
+| Hands | `crates/vikram-skills`, `crates/vikram-mcp`, runtime tool exec, browser + computer use (`crates/vikram-runtime/src/tools/`, `computer.rs`) | **built** |
+| Safety | `crates/vikram-policy` — deny-first, non-widenable floor; `crates/vikram-sandbox` | **built** |
+| Liveness states | `crates/vikram-daemon/src/presence.rs` — `Liveness::{Awake, Dozing, Asleep}` stored in `daemon_state`, audited on every change; `vikram daemon presence\|sleep\|doze\|wake`; TUI `/presence`, `/sleep`, `/doze`, `/wake` | **built** |
+| Presence session ("talk to Vikram" resolves everywhere) | none — no config key, no resolver | **missing** |
+| Reach across platforms | `crates/vikram-gateway/src/platforms/` — **28** platform modules, not 27 | **built (28 adapters)** |
+| Desktop presence | `crates/vikram-companion` renderer + `crates/vikram-companion-overlay` layer-shell surface; fed by the in-process bus for `vikram companion`, by `vikram link serve` for the TUI-owned child | **built (Linux/Wayland only)** |
+| Proactivity | `crates/vikram-daemon`: cron **and** event triggers (`on <trigger>`), EventBus, `daemon_events` dedup, quiet hours, `daemon_audit` (`triggers.rs`, `cron.rs`, `daemon.rs`) | **built (scheduled + event-driven)** |
+| Self-evaluation / improvement | `crates/vikram-evolution` — experience → reflection → gated proposals → verify | **partial: operator-gated; `lib.rs` is 252 lines of staging, not a self-editing loop** |
+| Voice | `crates/vikram-voice` — `cpal` 0.18 capture (feature `pipewire`), `wavo` 0.6 GGUF whisper on wgpu, piper/espeak-ng synthesis, live captions, sentence streaming, `tts_language` | **built (not interruptible: the mic is closed while speaking)** |
+| Always-on / wake-free | `/voice` hands-free mode and `Ctrl+G` dictation; no wake word | **partial (a mode, not a listening presence)** |
+| Speaker identification | none | **missing** |
+| Environment awareness (screen, apps, time, place) | computer-use + code index, on demand only | **partial** |
+| Relationship model | `relations` + `relation_facts` injected as `known_relations` (10 closest, `crates/vikram-runtime/src/runtime.rs:1570`); `USER.md`; dialectic store | **built (no mood model)** |
+
+Two corrections to the earlier version of this table, both caught in this pass:
+
+- **`projects` is not part of the relationship model.** The `projects` table in `vikram-store`
+  (`id`, `name`, `path`, `status`, `created_ms`, `updated_ms`) holds workspace directories. Nothing
+  about a user's projects-by-relationship reaches the prompt; only `list_relations` does.
+- **Liveness is not the presence session.** Awake/dozing/asleep is a durable operator-set switch
+  that decides whether the daemon starts work and whether non-urgent reports may be delivered
+  (`Presence::starts_work`, `Presence::speaks`). It is not "the runtime is up" and not "this is the
+  one conversation every surface shares".
+
+The honest summary: **VIKRAM has both halves in some form** — memory, policy, tools, gateway,
+evolution on the backbone side; voice I/O, liveness switches and a relationship table on the
+human-facing side. What separates it from the filmed assistant is not a missing organ but
+unfinished ones: voice that cannot be interrupted by speech, presence without a wake word or a
+speaker model, no single presence session, and an improvement loop whose self-editing is still
+operator-gated.
+
+## 2. What works end to end
+
+- A typed or spoken turn reaches a real model with tools, under the policy gate, with durable memory.
+- The daemon runs a cron schedule **and** event-triggered jobs, holds reports outside quiet hours,
+  audits every decision, and can be told to doze or sleep.
+- The desktop sphere renders, drags, pins and animates real runtime events on Wayland.
+- `vikram bench personality` scores style consistency deterministically and offline.
+- Relationships persist and are injected before a turn.
+
+## 3. What is partial, and where it stops
+
+1. **Interruptible voice.** ASR in, TTS out, and the mic stays open while it speaks so a word stops
+   it. Today the worker deliberately never listens while speaking
+   (`crates/vikram-cli/src/terminal.rs:510-515`) and playback stops only when a *typed* turn is
+   submitted (`terminal.rs:191-193`). Without barge-in it is a CLI with a speaker.
+2. **Presence session.** Design only — see `docs/always-on.md` §2.1.
+3. **Speaker identification.** Missing.
+4. **Semantic verification** (P0 in `CONTINUE.md`) — the difference between "tests pass" and "the
+   feature exists".
+5. **Always-on session** — a resident process that keeps working memory warm instead of paying cold
+   start every turn.
+
+## 4. Design: the class we are aiming at (intent, not behaviour)
+
+Everything in this section is rationale and a target. It is not a description of the tree.
+
+### 4.1 The five things
+
+#### LLM — a model, not a product
 
 A parameterised autoregressive distribution over token sequences:
 
@@ -36,7 +99,7 @@ are post-training on top of that one objective.
 - **"Just next-token prediction" understates it.** Preference tuning alone put a 1.3B model above
   175B GPT-3 in human preference — [InstructGPT](https://arxiv.org/abs/2203.02155).
 
-### 1.2 Chatbot — a modality
+#### Chatbot — a modality
 
 > "A chatbot is a software application that communicates with people through text or voice."
 > "Traditional chatbots follow predefined rules, decision trees and scripted conversation flows."
@@ -50,7 +113,7 @@ The decisive line:
 A chatbot is a *shape of interaction*. It says nothing about what is inside. "Chatbot or LLM" is
 therefore a malformed question: one is the mouth, the other is the brain.
 
-### 1.3 AI agent — an architecture, and vendors disagree on the boundary
+#### AI agent — an architecture, and vendors disagree on the boundary
 
 | Source | Definition | Dividing line |
 |---|---|---|
@@ -67,7 +130,7 @@ or reasoning."** Three missing things — a checklist.
 none defines an agent as acting *unasked*. The proactivity requirement is ours, and it is an
 additional axis no framework ships.
 
-### 1.4 Alexa-class — a deterministic pipeline
+#### Alexa-class — a deterministic pipeline
 
 Amazon's own stage description: wake word → ASR ("speech is streamed to the Alexa service in the
 cloud") → NLU ("Alexa recognizes that this request represents the `OneshotTideIntent` intent") →
@@ -87,7 +150,7 @@ device layer, not the model.
 IBM's tell for the whole industry shift: Watson renamed the unit of work from **intent** to
 **action** — "an action represents a discrete outcome you want your assistant to accomplish."
 
-### 1.5 The film assistant — a character, not a specification
+#### The film assistant — a character, not a specification
 
 Verified from the films:
 
@@ -103,9 +166,7 @@ Verified from the films:
 The film is from 2008-2010 and guessed the *interface* wrong (holograms; phones won). It guessed the
 *relationship* right. We take the relationship, not the interface.
 
----
-
-## 2. The layer model
+### 4.2 The layer model
 
 These are not five alternatives. They stack:
 
@@ -117,9 +178,7 @@ Alexa-class → ears + mouth + a phone book of skills   (the product)
 Companion   → all of it + standing authority + lifelong memory + judgement + presence
 ```
 
----
-
-## 3. Side by side
+### 4.3 Side by side
 
 | Property | LLM | Chatbot | Agent | Alexa-class | Film assistant | VIKRAM target |
 |---|---|---|---|---|---|---|
@@ -133,28 +192,26 @@ Companion   → all of it + standing authority + lifelong memory + judgement + p
 | Voice-first | n/a | often | rarely | yes | yes | **yes** |
 | Presence beyond one window | no | no | no | yes (devices) | yes | **yes (gateway)** |
 
----
-
-## 4. What "companion-class" means here
+### 4.4 What "companion-class" means here
 
 One sentence:
 
 > **A voice-first AI that knows you as a person, remembers your life, and acts on your behalf
 > without being briefed — with a personality that stays the same and judgement of its own.**
 
-The nine core properties:
+The nine core properties, as acceptance criteria:
 
-| # | Property | Plain meaning |
-|---|---|---|
-| 1 | Memory | Remembers you, your history, your preferences |
-| 2 | Personality | Same tone, same values, every time |
-| 3 | Context understanding | Knows what is going on without being told |
-| 4 | Acts without asking | Does the job instead of interrogating first |
-| 5 | Own judgement | Can disagree, warn, refuse |
-| 6 | Real tasks | Actually touches files, apps, devices, APIs |
-| 7 | Self-check | Reviews its own work, fixes mistakes |
-| 8 | Friend/family feel | Relationship, not a service |
-| 9 | Voice | Talks; no floating screens |
+| # | Property | Plain meaning | Status in the tree |
+|---|---|---|---|
+| 1 | Memory | Remembers you, your history, your preferences | built |
+| 2 | Personality | Same tone, same values, every time | built + measured |
+| 3 | Context understanding | Knows what is going on without being told | partial |
+| 4 | Acts without asking | Does the job instead of interrogating first | partial (triggers, not turns in a presence session) |
+| 5 | Own judgement | Can disagree, warn, refuse | built (policy + persona) |
+| 6 | Real tasks | Actually touches files, apps, devices, APIs | built |
+| 7 | Self-check | Reviews its own work, fixes mistakes | partial (operator-gated) |
+| 8 | Friend/family feel | Relationship, not a service | intent |
+| 9 | Voice | Talks; no floating screens | built, not interruptible |
 
 Four of these carry the whole thing: **memory, hands, personality, safety**. The rest makes it nicer.
 
@@ -162,68 +219,24 @@ Four of these carry the whole thing: **memory, hands, personality, safety**. The
 unbounded self-modification. All three are film-only or dangerous.
 
 **Deliberately added, against the film:** scoped permissions, audit log, undo, kill switch,
-confirmation on irreversible actions. The film assistant has none of these; copying him exactly would be
-negligent.
+confirmation on irreversible actions. The film assistant has none of these; copying him exactly would
+be negligent.
 
-Full 55-item specification: see `docs/concepts.md` (§ Main Agent) and the memory/policy sections of
-this repository. The nine above are the acceptance criteria.
+The nine above are the acceptance criteria. There is no separate 55-item specification in this repo
+— `docs/concepts.md` does not contain one.
 
----
+## 5. Build order
 
-## 5. Where VIKRAM stands today — repo evidence
+1. **Interruptible voice** — the mic stays open while it speaks.
+2. **Presence session** — one durable conversation every surface resolves to.
+3. **Proactive turns** — triggers already fire; they do not yet land in a presence session.
+4. **Speaker identification** — who is talking.
+5. **Semantic verification** — P0 in `CONTINUE.md`.
 
-| Companion property | VIKRAM component | State |
-|---|---|---|
-| Memory | `crates/vikram-store` — SQLite, per user/profile/entity isolation, hybrid recall | **built** |
-| Personality continuity | `SOUL.md` / `INSTRUCTIONS.md` context files (`crates/vikram-runtime/src/context.rs`, `config.rs`) | **built (files); measured (`vikram bench personality`, deterministic local consistency scoring — `crates/vikram-bench/src/personality.rs`, landed `196f731`)** |
-| Hands | `crates/vikram-skills`, `crates/vikram-mcp`, runtime tool exec, browser + computer use | **built** |
-| Safety | `crates/vikram-policy` — deny-first, non-widenable floor; sandbox crate | **built (stronger than film)** |
-| Presence | `crates/vikram-daemon/src/presence.rs` — awake / dozing / asleep, audited, `/sleep` `/wake` in the CLI and TUI; `crates/vikram-gateway` for reach across 27 platform adapters | **built (liveness + reach)** |
-| Desktop presence | `crates/vikram-companion` — CPU renderer for the companion sphere and HUD reticle (pure `std`, testable without a display); `crates/vikram-companion-overlay` — a transparent, click-through `wlr-layer-shell` surface at 60 fps, following the pointer through Hyprland IPC and the mood through `vikram link serve`'s event stream | **built (Linux/Wayland)** |
-| Proactivity | `crates/vikram-daemon` — cron jobs **+ event triggers** (`on <trigger>` schedules, EventBus, quiet hours, audit) | **built (scheduled + event-driven, landed `196f731`)** |
-| Self-evaluation / improvement | `crates/vikram-evolution` — experience → reflection → gated proposals → verify | **partial: operator-gated, no semantic verification** |
-| Voice | `crates/vikram-voice` — `cpal` 0.18 capture, `wavo` 0.6 (GGUF whisper on wgpu), piper/espeak-ng synthesis, live captions, sentence streaming, `tts_language` | **built (not interruptible: the mic is closed while speaking)** |
-| Always-on / wake-free | `/voice` hands-free mode, `Ctrl+G` dictation; no wake word | **partial (a mode, not a listening presence)** |
-| Speaker identification | none | **missing** |
-| Environment awareness (screen, apps, time, place) | computer-use + code index, on demand only | **partial** |
-| Relationship model (your people, your projects, your mood) | `relations` / `relation_facts` / `projects` in `vikram-store`, injected as `known_relations`; `USER.md` and the dialectic store for preferences | **built (no mood model)** |
+Sequencing rationale: voice and relationship are what make it feel like a companion; proactivity
+without them is noise; proactivity without policy is dangerous, and policy is already built.
 
-The honest summary: **VIKRAM has both halves now in some form** — memory, policy, tools,
-gateway, evolution on the backbone side; voice I/O, liveness and a relationship model on the
-human-facing side. What separates it from the filmed assistant is not a missing organ but
-unfinished ones: voice that cannot be interrupted, presence without a wake word or a speaker
-model, and an improvement loop whose self-editing is still operator-gated.
-
----
-
-## 6. What is missing, in build order
-
-1. **Interruptible voice.** ASR in, TTS out, and the mic stays open while it speaks so a
-   word stops it. Without that it is a CLI with a speaker.
-   *(Update 2026-11-23: the crate is real — `cpal` capture, `wavo` GGUF whisper, piper/espeak
-   synthesis, live captions, sentence streaming, `tts_language`. Interruption is the piece still
-   missing; the mic is closed during playback.)*
-2. **Relationship model.** People, projects, preferences, mood — first-class rows, not free-text
-   memories. Feeds context assembly before every turn.
-   *(Built — `relations` / `relation_facts` / `projects` in `vikram-store`, injected by
-   `known_relations` in `crates/vikram-runtime/src/runtime.rs`. Mood is still missing.)*
-3. **Event-driven proactivity.** Extend `vikram-daemon` from cron to triggers (file change, calendar
-   proximity, inbox arrival, long-job completion) with a silence policy: when *not* to speak.
-   *(Built — `on <trigger>` schedules, EventBus, quiet hours, audit trail landed in `196f731`.)*
-4. **Personality consistency measurement.** A test harness that scores the same persona prompts
-   across sessions and models, so "same person every day" is verified, not hoped for.
-   *(Built — `vikram bench personality`, deterministic local scoring, `196f731`.)*
-5. **Semantic verification** (already P0 in `CONTINUE.md`) — the difference between "tests pass" and
-   "the feature exists".
-6. **Always-on session** — a resident process that keeps working memory warm instead of paying cold
-   start every turn.
-
-Sequencing rationale: voice and relationship are what make it feel like a companion; proactivity without
-them is noise; proactivity without policy is dangerous, and policy is already built.
-
----
-
-## 7. What we refuse to claim
+## 6. What we refuse to claim
 
 - That VIKRAM is the film's assistant. It is aiming at the class; the class is defined above.
 - That any benchmark here proves assistant quality. Agent benchmarks measure task success:
@@ -231,10 +244,9 @@ them is noise; proactivity without policy is dangerous, and policy is already bu
   τ-bench pass^8 below 25% in retail. Delegated authority inherits that failure rate, which is
   exactly why the permission floor is not negotiable.
 - That the film supplies an architecture. It supplies a target.
+- That this is production software. It is a working tree with 23 crates and a long P0 list.
 
----
-
-## 8. Sources
+## 7. Sources
 
 Primary, linked above: Anthropic (Messages API, context windows, building effective agents),
 OpenAI (practical guide to agents), Google (agents whitepaper), IBM (chatbots, AI agents,

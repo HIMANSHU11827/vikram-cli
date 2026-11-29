@@ -436,6 +436,9 @@ impl From<&RuntimeEvent> for WireEvent {
                 session,
                 turn,
                 state,
+                // The link wire format predates the outcome field; adding it to `EventKind` is a
+                // protocol change for a crate this edit does not own.
+                outcome: _,
             } => EventKind::TurnFinished {
                 session: session.clone(),
                 turn: turn.clone(),
@@ -569,7 +572,7 @@ pub fn lagged(missed: u64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vikram_runtime::types::{ActivityKind, BotProfile, ContextPart, PlanStepView, TaskState};
+    use vikram_runtime::types::{ActivityKind, BotProfile, ContextPart, PlanStepView, TaskState, TurnOutcome};
 
     fn session() -> SessionSnapshot {
         SessionSnapshot {
@@ -731,6 +734,7 @@ mod tests {
                     session: session_id.clone(),
                     turn: turn.clone(),
                     state: TurnState::Idle,
+                    outcome: TurnOutcome::Completed,
                 },
                 "turn_finished",
             ),

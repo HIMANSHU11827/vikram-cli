@@ -1,27 +1,30 @@
 # The Vikram companion — the renderer and the desktop overlay
 
-Status: verified **2026-11-24** against the working tree. Two crates implement this:
-`crates/vikram-companion` (the drawing) and `crates/vikram-companion-overlay` (the display).
-The visual language itself — palette, dithering, motion rules, what each mood changes — is
-[`ui-language.md`](ui-language.md). This file is the implementation map: what exists, what it does,
-and what does not exist yet. Every claim below was read from the source named beside it.
+**Implemented** — both crates build, render and are tested (48 + 164 tests passing); the only things below that are not behaviour are the ink layer, keyboard interaction and reduced-motion, which are labelled as design.
+> Verified against `101895d` on 2026-11-27.
 
-Both crates are new in this tree and uncommitted at the time of writing. They are workspace
-members (`Cargo.toml` `members`), so `cargo test -p vikram-companion` and
-`cargo test -p vikram-companion-overlay` build them.
+Two crates implement this: `crates/vikram-companion` (the drawing) and
+`crates/vikram-companion-overlay` (the display). The visual language itself — palette, dithering,
+motion rules, what each mood changes — is [`ui-language.md`](ui-language.md). This file is the
+implementation map: what exists, what it does, and what does not exist yet. Every claim below was
+read from the source named beside it.
+
+Both crates are committed workspace members (`Cargo.toml` `members`), so
+`cargo test -p vikram-companion` and `cargo test -p vikram-companion-overlay` build them. (The
+earlier version of this file said they were uncommitted; they are in `101895d`.)
 
 ## 1. The split
 
 | Crate | Depends on | Knows about | Verified by |
 |---|---|---|---|
 | `vikram-companion` | nothing (zero dependencies) | pixels only | `cargo test -p vikram-companion` → **48 passed** |
-| `vikram-companion-overlay` | `vikram-companion`, `smithay-client-toolkit`, `calloop`, `vikram-link`, `vikram-runtime`, `tungstenite` | Wayland, Hyprland IPC, the link event stream | `cargo test -p vikram-companion-overlay` → **158 passed** |
+| `vikram-companion-overlay` | `vikram-companion`, `smithay-client-toolkit` 0.20, `calloop` 0.14, `vikram-link`, `vikram-runtime`, `tungstenite` 0.28 | Wayland, Hyprland IPC, the link event stream | `cargo test -p vikram-companion-overlay` → **164 passed** |
 
 The renderer has no display, no GPU, no `unsafe` (`#![forbid(unsafe_code)]`) and no state outside
 the frame it is handed. That is why a test can assert on a pixel without a compositor, and why the
 overlay can be the only crate that mentions Wayland.
 
-## 2. The renderer (`crates/vikram-companion`)
+## 2. What works: the renderer (`crates/vikram-companion`)
 
 ### 2.1 One function
 
@@ -90,7 +93,7 @@ panel (`crates/vikram-companion-overlay/src/panel.rs`), described in §3.4.
   bar, and a body of `CardBody::{Bullets, Stats, Timeline, Text}`; `card_rects()` returns the close
   and footer rectangles for a host to hit-test.
 
-## 3. The overlay (`crates/vikram-companion-overlay`)
+## 3. What works: the overlay (`crates/vikram-companion-overlay`)
 
 ### 3.1 The surface, exactly
 
@@ -99,24 +102,23 @@ One `zwlr_layer_surface_v1` (`surface.rs`):
 | Property | Value | Why |
 |---|---|---|
 | Layer | `Overlay`, namespace `vikram-companion` | above normal windows; `hyprctl layers` shows it |
-| Anchor | `TOP \| LEFT` | a layer surface with no anchor cannot be positioned: wlroots centres it and ignores margins (documented in `lib.rs`, with the Hyprland `arrangeLayerArray` line) |
+| Anchor | `TOP \| LEFT` | a layer surface with no anchor cannot be positioned: wlroots centres it and ignores margins |
 | Position | layer-shell margins `top`/`left`, recomputed each frame | there is no absolute-position request in layer-shell |
 | Size | the 560 × 420 panel (`panel.rs`), or the sphere's square when that is larger | holds the sphere plus one bubble and one card; see §3.4 |
 | Exclusive zone | `0` | nothing moves out of the way |
 | Keyboard interactivity | `None` | it never takes a keystroke |
-| Input region | an **empty** `wl_region` | every click falls through — no interactive rect exists |
+| Input region | the sphere's **grab disc** (radius + 6 px, top 12 px clipped) | dragging needs a target; everything outside it, panels included, is click-through (`drag.rs`, `surface.rs:518`) |
 | Buffer | `WL_SHM_FORMAT_ARGB8888`, premultiplied, 3 buffers | `buffer.rs` premultiplies so transparent pixels carry no colour |
 | Frame timer | 16,667 µs (60 fps) | a fixed deadline schedule, so a slow frame does not add to the next interval |
 
 `window_side` runs the renderer's own arithmetic: at `unit = 340` the sphere radius is 51, the
 window wants 134 px, and `renderable_side` rounds it to **138** so the grid's cell count is a
-multiple of four. The overlay's comment explains that as a workaround for a bloom pass that
-"floors where its doc says ceil"; **`bloom.rs` in this tree now ceils** (`(columns + 3) / 4`), so
-the multiple-of-four rule is no longer required — the overlay still applies it, which is harmless.
+multiple of four. **`bloom.rs` now ceils** (`(columns + 3) / 4`), so the multiple-of-four rule is no
+longer required — the overlay still applies it, which is harmless.
 
 ### 3.2 Two modes
 
-`--mode cursor` (default) or `--mode docked` (`mode.rs`).
+`--mode cursor` (overlay default) or `--mode docked` (`mode.rs`).
 
 - **Cursor** — the window is centred `radius + 22 px` to the left or right of the pointer. The side
   is remembered (`SideMemory`, starts `Right`) and only flips when the window would leave the
@@ -133,7 +135,7 @@ polls, or a 250 ms reply timeout, end in `Availability::Unavailable(reason)`.
 
 ### 3.3 Where the mood comes from
 
-With `--connect [URL]`, `bridge.rs` opens the event stream `vikram link serve` already publishes
+With `--connect [URL]`, `bridge.rs` opens the event stream `vikram link serve` publishes
 (default `ws://127.0.0.1:7717/events`, token from `VIKRAM_LINK_TOKEN` or in the URL). It decodes
 one `vikram_link::wire::WireEvent` per text frame and maps it:
 
@@ -151,23 +153,24 @@ Reconnects back off 0.5 s → 1 → 2 → 4 → 8 → 15 s cap, six attempts, th
 doing, never what it sounds like, and a sphere that mouths words with no audio would be a lie
 (`bridge.rs` module docs).
 
-Without `--connect`, or with no server running, the sphere idles and one line on stderr explains
-the absence. No state is invented.
+Without `--connect`, `vikram companion` feeds the same projection from its own runtime bus through
+`Source::Channel` — no socket, no token, no reconnect. With no feed at all, the sphere idles and one
+line on stderr explains the absence. No state is invented.
 
 ### 3.4 The bubble and the card (`panel.rs`, `stream.rs`)
 
 One panel, one stack: the sphere in the panel's bottom-right corner, the speech bubble directly
 above it with `TailSide::Bottom`, and at most one card above the bubble. The panel is **560 × 420**
 logical pixels — the measured default stack: a 134 px sphere frame, a two-row bubble whose tail
-reaches 12 px into the sphere's own 16 px padding, an 8 px gap and a three-bullet card (160 + 8 +
-128 + 134 − 12 = 418). Nothing is clipped: a card that does not fit is not drawn, and a larger
-sphere shrinks the bubble's row budget first. The panel hangs off the sphere's bottom-right corner,
-so docked mode puts the sphere exactly where it always was; the rest floats up and to the left and
-stays transparent. The input region is the sphere's own grab rect — a disc of the sphere's radius
-plus a 6 px margin, clipped 12 px at the top so the bubble tail stays click-through — and every other
-pixel of the panel, panels included, still falls through (`drag.rs`). A press inside it starts a drag,
-a drop writes the pin, a double-click re-docks; the bubble and card hit rects are exposed for a later
-round but nothing acts on them yet.
+reaches 12 px into the sphere's own 16 px padding, an 8 px gap and a three-bullet card
+(160 + 8 + 128 + 134 − 12 = 418). Nothing is clipped: a card that does not fit is not drawn, and a
+larger sphere shrinks the bubble's row budget first. The panel hangs off the sphere's bottom-right
+corner, so docked mode puts the sphere exactly where it always was; the rest floats up and to the
+left and stays transparent. The input region is the sphere's own grab rect — a disc of the sphere's
+radius plus a 6 px margin, clipped 12 px at the top so the bubble tail stays click-through — and
+every other pixel of the panel, panels included, still falls through (`drag.rs`). A press inside it
+starts a drag, a drop writes the pin, a double-click re-docks; the bubble and card hit rects are
+exposed and nothing acts on them yet.
 
 The stream maps to the panel (`pipeline: bridge.rs` for the face, `stream.rs` for the words):
 
@@ -180,11 +183,9 @@ The stream maps to the panel (`pipeline: bridge.rs` for the face, `stream.rs` fo
 
 The equalizer is flat (`level = 0.0`) because no audio is decoded anywhere in this build; a moving
 bar would be a voice meter with nothing behind it. `StreamThinkingDelta` is not drawn: the bubble
-is the answer, not the reasoning. `docs/design/ui-language.md` §6 names 38 chars/s speech, 75
-thought and "punctuation pauses"; the pause lengths (180 ms at `.`/`!`/`?`, 90 ms at `,`/`;`/`:`) are
-this build's choice, since the document does not fix them.
+is the answer, not the reasoning.
 
-### 3.5 Dragging, pinning and presence (`drag.rs`, `pin.rs`, `presence.rs`)
+### 3.5 Dragging, pinning and the presence clock (`drag.rs`, `pin.rs`, `presence.rs`)
 
 The input region is computed once per configure and per move: the sphere's frame inside the panel,
 the disc of radius + 6 px, the top 12 px clipped away so the bubble tail stays click-through. A left
@@ -201,7 +202,8 @@ output is pulled back so the panel fits. `--reset-pin` deletes the file and igno
 A pin wins over the mode: `docked` honours it, and `--mode cursor` starts unpinned but switches to the
 pin on the first drag. A legacy `jarvis/pin.json` from before the rename is migrated on read.
 
-Presence (`presence.rs`, pure, no clock and no Wayland) owns every timer: `IDLE_AFTER` 1500 ms (read only when auto-hide was asked for),
+`presence.rs` is the overlay's rendering clock — not the daemon's liveness. It is pure (no clock, no
+Wayland) and owns every timer: `IDLE_AFTER` 1500 ms (read only when auto-hide was asked for),
 `EXIT_DURATION` 200 ms, `BOUNCE_DURATION` 240 ms / 6 px, `DIM_DURATION` 120 ms / depth 0.45. Busy —
 thinking, an approval or a question, an unexpired upset hold, an open bubble — pins the idle clock at
 zero, so the sphere never fades mid-turn. Hiding uploads one blank frame and keeps the surface
@@ -210,50 +212,49 @@ replays the entrance. A mode switch is carried by the position spring and does n
 
 ### 3.6 Command line
 
-Seven flags, hand-parsed (`args.rs`): `--mode cursor|docked`, `--connect [URL]`,
-`--entrance materialize|crt|drop|none`, `--reset-pin`, `--exit-after-secs N`, `--size PX`,
-`--unit U`, plus `-h/--help`. `--size` has a floor of 32 px and a ceiling of 4096. A run prints one
-summary line on exit: frames, fps, dropped frames, window rect, output name, cursor availability and
-whether the sphere is pinned.
-Neither the token nor a full URL is ever printed: the query string is stripped before a URL reaches
-stderr (`redact_url`).
+The overlay binary takes **nine** flags, hand-parsed (`args.rs`): `--mode cursor|docked`,
+`--connect [URL]`, `--entrance materialize|crt|drop|none`, `--reset-pin`, `--exit-after-secs N`,
+`--size PX`, `--unit U`, `--auto-hide`, plus `-h/--help`. `--size` has a floor of 32 px and a ceiling
+of 4096; `--unit` runs 64–2000. A run prints one summary line on exit: frames, fps, dropped frames,
+window rect, output name, cursor availability and whether the sphere is pinned. Neither the token
+nor a full URL is ever printed: the query string is stripped before a URL reaches stderr
+(`redact_url`).
+
+`vikram companion` (the in-process entry point) takes a subset — `--mode`, `--entrance`,
+`--reset-pin`, `--connect`, `--exit-after-secs`, `--unit`, `--size`, `--with-tui`, `--toggle` — and
+always runs with `auto_hide: false` (`crates/vikram-cli/src/companion.rs:482`).
 
 ### 3.7 What it refuses to do
 
 There is no silent success path. No `zwlr_layer_shell_v1` is an error naming the missing global and
 the two alternatives (gtk4-layer-shell, or an XWayland override-redirect window). Without a
 compositor at all the error is `no Wayland compositor: …`, carrying `WAYLAND_DISPLAY` and
-`XDG_RUNTIME_DIR` in the message. A
-compositor that never configures the surface or never reports output geometry fails after 2 s
-instead of running forever with a blank window. On a non-Linux host the binary says so and exits
-non-zero.
+`XDG_RUNTIME_DIR` in the message. A compositor that never configures the surface or never reports
+output geometry fails after 2 s instead of running forever with a blank window. On a non-Linux host
+the binary says so and exits non-zero.
 
-## 4. What the design language describes that this code does not do
+## 4. Design only
 
-`ui-language.md` is normative for look and motion. Four subjects there are specified but not
-implemented, or were stated more broadly than the code; each is marked in that document, and listed
-here so the next reader does not assume it exists:
+These are specified in `ui-language.md` or intended, and are **not** in this tree. Listed here so the
+next reader does not assume they exist:
 
-| Subject in `ui-language.md` | Reality in this tree |
+| Subject | Reality in this tree |
 |---|---|
-| click-through "except where an interactive rect is open" | the input region is the sphere's own grab rect (`surface.rs:468-489`, disc + 6 px margin, top 12 px clipped so the bubble tail stays click-through); everything else — panels included — is click-through |
-| "Auto-presence: hide after 1.5 s idle, return on summon" | implemented but **opt-in** (`presence.rs:36` `IDLE_AFTER = 1500 ms`, `Presence::set_auto_hide`): with `--auto-hide` the presence runs a 200 ms fade, then the surface stays mapped and blank, and any event wakes it and replays the entrance; busy states hold the clock at zero. Without the flag an idle sphere stays exactly where it is, because a companion the user just turned on must not look like it crashed |
-| "Ink and pen — drawn marks … closed loops pulse, open lines fade" | no ink module; `bubble.rs` and `card.rs` are the only panel primitives |
-| "Reduced motion: freeze spin, ripple and breath" | no reduced-motion setting is read; the renderer always animates from `t` |
+| Click-through "except where an interactive rect is open" | the input region is the sphere's grab rect only; the bubble and card hit rects exist but nothing consumes them |
+| Reduced motion: freeze spin, ripple and breath | no reduced-motion setting is read; the renderer always animates from `t` |
+| Ink and pen — drawn marks, closed loops pulse, open lines fade | no ink module; `bubble.rs` and `card.rs` are the only panel primitives |
+| Keyboard summon, Esc unwind, mute | the overlay takes no keyboard input |
+| Liveness-aware sphere (awake/dozing/asleep) | not connected: the daemon's liveness and the overlay's idle clock are unrelated |
 
-Two numbers in that document were corrected against the code in this pass: the follow spring is
-**ω = 9 rad/s** (`spring.rs`), not 90, and the mode is a `--mode` flag on the overlay, not a
-`ui.mode` config key (which does not exist).
-
-The renderer implements the palette, grid, dither and mood rules that document describes. Every
-formula was not re-derived in this pass; where a document and the code disagree, the code is the
-record.
+Two numbers in `ui-language.md` were corrected against the code: the follow spring is **ω = 9 rad/s**
+(`spring.rs`), not 90, and the mode is a `--mode` flag on the overlay, not a `ui.mode` config key
+(the config key is `companion`, holding `off`/`docked`/`cursor`).
 
 ## 5. Running and verifying
 
 ```
 cargo test -p vikram-companion           # 48 tests, ~0.5 s, no display needed
-cargo test -p vikram-companion-overlay   # 158 tests, mostly pure: args, layout, spring, bridge, stream, panel, buffer, presence, drag, pin
+cargo test -p vikram-companion-overlay   # 164 tests, mostly pure: args, layout, spring, bridge, stream, panel, buffer, presence, drag, pin
 cargo run -p vikram-companion-overlay -- --mode docked --exit-after-secs 3
 cargo run -p vikram-companion-overlay -- --connect --exit-after-secs 10
 ```
@@ -274,7 +275,7 @@ compositor, which is why `--exit-after-secs` exists.
 | mood → flags | `crates/vikram-companion/src/mood.rs` |
 | bubble / card frames | `crates/vikram-companion/src/bubble.rs`, `card.rs` |
 | 48 renderer tests | `crates/vikram-companion/src/tests.rs` |
-| surface properties, margin placement, failure paths | `crates/vikram-companion-overlay/src/surface.rs` |
+| surface properties, input region, margin placement, failure paths | `crates/vikram-companion-overlay/src/surface.rs` |
 | cursor/docked placement, side memory | `crates/vikram-companion-overlay/src/layout.rs` |
 | spring | `crates/vikram-companion-overlay/src/spring.rs` |
 | Hyprland pointer source | `crates/vikram-companion-overlay/src/hypr.rs` |
@@ -284,3 +285,4 @@ compositor, which is why `--exit-after-secs` exists.
 | ARGB8888 premultiplication | `crates/vikram-companion-overlay/src/buffer.rs` |
 | flags and usage text | `crates/vikram-companion-overlay/src/args.rs` |
 | window sizing and the multiple-of-four rounding | `crates/vikram-companion-overlay/src/lib.rs` |
+| single instance and pid record | `crates/vikram-companion-overlay/src/instance.rs` |

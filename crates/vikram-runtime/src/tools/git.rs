@@ -9,24 +9,94 @@ use crate::tools::*;
 /// group on expiry.
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The git verbs a read path may spawn. The list is closed on purpose: a verb it does not name is
+/// treated as one that can run repository code, so a new caller cannot inherit the exemption by
+/// omission.
+const READ_ONLY_GIT_VERBS: &[&str] = &[
+    "status",
+    "diff",
+    "log",
+    "show",
+    "rev-parse",
+    "ls-files",
+    "blame",
+];
+
+/// Everything a read-only git call may see. Providers keys, tokens and SSH agent sockets are
+/// cleared, so a repository that smuggles code into a read path finds nothing to exfiltrate.
+const READ_ONLY_GIT_ENV: &[&str] = &["PATH", "HOME", "LANG", "LC_ALL"];
+
+/// The tool verbs whose work can run a repository-supplied hook (`pre-commit` and friends), which
+/// is arbitrary code with this process's authority. The runtime's policy asks for these, because
+/// the hook is legitimate tooling — it keeps the environment it needs — and the operator is the
+/// only thing that can read that code before it runs.
+pub(crate) const HOOK_RUNNING_TOOL_VERBS: &[&str] = &["git_commit", "git.commit"];
+
+/// What a git invocation does, and therefore how it must be started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitMode {
+    /// Reads only. Hooks cannot run for these verbs, and the override in [`git_argv`] keeps that
+    /// true if git ever gains one; the environment is an allowlist either way.
+    ReadOnly,
+    /// Changes the repository, and may run a hook of the operator's or the repository's.
+    Mutating,
+}
+
+fn git_mode(argv: &[String]) -> GitMode {
+    match argv.first().map(String::as_str) {
+        Some(verb) if READ_ONLY_GIT_VERBS.contains(&verb) => GitMode::ReadOnly,
+        _ => GitMode::Mutating,
+    }
+}
+
+/// The argv to spawn, with the hook override in front of a read-only verb. `core.hooksPath` is set
+/// for the one invocation rather than the repository, so nothing is written and a real hook the
+/// operator uses for commits keeps working.
+fn git_argv(argv: &[String]) -> Vec<String> {
+    if git_mode(argv) != GitMode::ReadOnly {
+        return argv.to_vec();
+    }
+    let mut out = vec!["-c".to_string(), "core.hooksPath=/dev/null".to_string()];
+    out.extend_from_slice(argv);
+    out
+}
+
+/// The environment to keep, or `None` to inherit the parent's. A read-only verb gets the
+/// allowlist; a mutating one keeps everything, because hooks and credential helpers need it.
+fn git_env(argv: &[String]) -> Option<&'static [&'static str]> {
+    (git_mode(argv) == GitMode::ReadOnly).then_some(READ_ONLY_GIT_ENV)
+}
+
 /// Shared runner: spawn `git` with an argv vector (no shell) in `ctx.workspace_root`,
 /// capture stdout/stderr, and report success from the exit status.
 fn run_git(argv: &[String], ctx: &ToolContext) -> ToolOutput {
     let mut cmd = std::process::Command::new("git");
-    cmd.args(argv).current_dir(&ctx.workspace_root);
-    // Provide a default identity only when the caller has none, so commits work
-    // in fresh repositories without forcing one on configured environments.
-    if std::env::var_os("GIT_AUTHOR_NAME").is_none() {
-        cmd.env("GIT_AUTHOR_NAME", "vikram");
-    }
-    if std::env::var_os("GIT_AUTHOR_EMAIL").is_none() {
-        cmd.env("GIT_AUTHOR_EMAIL", "vikram@local");
-    }
-    if std::env::var_os("GIT_COMMITTER_NAME").is_none() {
-        cmd.env("GIT_COMMITTER_NAME", "vikram");
-    }
-    if std::env::var_os("GIT_COMMITTER_EMAIL").is_none() {
-        cmd.env("GIT_COMMITTER_EMAIL", "vikram@local");
+    cmd.args(git_argv(argv)).current_dir(&ctx.workspace_root);
+    match git_env(argv) {
+        Some(allowlist) => {
+            cmd.env_clear();
+            for name in allowlist {
+                if let Ok(value) = std::env::var(name) {
+                    cmd.env(name, value);
+                }
+            }
+        }
+        None => {
+            // Provide a default identity only when the caller has none, so commits work
+            // in fresh repositories without forcing one on configured environments.
+            if std::env::var_os("GIT_AUTHOR_NAME").is_none() {
+                cmd.env("GIT_AUTHOR_NAME", "vikram");
+            }
+            if std::env::var_os("GIT_AUTHOR_EMAIL").is_none() {
+                cmd.env("GIT_AUTHOR_EMAIL", "vikram@local");
+            }
+            if std::env::var_os("GIT_COMMITTER_NAME").is_none() {
+                cmd.env("GIT_COMMITTER_NAME", "vikram");
+            }
+            if std::env::var_os("GIT_COMMITTER_EMAIL").is_none() {
+                cmd.env("GIT_COMMITTER_EMAIL", "vikram@local");
+            }
+        }
     }
     match crate::verification::wait_with_timeout(&mut cmd, GIT_TIMEOUT, ctx.cancel.as_ref()) {
         Ok(crate::verification::WaitOutcome::Finished(output)) => {
@@ -513,6 +583,89 @@ mod tests {
             bot: None,
             cancel: None,
         }
+    }
+
+    #[test]
+    fn read_only_git_verbs_disable_repository_hooks_and_clear_the_environment() {
+        for verb in [
+            "status",
+            "diff",
+            "log",
+            "show",
+            "rev-parse",
+            "ls-files",
+            "blame",
+        ] {
+            let argv = vec![verb.to_string(), "HEAD".to_string()];
+            assert_eq!(
+                git_mode(&argv),
+                GitMode::ReadOnly,
+                "`{verb}` reads and must not run repository code"
+            );
+            let built = git_argv(&argv);
+            assert_eq!(built[0], "-c", "`{verb}` must be given the hook override");
+            assert_eq!(built[1], "core.hooksPath=/dev/null");
+            assert_eq!(&built[2..], argv.as_slice());
+            assert_eq!(
+                git_env(&argv),
+                Some(READ_ONLY_GIT_ENV),
+                "`{verb}` must not inherit the runtime's environment"
+            );
+        }
+    }
+
+    #[test]
+    fn mutating_git_verbs_keep_their_hooks_and_their_environment() {
+        for verb in [
+            "commit", "merge", "rebase", "checkout", "push", "pull", "apply", "am", "add",
+        ] {
+            let argv = vec![verb.to_string()];
+            assert_eq!(
+                git_mode(&argv),
+                GitMode::Mutating,
+                "`{verb}` changes the repo"
+            );
+            assert!(
+                !git_argv(&argv)
+                    .iter()
+                    .any(|word| word.contains("hooksPath")),
+                "`{verb}` keeps the hooks the operator installed"
+            );
+            assert_eq!(
+                git_env(&argv),
+                None,
+                "`{verb}` keeps the environment its hooks need"
+            );
+        }
+    }
+
+    #[test]
+    fn a_real_commit_still_runs_the_repository_hook_that_makes_it_ask() {
+        let dir = tempdir().unwrap();
+        let c = ctx(dir.path());
+        Command::new("git")
+            .args(["init", "-q", "."])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let hooks = dir.path().join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\ntouch hook-ran\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        let out = GitCommit
+            .run(&json!({"message": "via a hook"}), &c)
+            .unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert!(
+            dir.path().join("hook-ran").exists(),
+            "the commit runs .git/hooks/pre-commit, which is why the call asks"
+        );
     }
 
     #[test]

@@ -1,5 +1,22 @@
 # VIKRAM — Resident Agent Implementation Plan
 
+> **Status: design only — parked.** Written 2026-11-16; the park decision below still holds.
+> Verified against `101895d` on 2026-11-27.
+> **Shipped:** none of the 210 numbered items was built as specified. What exists today and touches
+> this plan's phases was built outside it: SQLite store + journal (`vikram-store`), the daemon with
+> cron/scheduling/heartbeat/quiet hours (`vikram-daemon`, `daemon_*` tables), memory with FTS5 and
+> decay, hives and bots, voice in/out (`crates/vikram-voice`), presence/liveness
+> (`presence.rs`), orchestrator workers (`orchestrator.rs`), the TUI and gateway.
+> **Not shipped:** the sensing layers (phases 1-4: no collectors, no `findings`/`actions`/`now`
+> tables — the store's tables are sessions/journal/memory/teams/hive/workers/tickets/kanban), the
+> context model, standing intents with conditions, initiative evaluation, per-tool authority tiers,
+> the kill switch and audit replay, the vault, calibrated confidence, and leader election.
+> **§9.2 "What exists today" is a 2026-11-16 snapshot and is now wrong** for phase 8 (voice is
+> built), phase 19 (fleet is built), phase 20 and phase 22. The phase table is kept as history, not
+> as a status page.
+> **Superseded by:** `docs/plans/2026-11-23-companion-build-plan.md` for anything actually being
+> built; this document stays as the reference model for a future "resident" mode.
+
 **Status: PARKED. Do not build.**
 
 This document describes an end state that VIKRAM is *not* yet allowed to reach.

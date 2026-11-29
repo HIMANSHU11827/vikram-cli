@@ -568,6 +568,15 @@ pub struct ContextConfig {
     /// Ceiling on the shared transcript a Hive participant is asked to answer from. Participants get
     /// the most recent exchange that fits, not the whole hive log.
     pub hive_budget_tokens: u64,
+    /// How many worker turns one session may have live at once. `spawn_worker` refuses past it, so
+    /// a model that emits twenty spawns in one turn cannot start twenty detached turns spending
+    /// the operator's tokens: the delegation depth bounds nesting, this bounds width. `0` leaves
+    /// the width uncapped.
+    pub max_live_workers: usize,
+    /// Token ceiling for one worker's run, read from that worker's own meter. A worker past it
+    /// stops where it stands and is left partial and resumable, the same wall `max_turns` is.
+    /// `0` disables the ceiling.
+    pub worker_budget_tokens: u64,
     /// Vikram-native dialectic user modelling: heuristic, local derivation of preferences,
     /// habits and goals from conversation turns.
     #[serde(default)]
@@ -588,6 +597,10 @@ impl Default for ContextConfig {
             project_budget_tokens: 4_000,
             delegation_budget_tokens: 1_200,
             hive_budget_tokens: 2_000,
+            max_live_workers: 4,
+            // A full 24-step worker turn with a large prompt is a few hundred thousand tokens;
+            // half a million leaves that room and still catches a loop long before it is expensive.
+            worker_budget_tokens: 500_000,
             dialectic: crate::dialectic::DialecticConfig::default(),
         }
     }

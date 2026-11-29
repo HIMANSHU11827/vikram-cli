@@ -1,5 +1,22 @@
 # Companion capability ledger
 
+> **Status: implemented (ledger, kept current).** The 2026-11-23 answer to the operator's 85-row
+> table, last maintained 2026-11-24.
+> Verified against `101895d` on 2026-11-27 by spot-checking the evidence symbols.
+> **Shipped:** every `have` and `partial` row's evidence symbol was found at this commit —
+> including `tools/doc.rs`, `tools/research.rs`, `tools/terminal.rs`, `tools/system.rs`,
+> `tools/db.rs`, `tools/deploy.rs`, `tools/threat.rs`, `tools/cross_check.rs`, `tools/worker_note.rs`,
+> `worker_store.rs`, `vikram-evolution/src/{routing,self_trial,mapek}.rs`, `dialectic.rs`,
+> `embed.rs`, `companion` + `companion-overlay` crates.
+> **Not shipped / never:** unchanged from the table — the `missing` rows (wake word 14, face/object
+> 18-19, camera 21, video 22, audio classification 23, spatial 24, smart home 58, IoT 59,
+> robotics 60) and the `never` film-list rows 71-74, 78-79, 81-82, 84.
+> **One citation drifted:** row 41 names `an_unverified_turn_gets_one_more_round_to_verify`; the
+> test in the tree is `an_unverified_turn_is_told_to_verify_before_it_may_finish` (`turn.rs`). The
+> behaviour is real; the name in the row is stale.
+> Line numbers in the evidence column refer to the 2026-11-23/24 tree and have moved — grep the
+> symbol before quoting one.
+
 The operator's 85-row capability table, answered against the code that exists on
 2026-11-23. Every `have` and `partial` row carries a `path:line` that was read, not
 remembered. Rows 71-85 are the film list; they are answered too, because "we cannot do

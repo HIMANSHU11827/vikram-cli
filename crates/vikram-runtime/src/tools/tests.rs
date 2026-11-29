@@ -1415,11 +1415,30 @@ fn lsp_tools_reject_a_missing_or_non_integer_position() {
     let err = LspHover
         .run(&json!({"path": "a.rs", "column": 0}), &ctx)
         .unwrap_err();
-    assert!(matches!(err, VikramError::ProviderRejected(_)), "{err:?}");
+    assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
+    assert!(err.to_string().contains("`line`"), "{err}");
+    assert!(err.to_string().contains("missing"), "{err}");
     let err = LspHover
         .run(&json!({"path": "a.rs", "line": "0", "column": 0}), &ctx)
         .unwrap_err();
-    assert!(matches!(err, VikramError::ProviderRejected(_)), "{err:?}");
+    assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
+    assert!(err.to_string().contains("`line`"), "{err}");
+    assert!(
+        err.to_string().contains("string"),
+        "a present wrong type says what arrived: {err}"
+    );
+    let err = LspHover
+        .run(
+            &json!({"path": "a.rs", "line": u32::MAX as u64 + 1, "column": 0}),
+            &ctx,
+        )
+        .unwrap_err();
+    assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
+    assert!(err.to_string().contains("`line`"), "{err}");
+    assert!(
+        err.to_string().contains(&u32::MAX.to_string()),
+        "the range is named: {err}"
+    );
 }
 
 #[test]

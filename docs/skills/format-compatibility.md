@@ -1,41 +1,74 @@
 # Format compatibility — Native, Agents, Claude, OpenCode, Hermes, Codex
 
-VIKRAM supports six skill formats. The format (compat) determines which frontmatter fields are expected and how
-the body is parsed. Compat is derived from the directory the skill was found in, not from a field in `SKILL.md`.
+> Verified against `101895d` on 2026-11-27.
+
+`Compat` records **which directory convention a skill was found in**. It does not select a
+parser: `SkillMetadata::from_frontmatter` reads every skill the same way, and the frontmatter
+subset is identical for all six values. Source: `crates/vikram-skills/src/skill.rs`,
+`crates/vikram-skills/src/paths.rs`, `crates/vikram-skills/src/trust.rs`.
 
 ## Compat values
 
-| Compat | Directory | Format | Frontmatter differences |
-| - | - | - | - |
-| `Native` | `<home>/skills/`, `.vikram/skills/`, `skills/` | VIKRAM native | Full `vikram:` extension supported |
-| `AgentsSkills` | `.agents/skills/`, `<home>/skills/agents/` | Agent Skills standard | Standard fields only; no `vikram:` extension |
-| `Claude` | `.claude/skills/`, `<home>/skills/claude/` | Claude Code | `allowed-tools` as comma-separated (VIKRAM normalizes) |
-| `OpenCode` | `.opencode/skills/`, `<home>/skills/opencode/` | OpenCode | V1/V2 contract differences handled |
-| `Hermes` | `.hermes/skills/`, `<home>/skills/hermes/` | Hermes | Hermes-specific frontmatter |
-| `Codex` | no default root | Codex | `agents/openai.yaml` sidecar supported |
+| Compat | `label()` | Produced by |
+| - | - | - |
+| `Native` | `native` | `<home>/skills`, `<ws>/.vikram/skills`, `<ws>/skills`, a persona's `skills/` |
+| `AgentsSkills` | `agents` | `<home>/skills/agents`, `<ws>/.agents/skills` |
+| `Claude` | `claude` | `<home>/skills/claude`, `<ws>/.claude/skills` |
+| `OpenCode` | `opencode` | `<home>/skills/opencode`, `<ws>/.opencode/skills` |
+| `Hermes` | `hermes` | `<home>/skills/hermes`, `<ws>/.hermes/skills` |
+| `Codex` | `codex` | **no root** — no function in `paths.rs` returns it |
 
-`Compat::Codex` exists in the parser, but no directory in `paths::user_skill_dirs()` or
-`paths::project_skill_dirs()` produces it; a Codex-shaped skill is read as whatever layout it sits in.
+`Compat::Codex` exists in the enum so the type can express it. Nothing produces it, and no
+code branches on it. A Codex-style skill directory is read as whatever layout it sits in.
 
-## Parsing differences
+## What compat actually changes
 
-- **Native:** full `vikram:` extension parsed; all standard fields supported.
-- **AgentsSkills:** standard fields only. `vikram:` block is ignored (not an error).
-- **Claude:** `allowed-tools` may be comma-separated; VIKRAM normalizes to space-separated.
-- **OpenCode:** handles V1 and V2 contract differences (V2 uses file path as ID).
-- **Hermes:** Hermes-specific fields parsed; standard fields also supported.
-- **Codex:** `agents/openai.yaml` sidecar is read for interface metadata and policy.
+Exactly one thing: the trust level, through `TrustPolicy::level_for`, and only in the
+native/non-native direction.
 
-## Trust by compat
+| Scope | Compat | Level |
+| - | - | - |
+| Builtin | any | `Builtin` |
+| Persona | Native | `UserTrusted` |
+| Persona | non-native | `Community` |
+| User | Native | `UserTrusted` |
+| User | non-native | `Community` |
+| Project | Native and `project_trusted` | `ProjectTrusted` |
+| Project | Native, not trusted | `Community` |
+| Project | non-native | `Community` (even when trusted) |
+| Imported | under `trusted_sources` | `Verified` |
+| Imported | otherwise | `Community` |
+| External | any | `Community` |
+| any | matches `deny` | `Untrusted` |
 
-Compat **does** affect trust, in one direction only: a non-native layout (`claude`, `opencode`, `hermes`) under a user or project root is `Community`, while a native layout in a trusted location keeps `UserTrusted`/`ProjectTrusted`.
-A `.claude/skills` skill and an `.agents/skills` skill in the same project get the same level only when they land in the same trust case; a native layout beats either.
-Format is not the only input; layout and location decide.
+Two consequences:
+
+- `<home>/skills/agents` is `Compat::AgentsSkills`, so its skills are **`Community`**, not
+  `UserTrusted`. The compat subdirectories under the user root are not as trusted as the
+  native root.
+- A `.claude/skills` skill and a `.agents/skills` skill in the same workspace get the same
+  level (`Community`). Format is not a signal; location and layout are.
+
+## What compat does not change
+
+- **Parsing.** There is no per-format frontmatter dialect. `allowed-tools` vs
+  `allowed_tools` is an alias for everyone. A comma-separated string is one tool name —
+  `Yaml::strings()` does not split on commas, so write a YAML list. There is no
+  Claude-specific normalisation, no OpenCode V1/V2 handling, and no `agents/openai.yaml`
+  sidecar read.
+- **Resources.** `ResourceKind::AgentConfig` is claimed for extensions `.agent` and for
+  the bare filenames `agent.yaml`, `agent.json`, `agent.toml`, `agents.yaml`,
+  `agents.json`. That is a filename classification only; nothing parses those files.
+- **Scripts.** `allows_scripts()` is a property of the trust level, so a native user skill
+  can have its scripts read while a Claude-layout one cannot.
 
 ## Conversion
 
-`vikram skills duplicate <name> <as>` copies a skill. The copy retains the original compat. To convert formats,
-copy the skill to a directory with the target compat and edit the frontmatter.
+There is no converter. `vikram skills duplicate <name> <as>` copies within the user root and
+keeps the source's files, so the copy is discovered with the compat of wherever you put it,
+not of where it came from. To change formats, copy the directory into a root with the
+target convention and fix the frontmatter by hand.
 
-`vikram skills export <name> <dest>` produces a directory archive with `EXPORT.json` metadata, portable across
-VIKRAM instances.
+`vikram skills export <name> <dest>` writes the skill's files plus `EXPORT.json`
+(`name`, `version`, `content_hash`, `exported_ms`, `source`); `import` ignores
+`EXPORT.json` when reading.

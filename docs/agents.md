@@ -1,61 +1,97 @@
 # Agents, Bots & Hive
 
-## Main Agent (Vikram)
+**Partial** — the delegation machinery (entities, bots, hive rosters, tickets, `spawn_agent`, hive messaging) is real and wired to the runtime; the "personal assistant, virtually present, like family" description is intent, not a shipped capability, and one documented method (`hive_run`) does not exist.
+> Verified against `101895d` on 2026-11-27.
 
-The primary orchestrator and a personal AI assistant with a real personality — a friend and
-family member to the user, virtually present, still in active development. Not a robot and not
-just a CLI; a proper AI assistant person, primarily private to the user while supporting
-multiple users (family and friends). Remembers and understands the user, helps with many tasks,
-and never sugarcoats — honest and direct, like a true friend. Chats politely and clearly.
+## What exists
 
-## Agent (sub-agent)
+### Main agent
+
+One per profile, addressed as `main`. It runs the normal turn loop with the full tool registry
+under the policy gate. Its persona comes from context files on disk.
+
+*Intent, not behaviour:* the main agent is meant to be a personal assistant with a real
+personality — a friend and family member, private to the user while supporting a small circle,
+honest and direct. The architecture supports that; no test or feature in this tree measures
+"friend and family member", and none should be described as achieved.
+
+### Agent (sub-agent)
 
 Delegated worker under a parent agent. Owns identity, title, role, specialization,
 description, status and its own context files/memory. Works in its own execution context
 and reports back to the parent. Does not automatically collaborate with other sub-agents.
 
-## Bot
+Created with `RuntimeHandle::spawn_agent(profile: BotId, task, session: SessionId)`
+(`crates/vikram-runtime/src/runtime.rs:4904`) — the third argument is the **parent** session; the
+child session is created inside. Depth is checked against the policy's delegation limit, and a bot
+with a run already in flight is refused rather than silently replaced.
+
+### Bot
 
 Dedicated-purpose AI assistant (e.g. coding bot). Owns its own context files. Works
 independently by default; manages its own Tickets. No automatic bot-to-bot access.
+Stored in the `bots` tables and the `bots.rs` module.
 
-## Hive
+### Hive
 
 Group chat of agents/bots/mixed. Not an entity. Members share an authorized team
 conversation; supports parallel, sequential and specialized collaboration. Persisted
-through `HiveManager` (hive_sessions, hive_participants, hive_messages).
+through `HiveManager` (`hive_sessions`, `hive_participants`, `hive_messages`).
 
-## Team
+### Team
 
 Reusable group configuration — a roster of member entity ids (`HiveRosterManager`, JSON at
 `~/.vikram/hive-roster.json`; the store also has `hive_rosters` tables).
 
-## Assignment
+### Assignment
 
 A unit of work assigned to an agent/bot within a Ticket. Linked to the parent Ticket.
 Status: pending/assigned/in_progress/completed/failed/cancelled/blocked.
 
-## Ticket
+### Ticket
 
 See `docs/tickets.md`. One persistent unit of work shared by all three participant
 types through one engine.
 
-## Lifecycle
+## Lifecycle and the methods that drive it
 
 - Main agent receives request → responds directly / delegates (sub-agent) / invokes bot /
   runs Hive.
-- Sub-agent: `RuntimeHandle::spawn_agent(profile, task, session)` creates a dedicated
+- Sub-agent: `RuntimeHandle::spawn_agent(parent_session, bot, task)` creates a dedicated
   session and runs a turn.
-- Hive: `RuntimeHandle::hive_create` + `hive_add_participant` + `hive_run`.
+- Hive: `RuntimeHandle::hive_create` + `hive_add_participant`, then a message into the hive
+  conversation with `hive_append_message` — that is what makes the members work. There is **no**
+  `hive_run` method; the earlier version of this file named one that does not exist. For a
+  roster-based fan-out use `hive_roster_delegate`.
 - Bot: invoked via entity; owns its own Tickets.
+
+## What works end to end
+
+- `vikram entities`, `vikram bots`, `vikram hive`, `vikram tickets` all reach the same store.
+- `hive.delegate`, `bot.create`, `agent.list` and the rest are registered agent tools
+  (`crates/vikram-runtime/src/tools/hive_roster.rs`) and call the same handle methods the CLI does;
+  `hive.delegate` really calls `spawn_agent`.
+- Worker bookkeeping tools (`worker.note`, `worker.notes`, `worker.resume`) exist for spawned
+  workers; `worker.resume` refuses a finished worker and lists the ones that can be resumed.
+
+## What is partial
+
+- **Autonomous orchestration.** `strategy` (`single`/`parallel`/`sequential`/`specialized`) is
+  recorded metadata on a ticket. The daemon can fan a workflow job out to a team
+  (`--job-mode workflow`, capped at 8 members), but nothing inside the ticket engine decides who
+  works next.
+- **Delegation graphs and performance-based routing** are not built (`CONTINUE.md` P0 item 3).
+- **Per-ticket retry state machine** does not exist beyond journal idempotency.
 
 ## Files
 
 - `crates/vikram-runtime/src/orchestrator.rs` (workers, delegation, resume)
-- `crates/vikram-runtime/src/tools/hive_roster.rs` (hive membership and delegation tools)
+- `crates/vikram-runtime/src/hive_roster.rs` and `crates/vikram-runtime/src/tools/hive_roster.rs`
+  (roster storage; hive/bot/agent tools)
 - `crates/vikram-runtime/src/hive_chat.rs`
+- `crates/vikram-runtime/src/bots.rs`
 - `crates/vikram-runtime/src/tickets.rs`
-- `crates/vikram-store/src/lib.rs` (agents, teams, hives, tickets tables)
+- `crates/vikram-store/src/lib.rs` (bots, hive_rosters, hives, tickets tables)
 
 ## Behaviour principles (every agent)
 

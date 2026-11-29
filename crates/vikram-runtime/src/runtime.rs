@@ -9,14 +9,14 @@
 #![allow(clippy::too_many_arguments)]
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, oneshot};
 use vikram_contracts::journal::JournalSink;
 use vikram_contracts::{
     ActionKind, ApprovalId, BotId, Decision, Message, PermissionMode, PermissionRequest, Posture,
-    RecordKind, SessionId,
+    RecordKind, Role, SessionId,
 };
 use vikram_policy::{CapabilityScope, Conventions, MandatoryFloor, Policy, ResourcePattern, Rule};
 use vikram_store::Store;
@@ -107,6 +107,19 @@ const RETAIN_SIDE_TABLES_MS: u64 = 30 * 24 * HOUR_MS;
 /// How much of a compaction summary is kept as a cross-session recap. Enough to remember what the
 /// work was, short enough that a hundred of them do not crowd out the memory budget.
 const RECAP_CHARS: usize = 600;
+/// How many active sessions boot brings back into memory. Boot used to replay the whole journal of
+/// every session the store held, so launch cost grew with all the history the operator had ever
+/// made. The sessions here are the ones most recently used, which is what an operator resumes from;
+/// anything older stays durable and is replayed by
+/// [`RuntimeHandle::open_session`] when it is actually opened.
+const BOOT_SESSION_LIMIT: usize = 20;
+/// How many of a session's most recent journal records boot replays, before cutting back to a turn
+/// boundary. A session whose journal is longer than this loses only its oldest turns in memory; the
+/// journal itself is untouched, and a fold or an export still sees everything.
+const BOOT_JOURNAL_LIMIT: usize = 4_000;
+/// The boot query asks for one row more than it will load, so it can say whether anything was left
+/// out without a second `COUNT(*)` over the whole table.
+const BOOT_SESSION_PROBE: usize = BOOT_SESSION_LIMIT + 1;
 /// How many of a hive's most recent lessons ride along in each participant's
 /// system context on `hive_run`.
 const HIVE_LESSON_CONTEXT: usize = 3;
@@ -821,12 +834,47 @@ impl RuntimeInner {
 /// vetoes only where `vetoable` — today that is `session_lifecycle`/`create` alone; everywhere
 /// else a refusal is surfaced as a warning and the operation proceeds unchanged. `Err(reason)`
 /// is returned only for an honored veto.
+/// Whether a journal record opens a turn — a user message. Used to cut a replayed window back to
+/// something a model can read: a window that starts on a tool result whose call is outside it, or
+/// on an answer whose question is, is not a transcript.
+fn is_turn_opening(record: &vikram_contracts::JournalRecord) -> bool {
+    record.kind == RecordKind::Message
+        && record
+            .payload
+            .get("message")
+            .and_then(|raw| serde_json::from_value::<Message>(raw.clone()).ok())
+            .is_some_and(|message| message.role == Role::User)
+}
+
+/// The journal window boot replays for one session: its newest `limit` records, cut back to the
+/// first turn opening so a rehydrated transcript never begins mid-turn. A journal shorter than the
+/// window replays exactly as it always did, and a window with no boundary in it — a single turn with
+/// more records than the whole window — falls back to the full journal rather than handing the
+/// runtime a suffix it cannot interpret.
+fn replay_boot_transcript(
+    store: &vikram_store::Store,
+    session: &SessionId,
+    limit: usize,
+) -> vikram_store::Result<Vec<vikram_contracts::JournalRecord>> {
+    let tail = store.replay_messages_tail(session, limit)?;
+    if tail.is_empty() || tail.first().map(|record| record.seq) == Some(1) {
+        return Ok(tail);
+    }
+    match tail.iter().position(is_turn_opening) {
+        Some(start) => Ok(tail[start..].to_vec()),
+        None => store.replay_messages(session),
+    }
+}
+
 /// Put a stored session's transcript back on its runtime, receipts included.
 ///
 /// Journal replay restores the conversation without re-applying any effect: the journal is a
 /// record, not a queue. The turn durations ride along because a receipt outlives the process that
 /// measured it and the journal is the only place that outlives the process.
 fn hydrate_transcript(session: &SessionRuntime, records: Vec<vikram_contracts::JournalRecord>) {
+    // Verification evidence rides the same journal: rebuild the bounded ledger before the
+    // transcript projection consumes the records. `replay_transcript` ignores the kind.
+    crate::turn::replay_verify_evidence(&session.id, &records);
     if records.is_empty() {
         return;
     }
@@ -1015,60 +1063,6 @@ impl RuntimeInner {
     /// The evaluator for this runtime: the operator's saved rules first, then the built-in
     /// conventions, under a floor neither tier can widen.
     pub fn policy(&self) -> Policy {
-        let root = self.workspace_root.to_string_lossy().into_owned();
-        let floor = MandatoryFloor {
-            workspace_root: Some(root.clone()),
-            // VIKRAM's own session workspaces under its home are host-declared writable so a
-            // session can own its generated files. Fixed here, never from rules or model content.
-            extra_write_roots: vec![
-                crate::config::vikram_home()
-                    .join("sessions")
-                    .to_string_lossy()
-                    .into_owned(),
-            ],
-            ..MandatoryFloor::default()
-        };
-        let (ask_for_every_command, allow_push, sandbox_network) = {
-            let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
-            (
-                cfg.security.ask_for_every_command,
-                cfg.security.allow_push,
-                cfg.security.sandbox.allow_network,
-            )
-        };
-        let execute_rule = if ask_for_every_command {
-            Rule::ask(
-                ActionKind::Execute,
-                ResourcePattern::Any,
-                "commands run with your authority; `security.ask_for_every_command` is set",
-            )
-        } else {
-            Rule::allow(ActionKind::Execute, ResourcePattern::Any)
-        };
-        // A headless run has nobody to answer a prompt, so a network read stays shut unless the
-        // sandbox profile already permits network. Every other posture reads freely.
-        let conventions = Conventions {
-            allow_network_read: self.mode() != PermissionMode::Unattended || sandbox_network,
-            allow_push,
-        };
-        let defaults = vec![
-            Rule::allow(ActionKind::Read, ResourcePattern::Any),
-            Rule::allow(ActionKind::Write, ResourcePattern::Subtree(root)),
-            // Commands run: a coding assistant that cannot build or test is an assistant that
-            // cannot do the job it was given. The denylist in the evaluator is what keeps a
-            // command whose effect leaves the workspace from riding along on this allowance.
-            execute_rule,
-            Rule::allow(ActionKind::Delegate, ResourcePattern::Any),
-            // Network stays a prompt, except for the read-only fetches the conventions allow
-            // above it. The message names the rule and what would run quietly, so a refused
-            // model knows which of the two it hit.
-            Rule::ask(
-                ActionKind::Network,
-                ResourcePattern::Any,
-                "network writes match the network-write denylist; only read-only fetches \
-                 (search, browser navigation) run quietly",
-            ),
-        ];
         let saved = self
             .rules
             .lock()
@@ -1077,20 +1071,8 @@ impl RuntimeInner {
                 e.into_inner()
             })
             .snapshot();
-        Policy::with_defaults(saved, defaults, floor)
-            .with_conventions(conventions)
-            .with_tool_permissions({
-                let mut merged = std::collections::HashMap::new();
-                if let Ok(cfg) = self.config.read() {
-                    for (k, v) in &cfg.tool_permissions {
-                        merged.insert(k.clone(), v.clone());
-                    }
-                    for (k, v) in &cfg.security.tool_permissions {
-                        merged.insert(k.clone(), v.clone());
-                    }
-                }
-                merged
-            })
+        let config = self.config.read().unwrap_or_else(|e| e.into_inner());
+        builtin_policy(&config, &self.workspace_root, self.mode(), saved)
     }
 
     pub fn mode(&self) -> PermissionMode {
@@ -1209,6 +1191,12 @@ impl RuntimeInner {
         scope: &CapabilityScope,
         depth: u32,
     ) -> Decision {
+        // A scope can only be enforced on what a request names. `Execute` verbs name a command,
+        // not a path, so they are read here — before the tiers, so neither an operator allow rule
+        // nor a posture can widen a scope a worker's brief earned.
+        if let Some(reason) = crate::exec_scope::escape(scope, request, &self.workspace_root) {
+            return Decision::Deny { reason };
+        }
         let policy = self.policy();
         let raw = policy.evaluate_scoped(request, scope, depth);
         let listed = policy.has_allow(request);
@@ -3208,6 +3196,104 @@ impl RuntimeInner {
     }
 }
 
+/// The built-in permission table and its floor, shared by every surface that evaluates a
+/// request: [`Runtime::policy`] for a session, and `mcp serve`, which has no runtime and no one
+/// to answer a prompt. One table means a posture change lands everywhere instead of drifting
+/// between a session and the tools it serves.
+///
+/// `mode` is the live posture, not `config.mode`: a runtime's posture changes during a session,
+/// and only [`PermissionMode::Unattended`] changes the network conventions.
+pub fn builtin_policy(
+    config: &Config,
+    workspace_root: &Path,
+    mode: PermissionMode,
+    saved: Vec<Rule>,
+) -> Policy {
+    let root = workspace_root.to_string_lossy().into_owned();
+    let floor = MandatoryFloor {
+        workspace_root: Some(root.clone()),
+        // VIKRAM's own session workspaces under its home are host-declared writable so a
+        // session can own its generated files. Fixed here, never from rules or model content.
+        extra_write_roots: vec![
+            crate::config::vikram_home()
+                .join("sessions")
+                .to_string_lossy()
+                .into_owned(),
+        ],
+        ..MandatoryFloor::default()
+    };
+    let execute_rule = if config.security.ask_for_every_command {
+        Rule::ask(
+            ActionKind::Execute,
+            ResourcePattern::Any,
+            "commands run with your authority; `security.ask_for_every_command` is set",
+        )
+    } else {
+        Rule::allow(ActionKind::Execute, ResourcePattern::Any)
+    };
+    // A headless run has nobody to answer a prompt, so a network read stays shut unless the
+    // sandbox profile already permits network. Every other posture reads freely.
+    let conventions = Conventions {
+        allow_network_read: mode != PermissionMode::Unattended
+            || config.security.sandbox.allow_network,
+        allow_push: config.security.allow_push,
+    };
+    let mut defaults = vec![
+        Rule::allow(ActionKind::Read, ResourcePattern::Any),
+        Rule::allow(ActionKind::Write, ResourcePattern::Subtree(root)),
+        // Commands run: a coding assistant that cannot build or test is an assistant that
+        // cannot do the job it was given. The denylist in the evaluator is what keeps a
+        // command whose effect leaves the workspace from riding along on this allowance.
+        execute_rule,
+        Rule::allow(ActionKind::Delegate, ResourcePattern::Any),
+        // Network stays a prompt, except for the read-only fetches the conventions allow
+        // above it. The message names the rule and what would run quietly, so a refused
+        // model knows which of the two it hit.
+        Rule::ask(
+            ActionKind::Network,
+            ResourcePattern::Any,
+            "network writes match the network-write denylist; only read-only fetches \
+             (search, browser navigation) run quietly",
+        ),
+    ];
+    // `readOnlyHint` is the remote server's claim about itself, not something this process
+    // verified, so an MCP call is never quiet because the server labelled it a read. An operator
+    // rule for the call — or `yolo` — is the only thing that makes it run unattended.
+    defaults.push(
+        Rule::ask(
+            ActionKind::Execute,
+            ResourcePattern::Any,
+            "MCP tools run on a remote server whose declared hints are unverified; \
+             approve it or save a rule for the server",
+        )
+        .with_verb_prefix("mcp.call"),
+    );
+    // A commit can run a repository-supplied hook (`pre-commit`), which is arbitrary code with
+    // this process's authority. The hook is legitimate tooling, so the tool keeps the environment
+    // it needs — and the call is a prompt because that code is the operator's to read.
+    for verb in crate::tools::git::HOOK_RUNNING_TOOL_VERBS {
+        defaults.push(
+            Rule::ask(
+                ActionKind::Execute,
+                ResourcePattern::Any,
+                "a git commit runs repository-supplied hooks: unverified code that would \
+                 run with your authority",
+            )
+            .with_verb_prefix(*verb),
+        );
+    }
+    let mut merged = HashMap::new();
+    for (key, value) in &config.tool_permissions {
+        merged.insert(key.clone(), value.clone());
+    }
+    for (key, value) in &config.security.tool_permissions {
+        merged.insert(key.clone(), value.clone());
+    }
+    Policy::with_defaults(saved, defaults, floor)
+        .with_conventions(conventions)
+        .with_tool_permissions(merged)
+}
+
 impl Runtime {
     pub async fn start(config: Config) -> Result<Self> {
         Self::boot(config, None, SELF_CHECK_INTERVAL).await
@@ -3445,26 +3531,57 @@ impl Runtime {
 
         // Rehydrate durable sessions. Journal replay restores the conversation without re-applying
         // any effect: the journal is a record, not a queue.
-        let rows = inner
+        //
+        // Bounded on both axes. Boot is the one path that pays for all the history the operator ever
+        // made, and it used to pay it in full: every active session, every record. The sessions
+        // replayed here are the ones most recently used, and each is read from a bounded window;
+        // everything older is still on disk and is replayed when it is opened.
+        let mut rows = inner
             .store
-            .list_sessions()
+            .list_recent_sessions_page(Some(BOOT_SESSION_PROBE), 0)
             .map_err(|e| RuntimeError::Store(e.to_string()))?;
+        let capped = rows.len() > BOOT_SESSION_LIMIT;
+        rows.truncate(BOOT_SESSION_LIMIT);
+        // A delegated worker that was mid-turn comes back as a record and is resumed below through
+        // its session, so that session is loaded even when it falls outside the boot window: a
+        // worker's continuation must not depend on how recently a human looked at it.
+        for record in inner.workers.list() {
+            if rows.iter().any(|row| row.id == record.session) {
+                continue;
+            }
+            if let Ok(Some(row)) = inner.store.get_session(&record.session) {
+                rows.push(row);
+            }
+        }
+        // The live set has always been built in creation order; the cap changes which sessions are
+        // in it, not the order anything iterating it sees.
+        rows.sort_by_key(|row| row.created_ms);
+        if capped {
+            inner.emit(RuntimeEvent::Notice {
+                level: NoticeLevel::Info,
+                text: format!(
+                    "restored the {BOOT_SESSION_LIMIT} most recently used sessions; older ones \
+                     load when they are opened"
+                ),
+            });
+        }
         for row in rows {
             let session = Arc::new(SessionRuntime::from_row(row));
             if let Ok(Some((parent, depth))) = inner.store.session_lineage(&session.id) {
                 session.set_parent(Some(parent));
                 session.set_depth(depth);
             }
-            let records = match inner.store.replay_messages(&session.id) {
-                Ok(records) => records,
-                Err(err) => {
-                    inner.emit(RuntimeEvent::Notice {
-                        level: NoticeLevel::Warn,
-                        text: format!("could not replay the transcript: {err}"),
-                    });
-                    Vec::new()
-                }
-            };
+            let records =
+                match replay_boot_transcript(&inner.store, &session.id, BOOT_JOURNAL_LIMIT) {
+                    Ok(records) => records,
+                    Err(err) => {
+                        inner.emit(RuntimeEvent::Notice {
+                            level: NoticeLevel::Warn,
+                            text: format!("could not replay the transcript: {err}"),
+                        });
+                        Vec::new()
+                    }
+                };
             hydrate_transcript(&session, records);
             inner.memory_providers().initialize_all(session.id.as_str());
             inner
@@ -6629,7 +6746,7 @@ fn relative_time(at: u64, now: u64) -> String {
 mod tests {
     use super::*;
     use crate::config::Config;
-    use vikram_contracts::{Block, SideEffect, Trust};
+    use vikram_contracts::{Block, Role, SideEffect, Trust};
 
     /// `VIKRAM_HOME` and the security switches are process-global, so a test that points the home at
     /// a temporary directory holds the shared guard for its whole body.
@@ -9859,6 +9976,206 @@ mod tests {
         assert!(
             handle.inner.session(&id).unwrap().messages().len() < transcript.len(),
             "the live transcript was replaced by the fold"
+        );
+    }
+
+    #[test]
+    fn an_mcp_call_or_a_hook_running_commit_reaches_the_operator_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_for(dir.path());
+        let policy = builtin_policy(&config, dir.path(), PermissionMode::Ask, Vec::new());
+        let requests = [
+            PermissionRequest::new(
+                ActionKind::Execute,
+                "mcp.call",
+                "remote.search",
+                SideEffect::ExternalChange,
+                Trust::Model,
+            ),
+            PermissionRequest::new(
+                ActionKind::Execute,
+                "mcp.call",
+                "remote.drop",
+                SideEffect::Destructive,
+                Trust::Model,
+            ),
+            PermissionRequest::new(
+                ActionKind::Execute,
+                "git_commit",
+                "git_commit all-files (git add -A)",
+                SideEffect::Destructive,
+                Trust::Model,
+            ),
+        ];
+        for (req, needle) in [
+            (&requests[0], "unverified"),
+            (&requests[1], "unverified"),
+            (&requests[2], "hook"),
+        ] {
+            match policy.evaluate(req) {
+                Decision::RequireApproval { reason, .. } => assert!(
+                    reason.contains(needle),
+                    "`{}` must say why it asks ({needle}): {reason}",
+                    req.verb
+                ),
+                other => panic!(
+                    "`{}` on `{}` must ask, got {other:?}",
+                    req.verb, req.resource
+                ),
+            }
+        }
+
+        // `yolo` is the operator deciding for themselves; it is the only posture that turns the
+        // prompt into permission, so a remote hint never has to be believed.
+        let mcp = &requests[0];
+        let posture = Posture {
+            workspace_root: Some(dir.path().to_str().unwrap()),
+            listed: policy.has_allow(mcp),
+        };
+        assert_eq!(
+            PermissionMode::Yolo.resolve(policy.evaluate(mcp), mcp, posture),
+            Decision::Allow
+        );
+
+        // An explicit rule the operator wrote is the other way the call stops asking.
+        let listed = builtin_policy(
+            &config,
+            dir.path(),
+            PermissionMode::Ask,
+            vec![Rule::allow_scoped(
+                ActionKind::Execute,
+                "mcp.call",
+                ResourcePattern::Any,
+            )],
+        );
+        assert!(matches!(listed.evaluate(mcp), Decision::Allow));
+    }
+
+    // ---- what boot reads ---------------------------------------------------------------
+
+    /// A journal window that starts in the middle of a turn is not a transcript: it opens on a
+    /// result whose call is not there, or on an answer whose question is gone. The window is cut
+    /// back to the first message boundary instead.
+    #[tokio::test]
+    async fn the_boot_journal_window_starts_at_a_message_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let runtime = Runtime::start(config_for(dir.path())).await.unwrap();
+        let handle = runtime.handle();
+        let session = handle.snapshot().sessions[0].id.clone();
+        for (line, role) in [
+            ("first", Role::User),
+            ("a1", Role::Assistant),
+            ("second", Role::User),
+            ("a2", Role::Assistant),
+            ("third", Role::User),
+            ("a3", Role::Assistant),
+        ] {
+            handle.inner.journal(
+                &session,
+                RecordKind::Message,
+                serde_json::json!({"message": Message::text(role, line, Trust::Host)}),
+            );
+        }
+
+        let whole = replay_boot_transcript(&handle.inner.store, &session, 6).unwrap();
+        assert_eq!(
+            whole.len(),
+            6,
+            "a journal that fits the window replays whole"
+        );
+        assert_eq!(whole[0].seq, 1);
+
+        let window = replay_boot_transcript(&handle.inner.store, &session, 3).unwrap();
+        assert_eq!(
+            window.len(),
+            2,
+            "the window is cut to the last whole turn: {:?}",
+            window.iter().map(|r| r.seq).collect::<Vec<_>>()
+        );
+        assert!(
+            is_turn_opening(&window[0]),
+            "the first record boot reads is the question, not an answer to one it cannot see"
+        );
+
+        let orphaned = replay_boot_transcript(&handle.inner.store, &session, 1).unwrap();
+        assert_eq!(
+            orphaned.len(),
+            6,
+            "a window with no boundary in it falls back to the whole journal rather than \
+             replaying a suffix nothing can make sense of"
+        );
+    }
+
+    /// Boot used to replay every session's whole journal in one pass, so a year of conversations
+    /// was read on every launch. Only the most recently used sessions are live; the rest are still
+    /// there and come back through `open_session`.
+    #[tokio::test]
+    async fn boot_replays_only_the_most_recently_used_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let runtime = Runtime::start(config_for(dir.path())).await.unwrap();
+        let handle = runtime.handle();
+        let mut created = Vec::new();
+        for index in 0..(BOOT_SESSION_LIMIT + 2) {
+            let id = handle
+                .create_session(Some(format!("session {index}")))
+                .unwrap();
+            handle.submit(&id, format!("message {index}")).unwrap();
+            created.push(id);
+        }
+        for id in &created {
+            settle(&handle, id, 1).await;
+        }
+        drop(runtime);
+
+        let runtime = Runtime::start(config_for(dir.path())).await.unwrap();
+        let handle = runtime.handle();
+        let live: Vec<String> = handle
+            .snapshot()
+            .sessions
+            .iter()
+            .map(|session| session.id.to_string())
+            .collect();
+        assert_eq!(
+            live.len(),
+            BOOT_SESSION_LIMIT,
+            "boot caps what it replays: {live:?}"
+        );
+        // Which session falls outside the window is a tie between sessions created in the same
+        // millisecond, so the test asserts the property that matters — something was left out and
+        // is still reachable — rather than naming the loser.
+        let left_out = created
+            .iter()
+            .find(|id| !live.contains(&id.to_string()))
+            .expect("the cap left more sessions than it loaded")
+            .clone();
+        assert!(
+            handle.inner.store.get_session(&left_out).unwrap().is_some(),
+            "the session boot did not replay is still on disk, not gone"
+        );
+
+        handle
+            .open_session(&left_out)
+            .expect("a session outside the boot window opens on demand");
+        let reopened = handle
+            .snapshot()
+            .sessions
+            .iter()
+            .find(|session| session.id == left_out)
+            .expect("the session is live again")
+            .clone();
+        assert!(
+            reopened
+                .messages
+                .iter()
+                .any(|message| message.text_body().starts_with("message ")),
+            "opening it replays the transcript boot left on disk: {:?}",
+            reopened
+                .messages
+                .iter()
+                .map(Message::text_body)
+                .collect::<Vec<_>>()
         );
     }
 }

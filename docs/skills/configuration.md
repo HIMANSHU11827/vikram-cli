@@ -1,71 +1,89 @@
 # Configuration — VIKRAM_HOME and config paths
 
+> Verified against `101895d` on 2026-11-27.
+
 ## `VIKRAM_HOME`
 
-Every path in the skills system resolves relative to `VIKRAM_HOME`. The resolution logic is in
-`crates/vikram-skills/src/paths.rs` (`paths::home()`), which mirrors `vikram-runtime::config::vikram_home()`:
+Everything resolves through `paths::home()` in `crates/vikram-skills/src/paths.rs`:
 
-1. If the `VIKRAM_HOME` environment variable is set and non-empty, use it.
-2. Otherwise `$HOME/.vikram`.
-3. On Windows without `HOME`, `$USERPROFILE/.vikram`.
-4. Failing all three, `.vikram` under the current directory.
+1. `VIKRAM_HOME`, when set and non-empty.
+2. `$HOME/.vikram`.
+3. `$USERPROFILE/.vikram` (Windows without `HOME`).
+4. `.vikram` under the current directory.
 
-`config::vikram_home()` returns a `PathBuf`. All skill roots, state directories, and bundle paths derive from it.
+## Directory layout
 
-## Directory layout under `VIKRAM_HOME`
-
-```
+```text
 $VIKRAM_HOME/
-├── skills/              # User skills root (Scope::User)
-│   ├── <name>/          # Native format
-│   ├── agents/          # Agent Skills standard format (Compat::AgentsSkills)
-│   ├── claude/          # Claude Code format
-│   ├── opencode/        # OpenCode format
-│   ├── hermes/          # Hermes format
-│   └── .vikram/         # state dir for the user root
+├── skills/                    # user root, Scope::User, Compat::Native
+│   ├── <name>/SKILL.md
+│   ├── agents/                # Compat::AgentsSkills (Community trust)
+│   ├── claude/                # Compat::Claude       (Community trust)
+│   ├── opencode/              # Compat::OpenCode     (Community trust)
+│   ├── hermes/                # Compat::Hermes       (Community trust)
+│   ├── trash/<name>-<ts>/     # deleted skills, recoverable
+│   └── .vikram/               # state directory
 │       ├── disabled.json
-│       ├── trust-policy.json
-│       ├── provenance.json
+│       ├── trust.json
 │       └── history/<name>/history.json + snapshots/
-├── bundles/             # Bundle definitions
-├── main-agents/<slug>/skills   # persona roots (Scope::Persona)
+├── bundles/                   # bundle definitions
+├── main-agents/<slug>/skills  # persona root, Scope::Persona
 ├── agents/<slug>/skills
 └── bots/<slug>/skills
 ```
 
-There is no default `skills/imported` root: `Scope::Imported` is reachable only when a caller registers
-such a root explicitly.
+`paths::state_dir()` is `<home>/skills/.vikram`. `paths::bundles_dir()` is
+`<home>/bundles`.
+
+There is no `skills/imported` root. `Scope::Imported` exists in the type system and has a
+precedence, but no default path produces it; a caller must add one with
+`DiscoveryOptions::with_root(Scope::Imported, compat, path)`.
+
+## State files
+
+| File | Written by | Read by |
+| - | - | - |
+| `disabled.json` | `Manager::enable/disable` | `Catalog::discover` |
+| `trust.json` | nothing in the CLI (`TrustPolicy::save` exists) | `TrustPolicy::load` |
+| `history/<name>/history.json` | `Installer::record` | `History::load`, `vikram skills history/rollback` |
+| `history/<name>/snapshots/<ts>/` | `History::snapshot` during install | `History::rollback` |
+| `trash/` | `Manager::delete`, `Installer::place` (replaced skills) | nobody |
+| `staging/` | `Installer`, `Manager` (transient) | nobody |
+
+`paths::provenance_path()` exists and returns `<state_dir>/provenance.json`, but **no code
+writes that file**. Install provenance lives in the history manifest instead
+(`source`, `rev`, `content_hash`). Treat `provenance.json` as a reserved name, not a
+feature. The builtin `skill-audit` skill still tells you to read it; that step is stale.
 
 ## Project roots
 
-`paths::project_skill_dirs(workspace)` probes, in order:
+`paths::project_skill_dirs(workspace)`, in order:
 
-- `<workspace>/.vikram/skills`
-- `<workspace>/skills`
-- `<workspace>/.agents/skills`
-- `<workspace>/.claude/skills`
-- `<workspace>/.opencode/skills`
-- `<workspace>/.hermes/skills`
-
-## State directory
-
-State lives in `<user skills root>/.vikram/` — i.e. `$VIKRAM_HOME/skills/.vikram/`
-(`paths::state_dir()`). It holds:
-
-- `disabled.json` — set of disabled skill names
-- `trust-policy.json` — deny rules and trusted sources
-- `provenance.json` — recorded install provenance
-- `history/<name>/history.json` and `history/<name>/snapshots/` — per-skill change history
+- `<ws>/.vikram/skills` (Native)
+- `<ws>/skills` (Native)
+- `<ws>/.agents/skills` (AgentsSkills)
+- `<ws>/.claude/skills` (Claude)
+- `<ws>/.opencode/skills` (OpenCode)
+- `<ws>/.hermes/skills` (Hermes)
 
 ## Environment variables
 
 | Variable | Purpose |
 | - | - |
-| `VIKRAM_HOME` | Override the home directory (default: `~/.vikram`) |
-| `EDITOR` | Editor for `vikram skills edit` (no default) |
-| `GIT_TERMINAL_PROMPT` | Set to `0` by the installer to prevent interactive git prompts |
+| `VIKRAM_HOME` | override the home directory |
+| `EDITOR` | editor for `vikram skills edit`; no default |
+| `GIT_TERMINAL_PROMPT` | set to `0` by the installer for git clones |
 
 ## Test isolation
 
-Tests that touch `VIKRAM_HOME` must serialize on a `static Mutex<()>` because the variable is process-global.
-The crate provides `DiscoveryOptions::with_state_dir(dir)` and `Manager::at(root)` for isolation without env vars.
+`VIKRAM_HOME` is process-global. Prefer the explicit constructors, which never read the
+environment:
+
+- `DiscoveryOptions::with_home(dir)` and `with_state_dir(dir)`
+- `DiscoveryOptions::with_trust(policy)`
+- `Manager::at(root)`
+- `History::load_in(state_dir, name)`, `TrustPolicy::load_in(state_dir)`,
+  `BundleIndex::load_in(dir)`
+
+Tests that must set `VIKRAM_HOME` have to serialize on a mutex, since env mutation races
+across test threads.

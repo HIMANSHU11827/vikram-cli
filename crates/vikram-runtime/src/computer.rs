@@ -40,7 +40,9 @@ use vikram_cactus::{
 };
 use vikram_contracts::{ActionKind, PermissionRequest, SideEffect, Trust, VikramError};
 
-use crate::tools::{Tool, ToolContext, ToolOutput, ToolRegistry, ToolSpec, canonical_resource};
+use crate::tools::{
+    Tool, ToolContext, ToolOutput, ToolRegistry, ToolSpec, arg_i64, arg_str, canonical_resource,
+};
 
 /// Wall-clock limit for a single helper invocation.
 pub const TIMEOUT_SECS: u64 = 10;
@@ -1266,19 +1268,6 @@ fn reported_json(result: Result<String, String>) -> ToolOutput {
     }
 }
 
-fn arg_str(args: &Value, key: &str) -> Result<String, VikramError> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| VikramError::ProviderRejected(format!("missing string argument `{key}`")))
-}
-
-fn arg_int(args: &Value, key: &str) -> Result<i64, VikramError> {
-    args.get(key)
-        .and_then(Value::as_i64)
-        .ok_or_else(|| VikramError::ProviderRejected(format!("missing integer argument `{key}`")))
-}
-
 /// Turn a module-level `Result` into tool output: a refusal to act is `ok: false`, not an error
 /// of the runtime itself.
 fn reported(result: Result<String, String>) -> ToolOutput {
@@ -1367,8 +1356,8 @@ impl Tool for Click {
     }
 
     fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
-        let x = arg_int(args, "x")?;
-        let y = arg_int(args, "y")?;
+        let x = arg_i64(args, "x")?;
+        let y = arg_i64(args, "y")?;
         let button = args
             .get("button")
             .and_then(Value::as_i64)
@@ -1384,8 +1373,8 @@ impl Tool for Click {
     }
 
     fn run(&self, args: &Value, _ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
-        let x = arg_int(args, "x")?;
-        let y = arg_int(args, "y")?;
+        let x = arg_i64(args, "x")?;
+        let y = arg_i64(args, "y")?;
         let button = args
             .get("button")
             .and_then(Value::as_i64)
@@ -2363,22 +2352,36 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_run_without_its_arguments_is_a_provider_rejection() {
+    fn a_tool_run_without_its_arguments_is_a_tool_input_error() {
         let err = Screenshot.run(&json!({}), &ctx()).unwrap_err();
-        assert!(matches!(err, VikramError::ProviderRejected(_)), "{err:?}");
+        assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
+        assert!(err.to_string().contains("`path`"), "{err}");
+        assert!(err.to_string().contains("string"), "{err}");
         let err = Click.run(&json!({"y": 1}), &ctx()).unwrap_err();
-        assert!(matches!(err, VikramError::ProviderRejected(_)), "{err:?}");
+        assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
+        assert!(err.to_string().contains("`x`"), "{err}");
         let err = Key.permission(&json!({})).unwrap_err();
-        assert!(matches!(err, VikramError::ProviderRejected(_)), "{err:?}");
+        assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
         let err = Ocr.run(&json!({}), &ctx()).unwrap_err();
-        assert!(matches!(err, VikramError::ProviderRejected(_)), "{err:?}");
+        assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
         let err = Ocr.permission(&json!({})).unwrap_err();
-        assert!(matches!(err, VikramError::ProviderRejected(_)), "{err:?}");
-        // A path that is present but not a string is a rejection, not a silent empty path.
+        assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
+        // A path that is present but not a string says what arrived, not that it was missing.
         let err = Ocr.run(&json!({"path": 7}), &ctx()).unwrap_err();
-        assert!(matches!(err, VikramError::ProviderRejected(_)), "{err:?}");
+        assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
+        assert!(err.to_string().contains("`path`"), "{err}");
+        assert!(err.to_string().contains("number"), "{err}");
+        assert!(!err.to_string().contains("missing"), "{err}");
         // `read_screen` needs no arguments, so its permission shape never rejects.
         assert!(ReadScreen.permission(&json!({})).is_ok());
+    }
+
+    #[test]
+    fn a_mistyped_coordinate_says_which_argument_and_what_arrived() {
+        let err = Click.run(&json!({"x": "10", "y": 2}), &ctx()).unwrap_err();
+        assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
+        assert!(err.to_string().contains("`x`"), "{err}");
+        assert!(err.to_string().contains("string"), "{err}");
     }
 
     #[test]
@@ -2551,7 +2554,8 @@ mod tests {
         let registry = ToolRegistry::with_builtins();
         let tool = registry.get("computer.notify").unwrap();
         let err = tool.permission(&json!({})).unwrap_err();
-        assert!(matches!(err, VikramError::ProviderRejected(_)), "{err:?}");
+        assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
+        assert!(err.to_string().contains("`title`"), "{err}");
         let req = tool
             .permission(&json!({"title": "Build done", "body": "tests passed"}))
             .unwrap();
@@ -2597,11 +2601,13 @@ mod tests {
         assert!(!out.ok);
         let out = Notify.run(&json!({"title": "  "}), &ctx()).unwrap();
         assert!(!out.ok);
-        // Missing arguments are provider rejections, not tool failures.
+        // Missing arguments are tool input errors, not provider rejections.
         let err = ClipboardWrite.run(&json!({}), &ctx()).unwrap_err();
-        assert!(matches!(err, VikramError::ProviderRejected(_)), "{err:?}");
+        assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
+        assert!(err.to_string().contains("`text`"), "{err}");
         let err = Notify.run(&json!({}), &ctx()).unwrap_err();
-        assert!(matches!(err, VikramError::ProviderRejected(_)), "{err:?}");
+        assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
+        assert!(err.to_string().contains("`title`"), "{err}");
     }
 
     // --- PPM parsing and the vision path --------------------------------------------------------
@@ -2766,13 +2772,15 @@ mod tests {
         assert_eq!(req.resource, "shots/a.ppm");
         assert_eq!(req.action, ActionKind::Read);
 
-        // A present but non-string path is a rejection, not a silent capture of the screen.
+        // A present but non-string path is a refusal to guess, not a silent screen capture.
         let err = registry
             .get("computer.look")
             .unwrap()
             .permission(&json!({"path": 7}))
             .unwrap_err();
-        assert!(matches!(err, VikramError::ProviderRejected(_)), "{err:?}");
+        assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
+        assert!(err.to_string().contains("`path`"), "{err}");
+        assert!(err.to_string().contains("number"), "{err}");
     }
 
     #[test]

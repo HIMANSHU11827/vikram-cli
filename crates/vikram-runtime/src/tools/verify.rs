@@ -146,6 +146,9 @@ impl Tool for VerifyStatus {
         let unverified = crate::turn::session_tree_unverified(session);
         let payload = json!({
             "unverified": unverified,
+            // Every attempt is journaled as it is recorded, so the ledger survives a restart:
+            // what this reports after a reload is the same evidence, not a fresh process's view.
+            "persisted": true,
             "attempts": attempts
                 .iter()
                 .map(|attempt| {

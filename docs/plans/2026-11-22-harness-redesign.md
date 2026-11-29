@@ -1,5 +1,24 @@
 # Harness Redesign — why Vikram feels basic, and what to change
 
+> **Status: historical design document.** Written 2026-11-22 against HEAD `c8835ba` plus worker
+> edits; the 2026-11-24 note below is preserved unchanged.
+> Verified against `101895d` on 2026-11-27.
+> **Shipped:** `WORK_CONTRACT` (`vikram-runtime/src/turn.rs:790`), model-written compaction with a
+> deterministic fallback (`compaction.rs`: `compact_with_summarizer`, `FoldSource::Model`,
+> `DEGRADED_NOTE`), `StopSignal` (`turn.rs:92`), concurrent pipe drain (`verification.rs`
+> `PipeReader` — P0-1), `ApprovalPrompt.preview` (`types.rs:302` — P0-4), MCP tool annotations
+> parsed and carried (`vikram-mcp/src/client.rs` `parse_annotations` — P0-7), paged reads
+> (`tools/fs.rs` `read_window`, offset/limit + line numbers — P1-8), the every-directory AGENTS.md
+> ladder (`context.rs:412` — P1-7), the orchestrator (`orchestrator.rs` + `worker_store.rs` —
+> P1-5), the claim-vs-diff check (`turn.rs`), and Anthropic prompt caching (11 `cache_control`
+> sites — P0-6, Anthropic only).
+> **Not shipped:** P0-2 is only half done (truncation is now head+tail at 15k/4k instead of
+> head-only, but tools still call `truncated()` before `spool_output`, so the spool never holds
+> more than 20 KB); OpenAI prompt caching (0 sites); P1-4 sandbox escalation for builds; P1-9 true
+> turn resume (still absent — see `docs/CONTINUE.md`); P1-10 tool-surface gating; all of P2.
+> **Superseded by:** `docs/plans/2026-11-23-companion-build-plan.md` (work order) and
+> `docs/plans/2026-11-27-feel-fix.md` (current). Line numbers here refer to the 2026-11-22 tree.
+
 > **Status 2026-11-24:** historical analysis of the 2026-11-22 working tree. Line
 > numbers and LOC counts below refer to that tree and have moved. Parts of it have
 > since landed: the work contract (`turn.rs`), model-written compaction

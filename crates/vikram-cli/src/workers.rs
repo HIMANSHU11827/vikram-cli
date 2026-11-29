@@ -6,6 +6,16 @@ use vikram_store::{Store, WorkerRow};
 use crate::WorkersAction;
 use crate::evolution::truncate;
 
+/// Wall clock in milliseconds, for heartbeat ages. `heartbeat_ms` is written by the runtime from
+/// the same clock, and a status line only needs a difference.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+
 pub fn run(action: WorkersAction, db: &Path) -> Result<(), String> {
     let store = open_existing(db)?;
     let lines = match action {
@@ -31,9 +41,14 @@ fn open_existing(db: &Path) -> Result<Store, String> {
 fn list(store: &Store, status: Option<&str>) -> Result<Vec<String>, String> {
     let rows = store.list_workers().map_err(|e| e.to_string())?;
     if rows.is_empty() {
-        return Ok(vec![
-            "no delegated workers have been recorded yet".to_string(),
-        ]);
+        let mut out = vec!["no delegated workers have been recorded yet".to_string()];
+        // The daemon dispatches kanban cards as agent turns, and those are work in flight too.
+        // They are not worker records, so they are reported separately rather than invented as
+        // workers: the board owns their settlement, not this registry.
+        if status.is_none() {
+            out.extend(kanban_lines(store)?);
+        }
+        return Ok(out);
     }
     let total = rows.len();
     let shown: Vec<&WorkerRow> = match status.map(|state| state.trim().to_lowercase()) {
@@ -62,7 +77,51 @@ fn list(store: &Store, status: Option<&str>) -> Result<Vec<String>, String> {
             objective_of(row)
         ));
     }
+    if status.is_none() {
+        out.extend(kanban_lines(store)?);
+    }
     Ok(out)
+}
+
+/// The cards `vikram-daemon` has handed to an agent turn right now. A card is claimed `running`
+/// by the dispatcher before its turn starts, so this is the board's half of "what is running".
+fn kanban_lines(store: &Store) -> Result<Vec<String>, String> {
+    let cards = store
+        .list_kanban_cards(Some(vikram_store::KANBAN_RUNNING), None)
+        .map_err(|e| e.to_string())?;
+    if cards.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = vec![format!(
+        "kanban: {} card(s) running under the daemon dispatcher (not workers; see `vikram kanban`)",
+        cards.len()
+    )];
+    for card in cards {
+        let who = match (&card.assignee, &card.session_id) {
+            (Some(assignee), Some(session)) => format!("{assignee} in {session}"),
+            (Some(assignee), None) => assignee.clone(),
+            (None, Some(session)) => session.to_string(),
+            (None, None) => "unclaimed".to_string(),
+        };
+        out.push(format!(
+            "  {}  {}  {}",
+            card.id,
+            who,
+            truncate(card.title.trim(), 60)
+        ));
+    }
+    Ok(out)
+}
+
+/// How long ago a heartbeat landed, in the coarse words a status line needs.
+fn ago(heartbeat_ms: u64, now_ms: u64) -> String {
+    let seconds = now_ms.saturating_sub(heartbeat_ms) / 1_000;
+    match seconds {
+        0..=1 => "just now".to_string(),
+        2..=59 => format!("{seconds}s ago"),
+        60..=3_599 => format!("{}m ago", seconds / 60),
+        _ => format!("{}h ago", seconds / 3_600),
+    }
 }
 
 fn show(store: &Store, id: &str) -> Result<Vec<String>, String> {
@@ -84,6 +143,13 @@ fn show(store: &Store, id: &str) -> Result<Vec<String>, String> {
     if let Some(artifact) = value["artifact"].as_str() {
         out.push(format!("artifact: {artifact}"));
     }
+    // A running worker has no artifact yet, so when it last did anything is the only progress
+    // signal there is: `worker.collect` reports it in-session, this reports it to the operator.
+    let heartbeat = value["heartbeat_ms"].as_u64().unwrap_or(row.updated_ms);
+    out.push(format!(
+        "last activity: {}",
+        ago(heartbeat, now_ms())
+    ));
     let notes = value["notes"].as_array().cloned().unwrap_or_default();
     if notes.is_empty() {
         out.push("notes waiting: none".to_string());
@@ -204,6 +270,86 @@ mod tests {
         assert!(lines.contains(&"notes waiting: 1".to_string()));
         assert!(
             lines.contains(&"  from wrk-b: the schema lives in store.rs read it first".to_string())
+        );
+    }
+
+    fn kanban_card(id: &str, title: &str, status: &str) -> vikram_store::KanbanCardRow {
+        vikram_store::KanbanCardRow {
+            id: vikram_store::KanbanCardId::new(id),
+            title: title.into(),
+            description: String::new(),
+            status: status.into(),
+            assignee: Some("vikram-daemon".into()),
+            session_id: Some(vikram_contracts::SessionId::new("ses-card-1")),
+            priority: 0,
+            notes: String::new(),
+            created_ms: 1,
+            updated_ms: 1,
+            attempts: 1,
+            last_error: None,
+            depends_on: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_running_kanban_card_is_listed_apart_from_the_workers() {
+        let (_dir, store) = store_with(vec![worker_row(
+            "wrk-a",
+            "running",
+            1,
+            record("audit the cron table", None, &[]),
+        )]);
+        store
+            .create_kanban_card(&kanban_card("card-1", "fix the retry loop", "running"))
+            .unwrap();
+
+        let lines = list(&store, None).unwrap();
+        assert_eq!(lines[0], "1 of 1 worker(s), oldest first");
+        assert!(lines[1].starts_with("wrk-a  running"));
+        let kanban = &lines[2];
+        assert!(kanban.starts_with("kanban: 1 card(s) running"), "{kanban}");
+        assert!(
+            lines[3].contains("card-1")
+                && lines[3].contains("vikram-daemon in ses-card-1")
+                && lines[3].contains("fix the retry loop"),
+            "{:?}",
+            lines[3]
+        );
+    }
+
+    #[test]
+    fn the_kanban_section_is_absent_when_no_card_is_running() {
+        let (_dir, store) = store_with(vec![worker_row(
+            "wrk-a",
+            "done",
+            1,
+            record("audit the cron table", None, &[]),
+        )]);
+        store
+            .create_kanban_card(&kanban_card("card-1", "fix the retry loop", "ready"))
+            .unwrap();
+
+        let lines = list(&store, None).unwrap();
+        assert!(
+            lines.iter().all(|line| !line.starts_with("kanban:")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn show_reports_the_last_activity_from_the_heartbeat() {
+        let heartbeat = now_ms().saturating_sub(120_000);
+        let record = serde_json::json!({
+            "brief": {"objective": "port the exporter", "model": null},
+            "heartbeat_ms": heartbeat,
+        })
+        .to_string();
+        let (_dir, store) = store_with(vec![worker_row("wrk-live", "running", 1, record)]);
+
+        let lines = show(&store, "wrk-live").unwrap();
+        assert!(
+            lines.contains(&"last activity: 2m ago".to_string()),
+            "{lines:?}"
         );
     }
 

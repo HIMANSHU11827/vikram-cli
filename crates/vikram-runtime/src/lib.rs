@@ -32,6 +32,7 @@ pub mod context_engine;
 pub mod dialectic;
 pub mod embed;
 pub mod error;
+pub(crate) mod exec_scope;
 pub mod hive_chat;
 pub mod learning;
 pub mod lsp;

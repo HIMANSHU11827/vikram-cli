@@ -1,10 +1,27 @@
 # The companion on the desktop
 
+**Implemented** — the overlay renders, toggles, drags, pins and follows a live event feed today; what this doc must not claim is a presence session, liveness-aware behaviour inside the sphere, or proactive turns, none of which exist.
+> Verified against `101895d` on 2026-11-27.
+
 Two crates make the desktop presence: `crates/vikram-companion` draws the sphere into an in-memory
 RGBA8 buffer (pure `std`, no GPU, no display, no `unsafe`), and `crates/vikram-companion-overlay`
 puts that buffer on a transparent `wlr-layer-shell` surface at 60 fps and follows the runtime's
 event feed. The implementation map is [`docs/design/companion.md`](design/companion.md); the
 palette, dither and motion rules are [`docs/design/ui-language.md`](design/ui-language.md).
+
+## What exists
+
+| Piece | File |
+|---|---|
+| Sphere, reticle, moods, bubble, card, font, bloom | `crates/vikram-companion/src/` (`lib.rs`, `sphere.rs`, `cursor.rs`, `mood.rs`, `bubble.rs`, `card.rs`, `font.rs`, `bloom.rs`) |
+| Layer surface, event loop, buffer upload | `crates/vikram-companion-overlay/src/surface.rs`, `buffer.rs` |
+| Cursor/docked placement and the spring | `layout.rs`, `mode.rs`, `spring.rs` |
+| Hyprland pointer source | `hypr.rs` |
+| Link stream → mood and text | `bridge.rs`, `stream.rs`, `panel.rs` |
+| Drag, pin, presence clock, single instance | `drag.rs`, `pin.rs`, `presence.rs`, `instance.rs` |
+| Flags | `args.rs` (overlay), `crates/vikram-cli/src/companion.rs` (`vikram companion`) |
+| TUI `/settings` row and process owner | `crates/vikram-cli/src/settings.rs` |
+| TUI toggle | `Ctrl+J` (`crates/vikram-tui/src/input.rs:156`) |
 
 ## Requirements
 
@@ -20,26 +37,9 @@ to be running: no link server, no port, no token, no URL. Add `--with-tui` and t
 runs beside the overlay on **one** shared runtime, so a turn started in either surface shows in the
 other.
 
-## Where the events come from
-
-| Command | Runtime | Threads | Feed into the sphere |
-|---|---|---|---|
-| `vikram` | one, in `terminal::run` | main = TUI | — |
-| `vikram companion` | one, booted for this command | main = overlay, worker = runtime | `Source::Channel` — the runtime's own bus |
-| `vikram companion --with-tui` | **one**, shared with the terminal | main = TUI, worker = overlay | `Source::Channel` — the same bus |
-| `vikram companion --connect <url>` | one, wherever the feed's owner runs it | main = overlay | `Source::Link` — a `vikram link serve` stream |
-
-In `--with-tui` the terminal keeps the main thread because it owns the screen (setup and restore);
-the overlay runs on a worker thread and neither surface has its own bus to fall out of step with the
-other. Both `Source` arms end at the same calloop channel and the same handler, so moods, bubbles,
-reactions and a closed feed behave identically whichever one was chosen; `Source::Link` adds a socket,
-backoff and the `VIKRAM_LINK_TOKEN` query, `Source::Channel` adds none of that.
-
-The overlay binary is still runnable on its own, which is how you work on the surface in isolation:
-
 ```
 vikram companion [--mode docked|cursor] [--entrance materialize|crt|drop|none]
-                 [--connect <ws-url>] [--reset-pin] [--with-tui]
+                 [--connect <ws-url>] [--reset-pin] [--with-tui] [--toggle]
                  [--unit N] [--size PX] [--exit-after-secs N]
 ```
 
@@ -51,20 +51,27 @@ vikram companion [--mode docked|cursor] [--entrance materialize|crt|drop|none]
 | `--connect <url>` | Follow an existing `vikram link serve` instead of this process's own bus. Refused together with `--with-tui`: the terminal would be on a different runtime than the sphere. |
 | `--with-tui` | Run the terminal interface beside the overlay on one runtime and one event bus, so a turn in either surface shows in the other. |
 | `--reset-pin` | Ignore and delete the saved pin, docking bottom-right. |
+| `--toggle` | Show the companion, or take the one on screen away, and exit — for an external keybind. The TUI does not use it: `Ctrl+J` calls `settings::set_companion` in-process (`crates/vikram-cli/src/terminal.rs:173-188`). |
+| `--unit N` | Renderer unit, which sets the sphere radius (default 340). |
+| `--size PX` | Side of the square window, overriding the renderer's own sizing. |
 | `--exit-after-secs N` | Stop after N seconds — a smoke run that proves the surface came up. |
 
-The bare binary defaults to `cursor` mode and, with no `--connect`, only idles: it follows a feed
-when one is given and draws nothing live otherwise.
+The overlay **binary** (`vikram-companion-overlay`) is still runnable on its own, which is how you
+work on the surface in isolation. Its flags differ in two places: it defaults to **`cursor`** mode,
+and it alone accepts `--auto-hide`. `vikram companion` hard-codes `auto_hide: false`
+(`crates/vikram-cli/src/companion.rs:482`), so the auto-hide described below is reachable only from
+the standalone binary or from a host that passes it.
 
 ## Turning it on without a shell
 
-`/settings` in the TUI is the hub. Its `companion` row cycles **off → docked → cursor → off** and
-does the whole job: it mints a link token, binds a `vikram link serve` on an ephemeral loopback port
-against the runtime the terminal is already on, and spawns `vikram-companion-overlay --mode <mode>
---connect ws://127.0.0.1:<port>/events` with the token in the child's environment only — never in the
-command line, never printed. Turning it back to `off` stops that child and its server. The choice is
-saved as `companion` in `config.json`, so the next `vikram` brings it back on its own; a launch that
-cannot start it says why in one line and leaves the setting `off`.
+`/settings` in the TUI is the hub. Its `companion` row cycles **off → docked → cursor → off**
+(`crates/vikram-runtime/src/config.rs:192`) and does the whole job: it mints a link token, binds a
+`vikram link serve` on an ephemeral loopback port against the runtime the terminal is already on,
+and spawns `vikram-companion-overlay --mode <mode> --connect ws://127.0.0.1:<port>/events` with the
+token in the child's environment only — never in the command line, never printed
+(`crates/vikram-cli/src/settings.rs:782-860`). Turning it back to `off` stops that child and its
+server. The choice is saved as `companion` in `config.json`, so the next `vikram` brings it back on
+its own; a launch that cannot start it says why in one line and leaves the setting `off`.
 
 The same state is reachable from the CLI, which is what scripts should use:
 
@@ -75,26 +82,56 @@ vikram config set companion docked     # or cursor, or off
 `vikram companion` (with or without `--with-tui`) remains the direct path when you want the overlay
 as the foreground process rather than a child of the TUI.
 
-## What you get
+## What works end to end
 
-- **Two modes.** `cursor` follows the pointer on a spring; `docked` sits in a corner.
+- **Two modes.** `cursor` follows the pointer through Hyprland IPC on a critically damped spring;
+  `docked` sits in a corner. If the pointer cannot be read, cursor mode falls back to docked and says
+  why on stderr.
 - **A pin that persists.** Drag the sphere to reposition it; the centre is written to
   `$VIKRAM_HOME/companion/pin.json` and restored next launch. Double-click re-docks it.
-- **Auto-hide (opt-in).** With `--auto-hide`, 1.5 s with nothing happening fades the presence out; the next event brings
-  it back. The surface stays mapped and transparent, so nothing flickers.
+- **One sphere per home.** A pid record at `$VIKRAM_HOME/companion/pid` (checked against
+  `/proc/<pid>` and the process command line) stops a second overlay from drawing a second sphere
+  (`instance.rs`).
+- **Auto-hide (opt-in, standalone binary).** With `--auto-hide`, 1.5 s with nothing happening fades
+  the presence out; the next event brings it back. The surface stays mapped and transparent, so
+  nothing flickers.
 - **Reactions.** A successful tool bounces the sphere; a failed or cancelled turn dims the panel for
-  120 ms. Moods colour the sphere and drive the bubble and card text as events stream in.
-- **Click-through.** The `.wl_region` input region is the sphere's rect alone, so a click anywhere
-  else lands on the window underneath.
+  120 ms. Moods change the sphere's motion, level and heart as events stream in — they never change
+  the palette.
+- **Click-through except the sphere.** The `.wl_region` input region is the sphere's grab disc (its
+  radius plus a 6 px margin, the top 12 px clipped so the bubble tail stays click-through); every
+  other pixel, panels included, falls through.
+
+## What is partial, and where it stops
+
+- **The bubble and card draw, but nothing acts on them.** `panel.rs` composes one bubble and at most
+  one card; their hit rects are returned and no code consumes them. The overlay takes no keyboard
+  input, so Esc unwinds nothing.
+- **No audio.** `speaking` and `listening` are always zero in this build; nothing decodes audio, so
+  the bubble's equalizer sits flat. The renderer supports it; no caller feeds it.
+- **No liveness coupling.** The sphere does not know whether the daemon is awake, dozing or asleep.
+  The overlay has its own idle clock (`presence.rs`), which is a rendering timer, not the daemon's
+  presence state.
+- **No proactive turns.** Nothing makes the sphere speak unasked; it only animates events the
+  runtime emits.
+
+## Design intent (not behaviour)
+
+- The sphere is a presence, not an assistant surface: no text entry, no buttons, no menu.
+- Moods stand in for the act that would have produced them, because the renderer has no locomotion
+  and no pointer.
+- The panel hangs off the sphere's bottom-right corner so docked mode puts the sphere exactly where
+  it always was.
 
 ## Verifying it
 
 ```sh
-cargo test -p vikram-companion           # 48 tests, no display needed
-cargo test -p vikram-companion-overlay   # 158 tests, mostly pure
+cargo test -p vikram-companion           # 48 tests, no display needed — verified passing
+cargo test -p vikram-companion-overlay   # 164 tests, mostly pure — verified passing
 cargo run -p vikram-companion-overlay -- --mode docked --exit-after-secs 3
 ```
 
 The tests do not need a compositor: placement, the spring, the event projection, the streaming
-clock, the panel composition and the buffer packing are pure functions. The surface itself is
-exercised by running the binary, which is why `--exit-after-secs` exists.
+clock, the panel composition and the buffer packing are pure functions. `surface.rs` has no unit
+tests; the surface itself is exercised by running the binary, which is why `--exit-after-secs`
+exists.

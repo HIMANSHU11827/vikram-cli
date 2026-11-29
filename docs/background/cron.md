@@ -1,5 +1,8 @@
 # Cron: when work runs
 
+**Implemented** — schedules (relative, absolute, `every`, five-field cron, `@aliases`, `on <trigger>`), time zones read from the system tz database, job modes, retries and missed-run coalescing all exist in `crates/vikram-daemon/src/cron.rs`, `jobs.rs` and `runner.rs`.
+> Verified against `101895d` on 2026-11-27.
+
 ```
 vikram cron add greeting "every 2m" "echo hello"        # script job
 vikram cron add digest "0 7 * * *" "summarise yesterday" --job-mode agent --target local

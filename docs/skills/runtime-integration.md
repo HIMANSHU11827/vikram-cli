@@ -1,61 +1,84 @@
 # Runtime integration
 
-How `vikram-runtime` uses `vikram-skills`. Nothing here executes skill content; the runtime only reads, injects, and
-describes.
+> Verified against `101895d` on 2026-11-27.
+
+How `vikram-runtime` uses `vikram-skills`. Nothing here executes skill content; the runtime
+reads, injects and describes. Source: `crates/vikram-runtime/src/skills.rs`,
+`crates/vikram-runtime/src/tools/skills.rs`, `crates/vikram-runtime/src/turn.rs`.
 
 ## The adapter (`crates/vikram-runtime/src/skills.rs`)
 
 `SkillRegistry` wraps `Catalog` + `Loader`:
 
-- `SkillRegistry::for_workspace(&Path)` builds a catalog from user + project roots for that workspace.
-- `list()` / `skills()` return `Vec<Skill>` with `instructions` empty (metadata only).
-- `get(name)` / `find(name)` resolve the precedence winner; `load(name)` / `load_skill(name)` read the body on
-  demand via `Loader::load`.
-- `search(query)` returns metadata-only matches.
-- `read_resource(name, rel)` loads then reads the resource.
-- `scan`, `scan_dir`, `default_dir`, `from_default_dir`, `merge`, `count`, `get_skill` retained for backward
-  compatibility with the old naive registry's callers.
+| Method | Behaviour |
+| - | - |
+| `scan(dir)` | one root, `Scope::User`, `Compat::Native` |
+| `default_dir()`, `skills_dir()`, `default_skills_dir()` | `$VIKRAM_HOME/skills` |
+| `from_default_dir()` | `scan(default_dir())` |
+| `for_workspace(&Path)` | user roots + project roots, no builtins, no persona |
+| `for_workspace_and_persona(ws, home, Option<(slug, kind)>)` | the above plus one persona root — what the turn loop uses |
+| `list()`, `skills()` | metadata only; `instructions` is empty |
+| `count()` | number of resolved names |
+| `get(name)`, `find(name)`, `load(name)`, `get_skill(name)`, `load_skill(name)` | all the same: resolve the winner, load its body through `Loader::load` |
+| `catalog_listing()` | `(String, bool)` — budgeted `- name: description [scope]` lines |
+| `search(query)` | metadata-only, delegates to `Catalog::search` |
+| `read_resource(name, rel)` | load then `Loader::read_resource`, `Result<String, String>` |
 
-`Skill` struct fields are unchanged (`name`, `description`, `instructions`, `path`, `loaded`), so
-`lib.rs:36` (`pub use skills::{Skill, SkillRegistry}`) and `runtime.rs:29` keep compiling.
+`Skill` fields: `name`, `description`, `instructions`, `path`, `loaded`, `enabled`, `scope`.
+`path` is `dir/SKILL.md` even for a builtin, where that path does not exist.
+
+There is no `merge()` and no `scan_dir()`; both were in the old scanner and are gone. The
+public re-export is `vikram_runtime::{Skill, SkillRegistry}`.
+
+Because `for_workspace` starts from `DiscoveryOptions::roots_only()`, `include_builtin` is
+false. **Builtin skills never enter the runtime registry**, so they are absent from the
+prompt catalogue and from the TUI overlay, and `skill.load skill-author` fails with
+`skill not found: skill-author` even though `vikram skills list` shows it.
 
 ## Skill tools (`crates/vikram-runtime/src/tools/skills.rs`)
 
-Four tools, all `ActionKind::Read`, `Trust::Model`, `SideEffect::None`, registered in `with_builtins`:
+| Tool | Schema | Permission | Behaviour |
+| - | - | - | - |
+| `skill.list` | `{}` | Read / `skills` / None / `Trust::Model` | `name: description` per skill, or `no skills available` |
+| `skill.load` | `{name}` | Read / the name | the body, clipped at `MAX_TOOL_OUTPUT`; `skill not found: <name>` with `ok: false` |
+| `skill.search` | `{query}` | Read / `skills` | `name: description` matches, or `no matching skills` |
+| `skill.read` | `{name, path}` | Read / the name | one resource, clipped; error text in `content` with `ok: false` |
 
-| Tool | Args | What it does |
-| - | - | - |
-| `skill.list` | (none) | list metadata for all skills |
-| `skill.load` | `name` | load and return the body (clipped at `MAX_TOOL_OUTPUT`) |
-| `skill.search` | `query` | metadata-only search |
-| `skill.read` | `name`, `path` | read one resource file (path-escape checked) |
+All four are `ActionKind::Read`, `SideEffect::None`, `Trust::Model`. They build a **fresh**
+registry per call — `SkillRegistry::for_workspace(&ctx.workspace_root)` — so every tool call
+re-walks the disk and ignores any persona root the turn was assembled with. `ToolContext`
+carries only `workspace_root`.
 
-All resolve `$VIKRAM_HOME` via `SkillRegistry::for_workspace(&ctx.workspace_root)` because `ToolContext` carries
-only `workspace_root`. There are no install/edit/delete tools: `MandatoryFloor` blocks writes outside the workspace
-root, so management is host-side (runtime method or CLI).
+Management (install, delete, enable) is not exposed as a tool. The mandatory floor denies
+writes outside the workspace, so it stays host-side in the CLI.
 
 ## Turn injection (`crates/vikram-runtime/src/turn.rs`)
 
-Before each `CompletionRequest`:
+In `assemble_context`, once per provider round:
 
-1. Build `SkillRegistry::for_workspace(&inner.workspace_root)`.
-2. Call `catalog_listing()` (budgeted metadata only).
-3. If non-empty, prepend a `Message::text(Role::System, catalog, Trust::External)` to the request messages, then
-   extend with `session.messages()`.
+1. `SkillRegistry::for_workspace_and_persona(workspace_root, vikram_home(), active_persona())`.
+2. `RuntimeEvent::SkillsChanged { discovered, loaded }` is emitted.
+3. `reg.catalog_listing()` → if non-empty, a `Message::text(Role::System, text, Trust::External)`
+   labelled `"skill catalogue"` is pushed first.
+4. The rest of the prefix follows: project instructions, memory snapshot, machine line,
+   voice, contract, capability note.
 
-Skill bodies are never loaded here. This is the only place skills enter the prompt.
+Bodies are never loaded here. `Selector` is not called; there is no per-turn skill
+selection. The catalogue is the entire automatic surface, and the model opts in with
+`skill.load`.
 
 ## Events, metrics, snapshot
 
-- `RuntimeEvent::SkillsChanged { discovered, loaded }` — emitted when the catalog is rebuilt; the TUI
-  handles it in `App::on_event` (`crates/vikram-tui/src/app.rs`) and refreshes the skills overlay.
-- `Metrics::skills_discovered` / `skills_loaded` — per-run counters.
-- `StateSnapshot::skills` — the names the current session can see.
+- `RuntimeEvent::SkillsChanged { discovered, loaded }` — `discovered` is the registry count,
+  `loaded` counts entries whose frontmatter validated. Emitted from the turn loop and from
+  the runtime's skill reload paths.
+- The TUI handles the event in `App::on_event`; the skills overlay (`F8`) rebuilds its own
+  registry with `SkillRegistry::for_workspace(workspace_root)`.
 
 ## What the runtime must never do
 
-- Never execute skill content. Scripts run only through the shell tool.
-- Never treat a skill's declared permissions as grants.
-- Never load every skill body into context.
-- Never silently overwrite an existing skill directory.
-- Never auto-create Vikram/Karma/Verifier — they are bots, not sub-agents.
+- Execute skill content. Scripts run only through the shell tool, under normal approval.
+- Treat `vikram.permissions` as a grant.
+- Load every body into context.
+- Silently overwrite a skill directory (install moves the old one to trash and reports
+  `replaced`, which is not silent).

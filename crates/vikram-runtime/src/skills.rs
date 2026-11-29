@@ -17,6 +17,10 @@ pub struct Skill {
     pub description: String,
     /// Full instructions, populated only when loaded on demand.
     pub instructions: String,
+    /// Tools the skill's frontmatter declares it needs (`allowed-tools`), populated only when the
+    /// body is loaded. The host admits them into the session's catalogue; a skill cannot restrict
+    /// or widen a permission, it only says what it is about to use.
+    pub allowed_tools: Vec<String>,
     /// Path to the `SKILL.md` file.
     pub path: PathBuf,
     /// Whether the skill's frontmatter validated.
@@ -179,18 +183,19 @@ impl SkillRegistry {
 
     fn to_skill(&self, summary: &SkillSummary, load_body: bool) -> Skill {
         let path = summary.dir.join("SKILL.md");
-        let instructions = if load_body {
-            self.loader
-                .load(summary)
-                .map(|l| l.instructions)
-                .unwrap_or_default()
+        let (instructions, allowed_tools) = if load_body {
+            match self.loader.load(summary) {
+                Ok(loaded) => (loaded.instructions, loaded.skill.metadata.allowed_tools),
+                Err(_) => (String::new(), Vec::new()),
+            }
         } else {
-            String::new()
+            (String::new(), Vec::new())
         };
         Skill {
             name: summary.name.to_string(),
             description: summary.description.clone(),
             instructions,
+            allowed_tools,
             path,
             loaded: summary.valid,
             enabled: summary.enabled,
@@ -234,6 +239,26 @@ mod tests {
         );
         let reg = SkillRegistry::scan(dir.path());
         assert!(reg.count() >= 1, "count={}", reg.count());
+    }
+
+    #[test]
+    fn a_loaded_skill_carries_the_tools_its_frontmatter_declares() {
+        let dir = tempfile::tempdir().unwrap();
+        write_skill(
+            dir.path(),
+            "alpha",
+            "---\nname: alpha\ndescription: desc\nallowed-tools: [fs.read, media.play]\n---\nbody",
+        );
+        let reg = SkillRegistry::scan(dir.path());
+
+        let skill = reg.load("alpha").expect("the skill loads");
+
+        assert_eq!(skill.allowed_tools, vec!["fs.read", "media.play"]);
+        assert!(
+            reg.get("alpha")
+                .is_some_and(|s| !s.allowed_tools.is_empty()),
+            "listing stays metadata-only but a load carries the declaration"
+        );
     }
 
     #[test]

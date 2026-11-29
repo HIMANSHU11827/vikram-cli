@@ -30,7 +30,7 @@ const APPROVAL_PANEL_MAX: u16 = 32;
 /// The column a request's body starts at, so a preview reads as part of the question above it.
 const APPROVAL_INDENT: &str = "   ";
 
-const HELP_ROWS: [(&str, &str); 20] = [
+const HELP_ROWS: [(&str, &str); 23] = [
     ("Enter", "send the message"),
     ("Shift+Enter", "insert a newline"),
     ("Ctrl+N", "new session"),
@@ -51,6 +51,9 @@ const HELP_ROWS: [(&str, &str); 20] = [
     ("PgUp / PgDn", "scroll the transcript"),
     ("Esc", "cancel the running turn"),
     ("F1 / ?", "this help"),
+    ("Ctrl+E", "focus the transcript pane"),
+    ("Alt+B", "focus the BOTS pane"),
+    ("Tab / Esc", "next pane / back to the input"),
 ];
 
 pub fn session_tabs(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
@@ -87,14 +90,8 @@ pub fn session_tabs(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     // without the operator opening any of them.
     let spin = app.thinking_frame();
 
+    let mut hidden = 0usize;
     for (index, session) in app.sessions.iter().enumerate() {
-        if !spans.is_empty() {
-            let sep = format!(" {} ", theme.separator());
-            let w = sep.width() as u16;
-            spans.push(Span::styled(sep, theme.frame()));
-            x += w;
-        }
-        let tab_start = x;
         let active = index == app.active;
         // The tab wears the same asterisks the transcript uses for thinking, so the tab bar and the
         // conversation are one vocabulary: a filled star is a session that is here, a light one is a
@@ -128,16 +125,43 @@ pub fn session_tabs(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         let title = clip(&session.title, TAB_TITLE_CAP, theme.ascii);
         let tab_text = format!(" {glyph} {title}");
         let tab_w = tab_text.width() as u16;
+        let queued = (session.queued > 0).then(|| format!(" +{}", session.queued));
+        let unread = (session.unread > 0).then(|| format!(" ({})", session.unread));
+        // A tab and its close box are one unit: half a tab whose `×` sits past the edge cannot be
+        // closed, and a bar that runs off the right edge hides the rest of the sessions without
+        // saying so. So the row stops a whole tab short and says how many it left out.
+        let close_label = if theme.ascii { " x " } else { " × " };
+        let close_w = close_label.width() as u16;
+        let gap = if spans.is_empty() {
+            0
+        } else {
+            format!(" {} ", theme.separator()).width() as u16
+        };
+        let span = gap
+            + tab_w
+            + queued.as_ref().map_or(0, |q| q.width() as u16)
+            + unread.as_ref().map_or(0, |u| u.width() as u16)
+            + close_w;
+        if x + span > area.width {
+            hidden = app.sessions.len() - index;
+            break;
+        }
+        if gap > 0 {
+            spans.push(Span::styled(
+                format!(" {} ", theme.separator()),
+                theme.frame(),
+            ));
+            x += gap;
+        }
+        let tab_start = x;
         spans.push(Span::styled(tab_text.clone(), on_band(style)));
         x += tab_w;
-        if session.queued > 0 {
-            let q = format!(" +{}", session.queued);
+        if let Some(q) = queued {
             let qw = q.width() as u16;
             spans.push(Span::styled(q, on_band(Style::default().fg(theme.warn))));
             x += qw;
         }
-        if session.unread > 0 {
-            let u = format!(" ({})", session.unread);
+        if let Some(u) = unread {
             let uw = u.width() as u16;
             spans.push(Span::styled(
                 u,
@@ -146,8 +170,6 @@ pub fn session_tabs(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             x += uw;
         }
         // close button
-        let close_label = " × ";
-        let close_w = close_label.width() as u16;
         let close_start = x;
         spans.push(Span::styled(close_label, on_band(theme.muted())));
         x += close_w;
@@ -162,16 +184,28 @@ pub fn session_tabs(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         });
     }
 
-    // + New control
+    if hidden > 0 {
+        let more = if theme.ascii {
+            format!(" ... +{hidden} ")
+        } else {
+            format!(" … +{hidden} ")
+        };
+        x += more.width() as u16;
+        spans.push(Span::styled(more, theme.muted()));
+    }
+
+    // + New control, but only where it fits: a control clipped by the edge is one the operator
+    // cannot press, and drawing it anyway promised a click nothing would answer.
     let sep = "  ";
-    let sw = sep.width() as u16;
-    spans.push(Span::styled(sep, theme.frame()));
-    x += sw;
-    let start = x;
     let text = " + New ";
-    spans.push(Span::styled(text.to_owned(), theme.button()));
-    x += text.width() as u16;
-    app.new_session_x = Some((area.y, start, x));
+    if x + sep.width() as u16 + text.width() as u16 <= area.width {
+        spans.push(Span::styled(sep, theme.frame()));
+        x += sep.width() as u16;
+        let start = x;
+        spans.push(Span::styled(text.to_owned(), theme.button()));
+        x += text.width() as u16;
+        app.new_session_x = Some((area.y, start, x));
+    }
 
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -2451,15 +2485,16 @@ mod tests {
         app.approvals.push(prompt(None));
         // Byte-for-byte what the panel drew before previews existed: the header, the reason, the
         // blank row, the four answers, and the key hint. Nothing is added for a tool that cannot
-        // describe its effect.
+        // describe its effect. The caret sits on Deny, which is the default a fresh panel opens
+        // with: the answers themselves are unchanged, only the safe one is under the cursor.
         assert_eq!(
             approval_text(&app, &Theme::new(true)),
             vec![
                 "> * fs.write /etc/hosts",
                 "   outside the workspace",
                 "",
-                ">  Approve ",
-                "   Deny ",
+                "   Approve ",
+                ">  Deny ",
                 "   Add to the allow list ",
                 "   Approve and add to the allow list ",
                 "  ↑↓ choose · enter confirm · a approve · d deny · p add",

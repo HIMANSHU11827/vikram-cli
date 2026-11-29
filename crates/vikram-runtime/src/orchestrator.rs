@@ -138,6 +138,8 @@ pub enum WorkerStatus {
     Done,
     /// Failed twice; its brief was reassigned to a replacement or forgone.
     Degraded,
+    /// Stopped before it finished: `worker.cancel`, or the operator cancelling its session.
+    Cancelled,
 }
 
 impl WorkerStatus {
@@ -148,7 +150,13 @@ impl WorkerStatus {
             Self::Partial => "partial",
             Self::Done => "done",
             Self::Degraded => "degraded",
+            Self::Cancelled => "cancelled",
         }
+    }
+
+    /// Whether the run is over, whatever it ended as.
+    pub(crate) fn settled(&self) -> bool {
+        !matches!(self, Self::Running | Self::Partial)
     }
 }
 
@@ -183,6 +191,11 @@ pub struct WorkerRecord {
     /// drains them and the row is rewritten.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<WorkerNote>,
+    /// When this worker last did anything observable — spawned, tool started, tool finished.
+    /// A running worker whose heartbeat stops advancing is what a stuck worker looks like, and it
+    /// is the only progress signal the parent has: `worker.collect` reports the age.
+    #[serde(default)]
+    pub heartbeat_ms: u64,
 }
 
 /// What a failed attempt earns: the one retry, or the reassign-or-degrade decision.
@@ -312,6 +325,42 @@ impl WorkerRegistry {
                 return;
             };
             record.status = WorkerStatus::Running;
+            record.heartbeat_ms = now_ms();
+            record.clone()
+        };
+        self.persist(&changed);
+    }
+
+    /// Record that this worker is still doing something: a tool started or finished. Only the
+    /// transition-free middle of a run needs it — everything else already writes the row.
+    pub fn beat(&self, session: &SessionId) {
+        let changed = {
+            let mut workers = self.workers.lock().expect("workers lock");
+            let Some(record) = workers.iter_mut().find(|record| record.session == *session) else {
+                return;
+            };
+            if record.status.settled() {
+                return;
+            }
+            record.heartbeat_ms = now_ms();
+            record.clone()
+        };
+        self.persist(&changed);
+    }
+
+    /// Settle a worker whose turn was stopped. Idempotent: a record that already ended keeps the
+    /// state it earned, so a cancel racing a finish cannot rewrite a completed result.
+    pub fn cancel(&self, session: &SessionId) {
+        let changed = {
+            let mut workers = self.workers.lock().expect("workers lock");
+            let Some(record) = workers.iter_mut().find(|record| record.session == *session) else {
+                return;
+            };
+            if record.status.settled() {
+                return;
+            }
+            record.status = WorkerStatus::Cancelled;
+            record.heartbeat_ms = now_ms();
             record.clone()
         };
         self.persist(&changed);
@@ -473,13 +522,22 @@ impl Tool for WorkerCollect {
             });
         };
         let Some(artifact) = record.artifact.clone() else {
-            return Ok(ToolOutput {
-                content: format!(
-                    "worker {id} has no stored result yet (status {:?})",
-                    record.status
+            let activity = format!("last activity {}", RuntimeInner::ago(record.heartbeat_ms));
+            let content = match record.status {
+                WorkerStatus::Running => format!(
+                    "worker {id} has no stored result yet (status running); {activity}; if it is \
+                     stuck, stop it with worker.cancel {{\"worker\": \"{id}\"}}"
                 ),
-                ok: false,
-            });
+                WorkerStatus::Partial => format!(
+                    "worker {id} has no stored result yet (status partial); {activity}; it stopped \
+                     at its budget and continues with worker.resume {{\"worker\": \"{id}\"}}"
+                ),
+                other => format!(
+                    "worker {id} has no stored result (status {}); {activity}",
+                    other.as_str()
+                ),
+            };
+            return Ok(ToolOutput { content, ok: false });
         };
         let row = runtime
             .store
@@ -523,6 +581,13 @@ impl RuntimeInner {
         };
         session.set_capability_scope(Some(record.scope.clone()));
         session.set_worker_max_turns(record.max_turns.unwrap_or(0));
+        let token_budget = self
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .context
+            .worker_budget_tokens;
+        session.set_worker_token_budget(token_budget);
         self.workers.set_running(&record.session);
         crate::turn::spawn_turn(
             Arc::clone(self),
@@ -587,6 +652,29 @@ impl RuntimeInner {
             });
         }
         resumed
+    }
+
+    /// Refuse a spawn past the concurrency cap. Depth bounds how deep a chain nests; this bounds
+    /// how wide one session grows, so a model that emits many spawns in one turn cannot start that
+    /// many detached turns spending the operator's tokens. `0` leaves the width uncapped.
+    fn admit_worker(&self, parent: &SessionId, cap: usize) -> Result<()> {
+        if cap == 0 {
+            return Ok(());
+        }
+        let live = self
+            .workers
+            .list()
+            .iter()
+            .filter(|record| record.parent == *parent && record.status == WorkerStatus::Running)
+            .count();
+        if live < cap {
+            return Ok(());
+        }
+        Err(RuntimeError::InvalidState(format!(
+            "{live} worker(s) spawned by this session are still running and the cap is {cap}; \
+             collect or cancel one, or raise it with \
+             `vikram config set context.max_live_workers <n>`"
+        )))
     }
 
     /// Consume a worker's boot-restored flag: `true` only for a run this process started at boot,
@@ -712,16 +800,29 @@ impl RuntimeInner {
             return;
         }
         if outcome != TurnState::Idle {
-            // A cancellation ends the run without a handoff and without a retry.
+            // A cancellation ends the run without a handoff and without a retry, but the record
+            // still has to stop claiming the worker is running: `worker.cancel` settles it up
+            // front, and a session cancelled directly settles here.
+            if outcome == TurnState::Cancelled {
+                self.workers.cancel(&session.id);
+                self.reap_worker_session(session);
+                self.emit(RuntimeEvent::Notice {
+                    level: NoticeLevel::Info,
+                    text: format!(
+                        "worker {} cancelled — its turn stopped and no result is coming",
+                        record.id
+                    ),
+                });
+            }
             return;
         }
-        // A partial worker stopped at its turn budget: its session and transcript are kept for
+        // A partial worker stopped at its budget: its session and transcript are kept for
         // a resume, and the orchestrator is told what happened. The team keeps running.
         if record.status == WorkerStatus::Partial {
             if let Some(parent) = self.session(&record.parent) {
                 let text = format!(
-                    "[worker {} stopped at its turn budget — partial; its state is kept and can \
-                     be resumed]",
+                    "[worker {} stopped at its budget (turns or tokens) — partial; its state is \
+                     kept and can be resumed]",
                     record.id
                 );
                 let message = Message::text(Role::System, text, Trust::Host);
@@ -800,6 +901,17 @@ impl RuntimeInner {
         self.publish_metrics();
     }
 
+    /// How long ago a heartbeat landed, in the coarse words a status line needs.
+    pub(crate) fn ago(heartbeat_ms: u64) -> String {
+        let seconds = now_ms().saturating_sub(heartbeat_ms) / 1_000;
+        match seconds {
+            0..=1 => "just now".to_owned(),
+            2..=59 => format!("{seconds}s ago"),
+            60..=3_599 => format!("{}m ago", seconds / 60),
+            _ => format!("{}h ago", seconds / 3_600),
+        }
+    }
+
     /// Put a line in the orchestrator's transcript and journal. Workers speak to their parent
     /// through this — a reference, a state change, a reassignment — never through transcripts.
     fn notify_parent(&self, record: &WorkerRecord, text: String) {
@@ -870,6 +982,14 @@ impl RuntimeHandle {
                 "the brief names no tool this session can grant".into(),
             ));
         }
+        let budget = {
+            let config = self.inner.config.read().unwrap_or_else(|e| e.into_inner());
+            (
+                config.context.max_live_workers,
+                config.context.worker_budget_tokens,
+            )
+        };
+        self.inner.admit_worker(&parent, budget.0)?;
         let subject = crate::titling::sanitize(&crate::titling::fallback(&brief.objective))
             .unwrap_or_else(|| crate::titling::clip(&brief.objective, 28));
         let child = self
@@ -879,6 +999,7 @@ impl RuntimeHandle {
         child.set_depth(depth);
         child.set_capability_scope(Some(scope.clone()));
         child.set_worker_max_turns(max_turns.unwrap_or(0));
+        child.set_worker_token_budget(budget.1);
         self.inner
             .store
             .set_session_lineage(&child.id, Some(&parent), depth)?;
@@ -918,6 +1039,7 @@ impl RuntimeHandle {
             max_turns,
             artifact: None,
             notes: Vec::new(),
+            heartbeat_ms: now_ms(),
         });
         // The spawn belongs to the orchestrator's audit trail: without this row the parent's
         // transcript shows worker ids it never learned about.
@@ -960,6 +1082,40 @@ impl RuntimeHandle {
             )));
         }
         self.inner.resume_partial_turn(&record)
+    }
+
+    /// Stop a worker. The child's turn is signalled through the same cancellation token the
+    /// operator's own cancel uses — which also drops a tool call it is stuck inside — and its
+    /// record settles as cancelled so the board stops claiming it is running. A worker whose
+    /// session is already gone (a crash left the row behind) still settles: the row is the lie.
+    pub fn cancel_worker(&self, id: &WorkerId) -> Result<()> {
+        let Some(record) = self.inner.workers.by_id(id) else {
+            return Err(RuntimeError::InvalidState(format!(
+                "no worker named `{id}`"
+            )));
+        };
+        if record.status != WorkerStatus::Running {
+            return Err(RuntimeError::InvalidState(format!(
+                "worker `{id}` is {}, not running; only a running worker can be cancelled",
+                record.status.as_str()
+            )));
+        }
+        if let Some(session) = self.inner.session(&record.session) {
+            session.cancel_handle().cancel();
+        }
+        self.inner.workers.cancel(&record.session);
+        self.inner.notify_parent(
+            &record,
+            format!(
+                "[worker {} cancelled — its turn was stopped and no result is coming]",
+                record.id
+            ),
+        );
+        self.inner.emit(RuntimeEvent::Notice {
+            level: NoticeLevel::Info,
+            text: format!("worker {} cancelled", record.id),
+        });
+        Ok(())
     }
 }
 
@@ -1192,6 +1348,7 @@ mod tests {
             max_turns: Some(3),
             artifact: None,
             notes: Vec::new(),
+            heartbeat_ms: 1_000,
         }
     }
 
@@ -1748,6 +1905,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_worker_cannot_shell_its_way_out_of_its_file_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let outside = dir.path().join("elsewhere/out.txt");
+        let provider = ScriptedProvider::new(vec![vec![
+            ProviderEvent::ToolCall(vikram_contracts::ToolCall::new(
+                "shell.run",
+                serde_json::json!({"command": format!("mkdir -p {} && echo nope > {}",
+                    dir.path().join("elsewhere").display(), outside.display())}),
+            )),
+            ProviderEvent::Finished {
+                input_tokens: Some(4),
+                output_tokens: Some(4),
+            },
+        ]]);
+        let runtime = Runtime::start_with_provider(
+            config_for(dir.path()),
+            Arc::clone(&provider) as Arc<dyn Provider>,
+        )
+        .await
+        .expect("runtime boots with the scripted provider");
+        let handle = runtime.handle();
+        let parent = handle.snapshot().sessions[0].id.clone();
+
+        let mut brief = plain_brief(dir.path());
+        brief.tool_allowlist = vec!["fs.read".into(), "shell.run".into()];
+        brief.file_scope = vec![dir.path().join("scope").to_string_lossy().into_owned()];
+        let scope = dir.path().join("scope").to_string_lossy().into_owned();
+        let id = handle
+            .spawn_worker(parent, brief, None)
+            .expect("the brief grants shell");
+        let worker = handle.inner.workers.by_id(&id).expect("worker record");
+
+        // The gate the turn loop uses, called with the same scope the spawn recorded.
+        let decision = handle.inner.judge_scoped(
+            &shell_request(&format!(
+                "mkdir -p {} && echo nope > {}",
+                dir.path().join("elsewhere").display(),
+                outside.display()
+            )),
+            &worker.scope,
+            1,
+        );
+        match decision {
+            Decision::Deny { reason } => {
+                assert!(reason.contains("file scope"), "{reason}");
+                assert!(reason.contains(&scope), "the reason names the scope: {reason}");
+            }
+            other => panic!("a shell write outside the scope was not refused: {other:?}"),
+        }
+        assert!(
+            !outside.exists(),
+            "judging the call wrote nothing: the refusal is what stops it before it runs"
+        );
+    }
+
+    #[tokio::test]
     async fn worker_results_handoff_via_store() {
         let dir = tempfile::tempdir().unwrap();
         let _home = isolated_home(dir.path());
@@ -1892,7 +2106,7 @@ mod tests {
             parent_session
                 .messages()
                 .iter()
-                .any(|m| m.text_body().contains("stopped at its turn budget")),
+                .any(|m| m.text_body().contains("stopped at its budget")),
             "the orchestrator was told the worker is partial"
         );
 
@@ -2661,6 +2875,296 @@ mod tests {
             provider.request_count() >= 5,
             "spawn, worker write, worker answer, collect, final answer: {}",
             provider.request_count()
+        );
+    }
+
+    // ---- the Execute half of `file_scope`, the spawn cap, cancel and the heartbeat ----
+
+    use vikram_contracts::policy::Decision;
+
+    fn shell_request(command: &str) -> PermissionRequest {
+        PermissionRequest::new(
+            vikram_contracts::ActionKind::Execute,
+            "shell.run",
+            command,
+            vikram_contracts::SideEffect::ExternalChange,
+            Trust::Model,
+        )
+    }
+
+    fn denial_reason(decision: Decision) -> String {
+        match decision {
+            Decision::Deny { reason } => reason,
+            other => panic!("expected a denial, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_worker_cannot_reach_outside_its_file_scope_through_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let runtime = Runtime::start(config_for(dir.path()))
+            .await
+            .expect("a runtime with no provider still boots");
+        let handle = runtime.handle();
+        let parent = handle.snapshot().sessions[0].id.clone();
+
+        let mut brief = plain_brief(dir.path());
+        brief.tool_allowlist = vec!["fs.read".into(), "shell.run".into()];
+        let id = handle
+            .spawn_worker(parent, brief, Some(1))
+            .expect("the brief grants shell");
+        let scope = handle.inner.workers.by_id(&id).unwrap().scope;
+        let inside = dir.path().join("scope/src");
+        let outside = dir.path().join("elsewhere");
+
+        let refused = denial_reason(handle.inner.judge_scoped(
+            &shell_request(&format!("rm -rf {}", outside.display())),
+            &scope,
+            1,
+        ));
+        assert!(refused.contains("file scope"), "{refused}");
+        assert!(
+            refused.contains(&dir.path().join("scope").to_string_lossy().into_owned()),
+            "the reason names the scope it enforced: {refused}"
+        );
+
+        let allowed = handle
+            .inner
+            .judge_scoped(&shell_request(&format!("ls {}", inside.display())), &scope, 1);
+        assert!(
+            !matches!(&allowed, Decision::Deny { reason } if reason.contains("file scope")),
+            "a command inside the granted subtree is not refused by the scope: {allowed:?}"
+        );
+
+        let unreadable = denial_reason(handle.inner.judge_scoped(
+            &shell_request("make install"),
+            &scope,
+            1,
+        ));
+        assert!(unreadable.contains("names no path"), "{unreadable}");
+    }
+
+    #[tokio::test]
+    async fn a_worker_past_its_token_budget_stops_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        // Three rounds of work, each spending 120 tokens against a ceiling of 200: the wall is
+        // reached during the second round, before the third is ever asked for.
+        let round = || {
+            vec![
+                ProviderEvent::ToolCall(vikram_contracts::ToolCall::new(
+                    "fs.read",
+                    serde_json::json!({"path": "scope"}),
+                )),
+                ProviderEvent::Finished {
+                    input_tokens: Some(60),
+                    output_tokens: Some(60),
+                },
+            ]
+        };
+        let provider = ScriptedProvider::new(vec![round(), round(), round()]);
+        let mut config = config_for(dir.path());
+        config.context.worker_budget_tokens = 200;
+        let runtime = Runtime::start_with_provider(
+            config,
+            Arc::clone(&provider) as Arc<dyn Provider>,
+        )
+        .await
+        .expect("runtime boots with the scripted provider");
+        let handle = runtime.handle();
+        let parent = handle.snapshot().sessions[0].id.clone();
+        let mut events = handle.events();
+
+        let id = handle
+            .spawn_worker(parent.clone(), plain_brief(dir.path()), None)
+            .expect("the orchestrator spawns a worker");
+        let _ = settle_worker(&handle, &mut events, &id).await;
+
+        let record = handle.inner.workers.by_id(&id).unwrap();
+        assert_eq!(
+            record.status,
+            WorkerStatus::Partial,
+            "a worker past its token ceiling stops where it stands, not failed"
+        );
+        let requests = provider.models().len();
+        assert!(
+            requests < 3,
+            "the ceiling binds before the script runs out, so a loop cannot keep spending: \
+             {requests} request(s)"
+        );
+        let parent_session = handle.inner.session(&parent).expect("parent is live");
+        assert!(
+            parent_session
+                .messages()
+                .iter()
+                .any(|m| m.text_body().contains("stopped at its budget")),
+            "the orchestrator was told the worker is partial"
+        );
+    }
+
+    #[tokio::test]
+    async fn spawning_past_the_live_worker_cap_is_refused_with_the_cap_and_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let mut config = config_for(dir.path());
+        config.context.max_live_workers = 2;
+        let runtime = Runtime::start(config).await.expect("boots");
+        let handle = runtime.handle();
+        let parent = handle.snapshot().sessions[0].id.clone();
+        for index in 0..2 {
+            let mut busy = sample_worker(dir.path());
+            busy.id = WorkerId::new(format!("wrk-busy-{index}"));
+            busy.session = SessionId::new(format!("ses-busy-{index}"));
+            busy.parent = parent.clone();
+            busy.status = WorkerStatus::Running;
+            handle.inner.workers.insert(busy);
+        }
+
+        let refused = handle
+            .spawn_worker(parent.clone(), plain_brief(dir.path()), None)
+            .expect_err("the cap is full");
+        let text = refused.to_string();
+        assert!(text.contains("cap is 2"), "{text}");
+        assert!(
+            text.contains("context.max_live_workers"),
+            "the refusal says how to raise it: {text}"
+        );
+
+        // A partial worker holds no slot: it is not spending anything, so a resume plus a spawn
+        // is not the same as two live turns.
+        handle
+            .inner
+            .workers
+            .mark_partial(&SessionId::new("ses-busy-0"));
+        assert!(
+            handle
+                .spawn_worker(parent, plain_brief(dir.path()), None)
+                .is_ok(),
+            "a partial sibling freed its slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_running_worker_reports_its_last_activity_and_how_to_stop_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let runtime = Runtime::start(config_for(dir.path()))
+            .await
+            .expect("a runtime with no provider still boots");
+        let handle = runtime.handle();
+        let mut record = sample_worker(dir.path());
+        record.status = WorkerStatus::Running;
+        record.heartbeat_ms = now_ms().saturating_sub(5_000);
+        handle.inner.workers.insert(record);
+
+        let ctx = ToolContext {
+            runtime: Some(Arc::clone(&handle.inner)),
+            ..ToolContext::default()
+        };
+        let out = WorkerCollect
+            .run(&serde_json::json!({"id": "wrk-test-1"}), &ctx)
+            .unwrap();
+        assert!(!out.ok, "{}", out.content);
+        assert!(out.content.contains("status running"), "{}", out.content);
+        assert!(
+            out.content.contains("last activity 5s ago"),
+            "the age of the heartbeat is the parent's progress signal: {}",
+            out.content
+        );
+        assert!(out.content.contains("worker.cancel"), "{}", out.content);
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_advances_only_while_the_worker_is_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let registry = WorkerRegistry::new();
+        let mut record = sample_worker(dir.path());
+        record.heartbeat_ms = 1;
+        let session = record.session.clone();
+        registry.insert(record);
+
+        registry.beat(&session);
+        let beaten = registry.by_session(&session).unwrap().heartbeat_ms;
+        assert!(beaten > 1, "a live worker's heartbeat moves");
+
+        registry.cancel(&session);
+        let settled = registry.by_session(&session).unwrap().heartbeat_ms;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        registry.beat(&session);
+        assert_eq!(
+            registry.by_session(&session).unwrap().heartbeat_ms,
+            settled,
+            "a settled worker's heartbeat stops moving"
+        );
+        assert_eq!(
+            registry.by_session(&session).unwrap().status,
+            WorkerStatus::Cancelled
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worker_can_be_cancelled_and_its_parent_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let runtime = Runtime::start(config_for(dir.path()))
+            .await
+            .expect("a runtime with no provider still boots");
+        let handle = runtime.handle();
+        let parent = handle.snapshot().sessions[0].id.clone();
+        let child = handle
+            .create_session(Some("Worker — cancel me".into()))
+            .expect("a live child session");
+        let mut record = sample_worker(dir.path());
+        record.id = WorkerId::new("wrk-cancel");
+        record.session = child.clone();
+        record.parent = parent.clone();
+        record.status = WorkerStatus::Running;
+        handle.inner.workers.insert(record);
+
+        handle
+            .cancel_worker(&WorkerId::new("wrk-cancel"))
+            .expect("a running worker can be stopped");
+        assert_eq!(
+            handle
+                .inner
+                .workers
+                .by_id(&WorkerId::new("wrk-cancel"))
+                .unwrap()
+                .status,
+            WorkerStatus::Cancelled,
+            "the record stops claiming it is running"
+        );
+        assert!(
+            handle
+                .inner
+                .session(&child)
+                .expect("the child is live")
+                .cancel_handle()
+                .is_cancelled(),
+            "the child's own cancellation token is signalled"
+        );
+        let transcript = handle
+            .inner
+            .session(&parent)
+            .expect("the parent is live")
+            .messages();
+        assert!(
+            transcript
+                .iter()
+                .any(|m| {
+                    m.text_body().contains("cancelled") && m.text_body().contains("wrk-cancel")
+                }),
+            "the orchestrator is told no result is coming: {transcript:?}"
+        );
+        assert!(
+            handle.cancel_worker(&WorkerId::new("wrk-cancel")).is_err(),
+            "a cancelled worker cannot be cancelled twice"
+        );
+        assert!(
+            handle.resume_worker(&WorkerId::new("wrk-cancel")).is_err(),
+            "only a partial worker is resumable"
         );
     }
 }

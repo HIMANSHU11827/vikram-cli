@@ -1,5 +1,20 @@
 # Voice upgrade roadmap — from "it works" to "it feels human"
 
+> **Status: historical design document.** Written 2026-11-22 at HEAD `f8876e6`; the 2026-11-24 note
+> below is preserved unchanged.
+> Verified against `101895d` on 2026-11-27.
+> **Shipped:** `stt_enabled`/`tts_enabled` with honest refusals (`vikram-voice/src/session.rs`,
+> `VoiceError::SttDisabled`), `voice config show|path|set` (`crates/vikram-cli/src/voice.rs`),
+> interruptible replies (cancel token + `hush` in `terminal.rs`), live captions (`listen_live`,
+> re-transcribing a trailing window), `tts_language` → espeak `-v` / piper voice selection, and
+> cloud STT/TTS providers as an opt-in seam (`cloud_stt.rs`, `cloud_tts.rs`).
+> **Not shipped:** V1 early stop on silence, V2 adaptive endpointing, V3 pre-roll, V5/V6 barge-in
+> and AEC (the mic still stays closed while speaking — zero `barge`/`aec` hits in the tree), V9 wake
+> word (no `wake.rs`), V11 speaker identity, V12 `vikram voice calibrate` (no such subcommand),
+> V16 spoken approvals, and V19 device hot-plug.
+> **Superseded by:** `docs/plans/2026-11-23-companion-capabilities.md` rows 12-16 and
+> `docs/voice-plan.md`.
+
 > **Status 2026-11-24:** historical roadmap (2026-11-22, HEAD `f8876e6`). Since
 > this was written, the `stt_enabled` / `tts_enabled` switches landed with honest
 > refusals (`voice.rs` config, `VoiceError::SttDisabled`, tests

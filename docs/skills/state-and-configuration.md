@@ -1,72 +1,41 @@
-# State and Configuration
+# State and configuration
 
-How VIKRAM resolves its home directory, where state lives, and how to isolate state for testing.
+> Verified against `101895d` on 2026-11-27.
 
-## Home directory resolution
-
-`paths::home()` resolves in this order:
-
-1. `VIKRAM_HOME` environment variable (if set and non-empty).
-2. `$HOME/.vikram`.
-3. `$USERPROFILE/.vikram` (Windows without `HOME`).
-4. `.vikram` under the current directory.
-
-All skill directories, state, and configuration are rooted under this path.
-
-## Directory layout
-
-```
-$VIKRAM_HOME/
-├── skills/              # user skills root (native format, Scope::User)
-│   ├── agents/          # AgentsSkills compat (Scope::User)
-│   ├── claude/          # Claude compat (Scope::User)
-│   ├── opencode/        # OpenCode compat (Scope::User)
-│   ├── hermes/          # Hermes compat (Scope::User)
-│   └── .vikram/         # state dir for the user root
-│       ├── disabled.json    # disabled skill names
-│       ├── trust-policy.json
-│       ├── provenance.json
-│       └── history/<name>/history.json + snapshots/
-├── bundles/             # bundle definitions
-├── main-agents/<slug>/skills   # persona roots (Scope::Persona)
-├── agents/<slug>/skills
-└── bots/<slug>/skills
-```
-
-## Project skill directories
-
-`paths::project_skill_dirs(&Path)` returns directories under a workspace:
-
-- `<workspace>/.vikram/skills/` (native)
-- `<workspace>/skills/` (native)
-- `<workspace>/.agents/skills/` (compat)
-- `<workspace>/.claude/skills/` (compat)
-- `<workspace>/.opencode/skills/` (compat)
-- `<workspace>/.hermes/skills/` (compat)
-
-Each is scanned with `Scope::Project`.
+Home-directory resolution, root layout and environment variables are covered once, in
+`configuration.md`. This page is only about mutable state and its lifetime.
 
 ## State directory
 
-`paths::state_dir()` returns `<user skills root>/.vikram/` — `$VIKRAM_HOME/skills/.vikram/`. State includes:
+`paths::state_dir()` = `<home>/skills/.vikram` = `$VIKRAM_HOME/skills/.vikram`.
+`Manager` uses `self.root.join(".vikram")`, which is the same path for the default
+`Manager::new()` (`root = user_skills_dir()`) and stays self-contained for `Manager::at(tmp)`.
 
-- `disabled.json` — set of disabled skill names
-- `trust-policy.json` — trust configuration
-- `provenance.json` — recorded install provenance
-- `history/<skill-name>/history.json` and `history/<skill-name>/snapshots/` — per-skill history
+| Path | Content | Lifecycle |
+| - | - | - |
+| `disabled.json` | JSON array of skill names | written by enable/disable; read once per `Catalog::discover` |
+| `trust.json` | `TrustPolicy` JSON | read once per discover; defaults when missing |
+| `history/<name>/history.json` | array of `Manifest`, newest 20 kept | appended by install |
+| `history/<name>/snapshots/<installed_ms>/` | file copies for rollback | written with each manifest, pruned with the oldest |
+| `trash/<name>-<ts>/` | deleted or replaced skill directories | never pruned automatically |
+| `staging/` | half-built skills during install/create | removed on success and on failure |
 
-## Environment variables
+Nothing is cached in memory between processes. Within one process, `Catalog` is rebuilt per
+call and per turn; `TrustPolicy` and `BundleIndex` are re-read on each `load()`.
 
-| Variable | Purpose |
+## `disabled.json`
+
+A JSON array of names. Invalid names in the file are dropped silently; a file that cannot be
+parsed is an `Error` diagnostic and **all** skills report as disabled for that scan (fail
+closed). There is no per-scope or per-persona disable.
+
+## Process globals
+
+| Global | Effect |
 | - | - |
-| `VIKRAM_HOME` | Override home directory (used by tests and CI) |
-| `EDITOR` | Editor for `vikram skills edit` |
-| `GIT_TERMINAL_PROMPT` | Set to `0` to prevent git credential prompts during install |
+| `VIKRAM_HOME` | changes every path in this subtree; environment reads are not synchronized |
+| current directory | the last-resort home (`.vikram`) and the CLI's workspace when `config.workspace_root` is unset |
 
-## Test isolation
-
-Tests that touch `VIKRAM_HOME` must serialize on a `static Mutex<()>` (see `runtime.rs:820-837` pattern). The `DiscoveryOptions::with_state_dir(dir)` and `Manager::at(root)` APIs allow full isolation without env vars.
-
-## Process-global caveat
-
-`VIKRAM_HOME` is process-global. Concurrent tests that set it will interfere. Always use `with_state_dir` or `Manager::at` when possible.
+Concurrency rule: do not mutate `VIKRAM_HOME` in a threaded test. Use
+`DiscoveryOptions::with_home`, `with_state_dir`, `with_trust`, `Manager::at`,
+`History::load_in`, `TrustPolicy::load_in`, `BundleIndex::load_in`.

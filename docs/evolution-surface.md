@@ -1,5 +1,8 @@
 # Evolution Surface — what is actually reachable
 
+> **Implemented** — every row below was checked against the code at this commit; the crate has 21,173 lines and 193 green tests, the turn-path rows run today, and the dormant rows say so.
+> Verified against `101895d` on 2026-11-27.
+
 `crates/vikram-evolution` exposes a large `EvolutionEngine` facade. This page
 classifies each subsystem honestly. The same classification lives in the
 crate-level docs (`vikram-evolution/src/lib.rs`) and in each module's header;
@@ -22,7 +25,7 @@ per invocation, process-local state is also invisible to `vikram evolution`
 | `self_improvement` scan + execute | Opportunity scan runs on every 24th hourly self-check tick (`SELF_CHECK_OPPORTUNITY_EVERY`); the top `AnalysisReport` opportunity is then executed for real (deduped by step description); `RequiresChange` opportunities are surfaced as tracked `Completed` executions that honestly say only analysis ran | `runtime.rs` `run_self_check` / `spawn_self_check` (~line 2047) |
 | Scheduled evolution cycles | When `config.evolution.auto_cycle` is set (default **off**), the self-check schedule runs one bounded `mapek.run_cycle` per `cycle_interval_hours` on the blocking pool; `auto_benchmark` (also default off) re-runs every recorded benchmark after the cycle. Last-run stamp lives in `engine_records` so the interval survives restarts. Proposals still pass ordinary approval gates — nothing is auto-approved | `runtime.rs` `maybe_run_evolution_cycle` / `run_evolution_cycle_once`; config in `config.rs` `EvolutionConfig` |
 | `autonomy` approval producer | The learning pipeline requests an approval whenever a staged skill proposal needs one; requests are durable `autonomy.approval` rows | `vikram-runtime/src/learning.rs` → `autonomy.request_approval` |
-| `hive` (`HiveLearning`) | `hive_run` records a per-hive lesson on completion and injects the hive's 3 most recent lessons into participant context | `hive_chat.rs` |
+| `hive` (`HiveLearning`) | `hive_run` records a per-hive lesson on completion and injects the hive's 3 most recent lessons (`HIVE_LESSON_CONTEXT`) into participant context | `runtime.rs` `hive_run` — not `hive_chat.rs` |
 | `conversational` Ask | Free-form text parses to `Ask` and answers from the store; the 14 named commands still map to phrase-matched patterns | `conversational.rs` `ask_freeform`; CLI `vikram evolution ask` |
 
 ## Live via `vikram evolution` CLI (read-only)

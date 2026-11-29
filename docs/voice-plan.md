@@ -1,12 +1,35 @@
 # Voice plan — from text runtime to voice-first
 
-Status: 2026-11-21; §3 rewritten 2026-11-22 to describe the shipped interface.
+**Partial** — push-to-talk, hands-free mode, transcription, local (wavo/cactus) and cloud ASR/TTS all work end to end; there is no wake word, no continuous listening and no barge-in, and the playback path cannot be interrupted by speech.
+> Verified against `101895d` on 2026-11-27.
+
 Scope: how Vikram gets ears and a voice on Linux, in what order, what proves each
 phase, and what we honestly cannot promise.
 
 This plan is subordinate to `docs/companion-class.md`. The film's on-screen assistant is concept only;
 "voice-first" here means a real, working voice loop with honest limits, not a
 hologram claim.
+
+## Status at a glance
+
+| Section | State |
+|---|---|
+| §1 pipeline diagram, §2 stage choices | **design** (the reasoning behind what was built) |
+| §3 crate layout, engines, CLI, config, TUI, providers | **implemented** — read off `crates/vikram-voice/`, `crates/vikram-cli/src/voice.rs`, `crates/vikram-cli/src/terminal.rs` |
+| §4 phases 1–4 | Phase 1 **implemented**; Phases 2–4 **design only** |
+| §5 honest limits, §6 refusals | intent, and still true |
+
+What works end to end today: `vikram voice transcribe`, `listen`, `say`, `chat`; the TUI `/voice`
+hands-free worker and `Ctrl+G` dictation; local wavo ASR (default) and opt-in Cactus/Whistle;
+piper/espeak-ng or ElevenLabs/OpenAI compatible TTS; `webspeech` STT through the browser; live
+captions; every stage reporting `ready`/`degraded`/`missing`/`disabled` with a reason.
+
+What stops where: the microphone is deliberately closed while the assistant speaks
+(`crates/vikram-cli/src/terminal.rs:510-515`), so only a **typed** turn stops playback
+(`terminal.rs:191-193`); TTS synthesises the whole file before the first sample plays; there is no
+wake word and no speaker identification. The latency and decode figures below were recorded by the
+author on this machine and were **not** re-measured in this verification pass — treat them as
+reported, not reproduced.
 
 ## 0. What existed when this plan was written (2026-11-21)
 
@@ -71,7 +94,7 @@ Honest position: **no reliable open wake-word engine exists for Rust**. Options:
 
 | Option | Mechanism | Verdict |
 |---|---|---|
-| Cactus / Whistle | Local, through the `vikram-cactus` C ABI | **Opt-in local engine** (`asr_engine = cactus`, usable only with `cactus_enabled = true`). Wired and measured: 39.0 ms to the first token, 221 tok/s decode, ~120 ms for 3.74 s of audio on a CPU-only i3-1315U. |
+| Cactus / Whistle | Local, through the `vikram-cactus` C ABI | **Opt-in local engine** (`asr_engine = cactus`, usable only with `cactus_enabled = true`). Wired; the timings the author recorded (39.0 ms to the first token, 221 tok/s decode, ~120 ms for 3.74 s of audio on a CPU-only i3-1315U) were not re-measured in this pass. |
 | wavo 0.6 (pure Rust) | Local, wgpu (Vulkan, CPU fallback built in), GGUF weights | **The default local engine** (`asr_engine = wavo`). No C/C++, no ONNX runtime; `whisper-base.en-Q8_0.gguf` (~80 MB) pulled once into `<home>/.vikram/models` on the first utterance. |
 | Cloud ASR (provider APIs) | Network | Optional provider seam — but voice must work offline; never the only path. |
 
@@ -108,12 +131,14 @@ identity the text persona uses, not a second personality.
 
 ## 3. Crate layout and interface (shipped)
 
-> **Status (2026-11-22): implemented.** `crates/vikram-voice` holds `asr.rs`,
-> `capture.rs`, `player.rs`, `session.rs`, `vad.rs`, `helpers.rs`, `cancel.rs`.
-> This section is what the code does today, read off the source. The original
-> layout sketch in §3.5 is kept for history only. **What is still missing is
-> not listed here** — it is ranked, with line-number evidence and acceptance
-> tests, in [`plans/2026-11-22-voice-upgrade.md`](plans/2026-11-22-voice-upgrade.md).
+> **Status (2026-11-27): implemented.** `crates/vikram-voice` holds `asr.rs`,
+> `capture.rs`, `player.rs`, `session.rs`, `vad.rs`, `helpers.rs`, `cancel.rs`, plus
+> `engines.rs` (the `asr_engine` switch), `webspeech.rs` and `cloud_stt.rs` /
+> `cloud_tts.rs` (the opt-in providers). This section is what the code does today,
+> read off the source. The original layout sketch in §3.5 is kept for history only.
+> **What is still missing is not listed here** — it is ranked, with line-number
+> evidence and acceptance tests, in
+> [`plans/2026-11-22-voice-upgrade.md`](plans/2026-11-22-voice-upgrade.md).
 
 ### 3.1 Engines
 
@@ -133,12 +158,14 @@ Every stage reports `ready` / `degraded` / `missing` / `disabled` with a reason;
 ```
 vikram voice status
 vikram voice listen [--enable] [--backend local|webspeech|google|openai|custom] [flags]
-vikram voice transcribe <WAV> [--backend local|webspeech|google|openai|custom]
+vikram voice transcribe <WAV> [--backend local|webspeech|google|openai|custom] [--repeat N]
 vikram voice say    [--enable] <text> [--voice PATH] [--backend vikram|elevenlabs|openai|custom]
 vikram voice chat   [--enable] [flags] [--voice PATH] [--fresh]
 vikram voice config show
 vikram voice config path
 vikram voice config set <key> <value>
+vikram voice model pull <name> [--quant q8_0|q4_k_m|q5_k_m|q6_k|f16]
+vikram voice model list
 ```
 
 Voice I/O is opt-in per invocation: nothing opens a microphone or a speaker
@@ -400,7 +427,7 @@ Two local ASR engines sit behind one operator key, `asr_engine`:
 | Value | Engine | State |
 |---|---|---|
 | `wavo` (default) | wavo 0.6, pure Rust, GGUF on wgpu | shipped: Whisper/Moonshine/Parakeet GGUF models, `whisper-base.en` by default, runs its matmuls on the iGPU through wgpu |
-| `cactus` (opt-in) | Cactus / Whistle, driven through the `vikram-cactus` C ABI | wired and measured: 3.74 s of speech in ~120 ms on an i3-1315U, 39.0 ms to the first token, 221 tok/s decode, `whistle.cact` 16.9 MB, CPU only, 6 threads. Needs `libcactus` (4.1.4, `CACTUS_LIB_PATH` or `~/.cache/cactus/engine/4.1.4/`) and `whistle.cact` (`cactus download whistle`, or `CACTUS_MODELS_DIR` / `~/.cache/cactus/models`) |
+| `cactus` (opt-in) | Cactus / Whistle, driven through the `vikram-cactus` C ABI | wired; the author's timing record — 3.74 s of speech in ~120 ms on an i3-1315U, 39.0 ms to the first token, 221 tok/s decode, `whistle.cact` 16.9 MB, CPU only, 6 threads — was not re-measured in this pass. Needs `libcactus` (4.1.4, `CACTUS_LIB_PATH` or `~/.cache/cactus/engine/4.1.4/`) and `whistle.cact` (`cactus download whistle`, or `CACTUS_MODELS_DIR` / `~/.cache/cactus/models`) |
 
 `vikram voice config set asr_engine wavo` switches, `... cactus` switches back; the
 value is case-insensitive and either spelling of the key (`asr_engine`, `asr-engine`)

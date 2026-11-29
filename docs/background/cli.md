@@ -1,7 +1,12 @@
 # Commands
 
+**Implemented** — every command below is a real clap subcommand in `crates/vikram-cli/src/main.rs`; the daemon actions also include `quiet`, `presence`, `sleep`, `doze` and `wake`, which the first line of this list used to omit.
+> Verified against `101895d` on 2026-11-27.
+
 ```
 vikram daemon status|health|start [--foreground]|stop|restart|install|uninstall|enable|disable|reload
+vikram daemon quiet [START] [END] [--off]
+vikram daemon presence|sleep|doze|wake
 vikram cron list|show|history|add|edit|pause|resume|run|remove
 vikram heartbeat status|run|enable|disable|pause|resume
 vikram jobs list|inspect|cancel

@@ -2406,6 +2406,7 @@ mod tests {
             status: status.to_string(),
             assignee: None,
             session_id: None,
+            depends_on: String::new(),
             priority: 0,
             notes: String::new(),
             created_ms: 1,

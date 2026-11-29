@@ -1,58 +1,56 @@
 # Core Concepts
 
+> Verified against `101895d` on 2026-11-27. Claims below were checked against the code; anything unverified was removed.
+
 VIKRAM is multi-user and multi-entity. These definitions are the vocabulary used across
 the codebase, CLI, TUI and documentation.
 
 ## User
 
-A human account. Users never share private data. Every other table hangs off the user id,
-which is the isolation boundary.
+A human account (`users` table). Users never share private data. Sessions carry `user_id` and
+`profile_id` columns, entities carry `owner_user`/`profile_id`, and `active_identity` records the
+last selected user/profile. The runtime memory table is the exception: it has no user column and is
+separated only by a free-form `scope` string (see [memory.md](memory.md)).
 
 ## Profile
 
-One working context of a user. Preferences, memory and conversations belong to the
+One working context of a user (`profiles` table). Preferences and conversations belong to the
 profile, never the account as a whole. A user may have multiple profiles.
 
 ## Main Agent (Vikram)
 
-The primary orchestrator and a personal AI assistant with a real personality — a friend and
-family member to the user, virtually present, still in active development. Not a robot and not
-just a CLI; a proper AI assistant person, primarily private to the user while supporting
-multiple users (family and friends). Owns its own context files (SOUL/INSTRUCTIONS/MEMORY/TOOLS.md).
-Remembers and understands the user, helps with many tasks, and never sugarcoats — honest and
-direct, like a true friend. Chats politely and clearly. Receives user requests and decides:
-respond directly, delegate to a sub-agent, invoke a bot, or run a Hive team.
+The primary orchestrator and a personal AI assistant with a personality. Owns its own context files
+(SOUL/INSTRUCTIONS/MEMORY/TOOLS.md). Receives user requests and decides: respond directly,
+delegate to a sub-agent, invoke a bot, or run a Hive team.
 
-**Target class: the companion.** A voice-first AI that knows the user as a person, remembers their life,
-and acts on their behalf without being briefed — with a personality that stays the same and
-judgement of its own. This is not a chatbot with tools, and not an Alexa-class skill router; the
-distinction, the acceptance criteria and the remaining gap are in
+**Target class: the companion.** A voice-first AI that knows the user as a person and acts on
+their behalf without being briefed. This is not a chatbot with tools, and not an Alexa-class skill
+router; the distinction, the acceptance criteria and the remaining gap are in
 [`companion-class.md`](companion-class.md). Vikram is aiming at the class, not claiming it.
 
 ## Agent (sub-agent)
 
-A delegated worker. Owns its own context files and memory. Works under a parent agent on a
-specific task, in its own execution context. Does not automatically collaborate with other
-sub-agents; reports back to its parent.
+A delegated worker. Owns its own context files. Works under a parent agent on a specific task, in
+its own execution context and under a capability scope computed at spawn as the intersection of the
+parent's envelope and the brief's asks — a child can never hold more than its parent. Reports back
+to its parent.
 
 ## Bot
 
-A dedicated-purpose AI assistant (e.g. a coding bot). Owns its own context files. Works
-independently by default — it does not automatically join teams or access other bots'
-Tickets. A bot manages its own Tickets.
+A dedicated-purpose AI assistant (e.g. a coding bot). Owns its own context files and tickets. Works
+independently by default; it does not automatically join hives or read other bots' Tickets.
 
 ## Hive
 
-A group chat of agents/bots/mixed. Hive is **not** an entity itself; it is a
-collaborative team. Members share an authorized team conversation and can discuss,
-delegate, share findings and coordinate. Supports parallel, sequential and specialized
-collaboration strategies.
+A group chat of agents/bots/mixed. Hive is **not** an entity itself; it is a collaborative team.
+Members share an authorized team conversation and can discuss, delegate, share findings and
+coordinate. Supports parallel and sequential execution.
 
-## Team
+## Team (roster)
 
 A reusable roster of member entity ids (JSON at `~/.vikram/hive-roster.json`, managed by
-`HiveRosterManager`; the store also has `hive_rosters` / `hive_roster_members` tables). A Hive may
-reference a roster; rosters are saved and reused.
+`HiveRosterManager`; the store also mirrors it in `hive_rosters` / `hive_roster_members`). A Hive
+may reference a roster; rosters are saved and reused.
 
 ## Ticket
 
@@ -62,29 +60,32 @@ final result. Shared by Hive teams, independent bots and sub-agents through one 
 
 ## Session
 
-A live conversation. Owns messages (journaled), turn state, tokens, cwd, model, agent
-binding, project association and status (active/archived).
+A live conversation. Owns messages (journaled), turn state, tokens, cwd, model, agent binding,
+project association, title provenance, and status (active/archived).
 
 ## Entity
 
-A stored AI identity: main agent, agent or bot. Keeps `name` (identity), `title`
-(responsibility), `role` (type baseline), `specialization`, `description`, `status` as
-separate fields. Titles are descriptive metadata, never permissions.
+A stored AI identity: main agent, agent or bot. Keeps `name` (identity), `title` (responsibility),
+`role` (type baseline), `specialization`, `description`, `status` as separate fields. Titles are
+descriptive metadata, never permissions.
 
 ## Permission / Posture
 
-Deny-first policy with a non-widenable mandatory floor. Postures (ask, edit-ok, plan,
-smart, unattended, yolo, allow-list) decide what to do with a prompt; the floor is never
-overridden.
+Deny-first policy with a non-widenable mandatory floor. Postures (ask, edit-ok, plan, smart,
+unattended, yolo, allow-list) decide what to do with a prompt; the floor is never overridden. In the
+default `ask` posture, reads, in-workspace writes, and ordinary in-workspace commands run without a
+prompt; the command denylist and network writes still ask (and are denied in `unattended`).
 
 ## Memory
 
-Isolated per user/profile/entity in SQLite, with hybrid recall — BM25 over FTS5, recency,
-importance and local-embedding cosine, fused per turn under a token budget. Controlled creation,
-retrieval and update with ownership.
+SQLite-backed, with hybrid recall — BM25 over FTS5, token overlap, recency, importance, and
+local-embedding cosine when an embedder is available — fused per turn under a token budget. The
+runtime store is one shared table separated by a free-form `scope`; per-turn recall is confined to
+host-controlled scopes (`global` plus the current session id).
 
 ## Journal
 
 Append-only, per-session sequence of records (messages, tool calls/results, policy
-decisions, approvals, status, compaction, cancellation, activity). The idempotency key
-that makes crash recovery safe.
+decisions, approvals, status, compaction, cancellation, activity, hook decisions, verify
+evidence). Records with an outside effect carry an idempotency key, which is what makes crash
+recovery safe.

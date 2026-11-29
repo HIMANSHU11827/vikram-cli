@@ -35,6 +35,7 @@ pub fn run(action: KanbanAction, db: &Path) -> Result<(), String> {
                 updated_ms: now,
                 attempts: 0,
                 last_error: None,
+                depends_on: String::new(),
             };
             let card = store.create_kanban_card(&row).map_err(|e| e.to_string())?;
             vec![format!(
@@ -321,6 +322,7 @@ mod tests {
             updated_ms: 1_000,
             attempts: 0,
             last_error: None,
+            depends_on: String::new(),
         }
     }
 

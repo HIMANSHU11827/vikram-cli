@@ -507,6 +507,7 @@ mod tests {
                 Block::Reasoning {
                     text: "the search term appears in config".into(),
                     trust: vikram_contracts::Trust::Model,
+                    signature: None,
                 },
                 Block::ToolCall { call },
             ],

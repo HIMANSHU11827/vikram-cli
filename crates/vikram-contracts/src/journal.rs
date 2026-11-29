@@ -30,6 +30,9 @@ pub enum RecordKind {
     Activity,
     /// A plugin hook's decision at a turn, context, model or tool point.
     Hook,
+    /// A verification attempt the runtime watched run, journaled so the bounded in-memory ledger
+    /// can be rebuilt after a restart.
+    VerifyEvidence,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

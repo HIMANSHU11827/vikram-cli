@@ -409,11 +409,12 @@ impl SummaryRequest {
 /// What survives a fold and what does not, stated to the model instead of inferred from keywords.
 pub const SUMMARY_INSTRUCTION: &str = "\
 Summarise the conversation below so another agent can continue this work without re-reading it. \
-Keep: decisions taken and the reason for them; every file path and symbol touched; problems that \
+Keep: the latest instruction from the operator, which overrides any earlier plan it corrects; \
+decisions taken and the reason for them; every file path and symbol touched; problems that \
 are still open; the next step. Drop: pleasantries, acknowledgements, restated plans that were \
 superseded, and tool output that has already been acted on. Write terse markdown under these \
-headings, omitting any heading with nothing under it: Live objective, Decisions, Work completed, \
-Relevant files, Errors and blocked, Next steps. No preamble, no closing remark.";
+headings, omitting any heading with nothing under it: Latest instructions, Decisions, Work \
+completed, Relevant files, Errors and blocked, Next steps. No preamble, no closing remark.";
 
 /// The same instruction for a fold that has a predecessor: update it, do not re-derive it.
 ///
@@ -425,12 +426,15 @@ Relevant files, Errors and blocked, Next steps. No preamble, no closing remark."
 pub const SUMMARY_MERGE_INSTRUCTION: &str = "\
 Update and extend the existing checkpoint below instead of writing a fresh summary. Keep every \
 entry that is still true, add what the newly folded span establishes, and mark entries that span \
-resolved as done rather than deleting them. Keep: decisions taken and the reason for them; every \
-file path and symbol touched; problems that are still open; the next step. Drop: pleasantries, \
-acknowledgements, restated plans that were superseded, and tool output that has already been acted \
-on. Write terse markdown under these headings, omitting any heading with nothing under it: Live \
-objective, Decisions, Work completed, Relevant files, Errors and blocked, Next steps. Return the \
-whole updated checkpoint, not a diff. No preamble, no closing remark.";
+resolved as done rather than deleting them. Where the newly folded span corrects or replaces an \
+earlier instruction, the newer instruction wins and the superseded plan is dropped rather than \
+carried forward. Keep: the latest instruction from the operator, which overrides any earlier plan \
+it corrects; decisions taken and the reason for them; every file path and symbol touched; problems \
+that are still open; the next step. Drop: pleasantries, acknowledgements, restated plans that were \
+superseded, and tool output that has already been acted on. Write terse markdown under these \
+headings, omitting any heading with nothing under it: Latest instructions, Decisions, Work \
+completed, Relevant files, Errors and blocked, Next steps. Return the whole updated checkpoint, \
+not a diff. No preamble, no closing remark.";
 
 /// Marks a summary the deterministic keyword fold wrote. The model reading the injected checkpoint
 /// has no other way to know its sections were matched on keywords rather than understood.
@@ -730,6 +734,9 @@ pub fn delegation_brief(
         .filter(|text| !text.trim().is_empty())?;
     let mut note = FoldNote::default();
     note.collect(messages, estimator);
+    // The head already carries the live instruction word for word, and that is exactly the newest
+    // entry of the bucket, so listing it again would spend the budget twice on the same text.
+    note.objectives.pop();
     let mut head = format!(
         "[VIKRAM delegation brief]\nInstruction for this delegated task (verbatim): {instruction}\n"
     );
@@ -783,6 +790,8 @@ fn fit_to_tokens(estimator: &TokenEstimator, text: &str, max_tokens: u64) -> Str
 
 #[derive(Default)]
 struct FoldNote {
+    /// User turns as they arrived: index 0 is the oldest, so the last entry is the live
+    /// instruction and the one a correction supersedes sits before it.
     objectives: Vec<String>,
     decisions: Vec<String>,
     completed: Vec<String>,
@@ -912,7 +921,7 @@ impl FoldNote {
     /// The classified body, without the fold header — shared by the fold and the delegation brief.
     fn sections(&self) -> String {
         let mut out = String::new();
-        section(&mut out, "Live objective", &self.objectives, 3);
+        section_newest_first(&mut out, "Latest instructions", &self.objectives, 3);
         section(&mut out, "Decisions", &self.decisions, 8);
         section(&mut out, "Work completed", &self.completed, 8);
         section(&mut out, "Relevant files", &self.files, 12);
@@ -949,11 +958,30 @@ impl FoldNote {
             self.errors.pop();
             return true;
         }
+        // Index 0 is the oldest instruction, i.e. the one a later correction has superseded.
         if self.objectives.len() > 1 {
             self.objectives.remove(0);
             return true;
         }
         false
+    }
+}
+
+/// A section printed newest first. Only the instruction bucket needs it: the newest instruction is
+/// the live one, so it has to be the first line under the heading, not the fourth.
+fn section_newest_first(out: &mut String, title: &str, items: &[String], cap: usize) {
+    if items.is_empty() {
+        return;
+    }
+    out.push_str(&format!("\n### {title}\n"));
+    for item in items.iter().rev().take(cap) {
+        out.push_str(&format!("- {item}\n"));
+    }
+    if items.len() > cap {
+        out.push_str(&format!(
+            "- ({} earlier in the journal)\n",
+            items.len() - cap
+        ));
     }
 }
 
@@ -1195,7 +1223,7 @@ mod tests {
         format!(
             "[VIKRAM context summary] {folded} earlier messages folded; the {kept} most recent \
              are verbatim below. Originals are durable in the journal through seq {seq} and can \
-             be re-read.\n\n### Live objective\n- {tag}\n"
+             be re-read.\n\n### Latest instructions\n- {tag}\n"
         )
     }
 
@@ -1300,7 +1328,7 @@ mod tests {
         let e = TokenEstimator::default();
         let (out, _) = compact(&e, &long_transcript(), &budget(), &policy(), 90).unwrap();
         let text = out[0].text_body();
-        assert!(text.contains("Live objective"), "{text}");
+        assert!(text.contains("Latest instructions"), "{text}");
         assert!(text.contains("Decisions"), "{text}");
         assert!(
             text.contains("failed to compile"),
@@ -1313,6 +1341,94 @@ mod tests {
         assert!(
             text.contains("through seq 90"),
             "originals stay addressable: {text}"
+        );
+    }
+
+    /// The folded note is what a resumed agent believes. A correction is by construction the
+    /// *newest* user turn, so keeping the three oldest instructions and dropping it is how a fold
+    /// ends up confidently continuing a plan the operator abandoned.
+    #[test]
+    fn a_fold_keeps_the_newest_instructions_and_drops_the_superseded_ones() {
+        let e = TokenEstimator::default();
+        let mut msgs = vec![Message::user(
+            "Build the complete context engine for Vikram: token budgeting, compaction, memory \
+             retrieval, checkpoints.",
+        )];
+        msgs.extend(exchange(
+            "error: failed to compile: no method named max_by_key on Option in context_engine.rs"
+                .to_string(),
+            false,
+        ));
+        for i in 0..5 {
+            msgs.push(Message::text(
+                Role::Assistant,
+                format!(
+                    "Step {i}: decided we will edit crates/vikram-runtime/src/turn.rs and wire the \
+                     budget gate before the request goes out"
+                ),
+                Trust::Model,
+            ));
+            msgs.extend(exchange(
+                format!("wrote 40 lines to context_engine.rs, verification result {i} passed"),
+                true,
+            ));
+        }
+        msgs.push(Message::user(
+            "next, wire the TUI viewer for the folded transcript",
+        ));
+        msgs.extend(exchange("wrote the viewer", true));
+        msgs.push(Message::user("stop with the TUI viewer for now"));
+        msgs.push(Message::user(
+            "no: abandon the TUI viewer entirely and fix the compaction fold instead",
+        ));
+        msgs.extend(exchange("rewrote the fold", true));
+        msgs.push(Message::text(
+            Role::Assistant,
+            "the fold is rewritten and the tests pass",
+            Trust::Model,
+        ));
+
+        // The three most recent messages are kept verbatim, so every instruction above is folded.
+        let (out, _) = compact(&e, &msgs, &budget(), &policy(), 90).expect("the fold runs");
+        let text = out[0].text_body();
+
+        assert!(text.contains("### Latest instructions"), "{text}");
+        assert!(
+            text.contains("abandon the TUI viewer"),
+            "the newest correction must survive the fold: {text}"
+        );
+        assert!(
+            text.find("abandon the TUI viewer") < text.find("stop with the TUI viewer"),
+            "the most recent instruction is listed first: {text}"
+        );
+        assert!(
+            !text.contains("Build the complete context engine"),
+            "the superseded opening objective is what the journal is for: {text}"
+        );
+        assert!(text.contains("earlier in the journal"), "{text}");
+    }
+
+    /// Shrinking the note to the ceiling sheds the oldest instruction, so the live one is the last
+    /// thing to go.
+    #[test]
+    fn trimming_the_note_sheds_the_oldest_instruction_first() {
+        let mut note = FoldNote {
+            objectives: vec![
+                "old plan".to_owned(),
+                "a correction".to_owned(),
+                "the latest steer".to_owned(),
+            ],
+            ..Default::default()
+        };
+
+        assert!(note.trim_least_important());
+
+        assert_eq!(note.objectives, vec!["a correction", "the latest steer"]);
+        let text = note.sections();
+        assert!(text.contains("### Latest instructions"), "{text}");
+        assert!(
+            text.find("the latest steer") < text.find("a correction"),
+            "printed newest first: {text}"
         );
     }
 
@@ -1390,7 +1506,7 @@ mod tests {
             "the model's text is what lands: {text}"
         );
         assert!(
-            !text.contains("### Live objective"),
+            !text.contains("### Latest instructions"),
             "the keyword fold did not run: {text}"
         );
         assert!(
@@ -1423,7 +1539,9 @@ mod tests {
         );
         assert_eq!(request.max_tokens, summary_ceiling(&budget()));
         assert!(
-            request.prompt().contains("Keep: decisions taken"),
+            request
+                .prompt()
+                .contains("Keep: the latest instruction from the operator"),
             "the retention instruction travels with the transcript"
         );
     }
@@ -1446,7 +1564,7 @@ mod tests {
             "{outcome:?}"
         );
         let text = outcome.messages[0].text_body();
-        assert!(text.contains("### Live objective"), "{text}");
+        assert!(text.contains("### Latest instructions"), "{text}");
         assert!(is_compaction_summary(&outcome.messages[0]), "{text}");
         assert!(pairing_is_consistent(&outcome.messages));
     }
@@ -2356,7 +2474,7 @@ mod tests {
             is_compaction_summary(&outcome.messages[0]),
             "the marker line must not break the fold header: {text}"
         );
-        assert!(text.contains("### Live objective"), "{text}");
+        assert!(text.contains("### Latest instructions"), "{text}");
         // The header line still comes first, so replay parses it exactly as before.
         assert!(text.starts_with(SUMMARY_HEADER), "{text}");
     }
@@ -2367,7 +2485,7 @@ mod tests {
         let mut msgs = vec![Message::text(
             Role::System,
             format!(
-                "{}### Live objective\n- prior checkpoint body\n### Decisions\n- keep the store \
+                "{}### Latest instructions\n- prior checkpoint body\n### Decisions\n- keep the store \
                  as the source of truth\n",
                 fold_header(20, 4, 40)
             ),
@@ -2428,7 +2546,7 @@ mod tests {
         // Replay and the keyword fold both key off this section set; a merge that renamed a
         // heading would produce a checkpoint nothing downstream can read.
         for heading in [
-            "Live objective",
+            "Latest instructions",
             "Decisions",
             "Work completed",
             "Relevant files",
@@ -2444,6 +2562,22 @@ mod tests {
                 "{heading} missing from the merge instruction"
             );
         }
+    }
+
+    #[test]
+    fn both_summary_instructions_rank_the_latest_correction_first() {
+        for instruction in [SUMMARY_INSTRUCTION, SUMMARY_MERGE_INSTRUCTION] {
+            assert!(
+                instruction
+                    .contains("the latest instruction from the operator, which overrides any"),
+                "a summariser that keeps the opening request and drops the steer is how a folded \
+                 agent continues abandoned work: {instruction}"
+            );
+        }
+        assert!(
+            SUMMARY_MERGE_INSTRUCTION.contains("the newer instruction wins"),
+            "a merge has to say it, because the checkpoint it extends may hold the superseded plan"
+        );
     }
 
     #[test]
@@ -2465,5 +2599,82 @@ mod tests {
             out.text_body()
         );
         assert!(e.estimate_text(&out.text_body()) < e.estimate_text(&message.text_body()));
+    }
+
+    #[test]
+    fn a_signed_thought_survives_the_journal_replay() {
+        let signed = Message {
+            role: Role::Assistant,
+            blocks: vec![
+                Block::Reasoning {
+                    text: "weighing the options".into(),
+                    trust: Trust::Model,
+                    signature: Some("sig-abc".into()),
+                },
+                Block::Text {
+                    text: "the answer".into(),
+                    trust: Trust::Model,
+                },
+            ],
+        };
+        let records = vec![(
+            1u64,
+            0u64,
+            RecordKind::Message,
+            serde_json::json!({"message": signed}),
+        )];
+
+        let (messages, _) = replay_transcript(records);
+
+        assert_eq!(messages.len(), 1);
+        match messages[0].blocks.first() {
+            Some(Block::Reasoning {
+                text, signature, ..
+            }) => {
+                assert_eq!(text, "weighing the options");
+                assert_eq!(
+                    signature.as_deref(),
+                    Some("sig-abc"),
+                    "a reload that drops the signature makes the thought un-replayable"
+                );
+            }
+            other => panic!("expected the signed thought first, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn compaction_keeps_the_signature_of_a_thought_in_the_retained_tail() {
+        let e = TokenEstimator::default();
+        let mut msgs = long_transcript();
+        msgs.push(Message {
+            role: Role::Assistant,
+            blocks: vec![
+                Block::Reasoning {
+                    text: "the last thing I thought".into(),
+                    trust: Trust::Model,
+                    signature: Some("sig-tail".into()),
+                },
+                Block::Text {
+                    text: "continue and finish the tests".into(),
+                    trust: Trust::Model,
+                },
+            ],
+        });
+
+        let (out, _) = compact(&e, &msgs, &budget(), &policy(), 90).expect("the fold runs");
+
+        let kept = out
+            .iter()
+            .flat_map(|message| message.blocks.iter())
+            .find_map(|block| match block {
+                Block::Reasoning { signature, .. } => Some(signature.clone()),
+                _ => None,
+            })
+            .expect("the retained tail still carries its reasoning");
+        assert_eq!(
+            kept.as_deref(),
+            Some("sig-tail"),
+            "the fold keeps the tail verbatim, signature included"
+        );
     }
 }

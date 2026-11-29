@@ -41,6 +41,7 @@ pub(crate) use crate::tools::terminal::*;
 pub(crate) use crate::tools::threat::*;
 pub(crate) use crate::tools::verify::*;
 pub(crate) use crate::tools::web::*;
+pub(crate) use crate::tools::worker_board::*;
 pub(crate) use crate::tools::worker_note::*;
 
 pub(crate) mod browser;
@@ -75,6 +76,7 @@ pub(crate) mod terminal;
 pub(crate) mod threat;
 pub(crate) mod verify;
 pub(crate) mod web;
+pub(crate) mod worker_board;
 pub(crate) mod worker_note;
 
 #[cfg(test)]

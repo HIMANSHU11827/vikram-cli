@@ -1,5 +1,8 @@
 # Module SDK
 
+> **Implemented** — `vikram module init|validate|pack` exists in `crates/vikram-cli/src/module_sdk.rs` (828 lines), all three package kinds scaffold and validate, and `pack` produces the deterministic archive described below.
+> Verified against `101895d` on 2026-11-27.
+
 Author guide for the three package kinds `vikram module` scaffolds, validates, and packs.
 Everything here is local: no network, no registry upload, no signature verification.
 
@@ -90,7 +93,9 @@ the legacy `{name, version, entry, enabled}` shape still parses.
 | `transforms` | TransformOp[] | file ops applied by `vikram transforms apply` |
 
 `components` keys: `tools`, `skills`, `agents`, `hooks`, `commands`, `mcp`, `providers`,
-`channels`, `services`, `ui`, `stages`, `wasm`. `components.hooks` lists the hook points a
+`channels`, `services`, `ui`, `stages`, `wasm`. **Only `hooks`, `stages` and `wasm` are read by the
+runtime** — the other nine parse and are ignored (see `modular-platform.md`). Tools work through the
+top-level `tools` array, not `components.tools`. `components.hooks` lists the hook points a
 process or wasm hook handles; `components.stages` lists the stage points a plugin handles;
 `components.wasm` lists `.wasm` entries (a `.wasm` manifest `entry` is also honored).
 

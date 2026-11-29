@@ -1317,6 +1317,7 @@ mod tests {
             session: vikram_contracts::SessionId::new("ses_1"),
             turn: vikram_contracts::TurnId::new("turn_1"),
             state: vikram_runtime::types::TurnState::Failed,
+            outcome: vikram_runtime::types::TurnOutcome::Failed,
         })
     }
 

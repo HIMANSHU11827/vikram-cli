@@ -1,5 +1,23 @@
 # Vikram → Companion-class Upgrade — Design (2026-11-22)
 
+> **Status: historical design document (design of record).** Written 2026-11-22; the 2026-11-24
+> note below is preserved unchanged.
+> Verified against `101895d` on 2026-11-27.
+> **Shipped:** the orchestrator MVP with typed briefs, scope confinement and monotonic trust
+> (`orchestrator.rs`), durable presence identity and liveness (`vikram-daemon/src/presence.rs`,
+> TUI `/presence` `/sleep` `/doze` `/wake`), the relationship model (`relations`,
+> `relation_facts`, `projects` tables + `known_relations` injection), semantic claim-vs-diff
+> verification (`turn.rs`), daemon event triggers (`FileChanged`/`JobSettled`/`Postbox`/`Notify`),
+> the arc-reactor glyph and team HUD (partly — `▲ degraded` is not drawn), and the desktop presence
+> itself (`crates/vikram-companion`, `crates/vikram-companion-overlay`).
+> **Not shipped:** Step 0's premise is obsolete (the tree is clean and the workspace is 23 crates,
+> not 16); the "artifact-store handoffs" bullet is only partly true (workers record a result field,
+> not a store reference the orchestrator merges); the GUI deferral is taken up only as the
+> Wayland overlay, not the `vikram-ui` PWA; plugin-marketplace signing, WASM prompts and
+> Windows/Termux isolation remain out of scope and unbuilt.
+> **Superseded by:** `docs/plans/2026-11-23-companion-build-plan.md` (work order) and
+> `docs/design/companion.md`.
+
 > **Status 2026-11-24:** historical design. The CLI/voice/harness direction stands,
 > and the "GUI comes later" deferral has since been taken up: `crates/vikram-companion`
 > (CPU sphere renderer) and `crates/vikram-companion-overlay` (Wayland layer-shell

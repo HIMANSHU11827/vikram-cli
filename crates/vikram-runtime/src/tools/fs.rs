@@ -1,4 +1,8 @@
+use ignore::{Match, WalkBuilder};
 use serde_json::{Value, json};
+use std::io::Write;
+use std::path::Path;
+use std::time::SystemTime;
 use vikram_contracts::{ActionKind, PermissionRequest, SideEffect, ToolCall, Trust, VikramError};
 
 use crate::tools::*;
@@ -18,6 +22,16 @@ const PREVIEW_CONTEXT: usize = 3;
 
 /// Changed lines an edit reports back to the model before eliding the rest.
 const RESULT_CHANGED_LINES: usize = 10;
+
+/// Paths `fs.glob` returns when the caller does not cap them, and the ceiling its cap is clamped
+/// to. A listing is a map of the tree rather than a copy of it, which is what lets discovery ride
+/// the always-on surface.
+const GLOB_DEFAULT_RESULTS: usize = 200;
+const GLOB_HARD_RESULTS: usize = 1000;
+
+/// Matches one walk collects before it stops counting. A pattern this broad is a mistake, and
+/// "narrow the pattern" is the honest answer rather than a hundred thousand lines.
+const GLOB_WALK_CEILING: usize = 20_000;
 
 /// One side of a preview, capped at [`PREVIEW_LINES`] with the remainder counted out loud.
 fn capped(side: &str) -> String {
@@ -108,6 +122,23 @@ fn arg_count(args: &Value, key: &str) -> Result<Option<usize>, VikramError> {
             Ok(Some(usize::try_from(count).unwrap_or(usize::MAX)))
         }
     }
+}
+
+/// Optional boolean argument. Absent means false; a present non-boolean is an error, so a
+/// `recursive: "true"` typo cannot be mistaken for a deliberate `false` on a call that removes
+/// or copies a whole tree.
+fn arg_flag(args: &Value, key: &str) -> Result<bool, VikramError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(_) => Err(VikramError::ToolInput(format!("`{key}` must be a boolean"))),
+    }
+}
+
+/// A tool refusal: one sentence saying what did not happen, with `ok` false so the caller cannot
+/// read it as a success.
+fn refused(content: String) -> ToolOutput {
+    ToolOutput { content, ok: false }
 }
 
 /// One output line: a right-aligned 1-based number, `|`, then the line's text.
@@ -652,11 +683,20 @@ impl Tool for DeleteFile {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "fs.delete".into(),
-            description: "Delete a file inside the workspace.".into(),
+            description: "Delete a file or a directory from the workspace. A directory that is \
+                          not empty needs `recursive: true`; without it the call is refused with \
+                          the number of entries it would remove. Use this instead of \
+                          `shell.run rm`."
+                .into(),
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string"}
+                    "path": {"type": "string"},
+                    "recursive": {
+                        "type": "boolean",
+                        "description": "Required to delete a directory that is not empty; a file or an empty directory never needs it.",
+                        "default": false
+                    }
                 },
                 "required": ["path"]
             }),
@@ -688,7 +728,15 @@ impl Tool for DeleteFile {
 
     fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         let raw = arg_str(args, "path")?;
+        let recursive = arg_flag(args, "recursive")?;
         let (path, _) = canonical_resource(&ctx.workspace_root, &raw)?;
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => {
+                return Ok(delete_directory(ctx, &path, &raw, recursive));
+            }
+            Ok(_) => {}
+            Err(e) => return Ok(refused(format!("cannot read `{}`: {e}", path.display()))),
+        }
         // Read bytes, not text: a binary file must still be deletable, and the checkpoint
         // already speaks bytes. The transcript shows a lossy rendering of whatever was there.
         let bytes = match std::fs::read(&path) {
@@ -716,6 +764,559 @@ impl Tool for DeleteFile {
                 content: format!("cannot delete `{}`: {e}", path.display()),
                 ok: false,
             }),
+        }
+    }
+}
+
+/// How many paths a directory holds at every depth, counting each subdirectory itself and never
+/// following a symlink: the number a refusal quotes is the number of entries the walk would take
+/// out, so it can be checked against `ls -R` before the flag is passed.
+fn count_entries(path: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| {
+            let child = entry.path();
+            match std::fs::symlink_metadata(&child) {
+                Ok(meta) if meta.is_dir() => 1 + count_entries(&child),
+                _ => 1,
+            }
+        })
+        .sum()
+}
+
+/// Remove a path and everything under it. The recursion reads each entry's own metadata, so a
+/// symlink is removed as a link and never walked: a link planted inside the workspace cannot turn
+/// a delete into a write somewhere else.
+fn remove_tree(path: &Path) -> std::io::Result<()> {
+    if !std::fs::symlink_metadata(path)?.is_dir() {
+        return std::fs::remove_file(path);
+    }
+    for entry in std::fs::read_dir(path)? {
+        remove_tree(&entry?.path())?;
+    }
+    std::fs::remove_dir(path)
+}
+
+/// Copy a path, creating directories as they are needed. A symlink is skipped rather than followed
+/// three ways at once: it would pull bytes from outside the workspace into it, a loop of links
+/// would never end, and a link is not what "copy this tree" asked for. The count of skipped links
+/// comes back so the result can say so instead of quietly losing them.
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<usize> {
+    let meta = std::fs::symlink_metadata(from)?;
+    if meta.file_type().is_symlink() {
+        return Ok(1);
+    }
+    if meta.is_dir() {
+        std::fs::create_dir_all(to)?;
+        let mut skipped = 0;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            skipped += copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        return Ok(skipped);
+    }
+    std::fs::copy(from, to)?;
+    Ok(0)
+}
+
+/// Delete a directory, after refusing an unasked-for recursive delete by naming its size.
+fn delete_directory(ctx: &ToolContext, path: &Path, raw: &str, recursive: bool) -> ToolOutput {
+    let entries = count_entries(path);
+    if entries > 0 && !recursive {
+        return refused(format!(
+            "`{raw}` is a directory holding {entries} entries; pass recursive=true to delete it and everything inside"
+        ));
+    }
+    match remove_tree(path) {
+        Ok(()) => {
+            checkpoint(ctx, path, "delete", None);
+            ToolOutput {
+                content: if entries == 0 {
+                    format!("deleted {raw} (an empty directory)")
+                } else {
+                    format!("deleted {raw} and its {entries} entries")
+                },
+                ok: true,
+            }
+        }
+        Err(e) => refused(format!("cannot delete `{}`: {e}", path.display())),
+    }
+}
+
+/// A path relative to the workspace root. Every path reaching here went through
+/// [`canonical_resource`], so the prefix always matches; rendering it relative keeps a listing
+/// from telling the model where on the disk the workspace lives.
+fn workspace_relative(workspace: &Path, path: &Path) -> String {
+    path.strip_prefix(workspace)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Where a move or copy lands: an existing directory keeps the source's own name, anything else is
+/// the destination itself.
+fn destination_for(from: &Path, to: &Path) -> std::path::PathBuf {
+    match from.file_name() {
+        Some(name) if to.is_dir() => to.join(name),
+        _ => to.to_path_buf(),
+    }
+}
+
+pub(crate) struct GlobFiles;
+
+impl Tool for GlobFiles {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "fs.glob".into(),
+            description: "Find paths by name. `pattern` is a gitignore-style glob relative to \
+                          `path`: `**` spans directories, a bare name matches at any depth, and a \
+                          leading `!` excludes. Respects `.gitignore`; skips `.git`, `target`, \
+                          `node_modules`; newest first. Use this instead of `shell.run find`, then \
+                          `fs.read` the hits."
+                .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {
+                        "type": "string",
+                        "description": "Glob to match, e.g. `**/*.rs` or `src/**/test_*.rs`."
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Directory to match under, relative to the root.",
+                        "default": "."
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "description": format!("Maximum paths (default {GLOB_DEFAULT_RESULTS}, hard cap {GLOB_HARD_RESULTS})."),
+                        "default": GLOB_DEFAULT_RESULTS
+                    },
+                    "sort": {
+                        "type": "string",
+                        "description": "`mtime` (newest first) or `path`.",
+                        "enum": ["mtime", "path"],
+                        "default": "mtime"
+                    }
+                },
+                "required": ["pattern"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let resource = args
+            .get("pattern")
+            .and_then(Value::as_str)
+            .or_else(|| args.get("path").and_then(Value::as_str))
+            .unwrap_or(".");
+        Ok(PermissionRequest::new(
+            ActionKind::Read,
+            "fs.glob",
+            resource,
+            SideEffect::None,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let pattern = arg_str(args, "pattern")?;
+        if pattern.trim().is_empty() {
+            return Ok(refused(
+                "`pattern` is empty: name what to find, e.g. `**/*.rs`".into(),
+            ));
+        }
+        let limit = arg_count(args, "max_results")?
+            .unwrap_or(GLOB_DEFAULT_RESULTS)
+            .clamp(1, GLOB_HARD_RESULTS);
+        let by_mtime = match args.get("sort").and_then(Value::as_str).unwrap_or("mtime") {
+            "mtime" => true,
+            "path" => false,
+            other => {
+                return Ok(refused(format!(
+                    "`{other}` is not a sort order: use `mtime` (newest first) or `path`"
+                )));
+            }
+        };
+        let raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
+        let (root, _) = canonical_resource(&ctx.workspace_root, raw)?;
+        if !root.is_dir() {
+            return Ok(refused(format!(
+                "cannot search `{}`: it is not a directory",
+                root.display()
+            )));
+        }
+        // The same matcher `search.text` filters its candidates with, so a glob that finds a file
+        // here finds the same one there. It is applied to each entry below rather than handed to
+        // the walker, because the walker yields every directory it descends into, matched or not.
+        let overrides = build_overrides(&root, &pattern)?;
+        // A pattern with no positive glob (`!docs/**`) filters nothing in: without one to match
+        // against, every path the pattern does not exclude is a hit.
+        let positive = !pattern.trim_start().starts_with('!');
+        let mut builder = WalkBuilder::new(&root);
+        builder
+            .max_depth(Some(MAX_DEPTH))
+            .follow_links(false)
+            .hidden(false)
+            .require_git(false);
+        builder.filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            !SKIP_DIRS.contains(&name.as_ref())
+        });
+        let workspace = ctx
+            .workspace_root
+            .canonicalize()
+            .unwrap_or_else(|_| ctx.workspace_root.clone());
+        let mut hits: Vec<(String, Option<SystemTime>)> = Vec::new();
+        let mut ceiling_hit = false;
+        for entry in builder.build().flatten() {
+            // The directory being searched is not a result of searching inside it.
+            if entry.depth() == 0 {
+                continue;
+            }
+            // A symlink is neither listed nor walked, so a link planted inside the workspace cannot
+            // put a path outside it into a listing the model then reads or deletes.
+            let Some(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() || (!file_type.is_file() && !file_type.is_dir()) {
+                continue;
+            }
+            let include = match overrides.matched(entry.path(), file_type.is_dir()) {
+                Match::Whitelist(_) => true,
+                Match::None => !positive,
+                Match::Ignore(_) => false,
+            };
+            if !include {
+                continue;
+            }
+            if hits.len() >= GLOB_WALK_CEILING {
+                ceiling_hit = true;
+                break;
+            }
+            let mut rel = workspace_relative(&workspace, entry.path());
+            if rel.is_empty() {
+                continue;
+            }
+            if file_type.is_dir() {
+                rel.push('/');
+            }
+            let mtime = entry.metadata().ok().and_then(|meta| meta.modified().ok());
+            hits.push((rel, mtime));
+        }
+        let total = hits.len();
+        if by_mtime {
+            // A path with no readable mtime sorts last rather than first: unknown age is not youth.
+            hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        } else {
+            hits.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        let shown = total.min(limit);
+        let mut lines: Vec<String> = hits.into_iter().take(shown).map(|(rel, _)| rel).collect();
+        if lines.is_empty() {
+            return Ok(ToolOutput {
+                content: format!("no paths match `{pattern}` under `{raw}`"),
+                ok: true,
+            });
+        }
+        if ceiling_hit {
+            lines.push(format!(
+                "… stopped after {GLOB_WALK_CEILING} matches; narrow the pattern"
+            ));
+        } else if total > shown {
+            lines.push(format!(
+                "… {shown} of {total} matches shown; raise max_results (hard cap \
+                 {GLOB_HARD_RESULTS}) or narrow the pattern"
+            ));
+        }
+        Ok(ToolOutput {
+            content: truncated(lines.join("\n")),
+            ok: true,
+        })
+    }
+}
+
+pub(crate) struct MoveEntry;
+
+impl Tool for MoveEntry {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "fs.move".into(),
+            description: "Move or rename a file or directory inside the workspace. Naming an \
+                          existing directory as `to` moves the source inside it under its own \
+                          name. An existing destination is refused rather than overwritten, and a \
+                          cross-filesystem move is refused with the copy-then-delete route. Use \
+                          this instead of `shell.run mv`."
+                .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Source file or directory."},
+                    "to": {
+                        "type": "string",
+                        "description": "Destination path, or an existing directory to move the source into."
+                    }
+                },
+                "required": ["path", "to"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let path = arg_str(args, "path")?;
+        Ok(PermissionRequest::new(
+            ActionKind::Write,
+            "fs.move",
+            path,
+            SideEffect::LocalMutation,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let raw = arg_str(args, "path")?;
+        let to_raw = arg_str(args, "to")?;
+        let (from, from_display) = canonical_resource(&ctx.workspace_root, &raw)?;
+        let (to, to_display) = canonical_resource(&ctx.workspace_root, &to_raw)?;
+        if !from.exists() {
+            return Ok(refused(format!(
+                "cannot move `{from_display}`: it does not exist"
+            )));
+        }
+        let destination = destination_for(&from, &to);
+        if destination.starts_with(&from) {
+            return Ok(refused(format!(
+                "refusing to move `{from_display}` into itself: `{to_display}` is inside it"
+            )));
+        }
+        let workspace = ctx
+            .workspace_root
+            .canonicalize()
+            .unwrap_or_else(|_| ctx.workspace_root.clone());
+        if destination.exists() {
+            return Ok(refused(format!(
+                "`{}` already exists; move needs a destination that does not, and will not \
+                 overwrite one",
+                workspace_relative(&workspace, &destination)
+            )));
+        }
+        if let Some(parent) = destination.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            return Ok(refused(format!(
+                "cannot create `{}`: {e}",
+                parent.display()
+            )));
+        }
+        match std::fs::rename(&from, &destination) {
+            Ok(()) => Ok(ToolOutput {
+                content: format!(
+                    "moved {raw} -> {}",
+                    workspace_relative(&workspace, &destination)
+                ),
+                ok: true,
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => Ok(refused(format!(
+                "cannot move `{from_display}` across filesystems: use fs.copy then fs.delete"
+            ))),
+            Err(e) => Ok(refused(format!("cannot move `{}`: {e}", from.display()))),
+        }
+    }
+}
+
+pub(crate) struct CopyEntry;
+
+impl Tool for CopyEntry {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "fs.copy".into(),
+            description: "Copy a file, or a directory with `recursive: true`, to another path \
+                          inside the workspace. Naming an existing directory as `to` copies into \
+                          it; an existing destination is refused rather than overwritten. \
+                          Symlinks are skipped, never followed. Use this instead of `shell.run cp`."
+                .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Source file or directory."},
+                    "to": {
+                        "type": "string",
+                        "description": "Destination path, or an existing directory to copy the source into."
+                    },
+                    "recursive": {
+                        "type": "boolean",
+                        "description": "Required to copy a directory that is not empty.",
+                        "default": false
+                    }
+                },
+                "required": ["path", "to"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let path = arg_str(args, "path")?;
+        Ok(PermissionRequest::new(
+            ActionKind::Write,
+            "fs.copy",
+            path,
+            SideEffect::LocalMutation,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let raw = arg_str(args, "path")?;
+        let to_raw = arg_str(args, "to")?;
+        let recursive = arg_flag(args, "recursive")?;
+        let (from, from_display) = canonical_resource(&ctx.workspace_root, &raw)?;
+        let (to, to_display) = canonical_resource(&ctx.workspace_root, &to_raw)?;
+        let meta = match std::fs::symlink_metadata(&from) {
+            Ok(meta) => meta,
+            Err(e) => {
+                return Ok(refused(format!("cannot read `{from_display}`: {e}")));
+            }
+        };
+        let destination = destination_for(&from, &to);
+        if destination.starts_with(&from) {
+            return Ok(refused(format!(
+                "refusing to copy `{from_display}` into itself: `{to_display}` is inside it"
+            )));
+        }
+        let workspace = ctx
+            .workspace_root
+            .canonicalize()
+            .unwrap_or_else(|_| ctx.workspace_root.clone());
+        if destination.exists() {
+            return Ok(refused(format!(
+                "`{}` already exists; copy needs a destination that does not, and will not \
+                 overwrite one",
+                workspace_relative(&workspace, &destination)
+            )));
+        }
+        if meta.is_dir() {
+            let entries = count_entries(&from);
+            if entries > 0 && !recursive {
+                return Ok(refused(format!(
+                    "`{raw}` is a directory holding {entries} entries; pass recursive=true to copy it and everything inside"
+                )));
+            }
+        }
+        if let Some(parent) = destination.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            return Ok(refused(format!(
+                "cannot create `{}`: {e}",
+                parent.display()
+            )));
+        }
+        match copy_tree(&from, &destination) {
+            Ok(skipped) => {
+                let mut content = format!(
+                    "copied {raw} -> {}",
+                    workspace_relative(&workspace, &destination)
+                );
+                if skipped > 0 {
+                    content.push_str(&format!(" ({skipped} symlinks skipped, not followed)"));
+                }
+                Ok(ToolOutput { content, ok: true })
+            }
+            Err(e) => Ok(refused(format!("cannot copy `{}`: {e}", from.display()))),
+        }
+    }
+}
+
+pub(crate) struct AppendFile;
+
+impl Tool for AppendFile {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "fs.append".into(),
+            description: format!(
+                "Append text to a file inside the workspace, creating the file and its parents \
+                 when they are absent. One call adds up to {MAX_WRITE_BYTES} bytes and the file \
+                 may grow past that across calls, which is how a long result is written in \
+                 chunks. `fs.write` replaces a whole file, so use this rather than `shell.run` \
+                 to add to one."
+            ),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"}
+                },
+                "required": ["path", "content"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let path = arg_str(args, "path")?;
+        Ok(PermissionRequest::new(
+            ActionKind::Write,
+            "fs.append",
+            path,
+            SideEffect::LocalMutation,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let raw = arg_str(args, "path")?;
+        let content = arg_str(args, "content")?;
+        if content.len() > MAX_WRITE_BYTES {
+            return Ok(refused(format!(
+                "content is {} bytes, over the {MAX_WRITE_BYTES} byte append limit; append it in \
+                 more than one call",
+                content.len()
+            )));
+        }
+        let (path, _) = canonical_resource(&ctx.workspace_root, &raw)?;
+        let existed = path.is_file();
+        // The checkpoint is what makes an append undoable, and it keeps at most one call's worth of
+        // bytes: a file already larger than that is appended to without being read into memory.
+        let before = match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() && meta.len() <= MAX_WRITE_BYTES as u64 => {
+                std::fs::read(&path).ok()
+            }
+            _ => None,
+        };
+        if let Some(parent) = path.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            return Ok(refused(format!(
+                "cannot create `{}`: {e}",
+                parent.display()
+            )));
+        }
+        let appended = content.len();
+        let written = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&path)
+            .and_then(|mut file| file.write_all(content.as_bytes()));
+        match written {
+            Ok(()) => {
+                checkpoint(
+                    ctx,
+                    &path,
+                    if existed { "modify" } else { "create" },
+                    before.as_deref(),
+                );
+                let total = std::fs::metadata(&path)
+                    .map(|meta| meta.len())
+                    .unwrap_or_default();
+                Ok(ToolOutput {
+                    content: format!("appended {appended} bytes to {raw} (now {total} bytes)"),
+                    ok: true,
+                })
+            }
+            Err(e) => Ok(refused(format!(
+                "cannot append to `{}`: {e}",
+                path.display()
+            ))),
         }
     }
 }
@@ -1109,6 +1710,460 @@ mod tests {
                 .preview(&call("fs.read", json!({"path": "f.txt"})), &ctx)
                 .is_none(),
             "reading has no effect to preview, and the default is no preview"
+        );
+    }
+
+    fn write(dir: &Path, rel: &str, body: &str) {
+        let path = dir.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, body).unwrap();
+    }
+
+    /// Stamp a file's modification time, so an mtime ordering is a fact and not a race between two
+    /// writes that happened in the same millisecond.
+    fn touched(path: &Path, seconds: u64) {
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+        file.set_times(std::fs::FileTimes::new().set_modified(time))
+            .unwrap();
+    }
+
+    #[test]
+    fn glob_finds_nested_files_and_skips_an_ignored_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), ".gitignore", "ignored/\n");
+        write(dir.path(), "src/main.rs", "fn main() {}\n");
+        write(dir.path(), "src/deep/util.rs", "fn util() {}\n");
+        write(dir.path(), "ignored/hidden.rs", "fn hidden() {}\n");
+        write(dir.path(), "notes.md", "# notes\n");
+        let ctx = workspace_ctx(dir.path());
+        let out = GlobFiles
+            .run(&json!({"pattern": "**/*.rs", "sort": "path"}), &ctx)
+            .unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert_eq!(
+            out.content, "src/deep/util.rs\nsrc/main.rs",
+            "a nested match is found and an ignored directory is not walked: {}",
+            out.content
+        );
+        assert!(
+            !out.content.contains(dir.path().to_str().unwrap()),
+            "every path is relative to the workspace root: {}",
+            out.content
+        );
+    }
+
+    #[test]
+    fn glob_returns_newest_first_by_default_and_by_name_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a.txt", "");
+        write(dir.path(), "b.txt", "");
+        touched(&dir.path().join("a.txt"), 1_000_000);
+        touched(&dir.path().join("b.txt"), 2_000_000);
+        let ctx = workspace_ctx(dir.path());
+        let newest = GlobFiles.run(&json!({"pattern": "*.txt"}), &ctx).unwrap();
+        assert_eq!(
+            newest.content, "b.txt\na.txt",
+            "the default order is mtime, newest first"
+        );
+        let by_path = GlobFiles
+            .run(&json!({"pattern": "*.txt", "sort": "path"}), &ctx)
+            .unwrap();
+        assert_eq!(by_path.content, "a.txt\nb.txt");
+    }
+
+    #[test]
+    fn glob_caps_results_and_names_the_total() {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..5 {
+            write(dir.path(), &format!("f{index}.txt"), "");
+        }
+        let ctx = workspace_ctx(dir.path());
+        let out = GlobFiles
+            .run(
+                &json!({"pattern": "*.txt", "max_results": 2, "sort": "path"}),
+                &ctx,
+            )
+            .unwrap();
+        assert!(out.ok, "{}", out.content);
+        let lines: Vec<&str> = out.content.lines().collect();
+        assert_eq!(lines.len(), 3, "two hits plus the footer: {}", out.content);
+        assert_eq!(lines[..2], ["f0.txt", "f1.txt"]);
+        assert!(
+            lines[2].contains("2 of 5"),
+            "a capped listing names the total it cut from: {}",
+            lines[2]
+        );
+        assert!(
+            lines[2].contains("hard cap 1000"),
+            "the footer names the ceiling it clamped to: {}",
+            lines[2]
+        );
+    }
+
+    #[test]
+    fn glob_lists_a_matching_directory_with_its_separator() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "src/main.rs", "");
+        let ctx = workspace_ctx(dir.path());
+        let out = GlobFiles.run(&json!({"pattern": "src"}), &ctx).unwrap();
+        assert_eq!(
+            out.content, "src/",
+            "a directory match is marked with a trailing slash"
+        );
+    }
+
+    #[test]
+    fn glob_says_so_when_nothing_matches_instead_of_failing() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a.txt", "");
+        let ctx = workspace_ctx(dir.path());
+        let out = GlobFiles.run(&json!({"pattern": "**/*.rs"}), &ctx).unwrap();
+        assert!(out.ok, "an empty listing is an answer, not an error");
+        assert!(out.content.contains("no paths match"), "{}", out.content);
+    }
+
+    #[test]
+    fn glob_rejects_a_pattern_that_is_not_a_glob() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a.txt", "");
+        let ctx = workspace_ctx(dir.path());
+        let err = GlobFiles
+            .run(&json!({"pattern": "src/[abc"}), &ctx)
+            .unwrap_err();
+        assert!(matches!(err, VikramError::ProviderRejected(_)), "{err}");
+    }
+
+    #[test]
+    fn glob_does_not_follow_a_symlink_out_of_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.rs"), "").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
+        let ctx = workspace_ctx(dir.path());
+        let out = GlobFiles.run(&json!({"pattern": "**/*.rs"}), &ctx).unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert!(
+            out.content.contains("no paths match"),
+            "a link is neither listed nor walked: {}",
+            out.content
+        );
+    }
+
+    #[test]
+    fn delete_refuses_a_non_empty_directory_without_recursive_and_names_the_count() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "gone/a.txt", "");
+        write(dir.path(), "gone/nested/b.txt", "");
+        let ctx = workspace_ctx(dir.path());
+        let out = DeleteFile.run(&json!({"path": "gone"}), &ctx).unwrap();
+        assert!(!out.ok, "{}", out.content);
+        assert!(
+            out.content.contains("3 entries"),
+            "the refusal names the number of entries it would remove: {}",
+            out.content
+        );
+        assert!(
+            out.content.contains("recursive=true"),
+            "the refusal names the flag that would allow it: {}",
+            out.content
+        );
+        assert!(
+            dir.path().join("gone/nested/b.txt").exists(),
+            "a refused delete removes nothing"
+        );
+    }
+
+    #[test]
+    fn delete_removes_a_non_empty_directory_with_recursive() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "gone/a.txt", "");
+        write(dir.path(), "gone/nested/b.txt", "");
+        let ctx = workspace_ctx(dir.path());
+        let out = DeleteFile
+            .run(&json!({"path": "gone", "recursive": true}), &ctx)
+            .unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert!(!dir.path().join("gone").exists());
+        assert!(
+            out.content.contains("3 entries"),
+            "the result says how much went: {}",
+            out.content
+        );
+    }
+
+    #[test]
+    fn delete_removes_an_empty_directory_without_recursive() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("empty")).unwrap();
+        let ctx = workspace_ctx(dir.path());
+        let out = DeleteFile.run(&json!({"path": "empty"}), &ctx).unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert!(!dir.path().join("empty").exists());
+    }
+
+    #[test]
+    fn delete_removes_a_symlink_as_a_link_and_never_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("keep.txt"), "keep\n").unwrap();
+        std::fs::create_dir(dir.path().join("tree")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("keep.txt"),
+            dir.path().join("tree/link.txt"),
+        )
+        .unwrap();
+        let ctx = workspace_ctx(dir.path());
+        let out = DeleteFile
+            .run(&json!({"path": "tree", "recursive": true}), &ctx)
+            .unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert!(!dir.path().join("tree").exists());
+        assert!(
+            outside.path().join("keep.txt").exists(),
+            "deleting a link must not delete what it points at"
+        );
+    }
+
+    #[test]
+    fn move_renames_a_file_and_reports_the_new_path() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a.txt", "body\n");
+        let ctx = workspace_ctx(dir.path());
+        let out = MoveEntry
+            .run(&json!({"path": "a.txt", "to": "sub/b.txt"}), &ctx)
+            .unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert_eq!(out.content, "moved a.txt -> sub/b.txt");
+        assert!(!dir.path().join("a.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("sub/b.txt")).unwrap(),
+            "body\n"
+        );
+    }
+
+    #[test]
+    fn move_into_an_existing_directory_keeps_the_source_name() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a.txt", "body\n");
+        std::fs::create_dir(dir.path().join("dst")).unwrap();
+        let ctx = workspace_ctx(dir.path());
+        let out = MoveEntry
+            .run(&json!({"path": "a.txt", "to": "dst"}), &ctx)
+            .unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert!(dir.path().join("dst/a.txt").is_file());
+    }
+
+    #[test]
+    fn move_renames_a_directory_with_everything_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "old/inner/x.txt", "x\n");
+        let ctx = workspace_ctx(dir.path());
+        let out = MoveEntry
+            .run(&json!({"path": "old", "to": "new"}), &ctx)
+            .unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert!(!dir.path().join("old").exists());
+        assert!(dir.path().join("new/inner/x.txt").is_file());
+    }
+
+    #[test]
+    fn move_refuses_a_destination_that_already_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a.txt", "a\n");
+        write(dir.path(), "b.txt", "b\n");
+        let ctx = workspace_ctx(dir.path());
+        let out = MoveEntry
+            .run(&json!({"path": "a.txt", "to": "b.txt"}), &ctx)
+            .unwrap();
+        assert!(!out.ok, "{}", out.content);
+        assert!(out.content.contains("already exists"), "{}", out.content);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+            "b\n",
+            "an existing destination is not overwritten"
+        );
+    }
+
+    #[test]
+    fn copy_copies_a_file_and_creates_its_parent_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a.txt", "body\n");
+        let ctx = workspace_ctx(dir.path());
+        let out = CopyEntry
+            .run(&json!({"path": "a.txt", "to": "backup/a.txt"}), &ctx)
+            .unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert_eq!(out.content, "copied a.txt -> backup/a.txt");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("backup/a.txt")).unwrap(),
+            "body\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "body\n",
+            "a copy leaves the source in place"
+        );
+    }
+
+    #[test]
+    fn copy_needs_recursive_for_a_directory_and_names_the_count() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "tree/a.txt", "");
+        write(dir.path(), "tree/nested/b.txt", "");
+        let ctx = workspace_ctx(dir.path());
+        let out = CopyEntry
+            .run(&json!({"path": "tree", "to": "copy"}), &ctx)
+            .unwrap();
+        assert!(!out.ok, "{}", out.content);
+        assert!(
+            out.content.contains("3 entries"),
+            "the refusal names the number of entries it would copy: {}",
+            out.content
+        );
+        assert!(out.content.contains("recursive=true"), "{}", out.content);
+        assert!(!dir.path().join("copy").exists());
+    }
+
+    #[test]
+    fn copy_with_recursive_copies_the_tree_and_leaves_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "tree/a.txt", "a\n");
+        write(dir.path(), "tree/nested/b.txt", "b\n");
+        let ctx = workspace_ctx(dir.path());
+        let out = CopyEntry
+            .run(
+                &json!({"path": "tree", "to": "copy", "recursive": true}),
+                &ctx,
+            )
+            .unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("copy/nested/b.txt")).unwrap(),
+            "b\n"
+        );
+        assert!(
+            dir.path().join("tree/a.txt").is_file(),
+            "a copy leaves the source in place"
+        );
+    }
+
+    #[test]
+    fn copy_skips_a_symlink_instead_of_following_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "secret\n").unwrap();
+        write(dir.path(), "tree/a.txt", "a\n");
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.txt"),
+            dir.path().join("tree/link.txt"),
+        )
+        .unwrap();
+        let ctx = workspace_ctx(dir.path());
+        let out = CopyEntry
+            .run(
+                &json!({"path": "tree", "to": "copy", "recursive": true}),
+                &ctx,
+            )
+            .unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert!(!dir.path().join("copy/link.txt").exists());
+        assert!(
+            out.content.contains("1 symlinks skipped"),
+            "the result says what it left out: {}",
+            out.content
+        );
+    }
+
+    #[test]
+    fn copy_refuses_to_copy_a_directory_into_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "tree/a.txt", "");
+        let ctx = workspace_ctx(dir.path());
+        let out = CopyEntry
+            .run(
+                &json!({"path": "tree", "to": "tree/inner", "recursive": true}),
+                &ctx,
+            )
+            .unwrap();
+        assert!(!out.ok, "{}", out.content);
+        assert!(out.content.contains("into itself"), "{}", out.content);
+    }
+
+    #[test]
+    fn append_creates_a_file_then_grows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = workspace_ctx(dir.path());
+        let first = AppendFile
+            .run(&json!({"path": "logs/run.log", "content": "one\n"}), &ctx)
+            .unwrap();
+        assert!(first.ok, "{}", first.content);
+        assert_eq!(
+            first.content,
+            "appended 4 bytes to logs/run.log (now 4 bytes)"
+        );
+        let second = AppendFile
+            .run(&json!({"path": "logs/run.log", "content": "two\n"}), &ctx)
+            .unwrap();
+        assert!(second.ok, "{}", second.content);
+        assert_eq!(
+            second.content,
+            "appended 4 bytes to logs/run.log (now 8 bytes)"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("logs/run.log")).unwrap(),
+            "one\ntwo\n",
+            "append adds to what was there instead of replacing it"
+        );
+    }
+
+    #[test]
+    fn append_refuses_a_chunk_over_the_write_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = workspace_ctx(dir.path());
+        let huge = "x".repeat(MAX_WRITE_BYTES + 1);
+        let out = AppendFile
+            .run(&json!({"path": "big.txt", "content": huge}), &ctx)
+            .unwrap();
+        assert!(!out.ok, "{}", out.content);
+        assert!(!dir.path().join("big.txt").exists());
+    }
+
+    #[test]
+    fn the_new_fs_tools_refuse_paths_outside_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a.txt", "");
+        let ctx = workspace_ctx(dir.path());
+        let denied = |out: Result<ToolOutput, VikramError>| {
+            matches!(out.unwrap_err(), VikramError::PolicyDenied { .. })
+        };
+        assert!(denied(
+            GlobFiles.run(&json!({"pattern": "**/*.rs", "path": "../"}), &ctx)
+        ));
+        assert!(denied(
+            MoveEntry.run(&json!({"path": "../a.txt", "to": "b.txt"}), &ctx)
+        ));
+        assert!(denied(
+            MoveEntry.run(&json!({"path": "a.txt", "to": "../b.txt"}), &ctx)
+        ));
+        assert!(denied(
+            CopyEntry.run(&json!({"path": "../a.txt", "to": "b.txt"}), &ctx)
+        ));
+        assert!(denied(
+            CopyEntry.run(&json!({"path": "a.txt", "to": "../b.txt"}), &ctx)
+        ));
+        assert!(denied(
+            AppendFile.run(&json!({"path": "../a.txt", "content": "x"}), &ctx)
+        ));
+        assert!(denied(
+            DeleteFile.run(&json!({"path": "../a.txt", "recursive": true}), &ctx)
+        ));
+        assert!(
+            dir.path().join("a.txt").exists(),
+            "a denied call touched nothing"
         );
     }
 }

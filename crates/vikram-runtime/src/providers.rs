@@ -234,9 +234,11 @@ mod tests {
 
     #[test]
     fn apply_writes_the_endpoint_fields_and_leaves_the_rest() {
-        let mut config = Config::default();
-        config.fallback_model = "keep-me".to_owned();
-        config.max_steps = 7;
+        let mut config = Config {
+            fallback_model: "keep-me".to_owned(),
+            max_steps: 7,
+            ..Config::default()
+        };
 
         provider_preset("groq").unwrap().apply(&mut config);
         assert_eq!(config.provider, "openai");

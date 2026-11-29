@@ -5,13 +5,45 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use vikram_contracts::{ImageSource, Message, PermissionMode, SessionId};
+use std::time::Instant;
+use vikram_contracts::{ImageSource, Message, PermissionMode, SessionId, TokenMeter};
 use vikram_runtime::Runtime;
 use vikram_runtime::RuntimeHandle;
 use vikram_runtime::config::Config;
-use vikram_runtime::types::{ApprovalPrompt, RuntimeEvent, TurnState};
+use vikram_runtime::types::{ApprovalPrompt, NoticeLevel, RuntimeEvent, TurnOutcome};
 
-pub async fn run(config: Config, message: String, fresh: bool) -> Result<(), String> {
+/// How a turn ended: the runtime's own [`TurnOutcome`], plus the one case it cannot report — a
+/// stream that ended before the turn published an outcome at all. A truncated answer, a refusal
+/// and an exhausted worker budget are kept distinct, because a script that cannot tell them from
+/// a finished answer will happily consume half a reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Reported(TurnOutcome),
+    Incomplete,
+}
+
+impl Outcome {
+    /// The spelling `--json` publishes and a script matches on. The runtime owns the vocabulary;
+    /// only `incomplete` is added here.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reported(outcome) => outcome.as_str(),
+            Self::Incomplete => "incomplete",
+        }
+    }
+
+    /// 0 success, 1 failure, 130 user-cancel — 128 + SIGINT, which is what the shell already
+    /// teaches every wrapper script to expect. Anything short of a whole answer is not success.
+    pub fn exit_code(self) -> u8 {
+        match self {
+            Self::Reported(TurnOutcome::Completed) => 0,
+            Self::Reported(TurnOutcome::Cancelled) => 130,
+            Self::Reported(_) | Self::Incomplete => 1,
+        }
+    }
+}
+
+pub async fn run(config: Config, message: String, fresh: bool) -> Result<Outcome, String> {
     run_with_images(config, message, fresh, Vec::new()).await
 }
 
@@ -21,22 +53,82 @@ pub async fn run_with_images(
     message: String,
     fresh: bool,
     images: Vec<PathBuf>,
-) -> Result<(), String> {
+) -> Result<Outcome, String> {
     // Read the attachments before the runtime is built: a path that cannot be read is the
     // operator's mistake, and it should cost no session and no turn.
     let sources = images
         .iter()
         .map(|path| load_image(path))
         .collect::<Result<Vec<_>, _>>()?;
-    run_prepared(config, message, fresh, sources, &mut String::new()).await
+    run_prepared(
+        config,
+        message,
+        fresh,
+        sources,
+        Sink::Plain,
+        &mut String::new(),
+    )
+    .await
 }
 
 /// One headless turn whose visible reply is returned instead of only printed. Voice needs the
 /// text to speak it; a caller with no voice behaves exactly like [`run`].
 pub async fn run_capture(config: Config, message: String, fresh: bool) -> Result<String, String> {
     let mut reply = String::new();
-    run_prepared(config, message, fresh, Vec::new(), &mut reply).await?;
-    Ok(reply)
+    let outcome = run_prepared(config, message, fresh, Vec::new(), Sink::Plain, &mut reply).await?;
+    if outcome.exit_code() == 1 {
+        Err("turn did not complete".into())
+    } else {
+        Ok(reply)
+    }
+}
+
+/// The same turn, one JSON object per line on stdout instead of prose.
+///
+/// Nothing here can fail silently: a run that could not even start still publishes an `error`
+/// line and returns [`Outcome::Failed`], so a consumer never has to tell "no output" from
+/// "not parsed".
+pub async fn run_json(
+    config: Config,
+    message: String,
+    fresh: bool,
+    images: Vec<PathBuf>,
+) -> Outcome {
+    let sources = match images
+        .iter()
+        .map(|path| load_image(path))
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(sources) => sources,
+        Err(err) => {
+            write_json(&mut std::io::stdout(), &json_error(None, &err, true));
+            return Outcome::Reported(TurnOutcome::Failed);
+        }
+    };
+    match run_prepared(
+        config,
+        message,
+        fresh,
+        sources,
+        Sink::Json,
+        &mut String::new(),
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            write_json(&mut std::io::stdout(), &json_error(None, &err, true));
+            Outcome::Reported(TurnOutcome::Failed)
+        }
+    }
+}
+
+/// Which rendering of the same turn a caller asked for. The turn loop is shared, so a new
+/// surface cannot quietly diverge from the one the terminal gets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sink {
+    Plain,
+    Json,
 }
 
 /// The headless turn both entry points run, so their behaviour cannot diverge.
@@ -45,14 +137,25 @@ async fn run_prepared(
     message: String,
     fresh: bool,
     sources: Vec<ImageSource>,
+    sink: Sink,
     capture: &mut String,
-) -> Result<(), String> {
+) -> Result<Outcome, String> {
+    let started = Instant::now();
     let runtime = Runtime::start(config)
         .await
         .map_err(|err| format!("could not start runtime: {err}"))?;
     let handle = runtime.handle();
     let session = open_session(&handle, &message, fresh)?;
     let mut events = handle.events();
+    // Read once, before the turn, and only when a surface needs it: the model does not change
+    // inside one turn, and a snapshot clones the transcript.
+    let model = (sink == Sink::Json)
+        .then(|| handle.snapshot().metrics.model.clone())
+        .flatten();
+    let mut surface: Box<dyn TurnSurface> = match sink {
+        Sink::Plain => Box::new(PlainSurface::stdio()),
+        Sink::Json => Box::new(JsonSurface::stdout(session.as_str(), model)),
+    };
 
     if sources.is_empty() {
         handle
@@ -63,14 +166,28 @@ async fn run_prepared(
             .submit_message(&session, Message::user_with_images(message, sources))
             .map_err(|err| err.to_string())?;
     }
-    let failed = stream_turn(&handle, &session, &mut events, capture).await?;
+    let outcome =
+        stream_turn_with(&handle, &session, &mut events, surface.as_mut(), capture).await?;
+
+    if sink == Sink::Json {
+        let usage = handle
+            .snapshot()
+            .sessions
+            .iter()
+            .find(|snapshot| snapshot.id == session)
+            .map(|snapshot| snapshot.tokens.clone());
+        let line = json_result(
+            session.as_str(),
+            outcome,
+            capture,
+            usage.as_ref(),
+            started.elapsed().as_millis() as u64,
+        );
+        write_json(&mut std::io::stdout(), &line);
+    }
 
     settle_learning(&handle).await;
-    if failed {
-        Err("turn did not complete".into())
-    } else {
-        Ok(())
-    }
+    Ok(outcome)
 }
 
 /// The most one attachment may weigh. The encoded image is carried in the message, so it is paid
@@ -150,6 +267,7 @@ pub async fn run_interactive(
     let title = first.as_deref().unwrap_or("Interactive");
     let mut session = open_session(&handle, title, fresh)?;
     let mut events = handle.events();
+    let mut surface = PlainSurface::stdio();
 
     eprintln!("[vikram] interactive session {session}; /help for commands, /exit to leave");
 
@@ -157,7 +275,14 @@ pub async fn run_interactive(
         handle
             .submit(&session, message)
             .map_err(|err| err.to_string())?;
-        stream_turn(&handle, &session, &mut events, &mut String::new()).await?;
+        stream_turn_with(
+            &handle,
+            &session,
+            &mut events,
+            &mut surface,
+            &mut String::new(),
+        )
+        .await?;
     }
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
@@ -213,7 +338,14 @@ pub async fn run_interactive(
                 handle
                     .submit(&session, line.to_owned())
                     .map_err(|err| err.to_string())?;
-                stream_turn(&handle, &session, &mut events, &mut String::new()).await?;
+                stream_turn_with(
+                    &handle,
+                    &session,
+                    &mut events,
+                    &mut surface,
+                    &mut String::new(),
+                )
+                .await?;
             }
         }
     }
@@ -244,18 +376,190 @@ fn open_session(handle: &RuntimeHandle, message: &str, fresh: bool) -> Result<Se
     }
 }
 
-/// Stream one turn to the terminal. Returns `true` when the turn failed.
-/// The visible reply is also collected into `capture`: voice needs the text to speak, and reading
-/// it back off the terminal would pay for a second, lossy parse of what was already in hand.
-async fn stream_turn(
+/// One surface's view of a turn. Every rendering the CLI has — prose on a terminal, NDJSON for a
+/// script, ACP notifications for an editor — is this trait, so the loop that watches the runtime
+/// exists once and cannot drift between them.
+pub trait TurnSurface {
+    /// The turn is starting, in the posture that will actually be used.
+    fn started(&mut self, session: &SessionId, mode: &str);
+    /// A pipe has no human at it; say what the headless posture means before the first event.
+    fn headless_notice(&mut self, text: &str);
+    fn delta(&mut self, text: &str);
+    fn tool_started(&mut self, call: &str, name: &str, summary: &str, resource: &str, cwd: &str);
+    fn tool_finished(&mut self, call: &str, name: &str, ok: bool, summary: &str, duration_ms: u64);
+    fn notice(&mut self, level: NoticeLevel, text: &str);
+    fn plan(&mut self, done: usize, total: usize, step: &str);
+    fn approval_refused(&mut self, prompt: &ApprovalPrompt);
+    fn error(&mut self, text: &str);
+    /// The turn is over; `printed` says whether any text was written.
+    fn finished(&mut self, printed: bool);
+}
+
+/// The terminal rendering. Byte-for-byte what `vikram chat` has always written: text on stdout,
+/// every diagnostic on stderr.
+struct PlainSurface {
+    out: Box<dyn Write>,
+    err: Box<dyn Write>,
+}
+
+impl PlainSurface {
+    fn stdio() -> Self {
+        Self {
+            out: Box::new(std::io::stdout()),
+            err: Box::new(std::io::stderr()),
+        }
+    }
+
+    #[cfg(test)]
+    fn new(out: Box<dyn Write>, err: Box<dyn Write>) -> Self {
+        Self { out, err }
+    }
+}
+
+impl TurnSurface for PlainSurface {
+    fn started(&mut self, _session: &SessionId, _mode: &str) {}
+
+    fn headless_notice(&mut self, text: &str) {
+        let _ = writeln!(self.err, "[vikram] {text}");
+    }
+
+    fn delta(&mut self, text: &str) {
+        let _ = write!(self.out, "{text}");
+        let _ = self.out.flush();
+    }
+
+    fn tool_started(
+        &mut self,
+        _call: &str,
+        name: &str,
+        summary: &str,
+        _resource: &str,
+        _cwd: &str,
+    ) {
+        let _ = writeln!(self.err, "\n[tool] {name} · {summary}");
+    }
+
+    fn tool_finished(
+        &mut self,
+        _call: &str,
+        name: &str,
+        ok: bool,
+        summary: &str,
+        _duration_ms: u64,
+    ) {
+        let _ = writeln!(
+            self.err,
+            "[tool {}] {name} · {summary}",
+            if ok { "ok" } else { "failed" }
+        );
+    }
+
+    fn notice(&mut self, _level: NoticeLevel, text: &str) {
+        let _ = writeln!(self.err, "[notice] {text}");
+    }
+
+    fn plan(&mut self, done: usize, total: usize, step: &str) {
+        let _ = writeln!(self.err, "plan: {done}/{total} {step}");
+    }
+
+    fn approval_refused(&mut self, prompt: &ApprovalPrompt) {
+        for line in refusal_lines(prompt) {
+            let _ = writeln!(self.err, "{line}");
+        }
+    }
+
+    fn error(&mut self, text: &str) {
+        let _ = writeln!(self.err, "\nvikram: {text}");
+    }
+
+    fn finished(&mut self, printed: bool) {
+        if printed {
+            let _ = writeln!(self.out);
+        }
+    }
+}
+
+/// The machine rendering: one JSON object per line on stdout, and nothing else on stdout. The
+/// vocabulary is fixed so a consumer can match on `type` alone.
+struct JsonSurface {
+    out: Box<dyn Write>,
+    session: String,
+    model: Option<String>,
+}
+
+impl JsonSurface {
+    fn stdout(session: &str, model: Option<String>) -> Self {
+        Self {
+            out: Box::new(std::io::stdout()),
+            session: session.to_owned(),
+            model,
+        }
+    }
+}
+
+impl TurnSurface for JsonSurface {
+    fn started(&mut self, session: &SessionId, mode: &str) {
+        self.session = session.as_str().to_owned();
+        let line = json_started(&self.session, mode, self.model.as_deref());
+        write_json(&mut self.out, &line);
+    }
+
+    fn headless_notice(&mut self, text: &str) {
+        let line = json_notice(&self.session, NoticeLevel::Info, text);
+        write_json(&mut self.out, &line);
+    }
+
+    fn delta(&mut self, text: &str) {
+        let line = json_delta(&self.session, text);
+        write_json(&mut self.out, &line);
+    }
+
+    fn tool_started(&mut self, call: &str, name: &str, summary: &str, resource: &str, cwd: &str) {
+        let line = json_tool_started(&self.session, call, name, summary, resource, cwd);
+        write_json(&mut self.out, &line);
+    }
+
+    fn tool_finished(&mut self, call: &str, name: &str, ok: bool, summary: &str, duration_ms: u64) {
+        let line = json_tool_finished(&self.session, call, name, ok, summary, duration_ms);
+        write_json(&mut self.out, &line);
+    }
+
+    fn notice(&mut self, level: NoticeLevel, text: &str) {
+        let line = json_notice(&self.session, level, text);
+        write_json(&mut self.out, &line);
+    }
+
+    fn plan(&mut self, done: usize, total: usize, step: &str) {
+        let line = json_plan(&self.session, done, total, step);
+        write_json(&mut self.out, &line);
+    }
+
+    fn approval_refused(&mut self, prompt: &ApprovalPrompt) {
+        let line = json_approval(&self.session, prompt);
+        write_json(&mut self.out, &line);
+    }
+
+    fn error(&mut self, text: &str) {
+        let line = json_error(Some(&self.session), text, false);
+        write_json(&mut self.out, &line);
+    }
+
+    fn finished(&mut self, _printed: bool) {}
+}
+
+/// Stream one turn into a surface. The visible reply is also collected into `capture`: voice needs
+/// the text to speak, and reading it back off the terminal would pay for a second, lossy parse of
+/// what was already in hand.
+async fn stream_turn_with(
     handle: &RuntimeHandle,
     session: &SessionId,
     events: &mut tokio::sync::broadcast::Receiver<RuntimeEvent>,
+    surface: &mut dyn TurnSurface,
     capture: &mut String,
-) -> Result<bool, String> {
-    let mut failed = false;
+) -> Result<Outcome, String> {
+    let mut saw_error = false;
     let mut printed = false;
-
+    let mut terminal = None;
     // A pipe has no human at it. `ask` in a headless run would block forever, and answering it by
     // approving everything would be the runtime granting permission to itself, so a headless run
     // takes the refusing posture unless the operator chose another one with `--mode`. Commands
@@ -266,83 +570,264 @@ async fn stream_turn(
         handle
             .set_mode(session, PermissionMode::Unattended)
             .map_err(|err| err.to_string())?;
-        eprintln!(
-            "[vikram] headless: running unattended; workspace commands run, prompts and network \
-             writes are refused"
+        surface.headless_notice(
+            "headless: running unattended; workspace commands run, prompts and network writes are \
+             refused",
         );
     }
+    // Announced after the posture is settled, so the mode a consumer reads is the one that ran.
+    surface.started(session, handle.mode().as_str());
 
     loop {
         match events.recv().await {
             Ok(RuntimeEvent::StreamDelta {
                 session: sid, text, ..
             }) if sid == *session => {
-                print!("{text}");
-                let _ = std::io::stdout().flush();
+                surface.delta(&text);
                 capture.push_str(&text);
                 printed = true;
             }
             Ok(RuntimeEvent::ToolStarted {
                 session: sid,
+                call,
                 name,
                 summary,
+                resource,
+                cwd,
                 ..
             }) if sid == *session => {
-                eprintln!("\n[tool] {name} · {summary}");
+                surface.tool_started(call.as_str(), &name, &summary, &resource, &cwd);
             }
             Ok(RuntimeEvent::ToolFinished {
                 session: sid,
+                call,
                 name,
                 ok,
                 summary,
+                duration_ms,
                 ..
             }) if sid == *session => {
-                eprintln!(
-                    "[tool {}] {name} · {summary}",
-                    if ok { "ok" } else { "failed" }
-                );
+                surface.tool_finished(call.as_str(), &name, ok, &summary, duration_ms);
             }
             Ok(RuntimeEvent::ApprovalRequested(prompt)) if prompt.session == *session => {
                 // Only reachable when the operator chose a prompting posture for a headless run.
                 // Nothing is reading this, so the honest answer is no, never a silent yes. What the
                 // call would have done is printed under the refusal: a log read afterwards should
                 // say more than the name of a tool that was never allowed to run.
-                for line in refusal_lines(&prompt) {
-                    eprintln!("{line}");
-                }
+                surface.approval_refused(&prompt);
                 let _ = handle.answer_approval(&prompt.approval, false, false);
             }
             Ok(RuntimeEvent::Error { text }) => {
-                eprintln!("\nvikram: {text}");
-                failed = true;
+                surface.error(&text);
+                saw_error = true;
             }
-            Ok(RuntimeEvent::Notice { text, .. }) => eprintln!("[notice] {text}"),
+            Ok(RuntimeEvent::Notice { level, text }) => surface.notice(level, &text),
             // The plan has no pane in a pipe, so it gets one line per write: what the agent says it
             // is doing, where a log read afterwards can follow the shape of the work.
             Ok(RuntimeEvent::PlanUpdated { session: sid, plan }) if sid == *session => {
                 if let Some(step) = plan.current() {
-                    eprintln!("plan: {}/{} {step}", plan.done(), plan.steps.len());
+                    surface.plan(plan.done(), plan.steps.len(), step);
                 }
             }
             Ok(RuntimeEvent::TurnFinished {
                 session: sid,
-                state,
+                outcome,
                 ..
             }) if sid == *session => {
-                if printed {
-                    println!();
-                }
-                if !matches!(state, TurnState::Idle) && !matches!(state, TurnState::Cancelled) {
-                    failed = true;
-                }
+                terminal = Some(outcome);
                 break;
             }
             Ok(RuntimeEvent::Shutdown) => break,
             Ok(_) => {}
-            Err(err) => return Err(format!("event stream: {err}")),
+            Err(err) => match recv_failure(&err) {
+                RecvFailure::Skipped(missed) => {
+                    // Said out loud, not swallowed: the footer of a log read afterwards should
+                    // explain a gap in the transcript rather than leave it looking like the model
+                    // went quiet.
+                    surface.notice(
+                        NoticeLevel::Warn,
+                        &format!("fell behind the event stream: {missed} event(s) skipped"),
+                    );
+                    continue;
+                }
+                RecvFailure::Closed => return Err(format!("event stream: {err}")),
+            },
         }
     }
-    Ok(failed)
+    surface.finished(printed);
+
+    // The runtime publishes the outcome with the terminal event; all this adds is the case where
+    // no terminal event ever arrived, and the one thing the outcome cannot know: an error the turn
+    // reported and then finished through. Either way the answer is not one to hand to a script as
+    // success.
+    Ok(match terminal {
+        Some(TurnOutcome::Completed) if saw_error => Outcome::Reported(TurnOutcome::Failed),
+        Some(outcome) => Outcome::Reported(outcome),
+        None if saw_error => Outcome::Reported(TurnOutcome::Failed),
+        None => Outcome::Incomplete,
+    })
+}
+
+/// What a failed receive means for the run. The bus is a bounded fan-out, so a reader that is
+/// slower than the turn — a pipe into a file, a host that stopped draining — is told it fell behind
+/// and keeps reading; the alternative, which this path used to take, is aborting a turn that is
+/// still running and discarding everything after the gap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecvFailure {
+    /// This reader missed events the runtime already published. Carry on from the next one.
+    Skipped(u64),
+    /// The channel is gone: nothing more will arrive, so waiting is a hang.
+    Closed,
+}
+
+fn recv_failure(err: &tokio::sync::broadcast::error::RecvError) -> RecvFailure {
+    match err {
+        tokio::sync::broadcast::error::RecvError::Lagged(missed) => RecvFailure::Skipped(*missed),
+        tokio::sync::broadcast::error::RecvError::Closed => RecvFailure::Closed,
+    }
+}
+
+/// One turn on a runtime the caller already started, for a surface that keeps its own session
+/// (the ACP host). The message is submitted here rather than by the caller: a turn that is watched
+/// but never submitted waits forever, and that is not a mistake the signature should allow.
+/// Nothing is captured: that surface streams instead of collecting.
+pub async fn drive_turn(
+    handle: &RuntimeHandle,
+    session: &SessionId,
+    message: String,
+    events: &mut tokio::sync::broadcast::Receiver<RuntimeEvent>,
+    surface: &mut dyn TurnSurface,
+) -> Result<Outcome, String> {
+    handle
+        .submit(session, message)
+        .map_err(|err| err.to_string())?;
+    let mut capture = String::new();
+    stream_turn_with(handle, session, events, surface, &mut capture).await
+}
+
+fn write_json(out: &mut dyn Write, value: &serde_json::Value) {
+    let _ = writeln!(out, "{value}");
+    let _ = out.flush();
+}
+
+/// `started` — the session a consumer correlates every later line to, and the posture in force.
+fn json_started(session: &str, mode: &str, model: Option<&str>) -> serde_json::Value {
+    serde_json::json!({
+        "type": "started",
+        "session": session,
+        "mode": mode,
+        "model": model,
+    })
+}
+
+fn json_delta(session: &str, text: &str) -> serde_json::Value {
+    serde_json::json!({"type": "delta", "session": session, "text": text})
+}
+
+fn json_tool_started(
+    session: &str,
+    call: &str,
+    name: &str,
+    summary: &str,
+    resource: &str,
+    cwd: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "type": "tool",
+        "session": session,
+        "phase": "started",
+        "call": call,
+        "name": name,
+        "summary": summary,
+        "resource": resource,
+        "cwd": cwd,
+    })
+}
+
+fn json_tool_finished(
+    session: &str,
+    call: &str,
+    name: &str,
+    ok: bool,
+    summary: &str,
+    duration_ms: u64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "type": "tool",
+        "session": session,
+        "phase": "finished",
+        "call": call,
+        "name": name,
+        "ok": ok,
+        "summary": summary,
+        "duration_ms": duration_ms,
+    })
+}
+
+fn json_notice(session: &str, level: NoticeLevel, text: &str) -> serde_json::Value {
+    let level = match level {
+        NoticeLevel::Info => "info",
+        NoticeLevel::Warn => "warn",
+        NoticeLevel::Error => "error",
+    };
+    serde_json::json!({"type": "notice", "session": session, "level": level, "text": text})
+}
+
+fn json_plan(session: &str, done: usize, total: usize, step: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "plan",
+        "session": session,
+        "done": done,
+        "total": total,
+        "step": step,
+    })
+}
+
+fn json_approval(session: &str, prompt: &ApprovalPrompt) -> serde_json::Value {
+    serde_json::json!({
+        "type": "approval",
+        "session": session,
+        "verb": prompt.verb,
+        "resource": prompt.resource,
+        "reason": prompt.reason,
+        "decision": "denied",
+    })
+}
+
+fn json_error(session: Option<&str>, message: &str, fatal: bool) -> serde_json::Value {
+    serde_json::json!({
+        "type": "error",
+        "session": session,
+        "message": message,
+        "fatal": fatal,
+    })
+}
+
+/// `result` — the terminal line. `text` is the whole visible reply, so a consumer that only wants
+/// the answer can ignore every `delta` and read this one.
+fn json_result(
+    session: &str,
+    outcome: Outcome,
+    text: &str,
+    usage: Option<&TokenMeter>,
+    elapsed_ms: u64,
+) -> serde_json::Value {
+    let usage = usage.map(|meter| {
+        serde_json::json!({
+            "input_tokens": meter.reported_in.unwrap_or(meter.estimated_in),
+            "output_tokens": meter.reported_out.unwrap_or(meter.estimated_out),
+            "reported": meter.reported_in.is_some() || meter.reported_out.is_some(),
+            "calls": meter.calls,
+        })
+    });
+    serde_json::json!({
+        "type": "result",
+        "session": session,
+        "outcome": outcome.as_str(),
+        "text": text,
+        "usage": usage,
+        "elapsed_ms": elapsed_ms,
+    })
 }
 
 /// The turn is over, but the learning it started may still be running: it spent the tokens the
@@ -424,10 +909,13 @@ fn refusal_lines(prompt: &ApprovalPrompt) -> Vec<String> {
 mod tests {
     use super::session_title;
     use super::{
-        MAX_IMAGE_BYTES, Slash, base64, load_image, media_type, parse_slash, refusal_lines,
+        MAX_IMAGE_BYTES, Outcome, PlainSurface, RecvFailure, Slash, TurnSurface, base64,
+        json_approval, json_delta, json_error, json_notice, json_plan, json_result, json_started,
+        json_tool_finished, json_tool_started, load_image, media_type, parse_slash, recv_failure,
+        refusal_lines,
     };
-    use vikram_contracts::{ApprovalId, ImageSource, SessionId};
-    use vikram_runtime::types::{ApprovalPreview, ApprovalPrompt};
+    use vikram_contracts::{ApprovalId, ImageSource, SessionId, TokenMeter};
+    use vikram_runtime::types::{ApprovalPreview, ApprovalPrompt, NoticeLevel, TurnOutcome};
 
     fn approval(preview: Option<ApprovalPreview>) -> ApprovalPrompt {
         ApprovalPrompt {
@@ -578,5 +1066,240 @@ mod tests {
     #[test]
     fn an_unusable_request_still_gets_a_session_name() {
         assert_eq!(session_title("   \n  "), "Session");
+    }
+
+    /// Backpressure is not failure. A pipe that falls behind the 4096-slot bus has missed events
+    /// the runtime already published — the turn is still running, and ending the run here threw
+    /// away an answer that was still being written. Only a closed channel means nothing more can
+    /// arrive.
+    #[test]
+    fn a_lagged_event_stream_does_not_end_a_headless_run() {
+        let lagged = tokio::sync::broadcast::error::RecvError::Lagged(9);
+        assert_eq!(
+            recv_failure(&lagged),
+            RecvFailure::Skipped(9),
+            "skipped events are a reader's problem, not the turn's"
+        );
+        assert_eq!(
+            recv_failure(&tokio::sync::broadcast::error::RecvError::Closed),
+            RecvFailure::Closed,
+            "a closed bus is the one error the run cannot wait out"
+        );
+    }
+
+    /// A writer both ends can look at, so a surface's bytes can be asserted without a terminal.
+    #[derive(Clone, Default)]
+    struct SharedBuf(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+
+    impl SharedBuf {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.borrow().clone()).expect("the surface wrote UTF-8")
+        }
+    }
+
+    impl std::io::Write for SharedBuf {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn plain() -> (PlainSurface, SharedBuf, SharedBuf) {
+        let out = SharedBuf::default();
+        let err = SharedBuf::default();
+        (
+            PlainSurface::new(Box::new(out.clone()), Box::new(err.clone())),
+            out,
+            err,
+        )
+    }
+
+    #[test]
+    fn the_plain_surface_writes_exactly_what_chat_always_wrote() {
+        let (mut surface, out, err) = plain();
+        let session = SessionId::new("ses-1");
+        surface.headless_notice("headless: running unattended");
+        surface.started(&session, "unattended");
+        surface.delta("hello");
+        surface.delta(" world");
+        surface.tool_started("call-1", "fs.read", "read a.rs", "a.rs", "/w");
+        surface.tool_finished("call-1", "fs.read", true, "read a.rs", 3);
+        surface.notice(NoticeLevel::Warn, "careful");
+        surface.plan(1, 2, "second step");
+        surface.error("boom");
+        surface.finished(true);
+
+        assert_eq!(out.text(), "hello world\n");
+        assert_eq!(
+            err.text(),
+            "[vikram] headless: running unattended\n\
+             \n[tool] fs.read · read a.rs\n\
+             [tool ok] fs.read · read a.rs\n\
+             [notice] careful\n\
+             plan: 1/2 second step\n\
+             \nvikram: boom\n"
+        );
+    }
+
+    #[test]
+    fn the_plain_surface_adds_no_trailing_newline_when_nothing_was_said() {
+        let (mut surface, out, _err) = plain();
+        surface.finished(false);
+        assert_eq!(out.text(), "");
+    }
+
+    #[test]
+    fn an_outcome_carries_the_exit_code_a_script_matches_on() {
+        let outcome = |outcome| Outcome::Reported(outcome);
+        assert_eq!(outcome(TurnOutcome::Completed).as_str(), "completed");
+        assert_eq!(outcome(TurnOutcome::Cancelled).as_str(), "cancelled");
+        assert_eq!(outcome(TurnOutcome::Truncated).as_str(), "truncated");
+        assert_eq!(outcome(TurnOutcome::Refused).as_str(), "refused");
+        assert_eq!(
+            outcome(TurnOutcome::BudgetExhausted).as_str(),
+            "budget_exhausted"
+        );
+        assert_eq!(
+            outcome(TurnOutcome::PromptTimeout).as_str(),
+            "prompt_timeout"
+        );
+        assert_eq!(outcome(TurnOutcome::Failed).as_str(), "failed");
+        assert_eq!(Outcome::Incomplete.as_str(), "incomplete");
+
+        assert_eq!(outcome(TurnOutcome::Completed).exit_code(), 0);
+        assert_eq!(
+            outcome(TurnOutcome::Cancelled).exit_code(),
+            130,
+            "128 + SIGINT, the shell's own convention for an interrupted run"
+        );
+        for not_whole in [
+            TurnOutcome::Truncated,
+            TurnOutcome::Refused,
+            TurnOutcome::BudgetExhausted,
+            TurnOutcome::PromptTimeout,
+            TurnOutcome::Failed,
+        ] {
+            assert_eq!(
+                outcome(not_whole).exit_code(),
+                1,
+                "{not_whole:?} is not a success"
+            );
+        }
+        assert_eq!(
+            Outcome::Incomplete.exit_code(),
+            1,
+            "a truncated stream is not success"
+        );
+    }
+
+    #[test]
+    fn every_json_line_is_one_object_with_a_stable_type_and_the_session() {
+        let session = SessionId::new("ses-9");
+        let prompt = approval(None);
+        let lines = vec![
+            json_started(session.as_str(), "unattended", Some("gpt-5")),
+            json_delta(session.as_str(), "a\nb"),
+            json_tool_started(session.as_str(), "call-1", "fs.read", "read", "a.rs", "/w"),
+            json_tool_finished(session.as_str(), "call-1", "fs.read", true, "read", 4),
+            json_notice(session.as_str(), NoticeLevel::Warn, "careful"),
+            json_plan(session.as_str(), 1, 2, "step"),
+            json_approval(session.as_str(), &prompt),
+            json_error(Some(session.as_str()), "boom", false),
+            json_result(
+                session.as_str(),
+                Outcome::Reported(TurnOutcome::Completed),
+                "done",
+                None,
+                12,
+            ),
+        ];
+        let expected = [
+            "started", "delta", "tool", "tool", "notice", "plan", "approval", "error", "result",
+        ];
+        assert_eq!(lines.len(), expected.len());
+
+        for (line, kind) in lines.iter().zip(expected) {
+            let text = serde_json::to_string(line).expect("a line serializes");
+            assert!(
+                !text.contains('\n'),
+                "one object per line, so an embedded newline is a protocol break: {text}"
+            );
+            let parsed: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+            assert_eq!(parsed["type"], kind);
+            assert_eq!(parsed["session"], "ses-9");
+        }
+
+        assert_eq!(
+            lines[1]["text"], "a\nb",
+            "the delta carries the text unescaped"
+        );
+        assert_eq!(lines[2]["phase"], "started");
+        assert_eq!(lines[3]["phase"], "finished");
+        assert_eq!(lines[6]["decision"], "denied");
+        assert_eq!(lines[8]["outcome"], "completed");
+        assert_eq!(lines[8]["text"], "done");
+    }
+
+    #[test]
+    fn a_json_line_before_a_session_exists_says_so_instead_of_omitting_it() {
+        let line = json_error(None, "could not start runtime: no model", true);
+        assert_eq!(line["session"], serde_json::Value::Null);
+        assert_eq!(line["fatal"], true);
+    }
+
+    #[test]
+    fn the_result_line_reports_reported_usage_when_the_provider_gave_it() {
+        let meter = TokenMeter {
+            estimated_in: 100,
+            estimated_out: 20,
+            reported_in: Some(90),
+            reported_out: Some(18),
+            calls: 2,
+        };
+        let line = json_result(
+            "ses-1",
+            Outcome::Reported(TurnOutcome::Completed),
+            "hi",
+            Some(&meter),
+            5,
+        );
+        assert_eq!(line["usage"]["input_tokens"], 90);
+        assert_eq!(line["usage"]["output_tokens"], 18);
+        assert_eq!(line["usage"]["reported"], true);
+        assert_eq!(line["usage"]["calls"], 2);
+        assert_eq!(line["elapsed_ms"], 5);
+    }
+
+    #[test]
+    fn the_result_line_labels_an_estimate_as_an_estimate() {
+        let meter = TokenMeter {
+            estimated_in: 100,
+            estimated_out: 20,
+            reported_in: None,
+            reported_out: None,
+            calls: 1,
+        };
+        let line = json_result(
+            "ses-1",
+            Outcome::Reported(TurnOutcome::Failed),
+            "",
+            Some(&meter),
+            5,
+        );
+        assert_eq!(line["usage"]["input_tokens"], 100);
+        assert_eq!(line["usage"]["output_tokens"], 20);
+        assert_eq!(line["usage"]["reported"], false);
+        assert_eq!(line["outcome"], "failed");
+    }
+
+    #[test]
+    fn the_result_line_omits_usage_it_does_not_have_rather_than_inventing_zeros() {
+        let line = json_result("ses-1", Outcome::Incomplete, "", None, 0);
+        assert_eq!(line["usage"], serde_json::Value::Null);
+        assert_eq!(line["outcome"], "incomplete");
     }
 }

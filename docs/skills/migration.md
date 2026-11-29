@@ -1,47 +1,75 @@
-# Migration — from the naive skills.rs to vikram-skills
+# Migration — from the old `skills.rs` scanner to `vikram-skills`
 
-## What changed
+> Verified against `101895d` on 2026-11-27.
 
-The old `crates/vikram-runtime/src/skills.rs` was a 230-line read-only directory scanner:
+What changed for callers, and what still compiles unchanged.
 
-- `Skill { name, description, instructions, path, loaded }` with `description` from the first line of `SKILL.md`.
-- `SkillRegistry::scan(&Path)` — read-only, no validation, no trust, no activation.
-- Skills were registered as tools (`skill.list`, `skill.load`) but never injected into the prompt.
+## What the old scanner was
 
-The new `vikram-skills` crate replaces this with a full platform: discovery, validation, trust, activation,
-install, bundle, history, and a native Skill tool.
+`crates/vikram-runtime/src/skills.rs` used to be a ~230-line read-only directory scan:
+`Skill { name, description, instructions, path, loaded }`, description taken from the first
+line of the file, full body read eagerly, `SkillRegistry::scan(&Path)` and a `merge` that
+dropped duplicates. That code is gone; the module is now an adapter over `Catalog` +
+`Loader`.
 
-## Backward compatibility
+## What the adapter looks like now
 
-`vikram-runtime/src/skills.rs` is now a thin adapter. The public types are unchanged:
+`Skill` gained two fields:
 
-- `Skill { name, description, instructions, path, loaded }` — same fields.
-- `SkillRegistry::scan`, `scan_dir`, `default_dir`, `skills_dir`, `default_skills_dir`, `from_default_dir`,
-  `for_workspace`, `merge`, `count`, `get`, `get_skill`, `load_skill`, `list`, `skills`, `find`, `load`,
-  `search`, `read_resource` — all retained.
+```rust
+pub struct Skill {
+    pub name: String,
+    pub description: String,
+    pub instructions: String,   // empty unless loaded on demand
+    pub path: PathBuf,
+    pub loaded: bool,           // frontmatter validated
+    pub enabled: bool,          // not in disabled.json
+    pub scope: String,          // Debug of Scope, lowercased
+}
+```
 
-Callers that used `SkillRegistry::scan(&Path)` continue to work. The registry now wraps `Catalog` + `Loader`
-internally.
+`SkillRegistry` methods that exist:
 
-## What callers must update
+| Method | Notes |
+| - | - |
+| `scan(&Path)` | one root, `Scope::User`, `Compat::Native` |
+| `default_dir()`, `skills_dir()`, `default_skills_dir()` | `$VIKRAM_HOME/skills` |
+| `from_default_dir()` | scan of the default dir |
+| `for_workspace(&Path)` | user roots + project roots; **no builtins** |
+| `for_workspace_and_persona(&Path, &Path, Option<(&str, PersonaKind)>)` | adds one persona root |
+| `list()`, `skills()` | metadata only |
+| `count()` | resolved name count |
+| `get`, `find`, `load`, `get_skill`, `load_skill` | all identical: resolve and load the body |
+| `catalog_listing()` | budgeted `- name: description [scope]` |
+| `search(&str)` | metadata-only |
+| `read_resource(name, rel)` | `Result<String, String>` |
 
-1. **Skill text always enters as `Trust::External`.** The old code did not set trust. Any code that reads skill
-   instructions must wrap them in `Trust::External`.
+**Removed:** `scan_dir`, `merge`. Anything calling either must switch to
+`for_workspace` (which does the merge by precedence, not by first-wins drop) or to
+`DiscoveryOptions` directly with multiple roots.
 
-2. **Skill tools resolve `$VIKRAM_HOME` via `config::vikram_home()`.** The `ToolContext` has one field; skill
-   tools use `SkillRegistry::for_workspace(&ctx.workspace_root)`.
+## What callers must know
 
-3. **Catalogue injection is per-turn.** `turn.rs` builds a fresh `SkillRegistry` per turn and injects metadata
-   only (budgeted). Bodies are loaded on demand via `skill.load`.
-
-4. **No install/edit/delete tools.** `MandatoryFloor` blocks writes outside the workspace root. Management is
-   host-side: CLI commands or runtime methods.
+1. **Skill text is `Trust::External`.** The catalogue message and `skill.load` output are
+   both external. Code that reads instructions and re-injects them must keep that.
+2. **`skill.list` is metadata only.** `instructions` is empty; a caller that assumed the
+   body was there must call `load(name)`.
+3. **Precedence is by scope, not scan order.** A user skill now beats a project skill of the
+   same name; the old `merge` was first-wins, which happened to give user priority too, but
+   for a different reason and only for the roots it knew.
+4. **Builtins are not in the runtime registry.** `for_workspace` sets
+   `include_builtin: false` through `roots_only()`. The CLI includes them.
+5. **There are no install/edit/delete tools.** The mandatory floor denies writes outside the
+   workspace, so management is CLI-side.
+6. **`ToolContext` carries only `workspace_root`.** Skill tools rebuild the registry per
+   call; home resolution goes through `vikram_skills::paths::home()`.
 
 ## Migration checklist
 
-- [ ] Replace `SkillRegistry::scan` calls with `SkillRegistry::for_workspace` where possible.
-- [ ] Wrap all skill instruction text in `Trust::External`.
-- [ ] Update tool registrations: `skill.list`/`skill.load` still work; add `skill.search`/`skill.read`.
-- [ ] Remove any code that auto-executes skill scripts.
-- [ ] Update tests to use `DiscoveryOptions::with_state_dir` for isolation.
-- [ ] Run `cargo test -p vikram-runtime` to verify.
+- [ ] Replace `scan_dir` with `scan`.
+- [ ] Replace `merge(other)` with two `with_root` entries and one `Catalog::discover`.
+- [ ] Stop reading `Skill.instructions` from `list()`; call `load(name)`.
+- [ ] Keep `Trust::External` on anything derived from a skill body.
+- [ ] Do not expect builtins from `for_workspace`; load them by name only if you also scan
+      `<builtin>` (you cannot — there is no such directory).
+- [ ] Isolate tests with `DiscoveryOptions::with_state_dir` / `Manager::at`.

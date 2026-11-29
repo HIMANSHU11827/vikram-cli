@@ -1,5 +1,8 @@
 # Modular Platform Roadmap
 
+> **Partial** — the extension machinery is real (10 stage points, 14 hook points, a working wasmi WASM tier, process plugins, a registry with no signature verification, transforms with rollback), but the platform is not yet *modular* in the promised sense: nine of the twelve `components` keys are parsed and ignored, and subsystem replacement stops at a config-selectable memory provider.
+> Verified against `101895d` on 2026-11-27.
+
 Goal: evolve Vikram into a complete, open, deeply modular, core-modifiable
 AI-agent platform — defaults provided, never mandatory; plugins modify
 defaults in place; complete subsystem replacement is optional.
@@ -52,14 +55,22 @@ defaults in place; complete subsystem replacement is optional.
   (`crates/vikram-acp/src/lib.rs`). Programs requiring a controlling
   terminal still get `-32601`.
 - **Replacement seams (partial)**: `Provider` trait (provider.rs),
-  `MemoryProvider` trait + `BuiltInMemoryProvider` (memory_provider.rs),
-  `Tool` trait (tools/core.rs), `GatewayPlatform`/`PlatformAdapter` traits.
-  `memory_recall` is a real pipeline stage; memory consolidation runs as
-  the `memory.consolidate` tool (observations + memory-table dedup/
-  contradiction supersession, `tools/memory.rs`, `MemoryStore::consolidate`).
+  `MemoryProvider` trait + `BuiltInMemoryProvider` (memory_provider.rs —
+  `config.memory_provider` selects it at boot), `Tool` trait (tools/core.rs),
+  `GatewayPlatform`/`PlatformAdapter` traits. `memory_recall` is a real pipeline stage; memory
+  consolidation runs as the `memory.consolidate` tool (observations + memory-table dedup/
+  contradiction supersession, `tools/memory.rs`, `MemoryStore::consolidate`). The context engine
+  and orchestrator have no selection key.
 - **Module catalog**: `vikram modules` — bundled hook-module catalog with
   install/confirm; `vikram module init|validate|pack` scaffolds plugin,
   skill-pack and agent-pack directories (see `module-sdk.md`).
+
+**Where the manifest promises more than the runtime delivers.** `plugin.json` accepts twelve
+`components` keys, but only three are read anywhere in the runtime: `hooks` (`hooks.rs`),
+`stages` (`plugins/manifest.rs` `declared_stages`) and `wasm` (`plugins/wasm.rs`). `tools`,
+`skills`, `agents`, `commands`, `mcp`, `providers`, `channels`, `services` and `ui` parse and are
+then inert — a plugin declaring `components.providers` changes nothing. Declared `tools` work, but
+through the top-level `tools` field registered by `tools/core.rs`, not through `components.tools`.
 - **Distributions**: `vikram dist export|import` packages a customized
   installation; `vikram presets suggest` is a read-only scan of
   evolution.db experiences/proposals for preset signals.
@@ -108,9 +119,12 @@ defaults in place; complete subsystem replacement is optional.
 9. **Distributions** — export/import exists; no signed/verified bundles.
 10. **Agent packs/workflows/skill packs** — agent-pack and skill-pack kinds
     exist (`module-sdk.md`); no packaged workflow definitions.
-11. **Gateway non-text producers** — poll/card/draft verbs are deliverable
-    but nothing produces them yet (no real trigger); media is produced only
-    from screenshot artifacts.
+11. **Gateway non-text producers** — media, drafts, reactions, polls and cards are all produced
+    today. The gateway CLI parses `MEDIA:`/`IMAGE:`, `DRAFT:`, `REACT:` and `POLL:{…}`/`CARD:{…}`
+    marker lines out of **allow-listed** tool results (`gateway.rs` `poll_marker_tool` /
+    `card_marker_tool` / draft and reaction parsers, each with a byte cap) and delivers them as
+    ledgered verbs. What is missing is a *user-facing* trigger: nothing but a marker-emitting tool
+    can raise one, by design, because an arbitrary tool result must not be able to.
 
 ## Phases
 

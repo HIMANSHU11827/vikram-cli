@@ -1,39 +1,59 @@
 # Context Compaction
 
+> Verified against `101895d` on 2026-11-27. Claims below were checked against the code; anything unverified was removed.
+
 Compaction keeps a long conversation inside the model window without losing the thread. It is a
 *projection over the journal*, not a destructive edit: the append-only journal always holds every
 message, and the working transcript is a folded view. Code:
-[`compaction.rs`](file:///home/himanshu/Desktop/VIKRAM-CLI/crates/vikram-runtime/src/compaction.rs).
+[`compaction.rs`](../crates/vikram-runtime/src/compaction.rs).
 
 ## When it fires
 
 `should_compact` folds when the transcript exceeds the trigger, computed from the
-[`ContextBudget`](file:///home/himanshu/Desktop/VIKRAM-CLI/crates/vikram-runtime/src/context_engine.rs)
-usable window. The trigger is `context.trigger_percent` of usable input, unless
-`context.auto_compact_limit` is set (a fixed-cost ceiling that wins over the percentage). A few
-guards:
+[`ContextBudget`](CONTEXT_MANAGEMENT.md) usable window. The trigger is
+`context.trigger_percent` (default 72) of usable input, unless `context.auto_compact_limit` is set
+(a fixed-cost ceiling clamped to the usable window, which wins over the percentage). Guards:
 
-- A transcript shorter than `keep_recent + min_fold` is left alone — folding would not shrink it.
-- **Zero usable budget is a trigger, not silence.** When a prompt and tool set already fill the
-  window the transcript has no room at all; folding is the only move that can still shrink the
-  request, so it runs rather than staying quiet.
+- A transcript shorter than `keep_recent + min_fold` (12 + 6 by default) is left alone — folding
+  would not shrink it.
+- **Zero usable budget is not a trigger.** When the prompt and tool set alone fill the window,
+  nothing — folded or not — fits, so `should_compact` returns false rather than thrashing the
+  journal.
 
 `auto_compact` gates the automatic path; a manual `/compact` always works.
 
 ## Folding safely
 
-`compact(messages, policy, estimator)` folds the older span into one summary message and keeps the
-`keep_recent` tail verbatim. The fold boundary is chosen by `drop_oldest_consistent` so it never
-separates a `Block::ToolCall` from its `Block::ToolResult`; `pairing_is_consistent` asserts the
-result stays coherent. The summary carries `COMPACTION_SUMMARY_KEY`, `COMPACTION_THROUGH_KEY`
-(highest folded seq) and `COMPACTION_FOLDED_KEY`, and is recognized by `is_compaction_summary`.
+`compact(messages, policy, estimator, through_seq)` folds the older span into one summary message
+and keeps the `keep_recent` tail verbatim. The fold boundary is chosen by `safe_split` /
+`drop_oldest_consistent` so it never separates a `Block::ToolCall` from its `Block::ToolResult`;
+`pairing_is_consistent` asserts the result stays coherent. The summary carries
+`COMPACTION_SUMMARY_KEY`, `COMPACTION_THROUGH_KEY` (highest folded seq) and
+`COMPACTION_FOLDED_KEY`, and is recognized by `is_compaction_summary` (host trust plus the exact
+fold header — a message that merely quotes the header is content, not a marker).
 
-The digest is structured, not a truncated blob: it buckets the folded span into Live objective,
-Decisions, Work completed, Relevant files, Errors and blocked, Next steps, plus a tool-call tally.
-When it must shrink, `trim_least_important` drops the lowest-priority buckets first — so a decision
-or an open blocker survives longer than incidental file lists. Nothing that would silently discard
-a user instruction, a code change, or the task state: those buckets are kept and the originals stay
-durable in the journal.
+**A repeat fold merges the previous checkpoint.** If the front of the transcript is already a
+summary, `previous_checkpoint` extracts its body (dropping the old fold header and any degradation
+note) and the summarizer is instructed with `SUMMARY_MERGE_INSTRUCTION` to update and extend it:
+still-true entries are kept, resolved ones marked done, and the newer instruction wins where the
+newly folded span corrects an older plan. A fresh summary would silently discard everything the
+previous fold established.
+
+The digest is structured, not a truncated blob: it buckets the folded span into Latest
+instructions, Decisions, Work completed, Relevant files, Errors and blocked, Next steps, plus a
+tool-call tally. When it must shrink, `trim_least_important` drops the lowest-priority buckets
+first — so a decision or an open blocker survives longer than incidental file lists. If the model
+summarizer is unavailable, the deterministic keyword fold renders with a `SUMMARY DEGRADED` note.
+
+A fold is only accepted if it makes real progress: `make_progress` requires the result to be at
+most `before − 15%` (a fold that frees less than 15% is refused, and a model summary that frees too
+little is replaced by the deterministic fold).
+
+## Summary size
+
+`summary_ceiling` is one eighth of the usable window, clamped to `800..=12_000` tokens. The
+clamp keeps a summary from being trivial on a million-token model and from dominating a small
+local one.
 
 `prune_transcript` and `active_context_tokens` support the lighter, non-summary trimming and the
 "what does the live view actually cost" measurement used for metering.
@@ -43,11 +63,10 @@ durable in the journal.
 `project_from_journal(records)` replays the durable journal back into the same folded view,
 honoring the compaction markers so a reopened session shows what the model last saw — not a raw
 re-read of every line. The runtime hydrates sessions through this on boot
-([`runtime.rs`](file:///home/himanshu/Desktop/VIKRAM-CLI/crates/vikram-runtime/src/runtime.rs)).
+([`runtime.rs`](../crates/vikram-runtime/src/runtime.rs)).
 
 ## Boundaries that cross compaction
 
 `digest_tool_output(content, ceiling)` is how an oversized tool result is folded in place, and
 `delegation_brief` / `delegation_answer` reuse the same structured-digest machinery to bound what
-crosses a delegation boundary. See
-[CONTEXT_MANAGEMENT.md](file:///home/himanshu/Desktop/VIKRAM-CLI/docs/CONTEXT_MANAGEMENT.md).
+crosses a delegation boundary. See [CONTEXT_MANAGEMENT.md](CONTEXT_MANAGEMENT.md).

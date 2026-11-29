@@ -3,6 +3,7 @@
 //! `vikram` with no subcommand is the terminal interface. Everything else is an operator command
 //! that works on the same durable store, so there is no second source of truth.
 
+mod acp;
 mod archive;
 mod bench;
 mod chat;
@@ -86,6 +87,11 @@ enum Command {
         /// Attach an image from a local file. Repeat the flag for more than one.
         #[arg(long, value_name = "PATH")]
         image: Vec<PathBuf>,
+        /// Emit one JSON object per line on stdout instead of prose: `started`, `delta`, `tool`,
+        /// `notice`, `plan`, `approval`, `error` and a final `result`. Exit code 0 success,
+        /// 1 failure, 130 cancelled.
+        #[arg(long)]
+        json: bool,
     },
     /// Steer a running session with a new instruction.
     Steer { id: String, message: Vec<String> },
@@ -150,6 +156,11 @@ enum Command {
     Mcp {
         #[command(subcommand)]
         action: Option<McpAction>,
+    },
+    /// Agent Client Protocol: serve an IDE host (Zed, or a VS Code ACP client) on stdio.
+    Acp {
+        #[command(subcommand)]
+        action: Option<AcpAction>,
     },
     /// Discover, author, and install skills.
     Skills {
@@ -940,6 +951,13 @@ enum ConfigAction {
 }
 
 #[derive(Debug, clap::Subcommand)]
+enum AcpAction {
+    /// Serve the Agent Client Protocol on stdio. The host (an editor) speaks JSON-RPC 2.0 over
+    /// this process's stdin/stdout; diagnostics go to stderr.
+    Serve,
+}
+
+#[derive(Debug, clap::Subcommand)]
 enum McpAction {
     /// List configured MCP client servers.
     List,
@@ -1059,12 +1077,19 @@ fn main() -> std::process::ExitCode {
             fresh,
             interactive,
             image,
+            json,
         } => {
             if interactive {
                 // The prompt reads one line per turn, and a line cannot carry an attachment: the
                 // images would be dropped without a word, so the combination is refused instead.
                 if !image.is_empty() {
                     eprintln!("vikram: --image cannot be combined with --interactive");
+                    return std::process::ExitCode::FAILURE;
+                }
+                // The prompt is interactive by definition: it prints a marker and reads answers,
+                // so a line-oriented JSON stream and the prompt cannot share stdout.
+                if json {
+                    eprintln!("vikram: --json cannot be combined with --interactive");
                     return std::process::ExitCode::FAILURE;
                 }
                 let first = if message.is_empty() {
@@ -1094,11 +1119,19 @@ fn main() -> std::process::ExitCode {
             } else {
                 message.join(" ")
             };
-            if image.is_empty() {
-                run_async(chat::run(config, text, fresh))
-            } else {
-                run_async(chat::run_with_images(config, text, fresh, image))
+            if json {
+                return std::process::ExitCode::from(
+                    runtime().block_on(chat::run_json(config, text, fresh, image)).exit_code(),
+                );
             }
+            let turn = async move {
+                if image.is_empty() {
+                    chat::run(config, text, fresh).await
+                } else {
+                    chat::run_with_images(config, text, fresh, image).await
+                }
+            };
+            exit_turn(runtime().block_on(turn))
         }
         Command::Steer { id, message } => {
             let text = message.join(" ");
@@ -1127,6 +1160,9 @@ fn main() -> std::process::ExitCode {
             let action = action.unwrap_or(McpAction::List);
             run_async(mcp(action))
         }
+        Command::Acp { action } => match action.unwrap_or(AcpAction::Serve) {
+            AcpAction::Serve => exit(acp::serve(config)),
+        },
         Command::Skills { action } => {
             let action = action.unwrap_or_else(|| skills::SkillsAction::List(Default::default()));
             exit(skills::run(action, &config))
@@ -2784,50 +2820,20 @@ struct ServeExecutor {
     policy: vikram_policy::Policy,
 }
 
-/// The same evaluator a runtime turn consults: the operator's saved rules first, then the
-/// built-in conventions, under a floor neither tier can widen. `mcp serve` has no session and no
-/// one to ask, so [`PermissionMode::Yolo`] resolves the posture below — `approved_tools` is the
-/// operator's grant for this surface, while `Deny` rules and the mandatory floor still apply.
+/// The same evaluator a runtime turn consults: [`vikram_runtime::runtime::builtin_policy`] builds
+/// it from this config and workspace, so `mcp serve` shares the runtime's table instead of
+/// keeping a second copy that drifts. `mcp serve` has no session and no one to ask, so
+/// [`PermissionMode::Yolo`] resolves the posture below — `approved_tools` is the operator's grant
+/// for this surface, while `Deny` rules and the mandatory floor still apply.
 fn serve_policy(config: &Config, workspace_root: &std::path::Path) -> vikram_policy::Policy {
-    use vikram_contracts::ActionKind;
-    use vikram_policy::{MandatoryFloor, Policy, ResourcePattern, Rule};
-
-    let root = workspace_root.to_string_lossy().into_owned();
-    let floor = MandatoryFloor {
-        workspace_root: Some(root.clone()),
-        extra_write_roots: vec![
-            vikram_home()
-                .join("sessions")
-                .to_string_lossy()
-                .into_owned(),
-        ],
-        ..MandatoryFloor::default()
-    };
-    let defaults = vec![
-        Rule::allow(ActionKind::Read, ResourcePattern::Any),
-        Rule::allow(ActionKind::Write, ResourcePattern::Subtree(root)),
-        Rule::ask(
-            ActionKind::Execute,
-            ResourcePattern::Any,
-            "commands run with your authority",
-        ),
-        Rule::ask(
-            ActionKind::Network,
-            ResourcePattern::Any,
-            "network access leaves this machine",
-        ),
-        Rule::allow(ActionKind::Delegate, ResourcePattern::Any),
-    ];
     let mut rules = vikram_runtime::rules::RuleBook::open();
     rules.set_workspace_root(Some(workspace_root.to_path_buf()));
-    let mut merged = std::collections::HashMap::new();
-    for (key, value) in &config.tool_permissions {
-        merged.insert(key.clone(), value.clone());
-    }
-    for (key, value) in &config.security.tool_permissions {
-        merged.insert(key.clone(), value.clone());
-    }
-    Policy::with_defaults(rules.snapshot(), defaults, floor).with_tool_permissions(merged)
+    vikram_runtime::runtime::builtin_policy(
+        config,
+        workspace_root,
+        vikram_contracts::PermissionMode::Yolo,
+        rules.snapshot(),
+    )
 }
 
 impl vikram_mcp::server::ToolExecutor for ServeExecutor {
@@ -3560,6 +3566,25 @@ fn init(path: Option<PathBuf>) -> std::process::ExitCode {
     exit(result)
 }
 
+/// A headless turn reports its own exit code: 0 completed, 1 failed, 130 cancelled. The stderr
+/// line a failed turn has always printed stays exactly where it was — a script that greps for it
+/// keeps working, and the cause above it is unchanged.
+fn exit_turn(turn: Result<chat::Outcome, String>) -> std::process::ExitCode {
+    match turn {
+        Ok(outcome) => {
+            let code = outcome.exit_code();
+            if code == 1 {
+                eprintln!("vikram: turn did not complete");
+            }
+            std::process::ExitCode::from(code)
+        }
+        Err(err) => {
+            eprintln!("vikram: {err}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
 fn exit(result: Result<(), String>) -> std::process::ExitCode {
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -3908,6 +3933,40 @@ mod tests {
             }) => assert_eq!(overrides, voice::OverrideArgs::default()),
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn serve_policy_runs_a_workspace_command_and_still_asks_for_a_denylisted_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = vikram_runtime::config::lock_security_env();
+        unsafe { std::env::set_var("VIKRAM_HOME", tmp.path().join("home")) };
+
+        let policy = serve_policy(&Config::default(), tmp.path());
+        let command = |resource: &str| {
+            vikram_contracts::PermissionRequest::new(
+                vikram_contracts::ActionKind::Execute,
+                "shell.run",
+                resource,
+                vikram_contracts::SideEffect::LocalMutation,
+                vikram_contracts::Trust::Model,
+            )
+        };
+
+        let ordinary = policy.evaluate_at_depth(&command("cargo test -p vikram-cli"), 0);
+        assert!(
+            matches!(ordinary, vikram_contracts::Decision::Allow),
+            "the serve path must share the runtime's table, not the old every-command wall: \
+             {ordinary:?}"
+        );
+
+        let denylisted = policy.evaluate_at_depth(&command("rm -rf /"), 0);
+        assert!(
+            matches!(
+                denylisted,
+                vikram_contracts::Decision::RequireApproval { .. }
+            ),
+            "a denylisted command must still ask: {denylisted:?}"
+        );
     }
 
     #[test]

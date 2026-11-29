@@ -1,5 +1,8 @@
 # Heartbeat
 
+**Implemented** — three beats, a verdict ladder, per-issue cooldowns keyed by what is wrong (not by when it was noticed) and quiet-hours-aware delivery all exist in `crates/vikram-daemon/src/heartbeat.rs`; the defaults below were read off `Policy::default`.
+> Verified against `101895d` on 2026-11-27.
+
 The heartbeat answers "does anything need attention?" — it does not run work and
 it does not restart the schedule.
 

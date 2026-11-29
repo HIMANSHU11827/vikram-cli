@@ -7,6 +7,9 @@ WORKDIR /src
 # Cache dependencies: copy manifests first.
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+# `vendor/wavo` is a path dependency of vikram-voice and lives outside `crates/`;
+# without it the build fails before compiling a single line.
+COPY vendor ./vendor
 # Build the release binary (vikram-cli produces the `vikram` binary).
 RUN cargo build --release --locked -p vikram-cli \
     && strip target/release/vikram

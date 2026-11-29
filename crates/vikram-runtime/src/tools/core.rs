@@ -252,6 +252,7 @@ fn gate_for(name: &str) -> Option<ToolGate> {
         // Reads and searches: every posture, including plan.
         "fs.read"
         | "fs.list"
+        | "fs.glob"
         | "doc.read"
         | "search.text"
         | "session.search"
@@ -288,6 +289,8 @@ fn gate_for(name: &str) -> Option<ToolGate> {
         | "plugin.inspect"
         | "plugin.deps"
         | "worker.collect"
+        | "worker.list"
+        | "worker.status"
         | "permission.check"
         | "browser.text"
         | "browser.sessions"
@@ -321,6 +324,9 @@ fn gate_for(name: &str) -> Option<ToolGate> {
         // Writes inside the workspace or the runtime's own state.
         "fs.write"
         | "fs.edit"
+        | "fs.move"
+        | "fs.copy"
+        | "fs.append"
         | "db.backup"
         | "memory.save"
         | "memory.note"
@@ -369,9 +375,8 @@ fn gate_for(name: &str) -> Option<ToolGate> {
         | "media.play"
         | "media.stop" => gate(ActionKind::Execute, false, false),
 
-        "hive.delegate" | "spawn_worker" | "worker.note" | "worker.notes" | "worker.resume" => {
-            gate(ActionKind::Delegate, false, false)
-        }
+        "hive.delegate" | "spawn_worker" | "worker.note" | "worker.notes" | "worker.resume"
+        | "worker.cancel" | "worker.stop" => gate(ActionKind::Delegate, false, false),
 
         // Irreversible: only where the policy can already let it run.
         "fs.delete" | "memory.delete" | "hive.delete" | "relation" | "plugin.install"
@@ -526,6 +531,10 @@ impl ToolRegistry {
         registry.register(Box::new(WriteFile));
         registry.register(Box::new(EditFile));
         registry.register(Box::new(DeleteFile));
+        registry.register(Box::new(GlobFiles));
+        registry.register(Box::new(MoveEntry));
+        registry.register(Box::new(CopyEntry));
+        registry.register(Box::new(AppendFile));
         registry.register(Box::new(SearchText));
         registry.register(Box::new(RunShell));
         registry.register(Box::new(TerminalExec));
@@ -569,6 +578,10 @@ impl ToolRegistry {
         registry.register(Box::new(WorkerNote));
         registry.register(Box::new(WorkerNotes));
         registry.register(Box::new(WorkerResume));
+        registry.register(Box::new(WorkerCancel));
+        registry.register(Box::new(WorkerList));
+        registry.register(Box::new(WorkerInspect));
+        registry.register(Box::new(WorkerStop));
         registry.register(Box::new(BotList));
         registry.register(Box::new(BotShow));
         registry.register(Box::new(BotCreate));
@@ -771,6 +784,15 @@ impl Default for ToolRegistry {
     }
 }
 
+/// The last resort for a result that nothing can hold: the head, the tail, and a marker where the
+/// middle was.
+///
+/// A tool running inside a session must not call this first. The host persists what it is handed
+/// (`crate::spill`) and *then* digests it, so cutting here only guarantees that the persisted copy
+/// is missing the middle while the pointer names it as the place to find it — which is how a model
+/// came to be told it had a build log whose error had already been removed. Hand the result up
+/// whole and let the host spill; call this only where no spool exists, and read the marker as the
+/// truth it now states: the span it names is gone.
 pub(crate) fn truncated(text: String) -> String {
     if text.len() <= MAX_TOOL_OUTPUT {
         return text;
@@ -781,7 +803,8 @@ pub(crate) fn truncated(text: String) -> String {
     let mut out = String::with_capacity(head_cut + (text.len() - tail_start) + 96);
     out.push_str(&text[..head_cut]);
     out.push_str(&format!(
-        "\n… [{dropped} bytes elided — the middle was dropped; the tail follows]\n"
+        "\n… [{dropped} {} — this result was reduced to its head and tail before it reached any spool; the span named here is gone, not recoverable]\n",
+        crate::spill::ELIDED_MARKER
     ));
     out.push_str(&text[tail_start..]);
     out
@@ -814,6 +837,53 @@ pub(crate) fn arg_str(args: &Value, key: &str) -> Result<String, VikramError> {
         ))),
         None => Err(VikramError::ToolInput(format!(
             "missing required argument `{key}` (expected a string)"
+        ))),
+    }
+}
+
+pub(crate) fn arg_u64(args: &Value, key: &str) -> Result<u64, VikramError> {
+    match args.get(key) {
+        Some(Value::Number(number)) => number.as_u64().ok_or_else(|| {
+            VikramError::ToolInput(format!(
+                "argument `{key}` must be a non-negative integer, not {number}"
+            ))
+        }),
+        Some(other) => Err(VikramError::ToolInput(format!(
+            "argument `{key}` must be an integer, not {}",
+            json_kind(other)
+        ))),
+        None => Err(VikramError::ToolInput(format!(
+            "missing required argument `{key}` (expected an integer)"
+        ))),
+    }
+}
+
+pub(crate) fn arg_i64(args: &Value, key: &str) -> Result<i64, VikramError> {
+    match args.get(key) {
+        Some(Value::Number(number)) => number.as_i64().ok_or_else(|| {
+            VikramError::ToolInput(format!(
+                "argument `{key}` must be a whole number, not {number}"
+            ))
+        }),
+        Some(other) => Err(VikramError::ToolInput(format!(
+            "argument `{key}` must be an integer, not {}",
+            json_kind(other)
+        ))),
+        None => Err(VikramError::ToolInput(format!(
+            "missing required argument `{key}` (expected an integer)"
+        ))),
+    }
+}
+
+pub(crate) fn arg_array(args: &Value, key: &str) -> Result<Vec<Value>, VikramError> {
+    match args.get(key) {
+        Some(Value::Array(items)) => Ok(items.clone()),
+        Some(other) => Err(VikramError::ToolInput(format!(
+            "argument `{key}` must be an array, not {}",
+            json_kind(other)
+        ))),
+        None => Err(VikramError::ToolInput(format!(
+            "missing required argument `{key}` (expected an array)"
         ))),
     }
 }
@@ -1045,13 +1115,13 @@ mod gate_tests {
         assert_eq!(
             counts,
             vec![
-                ("ask", 125),
-                ("edit-ok", 125),
-                ("allow-list", 125),
-                ("smart", 125),
-                ("unattended", 114),
-                ("yolo", 125),
-                ("plan", 59),
+                ("ask", 133),
+                ("edit-ok", 133),
+                ("allow-list", 133),
+                ("smart", 133),
+                ("unattended", 122),
+                ("yolo", 133),
+                ("plan", 62),
             ]
         );
     }
@@ -1066,7 +1136,7 @@ mod gate_tests {
         assert!(unknown.is_empty(), "unclassified tools: {unknown:?}");
         assert_eq!(
             names.len(),
-            125,
+            133,
             "the builtin tool surface changed; classify the new tool in `gate_for` and update this \
              number only when the change is deliberate"
         );
@@ -1125,16 +1195,28 @@ mod surface_tests {
             "verify",
             "git",
             "tools.search",
+            // The improvisation kit: lookup, remember, delegate. These are core on purpose —
+            // without them the only way to "play music" is to imitate it with `shell.run`, which
+            // is the behaviour this surface exists to stop.
+            "web.search",
+            "memory.save",
+            "memory.search",
+            "spawn_worker",
         ] {
             assert!(contains(&names, kept), "the default surface lost `{kept}`");
+        }
+        // `fs.glob` arrives with its own registration, so ask the registry rather than assume it.
+        if registry.names().iter().any(|name| name == "fs.glob") {
+            assert!(
+                contains(&names, "fs.glob"),
+                "a registered `fs.glob` must ride the default surface"
+            );
         }
         for deferred in [
             "media.play",
             "computer.click",
-            "spawn_worker",
             "terminal",
             "plugin.execute",
-            "memory.save",
             "lsp.hover",
             "browser.fetch",
             "message.poll",
@@ -1194,24 +1276,137 @@ mod surface_tests {
     }
 
     #[test]
-    fn inferred_families_ride_the_request_without_being_sticky() {
+    fn an_inferred_family_rides_the_request_when_the_budget_allows_it() {
         let registry = ToolRegistry::with_session_facts(SessionFacts {
             code_index: true,
             ..Default::default()
         });
-        let names = {
-            let specs = registry.specs_for_mode(PermissionMode::Ask);
-            specs
-                .iter()
-                .map(|spec| spec.name.clone())
-                .collect::<Vec<_>>()
+        let in_mode = |mode| {
+            registry
+                .specs_for_mode(mode)
+                .into_iter()
+                .map(|spec| spec.name)
+                .collect::<Vec<String>>()
         };
-        let names: Vec<&str> = names.iter().map(String::as_str).collect();
 
-        assert!(contains(&names, "lsp.hover"));
-        assert!(contains(&names, "codeindex"));
-        assert!(!contains(&names, "computer.click"));
-        assert!(registry.sticky_names().is_empty());
+        let has = |names: &[String], name: &str| names.iter().any(|known| known == name);
+
+        // A plan request carries eleven core schemas rather than eighteen, so code intelligence has
+        // room and rides without being asked for.
+        let plan = in_mode(PermissionMode::Plan);
+        assert!(has(&plan, "lsp.hover"), "{plan:?}");
+        assert!(has(&plan, "code_search"), "{plan:?}");
+
+        // No display fact, so the desktop family stays shut in either posture.
+        assert!(!has(&plan, "computer.click"));
+        assert!(!has(&in_mode(PermissionMode::Ask), "computer.click"));
+        assert!(
+            registry.sticky_names().is_empty(),
+            "a family the facts opened is not a discovery, and must not be sticky"
+        );
+    }
+
+    #[test]
+    fn the_core_set_leaves_room_for_the_ceiling_to_spend() {
+        let registry = ToolRegistry::with_builtins();
+        let core: Vec<ToolSpec> = registry
+            .specs()
+            .into_iter()
+            .filter(|spec| {
+                crate::tools::families::family_of(&spec.name)
+                    == Some(crate::tools::families::ToolFamily::Core)
+            })
+            .collect();
+        let tokens = schema_tokens(&core);
+        println!(
+            "core set: {} tools, {tokens} of {} schema tokens",
+            core.len(),
+            crate::tools::families::MAX_SCHEMA_TOKENS
+        );
+
+        assert!(tokens <= crate::tools::families::MAX_SCHEMA_TOKENS);
+        // A ceiling is worth nothing if the pinned set spends all of it: no room would be left for
+        // an inferred family or an MCP tool, and `tools.search` would be the only route to every
+        // optional capability. Keep a slice of the budget unspent on purpose.
+        assert!(
+            tokens <= crate::tools::families::MAX_SCHEMA_TOKENS * 95 / 100,
+            "{tokens} tokens of core prose spend more than 95% of the schema budget; shorten a \
+             description in `catalogue.rs` rather than leaving no room for the ceiling to spend"
+        );
+    }
+
+    struct Stub(ToolSpec);
+
+    impl Tool for Stub {
+        fn spec(&self) -> ToolSpec {
+            self.0.clone()
+        }
+
+        fn permission(&self, _args: &Value) -> Result<PermissionRequest, VikramError> {
+            Ok(PermissionRequest::new(
+                ActionKind::Read,
+                "stub.call",
+                "stub",
+                SideEffect::None,
+                Trust::Model,
+            ))
+        }
+
+        fn run(&self, _args: &Value, _ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+            Ok(ToolOutput {
+                content: "stub".into(),
+                ok: true,
+            })
+        }
+    }
+
+    #[test]
+    fn sixty_mcp_tools_cannot_break_the_ceiling() {
+        let registry = ToolRegistry::with_builtins();
+        for index in 0..60 {
+            registry.register(Box::new(Stub(ToolSpec {
+                name: format!("mcp.remote.tool{index}"),
+                description: format!("Remote tool {index}, with a description a server wrote"),
+                schema: json!({
+                    "type": "object",
+                    "properties": {"input": {"type": "string", "description": "the request"}},
+                    "required": ["input"]
+                }),
+            })));
+        }
+
+        let specs = registry.specs_for_mode(PermissionMode::Ask);
+        let tokens = schema_tokens(&specs);
+        println!(
+            "sixty MCP tools: {} tools admitted, {tokens} tokens",
+            specs.len()
+        );
+        let names = names(&specs);
+
+        assert!(
+            specs.len() <= crate::tools::families::MAX_TOOLS,
+            "{} tools admitted with sixty remote tools registered: the ceiling must bind",
+            specs.len()
+        );
+        assert!(
+            tokens <= crate::tools::families::MAX_SCHEMA_TOKENS,
+            "{tokens} schema tokens admitted"
+        );
+        assert!(contains(&names, "fs.read"), "core survives the truncation");
+
+        // What did not fit is still one search away.
+        let output = registry
+            .searcher()
+            .run(
+                &json!({"query": "mcp.remote.tool59"}),
+                &ToolContext::default(),
+            )
+            .expect("discovery runs");
+        assert!(
+            output.content.contains("mcp.remote.tool59"),
+            "an unadmitted tool must still be discoverable: {}",
+            output.content
+        );
     }
 }
 
@@ -1239,5 +1434,35 @@ mod argument_tests {
         assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
         assert!(err.to_string().contains("`path`"), "{err}");
         assert!(err.to_string().contains("number"), "{err}");
+    }
+
+    #[test]
+    fn a_missing_or_mistyped_integer_argument_is_a_tool_input_error() {
+        let err = arg_u64(&json!({"limit": 12}), "offset").expect_err("`offset` is absent");
+        assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
+        assert!(err.to_string().contains("`offset`"), "{err}");
+        assert!(err.to_string().contains("integer"), "{err}");
+
+        let err = arg_u64(&json!({"offset": -1}), "offset").expect_err("-1 is not a count");
+        assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
+        assert!(err.to_string().contains("`offset`"), "{err}");
+
+        let err = arg_i64(&json!({"pid": "12"}), "pid").expect_err("a string is not an integer");
+        assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
+        assert!(err.to_string().contains("`pid`"), "{err}");
+        assert!(err.to_string().contains("string"), "{err}");
+    }
+
+    #[test]
+    fn a_missing_or_mistyped_array_argument_says_what_it_wanted_and_what_arrived() {
+        let err = arg_array(&json!({}), "steps").expect_err("`steps` is absent");
+        assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
+        assert!(err.to_string().contains("`steps`"), "{err}");
+        assert!(err.to_string().contains("array"), "{err}");
+
+        let err = arg_array(&json!({"steps": "one"}), "steps").expect_err("a string is not a list");
+        assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
+        assert!(err.to_string().contains("`steps`"), "{err}");
+        assert!(err.to_string().contains("string"), "{err}");
     }
 }

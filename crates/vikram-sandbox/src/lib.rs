@@ -224,6 +224,10 @@ impl SandboxRules {
         let mut args: Vec<String> = [
             "--die-with-parent",
             "--new-session",
+            // A private pid namespace is what makes `--clearenv` hold: without it `/proc` still
+            // lists the host's processes, so a command could read `/proc/<pid>/environ` of the
+            // runtime itself — the one process holding the provider key — and signal it.
+            "--unshare-pid",
             "--ro-bind",
             "/",
             "/",
@@ -1503,6 +1507,33 @@ mod tests {
         assert!(!rules.allows_read(Path::new("/home/dev/Documents/notes.md")));
         assert!(rules.allows_read(Path::new("/home/dev/.cargo/config.toml")));
         assert!(rules.allows_read(Path::new("/usr/lib/libc.so")));
+    }
+
+    #[test]
+    fn every_profile_unshares_the_pid_namespace_and_dies_with_its_parent() {
+        for profile in [SandboxProfile::Strict, SandboxProfile::Build] {
+            let args = SandboxRules::for_profile(profile, &paths()).bwrap_args();
+            let pid = args
+                .iter()
+                .position(|arg| arg == "--unshare-pid")
+                .unwrap_or_else(|| panic!("{profile:?} must unshare the pid namespace: {args:?}"));
+            let proc = args
+                .iter()
+                .position(|arg| arg == "--proc")
+                .expect("the profile mounts /proc");
+            assert!(
+                pid < proc,
+                "{profile:?} must unshare pid before /proc is mounted"
+            );
+            assert!(
+                args.iter().any(|arg| arg == "--die-with-parent"),
+                "{profile:?} must not outlive the runtime"
+            );
+            assert!(
+                args.iter().any(|arg| arg == "--clearenv"),
+                "{profile:?} must not pass the environment through"
+            );
+        }
     }
 
     #[test]

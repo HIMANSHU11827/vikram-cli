@@ -8,9 +8,11 @@
 //!
 //! Secrets are structurally absent: `Config` stores only `api_key_env`, the
 //! *name* of the variable holding the key, and presets carry that name and
-//! nothing else. `security` and `theme` are deliberately not presettable —
-//! restrictions belong to the layer above the operator's convenience, and a
-//! preset must never be a way to widen them.
+//! nothing else. The floor flags in `security` and all of `theme` are
+//! deliberately not presettable — restrictions belong to the layer above the
+//! operator's convenience, and a preset must never be a way to widen them. The
+//! two `security.*` command-posture leaves a preset does carry are ordinary
+//! operator switches; the floor (`ModeAvailability`) still applies above them.
 //!
 //! `suggest` is read-only: it scans evolution.db experiences/proposals and
 //! learning.json proposals for config-shaped keys and prints what it saw as
@@ -22,7 +24,9 @@ use std::path::{Path, PathBuf};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use vikram_contracts::PermissionMode;
-use vikram_runtime::config::{Config, FallbackEndpoint, SearchBackend, config_path, vikram_home};
+use vikram_runtime::config::{
+    Config, FallbackEndpoint, SearchBackend, ThinkingEffort, config_path, vikram_home,
+};
 
 /// The only preset format this build reads and writes.
 const PRESET_VERSION: u64 = 1;
@@ -43,10 +47,15 @@ const ALLOWED_KEYS: &[&str] = &[
     "stream_silence_secs",
     "learning_review_every",
     "memory_nudge_interval",
+    "verification_nudge_limit",
     "title_model",
     "ascii_fallback",
     "thinking",
+    "thinking_budget_tokens",
+    "thinking_effort",
     "mode",
+    "security.ask_for_every_command",
+    "security.allow_push",
     "context.auto_compact",
     "context.trigger_percent",
     "context.keep_recent",
@@ -58,6 +67,8 @@ const ALLOWED_KEYS: &[&str] = &[
     "context.project_budget_tokens",
     "context.delegation_budget_tokens",
     "context.hive_budget_tokens",
+    "context.max_live_workers",
+    "context.worker_budget_tokens",
     "search.backend",
     "search.api_key_env",
     "search.brave_endpoint",
@@ -79,7 +90,8 @@ pub enum PresetsAction {
         /// Set one field: key=value. Repeatable. Keys: see `vikram config set`
         /// plus provider, fallback_model, fallback_endpoints, memory_provider,
         /// title_model, stream_silence_secs, learning_review_every,
-        /// memory_nudge_interval, search.*, context.project_budget_tokens.
+        /// memory_nudge_interval, search.*, context.project_budget_tokens,
+        /// security.ask_for_every_command, security.allow_push.
         /// `fallback_endpoints` takes the same JSON array `config set` does.
         #[arg(long = "set", value_name = "KEY=VALUE")]
         set: Vec<String>,
@@ -189,6 +201,27 @@ pub struct PresetContext {
     pub delegation_budget_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hive_budget_tokens: Option<u64>,
+    /// How many worker turns one session may have live at once; `0` leaves the width uncapped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_live_workers: Option<usize>,
+    /// Token ceiling for one worker's run; `0` disables the ceiling.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_budget_tokens: Option<u64>,
+}
+
+/// The `security.*` block of a preset: the two command-posture leaves the
+/// runtime reads from config. The floor flags (`disable_yolo`,
+/// `disable_auto_approve`, `disable_always_allow`, `allowed_modes`) are
+/// deliberately absent — presets may not widen what the layer above allows.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PresetSecurity {
+    /// Ask before every command no saved rule covers. Off by default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask_for_every_command: Option<bool>,
+    /// Let `git push` through the command denylist. Off by default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_push: Option<bool>,
 }
 
 /// The `search.*` block of a preset.
@@ -241,14 +274,25 @@ pub struct PresetConfig {
     pub learning_review_every: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_nudge_interval: Option<u64>,
+    /// How many times a changed-file turn is sent back to verify. `0` is legal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification_nudge_limit: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title_model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ascii_fallback: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<bool>,
+    /// Token budget to ask for when `thinking` is on. `null` clears it back to the default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_budget_tokens: Option<Option<u32>>,
+    /// Reasoning level for models that take one instead of a token budget. `null` clears it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_effort: Option<Option<ThinkingEffort>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<PermissionMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub security: Option<PresetSecurity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<PresetContext>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -383,10 +427,17 @@ fn capture(config: &Config) -> PresetConfig {
         stream_silence_secs: Some(config.stream_silence_secs),
         learning_review_every: Some(config.learning_review_every),
         memory_nudge_interval: Some(config.memory_nudge_interval),
+        verification_nudge_limit: Some(config.verification_nudge_limit),
         title_model: Some(config.title_model.clone()),
         ascii_fallback: Some(config.ascii_fallback),
         thinking: Some(config.thinking),
+        thinking_budget_tokens: Some(config.thinking_budget_tokens),
+        thinking_effort: Some(config.thinking_effort),
         mode: Some(config.mode),
+        security: Some(PresetSecurity {
+            ask_for_every_command: Some(config.security.ask_for_every_command),
+            allow_push: Some(config.security.allow_push),
+        }),
         context: Some(PresetContext {
             auto_compact: Some(config.context.auto_compact),
             trigger_percent: Some(config.context.trigger_percent),
@@ -399,6 +450,8 @@ fn capture(config: &Config) -> PresetConfig {
             project_budget_tokens: Some(config.context.project_budget_tokens),
             delegation_budget_tokens: Some(config.context.delegation_budget_tokens),
             hive_budget_tokens: Some(config.context.hive_budget_tokens),
+            max_live_workers: Some(config.context.max_live_workers),
+            worker_budget_tokens: Some(config.context.worker_budget_tokens),
         }),
         search: Some(PresetSearch {
             backend: Some(config.search.backend),
@@ -454,6 +507,9 @@ fn apply_to(config: &mut Config, preset: &PresetConfig) {
     if let Some(v) = preset.memory_nudge_interval {
         config.memory_nudge_interval = v;
     }
+    if let Some(v) = preset.verification_nudge_limit {
+        config.verification_nudge_limit = v;
+    }
     if let Some(v) = &preset.title_model {
         config.title_model = v.clone();
     }
@@ -463,8 +519,22 @@ fn apply_to(config: &mut Config, preset: &PresetConfig) {
     if let Some(v) = preset.thinking {
         config.thinking = v;
     }
+    if let Some(v) = preset.thinking_budget_tokens {
+        config.thinking_budget_tokens = v;
+    }
+    if let Some(v) = preset.thinking_effort {
+        config.thinking_effort = v;
+    }
     if let Some(v) = preset.mode {
         config.mode = v;
+    }
+    if let Some(security) = &preset.security {
+        if let Some(v) = security.ask_for_every_command {
+            config.security.ask_for_every_command = v;
+        }
+        if let Some(v) = security.allow_push {
+            config.security.allow_push = v;
+        }
     }
     if let Some(ctx) = &preset.context {
         let c = &mut config.context;
@@ -500,6 +570,12 @@ fn apply_to(config: &mut Config, preset: &PresetConfig) {
         }
         if let Some(v) = ctx.hive_budget_tokens {
             c.hive_budget_tokens = v;
+        }
+        if let Some(v) = ctx.max_live_workers {
+            c.max_live_workers = v;
+        }
+        if let Some(v) = ctx.worker_budget_tokens {
+            c.worker_budget_tokens = v;
         }
     }
     if let Some(search) = &preset.search {
@@ -596,6 +672,11 @@ fn parse_u8(raw: &str) -> Result<u8, String> {
         .map_err(|_| format!("expected an integer, got `{raw}`"))
 }
 
+fn parse_usize(raw: &str) -> Result<usize, String> {
+    raw.parse::<usize>()
+        .map_err(|_| format!("expected an integer, got `{raw}`"))
+}
+
 fn parse_opt<T>(raw: &str, parse: fn(&str) -> Result<T, String>) -> Result<Option<T>, String> {
     if raw.trim().is_empty() || raw == "null" {
         Ok(None)
@@ -606,6 +687,10 @@ fn parse_opt<T>(raw: &str, parse: fn(&str) -> Result<T, String>) -> Result<Optio
 
 fn context_of(pc: &mut PresetConfig) -> &mut PresetContext {
     pc.context.get_or_insert_with(PresetContext::default)
+}
+
+fn security_of(pc: &mut PresetConfig) -> &mut PresetSecurity {
+    pc.security.get_or_insert_with(PresetSecurity::default)
 }
 
 fn search_of(pc: &mut PresetConfig) -> &mut PresetSearch {
@@ -645,13 +730,24 @@ fn set_field(pc: &mut PresetConfig, key: &str, raw: &str) -> Result<(), String> 
         "stream_silence_secs" => pc.stream_silence_secs = Some(parse_u64(raw)?),
         "learning_review_every" => pc.learning_review_every = Some(parse_u64(raw)?),
         "memory_nudge_interval" => pc.memory_nudge_interval = Some(parse_u64(raw)?),
+        "verification_nudge_limit" => pc.verification_nudge_limit = Some(parse_u32(raw)?),
         "title_model" => pc.title_model = Some(raw.to_owned()),
         "ascii_fallback" => pc.ascii_fallback = Some(parse_bool(raw)?),
         "thinking" => pc.thinking = Some(parse_bool(raw)?),
+        "thinking_budget_tokens" => {
+            pc.thinking_budget_tokens = Some(parse_opt(raw, parse_u32)?);
+        }
+        "thinking_effort" => {
+            pc.thinking_effort = Some(parse_opt(raw, parse_thinking_effort)?);
+        }
         "mode" => {
             pc.mode =
                 Some(PermissionMode::parse(raw).ok_or_else(|| format!("unknown mode `{raw}`"))?);
         }
+        "security.ask_for_every_command" => {
+            security_of(pc).ask_for_every_command = Some(parse_bool(raw)?);
+        }
+        "security.allow_push" => security_of(pc).allow_push = Some(parse_bool(raw)?),
         "context.auto_compact" => context_of(pc).auto_compact = Some(parse_bool(raw)?),
         "context.trigger_percent" => context_of(pc).trigger_percent = Some(parse_u8(raw)?),
         "context.keep_recent" => context_of(pc).keep_recent = Some(parse_u32(raw)?),
@@ -677,6 +773,12 @@ fn set_field(pc: &mut PresetConfig, key: &str, raw: &str) -> Result<(), String> 
         "context.hive_budget_tokens" => {
             context_of(pc).hive_budget_tokens = Some(parse_u64(raw)?);
         }
+        "context.max_live_workers" => {
+            context_of(pc).max_live_workers = Some(parse_usize(raw)?);
+        }
+        "context.worker_budget_tokens" => {
+            context_of(pc).worker_budget_tokens = Some(parse_u64(raw)?);
+        }
         "search.backend" => {
             search_of(pc).backend = Some(parse_backend(raw)?);
         }
@@ -696,6 +798,15 @@ fn set_field(pc: &mut PresetConfig, key: &str, raw: &str) -> Result<(), String> 
 fn parse_backend(raw: &str) -> Result<SearchBackend, String> {
     serde_json::from_value(serde_json::Value::String(raw.to_owned()))
         .map_err(|_| format!("unknown search backend `{raw}` (auto | brave | bing)"))
+}
+
+fn parse_thinking_effort(raw: &str) -> Result<ThinkingEffort, String> {
+    ThinkingEffort::parse(raw).ok_or_else(|| {
+        format!(
+            "unknown thinking effort `{raw}` ({})",
+            ThinkingEffort::NAMES
+        )
+    })
 }
 
 // ---- commands -----------------------------------------------------------------
@@ -1063,9 +1174,12 @@ fn is_signal_key(key: &str) -> bool {
             | "stream_silence_secs"
             | "learning_review_every"
             | "memory_nudge_interval"
+            | "verification_nudge_limit"
             | "title_model"
             | "ascii_fallback"
             | "thinking"
+            | "thinking_budget_tokens"
+            | "thinking_effort"
             | "mode"
             | "auto_compact"
             | "trigger_percent"
@@ -1078,6 +1192,10 @@ fn is_signal_key(key: &str) -> bool {
             | "project_budget_tokens"
             | "delegation_budget_tokens"
             | "hive_budget_tokens"
+            | "max_live_workers"
+            | "worker_budget_tokens"
+            | "ask_for_every_command"
+            | "allow_push"
             | "backend"
             | "brave_endpoint"
             | "bing_endpoint"
@@ -1672,6 +1790,179 @@ mod tests {
         let mut slashed = config.clone();
         slashed.base_url = format!("{}/", openai.base_url);
         assert!(builtin_is_active(&slashed, openai));
+    }
+
+    #[test]
+    fn thinking_and_verification_keys_round_trip_through_create_and_apply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = home_guard(tmp.path());
+        let config = Config {
+            thinking_budget_tokens: Some(4096),
+            thinking_effort: Some(vikram_runtime::config::ThinkingEffort::High),
+            verification_nudge_limit: 5,
+            ..Config::default()
+        };
+        std::fs::create_dir_all(tmp.path()).unwrap();
+        std::fs::write(
+            tmp.path().join("config.json"),
+            serde_json::to_string_pretty(&config).unwrap(),
+        )
+        .unwrap();
+
+        create("thinking", true, &[], None).unwrap();
+        let preset = load_preset("thinking").unwrap();
+        assert_eq!(preset.config.thinking_budget_tokens, Some(Some(4096)));
+        assert_eq!(
+            preset.config.thinking_effort,
+            Some(Some(vikram_runtime::config::ThinkingEffort::High))
+        );
+        assert_eq!(preset.config.verification_nudge_limit, Some(5));
+
+        let mut fresh = Config::default();
+        apply_to(&mut fresh, &preset.config);
+        assert_eq!(fresh.thinking_budget_tokens, Some(4096));
+        assert_eq!(
+            fresh.thinking_effort,
+            Some(vikram_runtime::config::ThinkingEffort::High)
+        );
+        assert_eq!(fresh.verification_nudge_limit, 5);
+    }
+
+    #[test]
+    fn security_and_worker_keys_round_trip_through_capture_and_apply() {
+        let config = Config {
+            security: vikram_runtime::config::SecurityConfig {
+                ask_for_every_command: true,
+                allow_push: true,
+                ..Default::default()
+            },
+            context: vikram_runtime::config::ContextConfig {
+                max_live_workers: 7,
+                worker_budget_tokens: 900_000,
+                ..Default::default()
+            },
+            verification_nudge_limit: 9,
+            ..Config::default()
+        };
+
+        for key in [
+            "security.ask_for_every_command",
+            "security.allow_push",
+            "context.max_live_workers",
+            "context.worker_budget_tokens",
+            "verification_nudge_limit",
+        ] {
+            assert!(ALLOWED_KEYS.contains(&key), "{key} is not settable");
+        }
+
+        let preset = capture(&config);
+        let flat = flatten(&preset);
+        assert_eq!(
+            flat.get("security.ask_for_every_command"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            flat.get("security.allow_push"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            flat.get("context.max_live_workers"),
+            Some(&serde_json::json!(7))
+        );
+        assert_eq!(
+            flat.get("context.worker_budget_tokens"),
+            Some(&serde_json::json!(900_000))
+        );
+        assert_eq!(
+            flat.get("verification_nudge_limit"),
+            Some(&serde_json::json!(9))
+        );
+
+        let mut fresh = Config::default();
+        apply_to(&mut fresh, &preset);
+        assert!(fresh.security.ask_for_every_command);
+        assert!(fresh.security.allow_push);
+        assert_eq!(fresh.context.max_live_workers, 7);
+        assert_eq!(fresh.context.worker_budget_tokens, 900_000);
+        assert_eq!(fresh.verification_nudge_limit, 9);
+    }
+
+    #[test]
+    fn security_and_worker_keys_round_trip_through_create_and_apply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = home_guard(tmp.path());
+
+        create(
+            "workers",
+            false,
+            &[
+                "security.ask_for_every_command=true".to_owned(),
+                "security.allow_push=true".to_owned(),
+                "context.max_live_workers=6".to_owned(),
+                "context.worker_budget_tokens=120000".to_owned(),
+                "verification_nudge_limit=1".to_owned(),
+            ],
+            None,
+        )
+        .unwrap();
+
+        let preset = load_preset("workers").unwrap();
+        let security = preset.config.security.as_ref().unwrap();
+        assert_eq!(security.ask_for_every_command, Some(true));
+        assert_eq!(security.allow_push, Some(true));
+        let ctx = preset.config.context.as_ref().unwrap();
+        assert_eq!(ctx.max_live_workers, Some(6));
+        assert_eq!(ctx.worker_budget_tokens, Some(120_000));
+        assert_eq!(preset.config.verification_nudge_limit, Some(1));
+
+        apply("workers", true).unwrap();
+        let applied = Config::load().unwrap();
+        assert!(applied.security.ask_for_every_command);
+        assert!(applied.security.allow_push);
+        assert_eq!(applied.context.max_live_workers, 6);
+        assert_eq!(applied.context.worker_budget_tokens, 120_000);
+        assert_eq!(applied.verification_nudge_limit, 1);
+
+        // A preset that mentions none of them leaves them alone on apply.
+        create("model-only", false, &["model=gpt-x".to_owned()], None).unwrap();
+        apply("model-only", true).unwrap();
+        let applied = Config::load().unwrap();
+        assert!(applied.security.ask_for_every_command);
+        assert_eq!(applied.context.max_live_workers, 6);
+    }
+
+    #[test]
+    fn numeric_and_bool_security_and_worker_keys_refuse_garbage() {
+        let mut pc = PresetConfig::default();
+        for (key, raw) in [
+            ("context.max_live_workers", "many"),
+            ("context.worker_budget_tokens", "lots"),
+            ("verification_nudge_limit", "three"),
+        ] {
+            let err = set_field(&mut pc, key, raw).unwrap_err();
+            assert_eq!(err, format!("expected an integer, got `{raw}`"), "{key}");
+        }
+
+        let mut pc = PresetConfig::default();
+        let err = set_field(&mut pc, "security.allow_push", "yes").unwrap_err();
+        assert_eq!(err, "expected true or false, got `yes`");
+        let err = set_field(&mut pc, "security.ask_for_every_command", "1").unwrap_err();
+        assert_eq!(err, "expected true or false, got `1`");
+    }
+
+    #[test]
+    fn unrelated_keys_are_still_refused_as_unknown() {
+        let mut pc = PresetConfig::default();
+        for key in [
+            "security.disable_yolo",
+            "security.allowed_modes",
+            "context.dialectic",
+            "theme.name",
+        ] {
+            let err = set_field(&mut pc, key, "x").unwrap_err();
+            assert!(err.contains("unknown preset key"), "{key}: {err}");
+        }
+        assert!(flatten(&pc).is_empty());
     }
 
     #[test]

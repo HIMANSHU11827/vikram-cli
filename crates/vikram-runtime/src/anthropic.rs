@@ -311,6 +311,10 @@ struct StreamState {
     /// input json). Blocks can interleave, so a single pending slot would let one call's deltas
     /// land in another's arguments.
     tools: BTreeMap<u64, (String, String, String)>,
+    /// Thinking blocks being streamed, keyed by content-block `index`: the signature fragments
+    /// accumulated so far. The text is streamed straight through as deltas, but the signature
+    /// arrives after it and belongs to the same block, so it waits here until the block stops.
+    signatures: BTreeMap<u64, String>,
     /// Whether we are inside a text block.
     in_text: bool,
     error: Option<String>,
@@ -377,7 +381,14 @@ fn parse_sse_line(line: &str, pending: &mut StreamState) -> Option<Vec<ProviderE
                     pending.tools.insert(index, (id, name, String::new()));
                     Some(vec![])
                 }
-                "thinking" => Some(vec![]),
+                "thinking" => {
+                    let index = value
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_default();
+                    pending.signatures.insert(index, String::new());
+                    Some(vec![])
+                }
                 _ => Some(vec![]),
             }
         }
@@ -422,6 +433,20 @@ fn parse_sse_line(line: &str, pending: &mut StreamState) -> Option<Vec<ProviderE
                         Some(vec![ProviderEvent::ThinkingDelta(text.to_owned())])
                     }
                 }
+                "signature_delta" => {
+                    let index = value
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_default();
+                    if let Some(signature) = delta.get("signature").and_then(Value::as_str) {
+                        pending
+                            .signatures
+                            .entry(index)
+                            .or_default()
+                            .push_str(signature);
+                    }
+                    Some(vec![])
+                }
                 _ => Some(vec![]),
             }
         }
@@ -433,6 +458,10 @@ fn parse_sse_line(line: &str, pending: &mut StreamState) -> Option<Vec<ProviderE
                 .and_then(Value::as_u64)
                 .unwrap_or_default();
             pending.in_text = false;
+            let signature = pending
+                .signatures
+                .remove(&index)
+                .filter(|signature| !signature.is_empty());
             if let Some((id, name, input)) = pending.tools.remove(&index) {
                 let name = crate::openai::from_wire_name(&name);
                 let call_id = vikram_contracts::ToolCallId::new(id);
@@ -443,26 +472,34 @@ fn parse_sse_line(line: &str, pending: &mut StreamState) -> Option<Vec<ProviderE
                 } else {
                     serde_json::from_str::<Value>(&input)
                 };
-                return Some(match arguments {
-                    Ok(arguments) => vec![ProviderEvent::ToolCall(ToolCall {
+                let mut events = signature
+                    .map(|signature| vec![ProviderEvent::ThinkingSignature(signature)])
+                    .unwrap_or_default();
+                events.push(match arguments {
+                    Ok(arguments) => ProviderEvent::ToolCall(ToolCall {
                         id: call_id,
                         name,
                         arguments,
-                    })],
+                    }),
                     Err(error) => {
                         let content = crate::openai::unparsable_arguments(&name, &error);
-                        vec![ProviderEvent::ToolCallRejected {
+                        ProviderEvent::ToolCallRejected {
                             call: ToolCall {
                                 id: call_id,
                                 name,
                                 arguments: Value::Object(serde_json::Map::new()),
                             },
                             content,
-                        }]
+                        }
                     }
                 });
+                return Some(events);
             }
-            Some(vec![])
+            Some(
+                signature
+                    .map(|signature| vec![ProviderEvent::ThinkingSignature(signature)])
+                    .unwrap_or_default(),
+            )
         }
         "message_delta" => {
             if let Some(delta) = value.get("delta")
@@ -525,6 +562,11 @@ fn finish_pending(pending: &mut StreamState) -> Vec<ProviderEvent> {
     if let Some(note) = stop_note(pending.stop_reason.as_deref()) {
         out.push(ProviderEvent::TextDelta(note));
     }
+    for (_, signature) in std::mem::take(&mut pending.signatures) {
+        if !signature.is_empty() {
+            out.push(ProviderEvent::ThinkingSignature(signature));
+        }
+    }
     for (_, (id, name, input)) in std::mem::take(&mut pending.tools) {
         let name = crate::openai::from_wire_name(&name);
         let call_id = vikram_contracts::ToolCallId::new(id);
@@ -586,6 +628,28 @@ fn rejection(status: reqwest::StatusCode, body: &str, endpoint: &str) -> VikramE
 /// the next request that shares it pays a tenth of the input price for those tokens.
 fn cache_control() -> Value {
     json!({"type": "ephemeral"})
+}
+
+/// The breakpoint that pays for the conversation: the newest block of the newest message.
+///
+/// The prefix up to a marker is what gets cached, so marking the newest block makes the next step
+/// read everything appended before it instead of re-billing the transcript at the input price.
+/// A thought block cannot carry `cache_control` — the API will not cache one directly — so it is
+/// skipped in favour of the prose or tool block that follows it, and a message holding nothing
+/// else falls back to the newest block that can carry the marker.
+fn mark_transcript_breakpoint(messages: &mut [Value]) {
+    for message in messages.iter_mut().rev() {
+        let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for block in content.iter_mut().rev() {
+            if block.get("type").and_then(Value::as_str) == Some("thinking") {
+                continue;
+            }
+            block["cache_control"] = cache_control();
+            return;
+        }
+    }
 }
 
 /// The `thinking` fields a request may carry, or `None` when it must carry none: the operator
@@ -656,6 +720,27 @@ fn build_request_body(request: &CompletionRequest, thinking: ThinkingConfig) -> 
 
         // Build content array for this message.
         let mut content: Vec<Value> = Vec::new();
+        // A signed thought is replayed first, on the assistant turn that produced it: Anthropic
+        // requires the thinking block to precede that turn's text and tool_use blocks, and refuses
+        // a replayed block that does not carry the signature it minted.
+        if matches!(message.role, Role::Assistant) {
+            for block in &message.blocks {
+                if let Block::Reasoning {
+                    text,
+                    signature: Some(signature),
+                    ..
+                } = block
+                    && !text.is_empty()
+                    && !signature.is_empty()
+                {
+                    content.push(json!({
+                        "type": "thinking",
+                        "thinking": text,
+                        "signature": signature,
+                    }));
+                }
+            }
+        }
         for block in &message.blocks {
             match block {
                 Block::Text { text, .. } => {
@@ -702,9 +787,8 @@ fn build_request_body(request: &CompletionRequest, thinking: ThinkingConfig) -> 
                     content.push(block);
                 }
                 // A thinking block is only legal on the wire with the signature Anthropic minted
-                // for it, and the transcript has nowhere to keep one, so a thought is not
-                // replayed. Sending it unsigned is an HTTP 400, which loses more than the
-                // scratchpad.
+                // for it — an unsigned one is an HTTP 400 — and it is already emitted above, ahead
+                // of the prose and tool calls it belongs to.
                 Block::Reasoning { .. } => {}
             }
         }
@@ -731,6 +815,10 @@ fn build_request_body(request: &CompletionRequest, thinking: ThinkingConfig) -> 
         messages.push(json!({"role": role, "content": content}));
     }
 
+    if !messages.is_empty() {
+        mark_transcript_breakpoint(&mut messages);
+    }
+
     let max_tokens = request.max_output_tokens.unwrap_or(4096);
     let mut body = json!({
         "model": request.model,
@@ -744,11 +832,19 @@ fn build_request_body(request: &CompletionRequest, thinking: ThinkingConfig) -> 
             body["output_config"] = output_config;
         }
     }
-    // Two breakpoints, never more: the last tool definition and the last host-authored system
-    // block. Anthropic allows four; two is what this request shape can use, because the second
-    // breakpoint already covers the tools that precede it in the cache order (tools -> system ->
-    // messages), and a breakpoint anywhere past the host block would be invalidated by the
-    // per-turn context that follows it.
+    // Three of the four breakpoints Anthropic allows. Cache order is tools -> system -> messages,
+    // each marker closes the longest prefix that stops changing at that block, and only the write
+    // at a marker is charged, so they cost nothing when they miss:
+    //   1. the last tool definition — stable while the tool set is;
+    //   2. the last host-authored system block — closes the stable system prefix and deliberately
+    //      leaves the per-step blocks after it (retrieved memory, dialectic, code index) uncached;
+    //   3. the newest block of the newest message — what makes a long session affordable, because
+    //      the next step extends a prefix that is already in the cache instead of paying the
+    //      input price for the whole transcript again.
+    // The fourth slot stays free: every message position before the last one is a strict prefix of
+    // marker 3, so a marker there would reach no content the last message's window does not. It
+    // would only start to pay if one step appended more than the 20-block lookback window, which
+    // would put a second marker on the message before the tail.
     if !system.is_empty() {
         if let Some(index) = host_end {
             system[index]["cache_control"] = cache_control();
@@ -839,8 +935,13 @@ mod tests {
         assert_eq!(body["stream"], json!(true));
         assert_eq!(
             body["messages"],
-            json!([{"role": "user", "content": [{"type": "text", "text": "hi"}]}]),
-            "the system prompt must not appear as a message: {body}"
+            json!([{"role": "user", "content": [{
+                "type": "text",
+                "text": "hi",
+                "cache_control": {"type": "ephemeral"},
+            }]}]),
+            "the system prompt must not appear as a message, and the newest block carries the \
+             transcript's breakpoint: {body}"
         );
     }
 
@@ -876,7 +977,11 @@ mod tests {
                     {"type": "text", "text": "two"},
                 ]},
                 {"role": "assistant", "content": [{"type": "text", "text": "three"}]},
-                {"role": "user", "content": [{"type": "text", "text": "four"}]},
+                {"role": "user", "content": [{
+                    "type": "text",
+                    "text": "four",
+                    "cache_control": {"type": "ephemeral"},
+                }]},
             ]),
             "two user turns in a row are one message, not two"
         );
@@ -916,7 +1021,7 @@ mod tests {
             messages[2]["content"],
             json!([
                 {"type": "tool_result", "tool_use_id": call.id.as_str(), "content": "file body"},
-                {"type": "text", "text": "thanks"},
+                {"type": "text", "text": "thanks", "cache_control": {"type": "ephemeral"}},
             ])
         );
     }
@@ -965,9 +1070,10 @@ mod tests {
         assert!(body.get("tools").is_none(), "{body}");
     }
 
-    /// Two breakpoints, in the two places that pay: the last tool definition and the last
-    /// host-authored system block. Anything after the host block is per-turn context, so a
-    /// breakpoint there would be invalidated by the next request and cost 1.25x for nothing.
+    /// Three breakpoints, in the three places that pay: the last tool definition, the last
+    /// host-authored system block, and the newest block of the transcript. Per-turn context
+    /// between the host block and the transcript is left unmarked on purpose — it changes every
+    /// step, so a breakpoint there would buy a cache write and no read.
     #[test]
     fn anthropic_requests_mark_the_stable_prefix_as_cacheable() {
         let mut request = request(vec![
@@ -1010,8 +1116,139 @@ mod tests {
             .matches("cache_control")
             .count();
         assert_eq!(
-            breakpoints, 2,
-            "never more than two breakpoints: {breakpoints}"
+            breakpoints, 3,
+            "three of the four allowed, never more: {breakpoints}"
+        );
+    }
+
+    /// Anthropic caches the prefix up to each breakpoint (`tools` -> `system` -> `messages`) and
+    /// allows four block-level markers. Without one on the transcript every step re-bills the
+    /// whole conversation at the input price instead of reading it back at a tenth, so the marker
+    /// has to land on the newest block of the newest message.
+    #[test]
+    fn the_transcript_breakpoint_lands_on_the_newest_block_of_the_newest_message() {
+        let mut request = request(vec![
+            Message::system("project instructions"),
+            Message::user("build the context engine"),
+            Message::text(Role::Assistant, "on it", Trust::Model),
+            Message::user("now fix the fold"),
+        ]);
+        request.tools = vec![tool_spec("fs.read")];
+
+        let body = plain_body(&request);
+        let messages = body["messages"].as_array().expect("messages");
+        assert_eq!(messages.len(), 3, "{body}");
+
+        let mut marked: Vec<(usize, usize)> = Vec::new();
+        for (index, message) in messages.iter().enumerate() {
+            for (position, block) in message["content"]
+                .as_array()
+                .expect("content blocks")
+                .iter()
+                .enumerate()
+            {
+                if block.get("cache_control").is_some() {
+                    marked.push((index, position));
+                }
+            }
+        }
+        assert_eq!(
+            marked,
+            vec![(2, 0)],
+            "exactly one breakpoint inside messages, on the last block of the last message: {body}"
+        );
+        assert_eq!(
+            messages[2]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"}),
+            "{body}"
+        );
+
+        let breakpoints = serde_json::to_string(&body)
+            .expect("the body serializes")
+            .matches("cache_control")
+            .count();
+        assert_eq!(
+            breakpoints, 3,
+            "the last tool, the last host system block and the last message: {body}"
+        );
+    }
+
+    /// A step ends on a tool result more often than on prose, and there the last message is a
+    /// user turn whose only block is the result.
+    #[test]
+    fn a_tool_result_turn_carries_the_transcript_breakpoint() {
+        let call = vikram_contracts::ToolCall::new("fs.read", json!({"path": "a.rs"}));
+        let id = call.id.clone();
+        let body = plain_body(&request(vec![
+            Message::user("read it"),
+            Message {
+                role: Role::Assistant,
+                blocks: vec![Block::ToolCall { call }],
+            },
+            Message::tool_result(id, "fn main() {}", true),
+        ]));
+
+        let messages = body["messages"].as_array().expect("messages");
+        let last = messages.last().expect("a last message");
+        assert_eq!(last["role"], json!("user"), "a tool result is a user turn");
+        let blocks = last["content"].as_array().expect("content blocks");
+        assert_eq!(blocks.len(), 1, "{body}");
+        assert_eq!(blocks[0]["type"], json!("tool_result"), "{body}");
+        assert_eq!(
+            blocks[0]["cache_control"],
+            json!({"type": "ephemeral"}),
+            "the newest block of the newest message is the tool result: {body}"
+        );
+        let breakpoints = serde_json::to_string(&body)
+            .expect("the body serializes")
+            .matches("cache_control")
+            .count();
+        assert_eq!(
+            breakpoints, 1,
+            "this request has neither tools nor a host system block: {body}"
+        );
+    }
+
+    /// The API will not cache a thinking block directly, so the marker walks back to the newest
+    /// block that can carry it rather than turning the request into a 400.
+    #[test]
+    fn a_thought_block_is_never_the_transcript_breakpoint() {
+        let body = plain_body(&request(vec![
+            Message::user("hi"),
+            Message {
+                role: Role::Assistant,
+                blocks: vec![Block::Reasoning {
+                    text: "weighing it".into(),
+                    trust: Trust::Model,
+                    signature: Some("sig".into()),
+                }],
+            },
+        ]));
+
+        let messages = body["messages"].as_array().expect("messages");
+        let thought = &messages[1]["content"][0];
+        assert_eq!(thought["type"], json!("thinking"), "{body}");
+        assert!(
+            thought.get("cache_control").is_none(),
+            "a thought block cannot be a cache boundary: {body}"
+        );
+        assert_eq!(
+            messages[0]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"}),
+            "the fallback is the newest block that can carry the marker: {body}"
+        );
+    }
+
+    #[test]
+    fn a_request_with_no_transcript_puts_no_breakpoint_in_messages() {
+        let body = plain_body(&request(vec![Message::system("be brief")]));
+
+        assert_eq!(body["messages"], json!([]), "{body}");
+        assert!(
+            !serde_json::to_string(&body["messages"])
+                .expect("the field serializes")
+                .contains("cache_control"),
+            "there is no block to mark: {body}"
         );
     }
 
@@ -1046,7 +1283,11 @@ mod tests {
             json!([
                 {"type": "text", "text": "describe"},
                 {"type": "image", "source": {"type": "url", "url": "https://x/y.png"}},
-                {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "AAAA"}},
+                {
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": "image/jpeg", "data": "AAAA"},
+                    "cache_control": {"type": "ephemeral"},
+                },
             ])
         );
     }
@@ -1061,14 +1302,73 @@ mod tests {
                 blocks: vec![Block::Reasoning {
                     text: "scratchpad".into(),
                     trust: Trust::Model,
+                    signature: None,
                 }],
             },
         ]));
 
         assert_eq!(
             body["messages"],
-            json!([{"role": "user", "content": [{"type": "text", "text": "real"}]}]),
-            "an empty turn carries nothing, and reasoning is not re-sent as instruction text"
+            json!([{"role": "user", "content": [{
+                "type": "text",
+                "text": "real",
+                "cache_control": {"type": "ephemeral"},
+            }]}]),
+            "an empty turn carries nothing, and unsigned reasoning is not re-sent as instruction text"
+        );
+    }
+
+    #[test]
+    fn a_signed_thought_is_replayed_as_a_thinking_block_before_the_answer() {
+        let call = ToolCall::new("fs.read", json!({"path": "a"}));
+        let body = plain_body(&request(vec![Message {
+            role: Role::Assistant,
+            blocks: vec![
+                Block::Reasoning {
+                    text: "weighing the options".into(),
+                    trust: Trust::Model,
+                    signature: Some("sig-abc".into()),
+                },
+                Block::Text {
+                    text: "the answer".into(),
+                    trust: Trust::Model,
+                },
+                Block::ToolCall { call },
+            ],
+        }]));
+
+        assert_eq!(
+            body["messages"][0]["content"][0],
+            json!({"type": "thinking", "thinking": "weighing the options", "signature": "sig-abc"}),
+            "an unsigned thought is an HTTP 400, so the signature must ride along: {body}"
+        );
+        assert_eq!(
+            body["messages"][0]["content"][1],
+            json!({"type": "text", "text": "the answer"}),
+            "the signed thought precedes the prose of its turn: {body}"
+        );
+        assert_eq!(
+            body["messages"][0]["content"][2]["type"],
+            json!("tool_use"),
+            "and it precedes the tool calls too: {body}"
+        );
+    }
+
+    #[test]
+    fn a_signed_thought_in_a_foreign_role_is_still_not_replayed() {
+        let body = plain_body(&request(vec![Message {
+            role: Role::User,
+            blocks: vec![Block::Reasoning {
+                text: "a thought pasted into a user turn".into(),
+                trust: Trust::External,
+                signature: Some("sig-abc".into()),
+            }],
+        }]));
+
+        assert_eq!(
+            body["messages"],
+            json!([]),
+            "a thinking block is only legal on the assistant turn that produced it: {body}"
         );
     }
 
@@ -1323,9 +1623,59 @@ mod tests {
             events,
             vec![
                 ProviderEvent::ThinkingDelta("weighing".into()),
+                ProviderEvent::ThinkingSignature("abc".into()),
                 ProviderEvent::TextDelta("done".into()),
             ],
-            "an empty thought and a signature are not events; thinking never becomes answer text"
+            "an empty thought is not an event; the signature belongs to the thought, not the answer"
+        );
+    }
+
+    #[test]
+    fn a_streamed_thought_carries_the_signature_that_was_minted_for_it() {
+        let mut pending = StreamState::default();
+        let events = feed(
+            &mut pending,
+            &[
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"first half"}}"#,
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-part-"}}"#,
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"abc"}}"#,
+                r#"data: {"type":"content_block_stop","index":0}"#,
+            ],
+        );
+
+        assert_eq!(
+            events,
+            vec![
+                ProviderEvent::ThinkingDelta("first half".into()),
+                ProviderEvent::ThinkingSignature("sig-part-abc".into()),
+            ],
+            "the signature fragments are one signature, emitted once, after the text they sign"
+        );
+        assert!(
+            pending.signatures.is_empty(),
+            "the signature is not emitted twice"
+        );
+    }
+
+    #[test]
+    fn a_signature_that_arrives_before_the_stream_ends_is_still_flushed() {
+        let mut pending = StreamState::default();
+        feed(
+            &mut pending,
+            &[
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"cut off"}}"#,
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-xyz"}}"#,
+            ],
+        );
+
+        let flushed = finish_pending(&mut pending);
+
+        assert_eq!(
+            flushed[0],
+            ProviderEvent::ThinkingSignature("sig-xyz".into()),
+            "an early disconnect must not lose the signature: {flushed:?}"
         );
     }
 
@@ -1554,8 +1904,10 @@ mod tests {
                 "tool_use_id": "call_failed",
                 "content": "no such file",
                 "is_error": true,
+                "cache_control": {"type": "ephemeral"},
             }),
-            "a failed result must be marked so the model can tell it from output"
+            "a failed result must be marked so the model can tell it from output, and the newest \
+             block is the transcript's breakpoint"
         );
     }
 

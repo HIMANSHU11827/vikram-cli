@@ -1,4 +1,28 @@
-# Vikram Autonomous Self-Evolution Architecture
+# Vikram Autonomous Self-Evolution Architecture — intended design
+
+> **Scaffolding** — this is the design vision, not a description of the tree. It names ten engines that now exist as code, but it also promises source-code modification, git checkpoints, kernel integration and automatic rollback, none of which exist; read it as the target, and `evolution-surface.md` for what runs.
+> Verified against `101895d` on 2026-11-27.
+
+## Status of this document
+
+Written before the `self_*` engines were implemented. Roughly half of it survived contact with the
+code, and the differences matter:
+
+- **Landed:** the ten engines exist (`self_awareness.rs` … `conversational.rs`), the MAPE-K loop
+  exists (`mapek.rs`), the autonomy classifier exists (`autonomy.rs`), and every stateful engine
+  persists to `evolution.db`'s `engine_records` table. The runtime-side learning loop described in
+  `evolution-architecture.md` is real.
+- **Did not land:** `modify_source_code` (records a changeset string; touches no file),
+  git-based source checkpoints (`self_recovery` stores a `git_commit` string in a snapshot;
+  it does not create or restore one), automatic rollback (records intent), and every
+  "kernel" reference below — **there is no `kernel` crate or module in this workspace**, and
+  the permission/effect system this document assumes works through `vikram-policy` and the
+  tool layer instead.
+- **AgentManager** does not exist; it was renamed to `BotManager` (see
+  `RENAME-TEAM-HIVE-AGENT-BOT.md`).
+
+Two claims here are actively dangerous if read as built: "Modify source code (controlled
+lifecycle)" and "Automatic rollback for eligible changes". Neither happens.
 
 ## Overview
 
@@ -413,24 +437,27 @@ enum ConfigTarget {
 - Evolution engine: provides self-model, configuration suggestions, improvements
 
 ### Store Integration
-- Use existing `vikram-store` for persistent data
-- Add evolution-specific tables if needed
-- Reuse existing transaction mechanisms
+- *Intended:* use `vikram-store`.
+- *Actual:* `vikram-evolution` depends on `rusqlite` directly and owns `evolution.db` (its own
+  SQLite file, schema v3). `vikram-store` and `vikram-evolution` are separate databases; the
+  runtime opens both.
 
 ### Kernel Integration
-- Evolution changes respect kernel's permission gates
-- Self-modification goes through kernel's effect system
-- Approval system integrates with kernel's grant system
+- *Intended:* evolution changes go through the kernel's permission gates and effect system.
+- *Actual:* no kernel exists. The engine has no path to a permission, tool, model or provider; the
+  only write surface is the three-key `ConfigSurface` allowlist.
 
 ### Policy Integration
-- Self-configuration respects mandatory floor
-- Security changes require higher autonomy level
-- Policy evaluation includes evolution constraints
+- Self-configuration respects the mandatory floor — by construction: the allowlist cannot name a
+  security key.
+- Security changes require higher autonomy level — classified only; nothing enforces the class.
+- Policy evaluation includes evolution constraints — not implemented.
 
 ### Tools Integration
-- Self-development creates new tools through ToolRegistry
-- Tool discovery and management through existing tool system
-- Tool performance metrics fed to evaluation engine
+- Self-development creates new tools through ToolRegistry — **not implemented.**
+  `SelfDevelopmentEngine` records stage results; it registers nothing.
+- Tool discovery and management through existing tool system — read-only inventory.
+- Tool performance metrics fed to evaluation engine — store tallies only.
 
 ### MCP Integration
 - MCP server discovery and management
@@ -443,54 +470,66 @@ enum ConfigTarget {
 - Skill versioning through existing system
 
 ### Agents/Bots/Hive Integration
-- Agent configuration through AgentManager
-- Hive collaboration lessons
-- Bot specialization development
+- Bot configuration through `BotManager`
+- Hive collaboration lessons — live (`HiveLearning`, 3 recent lessons per run)
+- Bot specialization development — not built
 
-## Data Flow
+## Data Flow (intended)
+
+The steps marked *(new)* are the parts that do not exist; the upper half does.
 
 ```
 User Request
     ↓
 Runtime Turn
     ↓
-Experience Collection (vikram-evolution)
+Experience Collection (vikram-evolution)          ← real
     ↓
-Reflection & Learning Proposals
+Reflection & Learning Proposals                    ← real
     ↓
-MAPE-K Monitor (new)
+MAPE-K Monitor (new)                               ← real, read-only probes
     ↓
-MAPE-K Analyze (new)
+MAPE-K Analyze (new)                               ← real
     ↓
-MAPE-K Plan (new)
+MAPE-K Plan (new)                                  ← real, bounded to engine-owned actions
     ↓
-Autonomy Level Check (new)
+Autonomy Level Check (new)                         ← classification only, not consulted
     ↓
-MAPE-K Execute (new)
+MAPE-K Execute (new)                               ← real, CLI or opt-in auto_cycle
     ↓
-Knowledge Update (new)
+Knowledge Update (new)                             ← real
     ↓
-Self-Model Update (new)
+Self-Model Update (new)                           ← real but no caller
     ↓
-Configuration/Code Change (new)
+Configuration/Code Change (new)                    ← config: 3 keys. Code: never
     ↓
-Verification (new)
+Verification (new)                                 ← record only
     ↓
-Recovery if Failed (new)
+Recovery if Failed (new)                           ← drift detection only
 ```
 
 ## Safety Guarantees
 
-1. **Never Weaken Security**: Security policies cannot be weakened through autonomous changes
-2. **Mandatory Floor**: Cannot be widened by evolution
-3. **Controlled Self-Modification**: Source code changes go through full lifecycle
-4. **Rollback Path**: Every change has a rollback mechanism
-5. **Verification Required**: Changes must be verified before integration
-6. **Audit Trail**: All actions logged
-7. **Approval Gates**: Sensitive changes require explicit approval
-8. **No Secret Exposure**: Secrets never stored in learned content
-9. **Injection Protection**: Learned content scanned for prompt injection
-10. **Resource Limits**: Autonomous operations respect resource constraints
+What holds today, and why:
+
+1. **Never Weaken Security** — true by construction: no code path from the engine to a permission,
+   provider, model or security setting.
+2. **Mandatory Floor** — cannot be widened by evolution; the `ConfigSurface` allowlist is three keys.
+3. **No Secret Exposure** — every recorded field is redacted and injection-scanned; a hit rejects
+   the whole record.
+4. **Injection Protection** — `sanitize_for_storage` on lessons, experiences, skill content.
+5. **Audit Trail** — proposal outcomes in `learning.json`, staged records in `engine_records`.
+
+What does not:
+
+6. **Controlled Self-Modification** — no source-code modification exists at all.
+7. **Rollback Path** — skills and config changes have one; source and "automatic rollback of failed
+   changes" do not.
+8. **Verification Required** — the 14-stage lifecycle records stage results from store evidence; it
+   does not run a build or a test.
+9. **Approval Gates** — real for skill proposals; the autonomy level of an action is classified but
+   never consulted before executing.
+10. **Resource Limits** — no autonomous operation runs long enough to need them.
 
 ## Implementation Plan
 
@@ -524,15 +563,17 @@ Phase 5: Testing
 
 ## Success Criteria
 
-1. Vikram correctly identifies its model and provider
-2. Vikram detects unavailable providers and switches to alternatives
-3. Vikram optimizes context usage based on patterns
-4. Vikram creates and improves skills autonomously
-5. Vikram identifies repeated failures and learns from them
-6. Vikram creates isolated code modifications safely
-7. Vikram detects failed modifications and rolls back
-8. Vikram preserves learning after restart
-9. Vikram delegates research and independent review
-10. Vikram evaluates whether improvements actually work
-11. Vikram respects approval and permission policies
-12. Vikram does not claim unimplemented capabilities exist
+Status at `101895d`, per item:
+
+1. Vikram correctly identifies its model and provider — **no.** Provider status is `Unknown`; never probed.
+2. Vikram detects unavailable providers and switches to alternatives — **no.** No provider switch path.
+3. Vikram optimizes context usage based on patterns — **partly.** It can write `context:memory_budget_tokens`.
+4. Vikram creates and improves skills autonomously — **no.** It proposes; a human approves.
+5. Vikram identifies repeated failures and learns from them — **yes.** Three same-signature verify failures raise a proposal.
+6. Vikram creates isolated code modifications safely — **no.**
+7. Vikram detects failed modifications and rolls back — **no.**
+8. Vikram preserves learning after restart — **yes.** `evolution.db` + `learning.json`.
+9. Vikram delegates research and independent review — **no.**
+10. Vikram evaluates whether improvements actually work — **partly.** Benchmarks re-run over recorded experiences; no outcome measurement.
+11. Vikram respects approval and permission policies — **yes,** structurally (three-key surface).
+12. Vikram does not claim unimplemented capabilities exist — **this document was the counterexample;** corrected above.

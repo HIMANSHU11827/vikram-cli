@@ -1,23 +1,35 @@
 # Hooks
 
+> Verified against `101895d` on 2026-11-27. Claims below were checked against the code; anything unverified was removed.
+
 Hooks are the extension surface for modifying the agent turn. A plugin contributes hooks through
-its manifest; the host evaluates them at five points inside the real turn loop. Nothing is
-replaced: the default context assembly, model call and tool execution still run, and the hook
-changes what they receive.
+its manifest; the host evaluates them at 14 points across the turn loop
+(`crates/vikram-runtime/src/hooks.rs`). Nothing is replaced: the default context assembly, model
+call and tool execution still run, and the hook changes what they receive.
 
 ## Points
 
-| Point | Runs | Permission | How its input is filtered |
+| Point | Runs | Permission | Input it judges |
 | --- | --- | --- | --- |
-| `turn_start` | Before the turn does anything | `agents` | The user's request text |
-| `context_build` | After the transcript and memory are assembled, before the model call | `agents` | The assembled context text |
-| `model_request` | Just before the provider call | `agents` | The request text |
-| `tool_call` | Before `tool.permission(...)` and before execution | `tools` | Tool name and arguments |
-| `tool_result` | After execution, before the result is spooled into the transcript | `tools` | Tool name, arguments and result text |
+| `session_start` | A session row is created and about to go live | `agents` | — |
+| `user_input` | A user message enters a turn, before it is durable | `agents` | The message text (rewritable) |
+| `turn_start` | The turn is accepted, about to assemble context | `agents` | The request text |
+| `context_build` | System prefix assembled, before the transcript is fitted | `agents` | The assembled context text |
+| `memory_recall` | Long-term memory is being read into the context | `tools` | Recalled text (withhold/rewrite) |
+| `model_request` | The completion request is built, before it is sent | `agents` | Request text; may cap output |
+| `tool_call` | A tool call is about to be judged by policy and run | `tools` | Tool name + arguments |
+| `memory_write` | A `memory.*` call is about to be judged and run | `tools` | Tool name + arguments |
+| `tool_result` | A tool returned, before its output is committed | `tools` | Tool name, arguments, result |
+| `response_delivery` | Assistant prose is about to be committed | `agents` | The reply text (rewritable) |
+| `turn_end` | The turn finished or failed, before `TurnFinished` | `agents` | Outcome name and details |
+| `delegation_start` | A delegated run is about to be spawned | `agents` | Delegation details |
+| `delegation_end` | A delegated answer is handed back | `agents` | Delegation details |
+| `session_end` | A session leaves the live set | `agents` | — |
 
-A `tool_call` hook therefore judges rewritten arguments, and a `tool_result` hook can withhold
-content from the model. There is deliberately no `turn_end` point: finalisation is synchronous, so
-a blocking hook there would stall the daemon instead of extending it.
+A tool-surface point (`tool_call`, `tool_result`, `memory_recall`, `memory_write`) requires the
+`tools` permission and accepts a `tool` glob; every other point requires `agents`. A `tool_call`
+hook therefore judges rewritten arguments, and a `tool_result` hook can withhold or replace content
+before the model sees it.
 
 ## Manifest
 
@@ -45,13 +57,16 @@ Conditions are case-insensitive substring tests except `tool`, which is a glob (
 A rule with no effect, an effect on the wrong point, or an unknown point is refused at load time
 and reported; it is not silently registered.
 
-Effects:
+Effects, and the points that accept them:
 
-- `deny` — refuse the operation. The first denial in the chain ends it.
-- `prepend` / `append` — system text before or after the assembled context.
-- `arguments_set` — a JSON object merged into the tool arguments (`tool_call` only).
-- `append_result` / `replace_result` / `set_ok` — rewrite a tool result (`tool_result` only).
-- `max_output_tokens` — cap the completion (`model_request` only).
+- `deny` — refuse the operation. The first denial in the chain ends it. Every point.
+- `prepend` / `append` — system text before or after the assembled context (and around the reply at
+  `response_delivery`). `user_input`, `memory_recall`, `context_build`, `model_request`,
+  `response_delivery`, `turn_start`.
+- `arguments_set` — a JSON object merged into the tool arguments. `tool_call` only.
+- `append_result` / `replace_result` / `set_ok` — rewrite a tool result. `tool_result` only.
+- `max_output_tokens` — cap the completion. `model_request` only.
+- `replace_text` — replace the point's prose. `user_input` and `response_delivery` only.
 
 ## Ordering and isolation
 
@@ -61,15 +76,19 @@ recorded and the chain continues. `HookRegistry::rejected` records every manifes
 refused and why.
 
 A plugin that declares a hook point without the matching permission is not registered at all.
-Process hooks additionally need the `process` permission (and `network` when their entry point
-runs a shell or interpreter).
+Process and wasm hooks additionally need an execution permission (`process` or `network`).
 
-## Process hooks
+## Process and wasm hooks
 
 A manifest with an `entry` also receives a `ProcessHook`. The entry point is invoked as
 `entry <point>`, gets the context as JSON on stdin, and writes a JSON effect object to stdout.
-It has five seconds; overrun is killed and recorded as a failure. `.sh`/`.bash` entries run under
-`sh`/`bash`, `.py` under `python3`, anything else directly.
+It has `HOOK_TIMEOUT` = 5 seconds; overrun is killed and recorded as a failure. `.sh`/`.bash`
+entries run under `sh`/`bash`, `.py` under `python3`, anything else directly.
+
+A `.wasm` module declared under `components.wasm` (or as the manifest `entry` when it carries the
+`.wasm` extension) runs in-process through `wasmi` inside the same permission envelope. It is not a
+sandbox substitute: reads and resolution stay strictly inside the plugin directory, and no
+filesystem or network host function is granted beyond what the plugin's permissions name.
 
 ## The shipped catalog
 

@@ -1,4 +1,5 @@
 use serde_json::{Value, json};
+use std::io::Write;
 use std::time::Duration;
 use vikram_contracts::{ActionKind, PermissionRequest, SideEffect, ToolCall, Trust, VikramError};
 
@@ -27,25 +28,180 @@ fn shell_invocation(command: &str) -> (String, Vec<String>) {
         (shell, vec!["-c".to_owned(), command.to_owned()])
     }
 }
+/// The wall clock a foreground command gets when the caller names no budget. It matches what the
+/// verification plan allows a build or a test (`verify/stack.rs`), so the same `cargo test` cannot
+/// finish under `verify` and be killed under `shell.run`.
+pub const DEFAULT_TIMEOUT_MS: u64 = 600_000;
+
+/// The most a caller may ask for. A foreground call that needs longer than this is a job to
+/// background, not something to park a turn on.
+pub const MAX_TIMEOUT_MS: u64 = 3_600_000;
+
+const MIN_TIMEOUT_MS: u64 = 1_000;
+
+/// One shell invocation: what to run, how long it may take, what to feed it, and whether it belongs
+/// in this call at all.
+struct ShellCall {
+    command: String,
+    timeout_ms: u64,
+    stdin: Option<String>,
+    background: bool,
+}
+
+impl ShellCall {
+    fn from_args(args: &Value) -> Result<Self, VikramError> {
+        Ok(Self {
+            command: arg_str(args, "command")?,
+            timeout_ms: args
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_TIMEOUT_MS)
+                .clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS),
+            stdin: args.get("stdin").and_then(Value::as_str).map(str::to_owned),
+            background: args
+                .get("background")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        })
+    }
+
+    /// A fixed invocation for the tools that own their command (`git`, `build.run`, `test.run`).
+    fn fixed(command: String, timeout_ms: u64) -> Self {
+        Self {
+            command,
+            timeout_ms,
+            stdin: None,
+            background: false,
+        }
+    }
+}
+
+/// One command's own log: where it is written, and the handle `output.read` pages it by.
+struct CommandLog {
+    handle: Option<String>,
+    path: std::path::PathBuf,
+}
+
+/// Distinguishes two logs created in the same millisecond by the same process.
+static LOG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_log_id(kind: &str) -> String {
+    let seq = LOG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!(
+        "{kind}-{}-{}-{seq}",
+        std::process::id(),
+        crate::types::now_ms()
+    )
+}
+
+/// A place for one command's own output. Inside a session it lands in the spillover store, so the
+/// same handle that pages a spooled result pages this log; outside one there is no store to write
+/// to and the path is all there is.
+fn log_for(ctx: &ToolContext, kind: &str) -> CommandLog {
+    let id = next_log_id(kind);
+    if let Some(path) = ctx.spill.store_path(&id) {
+        return CommandLog {
+            handle: Some(id),
+            path,
+        };
+    }
+    CommandLog {
+        handle: None,
+        path: std::env::temp_dir()
+            .join("vikram-shell")
+            .join(format!("{id}.log")),
+    }
+}
+
+/// How to read that log: by handle when the session can serve one, by path otherwise.
+fn page_hint(log: &CommandLog) -> String {
+    match &log.handle {
+        Some(handle) => format!(
+            "output.read(id=\"{handle}\", offset=0, limit={})",
+            crate::spill::SPILL_READ_LIMIT
+        ),
+        None => format!("fs.read(path=\"{}\", offset=0)", log.path.display()),
+    }
+}
+
+/// Stage what a command reads on stdin in a file.
+///
+/// The shell string the operator approved is the one that runs, so a prompt cannot be fed by
+/// rewriting it into a heredoc: the approved text and the executed text have to stay identical.
+fn stage_stdin(text: &str) -> Result<(std::fs::File, std::path::PathBuf), String> {
+    let dir = std::env::temp_dir().join("vikram-shell");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    let path = dir.join(format!("{}.txt", next_log_id("stdin")));
+    std::fs::write(&path, text)
+        .map_err(|e| format!("could not stage stdin at {}: {e}", path.display()))?;
+    let file = std::fs::File::open(&path)
+        .map_err(|e| format!("could not open staged stdin at {}: {e}", path.display()))?;
+    Ok((file, path))
+}
+
+fn shell_command(call: &ShellCall, ctx: &ToolContext) -> std::process::Command {
+    let (program, args) = shell_invocation(&call.command);
+    let mut cmd = std::process::Command::new(&program);
+    cmd.args(&args);
+    ctx.sandbox.wrap_command(&mut cmd, &ctx.workspace_root);
+    cmd.current_dir(&ctx.workspace_root);
+    cmd
+}
+
+/// The body as the transcript should receive it.
+///
+/// With a spool behind the session the original is handed up whole: the host persists it and only
+/// then builds the digest, which is the one order in which `output.read` can return a middle. A
+/// tool that cuts first makes the persisted copy a cut copy while its pointer still names it as the
+/// place to find what is missing. Without a spool the hard cap is all that protects the transcript,
+/// and its marker says what that cost.
+fn carried(body: String, ctx: &ToolContext) -> String {
+    if ctx.spill.enabled() {
+        body
+    } else {
+        truncated(body)
+    }
+}
+
 /// Shared implementation of the RunShell execution pattern: spawn a shell command in
-/// `ctx.workspace_root`, capture stdout+stderr, enforce a timeout, truncate output.
+/// `ctx.workspace_root`, capture stdout+stderr, enforce a timeout, hand the result up whole.
 ///
 /// Enforcement: the command is wrapped by `ctx.sandbox` (bubblewrap on Linux,
 /// Seatbelt on macOS, Job-Objects stub / pass-through elsewhere with a degradation
 /// notice). Policy still gates the call before this runs; the sandbox shrinks what
 /// the running process can do. When the sandbox is not enforced, a one-line notice
 /// is appended so the model never mistakes host execution for isolation.
-fn run_shell_command(command: &str, ctx: &ToolContext, timeout_ms: u64) -> ToolOutput {
-    let (program, args) = shell_invocation(command);
-    let mut cmd = std::process::Command::new(&program);
-    cmd.args(&args);
-    ctx.sandbox.wrap_command(&mut cmd, &ctx.workspace_root);
+fn run_shell_command(call: &ShellCall, ctx: &ToolContext) -> ToolOutput {
+    if call.background {
+        return spawn_in_background(call, ctx);
+    }
+    let mut cmd = shell_command(call, ctx);
     let sandbox_note = ctx.sandbox.enforcement_notice();
-    cmd.current_dir(&ctx.workspace_root);
+    let mut staged: Option<std::path::PathBuf> = None;
+    match &call.stdin {
+        Some(text) => match stage_stdin(text) {
+            Ok((file, path)) => {
+                cmd.stdin(std::process::Stdio::from(file));
+                staged = Some(path);
+            }
+            Err(e) => {
+                return ToolOutput {
+                    content: e,
+                    ok: false,
+                };
+            }
+        },
+        // Stdin is fed or closed, never inherited: a command reading the operator's terminal is not
+        // part of running a build, and a prompt nobody answers would hang to the deadline.
+        None => {
+            cmd.stdin(std::process::Stdio::null());
+        }
+    }
 
     let (output, timed_out) = match crate::verification::wait_with_timeout(
         &mut cmd,
-        Duration::from_millis(timeout_ms),
+        Duration::from_millis(call.timeout_ms),
         ctx.cancel.as_ref(),
     ) {
         Ok(crate::verification::WaitOutcome::Finished(output)) => (output, false),
@@ -57,6 +213,9 @@ fn run_shell_command(command: &str, ctx: &ToolContext, timeout_ms: u64) -> ToolO
             };
         }
     };
+    if let Some(path) = staged {
+        let _ = std::fs::remove_file(path);
+    }
     let mut body = String::new();
     body.push_str(&String::from_utf8_lossy(&output.stdout));
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -69,12 +228,23 @@ fn run_shell_command(command: &str, ctx: &ToolContext, timeout_ms: u64) -> ToolO
     }
     if timed_out {
         // The marker rides with the partial output instead of replacing it: what the command
-        // produced before the deadline is the whole reason anyone ran it.
+        // produced before the deadline is the whole reason anyone ran it. The log it is preserved in
+        // is the difference between "it failed" and "here is where to look, or how to let it finish".
         if !body.is_empty() && !body.ends_with('\n') {
             body.push('\n');
         }
+        let log = log_for(ctx, "timeout");
+        if let Some(parent) = log.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&log.path, &body);
         body.push_str(&format!(
-            "[command timed out after {timeout_ms} ms — output above is partial]"
+            "[command timed out after {} ms and was killed — it did not finish, so the output above is only what it produced before the deadline]\n\
+             [that output is preserved at {} — page it with {}]\n\
+             [raise timeout_ms (ceiling {MAX_TIMEOUT_MS} ms) or set background=true to let it finish outside this call]",
+            call.timeout_ms,
+            log.path.display(),
+            page_hint(&log)
         ));
     }
     if body.trim().is_empty() {
@@ -93,8 +263,111 @@ fn run_shell_command(command: &str, ctx: &ToolContext, timeout_ms: u64) -> ToolO
         );
     }
     ToolOutput {
-        content: truncated(body),
+        content: carried(body, ctx),
         ok: output.status.success() && !timed_out,
+    }
+}
+
+/// Start a command that outlives the call, and answer with what it takes to watch it.
+///
+/// A build, a test suite or a dev server is a normal thing to want and an abnormal thing to block a
+/// turn on. This returns the pid and the log path immediately; the command's output goes to the log
+/// as it arrives, and a watcher thread reaps the child and appends its exit status so the last line
+/// of the log says whether it is still running.
+fn spawn_in_background(call: &ShellCall, ctx: &ToolContext) -> ToolOutput {
+    let log = log_for(ctx, "bg");
+    if let Some(parent) = log.path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut file = match std::fs::File::create(&log.path) {
+        Ok(file) => file,
+        Err(e) => {
+            return ToolOutput {
+                content: format!("could not open a log at {}: {e}", log.path.display()),
+                ok: false,
+            };
+        }
+    };
+    // The header makes the log self-describing: found in the store an hour later it still names the
+    // command that wrote it.
+    let _ = writeln!(file, "[background] {}", call.command);
+    let mut cmd = shell_command(call, ctx);
+    let sandbox_note = ctx.sandbox.enforcement_notice();
+    match file.try_clone() {
+        Ok(stdout) => cmd.stdout(std::process::Stdio::from(stdout)),
+        Err(e) => {
+            return ToolOutput {
+                content: format!(
+                    "could not duplicate {} for the command's output: {e}",
+                    log.path.display()
+                ),
+                ok: false,
+            };
+        }
+    };
+    cmd.stderr(std::process::Stdio::from(file));
+    match &call.stdin {
+        Some(text) => match stage_stdin(text) {
+            // The staged file outlives the call on purpose: the command may read it long after the
+            // turn that started it has moved on.
+            Ok((stdin, _staged)) => cmd.stdin(std::process::Stdio::from(stdin)),
+            Err(e) => {
+                return ToolOutput {
+                    content: e,
+                    ok: false,
+                };
+            }
+        },
+        None => cmd.stdin(std::process::Stdio::null()),
+    };
+    // Its own process group: the job must survive the call that started it, and must not be killed
+    // by a deadline that was written for the caller.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            return ToolOutput {
+                content: format!("failed to start `{}` in the background: {e}", call.command),
+                ok: false,
+            };
+        }
+    };
+    let pid = child.id();
+    // Nothing else waits on this child, and a child nobody waits on becomes a zombie whose fate the
+    // log never records. The watcher waits, writes the exit status, and returns.
+    let log_path = log.path.clone();
+    std::thread::spawn(move || {
+        let code = child.wait().ok().and_then(|status| status.code());
+        if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&log_path) {
+            let _ = writeln!(
+                file,
+                "[background] exit {}",
+                code.map(|c| c.to_string())
+                    .unwrap_or_else(|| "by signal".to_owned())
+            );
+        }
+    });
+    let mut body = format!(
+        "[background] started `{}` (pid {pid}) in {}; it keeps running after this call returns",
+        call.command,
+        ctx.workspace_root.display()
+    );
+    body.push_str(&format!(
+        "\n[background] its output is being written to {}",
+        log.path.display()
+    ));
+    body.push_str(&format!(
+        "\n[background] poll it instead of waiting: {} pages the log, and the last line `[background] exit N` means the command finished",
+        page_hint(&log)
+    ));
+    append_sandbox_note(&mut body, &sandbox_note);
+    ToolOutput {
+        content: body,
+        ok: true,
     }
 }
 
@@ -126,12 +399,29 @@ impl Tool for RunShell {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "shell.run".into(),
-            description: "Run a shell command in the workspace.".into(),
+            description: format!(
+                "Run a shell command in the workspace. A foreground call gets {DEFAULT_TIMEOUT_MS} ms \
+                 by default (the same budget `verify` allows a build) and up to {MAX_TIMEOUT_MS} ms; \
+                 `background` starts the command, returns its pid and log path at once, and leaves it \
+                 running so a build, a test suite or a dev server is polled instead of blocked on; \
+                 `stdin` feeds a scriptable prompt without a heredoc."
+            ),
             schema: json!({
                 "type": "object",
                 "properties": {
                     "command": {"type": "string"},
-                    "timeout_ms": {"type": "integer"}
+                    "timeout_ms": {
+                        "type": "integer",
+                        "description": format!("foreground wall clock in ms; default {DEFAULT_TIMEOUT_MS}, ceiling {MAX_TIMEOUT_MS}")
+                    },
+                    "stdin": {
+                        "type": "string",
+                        "description": "text fed to the command's standard input; closed when absent"
+                    },
+                    "background": {
+                        "type": "boolean",
+                        "description": "start detached and return the pid and log path instead of waiting"
+                    }
                 },
                 "required": ["command"]
             }),
@@ -172,13 +462,7 @@ impl Tool for RunShell {
     }
 
     fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
-        let command = arg_str(args, "command")?;
-        let timeout_ms = args
-            .get("timeout_ms")
-            .and_then(Value::as_u64)
-            .unwrap_or(30_000)
-            .clamp(1_000, 120_000);
-        Ok(run_shell_command(&command, ctx, timeout_ms))
+        Ok(run_shell_command(&ShellCall::from_args(args)?, ctx))
     }
 }
 
@@ -410,7 +694,7 @@ impl Tool for Git {
                 });
             }
         };
-        Ok(run_shell_command(&command, ctx, 30_000))
+        Ok(run_shell_command(&ShellCall::fixed(command, 30_000), ctx))
     }
 }
 
@@ -458,7 +742,10 @@ impl Tool for BuildRun {
                 ok: false,
             });
         };
-        Ok(run_shell_command(&command, ctx, 120_000))
+        Ok(run_shell_command(
+            &ShellCall::fixed(command, DEFAULT_TIMEOUT_MS),
+            ctx,
+        ))
     }
 }
 
@@ -504,7 +791,10 @@ impl Tool for TestRun {
                 ok: false,
             });
         };
-        Ok(run_shell_command(&command, ctx, 120_000))
+        Ok(run_shell_command(
+            &ShellCall::fixed(command, DEFAULT_TIMEOUT_MS),
+            ctx,
+        ))
     }
 }
 
@@ -771,5 +1061,218 @@ mod tests {
         let before = body.clone();
         append_denial(&mut body, None);
         assert_eq!(body, before);
+    }
+
+    fn workspace(dir: &std::path::Path) -> ToolContext {
+        ToolContext {
+            workspace_root: dir.to_path_buf(),
+            ..ToolContext::default()
+        }
+    }
+
+    fn spooling(dir: &std::path::Path, session: &vikram_contracts::SessionId) -> ToolContext {
+        ToolContext {
+            workspace_root: dir.to_path_buf(),
+            spill: crate::spill::Spill::for_session(dir, session),
+            ..ToolContext::default()
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_default_budget_is_the_verification_budget_and_a_slow_child_finishes() {
+        // `verify` waits 600 s for a build. The same command must not be killed by the other tool.
+        assert_eq!(DEFAULT_TIMEOUT_MS, 600_000);
+        assert_eq!(MAX_TIMEOUT_MS, 3_600_000);
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = workspace(dir.path());
+        let started = std::time::Instant::now();
+        let out = run_shell_command(
+            &ShellCall::fixed("sleep 2; echo finished".to_owned(), DEFAULT_TIMEOUT_MS),
+            &ctx,
+        );
+        assert!(out.ok, "{}", out.content);
+        assert!(out.content.contains("finished"), "{}", out.content);
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(2),
+            "the child ran to completion instead of being killed early"
+        );
+        assert!(!out.content.contains("timed out"), "{}", out.content);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_foreground_timeout_says_it_was_killed_and_names_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = workspace(dir.path());
+        let out = run_shell_command(
+            &ShellCall::fixed(
+                "echo before-timeout; sleep 30; echo never-reached".to_owned(),
+                MIN_TIMEOUT_MS,
+            ),
+            &ctx,
+        );
+        assert!(!out.ok, "a killed command is not a success");
+        assert!(
+            out.content.contains("timed out after 1000 ms"),
+            "{}",
+            out.content
+        );
+        assert!(
+            out.content.contains("did not finish"),
+            "the model is told the command was cut off, not that it failed: {}",
+            out.content
+        );
+        assert!(
+            out.content.contains("background=true"),
+            "the way out is named: {}",
+            out.content
+        );
+        assert!(!out.content.contains("never-reached"));
+        let path = out
+            .content
+            .lines()
+            .find_map(|line| line.split("preserved at ").nth(1))
+            .and_then(|rest| rest.split(' ').next())
+            .expect("the timeout names the log file");
+        let logged = std::fs::read_to_string(path).expect("the log exists");
+        assert!(logged.contains("before-timeout"), "{logged}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_background_command_returns_a_pid_and_a_log_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = vikram_contracts::SessionId::generate();
+        let ctx = spooling(dir.path(), &session);
+        let call = ShellCall {
+            command: "sleep 2; echo background-finished".to_owned(),
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            stdin: None,
+            background: true,
+        };
+        let started = std::time::Instant::now();
+        let out = run_shell_command(&call, &ctx);
+        let elapsed = started.elapsed();
+        assert!(out.ok, "{}", out.content);
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "the call returned before the command finished: {elapsed:?}"
+        );
+        assert!(
+            out.content.contains("(pid "),
+            "the pid is in the answer: {}",
+            out.content
+        );
+        assert!(
+            out.content
+                .contains("keeps running after this call returns"),
+            "{}",
+            out.content
+        );
+        let handle = out
+            .content
+            .split("output.read(id=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("the log is addressable by a handle")
+            .to_owned();
+        // The watcher reaps the child and records how it ended; polling the log is what the model
+        // is told to do, so this asserts that poll actually converges.
+        let spill = crate::spill::Spill::for_session(dir.path(), &session);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let log = spill
+                .read(&handle, 0, crate::spill::SPILL_READ_LIMIT)
+                .unwrap();
+            assert!(
+                log.contains("[background] sleep 2; echo background-finished"),
+                "the log names the command: {log}"
+            );
+            if log.contains("background-finished") && log.contains("[background] exit 0") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the log never recorded the exit: {log}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdin_is_fed_to_a_command_that_asks_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = workspace(dir.path());
+        let call = ShellCall {
+            command: "cat".to_owned(),
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            stdin: Some("hello from stdin\n".to_owned()),
+            background: false,
+        };
+        let out = run_shell_command(&call, &ctx);
+        assert!(out.ok, "{}", out.content);
+        assert!(out.content.contains("hello from stdin"), "{}", out.content);
+        assert!(!out.content.contains("timed out"), "{}", out.content);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_result_too_big_to_carry_is_handed_up_whole_so_the_host_can_spool_it() {
+        // The middle of this output is the only line anyone would want, and it sits well inside the
+        // span a head+tail cut would drop.
+        let command = "i=0; while [ $i -lt 800 ]; do echo \"head line $i padding padding padding\";                        i=$((i+1)); done;                        echo BUILD-ERROR-9f3: the actual failure;                        i=0; while [ $i -lt 800 ]; do echo \"tail line $i padding padding padding\";                        i=$((i+1)); done";
+        let dir = tempfile::tempdir().unwrap();
+        let session = vikram_contracts::SessionId::generate();
+        let spooling_ctx = spooling(dir.path(), &session);
+        let out = run_shell_command(
+            &ShellCall::fixed(command.to_owned(), DEFAULT_TIMEOUT_MS),
+            &spooling_ctx,
+        );
+        assert!(out.ok, "{}", out.content);
+        let at = out
+            .content
+            .find("BUILD-ERROR-9f3")
+            .expect("the middle reaches the host");
+        assert!(
+            out.content.len() > MAX_TOOL_OUTPUT,
+            "the tool must not cut what the host can persist: {} bytes",
+            out.content.len()
+        );
+
+        // What the host does with it: persist the original, then digest the transcript copy.
+        let spill = crate::spill::Spill::for_session(dir.path(), &session);
+        let handle = spill
+            .write("call-1", &out.content)
+            .expect("the original is stored");
+        let read = spill.read(&handle, at.saturating_sub(40), 200).unwrap();
+        assert!(
+            read.contains("BUILD-ERROR-9f3: the actual failure"),
+            "the marker in the middle is recoverable from the persisted file: {read}"
+        );
+
+        // Without a store the cap still holds, and its marker says the span is gone.
+        let unspooled = workspace(dir.path());
+        let cut = run_shell_command(
+            &ShellCall::fixed(command.to_owned(), DEFAULT_TIMEOUT_MS),
+            &unspooled,
+        );
+        assert!(cut.content.len() < out.content.len());
+        assert!(cut.content.len() <= MAX_TOOL_OUTPUT + 200);
+        assert!(
+            cut.content.contains(crate::spill::ELIDED_MARKER),
+            "{}",
+            &cut.content[cut.content.len().saturating_sub(300)..]
+        );
+        assert!(
+            cut.content.contains("not recoverable"),
+            "the marker does not pretend the span can be fetched: {}",
+            &cut.content[cut.content.len().saturating_sub(300)..]
+        );
+        assert!(
+            !cut.content.contains("BUILD-ERROR-9f3"),
+            "the middle was dropped"
+        );
     }
 }

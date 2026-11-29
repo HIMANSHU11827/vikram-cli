@@ -173,6 +173,14 @@ pub fn apply_setting(config: &mut Config, key: &str, value: &str) -> Result<(), 
             .parse::<u64>()
             .map(|v| config.context.hive_budget_tokens = v)
             .map_err(|_| "expected an integer".to_owned()),
+        "context.max_live_workers" => value
+            .parse::<usize>()
+            .map(|v| config.context.max_live_workers = v)
+            .map_err(|_| "expected an integer".to_owned()),
+        "context.worker_budget_tokens" => value
+            .parse::<u64>()
+            .map(|v| config.context.worker_budget_tokens = v)
+            .map_err(|_| "expected an integer".to_owned()),
         "context.project_budget_tokens" => value
             .parse::<u64>()
             .map(|v| config.context.project_budget_tokens = v)
@@ -1043,6 +1051,16 @@ mod tests {
                 "`{key}` is a key `config set` accepts"
             );
         }
+    }
+
+    #[test]
+    fn the_delegation_limits_are_keys_the_command_accepts() {
+        let mut config = base_config();
+        apply_setting(&mut config, "context.max_live_workers", "6").expect("a worker count");
+        apply_setting(&mut config, "context.worker_budget_tokens", "120000")
+            .expect("a token ceiling");
+        assert_eq!(config.context.max_live_workers, 6);
+        assert_eq!(config.context.worker_budget_tokens, 120_000);
     }
 
     #[test]

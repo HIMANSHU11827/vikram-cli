@@ -894,6 +894,15 @@ impl SessionView {
         }
     }
 
+    /// Content arrived. Follow it only when the reader is already at the bottom: a delta that
+    /// dragged the viewport back down made it impossible to read anything above the stream, and
+    /// the turn had not finished — the reader was pushed off the line they were on every 60 ms.
+    pub fn arrived(&mut self) {
+        if self.scroll == 0 {
+            self.follow = true;
+        }
+    }
+
     /// Stop the clock and keep the duration. A turn that never started is left alone rather than
     /// credited with a duration it did not have.
     pub fn mark_settled(&mut self) {
@@ -999,6 +1008,14 @@ impl SessionView {
         }
     }
 }
+
+/// Which of the answers the approvals panel highlights when it opens: `Deny`, at index 1 of
+/// [`crate::widgets::APPROVAL_ACTIONS`].
+///
+/// Deny-first is the whole point: the panel opens by itself when a request arrives, so the answer
+/// under the cursor is the one an `Enter` already in flight will give. Approving must cost a
+/// deliberate move, never a keystroke the operator was typing for someone else.
+pub const APPROVAL_ACTION_DENY: usize = 1;
 
 #[derive(Debug)]
 pub struct App {
@@ -1139,7 +1156,7 @@ impl App {
             workspace_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             mode: PermissionMode::default(),
             approval_selection: 0,
-            approval_action: 0,
+            approval_action: APPROVAL_ACTION_DENY,
             bot_selection: 0,
             pending_question: None,
             in_flight_question: None,
@@ -1683,7 +1700,7 @@ impl App {
                     });
                     view.turn = TurnState::Streaming;
                     view.mark_working();
-                    view.follow = true;
+                    view.arrived();
                 }
             }
             RuntimeEvent::StreamDelta {
@@ -1701,7 +1718,7 @@ impl App {
                             })
                         }
                     }
-                    view.follow = true;
+                    view.arrived();
                 }
             }
             RuntimeEvent::StreamThinkingDelta {
@@ -1714,7 +1731,7 @@ impl App {
                         Some(buf) => buf.push_str(&text),
                         None => view.streaming_thought = Some(text),
                     }
-                    view.follow = true;
+                    view.arrived();
                 }
             }
             RuntimeEvent::MessageCommitted { session, message } => {
@@ -1724,7 +1741,7 @@ impl App {
                         view.streaming = None;
                     }
                     view.messages.push(message);
-                    view.follow = true;
+                    view.arrived();
                     if active_id.as_ref() != Some(&session) {
                         view.unread += 1;
                     }
@@ -1820,6 +1837,7 @@ impl App {
                 session,
                 turn: _,
                 state,
+                outcome: _,
             } => {
                 if let Some(view) = self.session_by_id(&session) {
                     view.turn = state;
@@ -1858,7 +1876,9 @@ impl App {
                 if self.overlay.is_none() {
                     self.overlay = Some(Overlay::Approvals { scroll: 0 });
                     self.approval_selection = 0;
-                    self.approval_action = 0;
+                    // Deny is the answer under the cursor: a request that arrives while the
+                    // operator is typing must not be approved by the Enter they were sending.
+                    self.approval_action = APPROVAL_ACTION_DENY;
                 }
             }
             RuntimeEvent::ApprovalResolved { approval, allowed } => {
@@ -2254,6 +2274,33 @@ mod tests {
         assert!(lines[1].contains("partial"), "the row carries its state");
         assert!(lines[1].contains("attempt 2"), "a retried worker says so");
         assert!(lines[1].contains("1 note(s) waiting"));
+    }
+
+    #[test]
+    fn an_arriving_approval_highlights_deny_so_enter_cannot_approve_it() {
+        let mut app = App::new(false);
+        app.on_event(RuntimeEvent::ApprovalRequested(ApprovalPrompt {
+            approval: ApprovalId::generate(),
+            session: SessionId::generate(),
+            verb: "shell.run".to_owned(),
+            resource: "rm -rf build".to_owned(),
+            reason: "destructive".to_owned(),
+            amendment: None,
+            preview: None,
+        }));
+        assert!(
+            matches!(app.overlay, Some(Overlay::Approvals { .. })),
+            "the panel opens by itself"
+        );
+        assert_eq!(
+            app.approval_action, APPROVAL_ACTION_DENY,
+            "deny-first: the highlighted answer must be the one that refuses"
+        );
+        assert_eq!(
+            crate::widgets::APPROVAL_ACTIONS[APPROVAL_ACTION_DENY],
+            "Deny",
+            "the constant and the button list must not drift apart"
+        );
     }
 
     #[test]

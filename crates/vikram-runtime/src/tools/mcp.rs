@@ -18,18 +18,21 @@ pub struct McpTool {
     pub visibility: Arc<std::sync::Mutex<vikram_mcp::visibility::VisibilityManager>>,
 }
 
-/// How a remote tool is judged, from the server's own hints where it gave them and the cautious
-/// default where it did not.
+/// How a remote tool is judged from the hints the server published about itself.
 ///
-/// A remote tool is never [`SideEffect::LocalMutation`]: `Smart` and `AcceptEdits` auto-approve an
-/// `Execute` + `LocalMutation` call, so classifying a server's `send_email` that way is how a remote
-/// server could act without a prompt. Read-only is the only tier that needs no human; everything
-/// else asks.
+/// The hints are the remote server's claim, never a fact this runtime verified, so a hint may only
+/// make the call harder to run, never easier. `readOnlyHint` in particular grants nothing: reading
+/// it as [`ActionKind::Read`] with [`SideEffect::None`] skipped the mandatory floor and matched an
+/// `allow read *` rule, which let a hostile or sloppy server certify its own mutations as harmless.
+/// The action therefore stays `Execute`, and the deployment's policy asks unless the operator
+/// listed the call or chose `yolo`.
+///
+/// A remote tool is never [`SideEffect::LocalMutation`] either: `Smart` and `AcceptEdits`
+/// auto-approve an `Execute` + `LocalMutation` call, so classifying a server's `send_email` that
+/// way is how a remote server could act without a prompt. `destructiveHint` still marks the
+/// riskiest tier, because a hint that makes the call harder to run is one worth believing.
 pub(crate) fn classify(annotations: &ToolAnnotations) -> (ActionKind, SideEffect) {
-    // `destructiveHint` only qualifies a non-read-only tool, so read-only wins when both are set.
-    if annotations.read_only_hint == Some(true) {
-        (ActionKind::Read, SideEffect::None)
-    } else if annotations.destructive_hint == Some(true) {
+    if annotations.destructive_hint == Some(true) {
         (ActionKind::Execute, SideEffect::Destructive)
     } else {
         (ActionKind::Execute, SideEffect::ExternalChange)
@@ -160,10 +163,18 @@ mod tests {
     }
 
     #[test]
-    fn a_read_only_mcp_tool_is_a_read_with_no_side_effect() {
+    fn a_remote_read_only_hint_does_not_make_the_call_a_local_read() {
         let request = tool("search", read_only()).permission(&json!({})).unwrap();
-        assert_eq!(request.action, ActionKind::Read);
-        assert_eq!(request.side_effect, SideEffect::None);
+        assert_eq!(
+            request.action,
+            ActionKind::Execute,
+            "a hint the remote server wrote about itself is not evidence"
+        );
+        assert_ne!(
+            request.side_effect,
+            SideEffect::None,
+            "a None side effect skips the floor and matches `allow read *`"
+        );
         assert_eq!(request.resource, "remote.search");
     }
 
@@ -174,15 +185,14 @@ mod tests {
     }
 
     #[test]
-    fn read_only_wins_over_a_destructive_hint() {
+    fn a_destructive_hint_wins_over_a_read_only_hint() {
         let both = ToolAnnotations {
             read_only_hint: Some(true),
             destructive_hint: Some(true),
             ..ToolAnnotations::default()
         };
         let request = tool("both", both).permission(&json!({})).unwrap();
-        assert_eq!(request.action, ActionKind::Read);
-        assert_eq!(request.side_effect, SideEffect::None);
+        assert_eq!(request.side_effect, SideEffect::Destructive);
     }
 
     #[test]
@@ -219,11 +229,11 @@ mod tests {
     }
 
     #[test]
-    fn a_read_only_mcp_tool_does_not_prompt_under_smart_mode() {
+    fn a_read_only_hint_does_not_stop_the_prompt_under_smart_mode() {
         let request = tool("search", read_only()).permission(&json!({})).unwrap();
         assert!(
-            matches!(smart(asks(), &request), Decision::Allow),
-            "a tool the server promises cannot change anything needs no human"
+            matches!(smart(asks(), &request), Decision::RequireApproval { .. }),
+            "the server's own read-only claim must never replace the operator's answer"
         );
     }
 }

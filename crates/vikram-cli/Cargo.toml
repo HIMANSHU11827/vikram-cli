@@ -17,6 +17,7 @@ vikram-skills.workspace = true
 vikram-tui.workspace = true
 vikram-store.workspace = true
 vikram-mcp.workspace = true
+vikram-acp.workspace = true
 vikram-daemon.workspace = true
 vikram-policy.workspace = true
 vikram-gateway = { path = "../vikram-gateway" }

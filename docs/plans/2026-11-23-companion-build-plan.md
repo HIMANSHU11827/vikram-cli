@@ -1,5 +1,20 @@
 # Vikram build plan — from the capability ledger to a working assistant
 
+> **Status: implemented (work order, kept current).** Written 2026-11-23 and last maintained
+> 2026-11-24.
+> Verified against `101895d` on 2026-11-27 by re-locating the named acceptance tests
+> and the production symbols they prove.
+> **Shipped:** all of P1.1-P1.3, P2.4-P2.6, P3.7-P3.9, P4.10-P4.12, P5.13-P5.16, P6.18, plus the
+> Cycle 2-5 additions (`likely_next_step`, `HostProfile`/`machine_line`, `worker.resume` /
+> `resume_partial_turn`, `project_disk_fill`, `configure_integrity_watch`, `routing::best_model`,
+> `vikram workers`, `vikram evolution trial`, `embed.rs`). Every "done" row below has a test symbol
+> in the tree at this commit.
+> **Not shipped:** P6.17 `▲ degraded` and the test `the_status_glyph_follows_liveness` (the plan
+> already marks this partial), and anything needing hardware or a model not in the tree (§7 of the
+> ledger).
+> This file is the design record for work that landed; it is not a promise list. Current work
+> order: `docs/plans/2026-11-27-feel-fix.md`.
+
 Status: 2026-11-23. Companion to `docs/plans/2026-11-23-companion-capabilities.md`, which holds all
 85 capabilities with `path:line` evidence and their status. This file is the work order: what is
 built next, in what order, and what test proves it.

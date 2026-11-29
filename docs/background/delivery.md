@@ -1,5 +1,8 @@
 # Where a result goes
 
+**Implemented** — all five targets (`none`, `local`, `webhook:`, `session:`, `model:`) exist, and the "Background reports" fallback with a remembered `delivery.session` id is real (`crates/vikram-daemon/src/notify.rs`, `postbox.rs`).
+> Verified against `101895d` on 2026-11-27.
+
 Every finished run produces one `Notice` and hands it to the destination the job
 was created with. `--target` decides:
 

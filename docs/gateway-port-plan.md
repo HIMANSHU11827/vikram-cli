@@ -1,6 +1,9 @@
 # VIKRAM gateway port plan — hermes-agent → Rust
 
-Status: **implemented — 27 platform adapters ported and wired** (see
+> **Partial** — the platform layer is a real port (27 platforms, 1,246 tests) and `vikram gateway` runs them against the runtime, but five foundation modules the plan below lists do not exist, and the lazy registry that would let a plugin add a platform has no caller.
+> Verified against `101895d` on 2026-11-27.
+
+Status: **adapters implemented; foundation partial** (see
 [`gateway-platforms.md`](gateway-platforms.md) for the measured inventory). This file is kept as the
 port plan: the module map, the invariants and the decisions that shaped the code. Sections that
 describe work in progress are historical.
@@ -8,7 +11,8 @@ describe work in progress are historical.
 Progress: foundation modules landed — `event.rs`, `routing.rs`, `platform.rs`, `access.rs`,
 `pairing.rs`, `delivery.rs`, `media_fetch.rs`, `registry.rs`, `host.rs`, `ingress.rs`, `socket.rs`,
 `transport.rs`, `jwt.rs`, `helpers.rs`, then one adapter per platform under `platforms/`.
-`cargo test -p vikram-gateway` is the check; the runtime compiles.
+`cargo test -p vikram-gateway` is the check: 1,246 tests, 0 failed, verified at this commit.
+The crate compiles without `vikram-runtime` on purpose; the CLI crate supplies the runtime.
 
 ## Goal
 
@@ -31,7 +35,7 @@ Reference implementation to mirror: `gateway/platforms/ADDING_A_PLATFORM.md`.
 
 ## VIKRAM target
 
-Workspace `/home/himanshu/Desktop/VIKRAM-CLI`, 20 crates, resolver 3, edition 2024,
+Workspace `/home/himanshu/Desktop/VIKRAM-CLI`, 23 crates, resolver 3, edition 2024,
 rust-version 1.89, license `MIT OR Apache-2.0`.
 
 Gateway plugs into: `vikram_runtime::{Runtime, RuntimeHandle, EventBus}`
@@ -51,9 +55,13 @@ Existing building blocks to reuse (do not duplicate):
 - `vikram-daemon` — cron/notify/postbox pattern, closest sibling, analogue of gateway "proactive delivery"
 - `reqwest` (workspace dep, rustls + json + stream + http2), `tokio`, `rusqlite` bundled
 
-VIKRAM has **zero** messaging/egress code today; this is greenfield in-crate territory.
+VIKRAM had **zero** messaging/egress code when this plan was written; it was greenfield in-crate
+territory. The crate now exists and the port is done.
 
 ## Port order
+
+Historical: all five batches landed. Kept because the machinery-first ordering is what the code
+still follows.
 
 1. **Foundation** (this doc gets filled in once agent briefs land)
    - crate skeleton, platform trait + event model
@@ -99,6 +107,15 @@ Each platform port = one PR-sized unit: contract impl + real tests + doc update.
 
 ### Invariants that MUST hold
 
+Held and tested today: 1 (passive check vs active install split exists in `registry.rs`, though that
+module is unused), 2 (`routing.rs`, byte-compatible key), 5 (`delivery.rs` `flood_not_before`),
+6 (`partial_overflow` + `delivered_chunks`/`total_chunks`), 9 (`access.rs`, default-deny with
+`authorize_source` on every inbound event).
+
+Not held: 3 (config precedence is env + `.env` + `gateway.json` toggles; no yaml, no
+`_enabled_explicit` marker), 4 (no multiplex), 7 (streamed finals do create ledger rows through the
+same `send` path), 8 (no silent-narration suppression).
+
 1. Two-phase plugin registration: bundled platforms register lazily via deferred loaders (no `plugins.enabled` required);
    user/project platforms require explicit `plugins.enabled` opt-in. passive `check_fn` never installs deps; active
    `ensure_deps_fn` may install at connect-time only. Conflation caused boot loops (#79812/#64674).
@@ -120,18 +137,23 @@ Each platform port = one PR-sized unit: contract impl + real tests + doc update.
 |---|---|
 | `event.py` (MessageEvent/MessageType/SessionSource models) | `event.rs` |
 | `platforms/base.py` contract + capability flags + defaulted helpers | `platform.rs` (trait + defaults) + `helpers.rs` (fence-aware chunker, split_markdown_atoms) |
-| `platforms/delivery.py` (DeliveryRouter/DeliveryTarget) + `delivery_ledger.py` | `delivery.rs` (router + ledger; SQLite table via vikram-store conventions, or own `gateway_state.db` — decide when store settles) |
-| `delivery_ledger.py` states pending→attempting→delivered/failed→abandoned, MAX_ATTEMPTS=3, 24h stale, flood_not_before | ledger states + constants in `delivery.rs` |
-| `media_cache.py` / `media_fetch/policy/repair.py` / docker path translation | `media.rs` (cache dirs, size limit 128 MiB default, `CachedMedia::context_note()`, `MEDIA:` directive parser, magic-byte sniff) |
-| `platform_registry.py` / `platform_activation.py` / plugins_discovery | `registry.rs` (PlatformEntry, deferred register, activation predicate, check_fn/ensure_deps_fn split) |
-| `config.py` / `config_loader.py` precedence + `bridge_toplevel_keys` + validation | `gateway_config.rs` (env > yaml > json > defaults, `_enabled_explicit`) |
+| `platforms/delivery.py` (DeliveryRouter/DeliveryTarget) + `delivery_ledger.py` | `delivery.rs` (router + ledger over its own `gateway_state.db`) |
+| `delivery_ledger.py` states pending→attempting→delivered/failed→abandoned, MAX_ATTEMPTS=3, 24h stale, flood_not_before | ledger states + `MAX_ATTEMPTS`, `STALE_RECLAIM_AFTER_SECS`, `flood_not_before` in `delivery.rs` |
+| `media_cache.py` / `media_fetch/policy/repair.py` / docker path translation | `media_fetch.rs` (http(s)-only fetch, magic-byte sniff, 4×10 MiB, SSRF guard). The 128 MiB on-disk media cache and `MEDIA:` directive parser were **not** ported |
+| `platform_registry.py` / `platform_activation.py` / plugins_discovery | `registry.rs` (PlatformEntry, deferred register, activation predicate, check_fn/ensure_deps_fn split) — **implemented but not called**; the CLI builds adapters directly |
+| `config.py` / `config_loader.py` precedence + `bridge_toplevel_keys` + validation | `crates/vikram-cli/src/gateway_config.rs` (env > `.env` > `gateway.json` toggles). The yaml > json > defaults chain was not ported — this port is env-only |
 | `access_policy_mixin.py` / `authz_mixin.py` (two-layer: adapter own-policy + central union) | `access.rs` (default-deny, truthy set {true,1,yes}, ENV_ALLOWLIST parse w/ `*` wildcard) |
 | `pairing.py` (JSON store, salted hash, 0600, lock, per-platform pending/approved) | `pairing.rs` |
 | `session.py` build_session_key | `routing.rs` (byte-compatible key builder + `gateway_routing`-style persistence model) |
-| `bot_loop_guard.py` | `botloop.rs` (enabled max_events 20/300s, cooldown 600s) |
-| `dead_targets.py` | `dead_targets.rs` (forbidden|not_found whole-chat skip) |
-| approvals → resolve path | reuse vikram `EventBus` approval flow (ask→EventBus→AnyDesk chat buttons); prompt formats `cl:<id>:<idx>`, `appr:<id>:<choice>`, `sc:<choice>:<id>` |
-| stream_consumer.py / rich_sent_store.py / message_timestamps.py | `stream.rs`, `ts_prefix.rs` as needed |
+| `bot_loop_guard.py` | **not implemented** — no module, no caller, no test |
+| `dead_targets.py` | **not implemented** — no module. Permanent error kinds (`forbidden`, `not_found`) exist in the ledger, but there is no whole-chat skip list |
+| approvals → resolve path | reuse vikram `EventBus` approval flow; the gateway is headless and auto-refuses anything needing a human |
+| stream_consumer.py / rich_sent_store.py / message_timestamps.py | **not implemented** as modules. Draft streaming exists per adapter (`send_draft`), with no separate stream consumer or sent-message store |
+
+Deferred/dropped (decide at integration time): multiplex profile routing, shared ingress (/p/<profile>),
+rich_sent_store, api_server + webhook + msgraph builtins, tui_gateway/cron coupling, voice/TTS — all
+still accounted for, not yet built. The silent-narration suppression invariant (`*(silent)*`, 🔇,
+bare `.`) was also never ported; the gateway does not filter those replies.
 
 Deferred/dropped (decide at integration time): multiplex profile routing, shared ingress (/p/<profile>), rich_sent_store,
 api_server + webhook + msgraph builtins, tui_gateway/cron coupling, voice/TTS — all still accounted for, not yet built.

@@ -1,50 +1,65 @@
 # CLI — Operator Commands
 
+> Verified against `101895d` on 2026-11-27. Claims below were checked against the code; anything unverified was removed.
+
 `vikram` with no subcommand launches the TUI. Subcommands work on the same durable store
 (no second source of truth). Every command accepts the global flags `--ascii`, `--model`,
-`--base-url`, `--workspace` and `--mode`.
+`--base-url`, `--workspace` and `--mode` (all declared `global = true` in
+`crates/vikram-cli/src/main.rs`).
 
 ## Command groups
 
 | Group | Commands |
 |---|---|
-| conversation | `chat`, `steer`, `sessions`, `project`, `workspace`, `files` |
+| surfaces | `tui`, `chat`, `steer`, `companion` |
+| conversation | `sessions`, `project`, `workspace`, `files` |
 | identity | `users`, `profiles`, `entities`, `bots`, `hive`, `tickets` |
 | runtime | `config`, `presets`, `doctor`, `allow`, `tools`, `init` |
 | extensibility | `mcp`, `skills`, `plugins`, `transforms`, `modules`, `registry`, `module` |
 | learning | `learning`, `evolution`, `memory` |
-| background work | `workers`, `daemon`, `heartbeat`, `cron`, `jobs` |
+| background work | `workers`, `kanban`, `daemon`, `heartbeat`, `cron`, `jobs` |
 | reach | `gateway`, `link` |
 | I/O and data | `voice`, `bench`, `dist` |
 
 ## Key commands
 
-- `vikram chat "..."` — headless single message (forces unattended posture). `--interactive`
-  keeps a prompt on the same session; `--fresh` always starts a new one; `--image PATH`
-  attaches a local image.
+- `vikram chat "..."` — headless single message. It takes the unattended posture unless `--mode`
+  names another one, so nothing waits on a prompt that cannot be answered. `--interactive`
+  keeps a prompt on the same session (`/new`, `/session`, `/mode`, `/exit`); `--fresh` always
+  starts a new one; `--image PATH` attaches a local image (repeatable).
 - `vikram steer <id> "..."` — steer a session that is already running.
-- `vikram sessions ...` — list, show, rename, archive and delete sessions.
+- `vikram sessions ...` — `list`, `new`, `show`, `rename`, `archive`, `duplicate`, `fork`,
+  `export`, `recover`, `interrupted`, `rm`.
 - `vikram tickets ...` — unified ticket management (Hive, bots, sub-agents).
 - `vikram hive run <id> <message> [--parallel]` — run a Hive conversation.
 - `vikram workers list|show` — delegated workers, including the ones a crash left behind;
   `worker.resume` (tool) continues a partial one.
-- `vikram config set <key> <value>` — configure `$VIKRAM_HOME/config.json`.
-- `vikram daemon start|stop|status|presence|sleep|doze|wake` — the background daemon and its
-  liveness state.
+- `vikram kanban ...` — the durable work board: `list`, `create`, `claim`, `update`, `show`.
+- `vikram config set <key> <value>` — configure `$VIKRAM_HOME/config.json`. Keys are the
+  top-level fields plus the `context.*` and `search.*` groups and `companion`; `security.*` is
+  file-only and not settable this way.
+- `vikram daemon start|stop|restart|status|health|install|uninstall|enable|disable|reload|quiet|presence|sleep|wake`
+  — the background daemon and its liveness state. (`doze` is a TUI slash command, not a CLI verb.)
+- `vikram cron list|add|show|edit|pause|resume|run|remove|history|signal` — scheduled jobs.
 - `vikram mcp list|status|serve|add|rename|remove|enable|disable` — MCP client and server.
-- `vikram link serve|token` — the link API for remote devices.
+- `vikram link serve|token` — the link API for remote devices (`--bind`, optional TLS; tokens are
+  minted, listed and revoked under `link token`).
 - `vikram gateway` — run the chat platforms the environment configures (see
   [`gateway-platforms.md`](gateway-platforms.md)).
 - `vikram bench learning|personality` — deterministic, offline benchmark suites.
-- `vikram dist export|import` — bundles of user-modifiable state.
+- `vikram dist export|import` — bundles of user-modifiable state, optionally HMAC- or
+  Ed25519-signed.
+- `vikram companion --mode docked|cursor [--connect <URL>] [--with-tui]` — the desktop overlay.
 
 ## Voice
 
-Local by default: capture (`cpal`, helper fallback), ASR (wavo, `whisper-base.en`) and TTS
-(piper, else espeak-ng) run on this machine and need no key. Cloud backends are opt-in — `--backend`
-on one run, or `voice config set stt_provider|tts_provider` to keep it — and every cloud failure
-falls back to the local engine with one note. Voice I/O is opt-in per invocation: without `--enable`
-no device is opened.
+Local by default: capture (`cpal`), ASR (wavo, `whisper-base.en`) and TTS (piper, else espeak-ng)
+run on this machine and need no key. The Cactus engine is opt-in (`cactus_enabled`, off by
+default) and, when off with `asr_engine = cactus`, the voice path refuses rather than silently
+answering with wavo. Cloud STT/TTS backends are opt-in — `--backend` on one run, or
+`voice config set stt_provider|tts_provider` to keep it — and a cloud failure falls back to the
+local engine with one note. Voice I/O is opt-in per invocation: without `--enable` no device is
+opened.
 
 ```sh
 # What is available, with a reason for every stage that is not ready.
@@ -61,6 +76,10 @@ vikram voice say --enable "build finished"
 
 # One utterance → a normal turn → the reply spoken.
 vikram voice chat --enable
+
+# Download or list models.
+vikram voice model pull whisper-base.en --quant q4_k_m
+vikram voice model list
 
 # Persist a setting (validated before it is written).
 vikram voice config set asr_language en   # or: voice listen --language en
@@ -85,10 +104,13 @@ Full engine and flag reference: [`voice-plan.md`](voice-plan.md) §3.
 ## Files
 
 - `crates/vikram-cli/src/main.rs`
-- `crates/vikram-cli/src/{chat,doctor,skills,terminal,tools,workers,voice}.rs`
+- `crates/vikram-cli/src/` — `chat`, `doctor`, `skills`, `terminal`, `tools`, `workers`, `voice`,
+  `kanban`, `companion`, `link`, `gateway`, `evolution`, `presets`, `settings`, `modules`,
+  `registry`, `transforms`, `dist`, `bench`.
 
 ## Notes
 
-`runtime()` uses `.expect()` (panic on failure). MCP serve is real (`vikram mcp serve`
-starts a JSON-RPC stdio server that refuses to start with an empty `approved_tools` list —
-see `crates/vikram-mcp/src/server.rs`). Doctor terminal size reads env.
+`runtime()` builds a multi-thread tokio runtime with `.expect("tokio runtime")` (panic on failure).
+MCP serve is real (`vikram mcp serve` starts a JSON-RPC stdio server). Its `approved_tools` list is
+an explicit allowlist with no implicit allow-all, so an empty list starts the server but exposes
+nothing; an empty `auth_token` with `auth_required` is what fails validation.

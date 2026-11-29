@@ -74,6 +74,12 @@ pub enum Block {
     Reasoning {
         text: String,
         trust: Trust,
+        /// The provider's signature over this thought, when it issues one. Anthropic refuses a
+        /// replayed thinking block that does not carry the signature it minted (HTTP 400), so the
+        /// transcript has to keep it beside the text. Absent for providers that sign nothing and
+        /// for rows written before this field existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
     },
     Image {
         source: ImageSource,
@@ -283,6 +289,70 @@ mod tests {
             Some(Block::ToolResult { ok, .. }) => assert!(!ok),
             other => panic!("expected one tool result, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_signed_reasoning_block_keeps_its_signature_through_serde() {
+        let signed = Message {
+            role: Role::Assistant,
+            blocks: vec![Block::Reasoning {
+                text: "weighing the options".into(),
+                trust: Trust::Model,
+                signature: Some("sig-abc".into()),
+            }],
+        };
+
+        let encoded = serde_json::to_value(&signed).expect("serializes");
+        assert_eq!(
+            encoded["blocks"][0]["signature"],
+            serde_json::json!("sig-abc"),
+            "a journal row that drops the signature cannot legally replay the thought: {encoded}"
+        );
+
+        let decoded: Message = serde_json::from_value(encoded).expect("round trips");
+        assert_eq!(decoded, signed);
+    }
+
+    #[test]
+    fn a_reasoning_block_without_a_signature_still_reads_a_legacy_row() {
+        let legacy = serde_json::json!({
+            "role": "assistant",
+            "blocks": [{"type": "reasoning", "text": "an unsigned thought", "trust": "Model"}],
+        });
+
+        let decoded: Message = serde_json::from_value(legacy)
+            .expect("rows written before the field existed stay readable");
+
+        match decoded.blocks.first() {
+            Some(Block::Reasoning {
+                text, signature, ..
+            }) => {
+                assert_eq!(text, "an unsigned thought");
+                assert!(
+                    signature.is_none(),
+                    "an absent signature is `None`, never an invented one"
+                );
+            }
+            other => panic!("expected one reasoning block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_unsigned_reasoning_block_omits_the_signature_key_when_serialized() {
+        let unsigned = Message {
+            role: Role::Assistant,
+            blocks: vec![Block::Reasoning {
+                text: "scratchpad".into(),
+                trust: Trust::Model,
+                signature: None,
+            }],
+        };
+
+        let encoded = serde_json::to_value(&unsigned).expect("serializes");
+        assert!(
+            encoded["blocks"][0].get("signature").is_none(),
+            "an absent signature must not add a null key to every journal row: {encoded}"
+        );
     }
 
     #[test]

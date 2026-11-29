@@ -220,6 +220,62 @@ pub enum TurnState {
     Failed,
 }
 
+/// How a turn ended, at a resolution [`TurnState`] does not have. The state says what an interface
+/// draws; this says whether the answer can be taken at face value. A truncated answer, a refusal and
+/// a worker that spent its turn budget all used to close as `Idle`, so a caller could only tell them
+/// from a finished answer by searching the prose for a marker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOutcome {
+    /// The model finished, and the transcript holds everything it said.
+    Completed,
+    /// The operator stopped the turn.
+    Cancelled,
+    /// The answer hit the output-token limit: what is there is cut off, not finished.
+    Truncated,
+    /// The model declined to answer, and was not asked again.
+    Refused,
+    /// A delegated worker spent its budget — turns or tokens — and stopped where it stood.
+    BudgetExhausted,
+    /// A gated prompt — an approval or an `ask_user` question — expired with nobody answering it.
+    PromptTimeout,
+    /// The turn failed: a dead stream, a refused stage, a plugin veto, no provider at all.
+    Failed,
+}
+
+impl TurnOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+            Self::Truncated => "truncated",
+            Self::Refused => "refused",
+            Self::BudgetExhausted => "budget_exhausted",
+            Self::PromptTimeout => "prompt_timeout",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// Whether the answer is whole. `Cancelled` is not a success and not a failure: the operator
+    /// stopped a turn that may have said everything it was going to say.
+    pub fn is_complete(self) -> bool {
+        matches!(self, Self::Completed)
+    }
+
+    /// The one line an operator or a script is owed when the turn did not simply finish.
+    pub fn note(self) -> Option<&'static str> {
+        match self {
+            Self::Completed => None,
+            Self::Cancelled => Some("the turn was cancelled"),
+            Self::Truncated => Some("the answer was cut off at the output-token limit"),
+            Self::Refused => Some("the model declined to answer"),
+            Self::BudgetExhausted => Some("the worker ran out of budget before it finished"),
+            Self::PromptTimeout => Some("a prompt went unanswered until the wait expired"),
+            Self::Failed => Some("the turn failed"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionSnapshot {
     pub id: SessionId,
@@ -498,6 +554,8 @@ pub enum RuntimeEvent {
         session: SessionId,
         turn: TurnId,
         state: TurnState,
+        /// How the turn ended, for a caller that has to know whether the answer is whole.
+        outcome: TurnOutcome,
     },
     BotChanged(BotSnapshot),
     AgentRemoved(BotId),

@@ -30,7 +30,8 @@ use crate::app::{
 use crate::theme::Theme;
 use crate::widgets::{image, indent, markdown, payload};
 
-/// A tool result longer than this is elided: the transcript is a summary, not a log file.
+/// A tool result longer than this is elided: the transcript is a summary, not a log file. The rest
+/// is not lost — it sits behind the payload's own door, one keystroke or click away.
 const TOOL_LINE_CAP: usize = 12;
 /// A separator never spans a very wide terminal; it reads as a rule, not a border.
 const SEPARATOR_CAP: usize = 72;
@@ -205,6 +206,21 @@ type Mark = (usize, u16, ThoughtKey, bool);
 /// fold. The first half of the key is a marker no message index can reach.
 pub(crate) const ACTIVITY_TOOL: usize = usize::MAX - 1;
 
+/// The payload's own fold, one level below the row that carries it: the row opens the payload, and
+/// this opens the rest of the payload. A fourth marker again — after the tool row, the section and
+/// the turn header — so the four folds never share a key.
+pub(crate) const ACTIVITY_PAYLOAD: usize = usize::MAX - 4;
+
+/// Where the "show every line" fold for one call lives.
+///
+/// The key is the call, not the row it landed on. A streaming reparse rebuilds the whole transcript
+/// every frame, so a key taken from the draw order would re-bind to whatever row ends up at that
+/// offset and a payload opened mid-turn would slam shut on the next token. `fingerprint` is the hash
+/// the body cache already trusts for exactly this reason: a body that moves is still the same body.
+pub(crate) fn payload_fold_key(call: &ToolCallId) -> ThoughtKey {
+    (ACTIVITY_PAYLOAD, fingerprint(call.as_str()) as usize)
+}
+
 /// Where a turn's own work is folded away. The second half of the key is the turn's place in the
 /// transcript: the request it starts at, so two turns never share a fold and clicking one header
 /// leaves the other one open.
@@ -294,29 +310,49 @@ pub fn conversation(
     let width = area.width.saturating_sub(2) as usize;
     let (lines, marks) = conversation_lines_with_hits(app, session, width, theme);
 
+    // A view that has stopped following has to say so. Output keeps arriving, the screen does not
+    // move, and nothing on it explains why: the transcript reads as frozen rather than as parked.
+    // The row is persistent and takes the last line of the viewport, so it never covers a line the
+    // operator scrolled up to read, and it is the only thing drawn there.
+    let notice = if session.follow || area.height <= 1 {
+        None
+    } else {
+        Some(last_row(area))
+    };
+    let viewport = notice.map_or(area, |row| Rect {
+        height: area.height - row.height,
+        ..area
+    });
+
     // A running turn draws exactly where a finished one does: its header sits under the request
     // that started it and the work grows beneath it. A header pinned to the top of the viewport
     // floated above the operator's own message and read as a second conversation starting.
     let total = clamp_u16(lines.len());
     let offset = if session.follow {
-        total.saturating_sub(area.height)
+        total.saturating_sub(viewport.height)
     } else {
         total
-            .saturating_sub(area.height)
+            .saturating_sub(viewport.height)
             .saturating_sub(clamp_u16(session.scroll))
     };
     frame.render_widget(
         Paragraph::new(lines)
             .scroll((offset, 0))
             .style(theme.body()),
-        area,
+        viewport,
     );
+    if notice.is_some() {
+        frame.render_widget(
+            Paragraph::new(follow_notice(area.width, theme)).style(theme.dialog()),
+            last_row(area),
+        );
+    }
 
     marks
         .into_iter()
         .filter_map(|(line, label_width, key, tool)| {
             let rel = (line as i64) - (offset as i64);
-            if rel < 0 || rel >= area.height as i64 {
+            if rel < 0 || rel >= viewport.height as i64 {
                 return None;
             }
             Some(ThoughtHit {
@@ -328,6 +364,33 @@ pub fn conversation(
             })
         })
         .collect()
+}
+
+/// The last line of a viewport: where the "you are not at the bottom" row sits.
+fn last_row(area: Rect) -> Rect {
+    Rect {
+        x: area.x,
+        y: area.y + area.height.saturating_sub(1),
+        width: area.width,
+        height: 1,
+    }
+}
+
+/// The one row a parked transcript shows instead of a dead screen.
+fn follow_notice(width: u16, theme: &Theme) -> Line<'static> {
+    let text = if theme.ascii {
+        "v new output below - End to follow"
+    } else {
+        "↓ new output below · End to follow"
+    };
+    let text = truncate(text, width as usize, ellipsis(theme));
+    let style = Style::default().bg(theme.panel).fg(theme.accent);
+    let mut spans = vec![Span::styled(format!(" {text}"), style)];
+    let gap = (width as usize).saturating_sub(text.width() + 1);
+    if gap > 0 {
+        spans.push(Span::styled(indent::spaces(gap), style));
+    }
+    Line::from(spans)
 }
 
 pub fn conversation_lines(
@@ -436,12 +499,15 @@ fn conversation_lines_with_hits(
                 message,
                 message_index,
                 &index,
+                session,
                 &mut marks,
                 width,
                 theme,
                 cache,
             ),
-            Role::Tool => push_tool(&mut lines, message, &index, width, theme, cache),
+            Role::Tool => push_tool(
+                &mut lines, message, &index, session, &mut marks, width, theme, cache,
+            ),
         }
 
         if turn_start == Some(message_index) {
@@ -895,6 +961,7 @@ fn push_blocks(
                 awaiting_answer(ctx.waiting, call),
                 ctx.session.tool_expanded(key),
                 key,
+                ctx.session,
                 marks,
                 width,
                 theme,
@@ -905,10 +972,14 @@ fn push_blocks(
             } => {
                 // The row above already renders this result; a paired block adds nothing.
                 if !index.paired(call) {
+                    let fold = payload_fold_key(call);
                     push_tool_payload(
                         lines,
+                        marks,
                         content,
                         *ok,
+                        fold,
+                        ctx.session.tool_expanded(fold),
                         width,
                         theme,
                         indent::nested(indent::TURN),
@@ -1114,10 +1185,14 @@ fn push_turn(
                         drawn.insert(position);
                         continue;
                     }
+                    let fold = payload_fold_key(call);
                     push_tool_payload(
                         lines,
+                        marks,
                         content,
                         *ok,
+                        fold,
+                        ctx.session.tool_expanded(fold),
                         ctx.width,
                         ctx.theme,
                         indent::nested(indent::TURN),
@@ -1130,6 +1205,7 @@ fn push_turn(
                 message,
                 message_index,
                 index,
+                ctx.session,
                 marks,
                 ctx.width,
                 ctx.theme,
@@ -1558,6 +1634,7 @@ fn push_system(
     message: &Message,
     message_index: usize,
     index: &ToolIndex,
+    session: &SessionView,
     marks: &mut Vec<Mark>,
     width: usize,
     theme: &Theme,
@@ -1581,6 +1658,7 @@ fn push_system(
                 false,
                 false,
                 key,
+                session,
                 marks,
                 width,
                 theme,
@@ -1590,10 +1668,14 @@ fn push_system(
                 call, content, ok, ..
             } => {
                 if !index.paired(call) {
+                    let fold = payload_fold_key(call);
                     push_tool_payload(
                         lines,
+                        marks,
                         content,
                         *ok,
+                        fold,
+                        session.tool_expanded(fold),
                         width,
                         theme,
                         indent::nested(indent::TURN),
@@ -1612,6 +1694,8 @@ fn push_tool(
     lines: &mut Vec<Line<'static>>,
     message: &Message,
     index: &ToolIndex,
+    session: &SessionView,
+    marks: &mut Vec<Mark>,
     width: usize,
     theme: &Theme,
     cache: &ConversationCache,
@@ -1624,10 +1708,14 @@ fn push_tool(
                 if index.paired(call) || index.activity.contains_key(call) {
                     continue;
                 }
+                let fold = payload_fold_key(call);
                 push_tool_payload(
                     lines,
+                    marks,
                     content,
                     *ok,
+                    fold,
+                    session.tool_expanded(fold),
                     width,
                     theme,
                     indent::nested(indent::TURN),
@@ -1677,6 +1765,7 @@ fn push_tool_row(
     waiting: bool,
     expanded: bool,
     key: ThoughtKey,
+    session: &SessionView,
     marks: &mut Vec<Mark>,
     width: usize,
     theme: &Theme,
@@ -1695,21 +1784,41 @@ fn push_tool_row(
         ),
     };
     let label = tool_label(call, theme);
+    let arrow = format!("{}{}", dot(theme), ellipsis_pointing(theme, expanded));
+    let receipt = outcome.and_then(|(content, ok)| {
+        payload::outcome_receipt(payload::kind_of(&call.name), content, ok, theme)
+    });
 
     let mut spans = vec![
         Span::raw(indent::row_prefix(indent::TURN)),
         Span::styled(format!("{glyph} "), style),
         Span::styled(label.name, Style::default().fg(theme.text)),
     ];
-    if let Some(detail) = label.detail {
-        spans.push(Span::styled(format!("  {detail}"), theme.muted()));
-    }
-    if let Some((content, ok)) = outcome
-        && let Some(receipt) = payload::outcome_receipt(payload::kind_of(&call.name), content, ok)
+    // The detail is the only elastic part of the row, so it is the part that gives way: at forty
+    // columns an eighty-character argument used to push the fold arrow off the edge, leaving a row
+    // that opens with nothing on it saying so.
+    let used = indent::row(indent::TURN)
+        + glyph.width()
+        + 1
+        + UnicodeWidthStr::width(spans[2].content.as_ref());
+    let reserved = UnicodeWidthStr::width(arrow.as_str())
+        + receipt
+            .as_ref()
+            .map(|receipt| UnicodeWidthStr::width(receipt.as_str()) + 2)
+            .unwrap_or(0);
+    let room = width.saturating_sub(used + reserved + 2);
+    if let Some(detail) = label.detail
+        && room >= 6
     {
         spans.push(Span::styled(
+            format!("  {}", truncate(&detail, room, ellipsis(theme))),
+            theme.muted(),
+        ));
+    }
+    if let Some(receipt) = receipt {
+        spans.push(Span::styled(
             format!("  {receipt}"),
-            if ok {
+            if outcome.is_some_and(|(_, ok)| ok) {
                 Style::default().fg(theme.faint)
             } else {
                 Style::default().fg(theme.error)
@@ -1720,10 +1829,7 @@ fn push_tool_row(
         // The arrow, not the word "click": a row that folds says so with the same mark the thought
         // rows use, so the operator learns one sign for "this opens" instead of reading the tail of
         // every line to find out which ones do.
-        spans.push(Span::styled(
-            format!(" · {}", ellipsis_pointing(theme, expanded)),
-            Style::default().fg(theme.faint),
-        ));
+        spans.push(Span::styled(arrow, Style::default().fg(theme.faint)));
     }
     // The whole row folds, not just its first few characters. The row ends by showing the arrow
     // that opens it, so a click that lands on that very mark has to work; marking only the label
@@ -1737,10 +1843,14 @@ fn push_tool_row(
     lines.push(Line::from(spans));
 
     if expanded && let Some((content, ok)) = outcome {
+        let fold = payload_fold_key(&call.id);
         push_tool_payload(
             lines,
+            marks,
             content,
             ok,
+            fold,
+            session.tool_expanded(fold),
             width,
             theme,
             indent::nested(indent::TURN),
@@ -1757,6 +1867,8 @@ fn push_activity_tool_row(
     ok: bool,
     waiting: bool,
     expanded: bool,
+    fold: ThoughtKey,
+    session: &SessionView,
     key: ThoughtKey,
     marks: &mut Vec<Mark>,
     width: usize,
@@ -1776,19 +1888,37 @@ fn push_activity_tool_row(
         ),
     };
     let label = tool_label_from_text(&activity.text, theme);
+    let arrow = format!("{}{}", dot(theme), ellipsis_pointing(theme, expanded));
+    let receipt = payload::outcome_receipt(
+        payload::kind_of(activity_first_word(&activity.text)),
+        content,
+        ok,
+        theme,
+    );
     let mut spans = vec![
         Span::raw(indent::row_prefix(indent::TURN)),
         Span::styled(format!("{glyph} "), style),
         Span::styled(label.name, Style::default().fg(theme.text)),
     ];
-    if let Some(detail) = label.detail {
-        spans.push(Span::styled(format!("  {detail}"), theme.muted()));
+    let used = indent::row(indent::TURN)
+        + glyph.width()
+        + 1
+        + UnicodeWidthStr::width(spans[2].content.as_ref());
+    let reserved = UnicodeWidthStr::width(arrow.as_str())
+        + receipt
+            .as_ref()
+            .map(|receipt| UnicodeWidthStr::width(receipt.as_str()) + 2)
+            .unwrap_or(0);
+    let room = width.saturating_sub(used + reserved + 2);
+    if let Some(detail) = label.detail
+        && room >= 6
+    {
+        spans.push(Span::styled(
+            format!("  {}", truncate(&detail, room, ellipsis(theme))),
+            theme.muted(),
+        ));
     }
-    if let Some(receipt) = payload::outcome_receipt(
-        payload::kind_of(activity_first_word(&activity.text)),
-        content,
-        ok,
-    ) {
+    if let Some(receipt) = receipt {
         spans.push(Span::styled(
             format!("  {receipt}"),
             if ok {
@@ -1802,10 +1932,7 @@ fn push_activity_tool_row(
         // The arrow, not the word "click": a row that folds says so with the same mark the thought
         // rows use, so the operator learns one sign for "this opens" instead of reading the tail of
         // every line to find out which ones do.
-        spans.push(Span::styled(
-            format!(" · {}", ellipsis_pointing(theme, expanded)),
-            Style::default().fg(theme.faint),
-        ));
+        spans.push(Span::styled(arrow, Style::default().fg(theme.faint)));
     }
     // The whole row folds, not only its label: the row invites a click at its right-hand end, so
     // that is where the click has to be recognised.
@@ -1819,8 +1946,11 @@ fn push_activity_tool_row(
     if expanded {
         push_tool_payload(
             lines,
+            marks,
             content,
             ok,
+            fold,
+            session.tool_expanded(fold),
             width,
             theme,
             indent::nested(indent::TURN),
@@ -1935,10 +2065,17 @@ fn humanize(name: &str) -> String {
 /// `column` is where the body starts, which [`indent::nested`] decides for every row that has one:
 /// a payload is a block inside the row, so it steps in once rather than lining up with the row's
 /// text.
+///
+/// A payload longer than [`TOOL_LINE_CAP`] keeps its first lines as a preview and puts the count and
+/// the way through in a header row above them — the same door a reasoning block draws, in the same
+/// words, so the operator learns one sign for "there is more behind this".
 fn push_tool_payload(
     lines: &mut Vec<Line<'static>>,
+    marks: &mut Vec<Mark>,
     content: &str,
     ok: bool,
+    fold: ThoughtKey,
+    open: bool,
     width: usize,
     theme: &Theme,
     column: usize,
@@ -1953,18 +2090,39 @@ fn push_tool_payload(
     let body = cache.markdown(content, inner, theme, Some(style));
     let total = body.len();
     let prefix = indent::spaces(column);
-    for line in body.into_iter().take(TOOL_LINE_CAP) {
-        lines.push(indent_line(line, &prefix));
+    if total <= TOOL_LINE_CAP {
+        for line in body {
+            lines.push(indent_line(line, &prefix));
+        }
+        return;
     }
-    if total > TOOL_LINE_CAP {
-        lines.push(Line::styled(
-            format!(
-                "{prefix}{} ({} more lines)",
-                ellipsis(theme),
-                total - TOOL_LINE_CAP
-            ),
-            theme.muted(),
-        ));
+    // Folded, the header counts what is still hidden; open, it states the whole length. Either way
+    // the arrow says which way the next press goes.
+    let hidden = total - TOOL_LINE_CAP;
+    let label = if open {
+        format!(
+            "{arrow} payload ({total} {noun})",
+            arrow = ellipsis_pointing(theme, true),
+            noun = line_noun(total)
+        )
+    } else {
+        format!(
+            "{arrow} payload ({hidden} more {noun})",
+            arrow = ellipsis_pointing(theme, false),
+            noun = line_noun(hidden)
+        )
+    };
+    let row_width = (column + label.width()).min(width);
+    marks.push((lines.len(), row_width as u16, fold, true));
+    lines.push(Line::from(vec![
+        Span::raw(prefix.clone()),
+        Span::styled(label, Style::default().fg(theme.faint)),
+    ]));
+    for line in body
+        .into_iter()
+        .take(if open { total } else { TOOL_LINE_CAP })
+    {
+        lines.push(indent_line(line, &prefix));
     }
 }
 
@@ -2074,6 +2232,7 @@ fn push_activity(
                     payload::Row {
                         payload,
                         key,
+                        fold: payload_fold_key(call),
                         position,
                         open: session.tool_expanded(key),
                         ok: activity.ok,
@@ -2098,6 +2257,8 @@ fn push_activity(
                     ok,
                     waiting,
                     session.tool_expanded(key),
+                    payload_fold_key(call),
+                    session,
                     key,
                     marks,
                     width,
@@ -2300,6 +2461,16 @@ fn dim_label(theme: &Theme, name: &str) -> String {
 
 fn ellipsis(theme: &Theme) -> &'static str {
     if theme.ascii { "..." } else { "…" }
+}
+
+/// One line or several, in the transcript's own words.
+fn line_noun(count: usize) -> &'static str {
+    if count == 1 { "line" } else { "lines" }
+}
+
+/// The dot between a row and its fold mark: a middle dot, or the dash an ASCII terminal has.
+fn dot(theme: &Theme) -> &'static str {
+    if theme.ascii { " - " } else { " · " }
 }
 
 /// The run of columns every row of a turn starts with.
@@ -3377,6 +3548,7 @@ mod tests {
                 Block::Reasoning {
                     text: thought,
                     trust: Trust::Model,
+                    signature: None,
                 },
                 Block::Text {
                     text: "the answer".into(),
@@ -3819,6 +3991,7 @@ mod tests {
                 Block::Reasoning {
                     text: "thought line 1\nthought line 2".into(),
                     trust: Trust::Model,
+                    signature: None,
                 },
                 Block::ToolCall { call },
             ],
@@ -3870,6 +4043,281 @@ mod tests {
         assert!(
             both_open.iter().any(|row| row.contains("thought line 2")),
             "the thought is still open, so its tool row click did not fold it: {both_open:#?}"
+        );
+    }
+
+    /// A turn that ran one call and got more back than the transcript shows, with the row already
+    /// opened: the cap and its door are what is under test, not the fold that opens the row.
+    fn opened_tool_call(tag: &str, lines: usize) -> (SessionView, ToolCallId) {
+        let mut session = sample_session();
+        session.messages.push(Message::user("read the big file"));
+        let call = ToolCall::new("fs.read", serde_json::json!({"path": "src/big.rs"}));
+        let id = call.id.clone();
+        session.messages.push(Message {
+            role: Role::Assistant,
+            blocks: vec![Block::ToolCall { call }],
+        });
+        let content = (0..lines)
+            .map(|index| format!("{tag} {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        session.messages.push(Message {
+            role: Role::Assistant,
+            blocks: vec![Block::ToolResult {
+                call: id.clone(),
+                content,
+                trust: Trust::Host,
+                ok: true,
+            }],
+        });
+        session.toggle_tool((1, 0));
+        (session, id)
+    }
+
+    #[test]
+    fn a_payload_over_the_cap_counts_the_lines_it_hides() {
+        let app = App::new(false);
+        let theme = Theme::new(false);
+        let (mut session, _) = opened_tool_call("body", 30);
+        let rows = transcript(&shown(&app, &mut session, 80, &theme));
+        let all = rows.join("\n");
+
+        assert!(
+            rows.iter()
+                .any(|row| row.contains('▶') && row.contains("payload (18 more lines)")),
+            "a capped payload has to say how much it is hiding: {rows:#?}"
+        );
+        assert!(
+            all.contains("body 0") && all.contains("body 11"),
+            "the first screenful is still a preview: {all}"
+        );
+        assert!(
+            !all.contains("body 12"),
+            "nothing past the cap is drawn until the door is opened: {all}"
+        );
+    }
+
+    #[test]
+    fn opening_a_payload_shows_every_line_it_hid() {
+        let app = App::new(false);
+        let theme = Theme::new(false);
+        let (mut session, id) = opened_tool_call("body", 30);
+        let _ = shown(&app, &mut session, 80, &theme);
+
+        session.toggle_tool(payload_fold_key(&id));
+        let rows = transcript(&shown(&app, &mut session, 80, &theme));
+        let all = rows.join("\n");
+
+        assert!(
+            rows.iter()
+                .any(|row| row.contains('▼') && row.contains("payload (30 lines)")),
+            "an open payload states the whole length: {rows:#?}"
+        );
+        assert!(
+            all.contains("body 29"),
+            "the line the operator opened the payload for is on screen: {all}"
+        );
+    }
+
+    #[test]
+    fn one_payload_opening_leaves_the_other_one_capped() {
+        let app = App::new(false);
+        let theme = Theme::new(false);
+        let mut session = sample_session();
+        session.messages.push(Message::user("read both files"));
+        let first = ToolCall::new("fs.read", serde_json::json!({"path": "a.rs"}));
+        let second = ToolCall::new("fs.read", serde_json::json!({"path": "b.rs"}));
+        let (first_id, second_id) = (first.id.clone(), second.id.clone());
+        session.messages.push(Message {
+            role: Role::Assistant,
+            blocks: vec![
+                Block::ToolCall { call: first },
+                Block::ToolCall { call: second },
+            ],
+        });
+        let body = |tag: &str| {
+            (0..30)
+                .map(|index| format!("{tag} {index}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        session.messages.push(Message {
+            role: Role::Assistant,
+            blocks: vec![
+                Block::ToolResult {
+                    call: first_id.clone(),
+                    content: body("alpha"),
+                    trust: Trust::Host,
+                    ok: true,
+                },
+                Block::ToolResult {
+                    call: second_id.clone(),
+                    content: body("beta"),
+                    trust: Trust::Host,
+                    ok: true,
+                },
+            ],
+        });
+        session.toggle_tool((1, 0));
+        session.toggle_tool((1, 1));
+        session.toggle_tool(payload_fold_key(&first_id));
+
+        let all = transcript(&shown(&app, &mut session, 80, &theme)).join("\n");
+
+        assert!(
+            all.contains("alpha 29"),
+            "the opened call prints in full: {all}"
+        );
+        assert!(
+            !all.contains("beta 29"),
+            "a fold keyed by the call cannot open the call beside it: {all}"
+        );
+        assert_eq!(
+            all.matches("payload (18 more lines)").count(),
+            1,
+            "exactly one payload keeps its count: {all}"
+        );
+    }
+
+    #[test]
+    fn a_payload_fold_is_keyed_by_the_call_and_not_by_where_it_is_drawn() {
+        let one = ToolCall::new("fs.read", serde_json::json!({"path": "one.rs"}));
+        let two = ToolCall::new("fs.read", serde_json::json!({"path": "two.rs"}));
+        assert_eq!(
+            payload_fold_key(&one.id),
+            payload_fold_key(&one.id.clone()),
+            "the same call keeps one fold for the life of the session"
+        );
+        assert_ne!(
+            payload_fold_key(&one.id),
+            payload_fold_key(&two.id),
+            "two calls never share a payload fold"
+        );
+        assert_ne!(
+            payload_fold_key(&one.id).0,
+            ACTIVITY_TOOL,
+            "the payload fold is not the row's own fold"
+        );
+        assert_ne!(
+            payload_fold_key(&one.id).0,
+            crate::widgets::payload::ACTIVITY_SECTION,
+            "the payload fold is not a section's fold"
+        );
+        assert_ne!(
+            payload_fold_key(&one.id).0,
+            crate::app::TURN_HEADERS,
+            "the payload fold is not a turn header's fold"
+        );
+    }
+
+    #[test]
+    fn ascii_mode_draws_a_capped_payload_without_a_single_wide_glyph() {
+        let app = App::new(true);
+        let theme = Theme::new(true);
+        let (mut session, id) = opened_tool_call("body", 30);
+        session.toggle_tool(payload_fold_key(&id));
+        let rows = transcript(&shown(&app, &mut session, 60, &theme));
+        let all = rows.join("\n");
+
+        assert!(all.contains("payload (30 lines)"), "door missing: {all}");
+        assert!(all.is_ascii(), "ascii mode leaked a wide glyph: {all:?}");
+    }
+
+    #[test]
+    fn a_scrolled_transcript_says_that_output_is_arriving_below() {
+        let app = App::new(false);
+        let theme = Theme::new(false);
+        let mut session = sample_session();
+        for index in 0..30 {
+            session
+                .messages
+                .push(Message::user(format!("message {index}")));
+        }
+
+        let backend = TestBackend::new(40, 10);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|frame| {
+                conversation(frame, frame.area(), &app, &session, &theme);
+            })
+            .expect("draw");
+        let followed: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(
+            !followed.contains("new output below"),
+            "a following view has nothing to announce: {followed:?}"
+        );
+
+        session.follow = false;
+        session.scroll = 3;
+        terminal
+            .draw(|frame| {
+                conversation(frame, frame.area(), &app, &session, &theme);
+            })
+            .expect("draw");
+        let buffer = terminal.backend().buffer().clone();
+        let row: String = buffer
+            .content()
+            .iter()
+            .rev()
+            .take(40)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(
+            row.contains("new output below") && row.contains("End to follow"),
+            "the last row of a scrolled view has to say what is happening: {row:?}"
+        );
+    }
+
+    #[test]
+    fn a_tool_row_keeps_its_fold_arrow_at_forty_columns() {
+        let app = App::new(false);
+        let theme = Theme::new(false);
+        let mut session = sample_session();
+        session.messages.push(Message::user("list the tree"));
+        let call = ToolCall::new(
+            "shell.run",
+            serde_json::json!({"command": "ls -la /a/very/long/path/that/keeps/going"}),
+        );
+        let id = call.id.clone();
+        session.messages.push(Message {
+            role: Role::Assistant,
+            blocks: vec![Block::ToolCall { call }],
+        });
+        session.messages.push(Message {
+            role: Role::Assistant,
+            blocks: vec![Block::ToolResult {
+                call: id,
+                content: "ok\n[exit 0]".into(),
+                trust: Trust::Host,
+                ok: true,
+            }],
+        });
+        let rows = transcript(&shown(&app, &mut session, 40, &theme));
+        let head = rows
+            .iter()
+            .find(|row| row.contains("Ran"))
+            .unwrap_or_else(|| panic!("the tool row is drawn: {rows:#?}"));
+
+        assert!(
+            head.contains("exit 0"),
+            "the receipt is the row's verdict and must not be the part that is cut: {head:?}"
+        );
+        assert!(
+            UnicodeWidthStr::width(head.as_str()) <= 40,
+            "a row that overflows loses its arrow off the edge: {head:?}"
+        );
+        assert!(
+            head.contains('▶'),
+            "the arrow that opens the row must survive forty columns: {head:?}"
         );
     }
 
@@ -3970,6 +4418,7 @@ mod tests {
                     Block::Reasoning {
                         text: String::new(),
                         trust: Trust::Model,
+                        signature: None,
                     },
                     Block::Text {
                         text: "hi there".into(),
@@ -4191,6 +4640,7 @@ mod tests {
                 Block::Reasoning {
                     text: "thinking".into(),
                     trust: Trust::External,
+                    signature: None,
                 },
                 Block::Text {
                     text: text.into(),
@@ -4257,6 +4707,7 @@ mod tests {
                 Block::Reasoning {
                     text: thought.into(),
                     trust: vikram_contracts::Trust::External,
+                    signature: None,
                 },
                 Block::Text {
                     text: answer.into(),

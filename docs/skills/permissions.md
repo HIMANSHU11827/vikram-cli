@@ -1,54 +1,71 @@
 # Permissions and trust
 
-A skill's declared permissions are a **request**, never a grant. Trust is determined by where the
-skill lives, not by what it says.
+> Verified against `101895d` on 2026-11-27.
+
+A skill's declared permissions are a **request**, never a grant. Trust is determined by
+where the skill lives, not by what it says. Source: `crates/vikram-skills/src/trust.rs`.
 
 ## Trust levels
 
 | Level | Meaning |
 | - | - |
-| `Builtin` | Shipped with VIKRAM. Highest trust. |
-| `Verified` | Imported skill under a trusted source prefix. |
-| `UserTrusted` | User (or persona) skill in the native layout under `<VIKRAM_HOME>/skills`. |
-| `ProjectTrusted` | Native project root skill, project marked trusted. |
-| `Community` | Default for non-native layouts, untrusted project skills, untrusted imports, external. |
-| `Untrusted` | Matches a deny rule. |
+| `Builtin` | shipped inside the binary (`include_str!`) |
+| `Verified` | `Imported` scope under a `trusted_sources` prefix |
+| `UserTrusted` | native layout under a user root or a persona root |
+| `ProjectTrusted` | native project root, `project_trusted = true` |
+| `Community` | non-native layout, untrusted project, untrusted import, external path |
+| `Untrusted` | matches a `deny` entry |
 
-## How `level_for` decides (R3)
+## `level_for`, in order
 
-Ordered: deny first, then the scope/compat match, first match wins:
-
-1. Deny rule matches (name, absolute path, path prefix) → `Untrusted`.
+1. `deny` match → `Untrusted`.
 2. `Scope::Builtin` → `Builtin`.
-3. `Scope::Persona` — `Native` → `UserTrusted`, else `Community`.
-4. `Scope::User` — `Native` → `UserTrusted`, else `Community`.
-5. `Scope::Project` — `Native` **and** `project_trusted` → `ProjectTrusted`, else `Community`.
-6. `Scope::Imported` under a `trusted_sources` canonicalized prefix → `Verified`, else `Community`.
+3. `Scope::Persona` — native → `UserTrusted`, else `Community`.
+4. `Scope::User` — native → `UserTrusted`, else `Community`.
+5. `Scope::Project` — native **and** `project_trusted` → `ProjectTrusted`, else `Community`.
+6. `Scope::Imported` under a `trusted_sources` entry → `Verified`, else `Community`.
 7. `Scope::External` → `Community`.
 
-`compat` matters only through that rule: a Claude/OpenCode/Hermes layout under the user root is
-`Community`, not `UserTrusted`; format is not itself a trust signal, layout plus location is.
+`compat` matters or not: a non-native layout is never `UserTrusted` or `ProjectTrusted`.
+That means `<home>/skills/agents`, `<home>/skills/claude`, `<home>/skills/opencode` and
+`<home>/skills/hermes` are all `Community`; only `<home>/skills` itself is `UserTrusted`.
 
 ## Deny rules
 
-`TrustPolicy` holds a `deny` list. An entry matches when it is the skill directory name, the exact
-absolute directory path, a path prefix of it, or a trailing `/<entry>` segment. First match wins; a
-deny entry that matches nothing is not an error.
+Entries match by directory name, exact path, `/<entry>` suffix, or raw path prefix. They
+are checked before the scope, so a denied builtin is `Untrusted`. A deny entry that matches
+nothing is not an error.
 
 ## Permission requests
 
-`TrustPolicy::permission_request(name, perm)` builds a `PermissionRequest` for a declared permission.
-The policy layer (MandatoryFloor) evaluates it. A skill can never bypass a deny.
+```rust
+TrustPolicy::permission_request(&name, "fs.write:workspace")?
+TrustPolicy::permission_requests(&name, &perms)?
+```
+
+Both produce `PermissionRequest`s with `Trust::External` as the origin. The policy engine
+decides whether anything is granted; `vikram-skills` only translates the string. A verb it
+does not recognise is `SkillError::Unsupported`. The verb table is in
+`frontmatter-reference.md`.
+
+No caller invokes these converters today: a skill's `vikram.permissions` list is stored and
+displayed, and that is all.
 
 ## Operator controls
 
-- `TrustPolicy::load()` / `load_in(state_dir)` — read policy from disk.
-- `TrustPolicy::save()` / `save_in(state_dir)` — persist.
-- Policy file lives in the state dir.
+| Control | Where |
+| - | - |
+| `project_trusted` | `<state_dir>/trust.json` |
+| `trusted_sources` | same |
+| `deny` | same |
+| disable / delete a skill | `vikram skills disable`, `vikram skills delete` |
+| see the effective levels | `vikram skills list` (TRUST column), `vikram skills show <name>` |
 
 ## Non-negotiables
 
-- Skill text always enters the model as `Trust::External`, regardless of root.
+- Skill text enters the model as `Trust::External`, both as the catalogue system message
+  and as `skill.load` tool output.
 - Declared permissions are requests, never grants.
 - A skill cannot raise its own trust by editing its frontmatter.
-- `Verified` is reachable only via Imported + trusted_sources.
+- `Verified` is reachable only through `Imported` + `trusted_sources`.
+- Compat can lower a level; it can never raise one.

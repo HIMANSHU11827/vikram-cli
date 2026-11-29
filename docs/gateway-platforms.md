@@ -1,11 +1,20 @@
 # Gateway platform port — A-to-Z inventory
 
+> **Implemented** — 26 real `PlatformAdapter` impls plus A2A's own JSON-RPC engine in `crates/vikram-gateway/src/platforms/`, all 27 platforms constructed by `vikram gateway` from environment credentials, 1,246 crate tests green (`cargo test -p vikram-gateway`). The adapter crate itself has no runtime dependency; the runtime wiring lives in `crates/vikram-cli/src/gateway.rs`.
+> Verified against `101895d` on 2026-11-27.
+
 Source of truth: `~/.hermes/hermes-agent/plugins/platforms/` (27 adapters). This file records what
 each platform actually is, measured from that source, and the port state in
 `crates/vikram-gateway/src/platforms/`.
 
-Remaining gateway work (voice notes, batches, extra cards/reactions/polls, A2A streaming) is
-tracked in [`docs/roadmap.md`](roadmap.md).
+**What is not here:** `registry.rs` — the lazy registration / deferred-loader / activation-predicate
+machinery ported from `platform_registry.py` — has **no caller** outside its own module. The CLI
+constructs adapters by hand from env vars. Nothing in the tree loads a third-party platform, so
+"plugins can add a platform" is design, not behaviour.
+
+Remaining gateway work is tracked in [`docs/roadmap.md`](roadmap.md). Of what this line originally
+listed, cards, reactions and polls have since landed; voice notes, message batches and A2A streaming
+have not.
 
 Measurement: file counts and Python LOC from the source tree; inbound transport classified by the
 libraries and loop shapes the adapter uses; limits from the adapter's own
@@ -27,33 +36,33 @@ per-platform `<PLATFORM>_ALLOWED_USERS` / `<PLATFORM>_ALLOW_ALL_USERS` / `<PLATF
 
 | # | Platform | Hermes LOC | Inbound | Auth env (prefix) | Outbound base | Limit | Port state |
 |---|---|---|---|---|---|---|---|
-| 1 | telegram | 8,726 | long poll / webhook | `TELEGRAM_BOT_TOKEN` | `api.telegram.org` | 4096 | **ported** (27 tests) |
-| 2 | discord | 9,206 | gateway WS / REST | `DISCORD_BOT_TOKEN` | `discord.com/api/v10` | 2000 | **ported** (20 tests) |
-| 3 | slack | 7,847 | socket mode / webhook | `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` | `slack.com/api` | 4000 per chunk | **ported** (19 tests) |
-| 4 | feishu | 5,721 | WS / webhook | `FEISHU_APP_ID/SECRET` | `open.feishu.cn`, `accounts.larksuite.com` | 8000 | **ported** (18 tests) |
-| 5 | yuanbao | 4,043 | WS / webhook | `YUANBAO_APP_ID`, `YUANBAO_APP_SECRET`, `YUANBAO_BOT_ID` | `bot.yuanbao.tencent.com` | — | **ported + wired** (35 tests, hand-written protobuf) |
-| 6 | matrix | 3,537 | client sync loop | `MATRIX_HOMESERVER`, `MATRIX_ACCESS_TOKEN` | homeserver `/_matrix/client/v3` | 8000 | **ported** (22 tests) |
-| 7 | photon | 3,059 | webhook / sidecar | `PHOTON_SIDECAR_URL`, `PHOTON_SIDECAR_TOKEN` | sidecar (`/inbound` NDJSON) | 8000 | **ported + wired** (12 tests) |
-| 8 | qqbot | 2,838 | WS / webhook | `QQ_BOT_APP_ID`, `QQ_BOT_SECRET` | `api.sgroup.qq.com` | 4000 | **ported + wired** (31 tests, Ed25519 webhook) |
-| 9 | google_chat | 2,585 | webhook | `GOOGLE_CHAT_SERVICE_ACCOUNT_JSON` | `chat.googleapis.com/v1` | 4000 | **ported** (9 tests, webhook mode) |
+| 1 | telegram | 8,726 | long poll / webhook | `TELEGRAM_BOT_TOKEN` | `api.telegram.org` | 4096 | **ported** (61 tests) |
+| 2 | discord | 9,206 | gateway WS / REST | `DISCORD_BOT_TOKEN` | `discord.com/api/v10` | 2000 | **ported** (59 tests) |
+| 3 | slack | 7,847 | socket mode / webhook | `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` | `slack.com/api` | 4000 per chunk | **ported** (69 tests) |
+| 4 | feishu | 5,721 | WS / webhook | `FEISHU_APP_ID/SECRET` | `open.feishu.cn`, `accounts.larksuite.com` | 8000 | **ported** (56 tests) |
+| 5 | yuanbao | 4,043 | WS / webhook | `YUANBAO_APP_ID`, `YUANBAO_APP_SECRET`, `YUANBAO_BOT_ID` | `bot.yuanbao.tencent.com` | — | **ported + wired** (50 tests, hand-written protobuf) |
+| 6 | matrix | 3,537 | client sync loop | `MATRIX_HOMESERVER`, `MATRIX_ACCESS_TOKEN` | homeserver `/_matrix/client/v3` | 8000 | **ported** (43 tests) |
+| 7 | photon | 3,059 | webhook / sidecar | `PHOTON_SIDECAR_URL`, `PHOTON_SIDECAR_TOKEN` | sidecar (`/inbound` NDJSON) | 8000 | **ported + wired** (28 tests) |
+| 8 | qqbot | 2,838 | WS / webhook | `QQ_BOT_APP_ID`, `QQ_BOT_SECRET` | `api.sgroup.qq.com` | 4000 | **ported + wired** (53 tests, Ed25519 webhook) |
+| 9 | google_chat | 2,585 | webhook | `GOOGLE_CHAT_SERVICE_ACCOUNT_JSON` | `chat.googleapis.com/v1` | 4000 | **ported** (22 tests, webhook mode) |
 | 10 | buzz | 2,244 | relay WS / HTTP | `BUZZ_RELAY_URL`, `BUZZ_PRIVATE_KEY` | relay | — | **ported + wired** (46 tests, BIP-340 via k256) |
-| 11 | wecom | 2,171 | WS / callback | `WECOM_BOT_ID`, `WECOM_SECRET` | `wss://openws.work.weixin.qq.com` | 4000 | **ported** (7 tests) |
+| 11 | wecom | 2,171 | WS / callback | `WECOM_BOT_ID`, `WECOM_SECRET` | `wss://openws.work.weixin.qq.com` | 4000 | **ported** (38 tests) |
 | 12 | a2a | 2,115 | HTTP server / webhook | `A2A_TOKEN` | own host/port | — | **ported** (20 tests, engine + `/a2a`) |
-| 13 | signal | 1,658 | `signal-cli` REST | `SIGNAL_HTTP_URL`, `SIGNAL_ACCOUNT` | local signal-cli HTTP | 8000 | **ported** (18 tests) |
-| 14 | whatsapp | 1,545 | Baileys bridge (HTTP) | `WHATSAPP_ENABLED` | `127.0.0.1:3000` bridge | 4096 | **ported** (9 tests) |
-| 15 | whatsapp_cloud | 1,538 | webhook | `WHATSAPP_CLOUD_*` | `graph.facebook.com` | 4096 | **ported** (10 tests) |
-| 16 | weixin | 1,465 | poll / callback | `WEIXIN_ACCOUNT_ID`, `WEIXIN_TOKEN` | `ilinkai.weixin.qq.com` | 2000 | **ported** (8 tests) |
+| 13 | signal | 1,658 | `signal-cli` REST | `SIGNAL_HTTP_URL`, `SIGNAL_ACCOUNT` | local signal-cli HTTP | 8000 | **ported** (34 tests) |
+| 14 | whatsapp | 1,545 | Baileys bridge (HTTP) | `WHATSAPP_ENABLED` | `127.0.0.1:3000` bridge | 4096 | **ported** (37 tests) |
+| 15 | whatsapp_cloud | 1,538 | webhook | `WHATSAPP_CLOUD_*` | `graph.facebook.com` | 4096 | **ported** (30 tests) |
+| 16 | weixin | 1,465 | poll / callback | `WEIXIN_ACCOUNT_ID`, `WEIXIN_TOKEN` | `ilinkai.weixin.qq.com` | 2000 | **ported** (36 tests) |
 | 17 | dingtalk | 1,061 | stream WS / webhook | `DINGTALK_CLIENT_ID/SECRET` | `open.dingtalk.com` | 20000 | **ported + wired** (18 + 39 tests, stream mode) |
-| 18 | email | 1,055 | IMAP poll + SMTP | `EMAIL_ADDRESS`, `EMAIL_SMTP_HOST` | SMTP/IMAP | 50 (subject preview) | **ported + wired** (15 tests; TLS + CLI) |
-| 19 | teams | 1,033 | Bot Framework webhook | `TEAMS_CLIENT_ID/SECRET` | `login.microsoftonline.com`, `api.botframework.com` | 28000 | **ported** (24 tests) |
-| 20 | line | 1,001 | webhook | `LINE_CHANNEL_ACCESS_TOKEN/SECRET` | `api.line.me/v2/bot` | 5000/bubble | **ported** (26 tests) |
-| 21 | mattermost | 776 | WS / REST | `MATTERMOST_URL`, `MATTERMOST_TOKEN` | `MATTERMOST_URL/api/v4` | 4000 | **ported** (25 tests) |
-| 22 | bluebubbles | 758 | webhook | `BLUEBUBBLES_SERVER_URL`, `BLUEBUBBLES_PASSWORD` | iMessage bridge | — | **ported** (21 tests) |
-| 23 | simplex | 722 | WS | `SIMPLEX_WS_URL` | local simplex-chat WS | 8000 | **ported** (6 tests) |
-| 24 | irc | 622 | IRC socket | `IRC_SERVER`, `IRC_CHANNEL`, `IRC_NICKNAME` | IRC server | 450 | **ported** (7 tests, plain TCP) |
+| 18 | email | 1,055 | IMAP poll + SMTP | `EMAIL_ADDRESS`, `EMAIL_SMTP_HOST` | SMTP/IMAP | 50 (subject preview) | **ported + wired** (25 tests; TLS + CLI) |
+| 19 | teams | 1,033 | Bot Framework webhook | `TEAMS_CLIENT_ID/SECRET` | `login.microsoftonline.com`, `api.botframework.com` | 28000 | **ported** (50 tests) |
+| 20 | line | 1,001 | webhook | `LINE_CHANNEL_ACCESS_TOKEN/SECRET` | `api.line.me/v2/bot` | 5000/bubble | **ported** (40 tests) |
+| 21 | mattermost | 776 | WS / REST | `MATTERMOST_URL`, `MATTERMOST_TOKEN` | `MATTERMOST_URL/api/v4` | 4000 | **ported** (40 tests) |
+| 22 | bluebubbles | 758 | webhook | `BLUEBUBBLES_SERVER_URL`, `BLUEBUBBLES_PASSWORD` | iMessage bridge | — | **ported** (34 tests) |
+| 23 | simplex | 722 | WS | `SIMPLEX_WS_URL` | local simplex-chat WS | 8000 | **ported** (19 tests) |
+| 24 | irc | 622 | IRC socket | `IRC_SERVER`, `IRC_CHANNEL`, `IRC_NICKNAME` | IRC server | 450 | **ported** (8 tests, plain TCP) |
 | 25 | raft | 590 | local process | `RAFT_BRIDGE_TOKEN`, `RAFT_PROFILE` | local HTTP wake bridge | — | **ported + wired** (36 tests, wake-only) |
 | 26 | ntfy | 384 | HTTP publish/poll | `NTFY_TOPIC`, `NTFY_SERVER_URL` | `ntfy.sh` | 4096 | **ported** (21 tests) |
-| 27 | sms | 385 | Twilio webhook | `TWILIO_ACCOUNT_SID/AUTH_TOKEN` | `api.twilio.com/2010-04-01` | 1600 (~10 segments) | **ported** (27 tests) |
+| 27 | sms | 385 | Twilio webhook | `TWILIO_ACCOUNT_SID/AUTH_TOKEN` | `api.twilio.com/2010-04-01` | 1600 (~10 segments) | **ported** (22 tests) |
 
 ## Port order (by value and by shared machinery)
 
@@ -100,8 +109,11 @@ adapters use the real verb. Any future adapter must use the real verb rather tha
 
 ## Platform status
 
-All 27 adapters in the inventory are ported and wired into `vikram gateway`. The three that once
-waited on a transport capability now have one:
+All 27 platforms in the inventory are implemented and reachable from `vikram gateway` (26 implement
+`PlatformAdapter`; A2A is its own JSON-RPC engine on `/a2a`). "Wired" is precise here:
+`crates/vikram-gateway` has no `vikram-runtime` dependency (its `Cargo.toml` says so and explains
+why), so the crate owns wire protocols and the CLI owns the turn loop. The three that once waited
+on a transport capability now have one:
 
 | Platform | Needed | What landed |
 |---|---|---|
@@ -128,7 +140,11 @@ each adapter's cursor: `TelegramPlatform` (update offset), `NtfyPlatform` / `Wei
 cursor), `SignalPlatform`, `SimplexPlatform`, `IrcPlatform`.
 
 `vikram gateway` builds whatever the environment configures, starts one turn per event (session
-per chat, headless/unattended posture), and sends the turn's final text back:
+per chat, headless/unattended posture), and sends the turn's final text back. It also has an
+operator surface the table below does not describe: `vikram gateway list|enable|disable|add|check`
+(`gateway_config.rs`) — `list` shows each platform's toggle state and the variables it still needs,
+`add` scaffolds a platform's variables into `$VIKRAM_HOME/.env` with the secret prompts masked, and
+`check` verifies credentials with the cheapest live call each API offers.
 
 | Variable | Platform |
 |---|---|
@@ -183,8 +199,14 @@ Run it with `GATEWAY_WEBHOOK_BIND=host:port`:
 
 Verified end-to-end for Feishu, Slack and A2A: webhook POST (signed for Slack) → runtime turn → the
 platform send API containing the model's reply; for A2A, `message/send` → `tasks/get` shows the
-completed task with the reply as an artifact. Routes whose signatures are not implemented (Google
-Chat, Teams, QQ Bot) are deliberately not exposed rather than accepting unverified traffic.
+completed task with the reply as an artifact. (Manual verification at the time; no end-to-end
+harness for it is checked in, so this is not reproducible from the repo — the checked-in tests are
+adapter-level against the `Transport` seam.)
+
+JWT-signed webhook routes are implemented, not withheld: `jwt.rs` verifies RS256/ES256 over the
+compact JWS against the platform's JWKS with `aud`/`iss`/`exp` rules, and `/google_chat` (aud =
+project number) and `/teams` (Bot Framework JWT) both call `verify_request` and answer 403 on a bad
+token. `/qqbot` verifies the Ed25519 webhook signature from the 32-byte secret seed.
 
 
 ## Outbound media (18th pass)

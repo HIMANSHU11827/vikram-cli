@@ -1,54 +1,83 @@
-# Bundle Authoring
+# Bundle authoring
 
-A bundle is a named group of skills that are installed and activated together. A bundle is one file in the
-bundles directory (see `paths::bundles_dir()`), with a `.yaml`, `.yml` or `.json` extension.
+> Verified against `101895d` on 2026-11-27.
 
-## Bundle file format
+How to write one and check it. The reference for the format is `bundles.md`.
+
+## 1. Pick a name and a file name
+
+The bundle name defaults to the file stem, so `starter.yaml` is bundle `starter` unless the
+file says otherwise. If two files declare the same name, the first in sorted file order wins
+and a `Warning` is recorded.
+
+## 2. Write the file
+
+`~/.vikram/bundles/starter.yaml`:
 
 ```yaml
 name: starter
 description: Core skills for new projects
-skills: [code-review, git-workflow, testing]
-optional: [docker-basics]
+skills:
+  - code-review
+  - git-workflow
+  - testing
+optional:
+  - docker-basics
 ```
 
-| Field | Required | Type | Description |
-| - | - | - | - |
-| `name` | Yes | string | Unique bundle identifier (defaults from the file name if absent) |
-| `description` | No | string | Human-readable summary |
-| `skills` | Yes | array of strings | Skill names that must resolve, and must be non-empty |
-| `optional` | No | array of strings | Skill names included only when the catalog has them |
+- `skills` is required and must be non-empty. An empty list is `InvalidBundle` —
+  `skills must list at least one skill`.
+- Every entry is a skill **name**, not a path. It must pass the skill-name rules
+  (lowercase, digits, `-`, no `--`, 64 bytes), otherwise the bundle itself is invalid.
+- `optional` entries are used when the catalog has them and are silently skipped when it
+  does not.
 
-The same shape works as JSON (`starter.json`): `skills` and `optional` are arrays.
+## 3. Check it
 
-## Resolution
-
-`BundleIndex::resolve(name) -> Result<Vec<SkillId>>` resolves the bundle against the default catalog;
-`resolve_in(name, &Catalog)` takes an explicit one. A required member that is missing from the catalog is a
-`SkillError::MissingDependency` — the bundle does not resolve into a partial set. Optional members are added only
-when present.
-
-## CLI usage
-
-```bash
-vikram skills bundles              # list all bundles
-vikram skills bundle show starter  # show members, mark missing ones
+```sh
+vikram skills bundles
+vikram skills bundle show starter
 ```
 
-## Installing a bundle
+`bundle show` prints each required member's resolved directory or `MISSING`, marks optional
+members `installed` / `not installed`, and ends with `resolved: N required member(s)`. It
+exits 1 when a required member is missing.
 
-There is no single "install bundle" command; a bundle is a declaration and each member is installed on its own:
+## 4. Install the members
 
-```bash
-vikram skills install <source> --yes   # for each member
+There is no bundle install. Install each skill:
+
+```sh
+vikram skills install ./code-review --yes
+vikram skills install ./git-workflow --yes
 ```
 
-## Bundle directory
+An installed member is picked up by `bundle show` immediately; there is no index to refresh.
 
-Bundles live in `<home>/bundles/` (see `paths::bundles_dir()`), one file per bundle: `<home>/bundles/starter.yaml`.
-A duplicate bundle name keeps the first definition and records a `Warning`.
+## JSON form
 
-## Validation
+```json
+{
+  "name": "starter",
+  "description": "Core skills for new projects",
+  "skills": ["code-review", "git-workflow"],
+  "optional": ["docker-basics"]
+}
+```
 
-`BundleIndex::load()` reads every `.yaml`/`.yml`/`.json` file in the bundles directory. A malformed file produces a
-diagnostic but does not prevent other bundles from loading.
+`skills` may also be a single string (`"skills": "code-review"`); `optional` must be an
+array.
+
+## Mistakes that fail the whole file
+
+| Mistake | Error |
+| - | - |
+| No `skills` key | `missing skills` |
+| `skills: []` | ``skills must list at least one skill`` |
+| A member with an invalid name | ``skills contains `X`, which is not a valid skill name`` |
+| An empty file | `the file is empty` |
+| Top-level list instead of a map | `a bundle must be a mapping with a skills list` |
+| Malformed JSON | the serde error message, as `InvalidBundle` |
+
+A broken bundle does not stop the others: `BundleIndex::load` records a diagnostic per file
+and keeps the valid ones.

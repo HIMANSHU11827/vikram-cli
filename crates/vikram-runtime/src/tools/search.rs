@@ -9,12 +9,12 @@ use crate::tools::*;
 
 /// Safety nets, not search policy: the walker already respects ignore rules.
 const MAX_FILE_BYTES: u64 = 1_000_000;
-const MAX_DEPTH: usize = 64;
+pub(crate) const MAX_DEPTH: usize = 64;
 const DEFAULT_MAX_RESULTS: usize = 100;
 const HARD_MAX_RESULTS: usize = 500;
 const BINARY_PROBE_BYTES: usize = 8_192;
-/// Directories a search never descends into even when no ignore file mentions them.
-const SKIP_DIRS: [&str; 3] = [".git", "target", "node_modules"];
+/// Directories a walk never descends into even when no ignore file mentions them.
+pub(crate) const SKIP_DIRS: [&str; 3] = [".git", "target", "node_modules"];
 
 pub(crate) struct SearchText;
 
@@ -98,7 +98,7 @@ fn build_pattern(query: &str, is_regex: bool, case_sensitive: bool) -> Result<Re
         .map_err(|err| VikramError::ProviderRejected(format!("invalid regex `{query}`: {err}")))
 }
 
-fn build_overrides(root: &Path, glob: &str) -> Result<Override, VikramError> {
+pub(crate) fn build_overrides(root: &Path, glob: &str) -> Result<Override, VikramError> {
     let mut builder = OverrideBuilder::new(root);
     builder
         .add(glob)

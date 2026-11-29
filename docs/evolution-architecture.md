@@ -1,13 +1,17 @@
 # Evolution Architecture — What Is Actually Built
 
+> **Implemented, with dormant engines** — the learning loop in §1 runs on every qualifying turn and everything in §3 that is called "real and wired" was verified by reading the code and running `cargo test -p vikram-evolution` (193 tests, 0 failed); the "self-*" engines in §3 are durable but have no callers.
+> Verified against `101895d` on 2026-11-27.
+
 This document describes the self-improvement architecture as it exists in the
-tree at commit `3d69c5e`. Every claim cites a file. Where something is a stub,
-process-local, or unscheduled, it says so.
+tree. Every claim cites a file; **line numbers drift and are indicative only** —
+grep the function name. Where something is a stub, process-local, or
+unscheduled, it says so.
 
 The earlier design vision this implements — the planned `self_*` engines and
 MAPE-K loop — is preserved in [`evolution-design.md`](evolution-design.md).
-This document is the "what is actually built" counterpart: several engines the
-design promised are implemented but process-local or read-only (see §3).
+This document is the "what is actually built" counterpart; `evolution-surface.md`
+carries the per-engine reachability table and is the most current of the three.
 
 ---
 
@@ -16,42 +20,42 @@ design promised are implemented but process-local or read-only (see §3).
 ### 1.1 Capture: `TurnGrowth`
 
 The turn loop (`crates/vikram-runtime/src/turn.rs`) accumulates a
-`TurnGrowth` record while tools run (`turn.rs:204`, `:1300`, `:2295`):
+`TurnGrowth` record while tools run; the struct lives at `learning.rs:474`:
 
 ```rust
 pub struct TurnGrowth {
     pub tools: Vec<String>,
     pub errors: Vec<String>,
-    pub verification: Option<Verification>,   // learning.rs:384-389
+    pub verification: Option<Verification>,
 }
 ```
 
 - `record_call` / `record_failure` dedupe tool names and bound error notes to
-  200 chars (`learning.rs:392-413`).
-- `record_verification` (`learning.rs:422-445`) parses the `verify` tool's
+  200 chars.
+- `record_verification` parses the `verify` tool's
   `verify: PASS` / `verify: FAIL step=… kind=…` verdict line (falling back to
   the JSON report's `ok`). The recorded verdict is `ok && reported` — a plugin
   that flips the call's `ok` cannot make a failed verification pass.
 
 ### 1.2 Trigger: `on_turn_end`
 
-`learning::on_turn_end` (`learning.rs:643-684`) runs from `turn::finish` on
+`learning::on_turn_end` runs from `turn::finish` (`turn.rs:3205`) on
 every non-cancelled turn:
 
-1. Both learning policies `Disabled` → return early (`:655-658`).
-2. `note_turn` increments a process-local per-session counter (`:591-596` —
-   explicitly *not persisted*; it bounds this run's spend only).
+1. Both learning policies `Disabled` → return early.
+2. `note_turn` increments a process-local per-session counter —
+   explicitly *not persisted*; it bounds this run's spend only.
 3. `detect_corrections(request)` — regex-level phrase matching
-   (`learning.rs:919-964`: `CORRECTION_STARTS`, `CORRECTION_ANYWHERE`). A
+   (`CORRECTION_STARTS`, `CORRECTION_ANYWHERE`). A
    heuristic, not a classifier; misses rephrased corrections, can false-positive
    on "instead".
 4. `record_and_reflect` runs when the turn had tools, errors, failed, or
-   contained a detected correction (`:662-667`).
+   contained a detected correction.
 5. The paid half — a background model review — is gated by
-   `review_is_due` (`:602-604`): tool-bearing turn at
+   `review_is_due`: tool-bearing turn at
    `config.learning_review_every` interval, or a memory-nudge. The transcript
-   snapshot is budgeted at `REVIEW_SNAPSHOT_BUDGET = 12_000` chars (`:633`,
-   `:607-624`) and handed to `spawn_learning_review`.
+   snapshot is budgeted at `REVIEW_SNAPSHOT_BUDGET = 12_000` chars and handed to
+   `spawn_learning_review`.
 
 ### 1.3 Record + reflect: `record_and_reflect`
 
@@ -107,20 +111,20 @@ through the same gate — there is no second, less-supervised path.
 
 ### 1.5 Recall: `retrieved_memory`
 
-`RuntimeInner::retrieved_memory` (`runtime.rs:1230-1348`) assembles the memory
+`RuntimeInner::retrieved_memory` (`runtime.rs:1427`) assembles the memory
 block injected each turn, inside `context.memory_budget_tokens`:
 
 1. **Base store** — `MemoryStore::hybrid_recall` (BM25 FTS5 + token overlap +
-   recency/importance, MMR-reranked; no embeddings — noted honestly at
-   `:1256-1258`) over scopes `["global", session.id]`.
+   recency/importance, MMR-reranked; no embeddings — noted honestly in the
+   function's header comment) over scopes `["global", session.id]`.
 2. **MEMORY.md / USER.md** — free-form entries from
-   `~/.vikram/memories/` (`memory_files.rs:131-135`, budgets 8 000/4 000 chars)
+   `~/.vikram/memories/` (budgets 8 000/4 000 chars)
    matched by term containment.
 3. **Evolution layered memory** — `engine.memory.recall` under
-   `agent:<id>` scope (`runtime.rs:1290-1310`), deduplicated against already
+   `agent:<id>` scope, deduplicated against already
    injected values.
 4. **Recent experiences** — last 3 outcomes for the agent as compact lines
-   (`recent_experiences`, `runtime.rs:1354-1380`).
+   (`recent_experiences`).
 
 Header text warns the model the notes "may be stale, verify before relying on
 it" (`:1315`).
@@ -145,20 +149,22 @@ context meter can price them (`turn.rs:2439`). No model tokens spent.
 `ResultCommit`, `ResponseCommit`, `TurnEnd`, `SessionLifecycle`,
 `AgentLifecycle`.
 
-`StageRegistry::run` dispatches each point to exactly one handler;
-`ProcessStageHandler` (`pipeline.rs:430-520`) lets a **process plugin** act as
+`StageRegistry::run` dispatches each point through a handler chain: a handler may answer
+`StageOutcome::Pass` and the next registration runs, or resolve the stage and stop the chain. A
+chain where every handler passes is a `StageError`, not a silent skip —
+fail-stage, never silent fallback.
+
+`ProcessStageHandler` lets a **process plugin** act as
 a stage: the builtin default runs first (a subprocess cannot assemble context
 or dispatch tools), then the plugin's entry is spawned with the stage point as
 `argv[1]` and a hook-shaped JSON payload on stdin. The reply is a `HookEffect`
 — `deny` refuses the stage, other fields amend the payload. Spawn failure,
-non-zero exit, timeout, or malformed reply is a `StageError`: **fail-stage,
-never silent fallback** (`pipeline.rs:10-11`).
+non-zero exit, timeout, or malformed reply is a `StageError`.
 
 Plugins declare stages via `components.stages` in the manifest
-(`plugins/manifest.rs:117-127`, `declared_stages`); the runtime rebuilds them
-through `reload_plugin_stages` (`runtime.rs:712-717`, called at boot `:2630`
-and on plugin reload `:4609`). Each stage maps to a `HookPoint` for permission
-gating (`pipeline.rs:128-139`).
+(`plugins/manifest.rs`, `declared_stages`); the runtime rebuilds them
+through `reload_plugin_stages` (called at boot and on plugin reload). Each stage
+maps to a `HookPoint` for permission gating.
 
 ### 2.2 Hooks — 14 `HookPoint`s
 
@@ -213,12 +219,12 @@ live home and installs each kind through its own command's path.
 
 ### 2.7 CLI surfaces
 
-- `vikram evolution` (`evolution.rs`) — **read-only** inspection of
-  `evolution.db`: status, experiences, proposals, layered memory, skill
-  versions, self-* analyses. "Approvals and every other mutation stay in
-  `vikram learning`."
-- `vikram learning` — the approval surface: pending proposals, per-kind
-  policies, approve/reject (`main.rs:191-196`, handler `:2173`).
+- `vikram evolution` — inspection of `evolution.db`: status, experiences,
+  proposals, layered memory, skill versions, self-* analyses, `ask`, `approvals`,
+  `recover`. Read-only except three mutating verbs that each require `--yes` or an
+  interactive confirmation: `cycle`, `benchmark`, `approve`/`reject`.
+- `vikram learning` — the approval surface for the `learning.json` proposals:
+  pending proposals, per-kind policies, approve/reject, undo, forget.
 - `vikram bench learning` (`bench.rs`, `vikram-bench/src/learning.rs`) —
   deterministic offline benchmarks over the real stores: recall hit rates,
   ordering, version/rollback state, proposal statuses, consolidation
@@ -246,34 +252,35 @@ live home and installs each kind through its own command's path.
 
 ### Process-local / unscheduled / dead ends
 
-- **`self_*` engines hold in-memory `Vec`s** — `self_improvement.rs:99-100`
-  (`opportunities`, `executions`) and siblings keep state in process memory;
-  only store-backed analyses persist. The engine docs state it plainly: "it is
-  not `Sync` for the stateful `self_*` engines … the runtime keeps the whole
-  engine behind a `Mutex`" (`vikram-evolution/src/lib.rs:22-26`). A restart
-  loses pending opportunities/executions.
-- **MAPE-K mutating cycle is never scheduled.** The hourly self-check runs
-  only `monitor()` + `analyze()` (read-only probes) and the read-only
-  `identify_improvement_opportunities()` scan. `plan`/`execute`/`run_cycle`
-  "stays operator-driven" (`runtime.rs:89-94`, `:2042-2045`). Nothing calls
-  them on a timer.
+- **`self_*` state is durable, but the engines have no callers.** An earlier
+  revision of this document said the `self_*` engines hold in-memory `Vec`s.
+  That is no longer true: `self_improvement` persists every execution to
+  `engine_records`, `self_recovery` persists snapshots and fingerprints, and
+  `self_config` persists every change. The real gap is reachability — only the
+  paths listed in `evolution-surface.md` have a caller.
+- **MAPE-K's mutating cycle is opt-in, not scheduled by default.** The hourly
+  self-check runs `monitor()` + `analyze()` (read-only probes) and, every 24th
+  tick, a read-only opportunity scan. A full `run_cycle` runs when an operator
+  asks (`vikram evolution cycle`) or when `evolution.auto_cycle` is set — and
+  that default is `false` (`config.rs` `EvolutionConfig`). Proposals still pass
+  the ordinary approval gate; nothing auto-approves.
 - **`recover_and_process` drains only on boot** — "queued jobs still wait for
-  an explicit caller between boots" (`lib.rs:28-33`). Turn-end reflection is
-  synchronous, not queued.
-- **Review cadence counters are process-local** (`learning.rs:588-596`) —
-  restart resets the `learning_review_every` interval.
+  an explicit caller between boots" (and via the daemon's `--job-mode
+  maintenance`). Turn-end reflection is synchronous, not queued.
+- **Review cadence counters are process-local** — restart resets the
+  `learning_review_every` interval.
 - **Weight-level evolution is out of scope.** `optimization.rs` scores
   outcomes (success+correctness weighting) but nothing mutates model weights,
   prompts-as-parameters beyond skills, or provider configs. Evolution targets
   *artifacts* (memories, skills), not the model.
-- **Correction detection is regex-level** (`learning.rs:919-964`) — documented
+- **Correction detection is regex-level** — documented
   as "a heuristic, not a classifier."
 - **`evolution.db` failure degrades silently-ish** — the runtime falls back to
-  `open_in_memory` with a stderr warning (`runtime.rs:2348-2368`); evolution
+  `open_in_memory` with a stderr warning; evolution
   history is lost for that run.
-- **`proposals suggest` has no producer keys yet** — the preset suggester
+- **`presets suggest` has no producer keys yet** — the preset suggester
   scans for "config-shaped keys" but there is no structured producer that
-  emits them; it prints raw observations (`presets.rs:17-19`).
+  emits them; it prints raw observations (`presets.rs`).
 
 ---
 
@@ -374,12 +381,13 @@ model source, passes `apply_or_stage`.
    config-shaped keys but nothing emits structured suggestions yet — the
    learning loop would need a proposal kind that maps outcomes to config
    changes (e.g. "context window too small" → preset).
-4. **Durable self-\* state.** Pending opportunities/executions live in
-   process `Vec`s; persisting them to `evolution.db` is required before any
-   scheduled mutating MAPE-K cycle is safe.
-5. **Scheduled MAPE-K.** The mutating half is deliberately operator-driven;
-   scheduling it needs (4) plus an autonomy level check (`AutonomyManager`
-   exists but is not consulted by the self-check path).
+4. ~~**Durable self-\* state.**~~ **Done, and the earlier claim was wrong.** The
+   engines persist to `engine_records` and reload on `EvolutionEngine::open`.
+   What remains is *callers*, not storage.
+5. **Scheduled MAPE-K.** `auto_cycle` (default off) schedules one bounded cycle
+   per interval, and `auto_benchmark` re-runs recorded benchmarks. Still missing:
+   nothing *creates* new benchmarks or approval requests on a timer, and the
+   autonomy level of an action is classified but not consulted before executing.
 6. **Cross-session learning scope.** Memory writes land in session scope;
    promotion of a session-learned fact to `global` is manual today.
 7. **Embedding recall.** Hybrid recall is lexical only; a local embedder

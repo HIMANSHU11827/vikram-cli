@@ -8,6 +8,13 @@
 //! The decision has two halves on purpose. [`families_for`] is pure — facts in, families out — so
 //! the policy is unit-testable without a display, a gateway, or a plugin on disk. [`detect`] is the
 //! only part that reads the environment, and it only ever reports cheap facts.
+//!
+//! [`admit`] is where the ceiling actually binds. It fills a request in four buckets — the core set
+//! (pinned), whatever discovery made sticky, the families the facts opened, and names this build
+//! cannot classify (an MCP server's tools, an installed extension) — taking each only while both
+//! ceilings still hold. Nothing is lost by being left out: `tools.search` reads the whole registry,
+//! so a tool that did not ride the request is one search away, and finding it puts it in the sticky
+//! bucket, which outranks every inference on the next request.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -17,8 +24,9 @@ use crate::tools::ToolSpec;
 /// The catalogue is grouped by what a tool is *for*, not by which file it lives in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ToolFamily {
-    /// Read, write, edit, list, search, shell, plan, ask, verify: the tools a turn almost always
-    /// needs. Always sent.
+    /// Read, write, edit, list, glob, search, shell, plan, ask, verify, plus the three capabilities
+    /// a turn needs in order to improvise — web research, durable memory, delegation. Always sent:
+    /// a model with no way to look something up imitates the capability with `shell.run` instead.
     Core,
     /// Auxiliary file work that a core tool does not cover.
     Fs,
@@ -42,7 +50,8 @@ pub enum ToolFamily {
     Remote,
     /// Screenshots, synthetic input, OCR, clipboard, notifications.
     Desktop,
-    /// Discovery and self-description. Always sent.
+    /// Discovery and self-description: the ledger, the permission probe, the skill browser. Paid
+    /// for only by the requests that need them; `tools.search` (which is `Core`) is the way in.
     Meta,
 }
 
@@ -87,8 +96,16 @@ pub struct SessionFacts {
 /// The hard ceiling a request's tool declarations must fit under. Both numbers are deliberate:
 /// above forty tools the model starts forgetting what it was given, and the schema block is the one
 /// part of the prompt an operator can shrink without losing the conversation.
+///
+/// The token ceiling is measured against the core set, not guessed: the working set plus the
+/// improvisation kit costs about 3,700 tokens on its own, so a 4,000 ceiling left no room for any
+/// inferred family and quietly turned every fact into decoration — a source workspace asked for
+/// code intelligence and got the same eighteen tools back. Five thousand fits the core set and one
+/// whole inferred family, and still refuses the rest: with every fact true the surface is 39 tools
+/// at 6,159 tokens, so the ceiling is what keeps a request from growing back to the 14,461 tokens
+/// this policy replaced.
 pub const MAX_TOOLS: usize = 40;
-pub const MAX_SCHEMA_TOKENS: u64 = 4000;
+pub const MAX_SCHEMA_TOKENS: u64 = 5000;
 
 /// The families a session with these facts is sent. Pure: the same facts always give the same set,
 /// which is what makes the policy testable without a machine attached.
@@ -118,14 +135,23 @@ pub fn families_for(facts: SessionFacts) -> BTreeSet<ToolFamily> {
 /// judge what we cannot classify, and hiding it would take a capability away silently.
 pub fn family_of(name: &str) -> Option<ToolFamily> {
     Some(match name {
-        // The working set: a turn can do real work without asking for anything else.
-        "fs.read" | "fs.write" | "fs.edit" | "fs.list" | "search.text" | "shell.run"
-        | "update_plan" | "ask_user" | "verify" | "git" | "tools.search" | "output.read"
-        | "skill.load" => ToolFamily::Core,
+        // The working set: a turn can do real work without asking for anything else. The last
+        // group is the improvisation kit — find a file, look something up, remember it, hand a job
+        // to a worker. Those are not "nice to have": their absence is what makes a model reach for
+        // `shell.run` to imitate a capability it was never shown.
+        "fs.read" | "fs.write" | "fs.edit" | "fs.list" | "fs.glob" | "search.text"
+        | "shell.run" | "update_plan" | "ask_user" | "verify" | "git" | "tools.search"
+        | "output.read" | "skill.load" => ToolFamily::Core,
 
-        "fs.delete" | "doc.read" | "db.backup" => ToolFamily::Fs,
+        "web.search" | "memory.save" | "memory.search" | "spawn_worker" => ToolFamily::Core,
 
-        "web.search" | "research" | "cross_check" => ToolFamily::Search,
+        "fs.delete" | "fs.move" | "fs.copy" | "fs.append" | "doc.read" | "db.backup" => {
+            ToolFamily::Fs
+        }
+
+        // Deeper research than one `web.search`: several queries merged into one digest, and a
+        // second model asked the same question. Deferred, and reachable by search.
+        "research" | "cross_check" => ToolFamily::Search,
 
         "terminal"
         | "terminal.exec"
@@ -143,7 +169,7 @@ pub fn family_of(name: &str) -> Option<ToolFamily> {
 
         "relation" | "session.search" => ToolFamily::Memory,
 
-        "spawn_worker" | "worker.collect" => ToolFamily::Agents,
+        "worker.collect" => ToolFamily::Agents,
 
         // Self-description is not free: the ledger, the permission probe and the skill browser are
         // all reachable through `tools.search`, so they do not ride every request.
@@ -263,57 +289,111 @@ pub fn detect(workspace: Option<&Path>) -> SessionFacts {
     }
 }
 
-/// Families are dropped in this order when the ceiling bites: the least likely to be needed by a
-/// request first, the ones a coding turn leans on last.
-const DROP_ORDER: [ToolFamily; 11] = [
-    ToolFamily::Media,
-    ToolFamily::Messaging,
-    ToolFamily::Desktop,
-    ToolFamily::Plugins,
-    ToolFamily::Remote,
-    ToolFamily::Memory,
-    ToolFamily::Agents,
-    ToolFamily::Shell,
-    ToolFamily::Search,
-    ToolFamily::Fs,
+/// Families are offered to the ceiling in this order, the ones a coding turn leans on first. A
+/// family is taken whole or not at all, so the model never sees half of one and concludes the rest
+/// does not exist; the ones that do not fit stay one `tools.search` away.
+const FAMILY_PRIORITY: [ToolFamily; 11] = [
     ToolFamily::CodeIntelligence,
+    ToolFamily::Fs,
+    ToolFamily::Search,
+    ToolFamily::Shell,
+    ToolFamily::Agents,
+    ToolFamily::Memory,
+    ToolFamily::Remote,
+    ToolFamily::Plugins,
+    ToolFamily::Desktop,
+    ToolFamily::Messaging,
+    ToolFamily::Media,
 ];
 
-fn pinned(spec: &ToolSpec, sticky: &BTreeSet<String>) -> bool {
-    sticky.contains(&spec.name) || matches!(family_of(&spec.name), None | Some(ToolFamily::Core))
+/// The only tools the ceiling cannot remove. Everything else — an optional family, a sticky tool,
+/// an MCP server's tool, a name this build cannot classify — competes for the room that is left.
+fn is_core(spec: &ToolSpec) -> bool {
+    matches!(family_of(&spec.name), Some(ToolFamily::Core))
 }
 
-/// The specs a request carries: the families the session needs, then the hard ceiling.
+/// Indices of the specs a predicate selects, so a bucket can be moved around without copying specs.
+fn indices(specs: &[ToolSpec], wanted: impl Fn(&ToolSpec) -> bool) -> Vec<usize> {
+    specs
+        .iter()
+        .enumerate()
+        .filter(|(_, spec)| wanted(spec))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Whether adding `group` to `taken` keeps both ceilings. Measured on the exact set that would be
+/// sent, because the schema block's cost includes the JSON around each declaration: adding a tool
+/// costs more than its own tokens alone.
+fn fits(
+    specs: &[ToolSpec],
+    taken: &BTreeSet<usize>,
+    group: impl IntoIterator<Item = usize>,
+) -> bool {
+    let mut trial = taken.clone();
+    trial.extend(group);
+    if trial.len() > MAX_TOOLS {
+        return false;
+    }
+    let subset: Vec<ToolSpec> = specs
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| trial.contains(index))
+        .map(|(_, spec)| spec.clone())
+        .collect();
+    schema_tokens(&subset) <= MAX_SCHEMA_TOKENS
+}
+
+/// The specs a request carries, filled in four buckets and bounded by both ceilings.
 ///
-/// The ceiling is enforced by dropping whole optional families, never single tools, so the model
-/// never sees half of a family and concludes the rest does not exist. `Core`, `Meta`, a sticky
-/// tool, and an unclassified tool are never dropped.
+/// 1. `Core`, always, and pinned: there is a test that the set fits on its own, so a request never
+///    has to choose which core tool to lose.
+/// 2. Sticky — a tool the model discovered through `tools.search` or called by name. It outranks
+///    every inference, so telling the model a tool is now callable is a promise the ceiling keeps.
+/// 3. The families the session's facts opened, whole, in [`FAMILY_PRIORITY`] order.
+/// 4. Names this build cannot classify, one at a time: an MCP server's tools, an extension's.
+///
+/// A `Meta` tool is in none of them by design — the ledger, the permission probe and the skill
+/// browser are paid for only by the requests that reached for them through `tools.search`, and a
+/// discovery makes them sticky, which is bucket 2.
 pub fn admit(
     specs: Vec<ToolSpec>,
     facts: SessionFacts,
     sticky: &BTreeSet<String>,
 ) -> Vec<ToolSpec> {
     let families = families_for(facts);
-    let mut kept: Vec<ToolSpec> = specs
-        .into_iter()
-        .filter(|spec| {
-            pinned(spec, sticky)
-                || family_of(&spec.name).is_some_and(|family| families.contains(&family))
-        })
-        .collect();
+    let mut taken: BTreeSet<usize> = BTreeSet::new();
+    taken.extend(indices(&specs, is_core));
 
-    for family in DROP_ORDER {
-        if kept.len() <= MAX_TOOLS && schema_tokens(&kept) <= MAX_SCHEMA_TOKENS {
-            break;
-        }
-        let droppable = kept
-            .iter()
-            .any(|spec| family_of(&spec.name) == Some(family) && !pinned(spec, sticky));
-        if droppable {
-            kept.retain(|spec| family_of(&spec.name) != Some(family) || pinned(spec, sticky));
+    for name in sticky {
+        let found = indices(&specs, |spec| &spec.name == name);
+        if fits(&specs, &taken, found.iter().copied()) {
+            taken.extend(found);
         }
     }
-    kept
+
+    for family in FAMILY_PRIORITY {
+        if !families.contains(&family) {
+            continue;
+        }
+        let whole = indices(&specs, |spec| family_of(&spec.name) == Some(family));
+        if fits(&specs, &taken, whole.iter().copied()) {
+            taken.extend(whole);
+        }
+    }
+
+    for index in indices(&specs, |spec| family_of(&spec.name).is_none()) {
+        if fits(&specs, &taken, std::iter::once(index)) {
+            taken.insert(index);
+        }
+    }
+
+    specs
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| taken.contains(index))
+        .map(|(_, spec)| spec)
+        .collect()
 }
 
 /// What a set of declarations costs, counted exactly the way the context meter counts it.
@@ -440,7 +520,11 @@ mod tests {
             ("fs.delete", ToolFamily::Fs),
             ("doc.read", ToolFamily::Fs),
             ("db.backup", ToolFamily::Fs),
-            ("web.search", ToolFamily::Search),
+            ("web.search", ToolFamily::Core),
+            ("fs.glob", ToolFamily::Core),
+            ("memory.save", ToolFamily::Core),
+            ("memory.search", ToolFamily::Core),
+            ("spawn_worker", ToolFamily::Core),
             ("research", ToolFamily::Search),
             ("cross_check", ToolFamily::Search),
             ("terminal", ToolFamily::Shell),
@@ -453,10 +537,10 @@ mod tests {
             ("lsp.hover", ToolFamily::CodeIntelligence),
             ("codeindex", ToolFamily::CodeIntelligence),
             ("code_search", ToolFamily::CodeIntelligence),
-            ("memory.save", ToolFamily::Memory),
+            ("memory.list", ToolFamily::Memory),
+            ("memory.note", ToolFamily::Memory),
             ("relation", ToolFamily::Memory),
             ("session.search", ToolFamily::Memory),
-            ("spawn_worker", ToolFamily::Agents),
             ("worker.collect", ToolFamily::Agents),
             ("hive.create", ToolFamily::Agents),
             ("kanban.create", ToolFamily::Agents),
@@ -482,11 +566,49 @@ mod tests {
     }
 
     #[test]
-    fn an_unclassified_tool_is_never_hidden() {
+    fn a_name_this_build_cannot_classify_still_rides_a_request_with_room() {
         let specs = vec![spec("fs.read"), spec("schedule.add")];
         let kept = admit(specs, SessionFacts::default(), &BTreeSet::new());
 
         assert!(names(&kept).contains(&"schedule.add"));
+    }
+
+    #[test]
+    fn an_mcp_server_with_sixty_tools_cannot_break_the_ceiling() {
+        let mut specs = vec![spec("fs.read"), spec("tools.search")];
+        for index in 0..60 {
+            specs.push(spec(&format!("mcp.remote.tool{index}")));
+        }
+
+        let kept = admit(specs, SessionFacts::default(), &BTreeSet::new());
+
+        assert_eq!(
+            kept.len(),
+            MAX_TOOLS,
+            "the ceiling binds on unclassified names instead of being exempt from it: {}",
+            kept.len()
+        );
+        assert!(schema_tokens(&kept) <= MAX_SCHEMA_TOKENS);
+        assert!(names(&kept).contains(&"fs.read"), "core is pinned");
+    }
+
+    #[test]
+    fn a_meta_tool_rides_a_request_only_once_discovery_made_it_sticky() {
+        let specs = vec![spec("fs.read"), spec("skill.read"), spec("verify.status")];
+        let nothing = admit(specs.clone(), SessionFacts::default(), &BTreeSet::new());
+        assert_eq!(names(&nothing), vec!["fs.read"]);
+
+        let discovered: BTreeSet<String> = ["skill.read".to_owned()].into_iter().collect();
+        let after = admit(specs, SessionFacts::default(), &discovered);
+
+        assert!(
+            names(&after).contains(&"skill.read"),
+            "discovery is the way in"
+        );
+        assert!(
+            !names(&after).contains(&"verify.status"),
+            "only what was found rides the request, not the whole family"
+        );
     }
 
     #[test]

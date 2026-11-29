@@ -11,11 +11,14 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, EventStream, MouseEventKind,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    EventStream, KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    supports_keyboard_enhancement,
 };
 use futures_util::StreamExt;
 use ratatui::Terminal;
@@ -83,15 +86,118 @@ fn configured_colour(value: &str, field: &str) -> Option<Color> {
     Some(Color::Rgb(byte(0), byte(2), byte(4)))
 }
 
+/// One instruction in the terminal protocol.
+///
+/// Held as data rather than as a direct `execute!` call so the ordered setup/teardown pair can be
+/// unit-tested without a TTY: the list is what matters, and only the thin executor needs a screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalCommand {
+    EnterAlternateScreen,
+    EnableMouseCapture,
+    EnableBracketedPaste,
+    PushKeyboardEnhancement,
+    PopKeyboardEnhancement,
+    DisableBracketedPaste,
+    DisableMouseCapture,
+    LeaveAlternateScreen,
+}
+
+impl TerminalCommand {
+    /// The instruction that takes this one back. Every setup command has exactly one.
+    fn undo(self) -> Option<Self> {
+        Some(match self {
+            Self::EnterAlternateScreen => Self::LeaveAlternateScreen,
+            Self::EnableMouseCapture => Self::DisableMouseCapture,
+            Self::EnableBracketedPaste => Self::DisableBracketedPaste,
+            Self::PushKeyboardEnhancement => Self::PopKeyboardEnhancement,
+            Self::PopKeyboardEnhancement
+            | Self::DisableBracketedPaste
+            | Self::DisableMouseCapture
+            | Self::LeaveAlternateScreen => return None,
+        })
+    }
+
+    /// Whether a failure to write this instruction must abort startup. Losing mouse capture, paste
+    /// or keyboard enhancement degrades the interface; losing the alternate screen breaks it.
+    fn is_required(self) -> bool {
+        matches!(self, Self::EnterAlternateScreen)
+    }
+}
+
+/// The modes the event loop reads, in the order they are enabled.
+///
+/// `enhance_keyboard` is false on a terminal that did not answer the enhancement query: the push is
+/// then left out entirely, so `Shift+Enter`/`Ctrl+Enter` degrade to a bare `Enter` (which still
+/// sends) instead of waiting for modifiers the terminal never reports.
+pub fn setup_commands(enhance_keyboard: bool) -> Vec<TerminalCommand> {
+    let mut commands = vec![
+        TerminalCommand::EnterAlternateScreen,
+        TerminalCommand::EnableMouseCapture,
+        TerminalCommand::EnableBracketedPaste,
+    ];
+    if enhance_keyboard {
+        commands.push(TerminalCommand::PushKeyboardEnhancement);
+    }
+    commands
+}
+
+/// The same modes, disabled innermost first, so a failure halfway still leaves the terminal usable.
+/// Derived from [`setup_commands`] by undoing each instruction in reverse: the two halves cannot
+/// drift apart, because there is only one order.
+pub fn teardown_commands(enhance_keyboard: bool) -> Vec<TerminalCommand> {
+    setup_commands(enhance_keyboard)
+        .into_iter()
+        .rev()
+        .filter_map(TerminalCommand::undo)
+        .collect()
+}
+
+/// Whether the keyboard-enhancement flags were pushed, so teardown pops exactly once and only then.
+static KEYBOARD_ENHANCEMENT: AtomicBool = AtomicBool::new(false);
+
+fn run_command(stdout: &mut Stdout, command: TerminalCommand) -> io::Result<()> {
+    match command {
+        TerminalCommand::EnterAlternateScreen => execute!(stdout, EnterAlternateScreen),
+        TerminalCommand::EnableMouseCapture => execute!(stdout, EnableMouseCapture),
+        TerminalCommand::EnableBracketedPaste => execute!(stdout, EnableBracketedPaste),
+        // Only disambiguation is asked for. Release reporting is not: the loop already ignores
+        // `KeyEventKind::Release`, so asking for it would add traffic and change nothing.
+        TerminalCommand::PushKeyboardEnhancement => execute!(
+            stdout,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        ),
+        TerminalCommand::PopKeyboardEnhancement => execute!(stdout, PopKeyboardEnhancementFlags),
+        TerminalCommand::DisableBracketedPaste => execute!(stdout, DisableBracketedPaste),
+        TerminalCommand::DisableMouseCapture => execute!(stdout, DisableMouseCapture),
+        TerminalCommand::LeaveAlternateScreen => execute!(stdout, LeaveAlternateScreen),
+    }
+}
+
 fn setup_terminal() -> Result<Term, String> {
     install_panic_hook();
     if !io::stdin().is_terminal() {
         return Err("TUI requires a real terminal (not a pipe/redirect)".into());
     }
     enable_raw_mode().map_err(|err| format!("raw mode: {err}"))?;
+    // Asked for after raw mode and before the alternate screen, so the terminal's answer is read
+    // off the queue rather than painted. A terminal that never answers is not an error: no flags
+    // are pushed and plain `Enter` remains the whole send path.
+    let enhance_keyboard = supports_keyboard_enhancement().unwrap_or(false);
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)
-        .map_err(|err| format!("alternate screen: {err}"))?;
+    // Whether the push actually reached the terminal. A terminal that accepts the flags but
+    // refuses the write must not have a pop sent for it later.
+    let mut pushed = false;
+    for command in setup_commands(enhance_keyboard) {
+        match run_command(&mut stdout, command) {
+            Ok(()) => pushed |= command == TerminalCommand::PushKeyboardEnhancement,
+            Err(err) if command.is_required() => {
+                return Err(format!("terminal setup ({command:?}): {err}"));
+            }
+            // Mouse, paste and enhancement are best effort: the interface works without them.
+            Err(_) => {}
+        }
+    }
+    KEYBOARD_ENHANCEMENT.store(pushed, Ordering::Relaxed);
     let backend = CrosstermBackend::new(stdout);
     Terminal::new(backend).map_err(|err| format!("terminal: {err}"))
 }
@@ -107,16 +213,21 @@ fn install_panic_hook() {
 fn restore_raw() -> io::Result<()> {
     disable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, LeaveAlternateScreen, DisableMouseCapture)
+    let enhanced = KEYBOARD_ENHANCEMENT.swap(false, Ordering::Relaxed);
+    for command in teardown_commands(enhanced) {
+        run_command(&mut stdout, command)?;
+    }
+    Ok(())
 }
 
 fn restore_terminal(terminal: &mut Term) {
     let _ = disable_raw_mode();
-    let _ = execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    );
+    let enhanced = KEYBOARD_ENHANCEMENT.swap(false, Ordering::Relaxed);
+    let mut stdout = io::stdout();
+    for command in teardown_commands(enhanced) {
+        // Restoring must not stop at the first failure: every mode gets its turn.
+        let _ = run_command(&mut stdout, command);
+    }
     let _ = terminal.show_cursor();
 }
 
@@ -3561,6 +3672,7 @@ mod tests {
                         Block::Reasoning {
                             text: "The user said hello.".to_owned(),
                             trust: Trust::Model,
+                            signature: None,
                         },
                         Block::Text {
                             text: "Hello!".to_owned(),
@@ -3967,5 +4079,72 @@ mod tests {
             Ok(None)
         );
         assert_eq!(companion_target(" Status ", None), Ok(None));
+    }
+
+    #[test]
+    fn a_paste_event_reaches_the_draft_as_one_piece_of_text() {
+        let mut app = app_with_one_thought();
+        apply_terminal_event(&mut app, Event::Paste("a\nb".to_owned()));
+        assert_eq!(
+            app.display_session().map(|session| session.editor.text()),
+            Some("a\nb".to_owned()),
+            "the event the paste mode unlocks has to land in the composer, newline intact"
+        );
+    }
+
+    #[test]
+    fn setup_asks_for_the_modes_the_event_loop_reads() {
+        let commands = setup_commands(true);
+        assert!(
+            commands.contains(&TerminalCommand::EnableBracketedPaste),
+            "without this the paste handler is dead code: the terminal sends keypresses instead"
+        );
+        assert!(
+            commands.contains(&TerminalCommand::PushKeyboardEnhancement),
+            "without this a modified Enter arrives as a bare Enter and submits"
+        );
+    }
+
+    #[test]
+    fn teardown_undoes_setup_in_reverse_order() {
+        let setup = setup_commands(true);
+        let teardown = teardown_commands(true);
+        assert_eq!(
+            teardown,
+            vec![
+                TerminalCommand::PopKeyboardEnhancement,
+                TerminalCommand::DisableBracketedPaste,
+                TerminalCommand::DisableMouseCapture,
+                TerminalCommand::LeaveAlternateScreen,
+            ],
+            "a mode enabled in setup must be disabled in teardown, innermost first"
+        );
+        assert_eq!(teardown.len(), setup.len());
+        for (index, command) in setup.iter().enumerate() {
+            assert_eq!(
+                teardown[teardown.len() - 1 - index],
+                command.undo().expect("every setup command has an undo"),
+                "{command:?} must be undone at its mirrored slot"
+            );
+        }
+    }
+
+    #[test]
+    fn a_terminal_without_keyboard_enhancement_gets_no_enhancement_pair() {
+        let setup = setup_commands(false);
+        let teardown = teardown_commands(false);
+        assert!(
+            !setup.contains(&TerminalCommand::PushKeyboardEnhancement),
+            "an unsupported query must leave plain Enter in place, not push a sequence into the void"
+        );
+        assert!(
+            !teardown.contains(&TerminalCommand::PopKeyboardEnhancement),
+            "nothing was pushed, so nothing is popped"
+        );
+        assert!(
+            setup.contains(&TerminalCommand::EnableBracketedPaste),
+            "paste does not depend on keyboard enhancement"
+        );
+        assert_eq!(teardown.len(), setup.len());
     }
 }

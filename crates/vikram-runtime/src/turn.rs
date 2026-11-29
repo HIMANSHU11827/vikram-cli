@@ -29,7 +29,7 @@ use crate::session::SessionRuntime;
 use crate::skills::SkillRegistry;
 use crate::types::{
     ApprovalPrompt, BotState, ContextMeter, ContextPart, NoticeLevel, RuntimeEvent, TaskState,
-    TurnState, now_ms,
+    TurnOutcome, TurnState, now_ms,
 };
 use crate::verification::FailureKind;
 
@@ -291,13 +291,60 @@ const VERIFY_LEDGER_LIMIT: usize = 8;
 /// One verification the session actually attempted, as this runtime watched it run: the tool,
 /// the command it was asked to run when it took one, the outcome, and when. Kept so a later
 /// claim can be checked against what ran rather than what the model remembers.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct VerifyAttempt {
     pub turn: TurnId,
     pub tool: String,
     pub command: String,
     pub ok: bool,
     pub ts_ms: u64,
+}
+
+/// The journal payload one attempt is written as under `RecordKind::VerifyEvidence`, so replay
+/// can rebuild the same attempt the live path recorded.
+fn verify_evidence_payload(attempt: &VerifyAttempt) -> serde_json::Value {
+    serde_json::json!({
+        "turn": attempt.turn.as_str(),
+        "tool": attempt.tool.as_str(),
+        "command": attempt.command.as_str(),
+        "ok": attempt.ok,
+        "ts_ms": attempt.ts_ms,
+    })
+}
+
+/// Parse one journaled `verify_evidence` payload back into an attempt. A row missing any field
+/// is skipped rather than trusted: a partial attempt is not evidence.
+fn verify_attempt_from_payload(payload: &serde_json::Value) -> Option<VerifyAttempt> {
+    Some(VerifyAttempt {
+        turn: TurnId::new(payload.get("turn")?.as_str()?.to_owned()),
+        tool: payload.get("tool")?.as_str()?.to_owned(),
+        command: payload.get("command")?.as_str()?.to_owned(),
+        ok: payload.get("ok")?.as_bool()?,
+        ts_ms: payload.get("ts_ms")?.as_u64()?,
+    })
+}
+
+/// Rebuild a session's ledger from journaled `verify_evidence` records when a stored session is
+/// hydrated. Attempts already in the ledger are skipped, so replaying over a live ledger — or
+/// replaying the same records twice — can never double-count. The bound still applies: the
+/// ledger keeps the most recent [`VERIFY_LEDGER_LIMIT`] attempts.
+pub(crate) fn replay_verify_evidence(
+    session: &SessionId,
+    records: &[vikram_contracts::JournalRecord],
+) {
+    let mut checks = tree_checks().lock().unwrap_or_else(|e| e.into_inner());
+    let evidence = checks.entry(session.clone()).or_default();
+    for record in records {
+        if record.kind != RecordKind::VerifyEvidence {
+            continue;
+        }
+        let Some(attempt) = verify_attempt_from_payload(&record.payload) else {
+            continue;
+        };
+        if !evidence.ledger.contains(&attempt) {
+            evidence.ledger.record(attempt);
+        }
+    }
 }
 
 /// The phrase the `verify` tool returns when no marker file names a stack. Kept as text because
@@ -354,6 +401,10 @@ impl VerifyLedger {
     pub(crate) fn attempts(&self) -> Vec<VerifyAttempt> {
         self.attempts.iter().cloned().collect()
     }
+
+    fn contains(&self, attempt: &VerifyAttempt) -> bool {
+        self.attempts.iter().any(|held| held == attempt)
+    }
 }
 
 /// The verification evidence a session carries, alongside the tree mark it explains.
@@ -368,9 +419,13 @@ fn tree_checks() -> &'static Mutex<HashMap<SessionId, SessionEvidence>> {
     CHECKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Tools whose success leaves the file tree different from what was last checked.
+/// Tools whose success leaves the file tree different from what was last checked. A move, a copy
+/// and an append change the tree as surely as a write does: the tree the last check saw is gone.
 fn edits_the_tree(name: &str) -> bool {
-    matches!(name, "fs.write" | "fs.edit" | "fs.delete")
+    matches!(
+        name,
+        "fs.write" | "fs.edit" | "fs.delete" | "fs.move" | "fs.copy" | "fs.append"
+    )
 }
 
 /// Tools that answer whether the tree still works. Only a successful run counts as a check.
@@ -495,8 +550,8 @@ fn record_tree_work(
     let remind = {
         let mut checks = tree_checks().lock().unwrap_or_else(|e| e.into_inner());
         let evidence = checks.entry(session.id.clone()).or_default();
-        for attempt in attempts {
-            evidence.ledger.record(attempt);
+        for attempt in &attempts {
+            evidence.ledger.record(attempt.clone());
         }
         let remind = if edited {
             evidence.tree.unverified = true;
@@ -521,6 +576,15 @@ fn record_tree_work(
         }
         remind
     };
+    // The ledger is bounded and process-local; the journal is the durable copy. Every attempt is
+    // appended so a restarted session can rebuild the same evidence `verify.status` reports.
+    for attempt in &attempts {
+        inner.journal(
+            &session.id,
+            RecordKind::VerifyEvidence,
+            verify_evidence_payload(attempt),
+        );
+    }
     if remind {
         inner.emit(RuntimeEvent::Notice {
             level: NoticeLevel::Info,
@@ -653,7 +717,8 @@ fn claimed_paths(reply: &str) -> Vec<&str> {
 }
 
 /// The files a successful mutating call actually wrote, resolved inside the workspace. The turn
-/// tracks tool names and outcomes, not paths, so a path comes from the call's own arguments.
+/// tracks tool names and outcomes, not paths, so a path comes from the call's own arguments. A move
+/// or a copy changes its destination; the source is only what it was read from.
 fn written_files(
     inner: &Arc<RuntimeInner>,
     calls: &[ToolCall],
@@ -663,12 +728,20 @@ fn written_files(
         .iter()
         .zip(outcomes)
         .filter(|(call, (_, ok))| *ok && edits_the_tree(&call.name))
-        .filter_map(|(call, _)| {
-            let raw = call.arguments.get("path").and_then(|v| v.as_str())?;
-            Some(
-                crate::config::resolve_within(&inner.workspace_root, std::path::Path::new(raw))
-                    .unwrap_or_else(|| inner.workspace_root.join(raw)),
-            )
+        .flat_map(|(call, _)| {
+            let keys: &[&str] = if matches!(call.name.as_str(), "fs.move" | "fs.copy") {
+                &["path", "to"]
+            } else {
+                &["path"]
+            };
+            keys.iter()
+                .filter_map(|key| call.arguments.get(key).and_then(|v| v.as_str()))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .map(|raw| {
+            crate::config::resolve_within(&inner.workspace_root, std::path::Path::new(&raw))
+                .unwrap_or_else(|| inner.workspace_root.join(&raw))
         })
         .collect()
 }
@@ -888,10 +961,15 @@ pub(crate) async fn run_turn(
     // What this turn actually did, collected as it happens and handed to the growth pipeline.
     let mut growth = TurnGrowth::default();
     let mut outcome = TurnState::Idle;
+    // Set where the turn really ends, so "finished" and "cut off" stop being the same word.
+    let mut terminal = TurnOutcome::Completed;
     let mut output_tokens = 0u64;
     let mut reported_output: Option<u64> = None;
     let mut reported_input: Option<u64> = None;
     let mut last_estimated_input = 0u64;
+    // A worker's token budget, kept as a running total because the session's own meter is written
+    // once at the end of a turn: a ceiling checked mid-turn has to count the rounds itself.
+    let mut worker_spend = worker_tokens_spent(&session.token_snapshot());
     let mut over_limit_retries = 0u32;
     let max_steps = u64::from(
         inner
@@ -998,7 +1076,8 @@ pub(crate) async fn run_turn(
         inner.emit(RuntimeEvent::Error {
             text: format!("a plugin refused this input: {reason}"),
         });
-        turn_end_hook(&inner, &session, &turn, TurnState::Failed, 0, output_tokens).await;
+        let hook_error =
+            turn_end_hook(&inner, &session, &turn, TurnState::Failed, 0, output_tokens).await;
         turn_end_stage(
             &inner,
             &session,
@@ -1016,9 +1095,12 @@ pub(crate) async fn run_turn(
             turn,
             TurnReport {
                 outcome: TurnState::Failed,
+                terminal: TurnOutcome::Failed,
+                steps: 0,
                 started,
                 output_tokens,
                 request: &request_text,
+                hook_error,
                 growth: &growth,
             },
         );
@@ -1043,7 +1125,8 @@ pub(crate) async fn run_turn(
         inner.emit(RuntimeEvent::Error {
             text: format!("a plugin refused this turn: {reason}"),
         });
-        turn_end_hook(&inner, &session, &turn, TurnState::Failed, 0, output_tokens).await;
+        let hook_error =
+            turn_end_hook(&inner, &session, &turn, TurnState::Failed, 0, output_tokens).await;
         turn_end_stage(
             &inner,
             &session,
@@ -1061,9 +1144,12 @@ pub(crate) async fn run_turn(
             turn,
             TurnReport {
                 outcome: TurnState::Failed,
+                terminal: TurnOutcome::Failed,
+                steps: 0,
                 started,
                 output_tokens,
                 request: &request_text,
+                hook_error,
                 growth: &growth,
             },
         );
@@ -1075,7 +1161,8 @@ pub(crate) async fn run_turn(
         inner.emit(RuntimeEvent::Error {
             text: "no model configured: set `model` and the API key named by `api_key_env`".into(),
         });
-        turn_end_hook(&inner, &session, &turn, TurnState::Failed, 0, output_tokens).await;
+        let hook_error =
+            turn_end_hook(&inner, &session, &turn, TurnState::Failed, 0, output_tokens).await;
         turn_end_stage(
             &inner,
             &session,
@@ -1093,9 +1180,12 @@ pub(crate) async fn run_turn(
             turn,
             TurnReport {
                 outcome: TurnState::Failed,
+                terminal: TurnOutcome::Failed,
+                steps: 0,
                 started,
                 output_tokens,
                 request: &request_text,
+                hook_error,
                 growth: &TurnGrowth::default(),
             },
         );
@@ -1119,6 +1209,7 @@ pub(crate) async fn run_turn(
                     steps_used,
                     &held,
                     "",
+                    None,
                     &[],
                 )
                 .await
@@ -1128,6 +1219,7 @@ pub(crate) async fn run_turn(
                 }
             }
             outcome = TurnState::Cancelled;
+            terminal = TurnOutcome::Cancelled;
             break;
         }
         wait_unpaused(&agent, &cancel).await;
@@ -1146,6 +1238,7 @@ pub(crate) async fn run_turn(
                     steps_used,
                     &held,
                     "",
+                    None,
                     &[],
                 )
                 .await
@@ -1155,6 +1248,7 @@ pub(crate) async fn run_turn(
                 }
             }
             outcome = TurnState::Cancelled;
+            terminal = TurnOutcome::Cancelled;
             break;
         }
 
@@ -1340,7 +1434,7 @@ pub(crate) async fn run_turn(
             inner.emit(RuntimeEvent::Error {
                 text: "the `provider_request` stage produced no request".into(),
             });
-            turn_end_hook(
+            let hook_error = turn_end_hook(
                 &inner,
                 &session,
                 &turn,
@@ -1366,9 +1460,12 @@ pub(crate) async fn run_turn(
                 turn,
                 TurnReport {
                     outcome: TurnState::Failed,
+                    terminal: TurnOutcome::Failed,
+                    steps: steps_used,
                     started,
                     output_tokens,
                     request: &request_text,
+                    hook_error,
                     growth: &growth,
                 },
             );
@@ -1382,10 +1479,14 @@ pub(crate) async fn run_turn(
             growth.model = Some(request.model.clone());
         }
 
+        let output_before_round = output_tokens;
         let mut stream = provider.stream(request);
         let mut dropped_for_limit = false;
         let mut text_buffer = String::new();
         let mut reasoning_buffer = String::new();
+        // The signature the provider minted over `reasoning_buffer`. It arrives after the thought
+        // it signs, so the two are kept apart until the assistant turn is committed.
+        let mut reasoning_signature: Option<String> = None;
         let mut calls: Vec<ToolCall> = Vec::new();
         // Calls the provider assembled but could not parse. They belong in the transcript because
         // the model asked for them, but they are answered from this map instead of being run: a
@@ -1519,6 +1620,12 @@ pub(crate) async fn run_turn(
                         }
                     }
                 }
+                Ok(ProviderEvent::ThinkingSignature(signature)) => {
+                    if !signature.is_empty() {
+                        last_progress = Instant::now();
+                        reasoning_signature = Some(signature);
+                    }
+                }
                 Ok(ProviderEvent::ToolCall(call)) => {
                     last_progress = Instant::now();
                     calls.push(call);
@@ -1536,6 +1643,10 @@ pub(crate) async fn run_turn(
                 }) => {
                     reported_input = input_tokens;
                     reported_output = out;
+                    // This round's spend: what the provider billed, or the prompt we estimated
+                    // plus the output this round produced when it bills nothing.
+                    worker_spend += input_tokens.unwrap_or(last_estimated_input)
+                        + out.unwrap_or_else(|| output_tokens.saturating_sub(output_before_round));
                     break;
                 }
                 Err(err) => {
@@ -1639,6 +1750,7 @@ pub(crate) async fn run_turn(
                     steps_used,
                     &held,
                     &reasoning_buffer,
+                    reasoning_signature.as_deref(),
                     &[],
                 )
                 .await
@@ -1648,6 +1760,7 @@ pub(crate) async fn run_turn(
             }
             reasoning_buffer.clear();
             outcome = TurnState::Cancelled;
+            terminal = TurnOutcome::Cancelled;
             break;
         }
         if stream_failed {
@@ -1669,6 +1782,7 @@ pub(crate) async fn run_turn(
                     steps_used,
                     &held,
                     &reasoning_buffer,
+                    reasoning_signature.as_deref(),
                     &[],
                 )
                 .await
@@ -1678,6 +1792,7 @@ pub(crate) async fn run_turn(
             }
             reasoning_buffer.clear();
             outcome = TurnState::Failed;
+            terminal = TurnOutcome::Failed;
             break;
         }
 
@@ -1821,6 +1936,13 @@ pub(crate) async fn run_turn(
             } else {
                 std::mem::take(&mut reasoning_buffer)
             };
+            // A signature without the thought it signs is meaningless, and the thought is only
+            // delivered with a non-empty answer; the two travel together or not at all.
+            let reasoning_signature = if answer.is_empty() {
+                None
+            } else {
+                reasoning_signature.take()
+            };
             if (!answer.is_empty() || !reasoning.is_empty())
                 && commit_assistant(
                     &inner,
@@ -1834,6 +1956,7 @@ pub(crate) async fn run_turn(
                     steps_used,
                     &answer,
                     &reasoning,
+                    reasoning_signature.as_deref(),
                     &[],
                 )
                 .await
@@ -1841,6 +1964,14 @@ pub(crate) async fn run_turn(
                 claim_guard.disarm();
                 return;
             }
+            // The answer is what the turn is delivered as, so this is where the turn's terminal
+            // outcome is decided: the stop signal that cut this round short is the difference
+            // between a finished answer and one that only looks finished.
+            terminal = match stop {
+                Some(StopSignal::Truncated) => TurnOutcome::Truncated,
+                Some(StopSignal::Refused) => TurnOutcome::Refused,
+                None => TurnOutcome::Completed,
+            };
             final_text = answer;
             break;
         }
@@ -1857,6 +1988,7 @@ pub(crate) async fn run_turn(
                 steps_used,
                 &text_buffer,
                 &reasoning_buffer,
+                reasoning_signature.as_deref(),
                 &calls,
             )
             .await
@@ -1943,7 +2075,7 @@ pub(crate) async fn run_turn(
                     outcomes.len(),
                 ),
             });
-            turn_end_hook(
+            let hook_error = turn_end_hook(
                 &inner,
                 &session,
                 &turn,
@@ -1969,9 +2101,12 @@ pub(crate) async fn run_turn(
                 turn,
                 TurnReport {
                     outcome: TurnState::Failed,
+                    terminal: TurnOutcome::Failed,
+                    steps: steps_used,
                     started,
                     output_tokens,
                     request: &request_text,
+                    hook_error,
                     growth: &growth,
                 },
             );
@@ -2109,13 +2244,45 @@ pub(crate) async fn run_turn(
         let worker_budget = session.worker_max_turns();
         if worker_budget > 0 && steps_used >= worker_budget {
             inner.workers.mark_partial(&session.id);
+            // `Idle` keeps the interface and the worker's own delivery path unchanged, but the
+            // turn is not a finished one: the record and the event both say the budget ran out.
+            terminal = TurnOutcome::BudgetExhausted;
+            break;
+        }
+
+        // The token ceiling is the same wall, measured in money instead of steps: a worker that
+        // has spent its budget stops where it stands and stays resumable, so a loop that keeps
+        // re-reading the same files cannot run until someone notices.
+        let token_budget = session.worker_token_budget();
+        if token_budget > 0 && worker_spend >= token_budget {
+            inner.emit(RuntimeEvent::Notice {
+                level: NoticeLevel::Warn,
+                text: format!(
+                    "worker spent {worker_spend} of its {token_budget} token budget — stopped \
+                     partial; continue it with worker.resume, or raise the ceiling with \
+                     `vikram config set context.worker_budget_tokens <n>`"
+                ),
+            });
+            inner.workers.mark_partial(&session.id);
+            terminal = TurnOutcome::BudgetExhausted;
             break;
         }
 
         if cancelled_mid_tools {
             if cancel.is_cancelled() {
                 outcome = TurnState::Cancelled;
+                terminal = TurnOutcome::Cancelled;
             }
+            break;
+        }
+
+        // A prompt nobody answered ends the turn. The call it was holding is already answered in
+        // the transcript (refused or failed), so the model is not left with an open question — but
+        // the model is not asked to carry on either: the human it was waiting for is not at the
+        // keyboard, and a turn that keeps going would spend tokens talking to nobody.
+        if session.take_prompt_timeout() {
+            outcome = TurnState::Failed;
+            terminal = TurnOutcome::PromptTimeout;
             break;
         }
 
@@ -2195,7 +2362,8 @@ pub(crate) async fn run_turn(
             measured: reported_input.is_some() && reported_output.is_some(),
         });
     }
-    turn_end_hook(&inner, &session, &turn, outcome, steps_used, output_tokens).await;
+    let hook_error =
+        turn_end_hook(&inner, &session, &turn, outcome, steps_used, output_tokens).await;
     turn_end_stage(
         &inner,
         &session,
@@ -2213,9 +2381,12 @@ pub(crate) async fn run_turn(
         turn,
         TurnReport {
             outcome,
+            terminal,
+            steps: steps_used,
             started,
             output_tokens,
             request: &request_text,
+            hook_error,
             growth: &growth,
         },
     );
@@ -2499,6 +2670,7 @@ async fn commit_assistant(
     steps_used: u64,
     text: &str,
     reasoning: &str,
+    reasoning_signature: Option<&str>,
     calls: &[ToolCall],
 ) -> bool {
     let mut ctx = StageContext::new(
@@ -2509,6 +2681,7 @@ async fn commit_assistant(
         StagePayload::ResponseCommit(ResponseCommitPayload {
             text: text.to_owned(),
             reasoning: reasoning.to_owned(),
+            reasoning_signature: reasoning_signature.map(str::to_owned),
             calls: calls.to_vec(),
         }),
     );
@@ -2537,6 +2710,7 @@ async fn deliver_assistant_message(
     turn: &TurnId,
     text: &str,
     reasoning: &str,
+    reasoning_signature: Option<&str>,
     calls: &[ToolCall],
 ) {
     let mut delivered = text.to_owned();
@@ -2568,12 +2742,25 @@ async fn deliver_assistant_message(
     } else {
         pending_image_artifacts(inner, session)
     };
-    commit_assistant_text(inner, session, &delivered, reasoning, calls, &images);
+    commit_assistant_text(
+        inner,
+        session,
+        &delivered,
+        reasoning,
+        reasoning_signature,
+        calls,
+        &images,
+    );
 }
 
 /// The turn's closing dispatch: outcome, step count and token figures for observers. It runs
 /// before `finish` publishes `TurnFinished`, while the turn still reads as open. The outcome is
-/// already decided, so effects other than observation have nothing left to refuse.
+/// already decided, so a `turn_end` hook cannot veto it — but pretending the hook's answer does not
+/// exist is worse than saying it arrived too late: a hook that denies completion or fails outright
+/// is reported as a notice and recorded with the turn's outcome, so an operator can see that a
+/// plugin tried to stop the turn.
+///
+/// Returns why the hook could not confirm the turn, when it could not.
 async fn turn_end_hook(
     inner: &Arc<RuntimeInner>,
     session: &Arc<SessionRuntime>,
@@ -2581,9 +2768,9 @@ async fn turn_end_hook(
     outcome: TurnState,
     steps: u64,
     output_tokens: u64,
-) {
+) -> Option<String> {
     let outcome_name = format!("{outcome:?}").to_lowercase();
-    let _ = run_hook(
+    let hook = run_hook(
         inner,
         session,
         crate::hooks::HookContext::new(crate::hooks::HookPoint::TurnEnd)
@@ -2599,6 +2786,28 @@ async fn turn_end_hook(
             })),
     )
     .await;
+    // The applied entry names the plugin that did it; the absorbed effect does not, so the chain
+    // log is read first and the bare reason is only the fallback.
+    let blocked = hook
+        .applied
+        .iter()
+        .find(|entry| {
+            entry.effect.starts_with("deny:")
+                || entry.effect.starts_with("failed:")
+                || entry.effect.starts_with("panicked")
+        })
+        .map(|entry| format!("{}: {}", entry.plugin, entry.effect))
+        .or_else(|| hook.effect.deny.clone());
+    if let Some(reason) = &blocked {
+        inner.emit(RuntimeEvent::Notice {
+            level: NoticeLevel::Warn,
+            text: format!(
+                "a `turn_end` hook did not confirm this turn: {reason}. The turn had already \
+                 finished, so the objection is recorded, not obeyed."
+            ),
+        });
+    }
+    blocked
 }
 
 /// The `turn_end` stage dispatch: native observers see the decided outcome, step count and
@@ -2649,6 +2858,7 @@ fn commit_assistant_text(
     session: &Arc<SessionRuntime>,
     text: &str,
     reasoning: &str,
+    reasoning_signature: Option<&str>,
     calls: &[ToolCall],
     images: &[ImageSource],
 ) {
@@ -2657,6 +2867,7 @@ fn commit_assistant_text(
         blocks.push(Block::Reasoning {
             text: reasoning.to_owned(),
             trust: Trust::Model,
+            signature: reasoning_signature.map(str::to_owned),
         });
     }
     if !text.is_empty() {
@@ -3026,6 +3237,7 @@ impl Drop for TurnGuard {
             session: self.session.id.clone(),
             turn: self.turn.clone(),
             state: TurnState::Failed,
+            outcome: TurnOutcome::Failed,
         });
         self.session.release_turn();
     }
@@ -3059,11 +3271,26 @@ fn last_turn_assistant_text(session: &SessionRuntime, request: &str) -> String {
 /// What a finished turn is worth telling the rest of the runtime: how it ended, what it cost, what
 /// the operator asked for, and what the turn actually did.
 struct TurnReport<'a> {
+    /// The state an interface draws.
     outcome: TurnState,
+    /// How the turn really ended, at a resolution the state does not carry.
+    terminal: TurnOutcome,
     started: Instant,
     output_tokens: u64,
+    steps: u64,
     request: &'a str,
     growth: &'a TurnGrowth,
+    /// Set when the `turn_end` hook could not confirm the turn — a denial, a failure, a panic.
+    /// Recorded rather than acted on: the outcome is already decided by the time that hook runs.
+    hook_error: Option<String>,
+}
+
+/// What a worker has spent, counting the larger of what the provider reported and what the
+/// runtime estimated: a ceiling that trusted the smaller number would be dodgeable by a provider
+/// that reports late, and a worker's budget has to bind before it is billed, not after.
+fn worker_tokens_spent(meter: &vikram_contracts::TokenMeter) -> u64 {
+    let reported = meter.reported_in.unwrap_or(0) + meter.reported_out.unwrap_or(0);
+    reported.max(meter.estimated_total())
 }
 
 fn finish(
@@ -3075,10 +3302,13 @@ fn finish(
 ) {
     let TurnReport {
         outcome,
+        terminal,
         started,
         output_tokens,
+        steps,
         request,
         growth,
+        hook_error,
     } = report;
     let elapsed = started.elapsed();
     let elapsed_ms = elapsed.as_millis() as u64;
@@ -3087,6 +3317,25 @@ fn finish(
     } else {
         None
     };
+    // How the turn ended is knowledge that dies with the process unless it is written down. A
+    // cancellation gets the vocabulary's own record; everything else is a status row, which replay
+    // and the transcript projection already ignore, so the conversation is unchanged by it.
+    inner.journal(
+        &session.id,
+        match terminal {
+            TurnOutcome::Cancelled => RecordKind::Cancellation,
+            _ => RecordKind::Status,
+        },
+        serde_json::json!({
+            "turn": turn.as_str(),
+            "turn_outcome": terminal.as_str(),
+            "state": format!("{outcome:?}").to_lowercase(),
+            "steps": steps,
+            "output_tokens": output_tokens,
+            "duration_ms": elapsed_ms,
+            "hook_error": hook_error,
+        }),
+    );
     *inner.last_turn_ms.lock().expect("turn metric") = Some(elapsed_ms);
     *inner.last_tokens_per_sec.lock().expect("tps metric") = tps;
 
@@ -3112,6 +3361,7 @@ fn finish(
         session: session.id.clone(),
         turn,
         state: outcome,
+        outcome: terminal,
     });
 
     // A worker session settles its own account with its orchestrator: an artifact in the store
@@ -3550,29 +3800,89 @@ async fn run_tool_once(
                 cwd: cwd.clone(),
             });
 
-            let allowed = wait_for_approval(rx, cancel).await;
-            if cancel.is_cancelled() {
-                // Drop the pending entry — a late answer must not resolve (or worse, persist an
-                // allow-rule for) a call that never ran.
-                inner
-                    .approvals
-                    .lock()
-                    .expect("approvals lock")
-                    .remove(&approval);
-                inner.emit(RuntimeEvent::ToolFinished {
-                    session: session.id.clone(),
-                    call: call.id.clone(),
-                    name: call.name.clone(),
-                    ok: false,
-                    summary: "cancelled · awaiting approval".into(),
-                    content: "cancelled while awaiting approval".into(),
-                    resource: request.resource.clone(),
-                    arguments: arguments_text.clone(),
-                    cwd: cwd.clone(),
-                    duration_ms: elapsed(),
-                });
-                return ("cancelled while awaiting approval".into(), false);
-            }
+            let timeout_ms = session.prompt_timeout_ms();
+            let allowed = match wait_for_approval(rx, cancel, timeout_ms).await {
+                GateAnswer::Answered(allowed) => allowed,
+                GateAnswer::Cancelled => {
+                    // Drop the pending entry — a late answer must not resolve (or worse, persist an
+                    // allow-rule for) a call that never ran.
+                    inner
+                        .approvals
+                        .lock()
+                        .expect("approvals lock")
+                        .remove(&approval);
+                    inner.emit(RuntimeEvent::ToolFinished {
+                        session: session.id.clone(),
+                        call: call.id.clone(),
+                        name: call.name.clone(),
+                        ok: false,
+                        summary: "cancelled · awaiting approval".into(),
+                        content: "cancelled while awaiting approval".into(),
+                        resource: request.resource.clone(),
+                        arguments: arguments_text.clone(),
+                        cwd: cwd.clone(),
+                        duration_ms: elapsed(),
+                    });
+                    return ("cancelled while awaiting approval".into(), false);
+                }
+                GateAnswer::Expired => {
+                    // The gate is dropped before anything else: an answer that arrives now has no
+                    // call left to authorize, and must never linger as a pending prompt.
+                    inner
+                        .approvals
+                        .lock()
+                        .expect("approvals lock")
+                        .remove(&approval);
+                    inner.journal(
+                        &session.id,
+                        RecordKind::Approval,
+                        serde_json::json!({
+                            "approval": approval.as_str(),
+                            "verb": request.verb,
+                            "resource": request.resource,
+                            "answered": "expired",
+                            "waited_ms": timeout_ms,
+                        }),
+                    );
+                    inner.emit(RuntimeEvent::Notice {
+                        level: NoticeLevel::Warn,
+                        text: format!(
+                            "the approval prompt for `{}` went unanswered for {}s: the call was \
+                             refused and the turn is ending",
+                            request.verb,
+                            timeout_ms / 1000
+                        ),
+                    });
+                    // Only a model-issued call is inside a turn. A `!` command has no turn to end,
+                    // so it fails on its own and leaves no flag behind for the next one.
+                    if origin == Origin::Model {
+                        session.note_prompt_timeout();
+                    }
+                    inner.emit(RuntimeEvent::ToolFinished {
+                        session: session.id.clone(),
+                        call: call.id.clone(),
+                        name: call.name.clone(),
+                        ok: false,
+                        summary: "timed out · awaiting approval".into(),
+                        content: format!(
+                            "the approval prompt expired after {}s with no answer",
+                            timeout_ms / 1000
+                        ),
+                        resource: request.resource.clone(),
+                        arguments: arguments_text.clone(),
+                        cwd: cwd.clone(),
+                        duration_ms: elapsed(),
+                    });
+                    return (
+                        format!(
+                            "permission denied: the approval prompt expired after {}s with no \
+                             answer",
+                            timeout_ms / 1000
+                        ),
+                        false,
+                    );
+                }
+            };
             inner.journal(
                 &session.id,
                 RecordKind::Approval,
@@ -3637,6 +3947,10 @@ async fn run_tool_once(
         inner.publish_bot(&run.agent);
     }
 
+    // A tool call is the one thing that can hold a worker's turn for an unbounded time, so it is
+    // also the one place a heartbeat matters: the parent reads the age through `worker.collect`.
+    inner.workers.beat(&session.id);
+
     let mut context = inner.tool_context_for(&session.id);
     // Tools whose subject is the running system (delegation) need the live runtime, not a file.
     context.runtime = Some(Arc::clone(inner));
@@ -3672,6 +3986,7 @@ async fn run_tool_once(
         }
     };
 
+    inner.workers.beat(&session.id);
     let (mut content, mut ok) = match joined {
         Ok(Ok(output)) => (output.content, output.ok),
         Ok(Err(err)) => (tool_error_text(&call.name, &err), false),
@@ -3700,12 +4015,41 @@ async fn run_tool_once(
             run.agent.set_state(BotState::Waiting);
             inner.publish_bot(&run.agent);
         }
-        match wait_for_answer(receiver, cancel).await {
-            Some(answer) => content = format!("{content}\nUser answered: {answer}"),
-            None => {
+        let timeout_ms = session.prompt_timeout_ms();
+        match wait_for_answer(receiver, cancel, timeout_ms).await {
+            GateAnswer::Answered(answer) => content = format!("{content}\nUser answered: {answer}"),
+            GateAnswer::Cancelled => {
                 inner.close_question(&request_id);
                 ok = false;
                 content = format!("{content}\nStatus: cancelled");
+            }
+            GateAnswer::Expired => {
+                // Same discipline as the approval gate: the question is withdrawn so a late answer
+                // resolves nothing, the expiry is durable, and the turn that asked ends rather
+                // than asking a second question nobody is there to read.
+                inner.close_question(&request_id);
+                inner.journal(
+                    &session.id,
+                    RecordKind::Status,
+                    serde_json::json!({
+                        "question": request_id,
+                        "prompt_timeout": true,
+                        "waited_ms": timeout_ms,
+                    }),
+                );
+                inner.emit(RuntimeEvent::Notice {
+                    level: NoticeLevel::Warn,
+                    text: format!(
+                        "the question `{request_id}` went unanswered for {}s: the call failed and \
+                         the turn is ending",
+                        timeout_ms / 1000
+                    ),
+                });
+                if origin == Origin::Model {
+                    session.note_prompt_timeout();
+                }
+                ok = false;
+                content = format!("{content}\nStatus: timed out with no answer");
             }
         }
     }
@@ -3840,7 +4184,7 @@ async fn run_stage(
         Err(err) => err.to_string(),
     };
     inner.emit(RuntimeEvent::Error { text: failed });
-    turn_end_hook(
+    let hook_error = turn_end_hook(
         inner,
         session,
         turn,
@@ -3866,9 +4210,12 @@ async fn run_stage(
         turn.clone(),
         TurnReport {
             outcome: TurnState::Failed,
+            terminal: TurnOutcome::Failed,
+            steps: steps_used,
             started,
             output_tokens,
             request: request_text,
+            hook_error,
             growth,
         },
     );
@@ -4699,6 +5046,7 @@ impl StageHandler for DefaultResponseCommit {
             };
             let text = std::mem::take(&mut payload.text);
             let reasoning = std::mem::take(&mut payload.reasoning);
+            let reasoning_signature = payload.reasoning_signature.take();
             let calls = std::mem::take(&mut payload.calls);
             deliver_assistant_message(
                 &ctx.inner,
@@ -4706,6 +5054,7 @@ impl StageHandler for DefaultResponseCommit {
                 &ctx.turn,
                 &text,
                 &reasoning,
+                reasoning_signature.as_deref(),
                 &calls,
             )
             .await;
@@ -4801,33 +5150,70 @@ pub(crate) fn default_stage_handler(point: StagePoint) -> Option<Arc<dyn StageHa
     })
 }
 
-async fn wait_for_approval(
-    receiver: oneshot::Receiver<bool>,
-    cancel: &vikram_contracts::CancellationToken,
-) -> bool {
-    tokio::select! {
-        result = receiver => result.unwrap_or(false),
-        _ = async {
-            while !cancel.is_cancelled() {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-        } => false,
+/// What a gated prompt produced. A prompt has three ends, not two: somebody answered it, the turn
+/// was cancelled, or it waited past its bound and nobody was ever going to answer. Collapsing the
+/// third into "denied" is how a session wedges — the human walks away, the turn holds the only slot
+/// this session has, and everything submitted after it queues behind a prompt nobody is reading.
+enum GateAnswer<T> {
+    Answered(T),
+    Cancelled,
+    Expired,
+}
+
+/// Resolve once the turn is cancelled. The poll interval is the same one the loop uses between
+/// steps, so a cancellation is noticed inside a quarter of a second.
+async fn wait_cancelled(cancel: &vikram_contracts::CancellationToken) {
+    while !cancel.is_cancelled() {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }
 
-/// The question gate's twin of [`wait_for_approval`]: the answer, or `None` once the turn is
-/// cancelled. It never invents an answer, so a cancelled question fails the tool call.
+/// Wait for the operator's yes/no, or for one of the two ways the wait can end without them.
+/// `timeout_ms` of `0` waits forever, for an interface that owns the prompt and can abandon it.
+async fn wait_for_approval(
+    receiver: oneshot::Receiver<bool>,
+    cancel: &vikram_contracts::CancellationToken,
+    timeout_ms: u64,
+) -> GateAnswer<bool> {
+    let deadline = match timeout_ms {
+        0 => None,
+        ms => Some(tokio::time::sleep(std::time::Duration::from_millis(ms))),
+    };
+    tokio::select! {
+        result = receiver => GateAnswer::Answered(result.unwrap_or(false)),
+        _ = wait_cancelled(cancel) => GateAnswer::Cancelled,
+        _ = async {
+            match deadline {
+                Some(sleep) => sleep.await,
+                None => std::future::pending::<()>().await,
+            }
+        } => GateAnswer::Expired,
+    }
+}
+
+/// The question gate's twin of [`wait_for_approval`]. It never invents an answer: a cancelled or
+/// expired question fails the call instead of putting words in the operator's mouth.
 async fn wait_for_answer(
     receiver: oneshot::Receiver<String>,
     cancel: &vikram_contracts::CancellationToken,
-) -> Option<String> {
+    timeout_ms: u64,
+) -> GateAnswer<String> {
+    let deadline = match timeout_ms {
+        0 => None,
+        ms => Some(tokio::time::sleep(std::time::Duration::from_millis(ms))),
+    };
     tokio::select! {
-        result = receiver => result.ok(),
+        result = receiver => match result {
+            Ok(answer) => GateAnswer::Answered(answer),
+            Err(_) => GateAnswer::Cancelled,
+        },
+        _ = wait_cancelled(cancel) => GateAnswer::Cancelled,
         _ = async {
-            while !cancel.is_cancelled() {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            match deadline {
+                Some(sleep) => sleep.await,
+                None => std::future::pending::<()>().await,
             }
-        } => None,
+        } => GateAnswer::Expired,
     }
 }
 
@@ -5841,6 +6227,52 @@ mod tests {
                 .iter()
                 .all(|message| message.role != Role::User || message.images().next().is_none()),
             "the request-only screenshot is attached once, not forever: {requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_streamed_signature_reaches_the_next_request_with_its_thought() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let turn = start_sight_turn(
+            dir.path(),
+            "claude-sonnet-4-5",
+            vec![
+                vec![
+                    ProviderEvent::ThinkingDelta("weighing the options".into()),
+                    ProviderEvent::ThinkingSignature("sig-abc".into()),
+                    ProviderEvent::ToolCall(ToolCall::new("probe", serde_json::json!({}))),
+                    finished(),
+                ],
+                vec![ProviderEvent::TextDelta("done".into()), finished()],
+            ],
+            vec![Box::new(ProbeTool)],
+        )
+        .await;
+
+        let requests = turn.provider.taken();
+        assert_eq!(requests.len(), 2, "one request per step");
+        let assistant = requests[1]
+            .iter()
+            .find(|message| message.role == Role::Assistant)
+            .expect("the next request carries the assistant turn");
+        match assistant.blocks.first() {
+            Some(Block::Reasoning {
+                text, signature, ..
+            }) => {
+                assert_eq!(text, "weighing the options");
+                assert_eq!(
+                    signature.as_deref(),
+                    Some("sig-abc"),
+                    "a thought replayed without its signature is an HTTP 400 after a tool call"
+                );
+            }
+            other => panic!("the assistant turn must open with its reasoning, got {other:?}"),
+        }
+        assert!(
+            matches!(assistant.blocks.get(1), Some(Block::ToolCall { .. })),
+            "the thought precedes the call it explains: {:?}",
+            assistant.blocks
         );
     }
 
@@ -7229,6 +7661,40 @@ mod tests {
             Ok(ToolOutput {
                 content: format!("{}: done", self.0),
                 ok: true,
+            })
+        }
+    }
+
+    /// [`NamedProbeTool`]'s failure: it ran, it says so, and it changed nothing.
+    struct FailedProbeTool(&'static str);
+
+    impl Tool for FailedProbeTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.0.into(),
+                description: "reports that it failed".into(),
+                schema: serde_json::json!({"type": "object", "properties": {}}),
+            }
+        }
+
+        fn permission(&self, _args: &serde_json::Value) -> Result<PermissionRequest, VikramError> {
+            Ok(PermissionRequest::new(
+                ActionKind::Write,
+                "probe.run",
+                self.0,
+                SideEffect::LocalMutation,
+                Trust::Model,
+            ))
+        }
+
+        fn run(
+            &self,
+            _args: &serde_json::Value,
+            _ctx: &ToolContext,
+        ) -> Result<ToolOutput, VikramError> {
+            Ok(ToolOutput {
+                content: format!("{}: refused", self.0),
+                ok: false,
             })
         }
     }
@@ -10125,6 +10591,188 @@ mod tests {
         );
     }
 
+    /// The verbs whose success leaves the tree different from what the last check saw. Moving,
+    /// copying and appending are edits in exactly the sense a write is: the tree a check proved is
+    /// gone. A read or a check leaves it alone.
+    #[test]
+    fn the_file_verbs_that_change_the_tree_are_recognised() {
+        for verb in [
+            "fs.write",
+            "fs.edit",
+            "fs.delete",
+            "fs.move",
+            "fs.copy",
+            "fs.append",
+        ] {
+            assert!(edits_the_tree(verb), "`{verb}` changes the tree");
+        }
+        for verb in ["fs.read", "fs.list", "fs.glob", "shell.run", "verify"] {
+            assert!(!edits_the_tree(verb), "`{verb}` leaves the tree alone");
+        }
+    }
+
+    /// A turn that only moved, copied or appended is as unverified as one that wrote: the session
+    /// carries the mark, the model reads the line, and the operator is reminded once.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_turn_that_moves_copies_or_appends_is_flagged_as_unverified() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        for verb in ["fs.move", "fs.copy", "fs.append"] {
+            let args = match verb {
+                "fs.append" => serde_json::json!({"path": "src/lib.rs", "content": "\n// more"}),
+                _ => serde_json::json!({"path": "src/lib.rs", "to": "src/moved.rs"}),
+            };
+            let provider = Arc::new(ScriptedProvider::new(vec![
+                vec![
+                    ProviderEvent::ToolCall(ToolCall::new(verb, args)),
+                    finished(),
+                ],
+                vec![ProviderEvent::TextDelta("done".into()), finished()],
+                vec![ProviderEvent::TextDelta("no check yet".into()), finished()],
+                vec![ProviderEvent::TextDelta("no check yet".into()), finished()],
+                vec![ProviderEvent::TextDelta("no check yet".into()), finished()],
+                vec![ProviderEvent::TextDelta("no check yet".into()), finished()],
+            ]));
+            let model: Arc<dyn Provider> = provider.clone();
+            let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
+                .await
+                .expect("runtime starts");
+            let handle = runtime.handle();
+            handle.inner.tools.register(Box::new(NamedProbeTool(verb)));
+            let mut events = handle.events();
+            let session = named_session(&handle);
+            handle
+                .submit(&session, format!("{verb} the parser"))
+                .expect("the turn is accepted");
+            let notices = drain_turn_notices(&mut events).await;
+
+            let requests = provider.taken();
+            assert!(
+                session_tree_unverified(&session),
+                "`{verb}` left the session's tree marked unverified"
+            );
+            assert!(
+                requests.len() > 1 && carries_unverified_line(&requests[1]),
+                "the model is told the tree carries edits nothing checked after `{verb}`: {:?}",
+                requests
+                    .iter()
+                    .map(|messages| messages.iter().map(Message::text_body).collect::<Vec<_>>())
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                notices
+                    .iter()
+                    .any(|notice| notice.contains("unverified edits")),
+                "the operator is warned after `{verb}`: {notices:?}"
+            );
+        }
+    }
+
+    /// A move or a copy changes its destination, so the warning names both paths; the source is
+    /// only what it was read from.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_unverified_warning_names_where_a_move_put_the_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let moved = ToolCall::new(
+            "fs.move",
+            serde_json::json!({"path": "src/lib.rs", "to": "src/parser.rs"}),
+        );
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ProviderEvent::ToolCall(moved), finished()],
+            vec![ProviderEvent::TextDelta("done".into()), finished()],
+            vec![ProviderEvent::TextDelta("no check yet".into()), finished()],
+            vec![ProviderEvent::TextDelta("no check yet".into()), finished()],
+            vec![ProviderEvent::TextDelta("no check yet".into()), finished()],
+            vec![ProviderEvent::TextDelta("no check yet".into()), finished()],
+        ]));
+        let model: Arc<dyn Provider> = provider.clone();
+        let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
+            .await
+            .expect("runtime starts");
+        let handle = runtime.handle();
+        handle
+            .inner
+            .tools
+            .register(Box::new(NamedProbeTool("fs.move")));
+        let mut events = handle.events();
+        let session = named_session(&handle);
+        handle
+            .submit(&session, "move the parser".into())
+            .expect("the turn is accepted");
+        let notices = drain_turn_notices(&mut events).await;
+
+        let warning = notices
+            .iter()
+            .find(|notice| notice.contains("unverified edits ("))
+            .unwrap_or_else(|| panic!("the operator is warned: {notices:?}"));
+        assert!(
+            warning.contains("src/parser.rs"),
+            "the warning names the destination: {warning}"
+        );
+    }
+
+    /// A file verb that failed changed nothing, so it arms nothing: no mark, no line, no notice.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_failed_file_verb_does_not_count_as_an_edit() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let verbs = ["fs.move", "fs.copy", "fs.append"];
+        let mut script = Vec::new();
+        for verb in verbs {
+            script.push(vec![
+                ProviderEvent::ToolCall(ToolCall::new(
+                    verb,
+                    serde_json::json!({"path": "src/lib.rs", "to": "src/moved.rs"}),
+                )),
+                finished(),
+            ]);
+            script.push(vec![
+                ProviderEvent::TextDelta("could not do it".into()),
+                finished(),
+            ]);
+        }
+        let provider = Arc::new(ScriptedProvider::new(script));
+        let model: Arc<dyn Provider> = provider.clone();
+        let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
+            .await
+            .expect("runtime starts");
+        let handle = runtime.handle();
+        for verb in verbs {
+            handle.inner.tools.register(Box::new(FailedProbeTool(verb)));
+        }
+        let mut events = handle.events();
+        let session = named_session(&handle);
+        let mut notices = Vec::new();
+        for verb in verbs {
+            handle
+                .submit(&session, format!("{verb} the parser"))
+                .expect("the turn is accepted");
+            notices.extend(drain_turn_notices(&mut events).await);
+        }
+
+        assert!(
+            !session_tree_unverified(&session),
+            "a failed verb leaves the tree unmarked"
+        );
+        assert!(
+            !provider
+                .taken()
+                .iter()
+                .any(|messages| carries_unverified_line(messages)),
+            "the model is never told about edits that did not happen"
+        );
+        assert!(
+            !notices
+                .iter()
+                .any(|notice| notice.contains("unverified edits")),
+            "the operator is not warned about a tree nobody touched: {notices:?}"
+        );
+    }
+
     /// The operator hears about an unverified tree once, the first time it happens; the model keeps
     /// reading the line for as long as the mark stands.
     #[tokio::test]
@@ -10465,6 +11113,138 @@ mod tests {
         assert!(attempts[0].ok);
         assert!(!attempts[0].turn.as_str().is_empty());
         assert!(attempts[0].ts_ms > 0);
+    }
+
+    fn journaled_attempts(
+        session: &SessionId,
+        attempts: &[VerifyAttempt],
+    ) -> Vec<vikram_contracts::JournalRecord> {
+        use vikram_contracts::JournalSink;
+        let journal = vikram_contracts::InMemoryJournal::new();
+        for attempt in attempts {
+            journal
+                .append(&vikram_contracts::NewRecord::new(
+                    session.clone(),
+                    RecordKind::VerifyEvidence,
+                    verify_evidence_payload(attempt),
+                ))
+                .expect("journal append");
+        }
+        journal.read_after(session, 0, 100).expect("journal read")
+    }
+
+    /// The journal is the durable half: attempts written as `verify_evidence` records come back
+    /// through the journal's own read path and rebuild the ledger a restarted process would
+    /// report through `verify.status`.
+    #[test]
+    fn verify_evidence_journal_round_trip_rebuilds_the_ledger() {
+        let session = SessionId::generate();
+        let attempts = vec![
+            VerifyAttempt {
+                turn: TurnId::generate(),
+                tool: "verify".into(),
+                command: "cargo test".into(),
+                ok: true,
+                ts_ms: 1_700_000_000_000,
+            },
+            VerifyAttempt {
+                turn: TurnId::generate(),
+                tool: "shell.run".into(),
+                command: "cargo build".into(),
+                ok: false,
+                ts_ms: 1_700_000_001_000,
+            },
+        ];
+        let records = journaled_attempts(&session, &attempts);
+        assert_eq!(records.len(), 2);
+        assert!(
+            records
+                .iter()
+                .all(|record| record.kind == RecordKind::VerifyEvidence)
+        );
+
+        replay_verify_evidence(&session, &records);
+        assert_eq!(verify_attempts(&session), attempts);
+    }
+
+    /// Replay honours the same bound the live path does: a journal deeper than the ledger keeps
+    /// only the most recent attempts, oldest first.
+    #[test]
+    fn replayed_evidence_respects_the_ledger_bound() {
+        let session = SessionId::generate();
+        let attempts: Vec<VerifyAttempt> = (0..VERIFY_LEDGER_LIMIT + 4)
+            .map(|index| VerifyAttempt {
+                turn: TurnId::generate(),
+                tool: "verify".into(),
+                command: format!("check {index}"),
+                ok: index % 2 == 0,
+                ts_ms: 1_000 + index as u64,
+            })
+            .collect();
+        let records = journaled_attempts(&session, &attempts);
+
+        replay_verify_evidence(&session, &records);
+        let held = verify_attempts(&session);
+        assert_eq!(held.len(), VERIFY_LEDGER_LIMIT);
+        assert_eq!(
+            held,
+            attempts[attempts.len() - VERIFY_LEDGER_LIMIT..].to_vec(),
+            "the ledger keeps the most recent attempts"
+        );
+    }
+
+    /// Replaying the same journal twice — or replaying over attempts the live path already
+    /// recorded — never double-counts an attempt.
+    #[test]
+    fn replayed_evidence_never_duplicates_an_attempt() {
+        let session = SessionId::generate();
+        let attempt = VerifyAttempt {
+            turn: TurnId::generate(),
+            tool: "verify".into(),
+            command: "cargo test".into(),
+            ok: true,
+            ts_ms: 42,
+        };
+        let records = journaled_attempts(&session, std::slice::from_ref(&attempt));
+
+        replay_verify_evidence(&session, &records);
+        replay_verify_evidence(&session, &records);
+        assert_eq!(verify_attempts(&session), vec![attempt.clone()]);
+
+        // The live path recorded the same attempt before replay ran (a hydrate racing a turn is
+        // not a thing today, but the ledger must not care).
+        let live_first = SessionId::generate();
+        let live_records = journaled_attempts(&live_first, std::slice::from_ref(&attempt));
+        seed_verify_evidence(&live_first, vec![attempt.clone()], false);
+        replay_verify_evidence(&live_first, &live_records);
+        assert_eq!(verify_attempts(&live_first), vec![attempt]);
+    }
+
+    /// Records of other kinds — and malformed evidence payloads — are ignored by replay rather
+    /// than trusted.
+    #[test]
+    fn replay_ignores_foreign_and_malformed_records() {
+        let session = SessionId::generate();
+        let records = vec![
+            vikram_contracts::JournalRecord {
+                seq: 1,
+                session: session.clone(),
+                ts_ms: 1,
+                kind: RecordKind::Message,
+                effect: None,
+                payload: serde_json::json!({"unrelated": true}),
+            },
+            vikram_contracts::JournalRecord {
+                seq: 2,
+                session: session.clone(),
+                ts_ms: 2,
+                kind: RecordKind::VerifyEvidence,
+                effect: None,
+                payload: serde_json::json!({"turn": "only-a-turn"}),
+            },
+        ];
+        replay_verify_evidence(&session, &records);
+        assert!(verify_attempts(&session).is_empty());
     }
 
     /// An edit followed by a successful check clears the mark, so the answering round ends the
@@ -11124,6 +11904,521 @@ mod tests {
         assert!(
             claim_notices(&notices).is_empty(),
             "a conversational answer may name any file it likes: {notices:?}"
+        );
+    }
+
+    // ---- how a turn ends, and how long it waits for a human --------------------------------
+
+    /// A tool that is only ever reached if the gate let it through. The call is put to the
+    /// operator, so an unanswered prompt proves the gate never answered on its own.
+    struct ApprovalGateTool;
+
+    impl Tool for ApprovalGateTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "shell.run".into(),
+                description: "asks the operator before it runs".into(),
+                schema: serde_json::json!({"type": "object", "properties": {}}),
+            }
+        }
+
+        fn permission(&self, _args: &serde_json::Value) -> Result<PermissionRequest, VikramError> {
+            Ok(PermissionRequest::new(
+                ActionKind::Execute,
+                "shell.run",
+                "probe",
+                SideEffect::LocalMutation,
+                Trust::Model,
+            ))
+        }
+
+        fn run(
+            &self,
+            _args: &serde_json::Value,
+            _ctx: &ToolContext,
+        ) -> Result<ToolOutput, VikramError> {
+            panic!("an unanswered prompt must never reach the tool");
+        }
+    }
+
+    /// A tool that asks the operator a structured question, in the shape `ask_user` produces.
+    struct AskingTool;
+
+    impl Tool for AskingTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "ask_user".into(),
+                description: "asks the operator one question".into(),
+                schema: serde_json::json!({"type": "object", "properties": {}}),
+            }
+        }
+
+        fn permission(&self, _args: &serde_json::Value) -> Result<PermissionRequest, VikramError> {
+            Ok(PermissionRequest::new(
+                ActionKind::Read,
+                "ask_user",
+                "question",
+                SideEffect::None,
+                Trust::Model,
+            ))
+        }
+
+        fn run(
+            &self,
+            _args: &serde_json::Value,
+            _ctx: &ToolContext,
+        ) -> Result<ToolOutput, VikramError> {
+            Ok(ToolOutput {
+                content: "QUESTION:q-1\nwhich database?\nChoices: [\"sqlite\",\"postgres\"]\n\
+                          Status: awaiting_user_response"
+                    .into(),
+                ok: true,
+            })
+        }
+    }
+
+    /// Drain one turn's events and hand back how it ended, with the notices it published.
+    async fn run_to_outcome(
+        events: &mut broadcast::Receiver<RuntimeEvent>,
+    ) -> (TurnState, TurnOutcome, Vec<String>) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut notices = Vec::new();
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                panic!("the turn never finished; notices so far: {notices:?}");
+            }
+            let Ok(Ok(event)) =
+                tokio::time::timeout(std::time::Duration::from_millis(100), events.recv()).await
+            else {
+                continue;
+            };
+            match event {
+                RuntimeEvent::Notice { text, .. } => notices.push(text),
+                RuntimeEvent::TurnFinished { state, outcome, .. } => {
+                    return (state, outcome, notices);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Wait until the session's one turn slot is free again, so an assertion about a released turn
+    /// is about the runtime's state and not about how fast the test read the event.
+    async fn wait_until_released(
+        handle: &crate::runtime::RuntimeHandle,
+        session: &vikram_contracts::SessionId,
+    ) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while handle
+            .inner
+            .session(session)
+            .expect("the session survives the turn")
+            .is_busy()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the turn slot was never handed back"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Every journal payload of one kind, in the order the runtime wrote them.
+    fn journaled(
+        handle: &crate::runtime::RuntimeHandle,
+        session: &vikram_contracts::SessionId,
+        kind: RecordKind,
+    ) -> Vec<serde_json::Value> {
+        handle
+            .inner
+            .store
+            .replay_messages(session)
+            .expect("the journal reads back")
+            .into_iter()
+            .filter(|record| record.kind == kind)
+            .map(|record| record.payload)
+            .collect()
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_unanswered_approval_prompt_ends_the_turn_instead_of_wedging_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let config = Config {
+            security: crate::config::SecurityConfig {
+                ask_for_every_command: true,
+                ..Default::default()
+            },
+            ..config_for(dir.path())
+        };
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                ProviderEvent::ToolCall(ToolCall::new("shell.run", serde_json::json!({}))),
+                finished(),
+            ],
+            vec![ProviderEvent::TextDelta("carried on".into()), finished()],
+        ]));
+        let model: Arc<dyn Provider> = provider.clone();
+        let runtime = Runtime::start_with_provider(config, model)
+            .await
+            .expect("runtime starts");
+        let handle = runtime.handle();
+        handle.inner.tools.register(Box::new(ApprovalGateTool));
+        let mut events = handle.events();
+        let session = named_session(&handle);
+        handle
+            .inner
+            .session(&session)
+            .expect("the session is live")
+            .set_prompt_timeout_ms(60);
+        handle
+            .submit(&session, "run the command".into())
+            .expect("the turn is accepted");
+
+        let (state, outcome, notices) = run_to_outcome(&mut events).await;
+        wait_until_released(&handle, &session).await;
+
+        assert_eq!(
+            outcome,
+            TurnOutcome::PromptTimeout,
+            "an unanswered prompt is not a finished turn: {notices:?}"
+        );
+        assert_eq!(
+            state,
+            TurnState::Failed,
+            "and it does not look like success"
+        );
+        assert!(
+            notices.iter().any(|notice| notice.contains("unanswered")),
+            "the operator is told why the turn stopped: {notices:?}"
+        );
+        assert_eq!(
+            provider.taken().len(),
+            1,
+            "the model is not asked to carry on against a prompt nobody is reading"
+        );
+        let approvals = journaled(&handle, &session, RecordKind::Approval);
+        assert!(
+            approvals
+                .iter()
+                .any(|payload| payload.get("answered").and_then(|v| v.as_str()) == Some("expired")),
+            "the expired prompt is durable: {approvals:?}"
+        );
+        let outcomes = journaled(&handle, &session, RecordKind::Status);
+        assert!(
+            outcomes.iter().any(|payload| {
+                payload.get("turn_outcome").and_then(|v| v.as_str()) == Some("prompt_timeout")
+            }),
+            "the turn's own record says how it ended: {outcomes:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_unanswered_question_ends_the_turn_instead_of_wedging_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                ProviderEvent::ToolCall(ToolCall::new("ask_user", serde_json::json!({}))),
+                finished(),
+            ],
+            vec![ProviderEvent::TextDelta("carried on".into()), finished()],
+        ]));
+        let model: Arc<dyn Provider> = provider.clone();
+        let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
+            .await
+            .expect("runtime starts");
+        let handle = runtime.handle();
+        handle.inner.tools.register(Box::new(AskingTool));
+        let mut events = handle.events();
+        let session = named_session(&handle);
+        handle
+            .inner
+            .session(&session)
+            .expect("the session is live")
+            .set_prompt_timeout_ms(60);
+        handle
+            .submit(&session, "pick a database".into())
+            .expect("the turn is accepted");
+
+        let (_state, outcome, notices) = run_to_outcome(&mut events).await;
+        wait_until_released(&handle, &session).await;
+
+        assert_eq!(
+            outcome,
+            TurnOutcome::PromptTimeout,
+            "a question nobody answers ends the turn: {notices:?}"
+        );
+        assert_eq!(
+            provider.taken().len(),
+            1,
+            "the model is not left talking to itself after the question expired"
+        );
+        let messages = handle
+            .inner
+            .session(&session)
+            .expect("the session survives the turn")
+            .messages();
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.text_body().contains("timed out with no answer")),
+            "the transcript answers the call it was asked: {messages:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_finished_turn_leaves_a_durable_outcome_record() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            ProviderEvent::TextDelta("the parser is in crates/a.rs".into()),
+            finished(),
+        ]]));
+        let model: Arc<dyn Provider> = provider.clone();
+        let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
+            .await
+            .expect("runtime starts");
+        let handle = runtime.handle();
+        let mut events = handle.events();
+        let session = named_session(&handle);
+        handle
+            .submit(&session, "where is the parser?".into())
+            .expect("the turn is accepted");
+
+        let (_state, outcome, _) = run_to_outcome(&mut events).await;
+        assert_eq!(outcome, TurnOutcome::Completed);
+
+        let outcomes = journaled(&handle, &session, RecordKind::Status);
+        let record = outcomes
+            .iter()
+            .find(|payload| payload.get("turn_outcome").is_some())
+            .expect("the turn wrote how it ended");
+        assert_eq!(
+            record.get("turn_outcome").and_then(|v| v.as_str()),
+            Some("completed")
+        );
+        assert_eq!(record.get("state").and_then(|v| v.as_str()), Some("idle"));
+        assert!(
+            record.get("duration_ms").and_then(|v| v.as_u64()).is_some()
+                && record.get("steps").and_then(|v| v.as_u64()).is_some(),
+            "the record says what the turn cost: {record:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_cancelled_turn_writes_a_cancellation_record() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let runtime =
+            Runtime::start_with_provider(config_for(dir.path()), Arc::new(SilentProvider))
+                .await
+                .expect("runtime starts");
+        let handle = runtime.handle();
+        let mut events = handle.events();
+        let session = named_session(&handle);
+        handle
+            .submit(&session, "say something".into())
+            .expect("the turn is accepted");
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        handle.cancel(&session).expect("the stop is accepted");
+        let (_state, outcome, _) = run_to_outcome(&mut events).await;
+
+        assert_eq!(outcome, TurnOutcome::Cancelled);
+        let cancellations = journaled(&handle, &session, RecordKind::Cancellation);
+        assert_eq!(
+            cancellations.len(),
+            1,
+            "a stopped turn leaves exactly one marker: {cancellations:?}"
+        );
+        assert_eq!(
+            cancellations[0]
+                .get("turn_outcome")
+                .and_then(|v| v.as_str()),
+            Some("cancelled")
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_truncated_answer_reports_a_truncated_outcome() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            ProviderEvent::TextDelta("half an ans".into()),
+            ProviderEvent::TextDelta(format!(
+                "\n{TRUNCATION_MARKER} the model reached its output-token limit (`max_tokens`)]"
+            )),
+            finished(),
+        ]]));
+        let model: Arc<dyn Provider> = provider.clone();
+        let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
+            .await
+            .expect("runtime starts");
+        let handle = runtime.handle();
+        let mut events = handle.events();
+        let session = named_session(&handle);
+        handle
+            .submit(&session, "write a long answer".into())
+            .expect("the turn is accepted");
+
+        let (state, outcome, _) = run_to_outcome(&mut events).await;
+        assert_eq!(
+            outcome,
+            TurnOutcome::Truncated,
+            "a caller can tell a cut-off answer from a finished one"
+        );
+        assert_eq!(
+            state,
+            TurnState::Idle,
+            "the state an interface draws is unchanged"
+        );
+        let messages = handle
+            .inner
+            .session(&session)
+            .expect("the session survives the turn")
+            .messages();
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.text_body().contains("response truncated")),
+            "the model-facing marker is still there for whatever reads the text"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_turn_end_hook_that_refuses_completion_is_recorded_not_ignored() {
+        struct VetoingHook;
+
+        impl crate::hooks::Hook for VetoingHook {
+            fn plugin(&self) -> &str {
+                "veto-plugin"
+            }
+            fn kind(&self) -> &'static str {
+                "test"
+            }
+            fn priority(&self) -> i32 {
+                0
+            }
+            fn points(&self) -> &[crate::hooks::HookPoint] {
+                &[crate::hooks::HookPoint::TurnEnd]
+            }
+            fn describe(&self) -> String {
+                "refuses every finished turn".into()
+            }
+            fn run(
+                &self,
+                _ctx: &crate::hooks::HookContext,
+            ) -> Result<crate::hooks::HookEffect, String> {
+                Ok(crate::hooks::HookEffect::deny("the stop check never ran"))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            ProviderEvent::TextDelta("done".into()),
+            finished(),
+        ]]));
+        let model: Arc<dyn Provider> = provider.clone();
+        let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
+            .await
+            .expect("runtime starts");
+        let handle = runtime.handle();
+        handle
+            .inner
+            .hooks
+            .write()
+            .expect("hooks lock")
+            .register(Arc::new(VetoingHook));
+        let mut events = handle.events();
+        let session = named_session(&handle);
+        handle
+            .submit(&session, "finish the job".into())
+            .expect("the turn is accepted");
+
+        let (_state, _outcome, notices) = run_to_outcome(&mut events).await;
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.contains("the stop check never ran")),
+            "the operator sees the hook's objection: {notices:?}"
+        );
+        let outcomes = journaled(&handle, &session, RecordKind::Status);
+        let record = outcomes
+            .iter()
+            .find(|payload| payload.get("turn_outcome").is_some())
+            .expect("the turn wrote how it ended");
+        assert_eq!(
+            record.get("hook_error").and_then(|v| v.as_str()),
+            Some("veto-plugin: deny: the stop check never ran"),
+            "the objection rides the outcome record: {record:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_turn_end_hook_that_errors_is_reported_as_a_failed_hook() {
+        struct BrokenHook;
+
+        impl crate::hooks::Hook for BrokenHook {
+            fn plugin(&self) -> &str {
+                "broken-plugin"
+            }
+            fn kind(&self) -> &'static str {
+                "test"
+            }
+            fn priority(&self) -> i32 {
+                0
+            }
+            fn points(&self) -> &[crate::hooks::HookPoint] {
+                &[crate::hooks::HookPoint::TurnEnd]
+            }
+            fn describe(&self) -> String {
+                "cannot reach its server".into()
+            }
+            fn run(
+                &self,
+                _ctx: &crate::hooks::HookContext,
+            ) -> Result<crate::hooks::HookEffect, String> {
+                Err("the check server is unreachable".into())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let runtime =
+            Runtime::start_with_provider(config_for(dir.path()), Arc::new(SilentProvider))
+                .await
+                .expect("runtime starts");
+        let handle = runtime.handle();
+        handle
+            .inner
+            .hooks
+            .write()
+            .expect("hooks lock")
+            .register(Arc::new(BrokenHook));
+        let session = named_session(&handle);
+        let live = handle.inner.session(&session).expect("the session is live");
+
+        let blocked = turn_end_hook(
+            &handle.inner,
+            &live,
+            &TurnId::new("turn_broken"),
+            TurnState::Idle,
+            1,
+            0,
+        )
+        .await;
+        assert_eq!(
+            blocked.as_deref(),
+            Some("broken-plugin: failed: the check server is unreachable"),
+            "a hook that never ran is not the same as a hook that approved"
         );
     }
 }

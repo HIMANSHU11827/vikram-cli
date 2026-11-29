@@ -1,12 +1,14 @@
 # Session, Workspace, Project & File Management
 
-This document describes what was actually implemented for VIKRAM's session and workspace
-management system, how it maps onto the existing architecture, and the deliberate resolutions
-where the requested design conflicted with VIKRAM's security model.
+> Verified against `101895d` on 2026-11-27. Claims below were checked against the code; anything unverified was removed.
+
+This document describes VIKRAM's session and workspace management, how it maps onto the existing
+architecture, and the deliberate resolutions where the requested design conflicted with VIKRAM's
+security model.
 
 ## Architecture
 
-VIKRAM already had one authoritative store (`vikram-store`, SQLite, WAL, append-only journal for
+VIKRAM has one authoritative store (`vikram-store`, SQLite, WAL, append-only journal for
 conversations) and one runtime (`vikram-runtime`). This feature **extends both**; it introduces no
 second session manager, no second database, and no JSONL conversation files.
 
@@ -15,7 +17,7 @@ second session manager, no second database, and no JSONL conversation files.
   boundary enforcement, artifact indexing, checkpoints/restore).
 - `vikram-policy` — `MandatoryFloor::extra_write_roots` so session workspaces are writable without
   weakening the deny-first floor.
-- `vikram-cli` — `session`, `project`, `workspace`, `files` operator commands over the same store.
+- `vikram-cli` — `sessions`, `project`, `workspace`, `files` operator commands over the same store.
 
 ## Storage layout
 
@@ -24,7 +26,7 @@ second session manager, no second database, and no JSONL conversation files.
 ├── vikram.db                 # sessions, projects, session_workspaces, artifacts, file_changes
 ├── sessions/<session_id>/
 │   ├── workspace/            # lazily created; session-owned files live here
-│   └── checkpoints/<ts>-<name>   # pre-change copies for restore
+│   └── checkpoints/          # pre-change copies for restore
 ```
 
 The database remains authoritative for metadata and conversation history (the journal). Files are
@@ -34,8 +36,10 @@ never stored in SQLite; artifacts index the original path as the source of truth
 
 New columns on `sessions` (via `ensure_column` migration, old rows preserved):
 
+- `user_id`, `profile_id`
 - `status TEXT NOT NULL DEFAULT 'active'` — `active` | `archived`
 - `project_id TEXT` — FK to `projects.id`
+- `parent_session`, `forked_from` — lineage for fork
 
 New tables:
 
@@ -53,14 +57,16 @@ Indexes: `artifacts(session)`, `artifacts(path)` (unique), `file_changes(session
 
 ## Session lifecycle
 
-Implemented: create, rename, archive, duplicate (metadata + journal copy is **not** performed —
-duplicate copies metadata only and is labelled as such), delete (cascades journal, workspaces,
-artifacts, file_changes — never touches project files), search (title/cwd LIKE; conversation search
-scans the journal payloads, no FTS5 duplication), list active vs. list-all, show.
+Implemented: create, rename, archive, duplicate (metadata + journal copy of the conversation;
+media/artifacts are not carried over), fork (journal copied, source recorded as parent), export
+(JSON or Markdown), recover (synthesise results for a journal that ends mid-call), list interrupted,
+delete (cascades journal, workspaces, artifacts, file_changes — never touches project files),
+search (title/cwd and journal payloads over the `session_fts` FTS5 index, with a LIKE fallback),
+list active vs. list-all, show.
 
-Session IDs come from the existing `SessionId` newtype (`ses-…`). Titles default to `Session N`
-and can be renamed; auto-titling from the first user message is **not** implemented (see
-limitations).
+Session IDs come from the existing `SessionId` newtype (`ses-…`). Titles default to the placeholder
+and are derived from the first meaningful user message in the background — see
+[`sessions.md`](sessions.md) for the provenance rules.
 
 ## Default workspace behaviour (deliberate resolution)
 
@@ -95,9 +101,9 @@ artifact record never deletes the file. Listing supports per-session and across-
 
 ## Checkpoints and recovery
 
-`record_file_change` stores the pre-change bytes (up to 5 MB; larger files are indexed but not
-checkpointed) into `sessions/<id>/checkpoints/` and logs before/after checksums. `restore_file`
-copies the latest checkpoint back. Limitations, stated honestly:
+`record_file_change` stores the pre-change bytes (up to `CHECKPOINT_MAX_BYTES` = 5 MB; larger files
+are indexed but not checkpointed) into `sessions/<id>/checkpoints/` and logs before/after checksums.
+`restore_file` copies the latest checkpoint back. Limitations, stated honestly:
 
 - Checkpoints cover files the manager was asked to track; they are not a shadow-git of the whole
   project.
@@ -109,15 +115,16 @@ copies the latest checkpoint back. Limitations, stated honestly:
 - `is_within`/`verify_within` canonicalize paths (resolving symlinks) and refuse anything outside
   the session's workspace or its project — a symlink pointing outside is not an escape hatch.
 - Path traversal (`../`) is neutralized by canonicalization before comparison.
-- Deleting a session removes metadata and its home-directory session folder; project files are
-  never deleted.
+- Deleting a session removes its store rows (journal, compaction markers, workspace rows, artifacts,
+  file changes, usage, workers). The on-disk session folder under `~/.vikram/sessions/` and any
+  spooled output are **not** removed by that path; project files are never deleted.
 - The only new writable root is VIKRAM's own sessions directory, fixed at boot in
-  `RuntimeInner::policy()`, never from rules or model content.
+  `builtin_policy()`, never from rules or model content.
 
 ## CLI
 
 ```
-vikram session list|new|show|rename|archive|duplicate|rm
+vikram sessions list|new|show|rename|archive|duplicate|fork|export|recover|interrupted|rm
 vikram project list|select <session> <path>|show <session>|disconnect <session>
 vikram workspace show <session>|changes <session>|restore <session> <path>
 vikram files list [session]|rm <artifact-id>
@@ -127,13 +134,12 @@ vikram files list [session]|rm <artifact-id>
 
 - `crates/vikram-store/tests/sessions.rs` — lifecycle, search, duplicate, project CRUD and
   association, workspace rows, artifact upsert/remove, file-change scoping, delete cascade,
-  id-type separation (7 tests).
+  id-type separation (19 tests).
 - `crates/vikram-runtime/src/workspace.rs` tests — lazy workspace creation, project
   select/disconnect, boundary refusal including symlink escape, artifact registration/removal with
   file survival, checkpoint restore, restore-without-checkpoint error (8 tests).
 
-All pass alongside the existing suite (`cargo test -p vikram-store -p vikram-runtime
--p vikram-policy`).
+Run them with `cargo test -p vikram-store -p vikram-runtime -p vikram-policy`.
 
 ## Migration
 
@@ -143,14 +149,13 @@ no data loss and no rewrite of journal history.
 
 ## Not implemented (honest list)
 
-- Automatic session titling from the first user message.
-- TUI panels for files/projects (the runtime handle `workspace()` and store methods are exposed;
-  the TUI wiring is the remaining step).
-- FTS5 conversation search (journal LIKE scan is used instead; no duplicate authoritative copy).
+- TUI panels for projects and workspaces (the runtime handle `workspace()` and store methods are
+  exposed, and `/files` references a workspace file, but there is no project/workspace panel and no
+  `PickerKind` for either).
 - Worktree-based isolation (existing delegation/git tooling covers the use case; no worktree is
-  created per session, as required).
+  created per session).
 - Managed copies of generated media (original path stays the source of truth).
-- GUI integration (VIKRAM has no GUI in this checkout).
+- GUI integration (VIKRAM has no GUI).
 
 ## Reused, not duplicated
 

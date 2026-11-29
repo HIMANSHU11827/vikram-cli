@@ -2034,6 +2034,7 @@ mod tests {
                 Block::Reasoning {
                     text: "the operator wants a number".into(),
                     trust: Trust::Model,
+                    signature: Some("anthropic-only-sig".into()),
                 },
                 Block::Text {
                     text: "42".into(),
@@ -2055,6 +2056,13 @@ mod tests {
                 .unwrap_or_default()
                 .contains("operator wants a number"),
             "reasoning must not leak into content: {mapped:?}"
+        );
+        assert!(
+            !serde_json::to_string(&mapped)
+                .expect("the mapped messages serialize")
+                .contains("anthropic-only-sig"),
+            "an Anthropic signature means nothing to a chat-completions endpoint and must not leak: \
+             {mapped:?}"
         );
     }
 

@@ -1,69 +1,93 @@
-# Activation Selectors
+# Activation selectors
 
-How VIKRAM decides which skills are relevant to a given task. The selector is deterministic, stateless, and
-runs against a `Catalog` — no LLM, no embeddings.
+> Verified against `101895d` on 2026-11-27.
 
-## The algorithm
+`Selector` is a deterministic, stateless scorer over a `Catalog`. No model, no embeddings.
+Source: `crates/vikram-skills/src/activation.rs`.
 
-`Selector::select(&self, &Catalog, &SelectionInput) -> Vec<Selection>`:
+**It is a library, not a live behaviour.** `Selector::select` has no caller outside its own
+tests: the runtime turn loop injects the catalogue and lets the model call `skill.load`. Read
+this page as the reference for that API, not as a description of how a turn loads skills.
 
-1. Tokenize the task string on whitespace and punctuation.
-2. For every skill in the catalog, compute a score from name, tags, categories, and description overlap.
-3. Drop skills below `min_score` (constructor argument, typically 0.5).
-4. Sort descending by score; ties broken by name.
-5. Return `Vec<Selection>` with `name`, `score`, `reason` (a short label explaining why it matched).
+## Signature
+
+```rust
+pub struct Selector { pub min_score: f32 }        // default 1.0
+impl Selector {
+    pub fn new(min_score: f32) -> Selector;
+    pub fn select(&self, catalog: &Catalog, input: &SelectionInput<'_>) -> Vec<Selection>;
+}
+```
+
+## Filters, before any scoring
+
+A skill is skipped when:
+
+- its name is in `input.exclude`;
+- `!summary.enabled` or `!summary.valid`;
+- `summary.trust == TrustLevel::Untrusted`;
+- `catalog.activation_policy(name) == Manual` and it is not pinned.
 
 ## Scoring
 
-| Signal | Weight | Source |
-| - | - | - |
-| Whole name appears in the task | +10.0 | `SkillId` phrase match (or +3.0 per name token that matches) |
-| Description token matches | +1.0 per token | description words in task tokens, excluding name tokens |
-| Tag or category phrase matches | +2.0 each | tags/categories found in the task |
-| Skill lives under `SelectionInput::project` | +2.0 | canonicalized path prefix |
-| Tag/category or name token equals `agent_role` | +2.0 | role match |
-| `SelectionInput::pinned` names the skill | +100.0 | operator/parent pin |
+| Signal | Score |
+| - | - |
+| Whole skill name appears as a substring of the lowercased task | +10, and no name-token scoring |
+| Otherwise, per name token present in the task | +3 each |
+| Per description token present in the task, excluding name tokens | +1 each |
+| Tag or category label appearing in the task | +2 each |
+| Skill dir under `input.project` (canonicalized prefix) | +2 |
+| Tag/category equal to `agent_role`, or role is a name token | +2 |
+| `input.pinned` contains the skill | +100 |
 
-`Selector::default()` uses `min_score = 1.0`; `Selector::new(min_score)` sets it explicitly. Untrusted
-skills and `manual`-policy skills are skipped unless pinned.
+Tokens are lowercase alphanumeric runs of at least two characters, deduplicated in
+first-seen order. Matching for names, tags and categories is substring on the lowercased
+strings, so `test` matches `testing`.
 
-A skill needs at least `min_score` to be returned. With `min_score = 1.0`, any skill whose name appears in the task
-is always selected.
+## Output
+
+Sorted by score descending, then by name. Below `min_score` is dropped. Truncated to
+`limit` (default 3; `0` means default 3). Each `Selection` has `name`, `score` and `reason`
+— a comma-separated list of the signals that fired (`name`, `name-token:review`,
+`description:migration`, `tag:security`, `project`, `role:reviewer`, `pinned`), or `listed`
+if none did.
 
 ## `SelectionInput`
 
 ```rust
-let input = SelectionInput::new("fix the database migration");
-let selections = selector.select(&catalog, &input);
+SelectionInput {
+    task: "review this migration",
+    project: Some("/ws"),
+    agent_role: Some("reviewer"),
+    pinned: vec![],
+    exclude: vec![],
+    limit: 3,
+}
 ```
 
-The task string is borrowed (`&'a str`) and must outlive the returned `Vec<Selection>`.
+`SelectionInput::new(task)` fills the rest with defaults. `task` is borrowed and must
+outlive the returned vector.
 
-## `Activation`
+## Where `ActivationPolicy` actually bites
 
-`Activation` is the output of the selection process — a named, reasoned intent to load a skill:
+`Auto` and `Suggested` behave identically (`is_automatic()` is true for both). `Manual` is
+the only value with an effect, and only inside `select`. The runtime ignores all three, so a
+`manual` skill is still returned by `skill.load`.
 
-```rust
-Activation::new(name, source, reason)
-    .for_agent(agent_id)      // restrict to one agent
-    .in_scope(scope)          // restrict to one scope
-    .with_resources(vec![...]) // pre-declare resources to load
-```
+## `Activation` and `ActivationSet`
 
-## `ActivationSet`
+`Activation` records `name`, `source` (`Explicit`, `Automatic`, `Bundle(String)`,
+`Role(String)`, `Pinned`), `reason`, `at_ms`, `agent`, `scope`, `loaded_resources`, with
+builders `new`, `for_agent`, `in_scope`, `with_resources`.
 
-A per-turn collection of activations. Methods: `activate`, `deactivate`, `contains`, `names`, `get`, `len`,
-`is_empty`, `clear`. A set is cleared at the end of every turn (per-turn activation, no carry-over).
+`ActivationSet` is `{ active: Vec<Activation> }` plus `activate` (false when already
+present), `deactivate`, `contains`, `names`, `get`, `len`, `is_empty`, `clear`. Nothing
+constructs one outside tests; there is no per-turn set to clear.
 
-## Integration with the turn loop
+## Tuning, if you wire it up
 
-The runtime calls `Selector::select` before each `CompletionRequest`, activates the top matches, and injects their
-metadata (never their bodies) into the catalogue message. Bodies are loaded on demand via `Loader::load` only when
-the model explicitly requests them through `skill.load`.
-
-## Tuning
-
-- Raise `min_score` to reduce false positives (fewer skills activated per turn).
-- Lower `min_score` to increase recall (more skills considered).
-- The catalogue message itself is budget-capped at `catalog_bytes` (default 16,000); skills that do not fit are
-  omitted with a count marker.
+- `min_score` 1.0 is the default and means one description token is enough. Raise it to 3+
+  to require a name signal.
+- `limit` 0 is not "no limit" — it is the default of 3.
+- The catalogue budget (`catalog_bytes`, 16 000) is separate: `select` scores the whole
+  catalog regardless of what the prompt listing could hold.

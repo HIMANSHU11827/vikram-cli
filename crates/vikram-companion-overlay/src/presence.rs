@@ -410,7 +410,7 @@ fn progress(now: Instant, started: Option<Instant>, duration: Duration) -> f32 {
 mod tests {
     use super::*;
     use vikram_link::wire::WireEvent;
-    use vikram_runtime::types::RuntimeEvent;
+    use vikram_runtime::types::{RuntimeEvent, TurnOutcome};
 
     fn base() -> Instant {
         Instant::now()
@@ -682,12 +682,14 @@ mod tests {
             session: vikram_contracts::SessionId::new("ses_1"),
             turn: vikram_contracts::TurnId::new("turn_1"),
             state: TurnState::Failed,
+            outcome: TurnOutcome::Failed,
         };
         assert_eq!(reaction(&WireEvent::from(&failed).event), Reaction::Dim);
         let cancelled = RuntimeEvent::TurnFinished {
             session: vikram_contracts::SessionId::new("ses_1"),
             turn: vikram_contracts::TurnId::new("turn_1"),
             state: TurnState::Cancelled,
+            outcome: TurnOutcome::Cancelled,
         };
         assert_eq!(reaction(&WireEvent::from(&cancelled).event), Reaction::Dim);
 
@@ -695,6 +697,7 @@ mod tests {
             session: vikram_contracts::SessionId::new("ses_1"),
             turn: vikram_contracts::TurnId::new("turn_1"),
             state: TurnState::Idle,
+            outcome: TurnOutcome::Completed,
         };
         assert_eq!(reaction(&WireEvent::from(&done).event), Reaction::None);
     }

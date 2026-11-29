@@ -1,5 +1,19 @@
 # Implementation Report — Context & Token Engineering
 
+> **Status: implemented (historical delivery record).** Written for the 2026-11 token-engineering
+> build.
+> Verified against `101895d` on 2026-11-27.
+> **Shipped:** every module it names exists and is wired — `context_engine.rs`, `compaction.rs`
+> (`compact_with_summarizer`, `FoldSource::Model`), `spill.rs` + `output.read`, `memory.rs`,
+> `memory_files.rs`, `embed.rs`, `turn.rs`, `verification.rs`, and the `usage` /
+> `session_compaction` / `workers` tables in `vikram-store`.
+> **Stale numbers:** the test counts are the 2026-11 run (`vikram-runtime` lib was 459 tests then;
+> it is past 1,150 at this commit), and "green workspace" was that tree, not `101895d`.
+> The `file:///home/himanshu/...` links are absolute paths from the authoring machine and do not
+> resolve on any other host; they are left as written so the record is not altered.
+> **Limitations it lists remain true:** per-turn (not per-request) usage rows, host-scoped memory
+> only, and no usage-over-time graph.
+
 This is the delivery record for the context-engineering and token-management build. It states what
 was already present, what was added, how it works, and — precisely — what is proven by tests versus
 what is still pending a green full-workspace run.

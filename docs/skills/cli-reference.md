@@ -1,49 +1,84 @@
 # `vikram skills` CLI reference
 
-The CLI never reimplements discovery, parsing, validation, or trust logic. Every subcommand calls into
-`vikram-skills` (`Catalog`, `Loader`, `Manager`, `Installer`, `BundleIndex`, `History`, `TrustPolicy`). Failures
-return `Result<(), String>` and exit 1 with `vikram: <message>`.
+> Verified against `101895d` on 2026-11-27.
+
+Every subcommand delegates to `vikram-skills`; none of the crate logic is reimplemented.
+Handlers return `Result<(), String>`, and `crates/vikram-cli/src/main.rs` turns an `Err`
+into `exit(...)` so the process exits 1. Source: `crates/vikram-cli/src/skills.rs`.
+
+`vikram skills` with no subcommand is `vikram skills list`.
 
 ## Subcommands
 
-| Command | Purpose |
-| - | - |
-| `vikram skills` (no subcommand) | `list` |
-| `list [--json] [--all] [--scope S] [--search Q]` | list skills; `--scope` is persona/builtin/user/project/imported/external |
-| `search <q>` | substring search over name/description/tags/categories |
-| `show <name> [--lines 40]` | show one skill's metadata and body (first N lines) |
-| `validate [<path>]` | validate a skill dir or the whole catalog; exit 1 on Error-level diagnostics |
-| `create <name> --description [--from]` | scaffold a new skill (directory derived from validated name) |
-| `edit <name> [--body <file>]` | open `$EDITOR`; refuses when unset unless `--body` given |
-| `delete <name> [--yes]` | delete (refuses without `--yes` on a non-TTY) |
-| `enable <name>` / `disable <name>` | toggle enabled state (idempotent, skill need not exist) |
-| `duplicate <name> <as>` | copy a skill under a new name |
-| `export <name> <dest>` | directory archive + `EXPORT.json` (no zip dependency) |
-| `import <path>` | import from a directory; name taken from frontmatter |
-| `install <source> [--git --rev --subdir --yes]` | install from a source; prints source and rev, refuses without `--yes` |
-| `bundles` / `bundle show <name>` | list / inspect bundles |
-| `history <name>` | show change history |
-| `rollback <name> [--yes]` | roll back to the previous snapshot |
-| `doctor` | health check of the skills dir; exit 1 when missing/unwritable |
-| `reload` | re-scan the skill directories and print the new count |
+| Command | Arguments / flags | Behaviour |
+| - | - | - |
+| `list` | `--json`, `--all`, `--scope <S>`, `--search <Q>` | resolved catalog as a table. `--all` shows every candidate, not just the winner. `--scope` is one of `persona`,`builtin`,`user`,`project`,`imported`,`external`. `--search` filters to `Catalog::search` hits |
+| `search <query>` | — | same table, substring match on name, description, tags, categories; every whitespace-separated term must match |
+| `show <name>` | `--lines <N>` (default 40, `0` prints all) | full metadata, resources, instructions |
+| `validate [<path>]` | — | one directory via `Manager::validate` (frontmatter, lint budget issues, `vikram.tests` paths), or the whole catalog's discovery diagnostics when no path. Exit 1 if any diagnostic is `Error` |
+| `create <name>` | `--description <D>` (required), `--from <dir>` | creates `<user skills>/<name>/SKILL.md`; `--from` copies an existing directory and rewrites its `name` |
+| `edit <name>` | `--body <file>` | replaces the instruction body. Without `--body`, opens `$EDITOR`; refuses if `$EDITOR` is unset and refuses if the loaded body was truncated by the budget |
+| `delete <name>` | `--yes` | moves the skill to `<state>/trash/<name>-<ts>`. Prompts; refuses when stdin is not a terminal and `--yes` is absent |
+| `enable <name>` | — | removes the name from `disabled.json`. **The skill must exist in the catalog** |
+| `disable <name>` | — | adds the name to `disabled.json`. **The skill must exist in the catalog** |
+| `duplicate <name> <as>` | — | copies the directory, rewrites `name`, refuses an existing target |
+| `export <name> <dest>` | — | writes a directory archive plus `EXPORT.json`; if `dest` is an existing directory the skill lands at `dest/<name>` |
+| `import <path>` | — | copies a directory into the user skills root, name from frontmatter or directory. Strips `EXPORT.json` |
+| `install <source>` | `--git`, `--rev <R>`, `--subdir <S>`, `--yes` | directory, `.tar.gz`, or git URL. See below |
+| `bundles` | — | list bundles with member counts and a truncated description |
+| `bundle show <name>` | — | members, `MISSING` markers, optional members with `installed`/`not installed`, and a resolve summary. Exit 1 if a required member is missing |
+| `history <name>` | — | latest manifest plus `local changes: yes/no` |
+| `rollback <name>` | `--yes` | restores the previous snapshot; warns first when local edits exist |
+| `doctor` | — | home, state dir, user skills dir writability, existing project dirs, catalog stats, diagnostics, bundle count, trust policy |
+| `reload` | — | rescans and prints `reloaded N skills`. There is no cache to invalidate |
+
+## `install` in detail
+
+- A source that looks like an archive (`.tar.gz`) is extracted to a temp dir and then
+  treated as a directory install. If the extraction holds several skills, every one is
+  installed.
+- `--git` clones into `<state>/staging`, with `git clone --depth 1 --branch <rev>`, and
+  `GIT_TERMINAL_PROMPT=0`. Network is refused unless the CLI has printed the source and
+  the operator confirmed (or `--yes` was given).
+- `--rev` is passed to `--branch`, so branches and tags work and a raw commit SHA does not.
+  There is no `--branch` flag; it is `--rev`.
+- An existing skill of the same name is **replaced**: the old directory is moved to
+  `<state>/trash` first and the outcome prints `replaced: yes`. Install does not refuse to
+  overwrite, and `Manager::create`/`import`/`duplicate`/`export` do (`AlreadyExists`).
+- The directory name comes from frontmatter `name` (or the source directory name), and the
+  copied `SKILL.md` is rewritten so its `name` matches. Install can never create a
+  name/directory mismatch.
 
 ## Conventions
 
-- `--json` emits a dedicated `SkillRow` DTO, never crate internals.
-- `create` derives the directory name from the validated `name`, so VIKRAM can never create a name/dir mismatch.
-- `edit` refuses to open `$EDITOR` when the loader truncated the body, to avoid silently rewriting a skill down to the
-  24 KB cap.
-- `delete` and `edit` require the skill to exist; `enable`/`disable` do not (D8).
-- `install` from git pins via `--rev` and sets `GIT_TERMINAL_PROMPT=0`; raw SHAs are refused with git's own
-  message (D7).
-- `doctor` lists only project dirs that exist (the crate returns the full preferred-path list even for absent dirs).
-
-## Exit codes
-
-0 on success; 1 on any error (missing description, invalid name, non-TTY refusal, missing skills dir, etc.). Errors
-print as `vikram: <message>`.
+- `--json` emits `SkillRow` (`name`, `scope`, `trust`, `compat`, `version`, `enabled`,
+  `valid`, `description`, `dir`), never crate internals.
+- The table truncates name to 26, scope to 9, trust to 15, version to 9, enabled to 7 and
+  description to 40 characters, counted in characters rather than bytes.
+- `create`, `delete`, `duplicate`, `export`, `import`, `edit`, `enable`, `disable` all
+  operate on the **user** skills root (`$VIKRAM_HOME/skills`), resolved through `Manager::new()`.
+- `list`, `search`, `show`, `validate`, `doctor` and `reload` honour the full discovery set:
+  persona (when one is active in the store), project roots for the workspace, user roots,
+  and builtins.
+- Every error reaches `exit()` in `main.rs`, which prints `vikram: <message>` on stderr and
+  returns `ExitCode::FAILURE`.
 
 ## Environment
 
-- `VIKRAM_HOME` — root for all user state. Defaults to `~/.vikram`.
-- `EDITOR` — used by `edit` when `--body` is not given.
+| Variable | Purpose |
+| - | - |
+| `VIKRAM_HOME` | Root for user state. Default `~/.vikram` |
+| `EDITOR` | Used by `edit` when `--body` is absent |
+| `GIT_TERMINAL_PROMPT` | Set to `0` internally for git installs |
+
+## Examples
+
+```sh
+vikram skills list --scope user --search review
+vikram skills show code-review --lines 0
+vikram skills create release-notes --description "Draft release notes from a git range."
+vikram skills validate ~/.vikram/skills/release-notes
+vikram skills install ./release-notes --yes
+vikram skills install https://host/repo --git --rev v1.2.0 --subdir skills/release-notes --yes
+vikram skills doctor
+```

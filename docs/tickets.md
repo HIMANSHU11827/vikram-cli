@@ -1,5 +1,18 @@
 # Unified Ticket System — Hive, Bots and Sub-Agents
 
+**Implemented** — the schema, the manager, the visibility rules, the runtime methods and the CLI all exist and are covered by 11 tests; what this doc must not imply is an autonomous scheduler: strategies are recorded metadata, and execution is driven through the runtime handle.
+> Verified against `101895d` on 2026-11-27.
+
+## Status at a glance
+
+| Area | State |
+|---|---|
+| Schema (`tickets`, `ticket_participants`, `ticket_messages`, `assignments`, `ticket_events`) | implemented — `crates/vikram-store/src/lib.rs:3499` |
+| Visibility enforcement | implemented — `crates/vikram-runtime/src/tickets.rs` (`TicketManager`) |
+| Runtime API (`ticket_*`, `ticket_create_hive/bot/subagent_assignment`) | implemented |
+| CLI (`vikram tickets …`) | implemented — `crates/vikram-cli/src/main.rs:787` |
+| Automatic multi-agent orchestration | **design only** — see "Remaining limitations" |
+
 VIKRAM uses one common Ticket System for all work. A Ticket is one persistent unit of work
 that keeps the original request, participants, messages, assignments, progress, execution
 history, reports, follow-ups and results. Hive teams, independent bots and sub-agents all
@@ -128,7 +141,21 @@ restart, unauthorized participant denial.
 
 ## CLI reference
 
-See README.md "Unified Ticket System" section.
+```
+vikram tickets list [kind] [status]
+vikram tickets show <id>
+vikram tickets new <kind> <title> [request] [owner]
+vikram tickets add-participant <ticket> <participant> <kind>
+vikram tickets send <ticket> <author> <kind> <content> [visibility]
+vikram tickets assign <ticket> <assignee> <kind> <title>
+vikram tickets complete <assignment> <result>
+vikram tickets close <id>
+vikram tickets reopen <id>
+vikram tickets rm <id>
+```
+
+(`crates/vikram-cli/src/main.rs:787`, dispatch at `:2231`. The earlier pointer to a README section
+was wrong: `README.md` only lists this document in its index.)
 
 ## Remaining limitations
 

@@ -1,5 +1,8 @@
 # Background work: daemon, cron, heartbeat, workers
 
+**Implemented** — the daemon, its tick loop, the cron scheduler, the worker pool, the heartbeat and all five delivery targets exist in `crates/vikram-daemon` and are driven by a real runtime loop, not a mock.
+> Verified against `101895d` on 2026-11-27.
+
 Vikram can run work while nobody is looking at the TUI. One process owns the
 schedule, the clock and the workers; everything is stored in the same SQLite
 file the rest of Vikram uses (`$VIKRAM_HOME/vikram.db`).

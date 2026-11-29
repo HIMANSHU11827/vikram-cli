@@ -1,62 +1,67 @@
-# Compatibility Fixtures and Integration Tests
+# Compatibility fixtures and integration tests
 
-How VIKRAM tests skill compatibility across formats and runtimes.
+> Verified against `101895d` on 2026-11-27.
 
-## Fixture location
+## Fixtures
 
-`crates/vikram-skills/tests/fixtures/` — each subdirectory is a complete skill directory:
+`crates/vikram-skills/tests/fixtures/` holds five complete skill directories:
 
-```
+```text
 tests/fixtures/
 ├── native-valid/           # minimal valid native skill
-├── native-mismatch/        # name != directory (warning)
-├── missing-frontmatter/    # no --- fence
-├── malformed-yaml/         # invalid YAML
-└── oversized-description/  # description over the limit
+├── native-mismatch/        # frontmatter name != directory (warning, still loads)
+├── missing-frontmatter/    # no --- fence at all
+├── malformed-yaml/         # duplicate key
+└── oversized-description/  # description over DESCRIPTION_MAX
 ```
 
-Other formats (Claude/OpenCode/Hermes/Codex) and the path-escape case are exercised inline in
-`tests/compatibility.rs` and `tests/fixtures_compat.rs`, which write the directory they need rather
-than shipping a fixture for every shape.
+They are consumed by `tests/fixtures_compat.rs` (5 tests, one per directory). Other cases
+— Claude/OpenCode/Hermes compat, path escape, symlink refusal, deny rules — are built inline
+in `tests/compatibility.rs` and `tests/discovery_and_trust.rs` rather than shipped as
+fixtures.
 
-## Integration test pattern
+## Test pattern
 
 ```rust
-#[test]
-fn discovers_native_skill() {
-    let tmp = tempfile::tempdir().unwrap();
-    // copy fixture to tmp
-    let opts = DiscoveryOptions::roots_only()
-        .with_root(Scope::Project, Compat::Native, tmp.path().join("skills"));
-    let catalog = Catalog::discover(&opts);
-    assert_eq!(catalog.list().len(), 1);
-}
+let tmp = tempfile::tempdir().unwrap();
+let root = tmp.path().join("skills");
+// write a SKILL.md under root/<name>/
+let opts = DiscoveryOptions::roots_only()
+    .with_root(Scope::User, Compat::Native, root)
+    .with_state_dir(tmp.path().to_path_buf())
+    .with_trust(TrustPolicy::default());
+let catalog = Catalog::discover(&opts);
+assert!(catalog.resolve("name").is_some());
 ```
+
+`with_state_dir` and `with_trust` matter: without them discovery reads the real
+`~/.vikram/skills/.vikram`, so a developer with a disabled list or a deny rule gets
+different results than CI.
 
 ## Running
 
-```bash
-cargo test -p vikram-skills --test '*'   # all integration tests
-cargo test -p vikram-skills              # unit + integration
+```sh
+cargo test -p vikram-skills                  # unit + integration: 236 tests
+cargo test -p vikram-skills --test compatibility
+cargo test -p vikram-skills --test fixtures_compat
 ```
 
-## What is tested
+## What the integration files assert
 
-- Discovery across all six compat formats.
-- Name/directory mismatch produces a warning, not an error.
-- Missing frontmatter is reported, not silently dropped.
-- Duplicate names are both kept (no merge).
-- Path escape via symlink is refused.
-- Trust level mapping per scope/compat.
-- Deny rules (source id, path, name).
-- Budget truncation reports omitted count.
-- Enable/disable persistence across reloads.
-- Bundle resolution with missing members.
-- History recording and rollback.
+| File | Assertions |
+| - | - |
+| `discovery_and_trust.rs` (8) | discovery from a user root; name/dir mismatch is a warning; two skills with the same name both kept; missing frontmatter reported not dropped; user scope is `UserTrusted`; deny overrides `project_trusted`; `project_trusted` grants `ProjectTrusted`; external scope is `Community` |
+| `compatibility.rs` (8) | missing frontmatter reported; same frontmatter name in different dirs kept; symlink path escape refused; loader loads the body on demand; user trust; project without trust is `Community`; manager create/delete round trip; search finds by description |
+| `bundles_and_history.rs` (5) | bundle resolve reports a missing member; history records and rolls back; duplicate refuses an existing name; disable/enable persists; the loader budget truncates a large body |
+| `fixtures_compat.rs` (5) | each fixture produces the expected valid/invalid outcome and diagnostic |
 
-## Adding a new fixture
+## Adding a fixture
 
-1. Create a directory under `tests/fixtures/`.
-2. Add a valid `SKILL.md` (and optional `agents/openai.yaml`, `scripts/`, `references/`).
-3. Add a test in `tests/` that loads the fixture and asserts the expected behavior.
-4. Run `cargo test -p vikram-skills` to verify.
+1. Create the directory under `tests/fixtures/`.
+2. Add a valid or deliberately broken `SKILL.md`; keep it minimal.
+3. Add an assertion to `fixtures_compat.rs`.
+4. `cargo test -p vikram-skills --test fixtures_compat`.
+
+Do not add fixture directories with names that violate the skill-name rules unless the test
+is specifically about an invalid directory name — discovery reports those with an `Error`
+diagnostic and drops them, which is easy to mistake for a broken test.

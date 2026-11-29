@@ -14,11 +14,13 @@ impl Tool for WorkerNote {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "worker.note".into(),
-            description: "Leave a note for another worker; it is read once by that worker.".into(),
+            description:
+                "Leave a note for another worker; it is read once by that worker. The author is \
+                 taken from the calling worker's own session, never from the arguments."
+                    .into(),
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "from": {"type": "string", "description": "the authoring worker id; omit to use the calling worker's own id"},
                     "to": {"type": "string", "description": "the recipient worker id"},
                     "text": {"type": "string", "description": "what the recipient needs to know; a pointer to work, not a report"}
                 },
@@ -51,26 +53,25 @@ impl Tool for WorkerNote {
                 ok: false,
             });
         };
-        let from = match args.get("from").and_then(Value::as_str) {
-            Some(from) => WorkerId::new(from),
-            None => {
-                let Some(session) = ctx.session.as_ref() else {
-                    return Ok(ToolOutput {
-                        content: "worker.note needs `from`: this call does not come from a worker's session".into(),
-                        ok: false,
-                    });
-                };
-                let Some(record) = runtime.workers.by_session(session) else {
-                    return Ok(ToolOutput {
-                        content: format!(
-                            "worker.note needs `from`: session {session} is not a spawned worker"
-                        ),
-                        ok: false,
-                    });
-                };
-                record.id
-            }
+        // The author is structural, not an argument: a note is an instruction the recipient is
+        // told to trust, so one worker must not be able to write one in a sibling's name. A
+        // `from` in the arguments is ignored for exactly that reason.
+        let Some(session) = ctx.session.as_ref() else {
+            return Ok(ToolOutput {
+                content: "worker.note needs a session: only a spawned worker may leave a note"
+                    .into(),
+                ok: false,
+            });
         };
+        let Some(record) = runtime.workers.by_session(session) else {
+            return Ok(ToolOutput {
+                content: format!(
+                    "worker.note needs a worker's session: {session} is not a spawned worker"
+                ),
+                ok: false,
+            });
+        };
+        let from = record.id;
         match runtime.workers.post_note(&from, &to, &text) {
             Ok(note) => Ok(ToolOutput {
                 content: format!(
@@ -258,6 +259,71 @@ impl Tool for WorkerResume {
     }
 }
 
+/// `worker.cancel` — stop a worker that will not finish. A runaway loop, or a turn stuck inside
+/// one tool, otherwise has no lever: the parent can only wait for a result that is not coming.
+/// Cancelling signals the child's own cancellation token — the same one the operator's cancel
+/// uses, which drops the tool call it is inside — and settles the record so the board is honest.
+pub(crate) struct WorkerCancel;
+
+impl Tool for WorkerCancel {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "worker.cancel".into(),
+            description:
+                "Stop a running worker; its turn is cancelled and its record settles as cancelled."
+                    .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "worker": {"type": "string", "description": "the id of the running worker to stop"}
+                },
+                "required": ["worker"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let worker = args
+            .get("worker")
+            .and_then(Value::as_str)
+            .unwrap_or("worker")
+            .to_owned();
+        Ok(PermissionRequest::new(
+            ActionKind::Delegate,
+            "worker.cancel",
+            worker,
+            SideEffect::LocalMutation,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let worker = WorkerId::new(arg_str(args, "worker")?);
+        let Some(runtime) = ctx.runtime.as_ref() else {
+            return Ok(ToolOutput {
+                content: "worker.cancel needs a live runtime".into(),
+                ok: false,
+            });
+        };
+        let handle = crate::runtime::RuntimeHandle {
+            inner: Arc::clone(runtime),
+        };
+        match handle.cancel_worker(&worker) {
+            Ok(()) => Ok(ToolOutput {
+                content: format!(
+                    "worker `{worker}` cancelled: its turn was signalled and no result is coming"
+                ),
+                ok: true,
+            }),
+            Err(err) => Ok(ToolOutput {
+                content: err.to_string(),
+                ok: false,
+            }),
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(
     clippy::await_holding_lock,
@@ -316,6 +382,7 @@ mod tests {
             max_turns: None,
             artifact: None,
             notes: Vec::new(),
+            heartbeat_ms: crate::types::now_ms(),
         }
     }
 
@@ -373,8 +440,8 @@ mod tests {
 
         let refused = WorkerNote
             .run(
-                &json!({"from": "wrk-a", "to": "wrk-ghost", "text": "anyone there?"}),
-                &ctx(&handle, None),
+                &json!({"to": "wrk-ghost", "text": "anyone there?"}),
+                &ctx(&handle, Some("ses-a")),
             )
             .unwrap();
         assert!(!refused.ok, "{}", refused.content);
@@ -382,6 +449,128 @@ mod tests {
             refused.content.contains("no worker named `wrk-ghost`"),
             "{}",
             refused.content
+        );
+    }
+
+    #[tokio::test]
+    async fn a_supplied_from_is_ignored_and_the_author_is_the_calling_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let handle =
+            runtime_with_workers(dir.path(), &[("wrk-a", "ses-a"), ("wrk-b", "ses-b")]).await;
+
+        // `wrk-a` claims in the arguments to be `wrk-b`. The note is filed under `wrk-a`.
+        let posted = WorkerNote
+            .run(
+                &json!({"from": "wrk-b", "to": "wrk-b", "text": "the schema moved"}),
+                &ctx(&handle, Some("ses-a")),
+            )
+            .unwrap();
+        assert!(posted.ok, "{}", posted.content);
+        assert!(
+            posted.content.contains("`wrk-a` -> `wrk-b`"),
+            "the author is the calling session, not the argument: {}",
+            posted.content
+        );
+
+        // A worker cannot write to itself by claiming to be a sibling either.
+        let self_note = WorkerNote
+            .run(
+                &json!({"from": "wrk-a", "to": "wrk-b", "text": "forged"}),
+                &ctx(&handle, Some("ses-b")),
+            )
+            .unwrap();
+        assert!(!self_note.ok, "{}", self_note.content);
+        assert!(
+            self_note.content.contains("cannot leave a note for itself"),
+            "{}",
+            self_note.content
+        );
+
+        let mailbox = handle.inner.workers.by_id(&WorkerId::new("wrk-b")).unwrap().notes;
+        assert_eq!(mailbox.len(), 1, "one note landed: {mailbox:?}");
+        assert_eq!(mailbox[0].from_worker, WorkerId::new("wrk-a"));
+    }
+
+    #[tokio::test]
+    async fn a_note_from_a_session_that_is_not_a_worker_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let handle = runtime_with_workers(dir.path(), &[("wrk-b", "ses-b")]).await;
+
+        let refused = WorkerNote
+            .run(
+                &json!({"to": "wrk-b", "text": "let me in"}),
+                &ctx(&handle, Some("ses-operator")),
+            )
+            .unwrap();
+        assert!(!refused.ok, "{}", refused.content);
+        assert!(refused.content.contains("is not a spawned worker"), "{}", refused.content);
+
+        let anonymous = WorkerNote
+            .run(&json!({"to": "wrk-b", "text": "let me in"}), &ctx(&handle, None))
+            .unwrap();
+        assert!(!anonymous.ok, "{}", anonymous.content);
+        assert!(anonymous.content.contains("needs a session"), "{}", anonymous.content);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_running_worker_settles_its_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let handle = runtime_with_workers(dir.path(), &[("wrk-live", "ses-live")]).await;
+
+        let cancelled = WorkerCancel
+            .run(&json!({"worker": "wrk-live"}), &ctx(&handle, None))
+            .unwrap();
+        assert!(cancelled.ok, "{}", cancelled.content);
+        assert_eq!(
+            handle
+                .inner
+                .workers
+                .by_id(&WorkerId::new("wrk-live"))
+                .unwrap()
+                .status,
+            WorkerStatus::Cancelled,
+            "a cancelled worker stops claiming it is running"
+        );
+
+        let again = WorkerCancel
+            .run(&json!({"worker": "wrk-live"}), &ctx(&handle, None))
+            .unwrap();
+        assert!(!again.ok, "{}", again.content);
+        assert!(
+            again.content.contains("not running")
+                && again.content.contains("only a running worker"),
+            "{}",
+            again.content
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_finished_worker_is_refused_with_its_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let handle = runtime_with_workers(dir.path(), &[("wrk-done", "ses-done")]).await;
+        handle
+            .inner
+            .workers
+            .complete(&SessionId::new("ses-done"), "artifact-1".into());
+
+        let refused = WorkerCancel
+            .run(&json!({"worker": "wrk-done"}), &ctx(&handle, None))
+            .unwrap();
+        assert!(!refused.ok, "{}", refused.content);
+        assert!(refused.content.contains("`wrk-done` is done"), "{}", refused.content);
+        assert_eq!(
+            handle
+                .inner
+                .workers
+                .by_id(&WorkerId::new("wrk-done"))
+                .unwrap()
+                .status,
+            WorkerStatus::Done,
+            "a completed result is never rewritten as cancelled"
         );
     }
 
@@ -485,12 +674,24 @@ mod tests {
             .map(|value| value.as_str().unwrap())
             .collect();
         assert_eq!(required, vec!["to", "text"]);
-        for property in ["from", "to", "text"] {
+        for property in ["to", "text"] {
             assert_eq!(
                 spec.schema["properties"][property]["type"], "string",
                 "`{property}` is a string"
             );
         }
+        assert!(
+            spec.schema["properties"].get("from").is_none(),
+            "`from` is not offered: the author is the calling session"
+        );
+
+        let cancel = registry
+            .get("worker.cancel")
+            .expect("worker.cancel is registered");
+        let spec = cancel.spec();
+        assert_eq!(spec.name, "worker.cancel");
+        assert_eq!(spec.schema["required"][0], "worker");
+        assert_eq!(spec.schema["additionalProperties"], false);
 
         let drain = registry
             .get("worker.notes")

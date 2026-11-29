@@ -1,10 +1,12 @@
 # Vikram UI design language — the companion core
 
-Status: 2026-11-25. Canonical. Any UI that belongs to Vikram (the desktop companion overlay,
-future panels, TUI accents, web surfaces) uses this language. Reference implementation:
-`crates/vikram-companion` (renderer) and `crates/vikram-companion-overlay` (live overlay). What those
-crates actually implement — and what in this document is still only specified — is listed in
-[`companion.md`](companion.md).
+**Partial** — the palette, grid, dither, bloom, mood and sphere/reticle rules are implemented and tested in `crates/vikram-companion`; the ink layer, reduced-motion handling, keyboard summon and bubble/card placement precedence are specified here and do not exist in code.
+> Verified against `101895d` on 2026-11-27.
+
+Any UI that belongs to Vikram (the desktop companion overlay, future panels, TUI accents, web
+surfaces) uses this language. Reference implementation: `crates/vikram-companion` (renderer) and
+`crates/vikram-companion-overlay` (live overlay). What those crates actually implement — and what in
+this document is still only specified — is listed in [`companion.md`](companion.md).
 
 ## 1. Why this language
 
@@ -20,7 +22,7 @@ expressed in a palette of five teal inks and a grid of dots:
 | Principle | Where it comes from | How this language expresses it |
 |---|---|---|
 | Motion must be purposeful, optional, interruptible, and never make the user wait | Apple HIG — Motion | Springs, no blocking animations, reduced-motion freezes decoration but keeps state colour |
-| Springs parameterise motion better than curves; damping = 1 means no bounce | Material 3 Motion, WWDC23 "Animate with springs" | Every positional move is a critically damped spring (ω = 90), not an eased tween |
+| Springs parameterise motion better than curves; damping = 1 means no bounce | Material 3 Motion, WWDC23 "Animate with springs" | Every positional move is a critically damped spring (ω = 9), not an eased tween |
 | React instantly, always interruptible, move naturally, behave predictably | BBC GEL motion principles | Cursor tracking at ~125 Hz; every state is recomputed per frame from `t`, so interruption is free |
 | Bounce belongs to position and scale, never to opacity or colour | Kinomo, motion principles for AI agents | No fades anywhere; brightness changes are instant palette steps |
 | Motion intensity should be coupled to cognitive state — "alive, not an app" | VAF AgentAvatar spec | Thinking spins ×5 with a scanning arc; speaking ripples with real audio level; sleeping nearly stops |
@@ -95,13 +97,13 @@ bottom-right corner of the focused output and does not track.
 
 **States** (all rates in rad/s unless noted):
 
-| State | What moves |
-|---|---|
-| Idle | spin 0.32; breath ±1.5 % at 1.4; heartbeat 0.12 + 0.05·sin(1.4t) |
-| Listening | level = heard envelope; ripple like speaking but driven by the mic |
-| Thinking | spin ×5 (1.6); 10-cell scanning arc orbiting at 3.2·t, two cells outside the surface; heart capped at 0.25 |
-| Speaking | level = clamp(0.3 + 0.9·v) from real audio RMS; ripple frequency 9; radius bulge 1 + wavy·0.16·band; brightness + max(0, band)·wavy·1.4 |
-| Sleepy | spin 0.1; breath ±3 %; heart shrinks to 10 % |
+| State | What moves | In code? |
+|---|---|---|
+| Idle | spin 0.32; breath ±1.5 % at 1.4; heartbeat 0.12 + 0.05·sin(1.4t) | yes |
+| Listening | level = heard envelope; ripple like speaking but driven by the mic | renderer only — nothing feeds it |
+| Thinking | spin ×5 (1.6); 10-cell scanning arc orbiting at 3.2·t, two cells outside the surface; heart capped at 0.25 | yes |
+| Speaking | level = clamp(0.3 + 0.9·v) from real audio RMS; ripple frequency 9; radius bulge 1 + wavy·0.16·band; brightness + max(0, band)·wavy·1.4 | renderer only — nothing feeds it |
+| Sleepy | spin 0.1; breath ±3 %; heart shrinks to 10 % | yes |
 
 **Moods** modify the above — happy sparkle, upset tremor, dizzy wobble on the pitch axis, hype
 spin 3 with wavy 0.7 and heart ×1.25, sad/tired heart ×0.75, shout tremor, blink closes the heart
@@ -111,9 +113,8 @@ to a bright line. A mood never changes the palette and never adds a third animat
 
 - Interruptible always: a new state is applied on the next frame, no transition queue.
 - Never block: no animation gates input, a tool call, or speech.
-- Reduced motion: freeze spin, ripple and breath; keep state colour and the heart. Motion is
-  decoration; the state must remain readable without it. *(Specified; the renderer does not read
-  an OS reduced-motion setting today — motion is always on.)*
+- Reduced motion: freeze spin, ripple and breath; keep state colour and the heart. *(Specified; the
+  renderer does not read an OS reduced-motion setting today — motion is always on.)*
 - Bounce only on position and scale (damping 1 by default; a soft overshoot is allowed for drops
   and flings, never for opacity or colour).
 - Micro-feedback lands in 50–150 ms; entrances (materialise / CRT / drop) may take longer but
@@ -133,17 +134,19 @@ while thinking. The hotspot sits at `(cx − 4, cy − 7)` cells — the arrow t
 
 **Bubble** — dotted border, 5×7 font, a three-dot tail pointing at the sphere, an equalizer driven
 by the same level as the sphere, and letter-by-letter streaming (38 chars/s speech, 75 thought;
-punctuation pauses). It never covers the sphere.
+punctuation pauses). It never covers the sphere. Implemented in `crates/vikram-companion/src/bubble.rs`
+and composited by the overlay's `panel.rs`.
 
 **Card** — dotted pixel-rounded border with corner brackets, Bayer-dithered fill, a title bar with
 two glyph squares, the title and a close glyph. Bodies: bullets, stats, timeline, text. Optional
 footer pill ("Clear all · 3"). The close and footer rects are returned with the frame so the host
-can hit-test them; drawn UI stays declarative and testable.
+can hit-test them; drawn UI stays declarative and testable. Implemented in `card.rs`, composited by
+`panel.rs`; no host consumes the hit rects yet.
 
 **Ink and pen** *(specified, not implemented)* — drawn marks use the same palette; pen strokes are
 2.8 px with a dark edge and a level-2 glow, closed loops pulse, open lines fade. Screen marks fade;
 cards persist until closed or the window moves. No ink module exists in `crates/vikram-companion`
-today; `bubble.rs` and `card.rs` are the only panel primitives, and the overlay draws neither.
+today.
 
 **Placement** *(the overlay's stack only; the general rules below are still specified)* — one
 panel holds the sphere in its bottom-right corner, the bubble directly above it with its tail at
@@ -154,18 +157,23 @@ the overlay takes no keyboard input.
 
 ## 7. Presence and modes
 
-- `--mode cursor | docked` on `vikram-companion-overlay` (there is no `ui.mode` config key yet).
-  Cursor follows the pointer on Hyprland, through its IPC socket; docked pins a corner and needs no
-  tracking, so it works on any wlroots compositor. There is no macOS, Windows or X11 overlay
-  client in the tree — the overlay is a Wayland layer-shell surface.
+- `--mode cursor | docked` on `vikram-companion-overlay` (there is no `ui.mode` config key; the
+  config key is `companion`, holding `off`/`docked`/`cursor`). Cursor follows the pointer on
+  Hyprland, through its IPC socket; docked pins a corner and needs no tracking, so it works on any
+  wlroots compositor. There is no macOS, Windows or X11 overlay client in the tree — the overlay is
+  a Wayland layer-shell surface.
 - On Wayland without cursor access, the overlay docks and says so in one honest line — it never
   pretends to follow.
-- Auto-presence *(specified, not implemented)*: hide after 1.5 s idle, return on summon (4.5 s
-  grace when the user is mid-thought). The overlay today draws until the process exits.
-- Click-through is the default and, today, the only behaviour: the input region is an empty
-  `wl_region`, so every click falls through. The panel records the bubble's body and the card's
-  close cross as hit rects, but nothing consumes them; a host that makes them live must set a
-  non-empty region for those rects and nothing more.
+- Auto-presence *(implemented behind `--auto-hide`, opt-in and standalone-binary only)*: hide after
+  1.5 s idle, return on summon. The overlay's `presence.rs` runs a 200 ms fade, keeps the surface
+  mapped and blank, and wakes on the next event. The 4.5 s "user is mid-thought" grace is **not**
+  implemented. `vikram companion` hard-codes `auto_hide: false`, so the default is a sphere that
+  draws until the process exits.
+- Click-through is the default *except* the sphere's grab disc: the input region is that disc
+  (radius + 6 px, top 12 px clipped), so a drag can start and every other click falls through
+  (`drag.rs`, `surface.rs:518`). The panel records the bubble's body and the card's close cross as
+  hit rects, but nothing consumes them; a host that makes them live must widen the region to those
+  rects and nothing more.
 
 ## 8. Voice and audio coupling
 
@@ -177,18 +185,20 @@ the overlay takes no keyboard input.
   audio.)*
 - Speech and drawing share a clock: drawing beats are released on the voice timeline, so ink
   appears as it is described. *(Specified; no drawing/ink layer exists yet.)*
-- `stt_enabled` / `tts_enabled` are the switches; when a side is off, the companion refuses with an
-  honest note and stays silent/silent-reading rather than faking either.
+- `stt_enabled` / `tts_enabled` are the switches in `voice.json` (`crates/vikram-voice/src/lib.rs`;
+  `/settings` rows `stt` and `tts`); when a side is off, the companion refuses with an honest note
+  and stays silent/silent-reading rather than faking either.
 
 ## 9. Accessibility
 
 - Reduced motion: decoration off, state colour on. *(Specified; not implemented — see §5.)*
-- Every interactive element has a hit rect; nothing requires precise pointer aim. *(Specified;
-  today there are no interactive elements — the overlay is fully click-through.)*
+- Every interactive element has a hit rect; nothing requires precise pointer aim. *(Specified; the
+  only interactive element today is the sphere's drag disc.)*
 - Text at levels 3–4 on level 0/1 fill; minimum 5×7 glyphs at 1× cell scale (never sub-pixel).
 - Keyboard summon, Esc unwind, and a mute that is reachable without the pointer. *(Specified; the
   overlay takes no keyboard input and has no summon/mute control.)*
 - No timing traps: a bubble can be dismissed at any time, a card never auto-closes while hovered.
+  *(Specified; neither is interactive yet.)*
 
 ## 10. Honesty
 
@@ -213,7 +223,7 @@ the overlay takes no keyboard input.
 | Cards, bodies, hit rects | `card.rs` |
 | Panel stack: sphere + bubble + one card, bounds, hit rects | `crates/vikram-companion-overlay/src/panel.rs` |
 | Streamed text clock, plan → card | `crates/vikram-companion-overlay/src/stream.rs` |
-| Overlay window, click-through, cursor pump | `crates/vikram-companion-overlay/` |
+| Overlay window, input region, cursor pump | `crates/vikram-companion-overlay/` |
 | Live event stream (`WireEvent`) | `crates/vikram-link/src/wire.rs` |
 
 ## 12. Do / Don't
@@ -273,4 +283,5 @@ a published standard.
    dot field *is* the form. The rule that survives is: never dither a *translation* — a moving
    card must not shimmer. Any moving object gets flat levels, not dither.
 3. **Reduced-motion default.** Should the companion ship still by default, or animate until the OS
-   says otherwise? Current behaviour follows the OS setting; revisit if users report distraction.
+   says otherwise? There is no OS check today and no still mode: the renderer always animates.
+   Choose one before claiming accessibility.

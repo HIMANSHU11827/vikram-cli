@@ -1,11 +1,39 @@
 # VIKRAM LINK
 
+**Implemented** — the server, the token store, the tiers, the audit log and every documented route exist and are exercised over real sockets; there is no shipped client, so a device UI is the only missing half.
+> Verified against `101895d` on 2026-11-27.
+
 One runtime — the machine that holds the sessions, the tools and the model key — serving many
 linked devices. Each device gets its own token, its own tier and its own audit trail. The server is
 `crates/vikram-link`; the CLI half is `vikram link`.
 
 Nothing about a link token is ambient: a device can only do what its tier allows, every action is
 recorded, and a token that is not presented is a 401.
+
+## What works end to end
+
+Verified in `crates/vikram-link/src/server.rs` (route table at `server.rs:317`) and
+`crates/vikram-link/tests/server.rs` (14 tests over real sockets):
+
+- Tail: `/health` open; `/sessions`, `/sessions/{id}/submit`, `/events` (WebSocket), `/link/tokens`
+  GET/POST, `/link/tokens/{name}` DELETE, `/link/audit`, `/link/approvals` GET/POST — eight routes,
+  one gate (`guarded`), one audit line per action.
+- Tiers `admin`, `main`, `bots`, `bot:<name>`, `team`, `team:<name>`, `read`, with the four old
+  spellings (`full`, `vikram`, `hive`, `observe`) still accepted on input and never written back
+  (`tier.rs:96-100`).
+- Tokens are salted SHA-256 in `$VIKRAM_HOME/link/tokens.json` (mode 0600, atomic whole-file write,
+  summaries carry no hash); temp vs permanent lifetimes; `link.max_temp` ceiling.
+- Audit in `$VIKRAM_HOME/link/audit.jsonl`, append-only, mode 0600, one JSON object per line.
+- Default bind `127.0.0.1:7717`; `--bind`, optional TLS, and `VIKRAM_LINK_TOKEN` as the bootstrap
+  owner token for a non-loopback bind.
+
+## What is partial
+
+- **The client.** There is no shipped device UI. The server is the whole feature today.
+- **The `/events` tier filter** applies to session-bearing events; anything the runtime emits
+  without a session is not filtered by ownership.
+- **No remote configuration write**, by design: `admin` may mint tokens, not change the model or the
+  posture.
 
 ## Why this is its own crate
 

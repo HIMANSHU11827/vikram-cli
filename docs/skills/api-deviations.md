@@ -1,33 +1,32 @@
 # `vikram-skills` — deviations from the API contract
 
-Append-only log. Each entry names what the code does differently from
-`docs/skills/skills-api-contract.md` and why. Entries are never edited to look right;
-a wrong entry gets a correction below it.
+> Verified against `101895d` on 2026-11-27.
 
-Verified against the implementation with `cargo test -p vikram-skills` (190 passed) and
-`cargo clippy -p vikram-skills --all-targets -- -D warnings` (clean).
+Append-only log. Each entry names what the code does differently from
+`docs/skills/skills-api-contract.md` and why. A wrong entry gets a correction below it
+rather than being edited to look right.
+
+Verification run for this pass: `cargo test -p vikram-skills` → 236 passed, 0 failed;
+`cargo clippy -p vikram-skills --all-targets -- -D warnings` → clean.
 
 ---
 
-## D1 — `DiscoveryOptions` gains two fields
+## D1 — `DiscoveryOptions` gains fields beyond the contract
 
 ```rust
-pub state_dir: Option<PathBuf>,     // default None -> paths::state_dir()
-pub trust: Option<TrustPolicy>,     // default None -> TrustPolicy::load()
+pub state_dir: Option<PathBuf>,
+pub trust: Option<TrustPolicy>,
+pub home: Option<PathBuf>,
+pub persona: Option<PersonaSource>,
 ```
 
-**Why.** `discover()` reads disabled names from `<state_dir>/disabled.json` and the trust
-policy from `<state_dir>/trust.json`. With no override, every test that asserts disabled
-filtering or a trust downgrade would write to (and read from) the real `~/.vikram`, which
-breaks the isolation rule for the test suite and makes results depend on the developer's
-machine.
+**Why.** Discovery reads `disabled.json` and the trust policy from a state directory, and
+needs to scan a persona root first. Without overrides every test would read the real
+`~/.vikram`.
 
-**Effect.** `None` reproduces the contract behaviour byte for byte, so existing callers are
-unaffected — but a caller building the struct with a literal must now write
-`..Default::default()`. Convenience builders `DiscoveryOptions::roots_only()`,
-`with_root()`, `with_state_dir()`, `with_trust()` exist for the same reason.
-
----
+**Effect.** `None` reproduces the default behaviour. Builders: `roots_only()`,
+`with_root()`, `with_state_dir()`, `with_trust()`, `with_workspace()`, `with_home()`,
+`with_persona()`.
 
 ## D2 — `Catalog` carries two private fields
 
@@ -36,185 +35,162 @@ pub(crate) policies: BTreeMap<SkillId, ActivationPolicy>,
 pub(crate) disabled_names: BTreeSet<SkillId>,
 ```
 
-**Why.** `SkillSummary` is fixed by the contract and cannot carry the activation policy, but
-`Selector::select` must exclude `ActivationPolicy::Manual` skills automatically and must
-know which names are disabled. Both are discovery facts, so they live on the catalog.
+**Why.** `SkillSummary` is fixed by the contract and cannot carry the activation policy,
+but `Selector` must exclude `Manual` skills and know disabled names.
 
-**Effect.** No public surface change (`Catalog` still derives `Default`, `Clone`, `Debug`; the
-contract's four fields are public and unchanged). A caller cannot build the catalog by struct
-literal — it could not meaningfully before either, since `entries` is produced by discovery.
+**Effect.** No public surface change; a caller cannot build a `Catalog` by literal.
 
----
+## D3 — `History` owns its state directory, and `record` merges on disk
 
-## D3 — `History` owns its state directory, and `record` merges into the log on disk
+- `History::load(name)` uses `paths::state_dir()`.
+- `History::load_in(dir, name)` keeps `dir`, so `record`, `snapshot` and `rollback` write
+  there.
+- `record(&self, manifest)` re-reads the log, appends, caps at 20, writes back. It does not
+  append to `self.entries`.
 
-```rust
-pub struct History {
-    pub name: SkillId,
-    entries: Vec<Manifest>,
-    state_dir: PathBuf,   // private
-}
-```
+**Why.** Keeps `Manager::at(tmp)` self-contained, and stops two writers overwriting each
+other's entries with a stale vector.
 
-- `History::load(name)` keeps using the real `<state_dir>` (`paths::state_dir()`).
-- `History::load_in(state_dir, name)` reads from an explicit directory, and the returned value
-  keeps it, so `record`, `snapshot` and `rollback` write there.
-- `record(&self, manifest)` re-reads the log from disk, appends, caps at the newest 20, then
-  writes it back. It does **not** append to `self.entries`.
-
-**Why.** `History::load` hardcoding `paths::state_dir()` would make `Manager::at(tmp)` record
-into the real home directory — the exact isolation failure D1 exists to prevent. Merging on
-disk instead of appending in memory means two writers (an install and a rollback) cannot
-overwrite each other's entries with a stale vector.
-
-**Effect on callers.** The receiver of `record` is now logically behind the disk: `latest()`
-on that instance does not include the manifest just recorded. Callers must reload
-(`History::load` / `load_in`) to observe their own write. This is stated on the method.
-
----
+**Effect.** `latest()` on the receiver does not see the manifest just recorded; reload to
+observe your own write.
 
 ## D4 — `export` produces a directory archive, not a zip
 
-**Why.** Non-negotiable 2 forbids new dependencies and a zip writer is one. A directory is
-also inspectable and diffable.
+**Why.** No archive dependency is allowed. A directory is inspectable and diffable.
 
-**Shape.**
+**Shape.** `dest` is the skill directory itself, unless it already exists as a directory, in
+which case it is `dest/<name>`. Files are copied with `default_excludes`, then `EXPORT.json`
+is written: `{ name, version, content_hash, exported_ms, source }`. `import` skips
+`EXPORT.json` and re-derives everything from `SKILL.md`. An existing target is
+`AlreadyExists`; the write is staged and renamed.
 
-- `dest` is the skill directory itself, unless `dest` already exists as a directory, in which
-  case the export lands at `dest/<name>`.
-- The skill's files are copied with `default_excludes` applied, then `EXPORT.json` is written
-  next to them: `{ name, version, content_hash, exported_ms, source }`.
-- `content_hash` is `history::hash_dir` — the same FNV-1a value `install` and
-  `detect_local_changes` use, so an export can be compared against a live directory.
-- `import` accepts any directory, skips `EXPORT.json`, re-parses `SKILL.md` and re-derives the
-  provenance hash from the copied bytes. The marker is metadata for humans, never trusted
-  input.
-- An existing target is refused with `AlreadyExists`; the write itself is staged and renamed
-  like every other mutation.
-
----
-
-## D5 — Additive helper surface (no contract signature changed)
-
-These exist in addition to the contract. Every one is a superset: the contract's own
-signatures still compile against this crate.
+## D5 — Additive helper surface
 
 | Item | Purpose |
-| --- | --- |
-| `SkillId::new(&str)` | validate-and-construct without going through metadata |
-| `Catalog::{len, is_empty, diagnostics_at}` | size and level-filtered diagnostics |
-| `Diagnostic::new`, `DiagnosticLevel::label` | construct/render a diagnostic |
-| `TrustPolicy::{load_in, save_in, permission_requests}` | `state_dir`-scoped IO; plural permission mapping |
-| `BundleIndex::{load_in, resolve_in}` | read bundles from an explicit dir and resolve against a supplied catalog (`MissingDependency`, `Disabled`) |
-| `History::{load_in, entries, snapshot, previous}` | explicit state dir, full manifest list, the manifest `rollback` would restore |
-| `Loader::{report, catalog_listing}` | `BudgetReport` for a loaded skill; whole-line catalog rendering with `… (catalog truncated at N bytes)` |
-| `Activation::{new, for_agent, in_scope, with_resources}`, `ActivationSet::{get, len, is_empty, clear}`, `SelectionInput::new`, `ActivationSource::label` | builder/inspection surface |
-| `DiscoveryOptions::{roots_only, with_root, with_state_dir, with_trust}` | see D1 |
-| `Manager` crate-private `state_dir()` / `disabled_path()` | see D9 |
+| - | - |
+| `SkillId::new(&str)` | validate-and-construct |
+| `Catalog::{len, is_empty, diagnostics_at, activation_policy}` | size, filtered diagnostics, policy lookup (`activation_policy` is `pub(crate)`) |
+| `DiagnosticLevel::label` | render a level; `Diagnostic::new` is `pub(crate)` |
+| `TrustPolicy::{load_in, save_in, permission_requests}` | scoped IO, plural conversion |
+| `BundleIndex::{load_in, resolve_in}` | explicit dir and catalog |
+| `History::{load_in, entries, snapshot, previous}` | explicit state dir, full list |
+| `Loader::{report, catalog_listing}` | budget report, catalogue rendering |
+| `Activation::{new, for_agent, in_scope, with_resources}`, `ActivationSet::{get, len, is_empty, clear}`, `SelectionInput::new`, `ActivationSource::label` | builders |
+| `Manager::{create_from, set_metadata, validate}` | mutation helpers |
+| `lint`, `lint_parts`, `SkillLint`, `LintIssue` | budget lint; used by `Manager::validate` and `vikram-runtime::learning` |
 
-`frontmatter::parse_at`, `render_document` and `parse_document` are `pub(crate)`, so they are
-not part of the public surface.
+`frontmatter::parse_at`, `render_document` and `parse_document` are `pub(crate)`.
 
----
+## D6 — Selector scoring: exact name is exclusive; `project` and `agent_role` score
 
-## D6 — Selector scoring: exact-name match is exclusive; `project` and `agent_role` score
-
-**Exact name is 10 total, not 10 + 3 per token.** The contract lists exact name = 10 and name
-token overlap = 3 per token. Read literally, a one-token name like `deploy` scores 13 for a
-task containing the word "deploy" and outranks a skill whose two-token name matched exactly.
-The implementation awards 10 and skips name-token scoring when the name matched exactly.
-
-**`SelectionInput::project` and `agent_role` contribute +2 each.** The contract defines the
-fields but its scoring table never says what they are worth. A skill whose `dir` is inside
-`project`, and a skill tagged with `agent_role`, each score +2, and the reason string names the
-signal (`project`, `role:<name>`). Without this the two fields would be inert.
-
-Everything else follows the contract exactly: description token 1, tag/category 2, pinned
-+100 (pinned also bypasses `Manual` exclusion), `Manual` excluded from automatic selection,
-`TrustLevel::Untrusted` excluded, invalid and disabled names skipped.
-
----
+Exact name is 10 total, not 10 + 3 per token. `project` and `agent_role` contribute +2 each
+and name themselves in `reason`. Everything else follows the contract: description token 1,
+tag/category 2, pinned +100, `Manual` excluded unless pinned, `Untrusted` excluded, invalid
+and disabled skipped.
 
 ## D7 — Git install pins a ref with `--branch`, not an arbitrary SHA
 
-```
+```text
 git clone --depth 1 --branch <rev> <url> <staging>
 ```
 
-with `GIT_TERMINAL_PROMPT=0` in the environment.
+with `GIT_TERMINAL_PROMPT=0`. `--branch` accepts branches and tags, so a raw commit SHA
+fails with git's own message as `SkillError::Install`. Network is refused before any command
+runs unless `Installer::allow_network` is true.
 
-**Why.** `--depth 1` plus an explicit rev is the only combination that both avoids fetching
-full history and pins the checkout to a known commit. `git clone --branch` accepts branches
-and tags only, so a raw commit SHA fails with git's own message, surfaced as
-`SkillError::Install { reason }`. Cloning fully and then checking out a SHA would work but
-turns a bounded install into an unbounded network fetch, which the contract's staging rules
-do not sanction. `GIT_TERMINAL_PROMPT=0` makes a private URL fail immediately instead of
-hanging on a credential prompt with no terminal attached.
+## D8 — `Manager::enable`/`disable` do not require the skill to exist
 
-Network is still refused before any command runs unless `Installer::allow_network` is true.
+`disabled.json` is a preference list, not a mirror of the catalog. Disabling an absent name
+succeeds at the `Manager` level.
 
----
-
-## D8 — `enable`/`disable` do not require the skill to exist
-
-`disabled.json` is a preference list, not a mirror of the catalog. Disabling a name that is
-currently absent succeeds and prevents it from being discovered later; enabling an absent
-name is a no-op at discovery time. `delete` and `edit` do require a source
-(`NotFound { sources: 1 }`), because they operate on files.
-
----
+**Correction (2026-11-27).** The **CLI** does require existence: `vikram skills enable|disable`
+calls `find(&catalog, name)?` before touching `disabled.json`, precisely so a typo cannot
+write a junk entry that disables a future skill. `delete` and `edit` also require a source
+(`NotFound { sources: 1 }`). So: the library method is permissive, the command is strict.
 
 ## D9 — `Manager` state lives at `<root>/.vikram`
 
-`Manager::state_dir()` is `self.root.join(".vikram")`, not `paths::state_dir()`. Trash,
-`disabled.json`, history snapshots and provenance therefore travel with the root being
-managed, so `Manager::at(tmp)` is fully self-contained.
-
-For the real default, `Manager::new()` uses root = `user_skills_dir()` = `<home>/skills`, and
-`paths::state_dir()` is `<home>/skills/.vikram` — identical path, so production behaviour is
-unchanged.
-
----
+`Manager::state_dir()` is `self.root.join(".vikram")`, not `paths::state_dir()`. For the
+default root they are the same path (`$VIKRAM_HOME/skills/.vikram`), and `Manager::at(tmp)` is
+self-contained.
 
 ## D10 — Builtin skills have a virtual directory
 
-Builtins are compiled in with `include_str!` and exposed under the prefix `<builtin>/<name>`;
-nothing is materialised on disk.
+Compiled in with `include_str!`, exposed under `<builtin>/<name>`. `SkillSummary::dir` for a
+builtin does not exist on disk. Load builtin content through `Loader::load`, never
+`fs::read(dir)`.
 
-`SkillSummary::dir` for a builtin is therefore a path that does not exist. Callers must load
-builtin instructions through `Loader::load` (which resolves them via `builtin::find`) and must
-never `fs::read` a builtin `dir`. This follows the contract's "embedded via `include_str!` not
-fs" rule; it is recorded here because the non-existent path is the surprising consequence.
-
----
+**Consequence not stated at the time.** `SkillRegistry::for_workspace` starts from
+`DiscoveryOptions::roots_only()`, which sets `include_builtin: false`. The runtime therefore
+never sees builtins: they are absent from the prompt catalogue, and `skill.load skill-author`
+returns `skill not found`. Only the CLI (which uses `DiscoveryOptions::default()`) lists
+them.
 
 ## D11 — Stage B budget accounting counts `bytes + rel.len()`
 
-`Loader` charges each listed resource `bytes + rel.len()` (`listing_cost`), because a listing
-line is the relative path *and* the resource's size — charging the size alone lets a catalog of
-many tiny files overshoot `total_skill_bytes`.
-
----
+`listing_cost` charges each listed resource its size plus the length of its relative path,
+because the listing line contains both. Charging size alone lets many tiny files overshoot
+`total_skill_bytes`.
 
 ## D12 — `SkillError` derives more than the contract shows
 
-`#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]`. `Clone` and the equality traits are
-additive and let callers assert on errors in tests without string matching; `Debug` plus the
-`Display` from `thiserror` are unchanged from the contract.
+`#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]`. `Clone` and equality are
+additive; `Display` comes from `thiserror`.
+
+## D13 — (superseded) the trust file is `trust-policy.json`
+
+D13 previously claimed the implementation reads and writes `<state_dir>/trust-policy.json`.
+
+**Correction (2026-11-27).** That is wrong. `trust.rs` defines
+`const TRUST_FILE: &str = "trust.json"`, and both `load_in` and `save_in` join that. The full
+path is `$VIKRAM_HOME/skills/.vikram/trust.json`. D13 introduced the error it claimed to fix;
+D1's original `trust.json` was correct. Every doc that says `trust-policy.json` has been
+corrected.
 
 ---
 
-## Enforcement note (not a deviation)
+## D14 — `requires` is not a dependency resolver
 
-`lib.rs` sets `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used,
-clippy::panic, clippy::todo, clippy::unimplemented))]`, and `Cargo.toml` sets
-`unsafe_code = "forbid"`. Non-negotiable 1 is therefore enforced by the compiler rather than by
-review.
+`VikramExtension::requires` stores `name` / `name@>=1.2` strings and `required_names()`
+strips the version. **Nothing resolves them.** The only producer of
+`SkillError::MissingDependency` is `BundleIndex::resolve_in`. `CircularDependency` is never
+constructed. A skill that requires another skill loads fine when that skill is absent.
 
----
+**Why not fixed.** Dependency resolution needs a global ordering across catalogs and a
+policy decision about transitive activation. Neither exists, and pretending the field is
+enforced is worse than documenting it as advisory.
 
-## D13 — correction to D1: the trust file is `trust-policy.json`
+## D15 — `Selector` and `ActivationSet` are unwired
 
-D1 names the trust policy file `<state_dir>/trust.json`. The implementation reads and writes
-`<state_dir>/trust-policy.json` (`paths::state_dir()` is `<home>/skills/.vikram`, so the full path
-is `$VIKRAM_HOME/skills/.vikram/trust-policy.json`). The reasoning in D1 is otherwise unchanged.
+Both are public, tested and re-exported; nothing outside `activation.rs` constructs them.
+The turn loop injects `catalog_listing()` and stops. Consequences:
+
+- no per-turn selection, so the scoring table has no runtime effect;
+- `ActivationPolicy::Manual` does not block `skill.load`;
+- `enabled: false` does not remove a skill from the catalogue listing, because
+  `SkillRegistry::list()` ignores it;
+- `TrustLevel::Untrusted` is likewise not filtered from the listing.
+
+**Why recorded.** The docs described an activation system that does not run. Either wire it
+or describe the catalogue-plus-explicit-load model; the docs now do the latter.
+
+## D16 — `provenance.json` is a path helper with no writer
+
+`paths::provenance_path()` returns `<state_dir>/provenance.json`. No code writes or reads it.
+Install provenance lives in `history/<name>/history.json` (`source`, `rev`, `content_hash`).
+`Manager::import` writes no provenance at all.
+
+## D17 — Compat does not select a parser
+
+The contract's R3 said compat never changes trust; the code says the opposite, in one
+direction: a non-native compat can only lower a level (`UserTrusted` → `Community`). The
+contract's R5 (`<home>/skills/imported` root) was never implemented. The contract's R8
+(warnings for non-scalar `metadata` values, unknown `vikram:` keys, tag union) was never
+implemented either: those cases are silent.
+
+## D18 — Install replaces; it does not refuse to overwrite
+
+The contract says "existing skills are never overwritten without `AlreadyExists`".
+`Installer::place` moves an existing target to `<state>/trash/replaced-*` and installs over
+it, reporting `replaced: true`. `Manager::create`, `import`, `duplicate` and `export` do
+refuse. The docs now distinguish the two paths.

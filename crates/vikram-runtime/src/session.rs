@@ -16,6 +16,17 @@ use crate::context_engine::{ContextAnchor, TokenEstimator};
 
 use crate::types::{ActivityEvent, SessionSnapshot, TurnState};
 
+/// How long a gated prompt — an approval request or an `ask_user` question — may sit unanswered
+/// before the turn gives up on it. A prompt with no human at it used to hold the session's single
+/// turn slot forever, so everything submitted afterwards queued behind a person who had walked away.
+///
+/// Five minutes is long enough to read the screen and answer, and short enough that an abandoned
+/// session ends its turn instead of wedging. `0` waits forever, which is what an interface that
+/// owns the prompt itself (and has its own way to abandon it) can ask for. A config field for this
+/// belongs beside `stream_silence_secs` in `Config`; until one exists this is what every session
+/// starts with.
+pub const DEFAULT_PROMPT_TIMEOUT_MS: u64 = 300_000;
+
 /// The per-session half of the context engine: the estimator that this conversation's provider has
 /// trained, and how many times the transcript has been folded.
 ///
@@ -83,6 +94,8 @@ pub struct SessionRuntime {
     pub capability_scope: Mutex<Option<vikram_policy::CapabilityScope>>,
     /// Turns a worker session may run before it is marked partial. `0` means no worker budget.
     pub worker_max_turns: AtomicU64,
+    /// Tokens a worker session may spend before it is marked partial. `0` means no ceiling.
+    pub worker_token_budget: AtomicU64,
     /// The reasoning effort the orchestrator routed this session to, when it chose one.
     pub effort: Mutex<Option<String>>,
     /// Who named this session: `generic`, `auto` or `manual`. A `manual` title is never overwritten
@@ -96,6 +109,13 @@ pub struct SessionRuntime {
     /// The one turn slot this session may run at a time, claimed atomically at spawn so two
     /// submits that both pass `is_busy` cannot start concurrent turns. Released in `finish`.
     turn_claimed: AtomicBool,
+    /// Set when a gated prompt expired unanswered during this session's turn. The turn loop reads
+    /// it at the next safe point and ends the turn with `TurnOutcome::PromptTimeout` instead of
+    /// handing the model a refused call and letting it try again against a prompt nobody is reading.
+    prompt_timeout: AtomicBool,
+    /// How long a gated prompt may wait before it counts as expired. See
+    /// [`DEFAULT_PROMPT_TIMEOUT_MS`].
+    prompt_timeout_ms: AtomicU64,
 }
 
 impl SessionRuntime {
@@ -130,11 +150,14 @@ impl SessionRuntime {
             depth: AtomicU32::new(0),
             capability_scope: Mutex::new(None),
             worker_max_turns: AtomicU64::new(0),
+            worker_token_budget: AtomicU64::new(0),
             effort: Mutex::new(None),
             title_source: Mutex::new(row.title_source),
             title_status: Mutex::new(row.title_status),
             titling_started: AtomicBool::new(false),
             turn_claimed: AtomicBool::new(false),
+            prompt_timeout: AtomicBool::new(false),
+            prompt_timeout_ms: AtomicU64::new(DEFAULT_PROMPT_TIMEOUT_MS),
         }
     }
 
@@ -215,6 +238,26 @@ impl SessionRuntime {
         self.turn_claimed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Record that a gated prompt expired with nobody answering it.
+    pub fn note_prompt_timeout(&self) {
+        self.prompt_timeout.store(true, Ordering::SeqCst);
+    }
+
+    /// Take the expiration for the turn that has to settle for it. Reading clears it, so a stale
+    /// flag can never end a later turn.
+    pub fn take_prompt_timeout(&self) -> bool {
+        self.prompt_timeout.swap(false, Ordering::SeqCst)
+    }
+
+    /// How long this session's gated prompts may wait. `0` means forever.
+    pub fn prompt_timeout_ms(&self) -> u64 {
+        self.prompt_timeout_ms.load(Ordering::Relaxed)
+    }
+
+    pub fn set_prompt_timeout_ms(&self, ms: u64) {
+        self.prompt_timeout_ms.store(ms, Ordering::Relaxed);
+    }
+
     pub fn parent(&self) -> Option<SessionId> {
         self.parent
             .lock()
@@ -283,6 +326,14 @@ impl SessionRuntime {
 
     pub fn set_worker_max_turns(&self, max: u64) {
         self.worker_max_turns.store(max, Ordering::Relaxed);
+    }
+
+    pub fn worker_token_budget(&self) -> u64 {
+        self.worker_token_budget.load(Ordering::Relaxed)
+    }
+
+    pub fn set_worker_token_budget(&self, max: u64) {
+        self.worker_token_budget.store(max, Ordering::Relaxed);
     }
 
     pub fn effort(&self) -> Option<String> {

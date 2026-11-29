@@ -581,6 +581,35 @@ pub struct KanbanCardRow {
     pub updated_ms: u64,
     pub attempts: u32,
     pub last_error: Option<String>,
+    /// Comma-separated [`KanbanCardId`]s this card waits on; empty means none. A `todo` card
+    /// is promoted to `ready` only when every id here names a card whose status is `done` —
+    /// a missing or unfinished dependency keeps it blocked, and only `done` ever unblocks.
+    pub depends_on: String,
+}
+
+impl KanbanCardRow {
+    /// The dependency ids as a list: trimmed, empties dropped, order kept.
+    pub fn dependency_ids(&self) -> Vec<String> {
+        self.depends_on
+            .split(',')
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// Normalize a `depends_on` argument into the stored comma-separated form: entries are
+/// trimmed, empties and duplicates dropped, and a card can never depend on itself (that
+/// would block it forever — `done` is the only status that unblocks, and a card cannot be
+/// done before it runs).
+pub fn normalize_depends_on(raw: &str, self_id: &str) -> String {
+    let mut seen = std::collections::HashSet::new();
+    raw.split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && *id != self_id && seen.insert(*id))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// A spawned orchestrator worker, durable across restarts. `session`, `parent` and `status` are
@@ -4387,9 +4416,15 @@ impl Store {
     /// layers — so a retried create cannot duplicate a card the way an auto-id insert could.
     pub fn create_kanban_card(&self, row: &KanbanCardRow) -> Result<KanbanCardRow> {
         ensure_kanban_status(&row.status)?;
+        let row = {
+            let mut row = row.clone();
+            row.depends_on = normalize_depends_on(&row.depends_on, row.id.as_str());
+            row
+        };
+        let row = &row;
         self.lock().execute(
-            "INSERT INTO kanban_cards (id, title, description, status, assignee, session_id, priority, notes, created_ms, updated_ms, attempts, last_error)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT INTO kanban_cards (id, title, description, status, assignee, session_id, priority, notes, created_ms, updated_ms, attempts, last_error, depends_on)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 row.id.as_str(),
                 row.title,
@@ -4403,6 +4438,7 @@ impl Store {
                 row.updated_ms as i64,
                 row.attempts as i64,
                 row.last_error,
+                row.depends_on,
             ],
         )?;
         Ok(row.clone())
@@ -4664,6 +4700,88 @@ impl Store {
         Ok(requeued)
     }
 
+    /// Replace a card's `depends_on` list with the normalized form of `raw` (see
+    /// [`normalize_depends_on`]). Returns the updated row, or `None` when no card has that id.
+    /// Whether the edit is *allowed* — only while the card is `todo` or `ready` — is the
+    /// callers' rule, same as [`Self::update_kanban_card`]'s transitions.
+    pub fn set_kanban_card_dependencies(
+        &self,
+        id: &KanbanCardId,
+        raw: &str,
+        now_ms: u64,
+    ) -> Result<Option<KanbanCardRow>> {
+        let conn = self.lock();
+        let mut row = {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {KANBAN_COLS} FROM kanban_cards WHERE id = ?1"
+            ))?;
+            let mut rows = stmt.query(params![id.as_str()])?;
+            match rows.next()? {
+                Some(row) => parse_kanban_card_row(row)?,
+                None => return Ok(None),
+            }
+        };
+        row.depends_on = normalize_depends_on(raw, row.id.as_str());
+        row.updated_ms = now_ms;
+        conn.execute(
+            "UPDATE kanban_cards SET depends_on = ?2, updated_ms = ?3 WHERE id = ?1",
+            params![row.id.as_str(), row.depends_on, row.updated_ms as i64],
+        )?;
+        Ok(Some(row))
+    }
+
+    /// Whether `card` is still waiting on its dependencies: true when any id in `depends_on`
+    /// names a card that is missing or not `done`. Only `done` unblocks — `failed`,
+    /// `cancelled`-style terminal states and cards still in flight all keep the card blocked,
+    /// and a dependency that does not exist blocks it too rather than silently promoting.
+    /// A card with no dependencies is never blocked.
+    pub fn kanban_card_blocked(&self, card: &KanbanCardRow) -> Result<bool> {
+        for dep in card.dependency_ids() {
+            match self.get_kanban_card(&KanbanCardId::new(dep))? {
+                Some(row) if row.status == KANBAN_DONE => {}
+                _ => return Ok(true),
+            }
+        }
+        Ok(false)
+    }
+
+    /// Promote every `todo` card whose dependencies are all `done` to `ready`, in one pass.
+    /// This is the dependency half of the daemon's `kanban_sweep` and what `vikram kanban`
+    /// callers use to preview the same move. The UPDATE is a compare-and-set on
+    /// `status = 'todo'`, so a card claimed or edited between the read and the write keeps
+    /// its state. The pass is single-shot: a chain (`a` waits on `b`, `b` waits on `c`)
+    /// promotes one link per call, so a dependency cycle simply never promotes — each sweep
+    /// makes one bounded pass and returns, never looping on cards that cannot finish.
+    pub fn promote_ready_kanban_cards(&self, now_ms: u64) -> Result<Vec<KanbanCardRow>> {
+        let ids: Vec<String> = {
+            let conn = self.lock();
+            let mut stmt = conn.prepare("SELECT id FROM kanban_cards WHERE status = 'todo'")?;
+            stmt.query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut promoted = Vec::new();
+        for id in ids {
+            let id = KanbanCardId::new(id);
+            let Some(mut card) = self.get_kanban_card(&id)? else {
+                continue;
+            };
+            if card.status != KANBAN_TODO || self.kanban_card_blocked(&card)? {
+                continue;
+            }
+            card.status = KANBAN_READY.to_owned();
+            card.updated_ms = now_ms;
+            let changed = self.lock().execute(
+                "UPDATE kanban_cards SET status = 'ready', updated_ms = ?2
+                 WHERE id = ?1 AND status = 'todo'",
+                params![card.id.as_str(), card.updated_ms as i64],
+            )?;
+            if changed == 1 {
+                promoted.push(card);
+            }
+        }
+        Ok(promoted)
+    }
+
     /// Record which session is working a card. The daemon learns the session only after the
     /// turn ends — `run_agent` creates it — so this is a post-hoc write, not part of the claim.
     pub fn set_kanban_card_session(
@@ -4807,7 +4925,7 @@ fn parse_worker_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkerRow> {
 
 /// The projection every kanban read uses; the positional parser below depends on this order.
 const KANBAN_COLS: &str = "id, title, description, status, assignee, session_id, priority, \
-                            notes, created_ms, updated_ms, attempts, last_error";
+                            notes, created_ms, updated_ms, attempts, last_error, depends_on";
 
 fn ensure_kanban_status(status: &str) -> Result<()> {
     if matches!(
@@ -4836,6 +4954,7 @@ fn parse_kanban_card_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<KanbanCard
         updated_ms: row.get::<_, i64>(9)? as u64,
         attempts: row.get::<_, i64>(10)? as u32,
         last_error: row.get(11)?,
+        depends_on: row.get(12)?,
     })
 }
 
@@ -4893,6 +5012,7 @@ fn kind_from_str(value: &str) -> RecordKind {
         "cancellation" => RecordKind::Cancellation,
         "activity" => RecordKind::Activity,
         "hook" => RecordKind::Hook,
+        "verify_evidence" => RecordKind::VerifyEvidence,
         _ => RecordKind::Status,
     }
 }
@@ -4909,6 +5029,7 @@ fn kind_to_str(kind: RecordKind) -> &'static str {
         RecordKind::Cancellation => "cancellation",
         RecordKind::Activity => "activity",
         RecordKind::Hook => "hook",
+        RecordKind::VerifyEvidence => "verify_evidence",
     }
 }
 
@@ -5353,7 +5474,8 @@ fn migrate(conn: &Connection) -> Result<()> {
             created_ms   INTEGER NOT NULL,
             updated_ms   INTEGER NOT NULL,
             attempts     INTEGER NOT NULL DEFAULT 0,
-            last_error   TEXT
+            last_error   TEXT,
+            depends_on   TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS kanban_cards_status ON kanban_cards(status);
         CREATE INDEX IF NOT EXISTS kanban_cards_assignee ON kanban_cards(assignee);
@@ -5394,6 +5516,14 @@ fn migrate(conn: &Connection) -> Result<()> {
         "TEXT NOT NULL DEFAULT ''",
     )?;
     ensure_column(conn, "entities", "status", "TEXT NOT NULL DEFAULT 'active'")?;
+    // Dependency-aware promotion: `todo` cards list the card ids they wait on; the daemon's
+    // sweep promotes them once every dependency is `done`.
+    ensure_column(
+        conn,
+        "kanban_cards",
+        "depends_on",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
     ensure_profile_scoped_entity_index(conn)?;
 
     // Title provenance. The default is `manual` because a row that predates this column already had
@@ -5638,7 +5768,8 @@ fn render_session_markdown(export: &SessionExport) -> String {
             RecordKind::Policy
             | RecordKind::Approval
             | RecordKind::Cancellation
-            | RecordKind::Activity => {}
+            | RecordKind::Activity
+            | RecordKind::VerifyEvidence => {}
             RecordKind::Hook => {
                 let point = record
                     .payload
@@ -7509,6 +7640,7 @@ mod tests {
             updated_ms: 1,
             attempts: 0,
             last_error: None,
+            depends_on: String::new(),
         }
     }
 
@@ -7829,5 +7961,174 @@ mod tests {
             card.updated_ms, 10,
             "recording the session is not an update"
         );
+    }
+
+    #[test]
+    fn a_todo_card_promotes_only_when_every_dependency_is_done() {
+        let store = Store::open_in_memory().unwrap();
+        let mut dep = kanban_card("kanban-dep", "the prerequisite", KANBAN_DONE);
+        dep.depends_on = String::new();
+        store.create_kanban_card(&dep).unwrap();
+        let mut blocked = kanban_card("kanban-blocked", "still waiting", KANBAN_TODO);
+        blocked.depends_on = "kanban-dep,kanban-missing".into();
+        store.create_kanban_card(&blocked).unwrap();
+        let mut free = kanban_card("kanban-free", "deps met", KANBAN_TODO);
+        free.depends_on = "kanban-dep".into();
+        store.create_kanban_card(&free).unwrap();
+
+        // `kanban-missing` does not exist: that card stays blocked even though its other
+        // dependency finished — a missing dep is a blocker, not a pass.
+        let free = store
+            .get_kanban_card(&KanbanCardId::new("kanban-free"))
+            .unwrap()
+            .unwrap();
+        assert!(!store.kanban_card_blocked(&free).unwrap());
+        let blocked = store
+            .get_kanban_card(&KanbanCardId::new("kanban-blocked"))
+            .unwrap()
+            .unwrap();
+        assert!(store.kanban_card_blocked(&blocked).unwrap());
+        let promoted = store.promote_ready_kanban_cards(100).unwrap();
+        assert_eq!(promoted.len(), 1);
+        assert_eq!(promoted[0].id.as_str(), "kanban-free");
+        assert_eq!(promoted[0].status, KANBAN_READY);
+        assert_eq!(
+            store.get_kanban_card(&KanbanCardId::new("kanban-blocked")).unwrap().unwrap().status,
+            KANBAN_TODO,
+            "a missing dependency keeps the card todo"
+        );
+    }
+
+    #[test]
+    fn running_failed_and_review_dependencies_do_not_promote() {
+        let store = Store::open_in_memory().unwrap();
+        for (id, status) in [
+            ("kanban-run", KANBAN_RUNNING),
+            ("kanban-fail", KANBAN_FAILED),
+            ("kanban-rev", KANBAN_REVIEW),
+        ] {
+            store
+                .create_kanban_card(&kanban_card(id, status, status))
+                .unwrap();
+        }
+        for (id, dep) in [
+            ("kanban-w1", "kanban-run"),
+            ("kanban-w2", "kanban-fail"),
+            ("kanban-w3", "kanban-rev"),
+        ] {
+            let mut card = kanban_card(id, "waiting", KANBAN_TODO);
+            card.depends_on = dep.into();
+            store.create_kanban_card(&card).unwrap();
+        }
+        assert!(
+            store.promote_ready_kanban_cards(100).unwrap().is_empty(),
+            "only `done` unblocks — running, failed and review all block"
+        );
+        // When the running dep finishes, its waiter promotes on the next pass.
+        store
+            .update_kanban_card(
+                &KanbanCardId::new("kanban-run"),
+                Some(KANBAN_DONE),
+                None,
+                None,
+                200,
+            )
+            .unwrap();
+        let promoted = store.promote_ready_kanban_cards(300).unwrap();
+        assert_eq!(promoted.len(), 1);
+        assert_eq!(promoted[0].id.as_str(), "kanban-w1");
+    }
+
+    #[test]
+    fn a_dependency_cycle_never_promotes_and_the_pass_returns() {
+        let store = Store::open_in_memory().unwrap();
+        let mut a = kanban_card("kanban-a", "cycle a", KANBAN_TODO);
+        a.depends_on = "kanban-b".into();
+        let mut b = kanban_card("kanban-b", "cycle b", KANBAN_TODO);
+        b.depends_on = "kanban-a".into();
+        store.create_kanban_card(&a).unwrap();
+        store.create_kanban_card(&b).unwrap();
+
+        for _ in 0..3 {
+            assert!(store.promote_ready_kanban_cards(100).unwrap().is_empty());
+        }
+        assert_eq!(
+            store.get_kanban_card(&KanbanCardId::new("kanban-a")).unwrap().unwrap().status,
+            KANBAN_TODO
+        );
+        assert_eq!(
+            store.get_kanban_card(&KanbanCardId::new("kanban-b")).unwrap().unwrap().status,
+            KANBAN_TODO
+        );
+    }
+
+    #[test]
+    fn depends_on_is_normalized_and_self_references_are_dropped() {
+        let store = Store::open_in_memory().unwrap();
+        let mut card = kanban_card("kanban-a", "deps", KANBAN_TODO);
+        card.depends_on = " kanban-b, ,kanban-b,kanban-a ".into();
+        store.create_kanban_card(&card).unwrap();
+        let stored = store
+            .get_kanban_card(&KanbanCardId::new("kanban-a"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.depends_on, "kanban-b");
+        assert_eq!(stored.dependency_ids(), vec!["kanban-b".to_string()]);
+
+        let updated = store
+            .set_kanban_card_dependencies(&KanbanCardId::new("kanban-a"), "kanban-c,kanban-c", 50)
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.depends_on, "kanban-c");
+        assert_eq!(updated.updated_ms, 50);
+        assert!(
+            store
+                .set_kanban_card_dependencies(&KanbanCardId::new("kanban-ghost"), "x", 50)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn depends_on_survives_reopening_a_pre_migration_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vikram.db");
+        {
+            // Simulate a database from before the column existed: create the table by hand
+            // with the old shape, then let Store::open run its migrations on top.
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE kanban_cards (
+                    id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'ready', assignee TEXT, session_id TEXT,
+                    priority INTEGER NOT NULL DEFAULT 0, notes TEXT NOT NULL DEFAULT '',
+                    created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO kanban_cards (id, title, status, created_ms, updated_ms)
+                 VALUES ('kanban-old', 'pre-migration card', 'ready', 1, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let old = store
+            .get_kanban_card(&KanbanCardId::new("kanban-old"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(old.depends_on, "", "the migration defaults old rows to no deps");
+        assert_eq!(old.status, KANBAN_READY);
+        let mut card = kanban_card("kanban-new", "with deps", KANBAN_TODO);
+        card.depends_on = "kanban-old".into();
+        store.create_kanban_card(&card).unwrap();
+        store
+            .update_kanban_card(&KanbanCardId::new("kanban-old"), Some(KANBAN_DONE), None, None, 10)
+            .unwrap();
+        let promoted = store.promote_ready_kanban_cards(20).unwrap();
+        assert_eq!(promoted.len(), 1);
+        assert_eq!(promoted[0].id.as_str(), "kanban-new");
     }
 }

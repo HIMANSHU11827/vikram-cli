@@ -1,46 +1,65 @@
 # Installation
 
+> Verified against `101895d` on 2026-11-27.
+
 ## The binary
 
 ```sh
-cargo install --path crates/vikram-cli --force     # from the workspace
+cargo install --path crates/vikram-cli --force
 ```
 
-`install.sh` at the repository root does the same on a fresh machine. Everything the skills
-platform needs is compiled in; no Python, no runtime dependencies.
+`install.sh` at the repository root does the same on a fresh machine. Nothing in the skills
+path needs Python or a runtime dependency.
 
 ## Where skills go
 
-Skills are plain directories under `$VIKRAM_HOME/skills` (default `~/.vikram/skills`). A directory
-holds a `SKILL.md` plus optional `scripts/`, `references/` and resources. See
-[authoring-guide.md](authoring-guide.md) for the format and [configuration.md](configuration.md) for
-the full path layout.
+Plain directories under `$VIKRAM_HOME/skills` (default `~/.vikram/skills`), each holding a
+`SKILL.md` plus optional `references/`, `scripts/`, `assets/`. The directory name is the
+identity. See `authoring-guide.md` for the format and `configuration.md` for the layout.
 
 ## Getting a skill onto the machine
 
 ```sh
-vikram skills install ./my-skill --yes                  # a local directory
-vikram skills install ./my-skill.tar.gz --yes           # a packed skill
-vikram skills install https://host/repo --git --rev v1  # a git repository
-vikram skills import ./from-elsewhere                   # copy an existing skill dir
-vikram skills bundles                                   # list bundled sets
-vikram skills bundle show starter                       # what a bundle contains
+vikram skills install ./my-skill --yes
+vikram skills install ./my-skill.tar.gz
+vikram skills install https://host/repo --git --rev v1.0.0 --subdir skills/my-skill --yes
+vikram skills import ./from-elsewhere
+vikram skills create my-skill --description "What it does."
 ```
 
-`install` refuses to overwrite an existing skill directory, prints the source and revision it used,
-and asks before writing on a terminal. Builtin skills (`skill-audit`, `skill-author`) ship inside
-the binary and need no install.
+- `install` from a directory or archive does **not** prompt. It replaces an existing skill
+  of the same name by moving the old directory to `<state>/trash` and printing
+  `replaced: yes`.
+- `install --git` prints the source, rev and destination, then asks unless `--yes`. A git
+  install without consent fails with `denied: network access is disabled`.
+- An archive that contains several skill directories installs all of them and reports each
+  failure individually.
+- `import` copies a directory into the user root and refuses an existing name. It strips
+  `EXPORT.json` if the source has one.
+- `vikram skills doctor` shows where things live and whether the catalog parses.
 
-## Checking the install
+Builtin skills (`skill-author`, `skill-audit`) are compiled in and need no install. They
+appear in `vikram skills list` but are **not** visible to `skill.load` during a session —
+the runtime registry does not include builtins (see `runtime-integration.md`).
+
+## Verifying
 
 ```sh
-vikram skills doctor      # where skills live, whether the catalog is healthy
-vikram skills reload      # re-scan and print the count
-vikram skills list        # the resolved catalog
+vikram skills doctor
+vikram skills reload
+vikram skills list
+vikram skills validate ~/.vikram/skills/<name>
 ```
 
-## Upgrading
+## Upgrading and moving
 
-Skills are files, not packages: replacing the binary does not touch them. `vikram skills history`
-and `vikram skills rollback` cover a skill's own revisions; `vikram dist export|import` moves the
-whole `$VIKRAM_HOME` state between machines.
+Replacing the binary does not touch `$VIKRAM_HOME`. `vikram skills history` and
+`vikram skills rollback` cover one skill's install revisions. `vikram dist export` /
+`vikram dist import` move user-modifiable state between machines as a `.tar.gz`, with
+SHA-256 verification of every manifest entry on import.
+
+## Removing
+
+`vikram skills delete <name>` moves the directory to `<state>/trash/<name>-<ts>`; it does
+not delete files. Removing `$VIKRAM_HOME/skills/<name>` by hand is also safe — nothing
+indexes skills outside a scan.

@@ -1,5 +1,7 @@
 # TUI — Terminal Interface
 
+> Verified against `101895d` on 2026-11-27. Claims below were checked against the code; anything unverified was removed.
+
 ratatui + crossterm. State, rendering, input and hit-testing live here. The UI subscribes to the
 runtime event bus; changing a view never stops work.
 
@@ -13,11 +15,13 @@ regions, top to bottom:
 | session tabs | 1 | One tab per live session, `+` starts another |
 | main | fills | Conversation transcript, plus the HIVE and BOTS panes when shown |
 | notice | 1, only when there is one | The newest notice, directly above the composer |
-| input | 1–8 | The composer, grows with the draft |
-| shortcuts | 1 | Keys that apply right now, for the focused pane |
+| input | 3–10 | The composer, `(lines + 2).clamp(3, 10)` |
+| status | 1 | The status line |
+| shortcuts | 1, or 0 on a compact terminal | Keys that apply right now, for the focused pane |
 
-The side panes collapse instead of squeezing the transcript: BOTS needs 88 columns
-(`BOTS_MIN_WIDTH`) and 16 rows (`BOTS_COLLAPSE_HEIGHT`). The notice row is refused entirely on a
+The side panes collapse instead of squeezing the transcript: they need 88 columns
+(`BOTS_MIN_WIDTH`) and at least 4 rows of main area, and below 16 rows (`BOTS_COLLAPSE_HEIGHT`) the
+terminal is "compact" and the shortcuts row is dropped. The notice row is refused entirely on a
 terminal too short to spare it — `area.height.saturating_sub(fixed + 1) >= 3` — rather than
 shaving the conversation.
 
@@ -104,6 +108,10 @@ Three outcomes:
 | `/wake` | | Work and speak normally again |
 | `/voice` | `/dictate`, `/mic` | Talk hands-free: speak, hear the answer (`Ctrl+G` dictates once) |
 | `/copy` | `/copy-last`, `/copylast` | Copy the last assistant reply to the clipboard |
+| `/companion` | `/sphere` | Show, hide or toggle the desktop companion |
+
+That is 42 commands in `COMMANDS`; the table is the single source the popup, the palette, `/help`
+and the dispatcher all read.
 
 Near misses resolve: `/session` finds `/sessions`, `/ski` finds `/skills`.
 

@@ -28,8 +28,8 @@ impl Tool for Process {
         let resource = match (action, args.get("pid").and_then(Value::as_i64)) {
             ("kill", Some(pid)) if pid > 0 => format!("process kill pid={pid}"),
             ("kill", Some(pid)) => {
-                return Err(VikramError::ProviderRejected(format!(
-                    "`pid` must be a positive integer, got {pid}"
+                return Err(VikramError::ToolInput(format!(
+                    "argument `pid` must be a positive integer, not {pid}"
                 )));
             }
             ("kill", None) => "process kill".to_string(),
@@ -95,14 +95,12 @@ impl Tool for Process {
                 })
             }
             "kill" => {
-                let pid = args.get("pid").and_then(Value::as_i64).ok_or_else(|| {
-                    VikramError::ProviderRejected("missing integer argument `pid`".into())
-                })?;
+                let pid = arg_i64(args, "pid")?;
                 // pid 0 (and negatives) address a process group or nothing at all, never one
                 // process the operator could have meant to approve.
                 if pid <= 0 {
-                    return Err(VikramError::ProviderRejected(format!(
-                        "`pid` must be a positive integer, got {pid}"
+                    return Err(VikramError::ToolInput(format!(
+                        "argument `pid` must be a positive integer, not {pid}"
                     )));
                 }
                 if kills_own_tree(pid) {
@@ -309,9 +307,7 @@ impl Tool for Task {
                 })
             }
             "update" => {
-                let id = args.get("id").and_then(Value::as_u64).ok_or_else(|| {
-                    VikramError::ProviderRejected("missing integer argument `id`".into())
-                })?;
+                let id = arg_u64(args, "id")?;
                 let status = arg_str(args, "status")?;
                 let mut tasks = load_tasks();
                 let mut found = false;
@@ -452,6 +448,15 @@ pub fn all_plans() -> Vec<(String, Plan)> {
 /// save. Refused rather than silently clipped: a clipped plan lies about what is left.
 const MAX_PLAN_STEPS: usize = 50;
 
+/// Point a malformed step at the step that is malformed: the argument helpers know the argument,
+/// not the index it sits at in the array.
+fn step_error(index: usize, err: VikramError) -> VikramError {
+    match err {
+        VikramError::ToolInput(detail) => VikramError::ToolInput(format!("step {index}: {detail}")),
+        other => other,
+    }
+}
+
 /// `update_plan` — the checklist the operator can watch. It replaces the session's plan and hands
 /// the rendered result back, so the model sees the same list the human does.
 pub(crate) struct UpdatePlan;
@@ -502,45 +507,32 @@ impl Tool for UpdatePlan {
     }
 
     fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
-        let raw = args
-            .get("steps")
-            .ok_or_else(|| VikramError::ProviderRejected("missing array argument `steps`".into()))?
-            .as_array()
-            .ok_or_else(|| {
-                VikramError::ProviderRejected("argument `steps` must be an array of steps".into())
-            })?;
+        let raw = arg_array(args, "steps")?;
         if raw.len() > MAX_PLAN_STEPS {
-            return Err(VikramError::ProviderRejected(format!(
-                "a plan of {} steps is too long; the limit is {MAX_PLAN_STEPS}. Send the next few \
-                 steps, not the whole project.",
+            return Err(VikramError::ToolInput(format!(
+                "argument `steps` holds {} steps; the limit is {MAX_PLAN_STEPS}. Send the next \
+                 few steps, not the whole project.",
                 raw.len()
             )));
         }
         let mut steps = Vec::with_capacity(raw.len());
         for (index, item) in raw.iter().enumerate() {
-            let text = item
-                .get("text")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-                .ok_or_else(|| {
-                    VikramError::ProviderRejected(format!(
-                        "step {index} has no `text`: every step needs one imperative line"
-                    ))
-                })?;
-            let status = item.get("status").and_then(Value::as_str).ok_or_else(|| {
-                VikramError::ProviderRejected(format!("step {index} has no `status`"))
-            })?;
-            let status = PlanStatus::parse(status).ok_or_else(|| {
-                VikramError::ProviderRejected(format!(
-                    "step {index} has status `{status}`; the only statuses are `pending`, \
-                     `in_progress` and `done`"
+            let text = arg_str(item, "text").map_err(|err| step_error(index, err))?;
+            let text = text.trim().to_owned();
+            if text.is_empty() {
+                return Err(VikramError::ToolInput(format!(
+                    "step {index}: argument `text` must not be empty; every step needs one \
+                     imperative line"
+                )));
+            }
+            let status = arg_str(item, "status").map_err(|err| step_error(index, err))?;
+            let status = PlanStatus::parse(&status).ok_or_else(|| {
+                VikramError::ToolInput(format!(
+                    "step {index}: argument `status` must be one of `pending`, `in_progress` \
+                     or `done`, not `{status}`"
                 ))
             })?;
-            steps.push(PlanStep {
-                text: text.to_owned(),
-                status,
-            });
+            steps.push(PlanStep { text, status });
         }
         let key = ctx
             .session
@@ -712,6 +704,69 @@ mod tests {
                 .is_err(),
             "a plan longer than the limit is refused, never clipped"
         );
+    }
+
+    #[test]
+    fn a_malformed_plan_call_names_the_argument_it_wanted() {
+        let session = SessionId::generate();
+        let err = UpdatePlan
+            .run(&json!({}), &ctx(&session))
+            .expect_err("`steps` is absent");
+        assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
+        assert!(err.to_string().contains("`steps`"), "{err}");
+        assert!(err.to_string().contains("array"), "{err}");
+
+        let err = UpdatePlan
+            .run(&json!({"steps": "read the test"}), &ctx(&session))
+            .expect_err("a string is not a list of steps");
+        assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
+        assert!(err.to_string().contains("`steps`"), "{err}");
+        assert!(err.to_string().contains("string"), "{err}");
+
+        let err = UpdatePlan
+            .run(&steps(json!([{"status": "pending"}])), &ctx(&session))
+            .expect_err("a step without text is refused");
+        assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
+        assert!(err.to_string().contains("`text`"), "{err}");
+        assert!(err.to_string().contains("string"), "{err}");
+
+        let err = UpdatePlan
+            .run(&steps(json!([{"text": "fix it"}])), &ctx(&session))
+            .expect_err("a step without a status is refused");
+        assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
+        assert!(err.to_string().contains("`status`"), "{err}");
+    }
+
+    #[test]
+    fn a_process_kill_without_a_usable_pid_is_a_tool_error() {
+        let session = SessionId::generate();
+        let err = Process
+            .run(&json!({"action": "kill"}), &ctx(&session))
+            .expect_err("`pid` is absent");
+        assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
+        assert!(err.to_string().contains("`pid`"), "{err}");
+        assert!(err.to_string().contains("integer"), "{err}");
+
+        let err = Process
+            .permission(&json!({"action": "kill", "pid": 0}))
+            .expect_err("pid 0 is not one process");
+        assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
+        assert!(err.to_string().contains("`pid`"), "{err}");
+        assert!(err.to_string().contains("positive"), "{err}");
+    }
+
+    #[test]
+    fn a_task_update_without_an_id_is_a_tool_error() {
+        let session = SessionId::generate();
+        let err = Task
+            .run(
+                &json!({"action": "update", "status": "done"}),
+                &ctx(&session),
+            )
+            .expect_err("`id` is absent");
+        assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
+        assert!(err.to_string().contains("`id`"), "{err}");
+        assert!(err.to_string().contains("integer"), "{err}");
     }
 
     /// `VIKRAM_HOME` is process-global, so a test that points the home at a temporary directory

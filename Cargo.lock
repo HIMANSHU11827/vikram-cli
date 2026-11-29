@@ -4537,6 +4537,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "vikram-acp",
  "vikram-bench",
  "vikram-companion-overlay",
  "vikram-contracts",

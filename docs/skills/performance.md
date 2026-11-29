@@ -1,50 +1,66 @@
-# Performance — budgets, caching, and scaling
+# Performance — budgets, costs and scaling
+
+> Verified against `101895d` on 2026-11-27.
+
+Measured facts only where a number comes from code. Nothing here was timed on this machine;
+`benchmarks.md` records the one benchmark harness that exists.
 
 ## Budgets
 
-The `Loader` enforces five budgets (all configurable via `Budget`):
+`Budget::default()` in `crates/vikram-skills/src/loader.rs`:
 
-| Budget | Default | What it limits |
+| Budget | Default | Limits |
 | - | - | - |
-| `catalog_bytes` | 16,000 | Total bytes of the catalogue listing injected into the prompt |
-| `instruction_bytes` | 24,000 | Bytes of a single skill's instructions |
-| `total_skill_bytes` | 48,000 | Total bytes of all loaded skills in one turn |
-| `resource_bytes` | 12,000 | Bytes of a single resource file |
-| `max_resources` | 32 | Maximum resources read in one turn |
+| `catalog_bytes` | 16 000 | the whole catalogue listing injected into the prompt |
+| `instruction_bytes` | 24 000 | one skill's instructions |
+| `total_skill_bytes` | 48 000 | one skill's instructions plus its listed resources |
+| `resource_bytes` | 12 000 | one resource file read |
+| `max_resources` | 32 | resources listed for one skill |
 
-## Degradation
+Note: uncommitted work in the tree renames `catalog_bytes` to `catalog_tokens: u64`
+(default 2 000). This page describes `101895d`. See `docs/audit/docs-skills-report.md`.
 
-When a budget is exceeded, the loader degrades gracefully:
+`catalog_bytes` is enforced in exactly one place: `Loader::catalog_listing`, which is what
+`assemble_context` in `turn.rs` calls. There is no separate per-description character cap
+and no "N skills omitted" marker. The listing is cut at a line boundary and ends with
+`… (catalog truncated at 16000 bytes)`.
 
-1. **Catalogue (stage A):** per-line `DescriptionChars(n)` allocation shrinks descriptions. If still over budget,
-   skills are omitted with the marker `- {n} additional skill(s) omitted from this bounded skills list.`
+## Degradation, stage by stage
 
-2. **Instructions (stage B):** the skill body is truncated at `instruction_bytes` with a truncation flag.
+| Stage | When over budget | Visible signal |
+| - | - | - |
+| A — catalogue | stop adding lines, append the truncation marker | `catalog_listing()` returns `truncated: true` (the turn loop ignores it) |
+| B — instructions | cut at the last whole line, append `… (truncated at 24000 bytes; read <first reference> for the rest)` | `LoadedSkill.truncated`, `instructions_bytes` |
+| B — resource listing | drop resources until `total_skill_bytes` fits; each listed resource costs `bytes + rel.len()` | `LoadedSkill.omitted` |
+| C — one resource | refuse the read | `TooLarge { what: "resource ..." }` |
 
-3. **Resources:** individual resource reads are capped at `resource_bytes`. Additional resources beyond
-   `max_resources` are refused.
+`Listing cost = bytes + rel.len()` matters: 500 one-byte files with long names can exhaust
+the budget without much content.
 
-## Discovery performance
+## Discovery cost
 
-- Discovery is a single sequenced walk of every configured root. There is no thread pool and no
-  background index; the catalog is rebuilt per `Catalog::discover` call.
-- `max_depth` (default 3) bounds the walk, and `default_excludes` prunes `.git`, `node_modules`,
-  `target`, `.venv`, `.vikram` and friends before they are read.
-- State files (`disabled.json`, `trust-policy.json`) are read once per `discover`, not per skill.
-- Walk depth is capped at 6 (`MAX_SCAN_DEPTH`).
-- Directory entries are capped at 20,000 per root (`MAX_SKILLS_ENTRIES_PER_ROOT`).
-- Skill directories are capped at 2,000 per root (`MAX_SKILLS_DIRS_PER_ROOT`).
+- One single-threaded walk per `Catalog::discover` call. No thread pool, no background
+  index, no cache between calls.
+- `max_depth` defaults to 3; `default_excludes` prunes 11 directory names before they are
+  read.
+- State files (`disabled.json`, `trust.json`) are read once per discover.
+- The runtime builds a registry **per turn** and the skill tools build one **per tool
+  call**, so a turn that calls `skill.list` and then `skill.load` walks the roots twice.
 
-## Caching
+## Memory
 
-- The `Catalog` is built once per turn and discarded. No persistent cache.
-- `TrustPolicy` is loaded from disk on each `TrustPolicy::load()` call.
-- `BundleIndex` is loaded from disk on each `BundleIndex::load()` call.
-- `History` is loaded per-skill on demand.
+- `Catalog` holds one `SkillSummary` per candidate — name, description, paths, trust,
+  tags, categories. No body.
+- A body is allocated only inside `Loader::load`, which the registry calls per
+  `skill.load` and discards afterwards.
+- `catalog_listing` allocates one string per turn.
 
-## Scaling notes
+## Scaling
 
-- Hundreds of skills are affordable because only metadata (~100 tokens each) is loaded by default.
-- Full skill bodies are loaded only on activation, and per-turn (no carry-over).
-- The 2% context window cap (`SKILL_METADATA_CONTEXT_WINDOW_PERCENT`) ensures the catalogue never dominates
-  the prompt.
+The catalogue line per skill is `- {name}: {description} [{scope}]`. At 16 000 bytes and a
+typical 120-byte line, roughly 130 skills fit in the prompt before truncation. Past that,
+later names are silently absent from the listing — alphabetical by name, because
+`Catalog::list()` iterates a `BTreeMap`.
+
+If you have more skills than fit, the fix is shorter descriptions or fewer skills, not a
+bigger budget: the byte cap is the only governor, and nothing else measures it.

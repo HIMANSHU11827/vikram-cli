@@ -21,8 +21,10 @@ const RESOURCE_DEPTH: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Budget {
-    /// Bytes of catalog listing (stage A) that may be rendered at once.
-    pub catalog_bytes: usize,
+    /// Tokens of catalog listing (stage A) that may be rendered at once. Three quarters of the
+    /// 4 000-token project-instructions budget on purpose: a skill's name has to be discoverable,
+    /// not outrank the rules the operator wrote.
+    pub catalog_tokens: u64,
     /// Bytes of one skill's instructions (stage B).
     pub instruction_bytes: usize,
     /// Bytes of one skill's instructions plus its listed resources.
@@ -35,7 +37,7 @@ pub struct Budget {
 impl Default for Budget {
     fn default() -> Self {
         Budget {
-            catalog_bytes: 16_000,
+            catalog_tokens: 3_000,
             instruction_bytes: 24_000,
             total_skill_bytes: 48_000,
             resource_bytes: 12_000,
@@ -46,7 +48,7 @@ impl Default for Budget {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BudgetReport {
-    pub catalog_bytes: usize,
+    pub catalog_tokens: u64,
     pub instruction_bytes: usize,
     pub resource_bytes: usize,
     pub total_bytes: usize,
@@ -216,7 +218,7 @@ impl Loader {
     pub fn report(&self, loaded: &LoadedSkill) -> BudgetReport {
         let resource_bytes: usize = loaded.skill.resources.iter().map(listing_cost).sum();
         BudgetReport {
-            catalog_bytes: self.budget.catalog_bytes,
+            catalog_tokens: self.budget.catalog_tokens,
             instruction_bytes: loaded.instructions_bytes,
             resource_bytes,
             total_bytes: loaded.instructions_bytes.saturating_add(resource_bytes),
@@ -225,31 +227,86 @@ impl Loader {
         }
     }
 
-    /// Stage A listing: one line per skill, capped at the catalog budget.
+    /// Stage A listing: one line per skill, priced in the tokens the whole workspace counts with.
+    ///
+    /// A catalogue that does not fit degrades in two steps before it gives anything up: every skill
+    /// keeps its name and one line of purpose with the long description dropped, and only if even
+    /// that is over does the listing fall back to the bare name. A name is never dropped — it is
+    /// the only way the model learns a skill exists — and `skill.load` still returns the full text.
     pub fn catalog_listing(&self, summaries: &[&SkillSummary]) -> (String, bool) {
-        let mut out = String::new();
-        let mut truncated = false;
-        for summary in summaries {
-            let line = format!(
-                "- {}: {} [{}]\n",
-                summary.name.as_str(),
-                summary.description,
-                summary.scope.label()
-            );
-            if out.len() + line.len() > self.budget.catalog_bytes {
-                truncated = true;
-                break;
-            }
-            out.push_str(&line);
+        let budget = self.budget.catalog_tokens;
+        let full = render(summaries, Line::Full);
+        if tokens(&full) <= budget {
+            return (full, false);
         }
-        if truncated {
-            out.push_str(&format!(
-                "… (catalog truncated at {} bytes)\n",
-                self.budget.catalog_bytes
-            ));
+        let trimmed = format!(
+            "{}\n… (catalog descriptions trimmed to fit a {budget}-token budget; \
+             skill.load returns the full text)\n",
+            render(summaries, Line::Purpose)
+        );
+        if tokens(&trimmed) <= budget {
+            return (trimmed, true);
         }
-        (out, truncated)
+        let bare = format!(
+            "{}\n… (catalog descriptions and scopes omitted to fit a {budget}-token budget; \
+             skill.load returns the full text and the scope)\n",
+            render(summaries, Line::Name)
+        );
+        (bare, true)
     }
+}
+
+#[derive(Clone, Copy)]
+enum Line {
+    Full,
+    Purpose,
+    Name,
+}
+
+/// One line per skill. `Purpose` and `Name` exist so a catalogue over budget can drop wording
+/// without ever dropping the name that makes the skill discoverable: the name is the discovery
+/// key, the scope is a nicety, and the description is the thing worth spending on.
+fn render(summaries: &[&SkillSummary], form: Line) -> String {
+    let mut out = String::new();
+    for summary in summaries {
+        let name = summary.name.as_str();
+        let scope = summary.scope.label();
+        match form {
+            Line::Full => {
+                out.push_str(&format!("- {name}: {} [{scope}]\n", summary.description));
+            }
+            Line::Purpose => {
+                let purpose = purpose(&summary.description);
+                if purpose.is_empty() {
+                    out.push_str(&format!("- {name} [{scope}]\n"));
+                } else {
+                    out.push_str(&format!("- {name}: {purpose} [{scope}]\n"));
+                }
+            }
+            Line::Name => out.push_str(&format!("- {name}\n")),
+        }
+    }
+    out
+}
+
+/// The one line of description a degraded catalogue keeps: the first sentence of the first line,
+/// capped so one verbose skill cannot spend the whole listing.
+fn purpose(description: &str) -> String {
+    const CAP: usize = 64;
+    let line = description.lines().next().unwrap_or_default().trim();
+    let sentence = line.find(". ").map_or(line, |at| &line[..=at]);
+    if sentence.len() <= CAP {
+        return sentence.to_string();
+    }
+    let mut end = CAP;
+    while end > 0 && !sentence.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", sentence[..end].trim_end())
+}
+
+fn tokens(text: &str) -> u64 {
+    vikram_contracts::TokenMeter::estimate(text)
 }
 
 /// What one listed resource costs against the total stage-B budget: its byte size plus the path
@@ -352,6 +409,13 @@ mod tests {
             categories: Vec::new(),
             tags: Vec::new(),
             source: crate::skill::SkillSource::User,
+        }
+    }
+
+    fn described(dir: &Path, name: &str, description: &str) -> SkillSummary {
+        SkillSummary {
+            description: description.to_string(),
+            ..summary(dir, name, TrustLevel::UserTrusted)
         }
     }
 
@@ -650,18 +714,100 @@ mod tests {
     }
 
     #[test]
-    fn catalog_listing_respects_its_own_budget() {
+    fn catalog_listing_keeps_full_descriptions_when_the_budget_allows() {
+        let loader = Loader::new(Budget::default());
+        let dir = PathBuf::from("/x");
+        let a = described(&dir, "alpha", "Alpha does a thing.");
+        let b = described(&dir, "beta", "Beta does another.");
+
+        let (listing, truncated) = loader.catalog_listing(&[&a, &b]);
+
+        assert!(!truncated);
+        assert!(
+            listing.contains("- alpha: Alpha does a thing. [user]"),
+            "{listing}"
+        );
+        assert!(
+            listing.contains("- beta: Beta does another. [user]"),
+            "{listing}"
+        );
+        assert!(
+            !listing.contains("skill.load"),
+            "nothing was trimmed:
+{listing}"
+        );
+    }
+
+    #[test]
+    fn catalog_listing_degrades_to_one_line_purposes_before_dropping_anything() {
         let loader = Loader::new(Budget {
-            catalog_bytes: 25,
+            catalog_tokens: 220,
             ..Budget::default()
         });
         let dir = PathBuf::from("/x");
-        let a = summary(&dir, "alpha", TrustLevel::UserTrusted);
-        let b = summary(&dir, "beta", TrustLevel::UserTrusted);
-        let (listing, truncated) = loader.catalog_listing(&[&a, &b]);
+        let long = "Does the thing. Then it explains at length why the thing matters, in a \
+                    second and a third sentence no catalogue line needs.";
+        let summaries: Vec<SkillSummary> = (0..12)
+            .map(|index| described(&dir, &format!("skill-{index:02}"), long))
+            .collect();
+        let refs: Vec<&SkillSummary> = summaries.iter().collect();
+
+        let (listing, truncated) = loader.catalog_listing(&refs);
+
+        assert!(truncated, "a catalogue over the token budget is degraded");
+        for index in 0..12 {
+            assert!(
+                listing.contains(&format!("skill-{index:02}")),
+                "every name survives:
+{listing}"
+            );
+        }
+        assert!(
+            listing.contains("Does the thing."),
+            "one line of purpose survives"
+        );
+        assert!(
+            !listing.contains("second and a third sentence"),
+            "the long description is dropped:
+{listing}"
+        );
+        assert!(
+            listing.contains("skill.load"),
+            "the block says where the full text is:
+{listing}"
+        );
+        assert!(
+            vikram_contracts::TokenMeter::estimate(&listing) <= 220,
+            "the listing fits the token budget, was {} tokens",
+            vikram_contracts::TokenMeter::estimate(&listing)
+        );
+    }
+
+    #[test]
+    fn catalog_listing_never_drops_a_skill_name() {
+        let loader = Loader::new(Budget {
+            catalog_tokens: 1,
+            ..Budget::default()
+        });
+        let dir = PathBuf::from("/x");
+        let long = "Does the thing. ".repeat(40);
+        let summaries: Vec<SkillSummary> = (0..20)
+            .map(|index| described(&dir, &format!("skill-{index:02}"), &long))
+            .collect();
+        let refs: Vec<&SkillSummary> = summaries.iter().collect();
+
+        let (listing, truncated) = loader.catalog_listing(&refs);
+
         assert!(truncated);
-        assert!(listing.contains("alpha"));
-        assert!(!listing.contains("beta"));
-        assert!(listing.contains("catalog truncated at 25 bytes"));
+        for index in 0..20 {
+            assert!(
+                listing.contains(&format!("skill-{index:02}")),
+                "a name is how the model discovers a skill, so it is never dropped:\n{listing}"
+            );
+        }
+        assert!(
+            listing.contains("skill.load"),
+            "the block says where the full text is:\n{listing}"
+        );
     }
 }

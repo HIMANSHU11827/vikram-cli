@@ -336,6 +336,7 @@ mod tests {
             session: session(),
             turn: turn(),
             state: vikram_runtime::types::TurnState::Idle,
+            outcome: vikram_runtime::types::TurnOutcome::Completed,
         })
     }
 
@@ -402,6 +403,7 @@ mod tests {
                 session: session(),
                 turn: turn(),
                 state: vikram_runtime::types::TurnState::Idle,
+                outcome: vikram_runtime::types::TurnOutcome::Completed,
             },
             start + 500,
         ));

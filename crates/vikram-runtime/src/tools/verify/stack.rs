@@ -257,7 +257,7 @@ fn node_plan(root: &Path, manager: NodeManager, scope: &[String]) -> Option<Veri
         }
         steps.push(PlanStep::new("test", command, T_TEST));
     }
-    (!steps.is_empty()).then(|| VerificationPlan { steps })
+    (!steps.is_empty()).then_some(VerificationPlan { steps })
 }
 
 fn python_plan(root: &Path, scope: &[String]) -> VerificationPlan {

@@ -4,9 +4,9 @@
 //!
 //! Two rules keep the suite safe to run on a developer's desktop:
 //!
-//! * **Nothing is typed, clicked or scrolled.** The input helpers (`xdotool`) are not installed
-//!   where these tests were written, so the input path is covered by asserting the refusal it
-//!   produces — the message that names the missing tool and its install hint.
+//! * **Nothing is typed, clicked or scrolled.** Whether the input helpers exist is host state, so
+//!   the input path is covered by asserting that the report agrees with `which` — the helper it
+//!   names when one exists, the refusal and install hint when none does.
 //! * **No wedged helper can hang the run.** Every call into the module goes through [`within`],
 //!   which abandons a call that outlives its budget; the module itself also kills each helper after
 //!   [`TIMEOUT_SECS`] / [`OCR_TIMEOUT_SECS`].
@@ -185,14 +185,14 @@ fn status_and_available_reflect_the_helpers_actually_installed() {
             "available() must report `{helper}`: {detected:?}"
         );
     }
-    // ... and xdotool is the one helper this machine does not have.
-    assert!(
-        which("xdotool").is_none(),
-        "xdotool is installed; the input tests expect it to be absent"
-    );
-    assert!(
-        !detected.contains(&"xdotool"),
-        "available() must not report xdotool: {detected:?}"
+    // ... and whether `xdotool` exists is host state, not code state. This suite was written on a
+    // machine without it and hard-coded that absence; installing it is a legitimate change to the
+    // machine, so the assertions below pin agreement with `which` instead of a package list.
+    let has_xdotool = which("xdotool").is_some();
+    assert_eq!(
+        detected.contains(&"xdotool"),
+        has_xdotool,
+        "available() must agree with `which`: {detected:?}"
     );
 
     let report = status();
@@ -210,17 +210,22 @@ fn status_and_available_reflect_the_helpers_actually_installed() {
     eprintln!("detected line: {names:?}");
     assert!(names.contains(&"import"), "{detected_line}");
     assert!(names.contains(&"tesseract"), "{detected_line}");
-    assert!(!names.contains(&"xdotool"), "{detected_line}");
+    assert_eq!(names.contains(&"xdotool"), has_xdotool, "{detected_line}");
 
-    // The absent helper is not silently dropped: it is listed with its install hint.
+    // The helpers the report could not find are named with their install hint, and one that is
+    // installed is never listed as missing.
     let missing_line = report
         .lines()
         .find(|line| line.starts_with("missing: "))
-        .expect("status must list the helpers it could not find");
-    assert!(
-        missing_line.contains("xdotool (apt install xdotool)"),
-        "{missing_line}"
-    );
+        .unwrap_or_default();
+    if has_xdotool {
+        assert!(!missing_line.contains("xdotool"), "{missing_line}");
+    } else {
+        assert!(
+            missing_line.contains("xdotool (apt install xdotool)"),
+            "a helper that is absent must be listed with its install hint: {missing_line}"
+        );
+    }
 
     // The capability lines agree with detection rather than with the documentation. Which capture
     // helper is *chosen* follows the session (grim on Wayland, scrot/import on X11), so pin the
@@ -241,13 +246,29 @@ fn status_and_available_reflect_the_helpers_actually_installed() {
         report.contains("\nocr: tesseract (computer.ocr, computer.read_screen)"),
         "{report}"
     );
-    assert!(
-        report.contains("\ninput: unavailable (no xdotool"),
-        "{report}"
+
+    // Input and window operations are possible exactly when one of their helpers is installed, so
+    // the two lines are checked for that agreement rather than for a fixed string.
+    let input_line = report
+        .lines()
+        .find(|line| line.starts_with("input: "))
+        .expect("status must report the input path");
+    let input_possible = has_xdotool || which("ydotool").is_some();
+    assert_eq!(
+        !input_line.contains("unavailable"),
+        input_possible,
+        "{input_line}"
     );
-    assert!(
-        report.contains("\nwindows: unavailable (no wmctrl or xdotool)"),
-        "{report}"
+
+    let windows_line = report
+        .lines()
+        .find(|line| line.starts_with("windows: "))
+        .expect("status must report the window helper");
+    let windows_possible = has_xdotool || which("wmctrl").is_some();
+    assert_eq!(
+        !windows_line.contains("unavailable"),
+        windows_possible,
+        "{windows_line}"
     );
 
     // A display is configured on this machine, so the report must not claim to be headless.

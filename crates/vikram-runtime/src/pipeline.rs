@@ -217,6 +217,9 @@ pub struct ResponseCommitPayload {
     pub text: String,
     /// The assistant reasoning for this commit.
     pub reasoning: String,
+    /// The provider's signature over `reasoning`, when it minted one. It must commit beside the
+    /// thought or a later replay of that turn is refused.
+    pub reasoning_signature: Option<String>,
     /// The tool calls this assistant message announces.
     pub calls: Vec<ToolCall>,
 }
@@ -652,6 +655,7 @@ fn stage_payload_details(payload: &StagePayload) -> Value {
         StagePayload::ResponseCommit(payload) => json!({
             "text": payload.text,
             "reasoning": payload.reasoning,
+            "reasoning_signature": payload.reasoning_signature,
             "calls": payload.calls,
         }),
         StagePayload::TurnEnd(payload) => json!({

@@ -1,5 +1,7 @@
 # Context Loader
 
+> Verified against `101895d` on 2026-11-27. Claims below were checked against the code; anything unverified was removed.
+
 Centralized `ContextLoader` resolves and loads only relevant, authorized Markdown files
 per request.
 
@@ -28,6 +30,8 @@ how much went missing.
 
 ## Notes
 
-Budget defaults to 128k tokens; the runtime passes `context.project_budget_tokens` (4 000 by
-default) so instructions can never crowd out the transcript. `with_budget` and `invalidate_all`
-exist but have few external callers.
+`ContextLoader::new` starts with a 128k-token budget; the runtime passes
+`context.project_budget_tokens` (4 000 by default) so instructions cannot crowd out the transcript.
+The assembly cache holds at most `MAX_CACHE_ENTRIES = 256` files and is cleared wholesale past
+that. `with_budget`, `with_instruction_root` and `invalidate_all` exist but have few external
+callers.

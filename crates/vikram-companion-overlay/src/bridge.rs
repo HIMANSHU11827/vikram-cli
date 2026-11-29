@@ -583,6 +583,7 @@ fn read_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vikram_runtime::types::TurnOutcome;
     use vikram_contracts::{ApprovalId, SessionId, ToolCallId, TurnId};
     use vikram_runtime::types::{Metrics, RuntimeEvent, RuntimeStatus};
 
@@ -730,6 +731,7 @@ mod tests {
             session: session(),
             turn: turn(),
             state: TurnState::Idle,
+            outcome: TurnOutcome::Completed,
         });
         let state = state_for(&finished, &running);
         assert_eq!(state.mood, Mood::Neutral);
@@ -744,6 +746,11 @@ mod tests {
                 session: session(),
                 turn: turn(),
                 state: turn_state,
+                outcome: if matches!(turn_state, TurnState::Failed) {
+                    TurnOutcome::Failed
+                } else {
+                    TurnOutcome::Cancelled
+                },
             });
             let state = state_for(&finished, &BridgeState::working());
             assert_eq!(state.mood, Mood::Upset, "{turn_state:?}");

@@ -1,5 +1,8 @@
 # Workers
 
+**Implemented** — five task classes, per-class permits, `Busy(class)` refusal, duplicate-run refusal, per-task timeouts and cancellation all exist in `crates/vikram-daemon/src/worker.rs`; the default ceilings below are `impl Default for Limits`.
+> Verified against `101895d` on 2026-11-27.
+
 The pool starts work; it never decides what work exists.
 
 ## Task classes and ceilings

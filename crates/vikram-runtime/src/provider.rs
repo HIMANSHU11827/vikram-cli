@@ -194,6 +194,10 @@ pub enum ProviderEvent {
     TextDelta(String),
     /// A thinking/reasoning delta exposed by the provider (only when permitted by the model).
     ThinkingDelta(String),
+    /// The provider's signature over the thought streamed so far. Anthropic mints one per thinking
+    /// block and refuses a replayed block that lacks it, so it travels as its own event rather
+    /// than as answer text, and the transcript keeps it beside the thought.
+    ThinkingSignature(String),
     /// A complete tool call, emitted by the provider once its arguments are fully streamed.
     ToolCall(ToolCall),
     /// A tool call the provider assembled but could not parse. The call is still the model's own
@@ -579,6 +583,7 @@ mod tests {
                 Block::Reasoning {
                     text: "weighing the options".into(),
                     trust: Trust::Model,
+                    signature: None,
                 },
                 Block::Text {
                     text: "the answer".into(),

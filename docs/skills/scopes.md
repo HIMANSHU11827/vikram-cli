@@ -1,62 +1,66 @@
 # Scopes — where a skill lives and what that means
 
-A skill's **scope** is the category it was discovered in. Scope determines trust level, precedence in listings,
-and which CLI operations are allowed. Scope is not a field in `SKILL.md`; it is derived from the directory the
-skill was found in.
+> Verified against `101895d` on 2026-11-27.
+
+Scope is derived from the root a skill was found in. It is not a frontmatter field, and a
+skill cannot choose its own scope. Source: `crates/vikram-skills/src/skill.rs`,
+`paths.rs`, `trust.rs`.
 
 ## The six scopes
 
-| Scope | Where it lives | Trust level (default) | Precedence (higher wins) |
-| - | - | - | - |
-| `Persona` | `<VIKRAM_HOME>/{main-agents,agents,bots}/<slug>/skills` | `UserTrusted` if native, else `Community` | 60 |
-| `Builtin` | Embedded in the binary (`builtin::catalog()`) | `Builtin` | 50 |
-| `User` | `<VIKRAM_HOME>/skills` and its `agents`/`claude`/`opencode`/`hermes` subdirs | `UserTrusted` if native, else `Community` | 40 |
-| `Project` | `.vikram/skills`, `skills`, `.agents/skills`, `.claude/skills`, `.opencode/skills`, `.hermes/skills` under the workspace | `ProjectTrusted` if native and project trusted, else `Community` | 30 |
-| `Imported` | A root a caller adds explicitly; no default user root produces it | `Verified` if under a trusted source, else `Community` | 20 |
-| `External` | Any path passed explicitly (`Manager::at`) | `Community` | 10 |
+| Scope | `label()` | Where | Precedence | Trust |
+| - | - | - | - | - |
+| `Persona` | `persona` | `<home>/{main-agents,agents,bots}/<slug>/skills` | 60 | native → `UserTrusted`, else `Community` |
+| `Builtin` | `builtin` | embedded in the binary | 50 | `Builtin` |
+| `User` | `user` | `<home>/skills` plus its 4 compat subdirs | 40 | native → `UserTrusted`, else `Community` |
+| `Project` | `project` | the 6 workspace roots | 30 | native + trusted → `ProjectTrusted`, else `Community` |
+| `Imported` | `imported` | only a caller-added root | 20 | under `trusted_sources` → `Verified`, else `Community` |
+| `External` | `external` | an explicitly added path | 10 | `Community` |
 
-## Discovery roots
-
-`paths::user_skill_dirs()` returns `(Scope, Compat, PathBuf)` triples in this order:
-
-1. `<home>/skills` — `Scope::User`, `Compat::Native`
-2. `<home>/skills/agents` — `Scope::User`, `Compat::AgentsSkills`
-3. `<home>/skills/claude` — `Scope::User`, `Compat::Claude`
-4. `<home>/skills/opencode` — `Scope::User`, `Compat::OpenCode`
-5. `<home>/skills/hermes` — `Scope::User`, `Compat::Hermes`
-
-`paths::persona_skill_dirs(home, slug, kind)` adds the persona root, which outranks all of the above.
-
-`paths::project_skill_dirs(workspace)` probes, in this order: `.vikram/skills`, `skills`,
-`.agents/skills`, `.claude/skills`, `.opencode/skills`, `.hermes/skills`.
+`Imported` has no default root. `Manager::import` copies into the **user** root, so an
+imported skill is `Scope::User` on the next scan. The only way to get `Scope::Imported`
+is `DiscoveryOptions::with_root(Scope::Imported, compat, path)`.
 
 ## Scope vs compat
 
-- **Scope** = trust category (where it lives). Six values.
-- **Compat** = format dialect. `Native`, `AgentsSkills`, `Claude`, `OpenCode`, `Hermes`, `Codex`. Determines which
-  frontmatter fields are expected and how the body is parsed.
+- **Scope** answers "whose skill is this?" — six values.
+- **Compat** answers "which directory convention held it?" — six values, one of which
+  (`Codex`) no root produces.
 
-A skill in `<home>/skills/claude` has scope `User` and compat `Claude`. A skill in `<project>/.agents/skills` has
-scope `Project` and compat `AgentsSkills`.
+A skill in `<home>/skills/claude` is `Scope::User`, `Compat::Claude` — and therefore
+`Community`, not `UserTrusted`. Compat never raises trust.
 
-## Scope and precedence
+## Precedence
 
-When two skills share a name, the candidates are kept in `Catalog::entries[name]` as a `Vec`, sorted by scope
-precedence descending. `resolve(name)` returns the precedence winner; `conflicts()` returns every name with more
-than one candidate. Nothing is dropped by rank — only `disabled` filtering removes a skill from activation.
+When two skills share a directory name, both stay in `Catalog::entries[name]`, sorted
+descending by precedence. `resolve(name)` returns the first; `conflicts()` returns all
+multi-candidate names.
 
-Higher precedence wins: **Persona (60) > Builtin (50) > User (40) > Project (30) > Imported (20) > External (10)** —
-so a user skill shadows a project skill of the same name, and a persona skill shadows both.
+**Persona 60 > Builtin 50 > User 40 > Project 30 > Imported 20 > External 10.**
+
+- A user skill shadows a project skill of the same name.
+- A persona skill shadows a builtin of the same name.
+- A builtin shadows a user skill of the same name.
 
 ## Scope and the CLI
 
-- `vikram skills list --scope <persona|builtin|user|project|imported|external>` filters by scope.
-- `vikram skills create` creates in the user root (scope `User`).
-- `vikram skills import` copies into the user root too; it does not create an `Imported` scope on the next scan
-  (that scope exists only when a caller registers such a root).
-- `vikram skills install` (git) creates in the user root (scope `User`).
+| Command | Where it writes |
+| - | - |
+| `create`, `duplicate`, `import`, `edit`, `delete`, `enable`, `disable` | user root (`Manager::new()`) |
+| `install` (directory, archive, git) | user root |
+| `export` | the destination you give it, outside any root |
 
-## Scope and the trust model
+`vikram skills list --scope <persona\|builtin\|user\|project\|imported\|external>` filters
+the table. `--scope imported` will be empty in a default installation because nothing
+produces that scope.
 
-Trust level is derived from scope + compat + policy. See `docs/skills/permissions.md` for the full `level_for`
-mapping. The key invariant: scope determines the *starting* trust, policy can only downgrade (deny), never upgrade.
+## Scope and the runtime
+
+`SkillRegistry::for_workspace(workspace)` scans user roots and project roots only
+(`DiscoveryOptions::roots_only()` plus those roots), so **builtins are absent from the
+prompt catalogue**. The CLI, which uses `DiscoveryOptions::default()`, does include them.
+This is a real inconsistency: `vikram skills list` shows `skill-author` and `skill-audit`,
+but `skill.load` in a session will not find them.
+
+`for_workspace_and_persona` additionally scans one persona root, which is what the turn loop
+uses.

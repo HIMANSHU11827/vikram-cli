@@ -1,25 +1,20 @@
 # HIVE & BOTS — Implementation Plan
 
-> Verified 2026-11-24: the renames below are real — `vikram entities` is a CLI group
-> (`main.rs`), and the runtime modules are `bots.rs`, `hive_roster.rs`,
-> `hive_chat.rs`. The plan's `hive.rs` / `TeamManager` names are the pre-rename
-> design and do not exist.
+**Design only** — this is a historical implementation plan from before the rename and before the ticket engine; nothing here should be read as current behaviour. The features it planned now exist under different names (see the status block below).
+> Verified against `101895d` on 2026-11-27.
 
-> Status update (2026-11-03): a unified Ticket System has since been implemented
-> (see `docs/tickets.md` and `README.md`), providing the shared engine for Hive
-> teams, independent bots and sub-agents with conversations, participants,
-> permissions, assignments, reports and recovery.
->
-> Renames since this audit: the old `vikram agents` CLI became
-> `vikram entities` (agents are entity rows), `teams` became hive rosters, and
-> the runtime's `agents`/`teams` stores became `bots`/`hive_rosters` — see
-> `docs/RENAME-TEAM-HIVE-AGENT-BOT.md`. Any pre-rename command or table name
-> below is historical.
+> **What actually landed:** the hive/bot/agent surface exists as runtime modules
+> `bots.rs`, `hive_roster.rs`, `hive_chat.rs` and `tickets.rs`; the CLI group is
+> `vikram entities` (plus `vikram bots`, `vikram hive`, `vikram tickets`); the store
+> tables are `bots`, `hive_rosters`, `hive_sessions`, `hive_participants`,
+> `hive_messages` and the ticket tables. `hive.rs` and `TeamManager` from the plan
+> below do not exist. The unified Ticket System (`docs/tickets.md`) is the shared
+> engine the plan asked for. The pre-rename names are historical.
 
-Mission: complete the HIVE (teams) and BOTS (agents) right-panel system inside the existing
-native Rust TUI, wired to the real runtime. No mocks, no duplicates, no hardcoded names.
+Mission (historical): complete the HIVE (teams) and BOTS (agents) right-panel system inside the
+existing native Rust TUI, wired to the real runtime. No mocks, no duplicates, no hardcoded names.
 
-## Audit findings (source of truth)
+## Audit findings at the time (historical — do not read as current)
 
 - Runtime: `RuntimeHandle` (observation + explicit controls only), `AgentManager`/`ManagedAgent`,
   `TaskManager`, `SessionRuntime`, turn loop (`turn.rs`), `EventBus` (tokio broadcast, FIFO).
@@ -27,8 +22,8 @@ native Rust TUI, wired to the real runtime. No mocks, no duplicates, no hardcode
 - TUI: `App` view model folds `RuntimeEvent`s; `layout.rs` already collapses a BOTS panel;
   `panels.rs::bots_panel` renders agents with a global plasma pulse in the title (spec-forbidden)
   and maps Failed/Stopped agents to "Paused" (dishonest).
-- No HIVE/team concept exists anywhere. `AgentRemoved` event and agent cancel token are dead;
-  queued agent continuations lose their task id; `vikram agents` claims seeding that never happens.
+- No HIVE/team concept existed anywhere. `AgentRemoved` event and agent cancel token were dead;
+  queued agent continuations lost their task id; `vikram agents` claimed seeding that never happened.
 
 ## Decisions
 
@@ -44,7 +39,7 @@ native Rust TUI, wired to the real runtime. No mocks, no duplicates, no hardcode
 6. Management: `/team` and `/bot` slash commands + CLI subcommands → real `RuntimeHandle`
    methods → store. The right panel itself stays a selector/overview (no buttons).
 
-## Change chain (dependency order)
+## Change chain (dependency order, as planned)
 
 1. `vikram-contracts`: `TeamId`.
 2. `vikram-store`: `teams` + `team_members` tables, `TeamRow`, CRUD.
@@ -65,5 +60,6 @@ native Rust TUI, wired to the real runtime. No mocks, no duplicates, no hardcode
 
 ## Acceptance mapping
 
-Every item in the mission's §32 checklist is covered by a test or a verification step listed in
-the final report.
+Every item in the mission's §32 checklist is claimed covered by a test or a verification step
+listed in the final report. That report is not in this tree; the coverage claim was not re-checked
+in this pass.

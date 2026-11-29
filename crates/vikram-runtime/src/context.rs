@@ -419,9 +419,32 @@ const INSTRUCTION_FILES: [&str; 4] = [
 ];
 
 /// Ceiling on the assembled instruction ladder, in bytes of content plus labels. A file that does
-/// not fit is dropped whole, never cut — half a rule is worse than a missing one — and the block
-/// ends with a note naming how many files and how many bytes went missing.
+/// not fit whole keeps its beginning — the first lines are where the rules are — and a file with no
+/// budget left is dropped; either way the block ends with a note naming the file, its size and this
+/// limit, so an operator whose `AGENTS.md` did not arrive can see why.
 pub const MAX_INSTRUCTION_BYTES: usize = 24_000;
+
+/// The smallest slice of one file worth sending. Below this a "head" is a title and nothing else,
+/// so the file is reported as dropped instead of pretending a fragment is the rule.
+const MIN_INSTRUCTION_SLICE: usize = 600;
+
+/// What one later file needs on top of its slice: its `## path` heading and the truncation marker.
+const INSTRUCTION_SLICE_OVERHEAD: usize = 300;
+
+/// The beginning of an instruction file, cut on a line boundary so a rule is never split in half.
+fn head_of(text: &str, limit: usize) -> &str {
+    if text.len() <= limit {
+        return text;
+    }
+    let mut end = limit;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    match text.get(..end).and_then(|slice| slice.rfind('\n')) {
+        Some(at) => text.get(..at + 1).unwrap_or(&text[..end]),
+        None => text.get(..end).unwrap_or_default(),
+    }
+}
 
 /// The file cache is a read accelerator, not a store: past this many entries it is cleared
 /// wholesale rather than grown without bound (the next read simply re-caches).
@@ -781,24 +804,52 @@ impl ContextLoader {
              nearest file wins; at the same depth the stricter rule wins. Nothing outranks safety.\n",
         );
         let mut used = 0usize;
-        let mut dropped = 0usize;
-        let mut dropped_bytes = 0usize;
-        for (path, body) in &found {
+        let mut notes: Vec<String> = Vec::new();
+        let total = found.len();
+        for (index, (path, body)) in found.iter().enumerate() {
             let label = path.display().to_string();
-            let cost = label.len() + body.len() + 8;
-            if used + cost > MAX_INSTRUCTION_BYTES {
-                dropped += 1;
-                dropped_bytes += body.len();
+            let heading = label.len() + 8;
+            // Every file after this one keeps a slice, so a huge parent cannot eat the budget the
+            // nearest file needs — the nearest file is the one that wins.
+            let reserved =
+                (MIN_INSTRUCTION_SLICE + INSTRUCTION_SLICE_OVERHEAD) * (total - index - 1);
+            let available = MAX_INSTRUCTION_BYTES.saturating_sub(used + reserved);
+            if heading + body.len() <= available {
+                used += heading + body.len();
+                block.push_str(&format!("\n## {label}\n\n{body}\n"));
                 continue;
             }
-            used += cost;
-            block.push_str(&format!("\n## {label}\n\n{body}\n"));
-        }
-        if dropped > 0 {
-            block.push_str(&format!(
-                "\n[{dropped} instruction files dropped: {dropped_bytes} bytes over the \
-                 {MAX_INSTRUCTION_BYTES}-byte cap]\n"
+            let room = available.saturating_sub(heading);
+            if room < MIN_INSTRUCTION_SLICE {
+                notes.push(format!(
+                    "- {label} ({} bytes): dropped, no budget left under the limit",
+                    body.len()
+                ));
+                continue;
+            }
+            let head = head_of(body, room).trim_end();
+            let marker = format!(
+                "\n… (kept the first {} of {} bytes; the rest is not in this block)",
+                head.len(),
+                body.len()
+            );
+            used += heading + head.len() + marker.len();
+            block.push_str(&format!("\n## {label}\n\n{head}{marker}\n"));
+            notes.push(format!(
+                "- {label} ({} bytes): kept the first {} bytes",
+                body.len(),
+                head.len()
             ));
+        }
+        if !notes.is_empty() {
+            block.push_str(&format!(
+                "\n[{MAX_INSTRUCTION_BYTES}-byte instruction cap — these files did not fit whole:\n"
+            ));
+            for note in &notes {
+                block.push_str(note);
+                block.push('\n');
+            }
+            block.push_str("]\n");
         }
         Some(block)
     }
@@ -944,7 +995,7 @@ mod ladder_tests {
     }
 
     #[test]
-    fn a_huge_ladder_is_truncated_with_a_note() {
+    fn a_huge_ladder_is_trimmed_and_the_note_names_the_limit() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let body = "x".repeat(8_000);
@@ -964,18 +1015,74 @@ mod ladder_tests {
         let text = loader.load_project().render();
 
         assert!(
-            text.contains("instruction files dropped"),
-            "a truncated ladder says so:\n{}",
+            text.contains(&format!("{MAX_INSTRUCTION_BYTES}-byte instruction cap")),
+            "the note names the limit:\n{}",
             &text[..text.len().min(400)]
         );
         assert!(
-            text.contains("bytes over the"),
-            "the note names the bytes dropped"
+            text.contains("8000 bytes"),
+            "the note names the size of what did not fit:\n{text}"
         );
         assert!(
-            text.len() <= MAX_INSTRUCTION_BYTES + 1_024,
+            text.len() <= MAX_INSTRUCTION_BYTES + 2_048,
             "the assembled block stays near the cap, was {} bytes",
             text.len()
+        );
+    }
+
+    #[test]
+    fn a_file_over_the_cap_keeps_its_head_and_the_note_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut body = String::from("first-rule: the head is where the rules are\n");
+        body.push_str(&"x".repeat(30_000));
+        let size = body.len();
+        write(&root.join("AGENTS.md"), &body);
+        let path = root.join("AGENTS.md");
+
+        let text = loader_at(root).load_project().render();
+
+        assert!(
+            text.contains("first-rule: the head is where the rules are"),
+            "the beginning of the file survives:\n{}",
+            &text[..text.len().min(400)]
+        );
+        assert!(
+            !text.contains(&"x".repeat(30_000)),
+            "the tail of the file is not sent"
+        );
+        assert!(
+            text.contains(&path.display().to_string()),
+            "the note names the file that was cut:\n{}",
+            &text[text.len().saturating_sub(600)..]
+        );
+        assert!(
+            text.contains(&format!("{size} bytes")),
+            "the note names the file's size:\n{}",
+            &text[text.len().saturating_sub(600)..]
+        );
+        assert!(
+            text.contains(&format!("{MAX_INSTRUCTION_BYTES}-byte instruction cap")),
+            "the note names the limit"
+        );
+    }
+
+    #[test]
+    fn a_huge_parent_does_not_starve_the_nearest_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(&root.join("AGENTS.md"), &"x".repeat(200_000));
+        write(
+            &root.join("proj").join("AGENTS.md"),
+            "nearest-rule: the workspace file is the one that wins\n",
+        );
+
+        let text = loader_at(root).load_project().render();
+
+        assert!(
+            text.contains("nearest-rule"),
+            "the nearest file keeps a slice of the budget:\n{}",
+            &text[text.len().saturating_sub(800)..]
         );
     }
 

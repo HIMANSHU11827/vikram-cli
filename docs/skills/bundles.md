@@ -1,17 +1,21 @@
 # Bundles
 
-A **bundle** is a named group of skills that are meant to be installed and enabled together. A bundle
-is a file, never a copy: it lists members by name and resolves them against the current catalog, so
-it cannot drift out of sync with the skills it names.
+> Verified against `101895d` on 2026-11-27.
+
+A **bundle** is a named list of skills that belong together. It is a file, never a copy:
+it names members and resolves them against the current catalog, so it cannot drift out of
+sync. Source: `crates/vikram-skills/src/bundle.rs`.
 
 ## Where bundles live
 
-- Directory: `<VIKRAM_HOME>/bundles/` (`paths::bundles_dir()`), i.e. `~/.vikram/bundles/`.
-- One file per bundle, with a `.yaml`, `.yml` or `.json` extension.
-- `BundleIndex::load()` reads the real home; `BundleIndex::load_in(dir)` reads a custom one. A
-  missing directory is an empty index, not an error — bundles are optional.
+- Directory: `<home>/bundles/` — `paths::bundles_dir()`, i.e. `~/.vikram/bundles/`
+  (not under `skills/`).
+- One file per bundle: `.yaml`, `.yml` or `.json`. Extension matching is case-insensitive;
+  the JSON parser is chosen by extension.
+- `BundleIndex::load()` reads the real home. `load_in(dir)` reads an explicit directory. A
+  missing directory is an empty index, not an error.
 
-## Bundle shape
+## Shape
 
 ```yaml
 name: starter
@@ -20,26 +24,41 @@ skills: [skill-a, skill-b]
 optional: [skill-c]
 ```
 
-`skills:` is required and must be non-empty; an empty bundle is treated as a broken file. `optional:`
-members are included by `resolve` only when the catalog has them. A duplicate bundle name keeps the
-first definition and records a `Warning`.
+| Key | Required | Default | Notes |
+| - | - | - | - |
+| `name` | no | the file stem | duplicate names keep the first file and record a `Warning` |
+| `description` | no | `""` | display only |
+| `skills` | **yes** | — | must resolve to at least one valid name; empty is `InvalidBundle` |
+| `optional` | no | `[]` | added only when the catalog has them |
 
-## Resolution semantics
+JSON accepts `skills` as an array or a single string; `optional` must be an array.
 
-- `BundleIndex::resolve(name)` returns `Vec<SkillId>` for a bundle against the default catalog;
-  `resolve_in(name, &Catalog)` takes an explicit one.
-- A required member missing from the catalog is a `SkillError::MissingDependency` — the bundle does
-  not resolve into a partial set.
-- A bundle is **not** auto-installed. It is a declaration; `install`/`enable` are still per-skill.
-- There is no implicit dependency resolution beyond membership.
+Each member must be a valid skill name, so a typo like `data..clean` is `InvalidBundle`,
+not a missing member. Duplicate members collapse.
+
+## Resolution
+
+- `BundleIndex::resolve(name)` resolves against `Catalog::discover(&DiscoveryOptions::default())`.
+- `resolve_in(name, &catalog)` takes an explicit catalog — use this when you already have one,
+  because the default scans the real home.
+- A required member missing from the catalog is `MissingDependency { owner, name }`; a
+  disabled required member is `Disabled`. Either way the bundle fails as a whole — no
+  partial set.
+- Optional members are appended when present and enabled, deduplicated.
 
 ## CLI
 
-- `vikram skills bundles` — list all bundles with member counts.
-- `vikram skills bundle show <name>` — list members with `installed`/`not installed` and a
-  `resolved: N required member(s)` summary.
+```sh
+vikram skills bundles                # name, skill count, optional count, description
+vikram skills bundle show starter    # members with paths or MISSING, optional members with
+                                     # installed/not installed, and a resolve summary
+```
 
-## Non-negotiables
+`bundle show` exits 1 if any required member is missing.
 
-- Bundles never execute skill content. They only group names.
-- A bundle cannot grant permissions or raise trust. Trust is per-skill, per-root.
+## What a bundle is not
+
+- Not an install unit: there is no `install bundle`. Install each member with
+  `vikram skills install`.
+- Not a permission source: it cannot grant tools or raise trust.
+- Not executable: it groups names and nothing else.

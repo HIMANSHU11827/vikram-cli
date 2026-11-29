@@ -1,5 +1,8 @@
 # The daemon
 
+**Implemented** — foreground and background start, a `/proc`-validated lock, signal handling, crash adoption, systemd/launchd/Task Scheduler units and the log files all exist in `crates/vikram-daemon/src/daemon.rs`, `service.rs` and `cli.rs`.
+> Verified against `101895d` on 2026-11-27.
+
 The daemon is a foreground-or-background process that ticks the schedule.
 Nothing about it needs the TUI open.
 

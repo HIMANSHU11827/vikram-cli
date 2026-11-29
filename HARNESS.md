@@ -1,18 +1,22 @@
 # HARNESS.md — Vikram CLI Architecture
 
+> Verified against `101895d` on 2026-11-27. Claims below were checked against the code; anything unverified was removed.
+
 ## Overview
 
-Vikram CLI is a terminal AI runtime built as a Rust workspace. It is a multi-user, multi-entity AI harness supporting Main Agents (Vikram), delegated Agents (sub-agents), dedicated Bots, and Hive group chats.
+Vikram CLI is a terminal AI runtime built as a Rust workspace of 23 crates. It is a multi-user,
+multi-entity harness supporting a Main Agent (Vikram), delegated Agents (sub-agents), dedicated
+Bots, Hives, and a durable work board.
 
 ## Crates
 
 - `vikram-contracts`: stable typed contracts (IDs, messages, policy, journal, trust, versioning, tickets).
-- `vikram-policy`: deny-first permission evaluation with mandatory floor.
-- `vikram-store`: SQLite durable state (sessions, bots, hive rosters, journal, users, profiles, entities, active identity, hive sessions/participants/messages, tickets, ticket participants/messages/assignments/events).
-- `vikram-runtime`: central process state, sessions, sub-agents, bots, hive rosters, providers, tools, memory, skills, MCP, plugins, hook registry (`hooks.rs`), context loader, hive manager, ticket manager, sandbox.
-- `vikram-gateway`: 28 platform adapters + access control + ingress.
+- `vikram-policy`: deny-first permission evaluation with a non-widenable mandatory floor.
+- `vikram-store`: SQLite durable state (sessions, bots, hive rosters, journal, users, profiles, entities, active identity, hive sessions/participants/messages, projects, session workspaces, artifacts, file changes, tickets and their participants/messages/assignments/events, relations, workers, kanban cards, usage, compaction markers).
+- `vikram-runtime`: central process state, sessions, sub-agents, bots, hive rosters, providers, tools, memory, skills, MCP, plugins, hook registry (`hooks.rs`, 14 hook points), context loader, hive manager, ticket manager, sandbox integration, orchestrator/worker store, verification and cross-check.
+- `vikram-gateway`: 28 platform modules + access control + ingress + delivery ledger.
 - `vikram-daemon`: scheduled jobs — cron + event triggers, retries, delivery targets, heartbeats, quiet hours.
-- `vikram-sandbox`: OS-level isolation (bubblewrap/seatbelt/landlock; honest pass-through where unavailable).
+- `vikram-sandbox`: OS-level isolation (bubblewrap on Linux, Seatbelt on macOS; honest pass-through where neither is available — Windows has a Job-Objects stub only, and Landlock is detected but not applied).
 - `vikram-terminals`: remote terminal backends (local/docker/ssh).
 - `vikram-codeindex`: tree-sitter symbol index + repo map.
 - `vikram-acp`: Agent Client Protocol client + server (JSON-RPC 2.0 over stdio).
@@ -22,17 +26,29 @@ Vikram CLI is a terminal AI runtime built as a Rust workspace. It is a multi-use
 - `vikram-cli`: Clap CLI entry point.
 - `vikram-mcp`: MCP server.
 - `vikram-evolution`: self-evolution engine (experiences, reflection, memory, skills, optimization).
-- `vikram-voice`: voice transport scaffold (`vikram voice status|listen|say`; helper-driven, no audio engines yet).
+- `vikram-voice`: local voice I/O — capture and playback through `cpal`, ASR through vendored
+  `wavo` (or the opt-in Cactus engine), TTS through piper/espeak-ng, plus opt-in cloud STT/TTS
+  with fallback to the local engine.
+- `vikram-cactus` / `vikram-cactus-sys`: safe handle and raw bindings for the optional Cactus
+  Compute engine (speech, vision, tool routing). Off by default.
+- `vikram-gpu`: GPU preprocessing (wgpu/Vulkan) for the pixel and audio work around Cactus.
+- `vikram-link`: HTTP + WebSocket link API for remote devices.
+- `vikram-companion`: CPU RGBA renderer for the companion sphere (`#![forbid(unsafe_code)]`).
+- `vikram-companion-overlay`: Wayland layer-shell presence, click-through input region.
 
 ## Core Entities
 
 - **User**: human using the CLI. Multiple users, isolated data.
 - **Profile**: working context of a user. Multiple per user.
-- **Main Agent (Vikram)**: primary orchestrator and a personal AI assistant with a real personality — a friend and family member to the user, virtually present, still in active development. Not a robot and not just a CLI; a proper AI assistant person, primarily private while supporting multiple users (family and friends). Remembers and understands the user, helps with many tasks, and never sugarcoats — honest and direct, like a true friend. Chats politely and clearly. Owns SOUL/INSTRUCTIONS/MEMORY/TOOLS.md.
-- **Agent**: delegated sub-agent worker. Owns its own context files.
-- **Bot**: dedicated-purpose AI assistant. Owns its own context files.
-- **Hive**: group chat of agents/bots/mixed. Not an entity. Supports sequential and parallel execution.
-- **Hive roster**: reusable group configuration for hives (renamed from teams — see `docs/RENAME-TEAM-HIVE-AGENT-BOT.md`).
+- **Main Agent (Vikram)**: primary orchestrator and personal AI assistant. Owns
+  SOUL/INSTRUCTIONS/MEMORY/TOOLS.md.
+- **Agent**: delegated sub-agent worker. Owns its own context files, runs under a narrowed
+  capability scope.
+- **Bot**: dedicated-purpose AI assistant. Owns its own context files and tickets.
+- **Hive**: group chat of agents/bots/mixed. Not an entity. Supports sequential and parallel
+  execution.
+- **Hive roster**: reusable group configuration for hives (JSON at `~/.vikram/hive-roster.json`,
+  with `hive_rosters` / `hive_roster_members` tables in the store).
 - **Ticket**: one persistent unit of work shared by Hive teams, independent bots and sub-agents.
   Carries owner, participants, permissions, conversation, assignments, progress, history, reports.
 
@@ -44,24 +60,51 @@ descriptive metadata, never permissions — permissions are enforced independent
 
 ## Context Loading
 
-Centralized `ContextLoader` (`vikram-runtime/src/context.rs`) resolves and loads only relevant, authorized Markdown files per request with caching, mtime-based invalidation, token budgeting, and duplicate prevention.
+Centralized `ContextLoader` (`vikram-runtime/src/context.rs`) resolves and loads only relevant,
+authorized Markdown files per request with caching, mtime-based invalidation, token budgeting, and
+duplicate prevention. The instruction ladder (`AGENTS.md`, `CLAUDE.md`, `.vikram/AGENTS.md`,
+`.opencode/AGENTS.md`) is capped at `MAX_INSTRUCTION_BYTES = 24_000`.
 
 ## Memory
 
-Isolated per user/profile/entity. SQLite-backed (`MemoryStore`). Controlled creation/retrieval/update with ownership.
+Isolated per user/profile/entity in the owned tables. SQLite-backed (`MemoryStore`). Per-turn
+recall is hybrid (BM25 over FTS5, token overlap, recency, importance, embedding cosine when one is
+available) and confined to host-controlled scopes (`global` plus the current session id).
 
 ## Storage
 
-SQLite for runtime state; Markdown for identity/instructions/preferences. Transactions for concurrent updates.
+SQLite for runtime state; Markdown for identity/instructions/preferences. Transactions for
+concurrent multi-table writes; append-only journal per session.
 
 ## Permissions
 
-Deny-first policy + mandatory floor + posture modes. Runtime-enforced.
+Deny-first policy + mandatory floor + posture modes, all runtime-enforced. In the default `ask`
+posture reads run, in-workspace writes run, ordinary in-workspace commands run (a denylist always
+stops for a prompt: privilege escalation, disk formatting, out-of-workspace recursive deletes and
+redirects, download-piped-to-shell, `git push`), and read-only network fetches run while network
+writes ask. `security.ask_for_every_command` restores ask-before-any-command;
+`security.allow_push` gates `git push`.
+
+## Tools
+
+125 tools are registered; a request carries 13 by default (`ToolFamily::Core`). Families are
+admitted by cheap session facts and capped at 40 tools / 4000 schema tokens; everything else is
+reachable through `tools.search`, and a tool that gets called becomes sticky.
+
+## Verification
+
+A turn that edited files and has no passing evidence since the last edit is sent back to check
+itself, up to `verification_nudge_limit` nudges (default 3); the held answer is delivered when the
+budget runs out. Evidence must post-date the last edit.
 
 ## Execution Flow
 
-User -> Vikram -> (direct | agent delegation | bot invocation | hive) -> result -> user.
+User -> Vikram -> (direct | agent delegation | bot invocation | hive | worker) -> result -> user.
 
 ## CLI Commands
 
-sessions, config, doctor, allow, tools, mcp, skills, users, profiles, entities, hive, tickets.
+`tui` (default), `chat`, `steer`, `sessions`, `project`, `workspace`, `files`, `bots`, `config`,
+`presets`, `doctor`, `voice`, `init`, `allow`, `tools`, `mcp`, `skills`, `plugins`, `transforms`,
+`modules`, `registry`, `module`, `users`, `profiles`, `entities`, `hive`, `tickets`, `learning`,
+`evolution`, `memory`, `workers`, `kanban`, `daemon`, `heartbeat`, `cron`, `jobs`, `gateway`,
+`link`, `companion`, `bench`, `dist`.

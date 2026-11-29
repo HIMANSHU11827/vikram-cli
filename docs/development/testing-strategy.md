@@ -1,10 +1,62 @@
 # VIKRAM testing strategy
 
+> Verified against `101895d` on 2026-11-27. **Status:** Partial — §1-§9 are a proposal, and the
+> commands that actually work on this checkout are §0. Nothing in §3-§6 exists in the tree.
+> The measured facts in §0 (24 workspace members, 156 GB `target/`, the clippy exclusion) were read
+> from the repo, not from a full suite run; the suite was not executed in this pass.
+
 Status: proposal v1 (2026-10-31), grounded in `docs/research/benchmarks/agent-benchmark-landscape.md`.
 Principle: **everything below the model boundary is deterministic and belongs in CI; everything
 above it is stochastic and belongs in a logged eval harness with statistics, not assertions.**
 VIKRAM rejects mock *production* providers; a scripted fake provider exists ONLY as a test
 fixture (see "Fake provider containment").
+
+## 0. Running the suite on this machine
+
+This repo is 23 crates plus one implicit member and builds to a very large `target/`. Read this
+before copying a command out of `AGENTS.md` or §8.
+
+**Why not the full workspace by default.** `target/` in this checkout measured **156 GB** (147 GB
+`debug` + 9 GB `release`). `cargo build --workspace` / `cargo test --workspace` re-link 24 crates
+and will fill a normal disk and take a long time. CI does run the full workspace — on a clean
+hosted runner with a cache, which is a different machine from a laptop.
+
+**24 members, not 23.** `vendor/wavo` is a path dependency of `crates/vikram-voice` that sits
+inside the workspace directory, so cargo treats it as an implicit workspace member:
+`cargo metadata` reports 24. That is why a workspace clippy run also lints third-party code.
+
+Per-crate is the default loop:
+
+```sh
+cargo fmt --all -- --check                    # cheap, always safe
+cargo test -p vikram-runtime --lib            # one crate, lib tests
+cargo test -p vikram-runtime --lib -- some_filter   # one test or module
+cargo test -p vikram-evolution                # lib + tests/ directory
+cargo test -p vikram-cli
+cargo clippy -p vikram-runtime --all-targets
+```
+
+Useful crate names for a targeted run: `vikram-runtime` (the harness: `turn`, `compaction`,
+`memory`, `learning`, `orchestrator`, `tools/*`), `vikram-store`, `vikram-tui`, `vikram-evolution`,
+`vikram-cli`, `vikram-voice`, `vikram-daemon`, `vikram-policy`, `vikram-mcp`, `vikram-skills`.
+
+Workspace-wide, when you actually need it:
+
+```sh
+cargo test  --workspace --exclude wavo
+cargo clippy --workspace --all-targets --exclude wavo
+```
+
+`--exclude wavo` is the flag that matters, not `--no-deps`: the vendored ASR crate is a member, so
+`--no-deps` does not stop clippy from linting it. Its lints are third-party, pre-existing, and not
+something a change to this repo should have to fix. For a single package `--no-deps` is harmless
+but redundant (clippy already lints only the selected package's code).
+
+**What CI actually runs** (`.github/workflows/ci.yml`, and it — not §8 — is the gate):
+`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features` **without**
+`-D warnings`, `cargo test --workspace --all-targets`, `cargo doc --workspace --no-deps`, plus a
+nightly fmt+clippy canary. `--all-features` is not in the local commands above; add it if your
+change touches a feature gate.
 
 > **Implementation status (2026-11-24):** this is a **proposal, not a description of the
 > tree**. Adopted: `.github/workflows/ci.yml` runs `cargo fmt --check`, `cargo test

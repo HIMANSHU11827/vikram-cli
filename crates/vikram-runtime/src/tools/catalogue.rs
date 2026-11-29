@@ -8,7 +8,9 @@
 //! are the wire contract.
 //!
 //! `tools.search` closes the other half of the bargain: a family that is not in the request is
-//! still callable if the model names it, and discovery makes it stay callable for the session.
+//! still callable if the model names it, and discovery makes it stay callable for the session. It
+//! reads the whole registry, not the admitted part of it, so a family nothing ever advertises — the
+//! `Meta` tools — is still findable by name and by purpose.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
@@ -16,7 +18,6 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 use vikram_contracts::{ActionKind, PermissionRequest, SideEffect, Trust, VikramError};
 
-use crate::tools::families::{ToolFamily, family_of};
 use crate::tools::*;
 
 /// One tool's prose: the whole description and the parameter descriptions that were missing.
@@ -29,35 +30,25 @@ struct Refinement {
 const REFINEMENTS: &[Refinement] = &[
     Refinement {
         name: "fs.read",
-        description: "Read a text file inside the workspace, one numbered line per line. Use \
-                      `search.text` when you cannot name the file; page with `offset`/`limit`, \
-                      because the default stops at 2000 lines and a short answer does not mean the \
-                      file ended. A binary file is refused, not decoded.",
+        description: "Read a text file in the workspace, one numbered line per line; page with \
+                      `offset`/`limit`, because the default stops at 2000 lines. Use `fs.glob` \
+                      when you know only a name's shape; a binary is refused, not decoded.",
         params: &[
-            (
-                "path",
-                "file to read, relative to the workspace root; a path outside it is refused",
-            ),
+            ("path", "file to read, relative to the workspace root"),
             (
                 "offset",
-                "1-based line to start from (default 1); output line numbers stay absolute",
+                "1-based line to start from; numbers stay absolute",
             ),
-            (
-                "limit",
-                "maximum lines to return (default 2000); the reply says when it stopped early",
-            ),
+            ("limit", "maximum lines to return (default 2000)"),
         ],
     },
     Refinement {
         name: "fs.write",
-        description: "Create or overwrite a whole text file inside the workspace, creating parent \
-                      directories. Use `fs.edit` to change part of an existing file: here, whatever \
-                      you omit is deleted. Returns the byte count written.",
+        description: "Create or overwrite a whole text file, creating parent directories. Use \
+                      `fs.edit` to change part of an existing file: here, whatever you omit is \
+                      deleted.",
         params: &[
-            (
-                "path",
-                "file to write, relative to the workspace root; missing parents are created",
-            ),
+            ("path", "file to write, relative to the workspace root"),
             (
                 "content",
                 "the complete contents; this replaces the file, it does not append",
@@ -67,9 +58,8 @@ const REFINEMENTS: &[Refinement] = &[
     Refinement {
         name: "fs.edit",
         description: "Replace an exact substring in a file and change nothing else. `old_string` \
-                      must occur exactly once, so include a line of context to make it unique, or \
-                      the call is refused and the file is untouched. Use `fs.write` for a \
-                      whole-file replacement.",
+                      must occur exactly once, so include context to make it unique, or the call \
+                      is refused and the file is untouched.",
         params: &[
             ("path", "file to edit, relative to the workspace root"),
             (
@@ -78,69 +68,128 @@ const REFINEMENTS: &[Refinement] = &[
             ),
             (
                 "new_string",
-                "text to put in its place; an empty string deletes the match",
+                "text to put in its place; empty deletes the match",
             ),
         ],
     },
     Refinement {
         name: "fs.list",
-        description: "List one directory inside the workspace, marking directories with `/` and \
-                      skipping `.git` and `target`. Use it to learn a layout; it does not recurse, \
-                      and `search.text` is faster once you know the path.",
+        description: "List one directory inside the workspace, marking directories with `/`. It \
+                      does not recurse and skips `.git`/`target`: use `fs.glob` for a pattern \
+                      across the tree.",
         params: &[(
             "path",
-            "directory to list, relative to the workspace root (default `.`)",
+            "directory to list (default `.`), relative to the workspace root",
         )],
     },
     Refinement {
+        name: "fs.glob",
+        description: "Find files by path pattern across the workspace (`**/*.rs`), newest first. \
+                      Use it when you know the shape of a name but not its directory; `search.text` \
+                      needs contents to match, this needs only a path.",
+        params: &[
+            ("pattern", "glob to match, relative to the workspace root"),
+            ("limit", "maximum paths to return"),
+        ],
+    },
+    Refinement {
         name: "search.text",
-        description: "Search workspace files for text, ripgrep-style; respects `.gitignore` and \
-                      skips binaries. Use it to find every mention of a symbol before editing, and \
-                      `fs.read` once you know the file. A regex needs `is_regex`; otherwise the \
-                      pattern is literal.",
-        params: &[],
+        description: "Search workspace files for text, ripgrep-style: respects `.gitignore`, skips \
+                      binaries, prints `path:line:column: text`. Use it to find every mention of a \
+                      symbol before editing; `fs.glob` finds a file by name instead.",
+        params: &[
+            ("query", "text to find, or a pattern when `is_regex` is set"),
+            ("is_regex", "treat `query` as a regex, not literal text"),
+            ("case_sensitive", "match case"),
+            ("glob", "only search files matching this glob"),
+            ("context_lines", "context lines around each match"),
+            ("max_results", "cap on matches (hard cap 500)"),
+            ("path", "file or directory to search (default `.`)"),
+        ],
     },
     Refinement {
         name: "shell.run",
         description: "Run one shell command in the workspace and return stdout and stderr. Use \
-                      `verify` for build+test and a specific tool wherever one exists. There is no \
-                      stdin, so a command that prompts hangs until its timeout.",
+                      `verify` for build+test and a specific tool wherever one exists: an imitation \
+                      loses the structured result. There is no stdin, so a prompt hangs.",
+        params: &[
+            ("command", "the command line; it runs in the workspace root"),
+            ("timeout_ms", "kill it after this many milliseconds"),
+        ],
+    },
+    Refinement {
+        name: "web.search",
+        description: "Search the web and return result snippets. Use `research` when a question \
+                      needs several searches merged; snippets are truncated, so fetch before \
+                      quoting.",
+        params: &[
+            ("query", "what to search for, in natural language"),
+            ("limit", "maximum results to return (default 5)"),
+        ],
+    },
+    Refinement {
+        name: "memory.save",
+        description: "Persist a key/value pair to durable memory. Use it for a fact worth having in \
+                      a later session — a preference, a path, a decision — not this turn's scratch \
+                      work; `memory.search` reads it back.",
         params: &[
             (
-                "command",
-                "the command line; it runs through the platform shell in the workspace root",
+                "key",
+                "name to store it under; saving the same key again replaces it",
             ),
             (
-                "timeout_ms",
-                "kill it after this many milliseconds; omit for the runtime's limit",
+                "value",
+                "what to remember, written so it stands with no conversation around it",
+            ),
+            (
+                "scope",
+                "whose memory: omit for this bot or the global scope",
+            ),
+        ],
+    },
+    Refinement {
+        name: "memory.search",
+        description: "Search durable memory by substring. Look here before asking for something \
+                      the user may already have said; `session.search` finds whole past \
+                      conversations instead of stored facts.",
+        params: &[
+            ("query", "text to look for inside stored keys and values"),
+            (
+                "scope",
+                "whose memory to read: omit for this bot or the global scope",
             ),
         ],
     },
     Refinement {
         name: "spawn_worker",
-        description: "Start a background worker on a typed brief and return its id; read the result \
-                      with `worker.collect`. The worker cannot see this session, so the brief must \
-                      stand alone; do the work yourself when it needs this conversation.",
+        description: "Start a background worker on a typed brief and return its id; read the \
+                      result with `worker.collect`. It cannot see this session, so the brief must \
+                      stand alone. Use it for work that is separable, not for what needs this talk.",
         params: &[
             (
                 "objective",
-                "the one job it must finish, stated as a result rather than a topic",
+                "the one job it must finish, as a result not a topic",
             ),
             (
                 "output_format",
-                "the shape its answer must take; that answer is all you will see",
+                "the shape its answer must take; that is all you see",
             ),
             (
-                "boundary",
-                "what it must never do; it has no memory of being told twice",
+                "tool_allowlist",
+                "tools it may call; anything else is refused",
             ),
+            ("file_scope", "absolute subtrees it may touch"),
+            ("boundary", "what it must never do"),
+            ("model", "model it runs on; omit to inherit"),
+            ("effort", "reasoning effort; omit to inherit"),
+            ("max_turns", "turn budget before it is marked partial"),
         ],
     },
     Refinement {
         name: "git",
-        description: "Run one read-only git subcommand (`status`, `diff`, `log`, `branch`, `show`). \
-                      Use it to see what changed before editing or to find the commit behind a \
-                      line; use `shell.run` for anything that writes. There is no add or push here.",
+        description: "Run one read-only git subcommand (`status`, `diff`, `log`, `branch`, `show`) \
+                      to see what changed before editing or find the commit behind a line. Use \
+                      `shell.run` for writes: this cannot add or push.",
         params: &[
             ("subcommand", "the read-only subcommand to run"),
             (
@@ -151,14 +200,88 @@ const REFINEMENTS: &[Refinement] = &[
         ],
     },
     Refinement {
-        name: "web.search",
-        description: "Search the web and return result snippets (Bing HTML, or Brave with a key). \
-                      Use `research` when a question needs several searches merged; snippets are \
-                      truncated, so fetch a page before quoting it.",
+        name: "verify",
+        description: "Run the build and tests for this change and report pass or fail per step, \
+                      naming the files to repair. It proves nothing unless you say what the change \
+                      must contain: declare `expect` and/or `expected_changes`.",
         params: &[
-            ("query", "what to search for, in natural language"),
-            ("limit", "maximum results to return (default 5)"),
+            ("strict", "default true: an unmet expectation fails the run"),
+            (
+                "max_attempts",
+                "attempts the loop may run (default 1, cap 10)",
+            ),
+            (
+                "expected_changes",
+                "workspace-relative paths the change must have modified",
+            ),
+            (
+                "expect",
+                "substrings the changed files' new content must contain",
+            ),
         ],
+    },
+    // The three trackers overlap, and a model given all three picks at random. Each says which
+    // question it answers, so the choice is a fact about the work rather than a coin toss.
+    Refinement {
+        name: "update_plan",
+        description: "Replace this session's step list: the checklist the operator watches for \
+                      the turn you are in. Send every step each time. For an item that must outlive \
+                      the turn use `task`; for work another session claims, `kanban.*`.",
+        params: &[("steps", "the whole plan, in order")],
+    },
+    Refinement {
+        name: "task",
+        description: "Create, list or update one task persisted in `$VIKRAM_HOME/tasks.json`: a \
+                      durable item that outlives this turn. Use `update_plan` for the steps of the \
+                      turn you are in, and `kanban.*` for work a session or bot claims and reports.",
+        params: &[
+            ("action", "create, list, or update one task"),
+            ("title", "what the task is, for `create`"),
+            (
+                "description",
+                "the detail someone else would need, for `create`",
+            ),
+            ("id", "the task to change, for `update`"),
+            ("status", "where it stands after this call"),
+        ],
+    },
+    Refinement {
+        name: "kanban.create",
+        description: "Put a card on the durable board that sessions and bots claim from. With no \
+                      `depends_on` it is `ready` work a session claims with `kanban.claim`; with \
+                      dependencies it stays `todo` until they are `done`. Use it for work \
+                      dispatched across sessions — the turn's own checklist is `update_plan` and a \
+                      single durable item is `task`.",
+        params: &[],
+    },
+    Refinement {
+        name: "kanban.list",
+        description: "List cards on the durable board, optionally filtered by status or assignee. \
+                      This is the queue other sessions are working from; the turn's own steps are \
+                      `update_plan`.",
+        params: &[],
+    },
+    Refinement {
+        name: "kanban.claim",
+        description: "Claim a `ready` card for this session or bot so no other session takes it, \
+                      then report on it with `kanban.update`. Use it for work that was dispatched \
+                      here — not for the steps of the turn you are in, which are `update_plan`.",
+        params: &[],
+    },
+    Refinement {
+        name: "kanban.update",
+        description: "Report where a claimed card stands: `running` to `review`, `done`, `failed` or \
+                      back to `ready`; `review` to `done` or `failed`; `failed` may retry via \
+                      `ready`. Notes are appended for whoever picks it up next. The turn's own \
+                      progress is `update_plan`, not this.",
+        params: &[],
+    },
+    Refinement {
+        name: "kanban.show",
+        description: "Show one card in full: status, assignee, claiming session, notes and history. \
+                      Read it before claiming or reporting, so the board stays the record of what \
+                      actually happened.",
+        params: &[],
     },
 ];
 
@@ -206,9 +329,14 @@ impl ToolSearch {
         }
     }
 
-    /// Everything the host can currently run, minus tools the operator switched off. The tools a
-    /// request already carries (`core`, `meta`) are not deferred, so discovery does not spend its
-    /// answer on schemas the model is looking at.
+    /// Everything the host can currently run, minus tools the operator switched off — every
+    /// family, including the ones a request never carries.
+    ///
+    /// There is deliberately no family filter here. The `Meta` family is never advertised by any
+    /// request, so a filter that skipped it would leave five tools (the verification ledger, the
+    /// permission probe, and the skill browser with `skill.read`) reachable only by guessing an
+    /// exact name — which is not a route, it is luck. A tool that a request already carries may
+    /// come back too; that costs one line of the answer and keeps the rule simple enough to trust.
     fn catalogue(&self) -> Vec<ToolSpec> {
         let tools: Vec<Arc<dyn Tool>> = self
             .tools
@@ -222,12 +350,6 @@ impl ToolSearch {
             .into_iter()
             .map(|tool| tool.spec())
             .filter(|spec| !disabled.contains(&spec.name))
-            .filter(|spec| {
-                !matches!(
-                    family_of(&spec.name),
-                    Some(ToolFamily::Core) | Some(ToolFamily::Meta)
-                )
-            })
             .map(refine)
             .collect()
     }
@@ -238,19 +360,18 @@ impl Tool for ToolSearch {
         ToolSpec {
             name: "tools.search".into(),
             description:
-                "Find a tool that this request did not carry, by name or by what it does, \
-                          and return its full schema. Use it when the work needs a capability you \
-                          were not given — playback, browser, desktop, delegation, code index, \
-                          memory, plugins — instead of running a shell command to imitate it. A \
-                          match becomes callable for the rest of the session; there is no need to \
-                          search for the same tool twice."
+                "Find a tool this request did not carry, by name or by what it does, and get its \
+                          schema back. It searches every registered tool — playback, browser, desktop, \
+                          code index, research, plugins, the skill browser, the verification ledger — \
+                          so nothing is out of reach. Try it before imitating a capability with \
+                          `shell.run`. A match stays callable for the rest of the session."
                     .into(),
             schema: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "what the tool should do, or part of its name (e.g. \"play music\", \"browser\", \"spawn worker\")"
+                        "description": "what the tool should do, or part of its name (e.g. \"play music\", \"browser\", \"read a skill reference\", \"verify status\")"
                     },
                     "limit": {
                         "type": "integer",
@@ -541,6 +662,81 @@ mod tests {
                 .iter()
                 .any(|spec| spec.name == "computer.click"),
             "a tool called without being advertised becomes sticky instead of failing"
+        );
+    }
+
+    /// The family no request advertises. A filter here would leave these five reachable only by
+    /// guessing an exact name, which is not a route.
+    const META: [&str; 5] = [
+        "verify.status",
+        "permission.check",
+        "skill.list",
+        "skill.search",
+        "skill.read",
+    ];
+
+    #[test]
+    fn every_tool_in_an_unavertised_family_is_discoverable_by_name() {
+        let registry = registry();
+        let search = registry.searcher();
+
+        for name in META {
+            let output = search
+                .run(
+                    &json!({"query": name, "limit": 20}),
+                    &ToolContext::default(),
+                )
+                .expect("the search runs");
+            assert!(output.ok, "`{name}`: {}", output.content);
+            assert!(
+                output.content.contains(&format!("\"name\": \"{name}\"")),
+                "`{name}` cannot be discovered: {}",
+                output.content
+            );
+        }
+    }
+
+    #[test]
+    fn a_meta_tool_is_discoverable_by_purpose_as_well_as_by_name() {
+        let registry = registry();
+        let output = registry
+            .searcher()
+            .run(
+                &json!({"query": "verification ledger gaps", "limit": 20}),
+                &ToolContext::default(),
+            )
+            .expect("the search runs");
+
+        assert!(output.ok, "{}", output.content);
+        assert!(
+            output.content.contains("verify.status"),
+            "the ledger must be findable by what it does, not only by its exact name: {}",
+            output.content
+        );
+    }
+
+    #[test]
+    fn a_discovered_meta_tool_becomes_part_of_the_next_request() {
+        let registry = registry();
+        let advertised = |registry: &ToolRegistry| {
+            registry
+                .specs_for_mode(vikram_contracts::PermissionMode::Ask)
+                .iter()
+                .any(|spec| spec.name == "skill.read")
+        };
+        assert!(
+            !advertised(&registry),
+            "no family ever advertises `skill.read`, so it starts out of the request"
+        );
+
+        registry
+            .searcher()
+            .run(&json!({"query": "skill.read"}), &ToolContext::default())
+            .expect("the search runs");
+
+        assert!(
+            advertised(&registry),
+            "discovery is the way in: a found tool must ride the next request"
         );
     }
 

@@ -1,5 +1,8 @@
 # VIKRAM MCP Architecture
 
+> **Implemented** — one STDIO client, one STDIO server, a static discovery catalogue and a persisted visibility toggle; every claim below was read out of `crates/vikram-mcp` at this commit.
+> Verified against `101895d` on 2026-11-27.
+
 ## Components
 
 ### MCP Client (`vikram-mcp` crate, `client.rs`)
@@ -8,6 +11,7 @@
 - Connects on startup, discovers tools, registers them in ToolRegistry as `mcp.{server}.{tool}`
 - The runtime owns configuration; this crate owns the wire
 - Config: `~/.vikram/mcp.json`
+- Transport: **STDIO only**. No Streamable HTTP, no SSE.
 
 ### MCP Server (`vikram-mcp` crate, `server.rs`)
 - `McpServer` — JSON-RPC 2.0 server over STDIO

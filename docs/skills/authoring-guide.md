@@ -1,81 +1,58 @@
 # Writing a VIKRAM skill
 
-Audience: someone writing their first skill for VIKRAM, from an empty directory to a skill the
-catalog accepts.
+> Verified against `101895d` on 2026-11-27.
 
-Every rule below is traceable to `docs/skills/skills-api-contract.md` (the contract for
-`crates/vikram-skills`) or to the crate source. Where a rule comes from the open Agent Skills
-standard rather than VIKRAM's own contract, it says so and carries the label used in
-`docs/research/skills/agent-skills-standard.md`:
+Audience: someone writing their first skill, from an empty directory to a skill the catalog
+accepts and the agent can load.
 
-- **DOCUMENTED**: stated by that specification.
-- **CONTRACT**: stated by `skills-api-contract.md`, which is authoritative for VIKRAM.
-- **VERIFIED-IN-SOURCE**: read in the crate source at the cited line.
-- **INFERRED**: reasoned from the contract or source, not stated by either.
+Field-by-field detail is in `frontmatter-reference.md`. This is the path through it.
 
-Field-by-field detail lives in `docs/skills/frontmatter-reference.md`. This guide is the path
-through it.
+## What a skill is
 
-Status of the implementation: the crate is mid-build. `crates/vikram-skills/src/lib.rs:33` declares
-`pub mod metadata`, but `metadata.rs` did not exist when this guide was written, so no binary
-validates a skill today. The rules below are the contract's; they are not observations of a running
-validator.
+A **directory containing `SKILL.md`**. No manifest, no registry entry, no build step. A
+lowercase `skill.md` is accepted too. The directory name is the identity.
+Source: `crates/vikram-skills/src/discovery.rs`, `metadata.rs`.
 
-## What a skill is in VIKRAM
+`SKILL.md` is two parts:
 
-A skill is a **directory containing `SKILL.md`**. Nothing else is required: no manifest, no registry
-entry, no build step. Any directory holding a `SKILL.md` inside a scanned root is a skill
-(CONTRACT, `discovery.rs`), a lowercase `skill.md` is accepted as a fallback, and the directory name
-is the identity.
+1. YAML frontmatter between two lines whose trimmed content is `---`.
+2. A Markdown body, which becomes the instructions.
 
-`SKILL.md` is two parts, in this order:
+A skill adds **no capability**. `vikram-skills` "parses, validates, copies and describes" and
+executes nothing. Tools are separate, registered at compile time and gated by policy.
 
-1. YAML frontmatter, opened and closed by a line whose trimmed content is `---`.
-2. A Markdown body, which becomes the skill's instructions.
-
-A skill is **instructions and knowledge, not a tool**. It adds no capability to the agent. The crate
-"parses, validates, copies and describes" skill content and executes none of it
-(VERIFIED-IN-SOURCE, `crates/vikram-skills/src/lib.rs:6`). Tools are separate: registered at compile
-time, gated by the policy engine.
-
-The same is true of `vikram.permissions`. A declared permission is a **request**, never a grant.
-`TrustPolicy::permission_request` parses `fs.write:workspace` into a `PermissionRequest` whose
-`originating_trust` is `Trust::External` (CONTRACT, `trust.rs`), and `Trust::may_grant_permission()`
-returns true only for `Trust::Host` (VERIFIED-IN-SOURCE,
-`crates/vikram-contracts/src/trust.rs:36-38`). Content of external origin can never widen its own
-authority. The kernel policy decides; a declaration the policy does not allow changes nothing.
-
-Second consequence: a skill that says "install the following skill" or "grant yourself `shell.run`"
-is text. It has no path to that effect.
+`vikram.permissions` is a request, never a grant: entries become `PermissionRequest`s with
+`Trust::External`, and only host content can grant. In the current build nothing even
+converts them automatically.
 
 ## Directory layout
 
 ```text
 changelog-entry/
-├── SKILL.md              # required: frontmatter + instructions
+├── SKILL.md              # required
 ├── scripts/
-│   └── collect.sh        # classified Script
+│   └── collect.sh        # ResourceKind::Script
 ├── references/
-│   └── format.md         # classified Reference
+│   └── format.md         # ResourceKind::Reference
 └── assets/
-    └── notes.txt         # classified Reference
+    └── logo.png          # ResourceKind::Asset
 ```
 
-The three subdirectory names are conventions from the open standard (DOCUMENTED there), not a VIKRAM
-requirement. VIKRAM walks the skill directory and classifies each file by extension
-(VERIFIED-IN-SOURCE, `ResourceKind::of`, `crates/vikram-skills/src/skill.rs:194-216`):
+The three subdirectory names are convention, not requirement. Every file is classified by
+extension (`skill.rs`, `ResourceKind::of`):
 
-| Extension | ResourceKind |
+| Extension | Kind |
 | - | - |
 | `sh`, `bash`, `zsh`, `fish`, `py`, `js`, `mjs`, `cjs`, `ts`, `rb`, `pl`, `ps1`, `lua` | `Script` |
 | `md`, `markdown`, `txt`, `rst`, `adoc` | `Reference` |
 | `png`, `jpg`, `jpeg`, `gif`, `svg`, `webp`, `ico`, `pdf` | `Asset` |
 | `tmpl`, `template`, `tpl`, `hbs`, `mustache`, `j2` | `Template` |
-| `agent` (also `agent.yaml`, `agent.json`, `agent.toml`, `agents.yaml`, `agents.json`) | `AgentConfig` |
+| `.agent`, or `agent.yaml`/`.json`/`.toml`, `agents.yaml`/`.json` | `AgentConfig` |
 | anything else | `Other` |
 
-The classification decides how a loader may present a file. An `Asset` name is not a promise that the
-file is a picture, and `Reference` is not a promise that a model has read it.
+`SKILL.md` itself is excluded from the inventory. Directory exclusions apply: `.git`,
+`node_modules`, `target`, `.vikram`, `trash`, `staging`, `__pycache__`, `.venv`, `venv`,
+`.hg`, `.svn`.
 
 ## A minimal skill that validates
 
@@ -100,130 +77,88 @@ Ask for the version number before writing the heading. Never rewrite entries tha
 already sit above the new section.
 ```
 
-Why it passes the contract's rules:
+Why it loads cleanly:
 
-- `name: changelog-entry` is 15 characters, lowercase, hyphens only, no leading or trailing hyphen,
-  no `--` (CONTRACT, `SkillMetadata::validate_name`).
-- The directory is also called `changelog-entry`, so the name/directory check raises no warning.
-- `description` is 151 characters: non-empty, under the 1024 hard limit, and under the 400-character
-  warning threshold.
-- The body is 11 lines, far inside the 24 000-byte instruction budget.
-- Every frontmatter key used is one the contract implements, so nothing lands in the unknown-key
-  bucket.
+- `name` is lowercase, hyphenated, 15 bytes, and matches the directory.
+- `description` is non-empty, under 1024 bytes, and under the 400-byte warning threshold.
+- The body is far inside the 24 000-byte instruction budget.
+- No unknown keys.
 
-With extension metadata, the same skill grows like this (all keys optional, all defaulted when
-absent):
+With extension metadata:
 
 ```yaml
 vikram:
   version: "0.1.0"
   tags: [changelog, release]
-  requires: [git-workflow]
   permissions: [fs.read:workspace, fs.write:workspace]
+  tests: [references/format.md]
   activation: suggested
 ```
 
-`requires` and `permissions` are the two keys with real consequences: a missing `requires` member is
-an error, and `permissions` is a request the policy engine evaluates rather than a switch you flip.
+`permissions` is a declaration the policy engine may evaluate; `tests` is a list of
+**relative paths** that `vikram skills validate` checks for existence. `requires` is stored
+and displayed, and nothing resolves it — do not rely on it to pull in another skill.
 
 ## Naming rules
 
-| Rule | Value | Source |
-| - | - | - |
-| Maximum length | 64 characters (`NAME_MAX`) | CONTRACT |
-| Allowed characters | lowercase `a-z`, digits `0-9`, hyphen `-` | CONTRACT |
-| Leading or trailing hyphen | rejected | CONTRACT |
-| Consecutive hyphens (`--`) | rejected | CONTRACT |
-| Empty name | rejected | CONTRACT |
-| Match the containing directory name | mismatch is a **warning**, not an error | CONTRACT |
-| Identity used by the catalog | the directory name | CONTRACT, `discovery.rs` |
-
-The character rules above are equivalent to `^[a-z0-9]+(-[a-z0-9]+)*$` with a length cap of 64
-(INFERRED: that regex states the contract's rules, the contract itself spells them out as words).
-
-Rejected, with the reason:
-
-| Name | Problem |
+| Rule | Value |
 | - | - |
-| `PDF-Processing` | uppercase letters |
+| Maximum length | 64 **bytes** (`NAME_MAX`) |
+| Allowed characters | lowercase `a-z`, digits `0-9`, `-` |
+| First character | letter or digit |
+| Trailing `-` | rejected |
+| `--` | rejected |
+| Empty | rejected |
+| Match the directory name | mismatch is a `Warning`, not an error |
+
+Equivalent regex: `^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`, no `--`, at most 64 bytes.
+
+| Rejected | Why |
+| - | - |
+| `PDF-Processing` | uppercase |
 | `-pdf` | leading hyphen |
 | `pdf--processing` | consecutive hyphens |
-| `pdf_processing` | underscore, not in the allowed set |
-| a 65-character name | over `NAME_MAX` |
+| `pdf_processing` | underscore |
+| `café` | non-ASCII |
+| a 65-byte name | over `NAME_MAX` |
 
-`name` is optional in practice: when it is absent, the directory name is used as the skill name and a
-warning is recorded (CONTRACT, `from_frontmatter`). Rely on that only for skills you imported, never
-for skills you write.
+An invalid **directory** name is fatal: the skill is not added to the catalog at all. An
+invalid `name` field is also fatal. A missing `name` falls back to the directory name with a
+warning.
 
 ## Writing the description
 
-`description` is not documentation. It is the string the selector routes on.
+`description` is the routing surface: it is the only text the model sees before deciding to
+call `skill.load`. It is also what `skill.search` and `Selector` match against.
 
-Scoring is deterministic and is the whole argument for caring about this field (CONTRACT,
-`activation.rs`):
+Bad: `Helps with changelogs.`
 
-| Signal | Score |
-| - | - |
-| Exact skill-name mention in the task | 10 |
-| Name token overlap | 3 per token |
-| Description token overlap | 1 per token |
-| Tag or category match | 2 |
-| Pinned by the operator | +100 |
-| `ActivationPolicy::Manual` | excluded from automatic selection |
-| Untrusted skill | excluded |
+Good: `Writes a Keep-a-Changelog entry from a git range. Use when asked to update CHANGELOG.md after a release, or to turn commit subjects into release notes.`
 
-No model and no embedding is involved. If your words are not in the description, the skill will not
-be selected for that task. The reason string in a `Selection` names the matched terms, so a
-description with the wrong words is invisible rather than wrong.
-
-Bad:
-
-```yaml
-description: Helps with changelogs.
-```
-
-Good:
-
-```yaml
-description: Writes a Keep-a-Changelog entry from a git range. Use when asked to update CHANGELOG.md after a release, or to turn commit subjects into release notes.
-```
-
-The good version names the artifact (`CHANGELOG.md`), the input (`git range`), the verb (`Writes`),
-and two concrete triggers (`after a release`, `turn commit subjects into release notes`). The bad one
-shares no token with the tasks it is meant to win.
-
-Limits: 1 to 1024 characters, non-empty (CONTRACT, `DESCRIPTION_MAX`). Past 400 characters the skill
-still loads, but a warning is recorded. Write to the 400 mark and stop.
+The good one names the artifact, the input, the verb and two triggers. Limits: non-empty,
+1024 bytes hard, 400 bytes warning. Write to the 400 mark and stop.
 
 ## Progressive disclosure and budgets
 
-Three stages, each paid for at a different time (DOCUMENTED in the standard; the byte numbers are
-CONTRACT, `loader.rs`):
+| Stage | Loads | When | Budget |
+| - | - | - | - |
+| A. Catalogue | name, description, scope | every turn | `catalog_bytes` 16 000 total |
+| B. Instructions | the `SKILL.md` body | on `skill.load` | `instruction_bytes` 24 000 |
+| C. Resource | one file | on `skill.read` | `resource_bytes` 12 000 |
 
-| Stage | What loads | When | VIKRAM default budget | Standard's guidance |
-| - | - | - | - | - |
-| A. Metadata | `name`, `description`, scope, trust, tags, categories | Always, for every skill | `catalog_bytes` 16 000 for the whole listing | ~100 tokens per skill |
-| B. Instructions | the `SKILL.md` body | On activation | `instruction_bytes` 24 000 per skill | under 5000 tokens, file under 500 lines |
-| C. Resources | files referenced from the body | On demand, one read at a time | `resource_bytes` 12 000; `max_resources` 32 | as needed |
-
-`total_skill_bytes` defaults to 48 000 for a skill's loaded parts. When the body crosses
-`instruction_bytes`, the loader cuts at a line boundary and appends
-`\n… (truncated at N bytes; read references/<file> for the rest)` (CONTRACT). Nothing is silently
-lost: `LoadedSkill.truncated` is set, and resources not listed because of the budget appear in
-`LoadedSkill.omitted`.
+`total_skill_bytes` (48 000) covers a body plus its listed resources; `max_resources` is 32.
 
 What that means for an author:
 
-- The body is the expensive part. Everything you put in it is charged to every activation.
-- Detail goes into `references/` and gets read only when the body tells the model to read it.
-- A body that needs the truncation marker to fit is a body that is doing too much.
-- References sit one level deep from `SKILL.md` (DOCUMENTED). A chain of references defeats the
-  point, because the model cannot see what it is choosing not to load.
+- The body is charged to every load. Keep it to what the task needs.
+- Detail goes in `references/`, read only when the body tells the model to read it.
+- A body that hits the truncation marker is doing too much. The marker is
+  `… (truncated at 24000 bytes; read <first reference> for the rest)`.
+- A resource over 12 000 bytes cannot be read at all.
+- `vikram skills validate` runs the same budget checks as the loader and reports errors
+  before the model ever sees the skill.
 
 ## Where skills live
-
-`<home>` is `$VIKRAM_HOME` when set, otherwise `~/.vikram` (CONTRACT, `paths.rs`). `<ws>` is the
-workspace root.
 
 | Root | Scope | Compat |
 | - | - | - |
@@ -239,16 +174,16 @@ workspace root.
 | `<ws>/.opencode/skills` | Project | OpenCode |
 | `<ws>/.hermes/skills` | Project | Hermes |
 | `<home>/{main-agents,agents,bots}/<slug>/skills` | Persona | Native |
-| embedded `builtin/` in the crate, via `include_str!` | Builtin | Native |
+| compiled into the binary | Builtin | Native |
 
-A compat root is only scanned when `DiscoveryOptions::include_compat` is true, which is the default.
-Discovery stops at `max_depth` 3 below a root, skips symlinks unless `follow_symlinks` is set, and
-skips the names in `exclude`, which the CLI sets to `.git`, `node_modules` and `target`
-(VERIFIED-IN-SOURCE, `crates/vikram-cli/src/skills.rs:713-717`).
+`<home>` is `$VIKRAM_HOME` when set, otherwise `~/.vikram`.
 
-Precedence, highest first (CONTRACT, `skill.rs`):
+Discovery stops at `max_depth` 3 below a root, skips symlinks unless `follow_symlinks` is
+set, and skips `default_excludes` by name.
 
-| Scope | `precedence()` |
+Precedence, highest first:
+
+| Scope | Rank |
 | - | - |
 | Persona | 60 |
 | Builtin | 50 |
@@ -257,30 +192,35 @@ Precedence, highest first (CONTRACT, `skill.rs`):
 | Imported | 20 |
 | External | 10 |
 
-The persona root is scanned only when a persona is selected, and it is scanned first, so an agent
-carries the skills the operator gave *it* without every other agent inheriting them
-(VERIFIED-IN-SOURCE, `crates/vikram-skills/src/paths.rs` `persona_skill_dirs`). As with every other
-scope, one name resolves to one skill: a persona skill of the same name shadows the user one.
+Two consequences that decide where you put a file:
 
-One name resolves to one skill: the candidate with the highest precedence wins, and a duplicate is
-counted and listed by `Catalog::conflicts()` rather than dropped. Two consequences worth knowing
-before you pick a directory:
+- **A user skill beats a project skill of the same name.** `~/.vikram/skills/x` shadows
+  `<ws>/.vikram/skills/x`. `vikram skills list --all` shows both.
+- **A builtin beats a user skill, and a persona skill beats a builtin.** A user skill named
+  `skill-author` is invisible while the builtin exists.
 
-- **A user skill shadows a project skill of the same name** (40 beats 30). Put a skill in
-  `<ws>/.vikram/skills` only when you are sure the user root has no skill by that name, or accept
-  that yours is the loser. `vikram skills list --all` shows every candidate.
-- Builtin wins over everything. A skill you name identically to an embedded one never appears.
-
-Disabled skills stay in the catalog with `enabled: false`, read from `<state_dir>/disabled.json`,
-where `<state_dir>` is `<home>/skills/.vikram`. Deleting a skill moves it to
-`<state_dir>/trash/<name>-<ts>`, so a mistaken delete is recoverable by hand.
+Disabled skills stay in the catalog with `enabled: false`, read from
+`<home>/skills/.vikram/disabled.json`. Delete moves a skill to
+`<home>/skills/.vikram/trash/<name>-<ts>`.
 
 ## Trust
 
-Every discovered skill carries a `TrustLevel`. Two of its methods are the ones that matter to an
-author (CONTRACT and VERIFIED-IN-SOURCE, `crates/vikram-skills/src/skill.rs:137-161`):
+`TrustPolicy::level_for(scope, compat, dir)`:
 
-| TrustLevel | `allows_scripts()` | `allows_activation()` |
+| Case | Level |
+| - | - |
+| deny match | `Untrusted` |
+| builtin | `Builtin` |
+| persona, native | `UserTrusted` |
+| persona, non-native | `Community` |
+| user, native (only `<home>/skills` itself) | `UserTrusted` |
+| user, a compat subdirectory | `Community` |
+| project, native, `project_trusted` | `ProjectTrusted` |
+| project, anything else | `Community` |
+| imported under `trusted_sources` | `Verified` |
+| imported otherwise, or external | `Community` |
+
+| Level | `allows_scripts()` | `allows_activation()` |
 | - | - | - |
 | `Builtin` | yes | yes |
 | `Verified` | yes | yes |
@@ -289,73 +229,42 @@ author (CONTRACT and VERIFIED-IN-SOURCE, `crates/vikram-skills/src/skill.rs:137-
 | `Community` | no | yes |
 | `Untrusted` | no | no |
 
-The level comes from `TrustPolicy::level_for(scope, compat, dir)`, read from
-`<state_dir>/trust-policy.json` with defaults when the file is missing. The policy has exactly
-three inputs: `project_trusted: bool`, `trusted_sources: Vec<String>`, `deny: Vec<String>`.
+What a skill can never do:
 
-The contract defines those inputs but **does not enumerate the root-to-level mapping**. What can be
-stated with a citation:
+1. Grant a permission. Requests originate at `Trust::External`.
+2. Have its scripts read at `ProjectTrusted`, `Community` or `Untrusted`.
+3. Widen the tool list. `allowed-tools` is stored and ignored.
+4. Escape its directory. Resource reads go through `resolve_within` and refuse symlinks.
+5. Raise its own level. The level comes from the root.
 
-| Case | Level | Basis |
-| - | - | - |
-| embedded builtin content | `Builtin` | INFERRED: the level name matches and it is host-issued, but `level_for`'s body is not in the contract |
-| a directory listed in `deny` | `Untrusted` | INFERRED from the field name; the mapping is not stated |
-| a directory matching `trusted_sources` | `Verified` | INFERRED, same reason |
-| a project root when `project_trusted` is true | `ProjectTrusted` | INFERRED, same reason |
-| a project root when `project_trusted` is false | not specified | gap recorded in "Known drift" |
-| user, compat and imported roots | not specified | gap recorded in "Known drift" |
-
-Read that table as "these are the levers", not "these are the values". Run
-`vikram skills show <name>` and look at the `trust:` line for the truth on a given machine.
-
-What a skill can therefore never do, at any level:
-
-1. Grant itself or anyone a permission. Requests originate as `Trust::External`, and only
-   `Trust::Host` content may grant.
-2. Run a script at `ProjectTrusted`, `Community` or `Untrusted`; `allows_scripts()` is false there,
-   and the crate reports `SkillError::UntrustedScript`.
-3. Widen the set of tools the model sees. Tools are registered at compile time; `allowed_tools` is
-   stored and not enforced (see `frontmatter-reference.md`).
-4. Escape its own directory. Resource reads go through `resolve_within`, which rejects absolute
-   paths, `..` and anything that leaves the root, as `SkillError::PathEscape`.
-5. Reach the model unprompted. `Manual` skills are excluded from automatic selection, and `Untrusted`
-   skills are excluded outright.
+Note the second row of the trust table carefully: putting a skill in
+`<home>/skills/claude` to "keep it tidy" drops it from `UserTrusted` to `Community`, which
+means its scripts can no longer be read.
 
 ## Authoring checklist
 
-- [ ] Directory name is lowercase, hyphens only, 64 characters or fewer, and equals the `name` field.
-- [ ] `SKILL.md` opens with `---` on the first line and closes the block with a second `---` line.
-- [ ] `description` is non-empty, under 400 characters, and names the artifact plus the trigger.
-- [ ] The body states what to do, in steps, and needs no truncation to fit 24 000 bytes.
-- [ ] Long material sits in `references/`, one level deep, with a relative path from the skill root.
-- [ ] Every file in the skill directory is either used or removed; unreferenced files still count
-      against `max_resources` 32.
-- [ ] `vikram.permissions` lists only what the body actually needs, spelled `action:resource`.
-- [ ] `vikram.activation` is `manual` if the skill should never be auto-selected.
-- [ ] `vikram.tags` and `vikram.categories` carry the words a task would use; they score 2 each.
-- [ ] Scripts are refused at `ProjectTrusted`, `Community` and `Untrusted`; do not ship a script in a
-      project-root skill unless that project's trust policy promotes the root.
-- [ ] `vikram skills validate <path>` reports no error-level diagnostic, and `vikram skills show`
-      prints the fields you meant to set.
-
-The last item is the runnable check. The CLI surface is wired in `crates/vikram-cli/src/skills.rs`;
-`cargo check -p vikram-cli` is clean, so `vikram skills validate` and `show` are runnable today.
+- [ ] Directory name and `name` match, lowercase, hyphens, at most 64 bytes.
+- [ ] `SKILL.md` opens with `---` on line 1 and closes with another `---`.
+- [ ] `description` is non-empty, under 400 bytes, names the artifact and the trigger.
+- [ ] The body states the steps and fits 24 000 bytes without truncation.
+- [ ] Long material sits in `references/` and is referenced by relative path.
+- [ ] `vikram.permissions` lists only verbs the body actually needs, spelled
+      `action:resource`.
+- [ ] `vikram.tests`, if used, lists relative paths that exist.
+- [ ] `vikram.activation: manual` if you never want the selector to pick it — and remember
+      the runtime does not run the selector, so that is documentation, not a switch.
+- [ ] `vikram skills validate <dir>` reports no `Error`, and `vikram skills show <name>`
+      prints what you meant.
 
 ## Known drift
 
-Disagreements between the contract, the source, and the open standard, recorded rather than smoothed
-over:
-
-1. **Validation is implemented.** `metadata.rs` holds `NAME_MAX`, `DESCRIPTION_MAX`,
-   `validate_name` and `from_frontmatter`; `Manager::validate` and `Catalog` diagnostics enforce it,
-   and `vikram skills validate` exposes it. (Resolved since this section was first written.)
-2. **Name/directory match strength.** The open standard makes the match mandatory (DOCUMENTED); the
-   crate downgrades it to a warning (CONTRACT, `from_frontmatter`). Follow the standard, expect a
-   warning rather than a rejection.
-3. **`Scope::Imported` has no default source root.** Precedence 20 exists in `skill.rs`, but
-   `paths::user_skill_dirs()` names no directory that produces an `Imported` skill. `Manager::import`
-   writes into the user skills root, which is `Scope::User` on the next scan (verified in
-   `manager.rs` and `paths.rs`).
-4. **The trust mapping is not enumerated.** `TrustPolicy::level_for(scope, compat, dir)` is in the
-   contract with three policy fields and no table. The trust table above is partly INFERRED for that
-   reason.
+1. **`description` limits are bytes, not characters.** A non-ASCII description hits 1024
+   sooner than it looks.
+2. **`requires` is inert.** No dependency resolution, no `MissingDependency` from a skill.
+3. **`allowed-tools` is inert.** Do not treat it as a safety boundary.
+4. **`Scope::Imported` has no root.** `import` writes to the user root, so an imported skill
+   is `Scope::User` on the next scan.
+5. **Compat never raises trust, only lowers it.** The native user root is the only
+   `UserTrusted` user location.
+6. **Builtins are invisible to the runtime.** `vikram skills list` shows them; `skill.load`
+   inside a session cannot find them, because the runtime registry excludes builtins.

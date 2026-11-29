@@ -1,21 +1,31 @@
 # Store — Durable SQLite State
 
-`vikram-store` is the single durable substrate. SQLite (bundled, WAL, foreign keys on).
+> Verified against `101895d` on 2026-11-27. Claims below were checked against the code; anything unverified was removed.
+
+`vikram-store` is the single durable substrate. SQLite (bundled, WAL, `PRAGMA foreign_keys = ON`).
 
 ## Tables
 
-sessions, agents, teams, team_members, journal, users, profiles, entities,
-active_identity, hive_sessions, hive_participants, hive_messages, projects,
-session_workspaces, artifacts, file_changes, tickets, ticket_participants,
-ticket_messages, assignments, ticket_events.
+Created by `migrate()` in `crates/vikram-store/src/lib.rs`:
+
+`sessions`, `bots`, `hive_rosters`, `hive_roster_members`, `journal`, `session_compaction`,
+`usage`, `users`, `profiles`, `entities`, `active_identity`, `hive_sessions`, `hive_participants`,
+`hive_messages`, `projects`, `relations`, `relation_facts`, `session_workspaces`, `artifacts`,
+`file_changes`, `tickets`, `ticket_participants`, `ticket_messages`, `assignments`, `ticket_events`,
+`workers`, `kanban_cards`.
+
+There is no `agents`, `teams` or `team_members` table: agents/bots are rows in `bots` plus
+`entities`, teams are `hive_rosters`/`hive_roster_members`, and the virtual `session_fts` index is
+created alongside them. The runtime memory tables (`memory`, `memory_fts`, `memory_scopes`) are
+created by `vikram-runtime/src/memory.rs`, not here.
 
 ## Key rows
 
-`SessionRow`, `AgentRow`, `TeamRow`, `UserRow`, `ProfileRow`, `EntityRow`,
-`ActiveIdentity`, `HiveRow`, `HiveParticipantRow`, `HiveMessageRow`,
-`ProjectRow`, `SessionWorkspaceRow`, `ArtifactRow`, `FileChangeRow`,
-`TicketRow`, `TicketParticipantRow`, `TicketMessageRow`, `AssignmentRow`,
-`TicketEventRow`.
+`SessionRow`, `BotRow`, `HiveRow`, `HiveRosterRow`, `HiveParticipantRow`, `HiveMessageRow`,
+`UserRow`, `ProfileRow`, `EntityRow`, `ActiveIdentity`, `ProjectRow`, `SessionWorkspaceRow`,
+`ArtifactRow`, `FileChangeRow`, `RelationRow`, `RelationFactRow`, `TicketRow`,
+`TicketParticipantRow`, `TicketMessageRow`, `AssignmentRow`, `TicketEventRow`, `WorkerRow`,
+`KanbanCardRow`, `UsageRow`, `UsageTotals`.
 
 ## Journal
 
@@ -24,12 +34,15 @@ Append-only per session: seq, ts_ms, kind, effect (idempotency key), payload.
 
 ## Concurrency
 
-Single process, one `Arc<Mutex<Connection>>`. Transactions for multi-table writes.
+One process, one `Arc<Mutex<Connection>>`. Transactions for multi-table writes. Keyed mutators
+return `StoreError::NotFound` when an `UPDATE`/`DELETE` affects zero rows (45 call sites at this
+commit); the sweep is broad but not provably complete for every helper.
 
 ## Lifecycle
 
-`Store::open(path)`, `open_in_memory()`. Migrations in `migrate()` (CREATE IF NOT EXISTS
-+ `ensure_column` for additive columns). Delete cascades are transactional.
+`Store::open(path)`, `open_in_memory()`. Migrations in `migrate()` (`CREATE TABLE IF NOT EXISTS`
+plus `ensure_column` for additive columns, and the `PRAGMA user_version`-gated title
+classification). Delete cascades are transactional.
 
 ## Files
 
@@ -37,4 +50,5 @@ Single process, one `Arc<Mutex<Connection>>`. Transactions for multi-table write
 
 ## Tests
 
-`crates/vikram-store/tests/sessions.rs`, `tickets.rs` (6 + 6 = 12 tests).
+`crates/vikram-store/tests/sessions.rs` (19 tests) and `crates/vikram-store/tests/tickets.rs`
+(6 tests), plus in-crate unit tests.

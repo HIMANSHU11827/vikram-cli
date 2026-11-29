@@ -1,5 +1,19 @@
 # VIKRAM Complete Repair — Engineering Progress
 
+> **Status: historical progress log (partial).** Measured 2026-11-03 against a 10-crate, ~64k-LOC
+> tree.
+> Verified against `101895d` on 2026-11-27. The tree is now **23 crates, 352 Rust files,
+> 330,187 lines**, so every crate count, LOC figure and line reference below is stale.
+> **Shipped (§2):** `connect_all` now reports failed servers, `MemoryStore` propagates store errors,
+> store cascades roll back, the secrets home chmod failure is an error, and retention is now wired
+> (`prune_retention`/`prune_journal` run at store open and in the runtime maintenance path,
+> `runtime.rs:2748`) — so §4 item 3's pruning gap is closed.
+> **Still true (§4):** no durable mid-turn execution resume — `recover_interrupted_session` repairs
+> the transcript, it does not re-invoke the turn; Windows/Termux sandbox is pass-through
+> (`SandboxMechanism::JobObjects` is a documented stub); MCP is still hand-rolled with no `rmcp`.
+> **Superseded by:** the dated stamps at the top of `docs/audit/*`, which this section's
+> "Action required" produced. For current state read `docs/plans/2026-11-23-companion-capabilities.md`.
+
 Status vocabulary (per mission spec §9): NOT INVESTIGATED · VERIFIED EXISTING · BROKEN ·
 PARTIALLY IMPLEMENTED · IN PROGRESS · IMPLEMENTED · TESTED · BLOCKED
 

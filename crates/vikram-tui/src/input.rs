@@ -139,6 +139,28 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             app.show_bots = !app.show_bots;
             return true;
         }
+        // The transcript pane's own keys (↑/↓ to pick an activity, Ctrl+E to expand, line scroll)
+        // existed but no key ever put focus there: only a mouse press did. One chord hands the
+        // keyboard over. Pressed again inside the pane, Ctrl+E stays the pane's expand.
+        KeyCode::Char('e') if ctrl && app.focus != Focus::Conversation => {
+            app.focus = Focus::Conversation;
+            return true;
+        }
+        // The BOTS pane had the same problem as the transcript, one step further down: Tab out of
+        // the transcript was its only keyboard road. A bare Alt chord is delivered as an ESC
+        // prefix by every terminal, so it needs no enhancement flags to work.
+        KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::ALT) && !ctrl => {
+            if app.bots.is_empty() {
+                app.push_notice(
+                    vikram_runtime::types::NoticeLevel::Info,
+                    "no bots exist yet; spawn one with `vikram bots`",
+                );
+                return true;
+            }
+            app.show_bots = true;
+            app.focus = Focus::Bots;
+            return true;
+        }
         KeyCode::Char('p') if ctrl => {
             app.overlay = Some(Overlay::Help { scroll: 0 });
             return true;
@@ -227,6 +249,9 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
                 );
             } else {
                 app.approval_selection = 0;
+                // Re-opening starts on Deny too: a stale Approve left on the cursor would undo
+                // the safe default the request arrived with.
+                app.approval_action = crate::app::APPROVAL_ACTION_DENY;
                 app.overlay = Some(Overlay::Approvals { scroll: 0 });
             }
             return true;
@@ -297,10 +322,10 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         Focus::Conversation => handle_conversation(app, key),
         Focus::Bots => handle_bots(app, key),
     };
-    // Typing has to reach the draft from wherever focus happens to be. Tab on an empty draft moves
-    // focus to the conversation pane, which used to leave every following keystroke unhandled and
-    // therefore invisible — the operator typed and nothing appeared. A key no pane claims puts the
-    // cursor back in the input and is applied there.
+    // Typing has to reach the draft from wherever focus happens to be. A pane takes the keyboard
+    // with Ctrl+E (transcript) or Alt+B (bots) and gives it back with Esc, but a pane that has
+    // focus must never be a place where keystrokes vanish: anything the pane does not claim puts
+    // the cursor back in the input and is applied there.
     if !handled && app.focus != Focus::Input {
         app.focus = Focus::Input;
         return handle_input(app, key);
@@ -592,7 +617,20 @@ fn handle_conversation(app: &mut App, key: KeyEvent) -> bool {
                     .unwrap_or(session.activity.len() - 1)
                     .min(session.activity.len() - 1);
                 session.selected_activity = Some(idx);
-                if let Some(activity) = session.activity.get_mut(idx) {
+                // A second press opens the payload behind the row: the first one unrolls the row,
+                // the second one the body it was hiding, so a diff stays one keypress away.
+                let fold = session
+                    .activity
+                    .get(idx)
+                    .and_then(|activity| activity.call.as_ref())
+                    .map(crate::widgets::conversation::payload_fold_key);
+                let open = session
+                    .activity
+                    .get(idx)
+                    .is_some_and(|activity| activity.expanded);
+                if open && let Some(fold) = fold {
+                    session.toggle_tool(fold);
+                } else if let Some(activity) = session.activity.get_mut(idx) {
                     activity.expanded = !activity.expanded;
                 }
             }
@@ -3274,7 +3312,6 @@ mod tests {
         }
         app.overlay = Some(Overlay::Approvals { scroll: 0 });
         app.approval_selection = 0;
-        app.approval_action = 0;
         app
     }
 
@@ -3288,15 +3325,6 @@ mod tests {
     #[test]
     fn the_arrows_pick_a_different_answer_and_enter_gives_it() {
         let mut app = app_with_approvals(1);
-        assert_eq!(app.approval_action, 0);
-        assert!(handle_overlay(&mut app, key(KeyCode::Down)));
-        assert_eq!(app.approval_action, 1);
-        assert!(handle_overlay(&mut app, key(KeyCode::Enter)));
-        assert_eq!(answered(&app), (false, false), "the second answer denies");
-        assert!(app.overlay.is_none());
-
-        let mut app = app_with_approvals(1);
-        assert!(handle_overlay(&mut app, key(KeyCode::Down)));
         assert!(handle_overlay(&mut app, key(KeyCode::Down)));
         assert_eq!(app.approval_action, 2);
         assert!(handle_overlay(&mut app, key(KeyCode::Enter)));
@@ -3305,11 +3333,11 @@ mod tests {
             (false, true),
             "adding the rule without running this call still refuses this call"
         );
+        assert!(app.overlay.is_none());
 
         let mut app = app_with_approvals(1);
-        for _ in 0..3 {
-            assert!(handle_overlay(&mut app, key(KeyCode::Down)));
-        }
+        assert!(handle_overlay(&mut app, key(KeyCode::Down)));
+        assert!(handle_overlay(&mut app, key(KeyCode::Down)));
         assert_eq!(app.approval_action, 3);
         assert!(handle_overlay(&mut app, key(KeyCode::Enter)));
         assert_eq!(
@@ -3317,11 +3345,30 @@ mod tests {
             (true, true),
             "the fourth approves and keeps"
         );
+
+        let mut app = app_with_approvals(1);
+        assert!(handle_overlay(&mut app, key(KeyCode::Up)));
+        assert_eq!(app.approval_action, 0);
+        assert!(handle_overlay(&mut app, key(KeyCode::Enter)));
+        assert_eq!(answered(&app), (true, false), "the first approves once");
     }
 
     #[test]
-    fn the_first_answer_is_the_one_enter_gives_by_default() {
+    fn enter_on_a_freshly_opened_panel_denies_instead_of_approving() {
         let mut app = app_with_approvals(1);
+        assert_eq!(
+            app.approval_action, 1,
+            "a panel that opens on Approve turns the Enter the operator was already typing into a yes"
+        );
+        assert!(handle_overlay(&mut app, key(KeyCode::Enter)));
+        assert_eq!(answered(&app), (false, false), "deny once, nothing kept");
+    }
+
+    #[test]
+    fn approving_takes_a_deliberate_move_off_the_deny_default() {
+        let mut app = app_with_approvals(1);
+        assert!(handle_overlay(&mut app, key(KeyCode::Up)));
+        assert_eq!(app.approval_action, 0, "up moved onto Approve");
         assert!(handle_overlay(&mut app, key(KeyCode::Enter)));
         assert_eq!(answered(&app), (true, false), "allow once, nothing kept");
     }
@@ -3331,9 +3378,9 @@ mod tests {
         let mut app = app_with_approvals(2);
         assert!(handle_overlay(&mut app, key(KeyCode::Down)));
         assert_eq!(app.approval_selection, 1, "down moved the request");
-        assert_eq!(app.approval_action, 0, "not the answer");
+        assert_eq!(app.approval_action, 1, "not the answer");
         assert!(handle_overlay(&mut app, key(KeyCode::Tab)));
-        assert_eq!(app.approval_action, 1, "tab still moves the answer");
+        assert_eq!(app.approval_action, 2, "tab still moves the answer");
     }
 
     #[test]
@@ -3350,6 +3397,113 @@ mod tests {
                 .iter()
                 .any(|notice| notice.text.contains("1 more waiting")),
             "the notice counts what is left"
+        );
+    }
+
+    #[test]
+    fn a_terminal_without_keyboard_enhancement_still_sends_on_plain_enter() {
+        // Without the enhancement flags a terminal reports a modified Enter as a bare Enter.
+        // The plain path is the fallback: it must still submit, never stall waiting for a
+        // modifier the terminal never sends.
+        let mut app = app_with_session();
+        for ch in "hi".chars() {
+            handle_key(&mut app, key(KeyCode::Char(ch)));
+        }
+        handle_key(&mut app, key(KeyCode::Enter));
+        assert!(
+            matches!(app.take_commands().as_slice(), [UiCommand::Submit { .. }]),
+            "a bare Enter is the whole message path on an unenhanced terminal"
+        );
+    }
+
+    fn bot_snapshot() -> vikram_runtime::types::BotSnapshot {
+        vikram_runtime::types::BotSnapshot {
+            profile: vikram_runtime::types::BotProfile {
+                id: BotId::generate(),
+                name: "bot-one".into(),
+                role: "tag-one".into(),
+                description: String::new(),
+                icon: None,
+                created_ms: 0,
+                soul: String::new(),
+            },
+            state: vikram_runtime::types::BotState::Idle,
+            current_task: None,
+            progress: None,
+            session: None,
+            unread: 0,
+        }
+    }
+
+    #[test]
+    fn ctrl_e_hands_the_transcript_the_keyboard_and_tab_goes_on_to_the_bots() {
+        let mut app = app_with_session();
+        assert_eq!(app.focus, Focus::Input);
+        assert!(handle_key(&mut app, ctrl(KeyCode::Char('e'))));
+        assert_eq!(
+            app.focus,
+            Focus::Conversation,
+            "the transcript pane's keys were mouse-only until a chord could reach it"
+        );
+        assert!(handle_key(&mut app, key(KeyCode::Tab)));
+        assert_eq!(app.focus, Focus::Bots);
+    }
+
+    #[test]
+    fn ctrl_e_inside_the_transcript_still_expands_a_block() {
+        let mut app = app_with_session();
+        app.focus = Focus::Conversation;
+        assert!(handle_key(&mut app, ctrl(KeyCode::Char('e'))));
+        assert_eq!(
+            app.focus,
+            Focus::Conversation,
+            "the second press is the pane's own expand, not a focus jump"
+        );
+    }
+
+    #[test]
+    fn alt_b_hands_the_bots_pane_the_keyboard() {
+        let mut app = app_with_session();
+        app.bots.push(bot_snapshot());
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT),
+        );
+        assert!(
+            app.show_bots,
+            "focusing a hidden pane would point at nothing"
+        );
+        assert_eq!(app.focus, Focus::Bots);
+    }
+
+    #[test]
+    fn alt_b_with_no_bots_says_so_and_never_types_the_letter() {
+        let mut app = app_with_session();
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT),
+        );
+        assert_eq!(app.focus, Focus::Input);
+        assert_eq!(app.display_session().unwrap().editor.text(), "");
+        assert!(
+            app.notices
+                .iter()
+                .any(|notice| notice.text.contains("no bots")),
+            "the key explains why the pane cannot open"
+        );
+    }
+
+    #[test]
+    fn a_bracketed_paste_fills_the_draft_without_submitting_it() {
+        let mut app = app_with_session();
+        assert!(handle_paste(&mut app, "fn main() {\n    run();\n}"));
+        assert_eq!(
+            app.display_session().unwrap().editor.text(),
+            "fn main() {\n    run();\n}"
+        );
+        assert!(
+            app.take_commands().is_empty(),
+            "a paste is text, never a send"
         );
     }
 

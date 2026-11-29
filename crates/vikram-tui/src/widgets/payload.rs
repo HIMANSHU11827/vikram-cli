@@ -33,6 +33,9 @@ const RESULT_CAP: usize = 8;
 pub struct Row<'a> {
     pub payload: &'a Payload,
     pub key: ThoughtKey,
+    /// The fold that opens the rest of this row's body. The caller owns it, so it can be keyed by
+    /// the call the payload belongs to rather than by where the row happens to be drawn.
+    pub fold: ThoughtKey,
     /// Where this row sits in the activity list; nested folds derive their keys from it.
     pub position: usize,
     pub open: bool,
@@ -51,6 +54,10 @@ pub enum Kind {
     Edited,
     Read,
     Deleted,
+    Moved,
+    Copied,
+    Appended,
+    Found,
     Ran,
     Terminal,
     Search,
@@ -67,6 +74,10 @@ pub fn kind_of(name: &str) -> Kind {
         "fs.edit" => Kind::Edited,
         "fs.read" | "fs.list" => Kind::Read,
         "fs.delete" => Kind::Deleted,
+        "fs.move" => Kind::Moved,
+        "fs.copy" => Kind::Copied,
+        "fs.append" => Kind::Appended,
+        "fs.glob" => Kind::Found,
         "shell.run" | "test.run" | "build.run" | "git" => Kind::Ran,
         "terminal" => Kind::Terminal,
         "web.search" | "web_search" | "search.text" => Kind::Search,
@@ -88,7 +99,7 @@ pub fn duration_text(ms: u64) -> Option<String> {
 ///
 /// A row that failed has to say so where the operator is already reading. A failure that hides
 /// behind a click is a failure found a turn too late, after the answer above it has been believed.
-pub fn outcome_receipt(kind: Kind, content: &str, ok: bool) -> Option<String> {
+pub fn outcome_receipt(kind: Kind, content: &str, ok: bool, theme: &Theme) -> Option<String> {
     match kind {
         Kind::Search => return Some(results_word(parse_search(content).len())),
         Kind::Ran | Kind::Terminal => {
@@ -99,12 +110,22 @@ pub fn outcome_receipt(kind: Kind, content: &str, ok: bool) -> Option<String> {
         _ => {}
     }
     if !ok {
-        return Some(match first_line(content) {
+        return Some(match first_line(content, theme) {
             Some(reason) => format!("failed: {reason}"),
             None => "failed".to_owned(),
         });
     }
     content.trim().is_empty().then(|| "no output".to_owned())
+}
+
+/// The separator between two facts on one row: a middle dot, or the dash an ASCII terminal has.
+fn middot(theme: &Theme) -> &'static str {
+    if theme.ascii { " - " } else { " · " }
+}
+
+/// The break inside a label — `files — read` — where the terminal can draw an em dash.
+fn emdash(theme: &Theme) -> &'static str {
+    if theme.ascii { " - " } else { " — " }
 }
 
 fn results_word(count: usize) -> String {
@@ -115,9 +136,26 @@ fn results_word(count: usize) -> String {
     }
 }
 
+/// How many paths a listing matched, in the words that fit under it.
+fn matches_word(count: usize) -> String {
+    match count {
+        0 => "0 matches".to_owned(),
+        1 => "1 match".to_owned(),
+        count => format!("{count} matches"),
+    }
+}
+
+/// A byte count the way a write reports it: one byte is still a byte.
+fn bytes_word(count: usize) -> String {
+    match count {
+        1 => "1 byte".to_owned(),
+        count => format!("{count} bytes"),
+    }
+}
+
 /// The first line of a failure, without the runtime's own prefix and clipped to what a row holds.
 /// A failure is usually one sentence; the rest is detail the opened row already has.
-fn first_line(content: &str) -> Option<String> {
+fn first_line(content: &str, theme: &Theme) -> Option<String> {
     let line = content
         .lines()
         .map(str::trim)
@@ -126,7 +164,7 @@ fn first_line(content: &str) -> Option<String> {
         .strip_prefix("error: ")
         .or_else(|| line.strip_prefix("failed: "))
         .unwrap_or(line);
-    Some(clip(line, 40))
+    Some(clip(line, 40, theme))
 }
 
 /// Draw one row, shut or open.
@@ -134,7 +172,7 @@ pub fn push_row(lines: &mut Vec<Line<'static>>, marks: &mut Vec<Mark>, row: Row<
     let theme = row.theme;
     let args = arguments(row.payload);
     let kind = kind_of(&row.payload.name);
-    let (label, detail) = label_for(kind, row.payload, &args, theme);
+    let (label, detail) = label_for(kind, row.payload, &args, row.ok, theme);
     let glyph = glyph_for(row.ok, row.waiting, theme);
     let arrow = pointing(theme, row.open);
 
@@ -163,12 +201,16 @@ pub fn push_row(lines: &mut Vec<Line<'static>>, marks: &mut Vec<Mark>, row: Row<
         position: row.position,
         width: row.width,
         body: indent::spaces(indent::nested(indent::TURN)),
+        fold: row.fold,
     };
     match kind {
         Kind::Wrote => ctx.file(&args, true, row.payload),
         Kind::Read => ctx.numbered(&row.payload.content),
         Kind::Edited => ctx.diff(&args, row.payload),
         Kind::Deleted => ctx.deleted(&row.payload.content),
+        Kind::Moved | Kind::Copied => ctx.transfer(&args, row.payload),
+        Kind::Appended => ctx.append(&args, row.payload),
+        Kind::Found => ctx.glob(&args, row.payload),
         Kind::Ran | Kind::Terminal => ctx.shell(&args, &row),
         Kind::Search => ctx.search(&row.payload.content),
         Kind::Delegated => ctx.delegated(&args, &row.payload.content),
@@ -203,6 +245,20 @@ fn draw_head(
         None if row.waiting => Style::default().fg(theme.accent),
         None => theme.secondary(),
     };
+    // The receipt rides on the row, not in the body: how long the call took and what came back.
+    // Opening a row is for detail; whether it worked is not detail.
+    let receipt = row.ok.and_then(|ok| {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(duration) = duration_text(row.payload.duration_ms) {
+            parts.push(duration);
+        }
+        if let Some(outcome) =
+            outcome_receipt(kind_of(&row.payload.name), &row.payload.content, ok, theme)
+        {
+            parts.push(outcome);
+        }
+        (!parts.is_empty()).then(|| (parts.join(middot(theme)), ok))
+    });
     let mut spans = vec![
         Span::raw(indent::spaces(lead)),
         Span::styled(format!("{glyph} "), style),
@@ -212,41 +268,34 @@ fn draw_head(
         ),
     ];
     let labelled = lead + UnicodeWidthStr::width(head);
+    // The arrow is the row's only affordance, so the detail gives way to it and never the other way
+    // round: a head that spills past the edge loses the one mark that says the row opens.
+    let reserved = UnicodeWidthStr::width(arrow)
+        + receipt
+            .as_ref()
+            .map(|(text, _)| UnicodeWidthStr::width(text.as_str()) + 2)
+            .unwrap_or(0);
+    let room = row.width.saturating_sub(labelled + reserved + 2 * 3);
     if let Some(detail) = detail
         && !detail.is_empty()
+        && room >= 6
     {
         spans.push(Span::raw("  "));
         spans.push(Span::styled(
-            truncate(
-                &redact(detail),
-                row.width.saturating_sub(labelled).saturating_sub(4),
-            ),
+            truncate(&redact(detail), room, theme),
             theme.muted(),
         ));
     }
-    // The receipt rides on the row, not in the body: how long the call took and what came back.
-    // Opening a row is for detail; whether it worked is not detail.
-    if let Some(ok) = row.ok {
-        let mut receipt: Vec<String> = Vec::new();
-        if let Some(duration) = duration_text(row.payload.duration_ms) {
-            receipt.push(duration);
-        }
-        if let Some(outcome) = outcome_receipt(kind_of(&row.payload.name), &row.payload.content, ok)
-        {
-            receipt.push(outcome);
-        }
-        if !receipt.is_empty() {
-            let text = receipt.join(" · ");
-            spans.push(Span::raw("  "));
-            spans.push(Span::styled(
-                text,
-                if ok {
-                    Style::default().fg(theme.faint)
-                } else {
-                    Style::default().fg(theme.error)
-                },
-            ));
-        }
+    if let Some((text, ok)) = receipt {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(
+            text,
+            if ok {
+                Style::default().fg(theme.faint)
+            } else {
+                Style::default().fg(theme.error)
+            },
+        ));
     }
     // The arrow sits right after the label instead of being pushed to the right edge: a right-aligned
     // arrow has to be measured against the drawable width, and one column of error clips it.
@@ -298,6 +347,7 @@ fn label_for(
     kind: Kind,
     payload: &Payload,
     args: &Value,
+    ok: Option<bool>,
     theme: &Theme,
 ) -> (String, Option<String>) {
     let path = || path_of(args, payload);
@@ -312,22 +362,58 @@ fn label_for(
                 .unwrap_or_default();
             pair("Edited", format!("{}{counts}", path()))
         }
+        Kind::Moved | Kind::Copied => {
+            let (from, to) = transfer_ends(args, payload);
+            let name = if kind == Kind::Moved {
+                "Moved"
+            } else {
+                "Copied"
+            };
+            pair(name, transfer_detail(&from, &to, theme))
+        }
+        Kind::Appended => {
+            let file = path();
+            // Bytes are only claimed for a call that succeeded: a refusal appends nothing, and a
+            // count would read as the one thing it did.
+            let added = match ok {
+                Some(true) => appended_bytes(&payload.content)
+                    .or_else(|| string(args, &["content", "text"]).map(|text| text.len())),
+                _ => None,
+            };
+            let detail = match added {
+                Some(bytes) => format!("{file}  (+{})", bytes_word(bytes)),
+                None => file,
+            };
+            pair("Appended", detail)
+        }
+        Kind::Found => {
+            let pattern = truncate(&pattern_of(args, payload), 36, theme);
+            let matched = match ok {
+                Some(true) => Some(glob_count(&payload.content)),
+                _ => None,
+            };
+            let detail = match matched {
+                Some(count) => format!("{pattern}  ({})", matches_word(count)),
+                None => pattern,
+            };
+            pair("Found", detail)
+        }
         Kind::Ran => pair(
             "Ran",
             string(args, &["command", "cmd"]).unwrap_or_else(|| payload.resource.clone()),
         ),
-        Kind::Terminal => pair("Terminal", terminal_detail(args, payload)),
+        Kind::Terminal => pair("Terminal", terminal_detail(args, payload, theme)),
         Kind::Search => {
             let query = string(args, &["query", "q"]).unwrap_or_else(|| payload.resource.clone());
-            pair("Web Search", format!("\"{}\"", truncate(&query, 60)))
+            pair("Web Search", format!("\"{}\"", truncate(&query, 60, theme)))
         }
         Kind::Delegated => {
             let task =
                 string(args, &["task", "prompt", "goal"]).unwrap_or_else(|| "delegate".into());
             let agent = string(args, &["agent", "to", "assignee"]);
             let detail = match agent {
-                Some(agent) => format!("{} to {}", truncate(&task, 44), agent),
-                None => truncate(&task, 52),
+                Some(agent) => format!("{} to {}", truncate(&task, 44, theme), agent),
+                None => truncate(&task, 52, theme),
             };
             pair("Delegated", detail)
         }
@@ -341,7 +427,7 @@ fn label_for(
             let detail = if action.is_empty() {
                 server
             } else {
-                format!("{server} — {action}")
+                format!("{server}{}{action}", emdash(theme))
             };
             pair("MCP", detail)
         }
@@ -351,7 +437,7 @@ fn label_for(
             let detail = if action.is_empty() {
                 plugin
             } else {
-                format!("{plugin} — {action}")
+                format!("{plugin}{}{action}", emdash(theme))
             };
             pair("Plugin", detail)
         }
@@ -362,12 +448,12 @@ fn label_for(
     }
 }
 
-fn terminal_detail(args: &Value, payload: &Payload) -> String {
+fn terminal_detail(args: &Value, payload: &Payload, theme: &Theme) -> String {
     let command = string(args, &["command"]);
     if payload.cwd.is_empty() {
         command.unwrap_or_else(|| payload.resource.clone())
     } else if let Some(command) = command {
-        format!("{command} · {}", payload.cwd)
+        format!("{command}{}{}", middot(theme), payload.cwd)
     } else {
         payload.cwd.clone()
     }
@@ -383,6 +469,8 @@ struct Ctx<'a> {
     width: usize,
     /// What every line inside the row is indented by, so the row's own line stays the only header.
     body: String,
+    /// The row's one "show the rest" fold, shared by every body in it.
+    fold: ThoughtKey,
 }
 
 impl Ctx<'_> {
@@ -394,6 +482,41 @@ impl Ctx<'_> {
         )));
     }
 
+    /// Whether the operator asked for this row's body in full.
+    fn payload_open(&self) -> bool {
+        self.session.tool_expanded(self.fold)
+    }
+
+    /// How many of a body's lines survive while the door is shut.
+    fn held(&self, total: usize, cap: usize) -> usize {
+        if self.payload_open() {
+            total
+        } else {
+            cap.min(total)
+        }
+    }
+
+    /// The door under a body that did not fit: where the dead `(N more lines)` note used to sit.
+    ///
+    /// The note answered "how much is hidden" and could do nothing about it; the door answers the
+    /// same question and opens. Its mark covers the whole row, because that is the row the operator
+    /// will aim at, and its key is the one the caller gave the row rather than its place on screen.
+    fn door(&mut self, total: usize, shown: usize, noun: &str) {
+        let open = self.payload_open();
+        let arrow = pointing(self.theme, open);
+        let label = if open {
+            format!("{arrow} ({total} {noun})")
+        } else {
+            format!("{arrow} ({} more {noun})", total.saturating_sub(shown))
+        };
+        let width = (self.body.len() + UnicodeWidthStr::width(label.as_str())) as u16;
+        self.marks.push((self.lines.len(), width, self.fold, true));
+        self.lines.push(Line::from(Span::styled(
+            format!("{}{label}", self.body),
+            self.theme.muted(),
+        )));
+    }
+
     /// A labelled field: the name in the muted style, the value in the body style.
     fn field(&mut self, name: &str, value: &str) {
         if value.trim().is_empty() {
@@ -402,6 +525,7 @@ impl Ctx<'_> {
         let value = clip(
             &redact(value),
             self.width.saturating_sub(self.body.len() + name.len() + 2),
+            self.theme,
         );
         let theme = self.theme;
         self.lines.push(Line::from(vec![
@@ -414,15 +538,15 @@ impl Ctx<'_> {
     fn tail(&mut self, text: &str, style: Style) {
         let text = redact(text);
         let lines: Vec<&str> = text.lines().collect();
-        for line in lines.iter().take(BODY_CAP) {
+        let shown = self.held(lines.len(), BODY_CAP);
+        for line in lines.iter().take(shown) {
             self.line(
-                clip(line, self.width.saturating_sub(self.body.len())),
+                clip(line, self.width.saturating_sub(self.body.len()), self.theme),
                 style,
             );
         }
         if lines.len() > BODY_CAP {
-            let more = lines.len() - BODY_CAP;
-            self.line(format!("({more} more lines)"), self.theme.muted());
+            self.door(lines.len(), shown, "lines");
         }
     }
 
@@ -436,14 +560,16 @@ impl Ctx<'_> {
         let all: Vec<&str> = text.lines().collect();
         let numbers = all.len().to_string().len();
         let style = self.theme.body();
-        for (offset, line) in all.iter().take(BODY_CAP).enumerate() {
+        let shown = self.held(all.len(), BODY_CAP);
+        for (offset, line) in all.iter().take(shown).enumerate() {
             self.line(
                 format!(
                     "{:>numbers$}  {}",
                     offset + 1,
                     clip(
                         line,
-                        self.width.saturating_sub(numbers + self.body.len() + 2)
+                        self.width.saturating_sub(numbers + self.body.len() + 2),
+                        self.theme
                     ),
                     numbers = numbers
                 ),
@@ -451,8 +577,7 @@ impl Ctx<'_> {
             );
         }
         if all.len() > BODY_CAP {
-            let more = all.len() - BODY_CAP;
-            self.line(format!("({more} more lines)"), self.theme.muted());
+            self.door(all.len(), shown, "lines");
         }
     }
 
@@ -470,17 +595,39 @@ impl Ctx<'_> {
         let new = string(args, &["new_string", "new", "after"]);
         match (old, new) {
             (Some(old), Some(new)) => {
+                let removed: Vec<&str> = old.lines().collect();
+                let added: Vec<&str> = new.lines().collect();
+                let total = removed.len() + added.len();
+                let shown = self.held(total, BODY_CAP);
                 let mut emitted = 0;
-                for line in old.lines() {
-                    self.line(format!("- {line}"), Style::default().fg(self.theme.error));
+                for line in removed.iter().take(shown) {
+                    self.line(
+                        clip(
+                            &format!("- {line}"),
+                            self.width.saturating_sub(self.body.len()),
+                            self.theme,
+                        ),
+                        Style::default().fg(self.theme.error),
+                    );
                     emitted += 1;
                 }
-                for line in new.lines() {
-                    self.line(format!("+ {line}"), Style::default().fg(self.theme.tool));
+                for line in added.iter().take(shown.saturating_sub(emitted)) {
+                    self.line(
+                        clip(
+                            &format!("+ {line}"),
+                            self.width.saturating_sub(self.body.len()),
+                            self.theme,
+                        ),
+                        Style::default().fg(self.theme.tool),
+                    );
                     emitted += 1;
                 }
                 if emitted == 0 {
                     self.line(MISSING.to_string(), self.theme.muted());
+                } else if total > BODY_CAP {
+                    // A diff is the payload people open a row for, so the cut is a door and not a
+                    // count: the hunk they came to read is often the one past the cap.
+                    self.door(total, shown, "lines");
                 }
             }
             // A write reports what it wrote; an edit whose arguments are gone still has a summary.
@@ -501,6 +648,58 @@ impl Ctx<'_> {
         self.numbered(body);
     }
 
+    /// A move and a copy are the same receipt read in two directions of trust: both name the two
+    /// ends, and only the verb says which one now exists.
+    fn transfer(&mut self, args: &Value, payload: &Payload) {
+        let (from, to) = transfer_ends(args, payload);
+        self.field("From", &from);
+        self.field("To", &to);
+        self.tail(&payload.content, self.theme.body());
+    }
+
+    fn append(&mut self, args: &Value, payload: &Payload) {
+        self.field("File", &path_of(args, payload));
+        if let Some(bytes) = appended_bytes(&payload.content) {
+            self.field("Added", &bytes_word(bytes));
+        }
+        self.tail(&payload.content, self.theme.body());
+    }
+
+    fn glob(&mut self, args: &Value, payload: &Payload) {
+        let content = payload.content.as_str();
+        self.field("Pattern", &pattern_of(args, payload));
+        if let Some(directory) = string(args, &["path"]) {
+            self.field("Directory", &directory);
+        }
+        let paths = glob_paths(content);
+        self.line(matches_word(glob_count(content)), self.theme.muted());
+        if paths.is_empty() {
+            // Nothing matched: the runtime's own sentence is the whole body.
+            self.tail(content, self.theme.muted());
+            return;
+        }
+        let width = self.width.saturating_sub(self.body.len());
+        let shown = self.held(paths.len(), RESULT_CAP);
+        for path in paths.iter().take(shown) {
+            self.line(
+                clip(path, width, self.theme),
+                Style::default().fg(self.theme.text),
+            );
+        }
+        if paths.len() > shown {
+            self.door(paths.len(), shown, "matches");
+        }
+        // The listing's own footer is where the runtime says what it left out, so it is printed in
+        // its own words rather than folded into the count above it.
+        if let Some(footer) = content
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with('…'))
+        {
+            self.line(clip(footer, width, self.theme), self.theme.muted());
+        }
+    }
+
     fn shell(&mut self, args: &Value, row: &Row<'_>) {
         let payload = row.payload;
         if let Some(command) = string(args, &["command", "cmd"]) {
@@ -510,7 +709,10 @@ impl Ctx<'_> {
         let shell = parse_shell(&payload.content);
         if let Some(exit) = shell.exit {
             let verdict = if exit == 0 { "Success" } else { "Failed" };
-            self.field("Exit code", &format!("{exit} · {verdict}"));
+            self.field(
+                "Exit code",
+                &format!("{exit}{}{verdict}", middot(self.theme)),
+            );
         }
         if payload.duration_ms > 0 {
             self.field(
@@ -544,18 +746,23 @@ impl Ctx<'_> {
             return;
         }
         self.line(format!("{} results", results.len()), self.theme.muted());
-        for (index, result) in results.iter().take(RESULT_CAP).enumerate() {
+        let shown = self.held(results.len(), RESULT_CAP);
+        for (index, result) in results.iter().take(shown).enumerate() {
             self.line(
                 format!(
                     "{}. {}",
                     index + 1,
-                    clip(&result.title, self.width.saturating_sub(6))
+                    clip(&result.title, self.width.saturating_sub(6), self.theme)
                 ),
                 Style::default().fg(self.theme.text),
             );
             if !result.url.is_empty() {
                 self.line(
-                    clip(&result.url, self.width.saturating_sub(self.body.len())),
+                    clip(
+                        &result.url,
+                        self.width.saturating_sub(self.body.len()),
+                        self.theme,
+                    ),
                     Style::default().fg(self.theme.accent),
                 );
             }
@@ -563,6 +770,9 @@ impl Ctx<'_> {
                 let body = format!("{}\n{}", result.title, result.snippet);
                 self.section(2 + index, "Details", &body);
             }
+        }
+        if results.len() > RESULT_CAP {
+            self.door(results.len(), shown, "results");
         }
     }
 
@@ -767,6 +977,93 @@ fn path_of(args: &Value, payload: &Payload) -> String {
         .unwrap_or_else(|| "(unknown file)".into())
 }
 
+/// What a search asked for: the pattern the call named, the resource it was filed under, and only
+/// then the words that say the row knows nothing.
+fn pattern_of(args: &Value, payload: &Payload) -> String {
+    string(args, &["pattern", "glob"])
+        .or_else(|| {
+            if payload.resource.is_empty() {
+                None
+            } else {
+                Some(payload.resource.clone())
+            }
+        })
+        .unwrap_or_else(|| "(unknown pattern)".into())
+}
+
+/// The two ends of a move or copy: the arguments when they survived, the result's own
+/// `moved a -> b` line when they did not, and the resource the call was filed under as a last
+/// resort. An old transcript keeps its row even after its arguments are gone.
+fn transfer_ends(args: &Value, payload: &Payload) -> (String, String) {
+    let line = payload.content.lines().next().unwrap_or_default().trim();
+    let (reported_from, reported_to) = match line.split_once(" -> ") {
+        Some((head, to)) => (
+            head.split_once(char::is_whitespace)
+                .map(|(_, rest)| rest.trim())
+                .filter(|rest| !rest.is_empty()),
+            Some(to.trim()).filter(|to| !to.is_empty()),
+        ),
+        None => (None, None),
+    };
+    let from = string(args, &["path", "from", "source"])
+        .or_else(|| reported_from.map(str::to_owned))
+        .or_else(|| (!payload.resource.is_empty()).then(|| payload.resource.clone()))
+        .unwrap_or_else(|| "(unknown file)".into());
+    let to = string(args, &["to", "dest", "destination"])
+        .or_else(|| reported_to.map(str::to_owned))
+        .unwrap_or_else(|| "(unknown destination)".into());
+    (from, to)
+}
+
+/// How a move or copy reads on one line: the source, the direction, the destination. Each end is
+/// cut on its own so a deep path cannot eat the whole row and hide where the file went.
+fn transfer_detail(from: &str, to: &str, theme: &Theme) -> String {
+    let arrow = if theme.ascii { " -> " } else { " → " };
+    format!(
+        "{}{arrow}{}",
+        truncate(from, 36, theme),
+        truncate(to, 36, theme)
+    )
+}
+
+/// How many bytes an append added, as the result states it: `appended 4 bytes to f (now 8 bytes)`.
+fn appended_bytes(content: &str) -> Option<usize> {
+    let line = content.lines().next()?.trim();
+    let rest = line.strip_prefix("appended ")?;
+    let (count, _) = rest.split_once(' ')?;
+    count.parse().ok()
+}
+
+/// The paths a glob listing printed: one per line, with the runtime's footer and its "nothing
+/// matched" sentence left out, since neither is a path.
+fn glob_paths(content: &str) -> Vec<&str> {
+    content
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty() && !line.starts_with('…') && !line.starts_with("no paths match")
+        })
+        .collect()
+}
+
+/// How many paths matched, as the listing states it: its footer when it counted more than it
+/// printed, the printed paths themselves otherwise.
+fn glob_count(content: &str) -> usize {
+    let listed = glob_paths(content).len();
+    content
+        .lines()
+        .map(str::trim)
+        .find_map(|line| {
+            let rest = line.strip_prefix("… ")?;
+            let (shown, tail) = rest.split_once(" of ")?;
+            let (total, _) = tail.split_once(' ')?;
+            let shown = shown.parse::<usize>().ok()?;
+            // The footer is about this listing only when what it says it printed is what is here.
+            (shown <= listed).then(|| total.parse().ok())?
+        })
+        .unwrap_or(listed)
+}
+
 fn humanize(name: &str) -> String {
     let spaced = name.replace(['.', '_'], " ");
     let mut chars = spaced.chars();
@@ -777,27 +1074,29 @@ fn humanize(name: &str) -> String {
 }
 
 /// Cut a line to the width the row can draw without wrapping into the next screen line.
-fn clip(text: &str, width: usize) -> String {
+fn clip(text: &str, width: usize, theme: &Theme) -> String {
     let width = width.max(4);
     if UnicodeWidthStr::width(text) <= width {
         return text.to_string();
     }
+    let mark = if theme.ascii { "..." } else { "…" };
+    let mark_width = UnicodeWidthStr::width(mark);
     let mut out = String::new();
     let mut used = 0;
     for ch in text.chars() {
         let w = UnicodeWidthStr::width(ch.to_string().as_str());
-        if used + w + 1 > width {
+        if used + w + mark_width > width {
             break;
         }
         out.push(ch);
         used += w;
     }
-    out.push('…');
+    out.push_str(mark);
     out
 }
 
-fn truncate(text: &str, width: usize) -> String {
-    clip(text, width.max(4))
+fn truncate(text: &str, width: usize, theme: &Theme) -> String {
+    clip(text, width.max(4), theme)
 }
 
 /// Replace anything that looks like a credential before it can reach the screen. The renderer
@@ -933,15 +1232,232 @@ fn is_secret(token: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn session() -> SessionView {
+        use vikram_contracts::SessionId;
+        use vikram_runtime::types::{SessionSnapshot, TurnState};
+        SessionView::from_snapshot(SessionSnapshot {
+            id: SessionId::generate(),
+            title: "Session 1".into(),
+            cwd: "/work".into(),
+            model: None,
+            messages: Vec::new(),
+            turn: TurnState::Idle,
+            tokens: Default::default(),
+            created_ms: 0,
+            updated_ms: 0,
+            bot: None,
+            queued: 0,
+            queue: Vec::new(),
+            steer_text: None,
+            queue_text: None,
+            project_id: None,
+            status: "active".to_owned(),
+            title_source: "generic".to_owned(),
+            title_status: "pending".to_owned(),
+            turn_times: Vec::new(),
+        })
+    }
+
+    fn payload(name: &str, content: String, arguments: Value) -> Payload {
+        Payload {
+            name: name.to_owned(),
+            resource: "big.rs".to_owned(),
+            arguments: arguments.to_string(),
+            content,
+            cwd: "/work".into(),
+            duration_ms: 5,
+        }
+    }
+
+    fn body(tag: &str, lines: usize) -> String {
+        (0..lines)
+            .map(|index| format!("{tag} {index}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn draw(payload: &Payload, session: &SessionView, width: usize) -> Vec<String> {
+        draw_outcome(payload, session, width, true, false)
+    }
+
+    /// Draw one row with the outcome and the terminal the caller names, so a failure and an ASCII
+    /// terminal can be put on screen as they really are.
+    fn draw_outcome(
+        payload: &Payload,
+        session: &SessionView,
+        width: usize,
+        ok: bool,
+        ascii: bool,
+    ) -> Vec<String> {
+        let theme = Theme::new(ascii);
+        let fold: ThoughtKey = (ACTIVITY_SECTION - 1, 42);
+        let mut lines = Vec::new();
+        let mut marks = Vec::new();
+        push_row(
+            &mut lines,
+            &mut marks,
+            Row {
+                payload,
+                key: (0, 0),
+                fold,
+                position: 0,
+                open: true,
+                ok: Some(ok),
+                waiting: false,
+                width,
+                session,
+                theme: &theme,
+            },
+        );
+        lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    /// A raw argument object is never what a row prints: the values are, and the JSON around them
+    /// is the transcript leaking its own plumbing onto the screen.
+    fn assert_no_raw_json(rows: &[String]) {
+        let all = rows.join("\n");
+        assert!(
+            !all.contains("{\"") && !all.contains("\":") && !all.contains("\"}"),
+            "the row printed the raw arguments: {all:?}"
+        );
+    }
+
+    #[test]
+    fn a_body_over_the_cap_counts_what_it_hides_behind_a_door() {
+        let payload = payload(
+            "fs.read",
+            body("line", 30),
+            serde_json::json!({"path": "big.rs"}),
+        );
+        let session = session();
+        let rows = draw(&payload, &session, 60);
+        let all = rows.join("\n");
+
+        assert!(
+            rows.iter()
+                .any(|row| row.contains('▶') && row.contains("(10 more lines)")),
+            "the cap has to say what it is hiding and how to see it: {rows:#?}"
+        );
+        assert!(all.contains("line 19"), "the body stops at the cap: {all}");
+        assert!(
+            !all.contains("line 20"),
+            "nothing past the cap leaks: {all}"
+        );
+    }
+
+    #[test]
+    fn opening_the_door_prints_the_whole_body() {
+        let payload = payload(
+            "fs.read",
+            body("line", 30),
+            serde_json::json!({"path": "big.rs"}),
+        );
+        let mut session = session();
+        let fold: ThoughtKey = (ACTIVITY_SECTION - 1, 42);
+        session.tool_folds.insert(fold, true);
+        let rows = draw(&payload, &session, 60);
+        let all = rows.join("\n");
+
+        assert!(
+            rows.iter()
+                .any(|row| row.contains('▼') && row.contains("(30 lines)")),
+            "an open body states its whole length: {rows:#?}"
+        );
+        assert!(
+            all.contains("line 29"),
+            "every line is printed when open: {all}"
+        );
+    }
+
+    #[test]
+    fn ascii_mode_draws_no_wide_glyph_in_a_row_or_its_body() {
+        let theme = Theme::new(true);
+        let payload = payload(
+            "mcp.read",
+            body("line", 30),
+            serde_json::json!({"server": "files", "action": "read"}),
+        );
+        let session = session();
+        let mut lines = Vec::new();
+        let mut marks = Vec::new();
+        push_row(
+            &mut lines,
+            &mut marks,
+            Row {
+                payload: &payload,
+                key: (0, 0),
+                fold: (ACTIVITY_SECTION - 1, 42),
+                position: 0,
+                open: true,
+                ok: Some(true),
+                waiting: false,
+                width: 60,
+                session: &session,
+                theme: &theme,
+            },
+        );
+        let all: String = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            all.contains("files - read"),
+            "the label keeps its shape without the em dash: {all}"
+        );
+        assert!(all.is_ascii(), "ascii mode leaked a wide glyph: {all:?}");
+    }
+
+    #[test]
+    fn a_wide_row_keeps_its_fold_arrow_at_forty_columns() {
+        let payload = payload(
+            "shell.run",
+            "done".into(),
+            serde_json::json!({"command": "cargo test --all-targets and then some more words"}),
+        );
+        let session = session();
+        let rows = draw(&payload, &session, 40);
+        let head = rows.first().expect("a head row");
+
+        assert!(
+            UnicodeWidthStr::width(head.as_str()) <= 40,
+            "a head that overflows loses its arrow off the edge: {head:?}"
+        );
+        assert!(
+            head.contains('▼'),
+            "the arrow that says which way the row folds must survive forty columns: {head:?}"
+        );
+    }
+
     #[test]
     fn a_search_row_says_how_many_results_came_back() {
         // The row has to answer "did this do anything" without being opened.
         assert_eq!(
-            outcome_receipt(Kind::Search, "", false).as_deref(),
+            outcome_receipt(Kind::Search, "", false, &Theme::new(false)).as_deref(),
             Some("0 results")
         );
         assert_eq!(
-            outcome_receipt(Kind::Search, "1. A headline\n2. Another headline\n", true).as_deref(),
+            outcome_receipt(
+                Kind::Search,
+                "1. A headline\n2. Another headline\n",
+                true,
+                &Theme::new(false)
+            )
+            .as_deref(),
             Some("2 results")
         );
     }
@@ -949,13 +1465,22 @@ mod tests {
     #[test]
     fn a_failure_carries_its_reason_and_a_success_stays_quiet() {
         assert_eq!(
-            outcome_receipt(Kind::Read, "error: no such file: notes.md", false).as_deref(),
+            outcome_receipt(
+                Kind::Read,
+                "error: no such file: notes.md",
+                false,
+                &Theme::new(false)
+            )
+            .as_deref(),
             Some("failed: no such file: notes.md")
         );
         // Success with content has nothing to add; the row already shows the call.
-        assert_eq!(outcome_receipt(Kind::Read, "some file body", true), None);
         assert_eq!(
-            outcome_receipt(Kind::Read, "   ", true).as_deref(),
+            outcome_receipt(Kind::Read, "some file body", true, &Theme::new(false)),
+            None
+        );
+        assert_eq!(
+            outcome_receipt(Kind::Read, "   ", true, &Theme::new(false)).as_deref(),
             Some("no output")
         );
     }
@@ -963,7 +1488,7 @@ mod tests {
     #[test]
     fn a_run_row_reports_its_exit_code() {
         assert_eq!(
-            outcome_receipt(Kind::Ran, "all good\n[exit 2]", true).as_deref(),
+            outcome_receipt(Kind::Ran, "all good\n[exit 2]", true, &Theme::new(false)).as_deref(),
             Some("exit 2")
         );
     }
@@ -1025,11 +1550,221 @@ mod tests {
     }
 
     #[test]
+    fn a_move_row_names_where_it_came_from_and_where_it_went() {
+        let payload = payload(
+            "fs.move",
+            "moved src/a.rs -> src/b.rs".into(),
+            serde_json::json!({"path": "src/a.rs", "to": "src/b.rs"}),
+        );
+        let session = session();
+        let rows = draw(&payload, &session, 80);
+        let head = rows.first().expect("a head row");
+
+        assert!(
+            head.contains("Moved"),
+            "a move is not a generic row: {head:?}"
+        );
+        assert!(
+            head.contains("src/a.rs") && head.contains("src/b.rs"),
+            "a move names both ends: {head:?}"
+        );
+        assert_no_raw_json(&rows);
+
+        let narrow = draw(&payload, &session, 40);
+        let narrow_head = narrow.first().expect("a head row");
+        assert!(
+            UnicodeWidthStr::width(narrow_head.as_str()) <= 40,
+            "a move row overflows forty columns: {narrow_head:?}"
+        );
+        assert!(
+            narrow_head.contains('▼'),
+            "the fold arrow survives forty columns: {narrow_head:?}"
+        );
+    }
+
+    #[test]
+    fn a_move_row_keeps_its_direction_in_ascii_mode() {
+        let payload = payload(
+            "fs.move",
+            "moved src/a.rs -> src/b.rs".into(),
+            serde_json::json!({"path": "src/a.rs", "to": "src/b.rs"}),
+        );
+        let session = session();
+        let rows = draw_outcome(&payload, &session, 80, true, true);
+        let head = rows.first().expect("a head row");
+
+        assert!(
+            head.contains("src/a.rs -> src/b.rs"),
+            "the arrow falls back to ASCII without changing the sentence: {head:?}"
+        );
+        assert!(
+            rows.join("\n").is_ascii(),
+            "ascii mode leaked a wide glyph: {rows:#?}"
+        );
+    }
+
+    #[test]
+    fn a_move_row_reads_the_ends_from_the_result_when_the_arguments_are_gone() {
+        let payload = payload(
+            "fs.move",
+            "moved notes/old.md -> notes/new.md".into(),
+            Value::Null,
+        );
+        let session = session();
+        let head = draw(&payload, &session, 80)
+            .first()
+            .expect("a head row")
+            .clone();
+
+        assert!(
+            head.contains("notes/old.md") && head.contains("notes/new.md"),
+            "a transcript whose arguments were dropped still shows both ends: {head:?}"
+        );
+    }
+
+    #[test]
+    fn a_copy_row_names_where_it_came_from_and_where_it_went() {
+        let payload = payload(
+            "fs.copy",
+            "copied tree/a.txt -> backup/a.txt (1 symlinks skipped, not followed)".into(),
+            serde_json::json!({"path": "tree/a.txt", "to": "backup/a.txt", "recursive": true}),
+        );
+        let session = session();
+        let rows = draw(&payload, &session, 80);
+        let head = rows.first().expect("a head row");
+
+        assert!(
+            head.contains("Copied"),
+            "a copy is not a generic row: {head:?}"
+        );
+        assert!(
+            head.contains("tree/a.txt") && head.contains("backup/a.txt"),
+            "a copy names both ends: {head:?}"
+        );
+        assert_no_raw_json(&rows);
+    }
+
+    #[test]
+    fn an_append_row_states_the_path_and_the_bytes_it_added() {
+        let payload = payload(
+            "fs.append",
+            "appended 4 bytes to logs/run.log (now 8 bytes)".into(),
+            serde_json::json!({"path": "logs/run.log", "content": "one\n"}),
+        );
+        let session = session();
+        let rows = draw(&payload, &session, 80);
+        let head = rows.first().expect("a head row");
+
+        assert!(
+            head.contains("Appended"),
+            "an append is not a generic row: {head:?}"
+        );
+        assert!(
+            head.contains("logs/run.log") && head.contains("+4 bytes"),
+            "an append names the file and what it grew by: {head:?}"
+        );
+        assert_no_raw_json(&rows);
+    }
+
+    #[test]
+    fn a_glob_row_states_the_pattern_and_how_many_matches_it_found() {
+        let payload = payload(
+            "fs.glob",
+            "src/deep/util.rs\nsrc/main.rs".into(),
+            serde_json::json!({"pattern": "**/*.rs", "path": "src"}),
+        );
+        let session = session();
+        let rows = draw(&payload, &session, 90);
+        let head = rows.first().expect("a head row");
+
+        assert!(
+            head.contains("Found"),
+            "a glob is not a generic row: {head:?}"
+        );
+        assert!(
+            head.contains("**/*.rs") && head.contains("2 matches"),
+            "a glob names the pattern and the count: {head:?}"
+        );
+        assert_no_raw_json(&rows);
+    }
+
+    #[test]
+    fn a_capped_glob_row_states_the_total_its_result_reported() {
+        let payload = payload(
+            "fs.glob",
+            "f0.txt\nf1.txt\n… 2 of 5 matches shown; raise max_results (hard cap 1000) or narrow the pattern"
+                .into(),
+            serde_json::json!({"pattern": "*.txt", "max_results": 2}),
+        );
+        let session = session();
+        let head = draw(&payload, &session, 90)
+            .first()
+            .expect("a head row")
+            .clone();
+
+        assert!(
+            head.contains("5 matches"),
+            "the row counts what the result says matched, not what it printed: {head:?}"
+        );
+    }
+
+    #[test]
+    fn a_glob_that_matched_nothing_says_zero_instead_of_nothing() {
+        let payload = payload(
+            "fs.glob",
+            "no paths match `**/*.rs` under `src`".into(),
+            serde_json::json!({"pattern": "**/*.rs", "path": "src"}),
+        );
+        let session = session();
+        let rows = draw(&payload, &session, 90);
+        let head = rows.first().expect("a head row");
+
+        assert!(
+            head.contains("0 matches"),
+            "an empty listing is a count, not a missing one: {head:?}"
+        );
+        assert!(
+            rows.join("\n").contains("no paths match"),
+            "the body keeps the runtime's own words: {rows:#?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_file_verb_still_reads_as_a_failure() {
+        let payload = payload(
+            "fs.move",
+            "cannot move `a.txt`: it does not exist".into(),
+            serde_json::json!({"path": "a.txt", "to": "b.txt"}),
+        );
+        let session = session();
+        let rows = draw_outcome(&payload, &session, 90, false, false);
+        let head = rows.first().expect("a head row");
+
+        assert!(head.contains('✕'), "a failure keeps its cross: {head:?}");
+        assert!(
+            head.contains("failed:"),
+            "the row says the call failed where the operator is reading: {head:?}"
+        );
+        assert!(
+            head.contains("a.txt"),
+            "a failed move still names what it tried to move: {head:?}"
+        );
+        assert!(
+            !head.contains("+0 bytes"),
+            "a refused move never claims a byte count: {head:?}"
+        );
+    }
+
+    #[test]
     fn every_row_kind_is_recognised_by_its_tool() {
         assert_eq!(kind_of("fs.write"), Kind::Wrote);
         assert_eq!(kind_of("fs.edit"), Kind::Edited);
         assert_eq!(kind_of("fs.read"), Kind::Read);
         assert_eq!(kind_of("fs.delete"), Kind::Deleted);
+        assert_eq!(kind_of("fs.move"), Kind::Moved);
+        assert_eq!(kind_of("fs.copy"), Kind::Copied);
+        assert_eq!(kind_of("fs.append"), Kind::Appended);
+        assert_eq!(kind_of("fs.glob"), Kind::Found);
         assert_eq!(kind_of("shell.run"), Kind::Ran);
         assert_eq!(kind_of("terminal"), Kind::Terminal);
         assert_eq!(kind_of("web.search"), Kind::Search);

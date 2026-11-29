@@ -1,5 +1,25 @@
 # Vikram: from tool to assistant — the learning upgrade
 
+> **Status: historical design document.** Draft v1, 2026-11-22; the 2026-11-24 note below is
+> preserved unchanged.
+> Verified against `101895d` on 2026-11-27.
+> **Shipped:** dialectic insights persist durably (`dialectic.rs` `persist_to` / `persist_to_scope`,
+> `InsightKind::Tone`), presence/liveness (`vikram-daemon/src/presence.rs` — `Liveness`, `speaks`,
+> `starts_work`), measured model routing (`vikram-evolution/src/routing.rs` `score_models` /
+> `best_model`, wired into `build_completion_request`), orchestrator spawn/scope/trust, the
+> claim-vs-diff check (`turn.rs`, tests `a_claim_about_a_file_the_diff_does_not_touch_is_flagged` /
+> `a_claim_the_diff_supports_is_not_flagged`), staged-proposal undo (`vikram learning undo`), and
+> retention: `prune_retention`/`prune_journal` now run at store open and in the runtime maintenance
+> path (`runtime.rs:2748`), not bench-only as §2c says.
+> **Not shipped:** policy self-edit scored on a held-out set with rollback (L4 — no
+> `policy_trials`-equivalent exists), scheduled per-memory forgetting (L7 — `LayeredMemory::forget`
+> still has no caller), per-agent learning state (one `LearningState.policy_*` set for all entities),
+> and the `self_*` engines §2c lists as built-but-unwired (`OptimizationEngine`,
+> `SelfConfigurationEngine::{apply_change,rollback_change}`, `SelfDevelopmentEngine::integrate_change`)
+> remain process-local or refusing.
+> **Superseded by:** `docs/plans/2026-11-23-companion-build-plan.md` and the ledger in
+> `docs/plans/2026-11-23-companion-capabilities.md`.
+
 > **Status 2026-11-24:** historical plan (draft v1, 2026-11-22). Its §2 "Current
 > reality" table is a snapshot and four rows have since changed; each is corrected
 > here rather than rewritten in the table:

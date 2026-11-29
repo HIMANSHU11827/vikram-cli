@@ -1,5 +1,18 @@
 # Companion-class Upgrade Implementation Plan
 
+> **Status: historical execution plan — fully absorbed.** Written 2026-11-22 as a four-worker
+> dispatch; the 2026-11-24 note below is preserved unchanged.
+> Verified against `101895d` on 2026-11-27: every task in it is either landed or was re-planned.
+> **Shipped:** Task 0 (voice crate + `voice.rs` in the workspace), Task 1 (orchestrator
+> `spawn_worker`, typed briefs, file-scope denial, trust narrowing — `orchestrator.rs`), Task 2
+> (presence, relationship model, semantic verification), Task 3 (arc-reactor glyph + team HUD,
+> partly), Task 4 (daemon event triggers).
+> **Not shipped:** nothing here is still open — the open work it implies moved to
+> `docs/plans/2026-11-23-companion-build-plan.md`, and any item still unfinished is tracked in
+> `docs/plans/2026-11-23-companion-capabilities.md`, not in this file.
+> **Superseded by:** `docs/plans/2026-11-23-companion-build-plan.md`. Its test-contract tables and
+> line references are stale; do not dispatch from this file.
+
 > **Status 2026-11-24:** historical execution plan (2026-11-22). The Step 0 gate it
 > asks for landed — the voice crate is in the workspace — and the workspace is now
 > **21 crates**, not 16. Task outcomes were re-checked only where the capability

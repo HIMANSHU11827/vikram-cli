@@ -1,56 +1,121 @@
 # Tools
 
-Tools are the action surface. Each implements the `Tool` trait: name, description,
-permission request, run. Built-ins plus MCP-provided tools are registered in
-`ToolRegistry`.
+> Verified against `101895d` on 2026-11-27. Claims below were checked against the code; anything unverified was removed.
+
+Tools are the action surface. Each implements the `Tool` trait: spec (name, description, schema),
+permission request, run. Built-ins plus MCP-provided tools are registered in `ToolRegistry`.
+
+## Two numbers, both true
+
+- **125 built-in tools are registered** (`every_builtin_tool_is_classified_and_the_count_is_pinned`
+  in `crates/vikram-runtime/src/tools/core.rs` asserts the number).
+- **A request carries 13 by default.** `ToolFamily::Core` is the only family always sent:
+  `fs.read`, `fs.write`, `fs.edit`, `fs.list`, `search.text`, `shell.run`, `update_plan`,
+  `ask_user`, `verify`, `git`, `tools.search`, `output.read`, `skill.load`.
+
+Everything else is admitted by a fact the host can observe cheaply (`tools/families.rs`). The real
+family names are `Core`, `Fs`, `Search`, `Shell`, `CodeIntelligence`, `Memory`, `Agents`,
+`Messaging`, `Plugins`, `Media`, `Remote`, `Desktop` and `Meta`:
+
+| Family | Opened by | Examples |
+|---|---|---|
+| `Core` | always | `fs.read`, `shell.run`, `update_plan`, `tools.search` |
+| `CodeIntelligence` | `.vikram/codeindex.db` or a build manifest in the workspace | `codeindex`, `code_search`, `lsp.*` |
+| `Desktop` | a Wayland/X display | `computer.*` |
+| `Plugins` | at least one installed plugin declares a tool | `plugin.*`, plugin callables |
+| `Messaging` + `Remote` | `gateway.json` enables a platform | `message.*`, `browser.*`, `deploy.run` |
+| `Media` | `mpv` on `PATH` | `media.play/stop/status` |
+| `Fs`, `Search`, `Shell`, `Memory`, `Agents`, `Meta` | on demand only — never in the default request | `fs.delete`, `web.search`, `process`, `memory.*`, `hive.*`, `verify.status` |
+
+The result is capped at `MAX_TOOLS = 40` and `MAX_SCHEMA_TOKENS = 4000`; when the ceiling bites,
+whole optional families are dropped in a fixed order (`Media`, `Messaging`, `Desktop`, `Plugins`,
+`Remote`, `Memory`, `Agents`, `Shell`, `Search`, `Fs`, `CodeIntelligence`) and `Core` tools, sticky
+tools and unclassified tools are never dropped. Every registered tool remains registered and
+callable — `specs_for_mode` only decides what the model is told exists.
+
+**`tools.search` is the way in.** It searches the deferred catalogue and returns a matching
+schema; the tool it returns becomes sticky. A tool that is called without being advertised also
+becomes sticky instead of failing, so a model that remembers a tool name does not lose the
+capability — it loses only the token it did not spend up front.
+
+The per-mode schema counts are pinned too: `ask`/`edit-ok`/`allow-list`/`smart`/`yolo` 125,
+`unattended` 114 (interactive and destructive tools are hidden), `plan` 59 (reads plus
+`update_plan`).
 
 ## Built-ins
 
 - Filesystem: `fs.read`, `fs.write`, `fs.edit`, `fs.delete`, `fs.list`, `search.text`
-- Shell and process: `shell.run`, `process`, `terminal.exec`, `output.read`
-- Build and check: `build.run`, `test.run`, `verify`, `code.review`, `diagnostics.collect`
+- Shell and process: `shell.run`, `process`, `task`, `terminal`, `terminal.exec`, `output.read`
+- Build and check: `build.run`, `test.run`, `verify`, `verify.status`, `code.review`,
+  `diagnostics.collect`
 - Web and browser: `web.search`, `browser.fetch`, `browser.open`, `browser.dom`, `browser.text`,
   `browser.links`, `browser.click`, `browser.type`, `browser.scroll`, `browser.screenshot`,
   `browser.eval`, `browser.sessions`, `browser.close`
 - Documents and data: `doc.read`, `db.backup`, `deploy.run`
-- Git: `git`, `git.status`/`git_status`, `git.diff`/`git_diff`, `git.log`/`git_log`,
-  `git_commit`, `git_branch`, `git_stash`
-- Code intelligence: `codeindex` (build/refresh the structural index), `code_search`,
-  `lsp.hover`, `lsp.definition`, `lsp.references`, `lsp.symbols`, `lsp.diagnostics`
+- Git: `git`, plus both spellings of each verb — `git.status`/`git_status`,
+  `git.diff`/`git_diff`, `git.log`/`git_log`, and `git.commit`/`git_commit`,
+  `git.branch`/`git_branch`, `git.stash`/`git_stash`
+- Code intelligence: `codeindex`, `code_search`, `lsp.hover`, `lsp.definition`,
+  `lsp.references`, `lsp.symbols`, `lsp.diagnostics`
 - System: `system.status`, `system.threats`
+- Desktop (`computer.*`): `computer.status`, `computer.windows`, `computer.look`,
+  `computer.screenshot`, `computer.ocr`, `computer.read_screen`, `computer.clipboard_read`,
+  `computer.clipboard_write`, `computer.click`, `computer.type`, `computer.key`,
+  `computer.scroll`, `computer.notify`
 - Media playback: `media.play` (query or http(s) URL), `media.stop`, `media.status`
 - Research: `research`, `cross_check`
 - Memory and relations: `memory.save`, `memory.search`, `memory.list`, `memory.delete`,
   `memory.note`, `memory.consolidate`, `relation`
 - Sessions: `session.search`
-- Interactivity: `ask_user`, `permission.check`, `update_plan`, `send`,
+- Work board: `kanban.create`, `kanban.list`, `kanban.claim`, `kanban.update`, `kanban.show`
+- Interactivity: `ask_user`, `permission.check`, `update_plan`,
   `message.poll`, `message.card`, `message.draft`, `message.react`
 - Delegation and Hive: `spawn_worker`, `worker.collect`, `worker.note`, `worker.notes`,
   `worker.resume`, `hive.create`, `hive.list`, `hive.show`, `hive.delegate`, `hive.delete`,
   `agent.list`, `agent.show`, `bot.list`, `bot.show`, `bot.create`
 - Skills: `skill.list`, `skill.load`, `skill.search`, `skill.read`
 - Plugins: `plugin.list`, `plugin.install`, `plugin.uninstall`, `plugin.enable`,
-  `plugin.disable`, `plugin.validate`, `plugin.inspect`, `plugin.deps`, `plugin.execute`
-- MCP: `mcp.call` reaches a discovered remote tool; each discovered tool is also registered as
-  `mcp.{server}.{tool}` and judged from the server's own hints where it gives them.
+  `plugin.disable`, `plugin.validate`, `plugin.inspect`, `plugin.deps`, `plugin.execute`, plus one
+  callable per tool a plugin declares
+- Discovery: `tools.search`
+- MCP: each discovered remote tool is registered as `mcp.{server}.{tool}`, judged from the
+  server's own annotations where it gives them, and gated under the policy verb `mcp.call`.
 
-The authoritative list is `vikram tools` (and `/tools` in the TUI); a name that is not in the
-registry is not a capability.
+The authoritative list is what `vikram tools` prints and `/tools` in the TUI shows; a name that is
+not in the registry is not a capability.
 
 ## Execution
 
-Tool calls are gated by policy + posture. Results are journalled (ToolCall/ToolResult).
-`ToolContext` carries workspace_root + sandbox. Tool output is capped at
-`MAX_TOOL_OUTPUT = 20_000` bytes (`crates/vikram-runtime/src/tools/core.rs`); per-turn context
-budgeting may digest a large result in place (`context.tool_output_ceiling`).
+Tool calls are gated by policy + posture. Results are journalled (`ToolCall`/`ToolResult`).
+`ToolContext` carries workspace_root + sandbox.
+
+- **`fs.read`** returns one numbered line per line, pages with `offset` (1-based) and `limit` (line
+  count), and defaults to `2000` lines.
+- **`fs.edit`** replaces an exact string; when the exact match is not found it retries ignoring
+  leading/trailing whitespace and CRLF, says so (naming the line) in its result, and refuses an
+  ambiguous match by listing every candidate line.
+- **`search.text`** is ripgrep-backed (`ignore` for walking, `regex` for matching) with `is_regex`,
+  `glob` and `context_lines` arguments.
+- **`verify`** detects the project stack from marker files (`Cargo.toml`, `package.json`, Python
+  markers such as `pyproject.toml`, `go.mod`, a `Makefile` with a `test` target) and runs that
+  stack's check — it is not cargo-only. When no marker identifies a stack it reports that nothing
+  can honestly be run.
+- **`output.read`** reads a slice of a spooled oversized result, addressable only within the calling
+  session's spool.
+
+Tool output is capped at `MAX_TOOL_OUTPUT = 20_000` bytes
+(`crates/vikram-runtime/src/tools/core.rs`); per-turn context budgeting may digest a large result
+in place (`context.tool_output_ceiling`, 6000 by default) and spool the full text for
+`output.read`.
 
 ## Files
 
-- `crates/vikram-runtime/src/tools/` (one module per tool family; `core.rs` registers them)
+- `crates/vikram-runtime/src/tools/` (one module per tool family; `core.rs` registers them,
+  `families.rs` admits them, `catalogue.rs` refines descriptions)
 
 ## Notes
 
-Spawned commands are sandboxed (bubblewrap/sandbox-exec/landlock by profile) when enabled.
-`media.play` deliberately runs outside the sandbox: its network and audio socket are the point,
-and a player that cannot reach either would report success and play nothing. Timeouts are set per
-tool, not globally.
+Spawned commands are sandboxed when the sandbox is enabled. The runtime's default sandbox profile is
+`build`; `strict`, `off` and `allow_network` are configuration choices. `media.play` deliberately
+runs outside the sandbox: its network and audio socket are the point, and a player that cannot
+reach either would report success and play nothing. Timeouts are set per tool, not globally.

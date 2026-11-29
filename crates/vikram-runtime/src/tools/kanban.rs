@@ -1,16 +1,17 @@
 //! `kanban.*` — the durable task board.
 //!
 //! Cards live in the store's `kanban_cards` table, so the board survives restarts and every
-//! process sharing `$VIKRAM_HOME` sees the same one. There is no autonomous dispatcher in v1:
-//! a card moves `ready` → `running` only when a session or bot calls `kanban.claim`, and it
-//! moves on through `kanban.update`. The claim is a compare-and-swap on `status`, so two
-//! workers racing one card cannot both win it.
+//! process sharing `$VIKRAM_HOME` sees the same one. `vikram-daemon` is the single-writer
+//! dispatcher: each tick it claims `ready` cards (compare-and-swap on `status`, so two
+//! workers racing one card cannot both win it), reclaims `running` cards whose worker is gone
+//! up to `KANBAN_MAX_ATTEMPTS`, and requeues bounded failures. `kanban.claim` stays available
+//! for a session that wants to take a card directly; `kanban.update` moves it on.
 
 use serde_json::{Value, json};
 use vikram_contracts::{ActionKind, PermissionRequest, SideEffect, Trust, VikramError};
 use vikram_store::{
-    KANBAN_DONE, KANBAN_FAILED, KANBAN_READY, KANBAN_REVIEW, KANBAN_RUNNING, KanbanCardId,
-    KanbanCardRow, Store,
+    KANBAN_DONE, KANBAN_FAILED, KANBAN_READY, KANBAN_REVIEW, KANBAN_RUNNING, KANBAN_TODO,
+    KanbanCardId, KanbanCardRow, Store,
 };
 
 use crate::config::database_path;
@@ -66,6 +67,35 @@ fn transition_allowed(from: &str, to: &str) -> bool {
     )
 }
 
+/// `depends_on` arrives either as an array of card ids or one comma-separated string; both
+/// fold into the stored comma-separated form. Missing or empty means no dependencies.
+fn depends_on_arg(args: &Value) -> Result<Option<String>, ToolOutput> {
+    let bad = |what: &str| ToolOutput {
+        content: format!("`depends_on` must be an array of card ids or a comma-separated string, not {what}"),
+        ok: false,
+    };
+    match args.get("depends_on") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(Value::Array(items)) => {
+            let mut ids = Vec::with_capacity(items.len());
+            for item in items {
+                match item.as_str() {
+                    Some(id) => ids.push(id.to_owned()),
+                    None => return Err(bad("an array containing a non-string")),
+                }
+            }
+            Ok(Some(ids.join(",")))
+        }
+        Some(other) => Err(bad(match other {
+            Value::Bool(_) => "a boolean",
+            Value::Number(_) => "a number",
+            Value::Object(_) => "an object",
+            _ => "that type",
+        })),
+    }
+}
+
 fn describe(card: &KanbanCardRow) -> String {
     let mut line = format!(
         "{}  {}  p{}  {}",
@@ -77,6 +107,9 @@ fn describe(card: &KanbanCardRow) -> String {
     if let Some(assignee) = &card.assignee {
         line.push_str(&format!("  @{assignee}"));
     }
+    if !card.depends_on.is_empty() {
+        line.push_str(&format!("  deps: {}", card.depends_on));
+    }
     line
 }
 
@@ -86,9 +119,11 @@ impl Tool for KanbanCreate {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "kanban.create".into(),
-            description: "Put a card on the durable kanban board as `ready` work; a session or \
-                bot claims it with `kanban.claim`. There is no dispatcher — creating a card \
-                does not start any work by itself."
+            description: "Put a card on the durable kanban board. With no `depends_on` it is \
+                `ready` work a session or bot claims with `kanban.claim`; with dependencies it \
+                starts `todo` and the daemon's sweep promotes it to `ready` once every card it \
+                waits on is `done`. There is no dispatcher — creating a card does not start any \
+                work by itself."
                 .into(),
             schema: json!({
                 "type": "object",
@@ -96,7 +131,8 @@ impl Tool for KanbanCreate {
                     "title": {"type": "string", "description": "what the card asks for"},
                     "description": {"type": "string", "description": "the brief a worker reads before claiming"},
                     "priority": {"type": "integer", "description": "higher claims the card sooner; 0 is normal"},
-                    "assignee": {"type": "string", "description": "the bot or worker meant to take it; only that identity can claim it"}
+                    "assignee": {"type": "string", "description": "the bot or worker meant to take it; only that identity can claim it"},
+                    "depends_on": {"description": "card ids this card waits on — an array of ids or one comma-separated string; the card stays `todo` until all of them are `done`"}
                 },
                 "required": ["title"]
             }),
@@ -115,16 +151,27 @@ impl Tool for KanbanCreate {
 
     fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         let title = arg_str(args, "title")?;
+        let depends_on = match depends_on_arg(args) {
+            Ok(deps) => deps.unwrap_or_default(),
+            Err(output) => return Ok(output),
+        };
         let now = crate::types::now_ms();
+        let id = KanbanCardId::generate();
+        let depends_on = vikram_store::normalize_depends_on(&depends_on, id.as_str());
         let row = KanbanCardRow {
-            id: KanbanCardId::generate(),
+            id,
             title,
             description: args
                 .get("description")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned(),
-            status: KANBAN_READY.to_owned(),
+            // Dependent work waits in `todo` for the sweep; dep-free cards are claimable now.
+            status: if depends_on.is_empty() {
+                KANBAN_READY.to_owned()
+            } else {
+                KANBAN_TODO.to_owned()
+            },
             assignee: args
                 .get("assignee")
                 .and_then(Value::as_str)
@@ -136,6 +183,7 @@ impl Tool for KanbanCreate {
             updated_ms: now,
             attempts: 0,
             last_error: None,
+            depends_on,
         };
         let store = open_store()?;
         match store.create_kanban_card(&row) {
@@ -293,7 +341,8 @@ impl Tool for KanbanUpdate {
                     "id": {"type": "string", "description": "the card id"},
                     "status": {"type": "string", "description": "review|done|failed|ready — the transition must be legal from the card's current status"},
                     "notes": {"type": "string", "description": "appended to the card's notes for whoever picks it up next"},
-                    "error": {"type": "string", "description": "why it failed; stored as last_error"}
+                    "error": {"type": "string", "description": "why it failed; stored as last_error"},
+                    "depends_on": {"description": "replace the card's dependency list — an array of card ids or one comma-separated string; only editable while the card is `todo` or `ready`"}
                 },
                 "required": ["id"]
             }),
@@ -315,6 +364,10 @@ impl Tool for KanbanUpdate {
         let status = args.get("status").and_then(Value::as_str);
         let notes = args.get("notes").and_then(Value::as_str);
         let error = args.get("error").and_then(Value::as_str);
+        let depends_on = match depends_on_arg(args) {
+            Ok(deps) => deps,
+            Err(output) => return Ok(output),
+        };
         let store = open_store()?;
         let card = match open_card(&store, &id) {
             Ok(card) => card,
@@ -328,7 +381,54 @@ impl Tool for KanbanUpdate {
                 ok: false,
             });
         }
+        // Dependencies are editable only before work starts: once a card is claimed or
+        // finished, changing what it waits on would rewrite history the worker already saw.
+        if depends_on.is_some() && !matches!(card.status.as_str(), KANBAN_TODO | KANBAN_READY) {
+            return Ok(ToolOutput {
+                content: format!(
+                    "cannot edit `depends_on` on `{id}`: it is `{}`, only `todo` or `ready` cards take dependency edits",
+                    card.status
+                ),
+                ok: false,
+            });
+        }
         let now = crate::types::now_ms();
+        // The dependency edit lands first; it can move the card between `todo` and `ready`
+        // as a side effect, so the status write below sees the reconciled state.
+        if let Some(raw) = &depends_on {
+            let Some(updated) = store
+                .set_kanban_card_dependencies(&id, raw, now)
+                .map_err(|e| VikramError::Storage(e.to_string()))?
+            else {
+                return Ok(ToolOutput {
+                    content: format!("no kanban card `{id}`"),
+                    ok: false,
+                });
+            };
+            // Reconcile the queue position with the new deps: unmet deps hold a `ready`
+            // card back in `todo`, met deps release a `todo` card to `ready`. Only `done`
+            // dependencies count as met — same rule the sweep applies.
+            let blocked = store
+                .kanban_card_blocked(&updated)
+                .map_err(|e| VikramError::Storage(e.to_string()))?;
+            let desired = if blocked {
+                Some(KANBAN_TODO)
+            } else if updated.status == KANBAN_TODO {
+                Some(KANBAN_READY)
+            } else {
+                None
+            };
+            if let Some(desired) = desired
+                && desired != updated.status.as_str()
+                && let Err(err) =
+                    store.update_kanban_card(&id, Some(desired), None, None, now)
+            {
+                return Ok(ToolOutput {
+                    content: err.to_string(),
+                    ok: false,
+                });
+            }
+        }
         match store.update_kanban_card(&id, status, notes, error, now) {
             Ok(Some(card)) => Ok(ToolOutput {
                 content: format!("`{}` is now `{}`", card.id.as_str(), card.status),
@@ -395,6 +495,9 @@ impl Tool for KanbanShow {
                 }
                 if let Some(session) = &card.session_id {
                     content.push_str(&format!("session: {}\n", session.as_str()));
+                }
+                if !card.depends_on.is_empty() {
+                    content.push_str(&format!("depends_on: {}\n", card.depends_on));
                 }
                 if !card.description.is_empty() {
                     content.push_str(&format!("description: {}\n", card.description));
