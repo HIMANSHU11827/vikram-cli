@@ -146,29 +146,6 @@ impl Emote {
     }
 }
 
-/// The lid's closure after a blink that started `elapsed` seconds ago, 0 open → 1 shut.
-///
-/// Close 80 ms (ease-out), hold 40 ms, open 120 ms (ease-in): 240 ms in all. This is the driver
-/// part of the blink — assign the result to [`CompanionState::blink_t`], which the renderer reads as
-/// a closure amount and never as a clock.
-pub fn blink_closure(elapsed: f32) -> f32 {
-    if !elapsed.is_finite() || elapsed <= 0.0 {
-        return 0.0;
-    }
-    if elapsed < 0.08 {
-        let local = clamp01(elapsed / 0.08);
-        return 1.0 - (1.0 - local).powi(3);
-    }
-    if elapsed < 0.12 {
-        return 1.0;
-    }
-    if elapsed < 0.24 {
-        let local = clamp01((elapsed - 0.12) / 0.12);
-        return 1.0 - local.powi(3);
-    }
-    0.0
-}
-
 /// One frame's worth of input. `t` is seconds since the animation started.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CompanionState {
@@ -187,8 +164,7 @@ pub struct CompanionState {
     /// One frame with the lid fully shut, kept for callers that only have a flag. A non-zero
     /// [`CompanionState::blink_t`] takes precedence over it; with both at rest the lid is open.
     pub blink: bool,
-    /// The lid's closure, 0 open → 1 shut. Drive it from [`blink_closure`] so a blink closes over
-    /// 80 ms, holds 40 ms and reopens over 120 ms. Zero means "use `blink`".
+    /// The lid's closure, 0 open → 1 shut: 0 means "use `blink`".
     pub blink_t: f32,
     /// Which entrance the sphere is playing. The cursor form ignores it: a pointer has no
     /// entrance.

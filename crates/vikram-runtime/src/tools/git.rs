@@ -56,7 +56,15 @@ fn git_argv(argv: &[String]) -> Vec<String> {
     if git_mode(argv) != GitMode::ReadOnly {
         return argv.to_vec();
     }
-    let mut out = vec!["-c".to_string(), "core.hooksPath=/dev/null".to_string()];
+    // `core.fsmonitor` can name a hook command that `status` executes; `core.hooksPath` covers
+    // the commit-family hooks. Both are neutralized for the one invocation — nothing is written
+    // and a real hook the operator uses for commits keeps working.
+    let mut out = vec![
+        "-c".to_string(),
+        "core.hooksPath=/dev/null".to_string(),
+        "-c".to_string(),
+        "core.fsmonitor=false".to_string(),
+    ];
     out.extend_from_slice(argv);
     out
 }
@@ -67,11 +75,48 @@ fn git_env(argv: &[String]) -> Option<&'static [&'static str]> {
     (git_mode(argv) == GitMode::ReadOnly).then_some(READ_ONLY_GIT_ENV)
 }
 
+/// The identity a mutating git call carries when the sandbox hides `$HOME`: the operator's
+/// `GIT_AUTHOR_*`/`GIT_COMMITTER_*` environment when set, else the same `vikram` defaults the
+/// unsandboxed path installs. Passed as `-c` flags because command environment cannot cross the
+/// wrapper's `--clearenv`, and the hidden home takes `~/.gitconfig` with it.
+fn sandboxed_git_identity() -> (String, String) {
+    let name = std::env::var("GIT_AUTHOR_NAME")
+        .ok()
+        .or_else(|| std::env::var("GIT_COMMITTER_NAME").ok())
+        .unwrap_or_else(|| "vikram".to_owned());
+    let email = std::env::var("GIT_AUTHOR_EMAIL")
+        .ok()
+        .or_else(|| std::env::var("GIT_COMMITTER_EMAIL").ok())
+        .unwrap_or_else(|| "vikram@local".to_owned());
+    (name, email)
+}
+
+/// True when the sandbox will hide the home directory from the child, which is when a mutating
+/// git call must carry its identity in argv rather than environment or gitconfig. Under `off`
+/// the home stays visible and git's own config resolution keeps working, so nothing is injected.
+fn sandbox_hides_home(sandbox: &crate::sandbox::Sandbox) -> bool {
+    sandbox.is_enforced() && !matches!(sandbox.profile(), crate::sandbox::SandboxProfile::Off)
+}
+
 /// Shared runner: spawn `git` with an argv vector (no shell) in `ctx.workspace_root`,
-/// capture stdout/stderr, and report success from the exit status.
+/// capture stdout/stderr, and report success from the exit status. The command goes through the
+/// session sandbox like `shell.run` does: a repository can configure hooks, diff drivers and
+/// fsmonitor hooks that run code, and the sandbox is what contains them.
 fn run_git(argv: &[String], ctx: &ToolContext) -> ToolOutput {
+    let mut args = git_argv(argv);
+    if git_mode(argv) == GitMode::Mutating && sandbox_hides_home(&ctx.sandbox) {
+        let (name, email) = sandboxed_git_identity();
+        let mut with_identity = vec![
+            "-c".to_string(),
+            format!("user.name={name}"),
+            "-c".to_string(),
+            format!("user.email={email}"),
+        ];
+        with_identity.append(&mut args);
+        args = with_identity;
+    }
     let mut cmd = std::process::Command::new("git");
-    cmd.args(git_argv(argv)).current_dir(&ctx.workspace_root);
+    cmd.args(&args).current_dir(&ctx.workspace_root);
     match git_env(argv) {
         Some(allowlist) => {
             cmd.env_clear();
@@ -98,6 +143,7 @@ fn run_git(argv: &[String], ctx: &ToolContext) -> ToolOutput {
             }
         }
     }
+    ctx.sandbox.wrap_command(&mut cmd, &ctx.workspace_root);
     match crate::verification::wait_with_timeout(&mut cmd, GIT_TIMEOUT, ctx.cancel.as_ref()) {
         Ok(crate::verification::WaitOutcome::Finished(output)) => {
             let mut body = String::from_utf8_lossy(&output.stdout).to_string();
@@ -114,7 +160,7 @@ fn run_git(argv: &[String], ctx: &ToolContext) -> ToolOutput {
             }
             body.push_str(&format!("\n[exit {}]", output.status.code().unwrap_or(-1)));
             ToolOutput {
-                content: truncated(body),
+                content: carried(body, ctx),
                 ok: output.status.success(),
             }
         }
@@ -137,7 +183,7 @@ fn run_git(argv: &[String], ctx: &ToolContext) -> ToolOutput {
             ));
             body.push_str(&format!("\n[exit {}]", partial.status.code().unwrap_or(-1)));
             ToolOutput {
-                content: truncated(body),
+                content: carried(body, ctx),
                 ok: false,
             }
         }
@@ -605,7 +651,9 @@ mod tests {
             let built = git_argv(&argv);
             assert_eq!(built[0], "-c", "`{verb}` must be given the hook override");
             assert_eq!(built[1], "core.hooksPath=/dev/null");
-            assert_eq!(&built[2..], argv.as_slice());
+            assert_eq!(built[2], "-c", "`{verb}` must disable the fsmonitor hook");
+            assert_eq!(built[3], "core.fsmonitor=false");
+            assert_eq!(&built[4..], argv.as_slice());
             assert_eq!(
                 git_env(&argv),
                 Some(READ_ONLY_GIT_ENV),
@@ -637,6 +685,21 @@ mod tests {
                 "`{verb}` keeps the environment its hooks need"
             );
         }
+    }
+
+    #[test]
+    fn sandboxed_identity_falls_back_to_the_unsandboxed_defaults() {
+        // The test process has no GIT_AUTHOR_* set in CI; whichever way the environment leans,
+        // both halves of the pair must be non-empty and email-shaped.
+        let (name, email) = sandboxed_git_identity();
+        assert!(!name.trim().is_empty());
+        assert!(email.contains('@'));
+    }
+
+    #[test]
+    fn the_home_hiding_check_only_fires_for_an_enforcing_non_off_sandbox() {
+        let off = crate::sandbox::Sandbox::disabled("test");
+        assert!(!sandbox_hides_home(&off), "pass-through never hides home");
     }
 
     #[test]

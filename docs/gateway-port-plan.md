@@ -1,6 +1,6 @@
 # VIKRAM gateway port plan — hermes-agent → Rust
 
-> **Partial** — the platform layer is a real port (27 platforms, 1,246 tests) and `vikram gateway` runs them against the runtime, but five foundation modules the plan below lists do not exist, and the lazy registry that would let a plugin add a platform has no caller.
+> **Partial** — the platform layer is a real port (27 platforms, 1,246 tests) and `vikram gateway` runs them against the runtime, but five foundation modules the plan below lists do not exist. `registry.rs` now answers activation for every built-in platform; lazy loading (deferred loaders, `connect`) is still unwired — built-ins are constructed eagerly.
 > Verified against `101895d` on 2026-11-27.
 
 Status: **adapters implemented; foundation partial** (see
@@ -96,7 +96,10 @@ Each platform port = one PR-sized unit: contract impl + real tests + doc update.
   `disconnect()`, `send(chat_id, content, reply_to, metadata) -> SendResult`, `get_chat_info(chat_id) -> ChatInfo`.
 - Documented required: `send_typing` (no-op default), `send_image`, `MAX_MESSAGE_LENGTH` (default 4096),
   `message_len_fn` (Telegram uses utf16_len), capability flags (splits_long_messages, supports_draft_streaming,
-  send_path_degraded, supports_code_blocks, typed_command_prefix, enforces_own_access_policy, authorization_is_upstream).
+  send_path_degraded, supports_code_blocks, typed_command_prefix). The reference's
+  `enforces_own_access_policy` / `authorization_is_upstream` flags were deliberately not ported —
+  `access::authorize_source` is the single admission layer; adapters only mark adapter-verified
+  facts on the event (today: Discord `member.roles` → `role_authorized` via `DISCORD_ALLOWED_ROLES`).
 - Default surface (port as provided helpers, not required overrides): send_voice/video/document/image_file/animation,
   edit_message/delete_message, truncate_message (fence-aware), send_draft, approval API
   (`send_clarify`, `send_slash_confirm`, `send_exec_approval` — callback ids `cl:<id>:<idx>`, `appr:<id>:<choice>`, `sc:<choice>:<id>`).
@@ -140,7 +143,7 @@ same `send` path), 8 (no silent-narration suppression).
 | `platforms/delivery.py` (DeliveryRouter/DeliveryTarget) + `delivery_ledger.py` | `delivery.rs` (router + ledger over its own `gateway_state.db`) |
 | `delivery_ledger.py` states pending→attempting→delivered/failed→abandoned, MAX_ATTEMPTS=3, 24h stale, flood_not_before | ledger states + `MAX_ATTEMPTS`, `STALE_RECLAIM_AFTER_SECS`, `flood_not_before` in `delivery.rs` |
 | `media_cache.py` / `media_fetch/policy/repair.py` / docker path translation | `media_fetch.rs` (http(s)-only fetch, magic-byte sniff, 4×10 MiB, SSRF guard). The 128 MiB on-disk media cache and `MEDIA:` directive parser were **not** ported |
-| `platform_registry.py` / `platform_activation.py` / plugins_discovery | `registry.rs` (PlatformEntry, deferred register, activation predicate, check_fn/ensure_deps_fn split) — **implemented but not called**; the CLI builds adapters directly |
+| `platform_registry.py` / `platform_activation.py` / plugins_discovery | `registry.rs` (PlatformEntry, deferred register, activation predicate, check_fn/ensure_deps_fn split) — activation is wired: `gateway_config::platform_registry()` + `platform_gate` in `gateway.rs` consult `is_activated` for every built-in; deferred `load`/`connect` is not (built-ins construct eagerly) |
 | `config.py` / `config_loader.py` precedence + `bridge_toplevel_keys` + validation | `crates/vikram-cli/src/gateway_config.rs` (env > `.env` > `gateway.json` toggles). The yaml > json > defaults chain was not ported — this port is env-only |
 | `access_policy_mixin.py` / `authz_mixin.py` (two-layer: adapter own-policy + central union) | `access.rs` (default-deny, truthy set {true,1,yes}, ENV_ALLOWLIST parse w/ `*` wildcard) |
 | `pairing.py` (JSON store, salted hash, 0600, lock, per-platform pending/approved) | `pairing.rs` |

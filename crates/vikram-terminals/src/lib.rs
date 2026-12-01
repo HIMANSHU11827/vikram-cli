@@ -1,4 +1,4 @@
-//! Unified terminal execution backends: local, docker, ssh, and (later) cloud.
+//! Unified terminal execution backends: docker and ssh.
 //!
 //! EXPERIMENTAL — not wired into the runtime. `create` records the [`TerminalSpec`] (cwd, env)
 //! and `exec` applies it where the backend allows; no process is kept alive between calls, so
@@ -70,33 +70,7 @@ pub trait TerminalBackend: Send + Sync {
     async fn reconnect(&self, id: &str) -> Result<bool>;
 }
 
-// ---------- Local backend ----------
-
-/// A command line handed to the host shell: `cmd /C` on Windows, `$SHELL -c` elsewhere.
-fn shell_command(command: &str) -> tokio::process::Command {
-    #[cfg(windows)]
-    {
-        let comspec = std::env::var("COMSPEC")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "cmd".to_owned());
-        let mut cmd = tokio::process::Command::new(comspec);
-        cmd.args(["/C", command]);
-        cmd
-    }
-    #[cfg(not(windows))]
-    {
-        let shell = std::env::var("SHELL")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "sh".to_owned());
-        let mut cmd = tokio::process::Command::new(shell);
-        cmd.args(["-c", command]);
-        cmd
-    }
-}
+// ---------- Shared spec bookkeeping ----------
 
 /// Specs handed to `create`, kept so `exec` can honor cwd/env for the same terminal id.
 #[derive(Default)]
@@ -124,86 +98,6 @@ impl SpecBook {
 /// POSIX single-quote escaping for strings embedded in a remote shell command.
 fn sh_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
-}
-
-pub struct LocalBackend {
-    specs: SpecBook,
-}
-
-impl LocalBackend {
-    pub fn new() -> Self {
-        Self {
-            specs: SpecBook::default(),
-        }
-    }
-}
-
-impl Default for LocalBackend {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[async_trait]
-impl TerminalBackend for LocalBackend {
-    fn name(&self) -> &'static str {
-        "local"
-    }
-    async fn create(&self, spec: TerminalSpec) -> Result<String> {
-        // Local terminals are tracked by the PTY subsystem in vikram-runtime; this backend
-        // records metadata only and delegates execution to the host shell.
-        self.specs.insert(&spec);
-        Ok(spec.id)
-    }
-    async fn exec(&self, id: &str, command: &str, timeout_ms: u64) -> Result<ExecResult> {
-        use tokio::time::{Duration, timeout};
-        let mut cmd = shell_command(command);
-        if let Some(spec) = self.specs.get(id) {
-            if let Some(cwd) = &spec.cwd {
-                cmd.current_dir(cwd);
-            }
-            cmd.envs(spec.env.iter());
-        }
-        let fut = cmd.output();
-        match timeout(Duration::from_millis(timeout_ms.max(1)), fut).await {
-            Ok(Ok(out)) => Ok(ExecResult {
-                exit_code: out.status.code(),
-                stdout: String::from_utf8_lossy(&out.stdout).to_string(),
-                stderr: String::from_utf8_lossy(&out.stderr).to_string(),
-            }),
-            Ok(Err(e)) => Err(TerminalError::Io(e)),
-            Err(_) => Err(TerminalError::Other("timeout".into())),
-        }
-    }
-    async fn write_stdin(&self, _id: &str, _data: &[u8]) -> Result<()> {
-        Err(TerminalError::Other(
-            "write_stdin not supported by exec backend; use PTY".into(),
-        ))
-    }
-    async fn read_output(&self, _id: &str) -> Result<String> {
-        Ok(String::new())
-    }
-    async fn resize(&self, _id: &str, _cols: u16, _rows: u16) -> Result<()> {
-        Ok(())
-    }
-    async fn interrupt(&self, _id: &str) -> Result<()> {
-        Ok(())
-    }
-    async fn status(&self, id: &str) -> Result<TerminalStatus> {
-        // Exec-per-call: nothing stays alive between calls, so a created id has no live
-        // process to report and an unknown id was never created.
-        if self.specs.contains(id) {
-            Ok(TerminalStatus::Disconnected)
-        } else {
-            Err(TerminalError::NotFound(id.to_string()))
-        }
-    }
-    async fn close(&self, _id: &str) -> Result<()> {
-        Ok(())
-    }
-    async fn reconnect(&self, _id: &str) -> Result<bool> {
-        Ok(false)
-    }
 }
 
 // ---------- Docker backend ----------
@@ -415,12 +309,6 @@ impl TerminalRegistry {
     pub fn names(&self) -> Vec<String> {
         self.backends.keys().cloned().collect()
     }
-    pub fn with_defaults() -> Self {
-        let mut r = Self::new();
-        r.register(Box::new(LocalBackend::new()));
-        r.register(Box::new(DockerBackend::new("ubuntu:22.04")));
-        r
-    }
 }
 
 impl Default for TerminalRegistry {
@@ -432,69 +320,10 @@ impl Default for TerminalRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[tokio::test]
-    async fn local_exec() {
-        let b = LocalBackend::new();
-        let r = b.exec("x", "echo hi", 5000).await.unwrap();
-        assert_eq!(r.exit_code, Some(0));
-        assert!(r.stdout.contains("hi"));
-    }
-
-    fn spec(id: &str, cwd: Option<PathBuf>) -> TerminalSpec {
-        let mut env = BTreeMap::new();
-        env.insert("VIKRAM_TEST_VAR".to_string(), "set-by-spec".to_string());
-        TerminalSpec {
-            id: id.to_string(),
-            backend: "local".into(),
-            cwd,
-            env,
-            cols: 80,
-            rows: 24,
-        }
-    }
-
-    #[tokio::test]
-    async fn local_exec_honors_spec_cwd_and_env() {
-        let b = LocalBackend::new();
-        let dir = std::env::temp_dir().join(format!("vikram-terminals-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let id = b.create(spec("t1", Some(dir.clone()))).await.unwrap();
-        let r = b
-            .exec(&id, "pwd && printf %s \"$VIKRAM_TEST_VAR\"", 5000)
-            .await
-            .unwrap();
-        assert_eq!(r.exit_code, Some(0));
-        let pwd = std::fs::canonicalize(&dir).unwrap();
-        assert!(
-            r.stdout.contains(&pwd.to_string_lossy().to_string())
-                || r.stdout.contains(&dir.to_string_lossy().to_string()),
-            "stdout was: {}",
-            r.stdout
-        );
-        assert!(r.stdout.contains("set-by-spec"), "stdout was: {}", r.stdout);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[tokio::test]
-    async fn local_status_reflects_created_ids() {
-        let b = LocalBackend::new();
-        assert!(matches!(
-            b.status("never-created").await,
-            Err(TerminalError::NotFound(_))
-        ));
-        let id = b.create(spec("t2", None)).await.unwrap();
-        assert_eq!(b.status(&id).await.unwrap(), TerminalStatus::Disconnected);
-    }
 
     #[test]
     fn sh_quote_escapes_single_quotes() {
         assert_eq!(sh_quote("it's"), "'it'\\''s'");
         assert_eq!(sh_quote("plain"), "'plain'");
-    }
-    #[test]
-    fn registry_defaults() {
-        let r = TerminalRegistry::with_defaults();
-        assert!(r.get("local").is_some());
-        assert!(r.get("docker").is_some());
     }
 }

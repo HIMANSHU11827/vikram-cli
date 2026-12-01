@@ -50,13 +50,13 @@ anything calls them. `docs/evolution-surface.md` carries the per-engine table; t
 
 | Engine | Live today? | What it actually does |
 |---|---|---|
-| `SelfAwarenessEngine` | No caller | persists a self-model built from store tallies + compiled-surface declarations; provider status is `Unknown`, never probed |
+| `SelfAwarenessEngine` | Scheduled cycle refreshes the model | persists a self-model built from store tallies + compiled-surface declarations; provider status is `Unknown`, never probed; nothing acts on the model yet |
 | `SelfConfigurationEngine` | Reachable via MAPE-K / CLI | durable change history; `applied` is true only when a host `ConfigSurface` accepts the key (runtime accepts 3) |
-| `SelfAdaptationEngine` | No caller | detection reads real metrics; one action is real (`ConsolidateMemory`), the rest error honestly |
+| `SelfAdaptationEngine` | Scheduled cycle (`auto_cycle`) | detection reads real metrics; one action is real (`ConsolidateMemory`), the rest become `record_issue` proposals |
 | `SelfImprovementEngine` | Hourly self-check (every 24th tick) | executes the top `AnalysisReport` opportunity for real; other kinds record intent |
-| `SelfDevelopmentEngine` | No caller | 14-stage lifecycle over recorded store evidence; **runs no build tooling** and cannot modify source |
+| `SelfDevelopmentEngine` | CLI `develop*` (operator-driven) | 14-stage lifecycle over recorded store evidence; **runs no build tooling** and cannot modify source; test stages fail honestly without recorded evidence |
 | `SelfEvaluationEngine` | CLI + optional `auto_benchmark` | benchmarks over recorded experiences; nothing creates new benchmarks |
-| `SelfRecoveryEngine` | CLI `recover` + boot drain | snapshots and drift detection are real; rollback still records intent |
+| `SelfRecoveryEngine` | CLI `recover` + boot drain | snapshots (state fingerprints + live memory rows + captured config values + git HEAD), drift detection, `rollback_skill_version` (new head `SkillVersion`, `Completed`) and `restore_memory_state` (rewrites the snapshot's live memory set in one transaction, `Completed`) are real; with a `ConfigSurface` attached (runtime + CLI), `rollback_change` delegates to the config engine's rollback and `restore_configuration` writes captured values back (`Completed`/`Failed` honestly); `SKILL.md` materialization stays with `skill-rollback`; `restore_source` records `Pending` — the SHA is captured but checkout/revert is a repo mutation it may not run |
 | `MapekLoop` | CLI `cycle` + optional `auto_cycle` (default off) | bounded monitor→analyze→plan→execute; remediation limited to what the engine owns |
 | `AutonomyManager` | Live (producer + CLI) | the learning pipeline raises durable approval requests; `approve`/`reject` decide them; nothing auto-approves |
 | `ConversationalControl` | CLI `vikram evolution ask` | store-backed answers, keyword/phrase matching — not a general question-answerer |

@@ -6,13 +6,35 @@ use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
-use std::sync::MutexGuard;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use vikram_contracts::{SessionId, UserId};
 use vikram_link::token::link_dir;
 use vikram_link::wire::{EventKind, WireEvent};
-use vikram_link::{AddRequest, Lifetime, Server, ServerConfig, TokenStore};
+use vikram_link::{AddRequest, Lifetime, Server, ServerConfig, TokenStore, TriggerSink};
 use vikram_runtime::{Config, Runtime, RuntimeHandle};
+
+/// A trigger backend that only records: the tests care that the right name and body reached the
+/// sink under the right token, not what a real daemon would do with them.
+#[derive(Default)]
+struct RecordingSink {
+    fired: Mutex<Vec<(String, String)>>,
+    hooks: Vec<String>,
+}
+
+impl TriggerSink for RecordingSink {
+    fn fire(&self, name: &str, detail: &str) -> Result<String, String> {
+        self.fired
+            .lock()
+            .unwrap()
+            .push((name.to_owned(), detail.to_owned()));
+        Ok(format!("fired {name}"))
+    }
+
+    fn hooks(&self) -> Result<Vec<String>, String> {
+        Ok(self.hooks.clone())
+    }
+}
 
 fn isolated_home(dir: &Path) -> MutexGuard<'static, ()> {
     let guard = vikram_runtime::config::lock_security_env();
@@ -38,6 +60,7 @@ struct Harness {
     root: SessionId,
     bot: SessionId,
     team: SessionId,
+    triggers: Option<Arc<RecordingSink>>,
 }
 
 impl Harness {
@@ -74,6 +97,7 @@ impl Harness {
             root,
             bot,
             team,
+            triggers: None,
         }
     }
 
@@ -96,13 +120,30 @@ impl Harness {
     }
 
     fn serve(mut self) -> Harness {
-        let server = Server::bind(ServerConfig {
+        let sink = Arc::new(RecordingSink {
+            fired: Mutex::new(Vec::new()),
+            hooks: vec!["deploy".to_owned(), "nightly".to_owned()],
+        });
+        self.triggers = Some(Arc::clone(&sink));
+        self.serve_inner(Some(sink))
+    }
+
+    /// The same server with no trigger backend: the routes exist and must answer 503, not pretend.
+    fn serve_unwired(self) -> Harness {
+        self.serve_inner(None)
+    }
+
+    fn serve_inner(mut self, sink: Option<Arc<RecordingSink>>) -> Harness {
+        let mut server = Server::bind(ServerConfig {
             bind: "127.0.0.1:0".into(),
             tls_cert: None,
             tls_key: None,
             env_token: None,
         })
         .unwrap();
+        if let Some(sink) = sink {
+            server = server.with_triggers(sink);
+        }
         self.addr = server.local_addr();
         let handle = self.handle.clone();
         let tokio = self.tokio.handle().clone();
@@ -647,4 +688,89 @@ fn a_json_body_is_required_for_submit() {
     assert_eq!(status, 400);
     assert!(body["error"].as_str().unwrap().contains("invalid JSON"));
     let _ = json!({});
+}
+
+#[test]
+fn triggers_are_main_and_admin_only_and_reach_the_sink() {
+    let h = Harness::start();
+    let admin = h.mint("ops", "admin", Lifetime::Permanent);
+    let main = h.mint("root", "main", Lifetime::Permanent);
+    let read = h.mint("phone", "read", Lifetime::Permanent);
+    let bot = h.mint("buildbot", "bot:alpha", Lifetime::Permanent);
+    let h = h.serve();
+
+    // No token is a 401, like every other route.
+    let (status, _) = request(h.addr, "POST", "/triggers/deploy", None, Some("{}"));
+    assert_eq!(status, 401);
+
+    // Read and bot tiers can see events but cannot fire anything.
+    for secret in [&read, &bot] {
+        let (status, body) = request(h.addr, "POST", "/triggers/deploy", Some(secret), Some("{}"));
+        assert_eq!(status, 403, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("webhook trigger"));
+        let (status, _) = request(h.addr, "GET", "/triggers", Some(secret), None);
+        assert_eq!(status, 403);
+    }
+
+    // Admin fires; the sink sees the hook name and the body verbatim.
+    let (status, body) = request(
+        h.addr,
+        "POST",
+        "/triggers/deploy",
+        Some(&admin),
+        Some(r#"{"ref":"main","sha":"abc"}"#),
+    );
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["hook"], "deploy");
+    assert_eq!(body["receipt"], "fired deploy");
+    {
+        let fired = h.triggers.as_ref().unwrap().fired.lock().unwrap();
+        assert_eq!(
+            fired.as_slice(),
+            &[(
+                "deploy".to_owned(),
+                r#"{"ref":"main","sha":"abc"}"#.to_owned()
+            )]
+        );
+    }
+
+    // Main lists what is subscribed.
+    let (status, body) = request(h.addr, "GET", "/triggers", Some(&main), None);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["hooks"], json!(["deploy", "nightly"]));
+
+    // An empty body is a fire with no payload; a non-JSON one is the caller's mistake.
+    let (status, _) = request(h.addr, "POST", "/triggers/ping", Some(&main), None);
+    assert_eq!(status, 202);
+    let (status, body) = request(
+        h.addr,
+        "POST",
+        "/triggers/deploy",
+        Some(&admin),
+        Some("not json"),
+    );
+    assert_eq!(status, 400, "{body}");
+
+    // A name that is not a hook name never reaches the sink.
+    let (status, body) = request(
+        h.addr,
+        "POST",
+        "/triggers/bad:name",
+        Some(&admin),
+        Some("{}"),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(h.triggers.as_ref().unwrap().fired.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn triggers_without_a_backend_answer_503() {
+    let h = Harness::start();
+    let admin = h.mint("ops", "admin", Lifetime::Permanent);
+    let h = h.serve_unwired();
+
+    let (status, body) = request(h.addr, "GET", "/triggers", Some(&admin), None);
+    assert_eq!(status, 503, "{body}");
+    let (status, body) = request(h.addr, "POST", "/triggers/deploy", Some(&admin), Some("{}"));
+    assert_eq!(status, 503, "{body}");
 }

@@ -44,7 +44,7 @@ impl Tool for Process {
             )));
         }
         // Killing an arbitrary pid — including the runtime's own tree — is not a routine local
-        // mutation, so `Smart` must not auto-allow it.
+        // mutation, so `Auto` must not auto-allow it.
         let side_effect = if action == "kill" {
             SideEffect::Destructive
         } else {
@@ -52,14 +52,14 @@ impl Tool for Process {
         };
         Ok(PermissionRequest::new(
             ActionKind::Execute,
-            "process.run",
+            "process",
             resource,
             side_effect,
             Trust::Model,
         ))
     }
 
-    fn run(&self, args: &Value, _ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
         match action {
             "list" => {
@@ -90,7 +90,7 @@ impl Tool for Process {
                     body = format!("(no output, exit {:?})", output.status.code());
                 }
                 Ok(ToolOutput {
-                    content: truncated(body),
+                    content: carried(body, ctx),
                     ok: output.status.success(),
                 })
             }
@@ -136,7 +136,7 @@ impl Tool for Process {
                     body = format!("(no output, exit {:?})", output.status.code());
                 }
                 Ok(ToolOutput {
-                    content: truncated(body),
+                    content: carried(body, ctx),
                     ok: output.status.success(),
                 })
             }
@@ -241,14 +241,14 @@ impl Tool for Task {
     fn permission(&self, _args: &Value) -> Result<PermissionRequest, VikramError> {
         Ok(PermissionRequest::new(
             ActionKind::Write,
-            "task.manage",
+            "task",
             "tasks",
             SideEffect::LocalMutation,
             Trust::Model,
         ))
     }
 
-    fn run(&self, args: &Value, _ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
         match action {
             "create" => {
@@ -302,7 +302,7 @@ impl Tool for Task {
                     .collect::<Vec<_>>()
                     .join("\n");
                 Ok(ToolOutput {
-                    content: truncated(body),
+                    content: carried(body, ctx),
                     ok: true,
                 })
             }

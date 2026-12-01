@@ -99,7 +99,7 @@ pub fn checks(config: &Config) -> Vec<Check> {
         out.push(Check::new(Level::Ok, format!("model: {}", config.model)));
     }
 
-    // The posture a run would actually start in, and the layer that decided it.
+    // The permission method a run would actually start in, and the layer that decided it.
     let availability = vikram_runtime::config::ModeAvailability::resolve(&config.security);
     let start = if availability.permits(config.mode) {
         config.mode
@@ -115,7 +115,7 @@ pub fn checks(config: &Config) -> Vec<Check> {
     };
     out.push(Check::new(
         Level::Info,
-        format!("mode: {}{detail}", start.as_str()),
+        format!("permission method: {}{detail}", start.label()),
     ));
     if availability.always_allow_refusal().is_some() {
         out.push(Check::new(
@@ -313,7 +313,6 @@ fn sandbox_check(config: &Config) -> Check {
         settings.profile,
         settings.allow_network,
         settings.read_only_paths.clone(),
-        vikram_runtime::sandbox::ResourceLimits::default(),
     );
     let mechanism = match sandbox.mechanism() {
         vikram_runtime::sandbox::SandboxMechanism::Bubblewrap => "bubblewrap",

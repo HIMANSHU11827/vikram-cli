@@ -1519,4 +1519,200 @@ mod tests {
             _ => panic!("token is not a compact JWS: {token}"),
         }
     }
+
+    // -- arbitrary-input tests: decoding and claim rules must never panic --------------------
+
+    /// Deterministic xorshift so the arbitrary-input tests cover the same cases every run.
+    struct FuzzRng(u64);
+
+    impl FuzzRng {
+        fn next(&mut self) -> u64 {
+            let mut state = self.0;
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            self.0 = state;
+            state
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            if bound == 0 {
+                0
+            } else {
+                (self.next() % bound as u64) as usize
+            }
+        }
+    }
+
+    /// A pseudo-random string over a hostile-but-printable alphabet: base64url characters, the
+    /// standard-alphabet intruders `+` `/`, padding `=`, dots, quotes, whitespace and control
+    /// bytes rendered as chars (multi-byte UTF-8 exercises the `input.bytes()` path too).
+    fn fuzz_string(rng: &mut FuzzRng, max_len: usize) -> String {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.+/= \t\"'\n\r\x00\x7f\xc3\xa9\xf0\x9f\x99\x82";
+        let len = rng.below(max_len + 1);
+        (0..len)
+            .map(|_| ALPHABET[rng.below(ALPHABET.len())] as char)
+            .collect()
+    }
+
+    /// `base64url_decode` on arbitrary strings: always `Ok` or `Err`, never a panic. When it
+    /// succeeds the output must re-encode (via the standard alphabet tolerated by the decoder)
+    /// to something that decodes to the same bytes — checked by round-tripping through
+    /// `base64url_encode` where the input was itself encoder output.
+    #[test]
+    fn base64url_decode_never_panics_on_arbitrary_input() {
+        let mut rng = FuzzRng(0x1234_5678_9ABC_DEF0);
+        for _ in 0..3000 {
+            let input = fuzz_string(&mut rng, 96);
+            let decoded = base64url_decode(&input);
+            if let Ok(bytes) = decoded {
+                // Whatever it accepted must be stable under re-encode + re-decode.
+                let reencoded = base64url_encode(&bytes);
+                assert_eq!(base64url_decode(&reencoded), Ok(bytes));
+            }
+        }
+        // Edge cases: empty, all padding, all alphabet extremes, valid-then-garbage.
+        for input in [
+            "",
+            "=",
+            "====",
+            "A",
+            "AA",
+            "AAA",
+            "AAAA",
+            "-_-_",
+            "////",
+            "++++",
+            "SGVsbG8hIGhlbGxv",
+            "SGVsbG8hIGhlbGxv!!!",
+            "\u{0}\u{fffd}",
+        ] {
+            let _ = base64url_decode(input);
+        }
+        // Every prefix of a real signature must terminate.
+        let signature = sign_rs256(RSA_KID, &good_claims());
+        let sig_part = split_for_test(&signature).2;
+        for cut in 0..=sig_part.len() {
+            if sig_part.is_char_boundary(cut) {
+                let _ = base64url_decode(&sig_part[..cut]);
+            }
+        }
+    }
+
+    /// `decode_json_part` and `bearer_token` on arbitrary input: `Err`/`None` or a value, never
+    /// a panic.
+    #[test]
+    fn decode_json_part_and_bearer_token_never_panic() {
+        let mut rng = FuzzRng(0x0F1E_2D3C_4B5A_6978);
+        for _ in 0..2000 {
+            let input = fuzz_string(&mut rng, 128);
+            let _ = decode_json_part(&input, "part");
+            let _ = bearer_token(&input);
+        }
+        // Valid base64url wrapping arbitrary JSON-ish bytes.
+        for bytes in [
+            b"{}".as_slice(),
+            b"[]",
+            b"null",
+            b"\"str\"",
+            b"{\"alg\":\"RS256\"}",
+            &[0xff, 0xfe, 0x00][..],
+        ] {
+            let encoded = base64url_encode(bytes);
+            let _ = decode_json_part(&encoded, "part");
+        }
+    }
+
+    /// Claim rules and payload construction on arbitrary JSON values and scalars: never panic.
+    #[test]
+    fn claims_never_panic_on_arbitrary_values() {
+        let mut rng = FuzzRng(0xA5A5_5A5A_C3C3_3C3C);
+
+        /// A small random JSON value (depth-bounded).
+        fn fuzz_value(rng: &mut FuzzRng, depth: usize) -> Value {
+            match rng.below(if depth == 0 { 4 } else { 7 }) {
+                0 => Value::Null,
+                1 => Value::Bool(rng.below(2) == 0),
+                2 => {
+                    if rng.below(2) == 0 {
+                        Value::from(rng.next() as i64)
+                    } else {
+                        Value::from(rng.next())
+                    }
+                }
+                3 => Value::from(fuzz_string(rng, 24)),
+                4 => Value::Array(
+                    (0..rng.below(4))
+                        .map(|_| fuzz_value(rng, depth.saturating_sub(1)))
+                        .collect(),
+                ),
+                5 => Value::Object(
+                    (0..rng.below(4))
+                        .map(|i| {
+                            (
+                                format!("k{}{}", i, rng.below(3)),
+                                fuzz_value(rng, depth.saturating_sub(1)),
+                            )
+                        })
+                        .collect(),
+                ),
+                _ => Value::from(rng.next() as f64 / 1e9),
+            }
+        }
+
+        for _ in 0..1500 {
+            let value = fuzz_value(&mut rng, 3);
+            let claims = Claims::from_payload(&value);
+            if let Ok(claims) = claims {
+                let issuer = fuzz_string(&mut rng, 16);
+                let audience = fuzz_string(&mut rng, 16);
+                let now = rng.next();
+                let _ = validate_claims(&claims, &issuer, &audience, now);
+            }
+            let _ = parse_audience(value.get("aud"));
+            let _ = numeric_date(&value);
+        }
+        // Claims built from real payloads then validated against hostile claim strings.
+        let claims = Claims::from_payload(&json!({
+            "iss": "i", "aud": ["a", 1, null, "b"], "exp": u64::MAX,
+        }))
+        .expect("claims");
+        for _ in 0..200 {
+            let _ = validate_claims(
+                &claims,
+                &fuzz_string(&mut rng, 24),
+                &fuzz_string(&mut rng, 24),
+                rng.next(),
+            );
+        }
+    }
+
+    /// `JwtVerifier::verify` on arbitrary tokens: malformed shapes fail before any fetch, and
+    /// tokens that reach the JWKS/signature stage fail cleanly against the mock. Never panics,
+    /// never returns `Ok` for input this suite generated.
+    #[tokio::test]
+    async fn verify_never_panics_on_arbitrary_tokens() {
+        let (verifier, _) = verifier_with(rsa_jwks());
+        let mut rng = FuzzRng(0xFEED_FACE_1234_5678);
+        for _ in 0..800 {
+            // Mostly garbage; sometimes a structurally valid JWS shape with junk parts.
+            let token = if rng.below(3) == 0 {
+                let parts = 1 + rng.below(5);
+                (0..parts)
+                    .map(|_| fuzz_string(&mut rng, 48))
+                    .collect::<Vec<_>>()
+                    .join(".")
+            } else {
+                fuzz_string(&mut rng, 160)
+            };
+            let result = verifier.verify(&token, JWKS_URL, ISSUER, AUDIENCE).await;
+            assert!(result.is_err(), "garbage token verified: {token:?}");
+        }
+        // A valid signature with a corrupted payload still fails.
+        let token = sign_rs256(RSA_KID, &good_claims());
+        let (header, _, signature) = split_for_test(&token);
+        let forged_payload = base64url_encode(br#"{"alg":"RS256"}"#);
+        let forged = format!("{header}.{forged_payload}.{signature}");
+        assert!(verify_with(&verifier, &forged).await.is_err());
+    }
 }

@@ -2013,4 +2013,97 @@ mod tests {
                 .contains("Attachment stored")
         );
     }
+
+    // -- arbitrary-input tests: multipart framing must never panic ----------------------------
+
+    /// Deterministic xorshift for the arbitrary-input tests.
+    struct FuzzRng(u64);
+
+    impl FuzzRng {
+        fn next(&mut self) -> u64 {
+            let mut state = self.0;
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            self.0 = state;
+            state
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            if bound == 0 {
+                0
+            } else {
+                (self.next() % bound as u64) as usize
+            }
+        }
+    }
+
+    /// A pseudo-random string over header-injection-hostile characters: quotes, backslashes,
+    /// CR/LF, control bytes, unicode and boundary-like dashes.
+    fn fuzz_token(rng: &mut FuzzRng, max_len: usize) -> String {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_. \"\\\r\n\t\x00\x1f\x7f\xc3\xa9\xf0\x9f\x99\x82:/?&=%";
+        let len = rng.below(max_len + 1);
+        (0..len)
+            .map(|_| ALPHABET[rng.below(ALPHABET.len())] as char)
+            .collect()
+    }
+
+    /// `sanitize_part_token` and `encode_attachment_multipart` on arbitrary input: the encoder
+    /// is total (it "cannot fail"), and its output always frames the supplied bytes.
+    #[test]
+    fn multipart_encoder_never_panics_on_arbitrary_input() {
+        let mut rng = FuzzRng(0xFA57_ACE5_1234_5678);
+        for _ in 0..2000 {
+            let boundary = fuzz_token(&mut rng, 24);
+            let fields: Vec<(String, String)> = (0..rng.below(4))
+                .map(|_| (fuzz_token(&mut rng, 12), fuzz_token(&mut rng, 24)))
+                .collect();
+            let field_refs: Vec<(&str, &str)> = fields
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let filename = fuzz_token(&mut rng, 32);
+            let mime = fuzz_token(&mut rng, 24);
+            let bytes: Vec<u8> = (0..rng.below(256)).map(|_| rng.next() as u8).collect();
+            let body =
+                encode_attachment_multipart(&boundary, &field_refs, &filename, &mime, &bytes);
+            // The closing delimiter is always present, and the payload bytes survive verbatim.
+            let closing = format!("--{boundary}--\r\n");
+            assert!(
+                body.windows(closing.len()).any(|w| w == closing.as_bytes()),
+                "encoded body lacks its closing delimiter"
+            );
+            if !bytes.is_empty() {
+                assert!(
+                    body.windows(bytes.len()).any(|w| w == bytes.as_slice()),
+                    "encoded body lost the payload bytes"
+                );
+            }
+        }
+        // Edge shapes: empty everything, boundary equal to payload bytes, huge-ish inputs.
+        let _ = encode_attachment_multipart("b", &[], "", "", &[]);
+        let big: Vec<u8> = (0..70_000).map(|i| (i % 251) as u8).collect();
+        let body = encode_attachment_multipart("----edge", &[("a", "b")], "f.bin", "x/y", &big);
+        assert!(body.len() > big.len());
+        let long_token = "x".repeat(5000);
+        for raw in [
+            "",
+            "plain",
+            "with\"quote",
+            "cr\nlf\r\ninjection",
+            "back\\slash",
+            "\u{0}\u{1f}\u{7f}",
+            "💯emoji",
+            long_token.as_str(),
+        ] {
+            let cleaned = sanitize_part_token(raw);
+            assert!(cleaned.chars().count() <= MAX_PART_TOKEN_CHARS);
+            assert!(
+                !cleaned
+                    .chars()
+                    .any(|c| c.is_control() || c == '"' || c == '\\')
+            );
+        }
+        let _ = multipart_boundary();
+    }
 }

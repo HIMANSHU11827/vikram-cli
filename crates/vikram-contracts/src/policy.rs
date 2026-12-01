@@ -37,6 +37,11 @@ pub struct PermissionRequest {
     pub side_effect: SideEffect,
     /// Provenance of the content that produced this request.
     pub originating_trust: Trust,
+    /// A sandbox capability this call asks to add for itself — `network`, `read <path>`,
+    /// `write <path>`. Present means the call widens OS-level isolation, so policy must put it in
+    /// front of a human: a saved allow rule covers the command, never the grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_grant: Option<String>,
 }
 
 impl PermissionRequest {
@@ -53,7 +58,14 @@ impl PermissionRequest {
             resource: resource.into(),
             side_effect,
             originating_trust,
+            sandbox_grant: None,
         }
+    }
+
+    /// Mark the request as asking for one sandbox grant on top of what the command already needs.
+    pub fn with_sandbox_grant(mut self, grant: impl Into<String>) -> Self {
+        self.sandbox_grant = Some(grant.into());
+        self
     }
 }
 
@@ -90,28 +102,29 @@ impl Decision {
     }
 }
 
-/// The posture a runtime takes toward prompts. Six postures, chosen to match Claude Code's set;
-/// VIKRAM uses its own short names because every other runtime surveyed spells the same shape
-/// differently (Gemini `auto_edit`, goose `approve`, OpenHands `ConfirmRisky`).
+/// The posture a runtime takes toward prompts. Seven postures, covering the shapes every surveyed
+/// runtime expresses differently (Gemini `auto_edit`, goose `approve`, OpenHands `ConfirmRisky`,
+/// Codex's per-command `Decision`); VIKRAM uses its own short names for the same shapes.
 ///
 /// A mode is not a permission list. Rules are evaluated inside every mode, deny-first, and the
 /// mandatory floor applies underneath all of them — see `docs/research/security/`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum PermissionMode {
     /// Reads run; anything gated prompts.
-    #[default]
     Ask,
-    /// [`Self::Ask`] plus workspace writes auto-approved.
+    /// The default: [`Self::Ask`] plus workspace writes auto-approved. Editing the workspace is the
+    /// job, so it does not wait for a human; hazards, out-of-workspace writes and network writes
+    /// still stop and ask.
+    #[default]
     AcceptEdits,
     /// Read-only. Mutations are refused, not deferred.
     Plan,
     /// Every action is risk-tiered deterministically before it runs.
-    Smart,
+    Auto,
     /// Anything that would prompt is denied, and the model is told not to retry.
     Unattended,
     /// Every prompt is auto-approved. The floor still applies.
-    Yolo,
+    Bypass,
     /// Only what the operator saved in the allow-list runs quietly. Built-in conveniences — reads,
     /// workspace writes — stop being automatic, so this is stricter than [`Self::Ask`].
     AllowList,
@@ -129,29 +142,29 @@ pub struct Posture<'a> {
 }
 
 impl PermissionMode {
-    /// The canonical spelling, which is also what the config file and the journal store.
+    /// The canonical spelling, which is also what the config file, the journal and the wire store.
+    /// It is the display name with its case folded, so a posture is never spelled two ways.
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Ask => "ask",
-            Self::AcceptEdits => "edit-ok",
+            Self::AcceptEdits => "accept edit",
             Self::Plan => "plan",
-            Self::Smart => "smart",
+            Self::Auto => "auto",
             Self::Unattended => "unattended",
-            Self::Yolo => "yolo",
-            Self::AllowList => "allow-list",
+            Self::Bypass => "bypass",
+            Self::AllowList => "allow list",
         }
     }
 
-    /// What a person reads. `as_str` stays the spelling the config and journal store, so renaming
-    /// a posture here never rewrites anyone's saved settings.
+    /// What a person reads: the canonical name in title case.
     pub fn label(&self) -> &'static str {
         match self {
             Self::Ask => "Ask",
-            Self::AcceptEdits => "Accept edits",
+            Self::AcceptEdits => "Accept edit",
             Self::Plan => "Plan",
-            Self::Smart => "Smart",
-            Self::Unattended => "Deny",
-            Self::Yolo => "Bypass",
+            Self::Auto => "Auto",
+            Self::Unattended => "Unattended",
+            Self::Bypass => "Bypass",
             Self::AllowList => "Allow list",
         }
     }
@@ -162,14 +175,16 @@ impl PermissionMode {
             Self::Ask,
             Self::AcceptEdits,
             Self::AllowList,
-            Self::Smart,
+            Self::Auto,
             Self::Unattended,
-            Self::Yolo,
+            Self::Bypass,
             Self::Plan,
         ]
     }
 
-    /// Accepts our names and the upstream ones people already know, ignoring case and separators.
+    /// Accepts the canonical names and every spelling earlier versions stored, ignoring case and
+    /// separators — `edit-ok`, `smart` and `yolo` still reach their postures, so a config or a
+    /// journal written before the rename keeps loading.
     pub fn parse(name: &str) -> Option<Self> {
         let key: String = name
             .chars()
@@ -178,11 +193,11 @@ impl PermissionMode {
             .collect();
         Some(match key.as_str() {
             "ask" | "manual" | "default" => Self::Ask,
-            "editok" | "acceptedits" | "autoedit" | "edit" => Self::AcceptEdits,
+            "acceptedit" | "editok" | "acceptedits" | "autoedit" | "edit" => Self::AcceptEdits,
             "plan" => Self::Plan,
-            "smart" | "auto" => Self::Smart,
+            "auto" | "smart" => Self::Auto,
             "unattended" | "dontask" | "headless" | "noinput" => Self::Unattended,
-            "yolo" | "bypass" | "bypasspermissions" => Self::Yolo,
+            "bypass" | "yolo" | "bypasspermissions" => Self::Bypass,
             "allowlist" | "list" | "saved" => Self::AllowList,
             _ => return None,
         })
@@ -190,18 +205,18 @@ impl PermissionMode {
 
     /// Postures that can let something run without a human reading the prompt.
     pub fn auto_approves(&self) -> bool {
-        matches!(self, Self::AcceptEdits | Self::Smart | Self::Yolo)
+        matches!(self, Self::AcceptEdits | Self::Auto | Self::Bypass)
     }
 
     /// The most permissive posture, and the one an operator most wants to forbid centrally.
     pub fn is_bypass(&self) -> bool {
-        *self == Self::Yolo
+        *self == Self::Bypass
     }
 
     /// Apply the posture to what the evaluator returned.
     ///
     /// Two ordering rules make this safe to call anywhere:
-    /// * `Deny` is final. No mode converts a refusal into permission, so `yolo` means "stop
+    /// * `Deny` is final. No mode converts a refusal into permission, so `bypass` means "stop
     ///   prompting", never "grant everything".
     /// * Only `RequireApproval` can change, except in [`Self::Plan`] and [`Self::AllowList`], which
     ///   additionally tighten what the rules allowed — a posture is enforced, not suggested.
@@ -254,7 +269,7 @@ impl PermissionMode {
                     request.verb
                 ),
             },
-            Self::Yolo => Decision::Allow,
+            Self::Bypass => Decision::Allow,
             Self::AcceptEdits => {
                 if Self::auto_allows_edit(request, root) {
                     Decision::Allow
@@ -262,7 +277,7 @@ impl PermissionMode {
                     decision
                 }
             }
-            Self::Smart => {
+            Self::Auto => {
                 if Self::auto_allows_tiered(request, root) {
                     Decision::Allow
                 } else {
@@ -279,7 +294,10 @@ impl PermissionMode {
     }
 
     fn reads_only(request: &PermissionRequest) -> bool {
-        request.action == ActionKind::Read && request.side_effect == SideEffect::None
+        // `session.*` resources are runtime-internal state (the plan list the operator watches),
+        // not the world outside it — a plan-mode turn must still be able to keep its plan current.
+        request.side_effect == SideEffect::None
+            && (request.action == ActionKind::Read || request.resource.starts_with("session."))
     }
 
     fn auto_allows_edit(request: &PermissionRequest, root: Option<&str>) -> bool {
@@ -308,6 +326,24 @@ impl PermissionMode {
 impl std::fmt::Display for PermissionMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// Serialized as the canonical name (`accept edit`, `auto`, `bypass`, `allow list`), which is
+/// also what the journal and the wire store.
+impl Serialize for PermissionMode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+/// Deserialization goes through [`PermissionMode::parse`], so every spelling a file written by an
+/// earlier version used — `edit-ok`, `smart`, `yolo`, `allow-list` — still loads.
+impl<'de> Deserialize<'de> for PermissionMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        PermissionMode::parse(&name)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown permission method `{name}`")))
     }
 }
 
@@ -524,12 +560,12 @@ mod tests {
     }
 
     #[test]
-    fn yolo_only_stops_prompting_and_leaves_an_allowed_action_alone() {
+    fn bypass_only_stops_prompting_and_leaves_an_allowed_action_alone() {
         let req = gated(ActionKind::Execute, "/work", SideEffect::LocalMutation);
-        let after = PermissionMode::Yolo.resolve(prompt(), &req, posture(Some("/work")));
+        let after = PermissionMode::Bypass.resolve(prompt(), &req, posture(Some("/work")));
         assert!(after.is_allowed());
         assert!(PermissionMode::auto_resolved(&prompt(), &after));
-        let already = PermissionMode::Yolo.resolve(Decision::Allow, &req, posture(Some("/work")));
+        let already = PermissionMode::Bypass.resolve(Decision::Allow, &req, posture(Some("/work")));
         assert!(!PermissionMode::auto_resolved(&Decision::Allow, &already));
     }
 
@@ -550,6 +586,20 @@ mod tests {
                 Decision::RequireApproval { .. }
             ),
             "plan refuses mutations; it does not invent a refusal for a read"
+        );
+    }
+
+    #[test]
+    fn plan_allows_session_state_writes() {
+        // `update_plan` mutates only the session's plan list — denying it in plan mode would
+        // forbid the one deliverable the posture exists to produce.
+        let req = gated(ActionKind::Write, "session.plan", SideEffect::None);
+        assert!(
+            !matches!(
+                PermissionMode::Plan.resolve(Decision::Allow, &req, posture(Some("/work"))),
+                Decision::Deny { .. }
+            ),
+            "session-internal writes are not world mutations"
         );
     }
 
@@ -640,7 +690,7 @@ mod tests {
     }
 
     #[test]
-    fn smart_tiers_by_action_and_effect_without_a_model_call() {
+    fn auto_tiers_by_action_and_effect_without_a_model_call() {
         let cases = [
             (
                 gated(ActionKind::Read, "/etc/hosts", SideEffect::None),
@@ -678,7 +728,7 @@ mod tests {
             ),
         ];
         for (req, expect_auto, why) in cases {
-            let after = PermissionMode::Smart.resolve(prompt(), &req, posture(Some("/work")));
+            let after = PermissionMode::Auto.resolve(prompt(), &req, posture(Some("/work")));
             assert_eq!(after.is_allowed(), expect_auto, "{why} (verb {})", req.verb);
         }
     }
@@ -719,15 +769,15 @@ mod tests {
     }
 
     #[test]
-    fn smart_asks_for_execute_tiers_it_cannot_vouch_for() {
-        // `shell.run` reports ExternalChange/Destructive precisely so Smart does not
+    fn auto_asks_for_execute_tiers_it_cannot_vouch_for() {
+        // `shell.run` reports ExternalChange/Destructive precisely so Auto does not
         // auto-allow it; only an operator rule can let it run quietly.
         for effect in [SideEffect::ExternalChange, SideEffect::Destructive] {
             let req = gated(ActionKind::Execute, "ls -la", effect);
-            let after = PermissionMode::Smart.resolve(prompt(), &req, posture(Some("/work")));
+            let after = PermissionMode::Auto.resolve(prompt(), &req, posture(Some("/work")));
             assert!(
                 matches!(after, Decision::RequireApproval { .. }),
-                "Smart must not auto-allow Execute+{effect:?}"
+                "Auto must not auto-allow Execute+{effect:?}"
             );
         }
     }
@@ -754,7 +804,7 @@ mod tests {
             "/work/./../../etc/passwd",
         ] {
             let req = gated(ActionKind::Write, resource, SideEffect::LocalMutation);
-            for mode in [PermissionMode::AcceptEdits, PermissionMode::Smart] {
+            for mode in [PermissionMode::AcceptEdits, PermissionMode::Auto] {
                 let after = mode.resolve(prompt(), &req, posture(Some("/work")));
                 assert!(
                     matches!(after, Decision::RequireApproval { .. }),
@@ -778,48 +828,97 @@ mod tests {
     }
 
     #[test]
-    fn every_upstream_spelling_reaches_the_same_mode() {
+    fn every_canonical_and_legacy_spelling_reaches_the_same_mode() {
         let expected = [
             ("ask", PermissionMode::Ask),
-            ("Manual", PermissionMode::Ask),
+            ("manual", PermissionMode::Ask),
             ("default", PermissionMode::Ask),
+            ("accept edit", PermissionMode::AcceptEdits),
+            ("Accept Edit", PermissionMode::AcceptEdits),
             ("acceptEdits", PermissionMode::AcceptEdits),
             ("auto_edit", PermissionMode::AcceptEdits),
+            // The spellings earlier versions stored in configs and journals.
             ("edit-ok", PermissionMode::AcceptEdits),
+            ("edit_ok", PermissionMode::AcceptEdits),
+            ("acceptedits", PermissionMode::AcceptEdits),
+            ("autoedit", PermissionMode::AcceptEdits),
+            ("edit", PermissionMode::AcceptEdits),
             ("plan", PermissionMode::Plan),
-            ("smart", PermissionMode::Smart),
-            ("auto", PermissionMode::Smart),
-            ("dontAsk", PermissionMode::Unattended),
+            ("auto", PermissionMode::Auto),
+            ("smart", PermissionMode::Auto),
             ("unattended", PermissionMode::Unattended),
-            ("yolo", PermissionMode::Yolo),
-            ("bypassPermissions", PermissionMode::Yolo),
+            ("dontAsk", PermissionMode::Unattended),
+            ("headless", PermissionMode::Unattended),
+            ("noinput", PermissionMode::Unattended),
+            ("bypass", PermissionMode::Bypass),
+            ("yolo", PermissionMode::Bypass),
+            ("bypassPermissions", PermissionMode::Bypass),
+            ("allow list", PermissionMode::AllowList),
+            ("allow-list", PermissionMode::AllowList),
+            ("allowlist", PermissionMode::AllowList),
+            ("list", PermissionMode::AllowList),
+            ("saved", PermissionMode::AllowList),
         ];
         for (name, mode) in expected {
             assert_eq!(PermissionMode::parse(name), Some(mode), "{name}");
-            assert_eq!(mode.as_str(), PermissionMode::parse(name).unwrap().as_str());
         }
+        // Upstream's `default` names the method that prompts, which is still `ask` —
+        // it is not our default, which is `accept edit`.
         assert_eq!(PermissionMode::parse("everything-allowed"), None);
+    }
+
+    #[test]
+    fn the_canonical_name_is_the_display_name_folded() {
+        for mode in PermissionMode::all() {
+            let name = mode.as_str();
+            assert_eq!(PermissionMode::parse(name), Some(mode), "{name}");
+            let folded: String = mode
+                .label()
+                .chars()
+                .flat_map(|c| c.to_lowercase())
+                .collect();
+            assert_eq!(name, folded, "{} vs {}", name, folded);
+        }
     }
 
     #[test]
     fn modes_round_trip_through_the_config_format() {
         for mode in PermissionMode::all() {
             let json = serde_json::to_string(&mode).unwrap();
+            assert_eq!(json, format!("\"{}\"", mode.as_str()));
             assert_eq!(serde_json::from_str::<PermissionMode>(&json).unwrap(), mode);
         }
-        assert_eq!(PermissionMode::default(), PermissionMode::Ask);
+        assert_eq!(PermissionMode::default(), PermissionMode::AcceptEdits);
+    }
+
+    #[test]
+    fn files_written_with_the_old_spellings_still_load() {
+        for (old, mode) in [
+            ("edit-ok", PermissionMode::AcceptEdits),
+            ("smart", PermissionMode::Auto),
+            ("yolo", PermissionMode::Bypass),
+            ("allow-list", PermissionMode::AllowList),
+        ] {
+            let json = format!("\"{old}\"");
+            assert_eq!(
+                serde_json::from_str::<PermissionMode>(&json).unwrap(),
+                mode,
+                "{old}"
+            );
+        }
+        assert!(serde_json::from_str::<PermissionMode>("\"everything-allowed\"").is_err());
     }
 
     #[test]
     fn only_the_auto_approving_postures_are_classified_as_such() {
         assert!(PermissionMode::AcceptEdits.auto_approves());
-        assert!(PermissionMode::Smart.auto_approves());
-        assert!(PermissionMode::Yolo.auto_approves());
+        assert!(PermissionMode::Auto.auto_approves());
+        assert!(PermissionMode::Bypass.auto_approves());
         assert!(!PermissionMode::Ask.auto_approves());
         assert!(!PermissionMode::Plan.auto_approves());
         // Nothing that never grants permission can be "always allow", including the deny posture.
         assert!(!PermissionMode::Unattended.auto_approves());
-        assert!(PermissionMode::Yolo.is_bypass());
-        assert!(!PermissionMode::Smart.is_bypass());
+        assert!(PermissionMode::Bypass.is_bypass());
+        assert!(!PermissionMode::Auto.is_bypass());
     }
 }

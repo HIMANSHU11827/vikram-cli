@@ -6,7 +6,7 @@
 > **What actually landed:** the hive/bot/agent surface exists as runtime modules
 > `bots.rs`, `hive_roster.rs`, `hive_chat.rs` and `tickets.rs`; the CLI group is
 > `vikram entities` (plus `vikram bots`, `vikram hive`, `vikram tickets`); the store
-> tables are `bots`, `hive_rosters`, `hive_sessions`, `hive_participants`,
+> tables are `bots`, `hive_sessions`, `hive_participants`,
 > `hive_messages` and the ticket tables. `hive.rs` and `TeamManager` from the plan
 > below do not exist. The unified Ticket System (`docs/tickets.md`) is the shared
 > engine the plan asked for. The pre-rename names are historical.

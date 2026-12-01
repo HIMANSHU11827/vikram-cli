@@ -58,6 +58,24 @@ local one.
 `prune_transcript` and `active_context_tokens` support the lighter, non-summary trimming and the
 "what does the live view actually cost" measurement used for metering.
 
+## Speculative folds
+
+The model-written fold is the one step that costs a full provider round-trip inside the turn.
+`maybe_speculate_fold` runs at the end of every turn (`finish` in `turn.rs`): when the transcript
+already crosses the trigger, it spawns `speculate_fold` on the runtime executor, which performs
+only the summarizer half — plan, instruction, provider call — and stores a `WarmFold` (covered
+prefix length, a hash of the rendered span, the raw summary body) per session in
+`RuntimeInner::warm_folds`.
+
+The next `prepare_context_with_model` collects it through `take_warm_fold` and hands it to
+`apply_warm_fold`, which re-derives everything against the transcript *as it stands then*: the
+covered span is a prefix, so messages appended since speculation stay verbatim behind the summary
+— the fold is just less aggressive than a fresh plan, never less correct. A rewritten prefix, a
+shifted body offset (an intervening fold), or a summary that no longer fits the ceiling returns
+`None`, the entry is consumed, and the inline `compact_with_summarizer` path runs exactly as
+before. The speculation respects `context.auto_compact` — no call is spent on a fold that can
+never apply.
+
 ## Rebuilding after a restart
 
 `project_from_journal(records)` replays the durable journal back into the same folded view,

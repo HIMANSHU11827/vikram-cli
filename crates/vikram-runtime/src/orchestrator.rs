@@ -23,7 +23,7 @@ use vikram_policy::CapabilityScope;
 use crate::error::{Result, RuntimeError};
 use crate::runtime::{RuntimeHandle, RuntimeInner};
 use crate::tools::*;
-use crate::types::{NoticeLevel, RuntimeEvent, TurnState, now_ms};
+use crate::types::{NoticeLevel, RuntimeEvent, TurnOutcome, now_ms};
 
 /// Unique identity of one spawned worker, stable for the life of the record.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -67,6 +67,16 @@ pub struct WorkerBrief {
     pub model: Option<String>,
     /// Reasoning effort the worker runs at; `None` inherits the orchestrator's.
     pub effort: Option<String>,
+    /// What "done" means beyond the objective — the checklist the worker's final report is
+    /// judged against. Rendered into the brief verbatim; nothing enforces it mechanically.
+    #[serde(default)]
+    pub acceptance_criteria: Option<String>,
+    /// A shell command the runtime itself runs — workspace-rooted and sandbox-wrapped like
+    /// `shell.run` — after the worker reports done. Exit 0 lets the result settle; anything
+    /// else resumes the worker once with the check output, then degrades it. `None` means the
+    /// worker's word is the result, exactly as before.
+    #[serde(default)]
+    pub verify_command: Option<String>,
 }
 
 impl WorkerBrief {
@@ -79,8 +89,10 @@ impl WorkerBrief {
             tool_allowlist: str_list(args, "tool_allowlist")?,
             file_scope: str_list(args, "file_scope")?,
             boundary: arg_str(args, "boundary")?,
-            model: opt_str(args, "model"),
-            effort: opt_str(args, "effort"),
+            model: opt_str(args, "model")?,
+            effort: opt_str(args, "effort")?,
+            acceptance_criteria: opt_str(args, "acceptance_criteria")?,
+            verify_command: opt_str(args, "verify_command")?,
         })
     }
 
@@ -96,18 +108,80 @@ impl WorkerBrief {
         } else {
             self.file_scope.join(", ")
         };
-        format!(
+        let mut brief = format!(
             "You are a worker spawned by an orchestrator. Complete exactly this brief.\n\
              Objective: {}\n\
              Output format: {}\n\
              Tools you may call: {tools}\n\
              Files you may touch: {files}\n\
-             Boundary: {}\n\
-             When the brief is complete, end your turn with the finished result in the \
-             requested format.",
+             Boundary: {}\n",
             self.objective, self.output_format, self.boundary
-        )
+        );
+        if let Some(criteria) = self
+            .acceptance_criteria
+            .as_deref()
+            .map(str::trim)
+            .filter(|criteria| !criteria.is_empty())
+        {
+            brief.push_str(&format!(
+                "Acceptance criteria — the brief is done only when every one of these holds:\n\
+                 {criteria}\n"
+            ));
+        }
+        if let Some(command) = self
+            .verify_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|command| !command.is_empty())
+        {
+            brief.push_str(&format!(
+                "When you finish, the runtime runs this check itself and it must exit 0:\n\
+                 {command}\n"
+            ));
+        }
+        // The closing instruction is the honesty contract: a worker that cannot say what it
+        // left undone leaves the orchestrator guessing, and a guess reads as done.
+        brief.push_str(
+            "End your turn with one final message that reports: DONE or PARTIAL; the \
+             artifacts you produced, as paths; the commands you ran as evidence; and \
+             explicitly what you did NOT complete. A report that hides its gaps is read as \
+             incomplete work.",
+        );
+        brief
     }
+}
+
+/// How long a brief's `verify_command` may run before it counts as failed: long enough for a
+/// real build or test, short enough that a wedged check cannot hold a worker open forever.
+const VERIFY_TIMEOUT_MS: u64 = 300_000;
+/// How much of a failed check's output is quoted back to the worker as resume feedback.
+const VERIFY_FEEDBACK_CHARS: usize = 4_000;
+/// How much of it the parent's transcript is told about when the worker degrades.
+const CHECK_OUTPUT_CHARS: usize = 1_500;
+
+/// The end of a command's output — where a failure usually says why — bounded to `max` chars.
+fn output_tail(text: &str, max: usize) -> String {
+    let trimmed = text.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= max {
+        return trimmed.to_owned();
+    }
+    format!("…{}", chars[chars.len() - max..].iter().collect::<String>())
+}
+
+/// The tail of the last thing the worker actually said — the cheapest honest answer to "where
+/// did it get to" for a partial result the parent is being handed.
+fn last_assistant_tail(session: &Arc<crate::session::SessionRuntime>) -> Option<String> {
+    session
+        .messages()
+        .iter()
+        .rev()
+        .filter(|message| matches!(message.role, Role::Assistant))
+        .find_map(|message| {
+            let body = message.text_body();
+            let trimmed = body.trim();
+            (!trimmed.is_empty()).then(|| output_tail(trimmed, 400))
+        })
 }
 
 fn str_list(args: &Value, key: &str) -> std::result::Result<Vec<String>, VikramError> {
@@ -124,8 +198,14 @@ fn str_list(args: &Value, key: &str) -> std::result::Result<Vec<String>, VikramE
         .collect()
 }
 
-fn opt_str(args: &Value, key: &str) -> Option<String> {
-    args.get(key).and_then(Value::as_str).map(str::to_owned)
+fn opt_str(args: &Value, key: &str) -> std::result::Result<Option<String>, VikramError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(VikramError::ProviderRejected(format!(
+            "argument `{key}` must be a string"
+        ))),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,13 +276,19 @@ pub struct WorkerRecord {
     /// is the only progress signal the parent has: `worker.collect` reports the age.
     #[serde(default)]
     pub heartbeat_ms: u64,
+    /// The single resume a failed `verify_command` earns was already claimed. A second failure
+    /// degrades the worker instead of looping it on the same check.
+    #[serde(default)]
+    pub verify_retried: bool,
 }
 
-/// What a failed attempt earns: the one retry, or the reassign-or-degrade decision.
+/// What a failed attempt earns: the one retry, the reassign-or-degrade decision, or nothing at
+/// all because the record was settled by someone else while the turn was failing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttemptOutcome {
     Retry,
     Reassign,
+    Settled,
 }
 
 /// Where a record is mirrored once the registry has been wired to a runtime's store. Absent in a
@@ -271,8 +357,25 @@ impl WorkerRegistry {
         reason = "reachable from RuntimeInner::load_workers, wired to boot in runtime.rs"
     )]
     pub(crate) fn load_from(&self, store: &vikram_store::Store) -> Result<usize> {
-        let records = crate::worker_store::load(store)?;
+        let (records, skipped) = crate::worker_store::load(store)?;
         let loaded = records.len();
+        {
+            // Skipped rows still exist in the store; say so on the bus when one is attached,
+            // so a corrupt record is visible instead of silently absent from the board.
+            let persistence = self
+                .persistence
+                .lock()
+                .expect("workers persistence lock")
+                .clone();
+            if let Some(persistence) = persistence {
+                for warning in skipped {
+                    persistence.bus.publish(RuntimeEvent::Notice {
+                        level: NoticeLevel::Warn,
+                        text: warning,
+                    });
+                }
+            }
+        }
         let mut workers = self.workers.lock().expect("workers lock");
         for record in records {
             if workers.iter().all(|existing| existing.id != record.id) {
@@ -318,17 +421,24 @@ impl WorkerRegistry {
         self.persist(&changed);
     }
 
-    pub fn set_running(&self, session: &SessionId) {
+    /// Flip a partial record back to running. The transition is the resume claim: only a partial
+    /// record can be claimed, so a second resume — or one racing a finish — finds the worker
+    /// already running and is refused instead of queueing a duplicate continuation turn.
+    pub fn set_running(&self, session: &SessionId) -> bool {
         let changed = {
             let mut workers = self.workers.lock().expect("workers lock");
             let Some(record) = workers.iter_mut().find(|record| record.session == *session) else {
-                return;
+                return false;
             };
+            if record.status != WorkerStatus::Partial {
+                return false;
+            }
             record.status = WorkerStatus::Running;
             record.heartbeat_ms = now_ms();
             record.clone()
         };
         self.persist(&changed);
+        true
     }
 
     /// Record that this worker is still doing something: a tool started or finished. Only the
@@ -372,11 +482,34 @@ impl WorkerRegistry {
             let Some(record) = workers.iter_mut().find(|record| record.session == *session) else {
                 return;
             };
+            // Symmetric with `cancel`: a finish racing a cancel must not rewrite the settled
+            // state the cancel already reported to the parent.
+            if record.status.settled() {
+                return;
+            }
             record.status = WorkerStatus::Done;
             record.artifact = Some(artifact);
             record.clone()
         };
         self.persist(&changed);
+    }
+
+    /// Claim the one resume a failed `verify_command` earns. `false` when the claim was already
+    /// spent or the worker is no longer running — either way there is no second try.
+    pub fn claim_verify_retry(&self, session: &SessionId) -> bool {
+        let changed = {
+            let mut workers = self.workers.lock().expect("workers lock");
+            let Some(record) = workers.iter_mut().find(|record| record.session == *session) else {
+                return false;
+            };
+            if record.status != WorkerStatus::Running || record.verify_retried {
+                return false;
+            }
+            record.verify_retried = true;
+            record.clone()
+        };
+        self.persist(&changed);
+        true
     }
 
     pub fn degrade(&self, id: &WorkerId) {
@@ -399,6 +532,11 @@ impl WorkerRegistry {
             let Some(record) = workers.iter_mut().find(|record| record.session == *session) else {
                 return AttemptOutcome::Reassign;
             };
+            // A record settled while its turn was failing — a `worker.cancel` that landed first —
+            // earns no retry and no replacement: the ladder would resurrect work already stopped.
+            if record.status.settled() {
+                return AttemptOutcome::Settled;
+            }
             if record.attempts != 1 {
                 return AttemptOutcome::Reassign;
             }
@@ -521,6 +659,12 @@ impl Tool for WorkerCollect {
                 ok: false,
             });
         };
+        if !caller_may_touch(ctx.session.as_ref(), &record) {
+            return Ok(ToolOutput {
+                content: format!("worker `{id}` is not on this session's board"),
+                ok: false,
+            });
+        }
         let Some(artifact) = record.artifact.clone() else {
             let activity = format!("last activity {}", RuntimeInner::ago(record.heartbeat_ms));
             let content = match record.status {
@@ -575,60 +719,80 @@ impl RuntimeInner {
     /// restored by boot replay holds neither the narrowed scope nor the turn budget (both live
     /// only on the record), so both are re-stamped before the turn: a resumed worker is gated
     /// exactly like the one it replaces, never wider and never unbounded.
-    pub(crate) fn resume_partial_turn(self: &Arc<Self>, record: &WorkerRecord) -> Result<()> {
+    pub(crate) fn resume_partial_turn(
+        self: &Arc<Self>,
+        record: &WorkerRecord,
+        feedback: Option<&str>,
+    ) -> Result<()> {
         let Some(session) = self.session(&record.session) else {
             return Err(RuntimeError::SessionNotFound(record.session.clone()));
         };
         session.set_capability_scope(Some(record.scope.clone()));
         session.set_worker_max_turns(record.max_turns.unwrap_or(0));
-        let token_budget = self
-            .config
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .context
-            .worker_budget_tokens;
+        let (live_cap, token_budget) = {
+            let config = self.config.read().unwrap_or_else(|e| e.into_inner());
+            (
+                config.context.max_live_workers,
+                config.context.worker_budget_tokens,
+            )
+        };
         session.set_worker_token_budget(token_budget);
-        self.workers.set_running(&record.session);
-        crate::turn::spawn_turn(
-            Arc::clone(self),
-            session,
-            Message::user(format!(
-                "Continue your brief from where you stopped. Objective: {}",
-                record.brief.objective
-            )),
-            None,
+        // A resume spends the same tokens a fresh spawn does, so it answers to the same width
+        // cap: partial workers held no slot, and coming back must not overflow it.
+        self.admit_worker(&record.parent, live_cap)?;
+        if !self.workers.set_running(&record.session) {
+            return Err(RuntimeError::InvalidState(format!(
+                "worker {} is no longer partial; nothing to resume",
+                record.id
+            )));
+        }
+        let mut prompt = format!(
+            "Continue your brief from where you stopped. Objective: {}",
+            record.brief.objective
         );
+        // A verify-driven resume carries the check's own output: the worker is being sent back
+        // to fix a specific, observed failure, not to guess at what went wrong.
+        if let Some(feedback) = feedback {
+            prompt.push_str("\n\n");
+            prompt.push_str(feedback);
+        }
+        crate::turn::spawn_turn(Arc::clone(self), session, Message::user(prompt), None);
         Ok(())
     }
 
-    /// After boot restore: a partial worker is not left sitting as a row until someone pokes it —
-    /// its turn is re-launched here, once the sessions it needs are back, by the same path
-    /// `worker.resume` uses. Only workers with a model to run against are relaunched; one whose
-    /// session is gone is reported, never allowed to fail the boot. Returns how many turns were
-    /// started.
+    /// After boot restore: an interrupted worker is not left sitting as a row until someone pokes
+    /// it — its turn is re-launched here, once the sessions it needs are back, by the same path
+    /// `worker.resume` uses. That covers partial workers and the `running` records a crash left
+    /// behind: their turn died with the process, so the record is demoted to partial first and a
+    /// failed relaunch lands back there instead of claiming to be live. Only workers with a
+    /// model to run against are relaunched; one whose session is gone is reported, never allowed
+    /// to fail the boot. Returns how many turns were started.
     pub fn resume_restored_workers(self: &Arc<Self>) -> usize {
-        let partials: Vec<WorkerRecord> = self
+        let interrupted: Vec<WorkerRecord> = self
             .workers
             .list()
             .into_iter()
-            .filter(|record| record.status == WorkerStatus::Partial)
+            .filter(|record| matches!(record.status, WorkerStatus::Partial | WorkerStatus::Running))
             .collect();
-        if partials.is_empty() {
+        if interrupted.is_empty() {
             return 0;
         }
         if self.provider.read().expect("provider lock").is_none() {
             self.emit(RuntimeEvent::Notice {
                 level: NoticeLevel::Warn,
                 text: format!(
-                    "no model is configured: {} partial worker(s) stay resumable as records",
-                    partials.len()
+                    "no model is configured: {} interrupted worker(s) stay resumable as records",
+                    interrupted.len()
                 ),
             });
             return 0;
         }
         let mut resumed = 0;
-        for record in partials {
-            match self.resume_partial_turn(&record) {
+        for record in interrupted {
+            if record.status == WorkerStatus::Running {
+                self.workers.mark_partial(&record.session);
+            }
+            match self.resume_partial_turn(&record, None) {
                 Ok(()) => {
                     // The relaunch is unattended — nobody chose to poke this worker — so a turn
                     // that fails must not walk the retry-and-reassign ladder (`take_boot_resumed`
@@ -648,7 +812,7 @@ impl RuntimeInner {
         if resumed > 0 {
             self.emit(RuntimeEvent::Notice {
                 level: NoticeLevel::Info,
-                text: format!("{resumed} partial worker(s) resumed as running turns"),
+                text: format!("{resumed} interrupted worker(s) resumed as running turns"),
             });
         }
         resumed
@@ -692,7 +856,7 @@ impl RuntimeInner {
     pub(crate) fn finish_worker(
         self: &Arc<Self>,
         session: &Arc<crate::session::SessionRuntime>,
-        outcome: crate::types::TurnState,
+        outcome: crate::types::TurnOutcome,
     ) {
         let Some(record) = self.workers.by_session(&session.id) else {
             return;
@@ -700,7 +864,7 @@ impl RuntimeInner {
         // Consumed once per finished turn, whatever the outcome, so the flag describes the turn
         // that just ended and never leaks onto a later deliberate resume of the same worker.
         let resumed_at_boot = self.take_boot_resumed(&record.id);
-        if outcome == TurnState::Failed {
+        if matches!(outcome, TurnOutcome::Failed | TurnOutcome::Indeterminate) {
             // A turn this process started by boot restore runs unattended. If it fails while the
             // model is unreachable, the retry-and-reassign ladder would keep spawning worker
             // sessions for as long as nobody is watching, so it stops here instead: the worker
@@ -729,6 +893,12 @@ impl RuntimeInner {
             // Exactly one retry, then reassign-or-degrade. Either way the team keeps running:
             // nothing here cancels a sibling, interrupts the orchestrator, or ends the run.
             match self.workers.attempt_failed(&session.id) {
+                AttemptOutcome::Settled => {
+                    // The record was settled while the turn was failing (a cancel that landed
+                    // first): the parent was already told, so only the session is closed out.
+                    self.reap_worker_session(session);
+                    self.publish_metrics();
+                }
                 AttemptOutcome::Retry => {
                     let message = Message::text(
                         Role::System,
@@ -799,32 +969,35 @@ impl RuntimeInner {
             }
             return;
         }
-        if outcome != TurnState::Idle {
-            // A cancellation ends the run without a handoff and without a retry, but the record
-            // still has to stop claiming the worker is running: `worker.cancel` settles it up
-            // front, and a session cancelled directly settles here.
-            if outcome == TurnState::Cancelled {
-                self.workers.cancel(&session.id);
-                self.reap_worker_session(session);
-                self.emit(RuntimeEvent::Notice {
-                    level: NoticeLevel::Info,
-                    text: format!(
-                        "worker {} cancelled — its turn stopped and no result is coming",
-                        record.id
-                    ),
-                });
-            }
+        // A cancellation ends the run without a handoff and without a retry, but the record still
+        // has to stop claiming the worker is running: `worker.cancel` settles it up front, and a
+        // session cancelled directly settles here. Everything else that is not a failure — a budget
+        // wall, a cut-off answer — falls through to the handoff, which says what it managed.
+        if outcome == TurnOutcome::Cancelled {
+            self.workers.cancel(&session.id);
+            self.reap_worker_session(session);
+            self.emit(RuntimeEvent::Notice {
+                level: NoticeLevel::Info,
+                text: format!(
+                    "worker {} cancelled — its turn stopped and no result is coming",
+                    record.id
+                ),
+            });
             return;
         }
         // A partial worker stopped at its budget: its session and transcript are kept for
-        // a resume, and the orchestrator is told what happened. The team keeps running.
+        // a resume, and the orchestrator is told what happened — and where it got to, which is
+        // the cheapest honest answer to "what remains" the record can give.
         if record.status == WorkerStatus::Partial {
             if let Some(parent) = self.session(&record.parent) {
-                let text = format!(
+                let mut text = format!(
                     "[worker {} stopped at its budget (turns or tokens) — partial; its state is \
                      kept and can be resumed]",
                     record.id
                 );
+                if let Some(remaining) = last_assistant_tail(session) {
+                    text.push_str(&format!(" Last it said: \"{remaining}\""));
+                }
                 let message = Message::text(Role::System, text, Trust::Host);
                 parent.push_message(message.clone(), now_ms());
                 self.journal(
@@ -844,6 +1017,14 @@ impl RuntimeInner {
             self.publish_metrics();
             return;
         }
+        // A record settled while the turn was still streaming — a `worker.cancel` or an
+        // operator cancel that landed first — keeps the state it earned: the handoff below
+        // must not report a finish the board already recorded as stopped.
+        if record.status.settled() {
+            self.reap_worker_session(session);
+            self.publish_metrics();
+            return;
+        }
         let answer = session
             .messages()
             .iter()
@@ -852,12 +1033,186 @@ impl RuntimeInner {
             .find_map(|message| {
                 let body = message.text_body();
                 (!body.trim().is_empty()).then_some(body)
-            })
-            .unwrap_or_else(|| "(the worker finished without a final statement)".to_owned());
+            });
+        // A turn that ended without a whole answer — cut off at the token limit, refused, a
+        // prompt that timed out, or simply finished without a final statement — is not a
+        // result. It lands partial like the budget wall: the session is kept, the parent is
+        // told what happened and where the worker got to, and a resume continues the work
+        // instead of collecting a truncated non-answer as done.
+        if !outcome.is_complete() || answer.is_none() {
+            self.workers.mark_partial(&session.id);
+            let reason = outcome
+                .note()
+                .unwrap_or("it ended without a final statement");
+            let mut text = format!(
+                "[worker {} ended early ({reason}) — partial; its state is kept and can be \
+                 resumed with worker.resume {{\"worker\": \"{}\"}}]",
+                record.id, record.id
+            );
+            if let Some(remaining) = answer.as_deref().map(|said| output_tail(said, 400)) {
+                text.push_str(&format!(" Last it said: \"{remaining}\""));
+            }
+            if let Some(parent) = self.session(&record.parent) {
+                let message = Message::text(Role::System, text, Trust::Host);
+                parent.push_message(message.clone(), now_ms());
+                self.journal(
+                    &record.parent,
+                    RecordKind::Message,
+                    serde_json::json!({"message": message}),
+                );
+                self.emit(RuntimeEvent::MessageCommitted {
+                    session: record.parent.clone(),
+                    message,
+                });
+            }
+            self.emit(RuntimeEvent::Notice {
+                level: NoticeLevel::Info,
+                text: format!("worker {} is partial and resumable", record.id),
+            });
+            self.publish_metrics();
+            return;
+        }
+        let answer = answer.expect("the incomplete endings returned above");
+        // A brief that names its own acceptance check gets it run by the runtime, not taken on
+        // the worker's word. The check is a shell command that can take minutes, so it runs
+        // off the executor on its own thread; the record stays `running` until it answers.
+        if let Some(command) = record
+            .brief
+            .verify_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|command| !command.is_empty())
+            .map(str::to_owned)
+        {
+            let inner = Arc::clone(self);
+            let session = Arc::clone(session);
+            // `finish_worker` runs inside the turn's runtime, so the handle is capturable here
+            // and handed to the check's thread: the settle half ends in `tokio::spawn`, which
+            // only exists back on the runtime.
+            let runtime = tokio::runtime::Handle::current();
+            std::thread::spawn(move || {
+                inner.finish_worker_verified(runtime, session, record, answer, command);
+            });
+            return;
+        }
+        self.deliver_worker_result(session, &record, &answer);
+    }
+
+    /// The `verify_command` half of [`Self::finish_worker`], on its own thread because a check
+    /// is a shell command that can take minutes and the turn's executor thread cannot be parked
+    /// on it. A pass delivers the result exactly like an unchecked finish; a fail spends the
+    /// worker's one verify-resume with the check output attached as feedback, then degrades.
+    fn finish_worker_verified(
+        self: &Arc<Self>,
+        runtime: tokio::runtime::Handle,
+        session: Arc<crate::session::SessionRuntime>,
+        record: WorkerRecord,
+        answer: String,
+        command: String,
+    ) {
+        let mut ctx = self.tool_context_for(&session.id);
+        ctx.cancel = Some(session.cancel_handle());
+        let check = crate::tools::run_declared_check(&command, &ctx, VERIFY_TIMEOUT_MS);
+        if check.ok {
+            self.deliver_worker_result(&session, &record, &answer);
+            return;
+        }
+        // The settle half resumes a turn, and `spawn_turn` is a `tokio::spawn`: it must run on
+        // the runtime, not on this check thread.
+        let inner = Arc::clone(self);
+        runtime.spawn(async move {
+            inner.settle_verify_failure(session, record, command, check.content);
+        });
+    }
+
+    /// What a failed `verify_command` settles to, on the runtime: the worker's one resume with
+    /// the check output attached, or a degrade once that resume is spent or cannot launch. A
+    /// record settled while the command ran (a cancel that landed mid-check) keeps its state.
+    fn settle_verify_failure(
+        self: &Arc<Self>,
+        session: Arc<crate::session::SessionRuntime>,
+        record: WorkerRecord,
+        command: String,
+        check_output: String,
+    ) {
+        if self.workers.claim_verify_retry(&session.id) {
+            self.workers.mark_partial(&session.id);
+            let feedback = format!(
+                "Your result was rejected by the brief's verify_command (`{command}`), which \
+                 exited non-zero. Fix the underlying work — not the report — and finish again.\n\n\
+                 Check output:\n{}",
+                output_tail(&check_output, VERIFY_FEEDBACK_CHARS)
+            );
+            if self.resume_partial_turn(&record, Some(&feedback)).is_ok() {
+                self.notify_parent(
+                    &record,
+                    format!(
+                        "[worker {} reported done but its verify_command failed — resumed once \
+                         with the check output]",
+                        record.id
+                    ),
+                );
+                self.emit(RuntimeEvent::Notice {
+                    level: NoticeLevel::Info,
+                    text: format!(
+                        "worker {} failed its verify_command — resumed with the output",
+                        record.id
+                    ),
+                });
+                self.publish_metrics();
+                return;
+            }
+            // The resume could not launch (the session is gone, the width cap is full): the
+            // claim stands spent and the worker settles below.
+        }
+        // The check has had its say — the one resume was already spent, or it could not launch.
+        if self
+            .workers
+            .by_session(&session.id)
+            .is_some_and(|live| !live.status.settled())
+        {
+            self.workers.degrade(&record.id);
+            self.notify_parent(
+                &record,
+                format!(
+                    "[worker {} reported done but its verify_command kept failing — degraded]\n\n\
+                     verify_command: {command}\n\nCheck output:\n{}",
+                    record.id,
+                    output_tail(&check_output, CHECK_OUTPUT_CHARS)
+                ),
+            );
+            self.emit(RuntimeEvent::Notice {
+                level: NoticeLevel::Warn,
+                text: format!("worker {} failed its verify_command — degraded", record.id),
+            });
+        }
+        self.reap_worker_session(&session);
+        self.publish_metrics();
+    }
+
+    /// Store the worker's final statement as an artifact, settle the record done, and hand the
+    /// parent a reference — the whole "a finished worker owes its orchestrator" contract.
+    fn deliver_worker_result(
+        self: &Arc<Self>,
+        session: &Arc<crate::session::SessionRuntime>,
+        record: &WorkerRecord,
+        answer: &str,
+    ) {
+        // A record settled while the answer was being written or verified keeps its state: the
+        // artifact may exist, but nobody is told a cancelled worker finished.
+        if self
+            .workers
+            .by_session(&session.id)
+            .is_some_and(|live| live.status.settled())
+        {
+            self.reap_worker_session(session);
+            self.publish_metrics();
+            return;
+        }
         let artifacts_dir = crate::config::vikram_home().join("artifacts");
         let path = artifacts_dir.join(format!("{}.md", record.id.as_str()));
         if let Err(err) =
-            std::fs::create_dir_all(&artifacts_dir).and_then(|_| std::fs::write(&path, &answer))
+            std::fs::create_dir_all(&artifacts_dir).and_then(|_| std::fs::write(&path, answer))
         {
             self.emit(RuntimeEvent::Notice {
                 level: NoticeLevel::Warn,
@@ -885,8 +1240,19 @@ impl RuntimeInner {
             }
         };
         self.workers.complete(&session.id, row.id.clone());
+        // `complete` refuses a record that settled while the artifact was being written; only a
+        // record that actually took the done state is allowed to announce it.
+        let took_done = self
+            .workers
+            .by_session(&session.id)
+            .is_some_and(|live| live.status == WorkerStatus::Done);
+        if !took_done {
+            self.reap_worker_session(session);
+            self.publish_metrics();
+            return;
+        }
         self.notify_parent(
-            &record,
+            record,
             format!(
                 "[worker {} finished — result stored as artifact {}; read it with \
                  worker.collect {{\"id\": \"{}\"}}]",
@@ -1040,6 +1406,7 @@ impl RuntimeHandle {
             artifact: None,
             notes: Vec::new(),
             heartbeat_ms: now_ms(),
+            verify_retried: false,
         });
         // The spawn belongs to the orchestrator's audit trail: without this row the parent's
         // transcript shows worker ids it never learned about.
@@ -1081,7 +1448,7 @@ impl RuntimeHandle {
                 record.status
             )));
         }
-        self.inner.resume_partial_turn(&record)
+        self.inner.resume_partial_turn(&record, None)
     }
 
     /// Stop a worker. The child's turn is signalled through the same cancellation token the
@@ -1139,6 +1506,8 @@ impl Tool for SpawnWorker {
                     "boundary": {"type": "string", "description": "what the worker must never do"},
                     "model": {"type": "string", "description": "model the worker runs on; omit to inherit"},
                     "effort": {"type": "string", "description": "reasoning effort; omit to inherit"},
+                    "acceptance_criteria": {"type": "string", "description": "what done means; rendered into the worker's brief"},
+                    "verify_command": {"type": "string", "description": "optional shell check the runtime runs after the worker reports done; non-zero resumes it once with the output, then degrades"},
                     "max_turns": {"type": "integer", "description": "turn budget before the worker is marked partial"}
                 },
                 "required": ["objective", "output_format", "tool_allowlist", "file_scope", "boundary"]
@@ -1159,7 +1528,14 @@ impl Tool for SpawnWorker {
 
     fn run(&self, args: &Value, ctx: &ToolContext) -> std::result::Result<ToolOutput, VikramError> {
         let brief = WorkerBrief::from_args(args)?;
-        let max_turns = args.get("max_turns").and_then(Value::as_u64);
+        // A malformed budget is a refused call, not a silently unlimited one: `-1` or `"3"`
+        // would otherwise read as "no max_turns" and spawn an unbounded worker.
+        let max_turns = match args.get("max_turns") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_u64().ok_or_else(|| {
+                VikramError::ToolInput("argument `max_turns` must be a non-negative integer".into())
+            })?),
+        };
         let Some(runtime) = ctx.runtime.as_ref() else {
             return Ok(ToolOutput {
                 content: "spawn_worker needs a live runtime".into(),
@@ -1320,6 +1696,8 @@ mod tests {
             boundary: "never edit a file outside the scope".into(),
             model: None,
             effort: None,
+            acceptance_criteria: None,
+            verify_command: None,
         }
     }
 
@@ -1335,6 +1713,8 @@ mod tests {
                 boundary: "never edit a file outside the scope".into(),
                 model: Some("test-model".into()),
                 effort: Some("high".into()),
+                acceptance_criteria: None,
+                verify_command: None,
             },
             scope: CapabilityScope {
                 tools: Some(vec!["fs.read".into()]),
@@ -1349,6 +1729,7 @@ mod tests {
             artifact: None,
             notes: Vec::new(),
             heartbeat_ms: 1_000,
+            verify_retried: false,
         }
     }
 
@@ -1951,7 +2332,10 @@ mod tests {
         match decision {
             Decision::Deny { reason } => {
                 assert!(reason.contains("file scope"), "{reason}");
-                assert!(reason.contains(&scope), "the reason names the scope: {reason}");
+                assert!(
+                    reason.contains(&scope),
+                    "the reason names the scope: {reason}"
+                );
             }
             other => panic!("a shell write outside the scope was not refused: {other:?}"),
         }
@@ -2393,7 +2777,9 @@ mod tests {
     async fn worker_failure_one_retry_then_reassign() {
         let dir = tempfile::tempdir().unwrap();
         let _home = isolated_home(dir.path());
-        // Run one fails, the single retry fails, the replacement finishes.
+        // Run one fails, the single retry fails, the replacement finishes, and the sibling —
+        // spawned after the script ran out would say nothing at all — gets a real answer, since
+        // a worker that ends without a final statement is partial, not done.
         let provider = ScriptedProvider::raw(vec![
             vec![Err(VikramError::ProviderRejected("boom".into()))],
             vec![Err(VikramError::ProviderRejected("boom again".into()))],
@@ -2401,6 +2787,13 @@ mod tests {
                 Ok(ProviderEvent::TextDelta(
                     "the replacement finished it".into(),
                 )),
+                Ok(ProviderEvent::Finished {
+                    input_tokens: Some(4),
+                    output_tokens: Some(4),
+                }),
+            ],
+            vec![
+                Ok(ProviderEvent::TextDelta("the sibling finished it".into())),
                 Ok(ProviderEvent::Finished {
                     input_tokens: Some(4),
                     output_tokens: Some(4),
@@ -2929,9 +3322,11 @@ mod tests {
             "the reason names the scope it enforced: {refused}"
         );
 
-        let allowed = handle
-            .inner
-            .judge_scoped(&shell_request(&format!("ls {}", inside.display())), &scope, 1);
+        let allowed = handle.inner.judge_scoped(
+            &shell_request(&format!("ls {}", inside.display())),
+            &scope,
+            1,
+        );
         assert!(
             !matches!(&allowed, Decision::Deny { reason } if reason.contains("file scope")),
             "a command inside the granted subtree is not refused by the scope: {allowed:?}"
@@ -2966,12 +3361,10 @@ mod tests {
         let provider = ScriptedProvider::new(vec![round(), round(), round()]);
         let mut config = config_for(dir.path());
         config.context.worker_budget_tokens = 200;
-        let runtime = Runtime::start_with_provider(
-            config,
-            Arc::clone(&provider) as Arc<dyn Provider>,
-        )
-        .await
-        .expect("runtime boots with the scripted provider");
+        let runtime =
+            Runtime::start_with_provider(config, Arc::clone(&provider) as Arc<dyn Provider>)
+                .await
+                .expect("runtime boots with the scripted provider");
         let handle = runtime.handle();
         let parent = handle.snapshot().sessions[0].id.clone();
         let mut events = handle.events();
@@ -3151,11 +3544,9 @@ mod tests {
             .expect("the parent is live")
             .messages();
         assert!(
-            transcript
-                .iter()
-                .any(|m| {
-                    m.text_body().contains("cancelled") && m.text_body().contains("wrk-cancel")
-                }),
+            transcript.iter().any(|m| {
+                m.text_body().contains("cancelled") && m.text_body().contains("wrk-cancel")
+            }),
             "the orchestrator is told no result is coming: {transcript:?}"
         );
         assert!(
@@ -3166,5 +3557,532 @@ mod tests {
             handle.resume_worker(&WorkerId::new("wrk-cancel")).is_err(),
             "only a partial worker is resumable"
         );
+    }
+
+    #[test]
+    fn a_resume_claim_is_once_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = WorkerRegistry::new();
+        let mut record = sample_worker(dir.path());
+        record.status = WorkerStatus::Partial;
+        let session = record.session.clone();
+        registry.insert(record);
+
+        assert!(registry.set_running(&session), "the first claim wins");
+        assert!(
+            !registry.set_running(&session),
+            "a second resume finds the worker already running"
+        );
+        assert_eq!(
+            registry.by_session(&session).unwrap().status,
+            WorkerStatus::Running
+        );
+    }
+
+    #[test]
+    fn a_settled_worker_earns_no_retry_and_no_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = WorkerRegistry::new();
+        let record = sample_worker(dir.path());
+        let session = record.session.clone();
+        registry.insert(record);
+        registry.cancel(&session);
+
+        registry.complete(&session, "art-1".into());
+        let settled = registry.by_session(&session).unwrap();
+        assert_eq!(settled.status, WorkerStatus::Cancelled);
+        assert_eq!(
+            settled.artifact, None,
+            "a cancel is not rewritten by a finish"
+        );
+
+        assert_eq!(
+            registry.attempt_failed(&session),
+            AttemptOutcome::Settled,
+            "a failure landing after the cancel earns no retry and no replacement"
+        );
+        assert_eq!(
+            registry.by_session(&session).unwrap().status,
+            WorkerStatus::Cancelled
+        );
+    }
+
+    #[test]
+    fn one_corrupt_worker_row_does_not_cost_the_rest_their_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vikram.db");
+        let store = vikram_store::Store::open(&path).unwrap();
+        let registry = WorkerRegistry::new();
+        registry.attach(store.clone(), crate::bus::EventBus::new());
+        registry.insert(sample_worker(dir.path()));
+        store
+            .upsert_worker(&vikram_store::WorkerRow {
+                id: "wrk-corrupt".into(),
+                session: "ses-corrupt".into(),
+                parent: "ses-parent".into(),
+                status: "running".into(),
+                attempts: 1,
+                record: "{not json".into(),
+                created_ms: 1,
+                updated_ms: 1,
+            })
+            .unwrap();
+
+        let reloaded = WorkerRegistry::new();
+        reloaded.attach(store.clone(), crate::bus::EventBus::new());
+        assert_eq!(
+            reloaded.load_from(&store).unwrap(),
+            1,
+            "the good record still restores; the corrupt row is skipped"
+        );
+        assert!(reloaded.by_id(&WorkerId::new("wrk-test-1")).is_some());
+        assert!(reloaded.by_id(&WorkerId::new("wrk-corrupt")).is_none());
+    }
+
+    #[test]
+    fn a_malformed_spawn_argument_is_refused_not_defaulted() {
+        let tool = SpawnWorker;
+        let base = json!({
+            "objective": "audit the policy crate",
+            "output_format": "a report",
+            "tool_allowlist": ["fs.read"],
+            "file_scope": [],
+            "boundary": "none",
+        });
+        for bad in [
+            json!({"max_turns": -1}),
+            json!({"max_turns": "3"}),
+            json!({"max_turns": 1.5}),
+            json!({"model": 7}),
+            json!({"effort": true}),
+        ] {
+            let mut args = base.clone();
+            for (key, value) in bad.as_object().unwrap() {
+                args.as_object_mut()
+                    .unwrap()
+                    .insert(key.clone(), value.clone());
+            }
+            assert!(
+                tool.run(&args, &ToolContext::default()).is_err(),
+                "{args} must be refused"
+            );
+        }
+    }
+
+    /// A provider whose stream never yields: the worker's turn is genuinely in flight when the
+    /// first runtime is dropped, which is the crash a `running` record survives.
+    struct PendingProvider;
+
+    impl Provider for PendingProvider {
+        fn name(&self) -> &str {
+            "pending"
+        }
+
+        fn model(&self) -> &str {
+            "test-model"
+        }
+
+        fn context_window(&self) -> Option<u64> {
+            Some(32_768)
+        }
+
+        fn stream(&self, _request: CompletionRequest) -> ProviderStream {
+            Box::pin(futures_util::stream::pending())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_worker_running_at_crash_resumes_as_a_turn_after_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let runtime = Runtime::start_with_provider(
+            config_for(dir.path()),
+            Arc::new(PendingProvider) as Arc<dyn Provider>,
+        )
+        .await
+        .expect("runtime boots with the pending provider");
+        let handle = runtime.handle();
+        let parent = handle.snapshot().sessions[0].id.clone();
+        let id = handle
+            .spawn_worker(parent, plain_brief(dir.path()), None)
+            .expect("the orchestrator spawns a worker");
+        // The turn is in flight against a provider that never answers; dropping the runtime is
+        // the crash, and the durable record still claims `running`.
+        drop(runtime);
+        tokio::task::yield_now().await;
+
+        let provider = ScriptedProvider::new(vec![vec![
+            ProviderEvent::TextDelta("finished it after the crash".into()),
+            ProviderEvent::Finished {
+                input_tokens: Some(4),
+                output_tokens: Some(4),
+            },
+        ]]);
+        let runtime = Runtime::start_with_provider(config_for(dir.path()), provider)
+            .await
+            .expect("runtime boots with the scripted provider");
+        let handle = runtime.handle();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let status = handle.inner.workers.by_id(&id).map(|r| r.status);
+            if status == Some(WorkerStatus::Done) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the crashed worker never resumed: {status:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let done = handle.inner.workers.by_id(&id).unwrap();
+        let artifact_id = done
+            .artifact
+            .clone()
+            .expect("the resumed turn produced a result");
+        let store = vikram_store::Store::open(&crate::config::database_path()).unwrap();
+        let content =
+            std::fs::read_to_string(&store.get_artifact(&artifact_id).unwrap().unwrap().path)
+                .unwrap();
+        assert!(content.contains("finished it after the crash"), "{content}");
+    }
+
+    // ---- completion guarantees: honest endings, acceptance criteria, verify_command ----------
+
+    #[test]
+    fn the_rendered_brief_names_criteria_the_check_and_what_done_means() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut brief = plain_brief(dir.path());
+        brief.acceptance_criteria = Some("every finding has a file:line".into());
+        brief.verify_command = Some("cargo test -p vikram-policy".into());
+        let rendered = brief.render();
+        assert!(rendered.contains("Acceptance criteria"), "{rendered}");
+        assert!(
+            rendered.contains("every finding has a file:line"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("cargo test -p vikram-policy"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("explicitly what you did NOT complete"),
+            "{rendered}"
+        );
+
+        // A brief without the new fields renders neither block; the honesty contract is always
+        // there, because it is what keeps a partial result readable as one.
+        let plain = plain_brief(dir.path()).render();
+        assert!(!plain.contains("Acceptance criteria"), "{plain}");
+        assert!(!plain.contains("it must exit 0"), "{plain}");
+        assert!(
+            plain.contains("explicitly what you did NOT complete"),
+            "{plain}"
+        );
+    }
+
+    #[test]
+    fn spawn_arguments_parse_the_new_brief_fields_and_old_records_still_decode() {
+        let brief = WorkerBrief::from_args(&json!({
+            "objective": "audit the policy crate",
+            "output_format": "a report",
+            "tool_allowlist": ["fs.read"],
+            "file_scope": [],
+            "boundary": "none",
+            "acceptance_criteria": "all tests pass",
+            "verify_command": "cargo test",
+        }))
+        .expect("the new fields parse");
+        assert_eq!(brief.acceptance_criteria.as_deref(), Some("all tests pass"));
+        assert_eq!(brief.verify_command.as_deref(), Some("cargo test"));
+
+        // A record written before the fields existed decodes with both absent.
+        let old = json!({
+            "objective": "audit the policy crate",
+            "output_format": "a report",
+            "tool_allowlist": ["fs.read"],
+            "file_scope": [],
+            "boundary": "none",
+            "model": null,
+            "effort": null,
+        });
+        let decoded: WorkerBrief = serde_json::from_value(old).expect("old brief decodes");
+        assert_eq!(decoded.acceptance_criteria, None);
+        assert_eq!(decoded.verify_command, None);
+
+        // A wrong shape is still a refused call, not a silently dropped check.
+        assert!(
+            WorkerBrief::from_args(&json!({
+                "objective": "o", "output_format": "f", "tool_allowlist": [],
+                "file_scope": [], "boundary": "b", "verify_command": 7,
+            }))
+            .is_err(),
+            "a non-string verify_command is refused"
+        );
+    }
+
+    #[test]
+    fn a_verify_retry_is_claimed_once_and_never_by_a_settled_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = WorkerRegistry::new();
+        let mut record = sample_worker(dir.path());
+        record.status = WorkerStatus::Running;
+        let session = record.session.clone();
+        registry.insert(record);
+
+        assert!(
+            registry.claim_verify_retry(&session),
+            "the first claim wins"
+        );
+        assert!(registry.by_session(&session).unwrap().verify_retried);
+        assert!(
+            !registry.claim_verify_retry(&session),
+            "the one verify-driven resume cannot be claimed twice"
+        );
+
+        let mut settled = sample_worker(dir.path());
+        settled.id = WorkerId::new("wrk-test-3");
+        settled.session = SessionId::new("ses-worker-store-3");
+        registry.insert(settled.clone());
+        registry.cancel(&settled.session);
+        assert!(
+            !registry.claim_verify_retry(&settled.session),
+            "a settled worker earns no verify resume"
+        );
+    }
+
+    /// Poll the registry until the worker reaches one of `wanted` — the verify path settles on
+    /// its own thread after `TurnFinished`, so event waits cannot see it.
+    async fn settle_status(
+        handle: &RuntimeHandle,
+        id: &WorkerId,
+        wanted: &[WorkerStatus],
+    ) -> WorkerRecord {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let record = handle
+                .inner
+                .workers
+                .by_id(id)
+                .expect("the worker is registered");
+            if wanted.contains(&record.status) {
+                return record;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "worker {id} never reached {wanted:?}: {record:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_truncated_worker_turn_is_partial_not_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        // The provider's own truncation note is the only signal a cut-off answer leaves.
+        let provider = ScriptedProvider::new(vec![vec![
+            ProviderEvent::TextDelta("the audit found ".into()),
+            ProviderEvent::TextDelta("[response truncated: max_tokens]".into()),
+            ProviderEvent::Finished {
+                input_tokens: Some(4),
+                output_tokens: Some(4),
+            },
+        ]]);
+        let runtime = Runtime::start_with_provider(
+            config_for(dir.path()),
+            Arc::clone(&provider) as Arc<dyn Provider>,
+        )
+        .await
+        .expect("runtime boots with the scripted provider");
+        let handle = runtime.handle();
+        let parent = handle.snapshot().sessions[0].id.clone();
+        let mut events = handle.events();
+
+        let id = handle
+            .spawn_worker(parent.clone(), plain_brief(dir.path()), None)
+            .expect("the orchestrator spawns a worker");
+        let record = handle.inner.workers.by_id(&id).unwrap();
+        let _ = settle_worker(&handle, &mut events, &id).await;
+
+        let partial = handle.inner.workers.by_id(&id).unwrap();
+        assert_eq!(
+            partial.status,
+            WorkerStatus::Partial,
+            "a cut-off answer is not a finished result"
+        );
+        assert_eq!(
+            partial.artifact, None,
+            "no artifact is stored for a partial"
+        );
+        assert!(
+            handle.inner.session(&record.session).is_some(),
+            "the session is kept for a resume"
+        );
+        let parent_session = handle.inner.session(&parent).expect("parent is live");
+        let told = parent_session.messages().iter().any(|m| {
+            let text = m.text_body();
+            text.contains("ended early") && text.contains("cut off")
+        });
+        assert!(told, "the orchestrator was told the turn was cut off");
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_finishes_without_a_final_statement_is_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        // A clean finish that never said anything: no deltas, no calls, no statement.
+        let provider = ScriptedProvider::new(vec![vec![ProviderEvent::Finished {
+            input_tokens: Some(4),
+            output_tokens: Some(4),
+        }]]);
+        let runtime = Runtime::start_with_provider(
+            config_for(dir.path()),
+            Arc::clone(&provider) as Arc<dyn Provider>,
+        )
+        .await
+        .expect("runtime boots with the scripted provider");
+        let handle = runtime.handle();
+        let parent = handle.snapshot().sessions[0].id.clone();
+        let mut events = handle.events();
+
+        let id = handle
+            .spawn_worker(parent, plain_brief(dir.path()), None)
+            .expect("the orchestrator spawns a worker");
+        let _ = settle_worker(&handle, &mut events, &id).await;
+
+        let record = handle.inner.workers.by_id(&id).unwrap();
+        assert_eq!(
+            record.status,
+            WorkerStatus::Partial,
+            "missing final output must never settle as done"
+        );
+        assert_eq!(record.artifact, None);
+    }
+
+    #[tokio::test]
+    async fn a_passing_verify_command_lets_the_result_settle_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let provider = ScriptedProvider::new(vec![vec![
+            ProviderEvent::TextDelta("the audit is complete".into()),
+            ProviderEvent::Finished {
+                input_tokens: Some(4),
+                output_tokens: Some(4),
+            },
+        ]]);
+        let runtime = Runtime::start_with_provider(
+            config_for(dir.path()),
+            Arc::clone(&provider) as Arc<dyn Provider>,
+        )
+        .await
+        .expect("runtime boots with the scripted provider");
+        let handle = runtime.handle();
+        let parent = handle.snapshot().sessions[0].id.clone();
+        let mut events = handle.events();
+
+        let mut brief = plain_brief(dir.path());
+        brief.verify_command = Some("exit 0".into());
+        let id = handle
+            .spawn_worker(parent.clone(), brief, None)
+            .expect("the orchestrator spawns a worker");
+        let _ = settle_worker(&handle, &mut events, &id).await;
+
+        let done = settle_status(&handle, &id, &[WorkerStatus::Done]).await;
+        assert!(done.artifact.is_some(), "the check passed; result stored");
+        assert!(!done.verify_retried, "a pass never spends the resume");
+    }
+
+    #[tokio::test]
+    async fn a_failing_verify_command_resumes_once_with_the_output_then_degrades() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        // Two answers: the first is rejected by the check, the second fails it again.
+        let provider = ScriptedProvider::new(vec![
+            vec![
+                ProviderEvent::TextDelta("the audit is complete".into()),
+                ProviderEvent::Finished {
+                    input_tokens: Some(4),
+                    output_tokens: Some(4),
+                },
+            ],
+            vec![
+                ProviderEvent::TextDelta("fixed it this time".into()),
+                ProviderEvent::Finished {
+                    input_tokens: Some(4),
+                    output_tokens: Some(4),
+                },
+            ],
+        ]);
+        let runtime = Runtime::start_with_provider(
+            config_for(dir.path()),
+            Arc::clone(&provider) as Arc<dyn Provider>,
+        )
+        .await
+        .expect("runtime boots with the scripted provider");
+        let handle = runtime.handle();
+        let parent = handle.snapshot().sessions[0].id.clone();
+        let mut events = handle.events();
+
+        let mut brief = plain_brief(dir.path());
+        brief.verify_command = Some("echo check failed >&2; exit 3".into());
+        let id = handle
+            .spawn_worker(parent.clone(), brief, None)
+            .expect("the orchestrator spawns a worker");
+        let record = handle.inner.workers.by_id(&id).unwrap();
+        let _ = settle_worker(&handle, &mut events, &id).await;
+
+        let degraded = settle_status(&handle, &id, &[WorkerStatus::Degraded]).await;
+        assert!(degraded.verify_retried, "the one verify resume was spent");
+        assert_eq!(
+            degraded.artifact, None,
+            "a degraded worker stores no result"
+        );
+        assert!(
+            handle.inner.session(&record.session).is_none(),
+            "the degraded worker's session is reaped"
+        );
+        assert_eq!(
+            provider.models().len(),
+            2,
+            "exactly two turns ran: the report and the one verify-driven resume"
+        );
+
+        // The resumed turn was handed the check's own output, not a vague "try again".
+        let store = vikram_store::Store::open(&crate::config::database_path()).unwrap();
+        let feedback = store
+            .replay_messages(&record.session)
+            .unwrap()
+            .into_iter()
+            .filter_map(|row| {
+                serde_json::from_value::<Message>(row.payload.get("message").cloned()?)
+                    .ok()
+                    .map(|message| message.text_body())
+            })
+            .find(|text| text.contains("verify_command"));
+        assert!(
+            feedback
+                .as_deref()
+                .is_some_and(|text| text.contains("check failed")),
+            "the resume carried the check output: {feedback:?}"
+        );
+
+        // The parent heard both halves: the resume, then the degrade with the evidence.
+        let parent_session = handle.inner.session(&parent).expect("parent is live");
+        let transcript = parent_session
+            .messages()
+            .iter()
+            .map(|m| m.text_body())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            transcript.contains("resumed once with the check output"),
+            "{transcript}"
+        );
+        assert!(
+            transcript.contains("kept failing — degraded"),
+            "{transcript}"
+        );
+        assert!(transcript.contains("check failed"), "{transcript}");
     }
 }

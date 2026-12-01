@@ -4,9 +4,7 @@
 
 use crate::cursor::{BRACKET_FROM, BRACKET_TO, RING, SEGMENTS, TIP, segment_lit};
 use crate::sphere::{DOTS, DOTS_SMALL, SMALL_DOT_GATE, dither_pass, heart_shape, points};
-use crate::{
-    CompanionState, Emote, Entrance, Form, Frame, Mood, PALETTE, Scene, Size, blink_closure, render,
-};
+use crate::{CompanionState, Emote, Entrance, Form, Frame, Mood, PALETTE, Scene, Size, render};
 
 const W: u32 = 480;
 const H: u32 = 480;
@@ -1120,28 +1118,7 @@ fn a_drop_squashes_and_lands_on_the_neutral_frame() {
 }
 
 #[test]
-fn a_blink_closes_and_reopens_over_two_hundred_milliseconds() {
-    // The driver: close 80 ms, hold 40 ms, open 120 ms.
-    assert_eq!(blink_closure(0.0), 0.0, "the blink starts open");
-    assert_eq!(blink_closure(0.08), 1.0, "shut after 80 ms");
-    assert_eq!(
-        blink_closure(0.12),
-        1.0,
-        "still shut at the end of the hold"
-    );
-    assert_eq!(blink_closure(0.24), 0.0, "open again after 240 ms");
-    assert_eq!(blink_closure(1.0), 0.0, "and it stays open");
-    let closing = blink_closure(0.02);
-    let opening = blink_closure(0.18);
-    assert!(
-        closing > 0.0 && closing < 1.0,
-        "halfway through the close the lid is halfway down: {closing}"
-    );
-    assert!(
-        opening > 0.0 && opening < 1.0,
-        "halfway through the open the lid is halfway up: {opening}"
-    );
-
+fn a_blink_closes_the_heart_over_its_closure_amount() {
     let state = CompanionState {
         t: 1.0,
         ..Default::default()
@@ -1155,7 +1132,7 @@ fn a_blink_closes_and_reopens_over_two_hundred_milliseconds() {
     };
     assert_eq!(height(0.0), 2, "open, the heart is two cells tall");
     assert_eq!(height(1.0), 0, "shut, the heart is a line");
-    assert_eq!(height(closing), 1, "mid-close the heart is half shut");
+    assert_eq!(height(0.5), 1, "mid-close the heart is half shut");
     // The flag stays a full close, so an old caller's frame is unchanged.
     assert_eq!(
         frame_of(&CompanionState {

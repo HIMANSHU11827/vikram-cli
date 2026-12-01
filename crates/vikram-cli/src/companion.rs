@@ -18,6 +18,11 @@
 //!   this mode promises not to do.
 //! * `--connect <url>` — the one path that is not in process: the overlay follows a link server
 //!   somebody else started, and this run boots no runtime at all.
+//! * TUI companion toggle (`/companion`, the settings row) — `settings::activate` in this crate
+//!   still uses the older topology: it binds a loopback `vikram_link::Server` with a per-run
+//!   secret and spawns the overlay binary with `--connect`. It predates [`direct`] and was left
+//!   in place because the TUI's runtime handle is not reachable from the settings module the
+//!   same way; migrating it is tracked as follow-up, not an accident.
 //!
 //! # Why the overlay is on another thread
 //!
@@ -196,14 +201,17 @@ pub fn check(args: &CompanionArgs) -> Result<(), String> {
 /// is answered with a closed channel rather than a panic in a UI path. Nothing here mints a secret:
 /// the external arm is somebody else's URL, and the in-process arm never leaves this process.
 #[cfg(target_os = "linux")]
-fn source_for(decision: &Wiring, bus: Option<&vikram_runtime::RuntimeHandle>) -> Source {
+fn source_for(
+    decision: &Wiring,
+    bus: Option<&vikram_runtime::RuntimeHandle>,
+) -> Result<Source, String> {
     match decision {
-        Wiring::External(url) => Source::Link(url.clone()),
+        Wiring::External(url) => Ok(Source::Link(url.clone())),
         Wiring::InProcess => match bus {
-            Some(handle) => Source::Channel(direct(handle)),
+            Some(handle) => direct(handle).map(Source::Channel),
             None => {
                 let (_no_producer, receiver) = std::sync::mpsc::channel();
-                Source::Channel(receiver)
+                Ok(Source::Channel(receiver))
             }
         },
     }
@@ -231,13 +239,16 @@ pub fn as_wire(event: &RuntimeEvent) -> WireEvent {
 /// subscription lags behind it, and the `Lagged` arm below reports the gap exactly as it does for
 /// a slow socket reader. Nothing is dropped silently and nothing grows without limit; a surface
 /// that never drains parks one thread, which is the honest cost of a feed with no consumer.
-pub fn direct(handle: &vikram_runtime::RuntimeHandle) -> Receiver<WireEvent> {
+///
+/// A thread that cannot be spawned is an error, not an idle sphere: the caller says so out loud
+/// rather than opening a window whose feed silently does not exist.
+pub fn direct(handle: &vikram_runtime::RuntimeHandle) -> Result<Receiver<WireEvent>, String> {
     /// Events allowed to wait for the surface. Generous on purpose: at ~60 fps the drain keeps
     /// pace with any real token stream, so hitting the cap means the surface is not keeping up.
     const QUEUE: usize = 1024;
     let (sender, receiver) = std::sync::mpsc::sync_channel(QUEUE);
     let mut bus = handle.events();
-    let _ = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("vikram-companion-direct".to_owned())
         .spawn(move || {
             loop {
@@ -255,8 +266,9 @@ pub fn direct(handle: &vikram_runtime::RuntimeHandle) -> Receiver<WireEvent> {
                     Err(RecvError::Closed) => return,
                 }
             }
-        });
-    receiver
+        })
+        .map_err(|error| format!("cannot start the companion feed thread: {error}"))?;
+    Ok(receiver)
 }
 
 /// The one line `--with-tui` prints on its way in: one runtime, two surfaces. A constant so a test
@@ -296,7 +308,8 @@ pub fn run(config: Config, args: CompanionArgs) -> Result<(), String> {
         let decision = wiring(args.connect.as_deref());
         if matches!(decision, Wiring::External(_)) {
             // Somebody else's server: this run boots no runtime and mints nothing.
-            return present(&args, mode, source_for(&decision, None));
+            let source = source_for(&decision, None)?;
+            return present(&args, mode, source);
         }
         standalone(config, args, mode)
     }
@@ -391,7 +404,7 @@ fn standalone(config: Config, args: CompanionArgs, mode: CompanionMode) -> Resul
         .block_on(vikram_runtime::Runtime::start(config))
         .map_err(|error| error.to_string())?;
 
-    let source = source_for(&Wiring::InProcess, Some(&runtime.handle()));
+    let source = source_for(&Wiring::InProcess, Some(&runtime.handle()))?;
     let outcome = present(&args, mode, source);
 
     drop(runtime);
@@ -422,7 +435,7 @@ fn shared(config: Config, args: CompanionArgs, mode: CompanionMode) -> Result<()
     let spec = spec_for(
         &args,
         mode,
-        source_for(&Wiring::InProcess, Some(&runtime.handle())),
+        source_for(&Wiring::InProcess, Some(&runtime.handle()))?,
     );
     let (report, reported) = std::sync::mpsc::channel();
     // Not joined: the overlay returns when its window closes or `--exit-after-secs` elapses, and
@@ -696,7 +709,7 @@ mod tests {
         // No --connect: the overlay is handed this process's own bus. There is no URL on that path
         // and nothing was minted for it, so the receiver has no producer until a runtime's `direct`
         // feed is attached — and no address it could print.
-        match source_for(&Wiring::InProcess, None) {
+        match source_for(&Wiring::InProcess, None).unwrap() {
             Source::Channel(receiver) => {
                 assert!(
                     matches!(
@@ -713,7 +726,9 @@ mod tests {
         match source_for(
             &Wiring::External("ws://127.0.0.1:9/events".to_owned()),
             None,
-        ) {
+        )
+        .unwrap()
+        {
             Source::Link(url) => assert_eq!(url, "ws://127.0.0.1:9/events"),
             Source::Channel(_) => panic!("--connect must follow the URL it was given"),
         }

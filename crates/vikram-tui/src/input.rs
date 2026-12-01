@@ -140,7 +140,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             return true;
         }
         // The transcript pane's own keys (↑/↓ to pick an activity, Ctrl+E to expand, line scroll)
-        // existed but no key ever put focus there: only a mouse press did. One chord hands the
+        // existed but nothing put focus there. One chord hands the
         // keyboard over. Pressed again inside the pane, Ctrl+E stays the pane's expand.
         KeyCode::Char('e') if ctrl && app.focus != Focus::Conversation => {
             app.focus = Focus::Conversation;
@@ -1811,16 +1811,6 @@ fn handle_overlay(app: &mut App, key: KeyEvent) -> bool {
             query,
             selected,
             scroll,
-        }
-        | Overlay::ReverseSearch {
-            query,
-            selected,
-            scroll,
-        }
-        | Overlay::ReverseHistorySearch {
-            query,
-            selected,
-            scroll,
         } => {
             let matches = history_matches(app, &query);
             let selected = selected.min(matches.len().saturating_sub(1));
@@ -1904,8 +1894,6 @@ fn handle_overlay(app: &mut App, key: KeyEvent) -> bool {
                     true
                 }
                 _ => {
-                    // Keep the overlay's identity stable (HistorySearch) for callers that
-                    // named it after the feature rather than the keystroke.
                     app.overlay = Some(Overlay::HistorySearch {
                         query: query.clone(),
                         selected,
@@ -2061,14 +2049,9 @@ pub fn run_overlay_click(app: &mut App, click: crate::widgets::OverlayClick) {
             handle_overlay(app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         }
         OverlayClick::HistoryMatch(index) => {
-            // All three search overlays share the {query, selected} shape; Enter then accepts the
-            // row exactly as it would for the highlighted one.
+            // Enter accepts the row exactly as it would for the highlighted one.
             match &mut app.overlay {
-                Some(
-                    Overlay::HistorySearch { selected, .. }
-                    | Overlay::ReverseSearch { selected, .. }
-                    | Overlay::ReverseHistorySearch { selected, .. },
-                ) => *selected = index,
+                Some(Overlay::HistorySearch { selected, .. }) => *selected = index,
                 _ => return,
             }
             handle_overlay(app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -2317,14 +2300,6 @@ pub fn handle_paste(app: &mut App, text: &str) -> bool {
         query.push_str(text);
         return true;
     }
-    if let Some(Overlay::ReverseSearch { query, .. }) = &mut app.overlay {
-        query.push_str(text);
-        return true;
-    }
-    if let Some(Overlay::ReverseHistorySearch { query, .. }) = &mut app.overlay {
-        query.push_str(text);
-        return true;
-    }
     // A prompt is a text field like any other: without this arm a paste landed in the composer
     // draft hidden behind the dialog.
     if let Some(Overlay::Prompt { editor, .. }) = &mut app.overlay {
@@ -2393,6 +2368,7 @@ mod tests {
                 model: None,
                 messages: Vec::new(),
                 turn: vikram_runtime::types::TurnState::Idle,
+                outcome: None,
                 tokens: Default::default(),
                 created_ms: 0,
                 updated_ms: 0,
@@ -2411,7 +2387,7 @@ mod tests {
     }
 
     #[test]
-    fn the_mode_chip_asks_for_the_posture_picker() {
+    fn the_permission_chip_asks_for_the_permission_method_picker() {
         let mut app = App::new(false);
         run_bot_click(&mut app, BotClick::Mode);
         assert!(
@@ -2421,7 +2397,7 @@ mod tests {
                     kind: PickerKind::Mode
                 }
             )),
-            "the mode chip must open the posture list"
+            "the permission chip must open the permission method list"
         );
     }
 
@@ -2671,7 +2647,7 @@ mod tests {
         assert_eq!(app.send_mode, crate::app::SendMode::Steer);
         assert!(
             app.take_commands().is_empty(),
-            "Tab arms a mode; it must not send the draft"
+            "Tab flips queue/steer; it must not send the draft"
         );
         assert_eq!(app.display_session().unwrap().editor.text(), "x");
     }

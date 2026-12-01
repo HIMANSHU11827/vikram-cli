@@ -39,6 +39,14 @@ pub trait ConfigSurface: Send + Sync {
         let _ = key;
         false
     }
+
+    /// The keys this surface can report a value for. Defaults to none: a
+    /// surface that cannot enumerate stays intent-only for snapshot capture —
+    /// [`crate::self_recovery`] records no configuration values for it rather
+    /// than guessing which keys exist.
+    fn keys(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Configuration target types.

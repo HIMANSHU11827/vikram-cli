@@ -249,7 +249,10 @@ impl TaskManager {
         };
         self.tasks
             .lock()
-            .expect("tasks lock")
+            .unwrap_or_else(|e| {
+                eprintln!("vikram: agent tasks lock mutex poisoned; recovering");
+                e.into_inner()
+            })
             .insert(task.id.clone(), task.clone());
         task
     }
@@ -281,7 +284,10 @@ impl TaskManager {
         let mut tasks: Vec<_> = self
             .tasks
             .lock()
-            .expect("tasks lock")
+            .unwrap_or_else(|e| {
+                eprintln!("vikram: agent tasks lock mutex poisoned; recovering");
+                e.into_inner()
+            })
             .values()
             .cloned()
             .collect();

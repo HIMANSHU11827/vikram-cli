@@ -38,7 +38,7 @@ fn discovers_a_skill_from_a_user_root() {
     assert_eq!(skill.description, "says hello");
     assert!(skill.valid);
     assert!(skill.enabled);
-    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog.entries.len(), 1);
 }
 
 #[test]
@@ -65,7 +65,11 @@ fn name_dir_mismatch_is_a_warning_not_an_error() {
         .resolve("wrong-dir")
         .expect("skill loads despite mismatch");
     assert!(skill.valid);
-    let warnings: Vec<_> = catalog.diagnostics_at(vikram_skills::DiagnosticLevel::Warning);
+    let warnings: Vec<_> = catalog
+        .diagnostics
+        .iter()
+        .filter(|d| d.level >= vikram_skills::DiagnosticLevel::Warning)
+        .collect();
     assert!(
         warnings.iter().any(|d| d.message.contains("name")),
         "expected a name-mismatch warning, got: {warnings:?}"
@@ -96,11 +100,10 @@ fn two_skills_with_the_same_name_are_both_kept() {
         .with_trust(TrustPolicy::default());
     let catalog = Catalog::discover(&opts);
 
-    // Both are present in the listing.
-    let conflicts = catalog.conflicts();
+    // Both candidates are kept under the shared name.
     assert!(
-        !conflicts.is_empty(),
-        "conflicts() must report the duplicate"
+        catalog.entries.values().any(|list| list.len() > 1),
+        "the duplicate name must keep both candidates"
     );
 }
 
@@ -121,7 +124,11 @@ fn missing_frontmatter_is_reported_not_silently_dropped() {
     // The skill must not appear as a valid entry.
     let skill = catalog.resolve("broken").expect("entry exists");
     assert!(!skill.valid, "skill with no frontmatter must be invalid");
-    let errors = catalog.diagnostics_at(vikram_skills::DiagnosticLevel::Error);
+    let errors: Vec<_> = catalog
+        .diagnostics
+        .iter()
+        .filter(|d| d.level >= vikram_skills::DiagnosticLevel::Error)
+        .collect();
     assert!(
         !errors.is_empty(),
         "missing frontmatter must be an error diagnostic"

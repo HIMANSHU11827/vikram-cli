@@ -120,7 +120,7 @@ impl Tool for Research {
         );
         let content = digest(&question, &findings);
         Ok(ToolOutput {
-            content: truncated(content),
+            content: carried(content, ctx),
             ok: !findings.pages.is_empty(),
         })
     }

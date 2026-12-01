@@ -338,4 +338,78 @@ mod tests {
         adapter.send_typing("#general", None).await;
         assert!(socket.sent().is_empty());
     }
+
+    // -- arbitrary-input tests: the PRIVMSG line parser must never panic ------------------------
+
+    /// Deterministic xorshift for the arbitrary-input tests.
+    struct FuzzRng(u64);
+
+    impl FuzzRng {
+        fn next(&mut self) -> u64 {
+            let mut state = self.0;
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            self.0 = state;
+            state
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            if bound == 0 {
+                0
+            } else {
+                (self.next() % bound as u64) as usize
+            }
+        }
+    }
+
+    /// `parse_privmsg` on arbitrary lines and nicks: `Some`/`None`, never a panic.
+    #[test]
+    fn privmsg_parser_never_panics() {
+        let mut rng = FuzzRng(0x1C21_5EED_0BAD_C0DE);
+        const PIECES: &[&str] = &[
+            ":",
+            "nick!user@host",
+            "PRIVMSG",
+            "privmsg",
+            " ",
+            "#chan",
+            "&chan",
+            "dm",
+            " :",
+            "text",
+            "\r\n",
+            "\n",
+            "\u{0}",
+            "é",
+            "🙂",
+            "99999999999999999999",
+        ];
+        for _ in 0..2500 {
+            let mut line = String::new();
+            for _ in 0..1 + rng.below(16) {
+                line.push_str(PIECES[rng.below(PIECES.len())]);
+            }
+            let nick_len = rng.below(12);
+            let own_nick: String = (0..nick_len)
+                .map(|_| (b'a' + (rng.next() % 26) as u8) as char)
+                .collect();
+            let _ = parse_privmsg(&line, &own_nick);
+        }
+        // Edge shapes: valid prefix then garbage, empty, only colons.
+        for line in [
+            "",
+            ":",
+            ":n!u@h PRIVMSG #c :hi",
+            ":n PRIVMSG",
+            ":n PRIVMSG #c",
+            ":n PRIVMSG #c :",
+            ":n!u@h PING #c :x",
+            "garbage :n!u@h PRIVMSG #c :tail",
+            ":n!u@h PRIVMSG #c :\u{0}\u{fffd} 🙂",
+        ] {
+            let _ = parse_privmsg(line, "n");
+            let _ = parse_privmsg(line, "");
+        }
+    }
 }

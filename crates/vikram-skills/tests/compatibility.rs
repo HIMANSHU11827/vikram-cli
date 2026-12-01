@@ -36,10 +36,11 @@ fn missing_frontmatter_is_reported_not_silently_dropped() {
     // the discovery didn't panic and diagnostics exist.
     let _ = skill;
     assert!(
-        !catalog
-            .diagnostics_at(vikram_skills::discovery::DiagnosticLevel::Error)
-            .is_empty()
-            || catalog.is_empty()
+        catalog
+            .diagnostics
+            .iter()
+            .any(|d| d.level >= vikram_skills::discovery::DiagnosticLevel::Error)
+            || catalog.entries.is_empty()
             || catalog.resolve("no-fm").map(|s| !s.valid).unwrap_or(true)
     );
 }
@@ -60,7 +61,7 @@ fn skills_with_same_frontmatter_name_in_different_dirs_are_both_kept() {
     // Identity is the directory name, so both are discovered.
     assert!(catalog.resolve("dup-a").is_some());
     assert!(catalog.resolve("dup-b").is_some());
-    assert_eq!(catalog.len(), 2);
+    assert_eq!(catalog.entries.len(), 2);
 }
 
 #[test]

@@ -28,7 +28,7 @@ impl Tool for SystemStatus {
                           for the workspace filesystem, GPU utilization, the busiest resident \
                           processes, and the last stored self-check verdict."
                 .into(),
-            schema: json!({"type": "object", "properties": {}}),
+            schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
         }
     }
 
@@ -45,18 +45,23 @@ impl Tool for SystemStatus {
     fn run(&self, _args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         let database = crate::config::vikram_home().join("evolution.db");
         Ok(ToolOutput {
-            content: report(&ctx.workspace_root, &database),
+            content: report(&ctx.workspace_root, &database, ctx),
             ok: true,
         })
     }
 }
 
-fn report(workspace: &Path, database: &Path) -> String {
-    report_with(workspace, database, probe_gpu())
+fn report(workspace: &Path, database: &Path, ctx: &ToolContext) -> String {
+    report_with(workspace, database, probe_gpu(), ctx)
 }
 
-fn report_with(workspace: &Path, database: &Path, gpus: Option<Vec<String>>) -> String {
-    truncated(
+fn report_with(
+    workspace: &Path,
+    database: &Path,
+    gpus: Option<Vec<String>>,
+    ctx: &ToolContext,
+) -> String {
+    carried(
         [
             load_line(),
             memory_line(),
@@ -66,6 +71,7 @@ fn report_with(workspace: &Path, database: &Path, gpus: Option<Vec<String>>) -> 
             self_check_line(database),
         ]
         .join("\n"),
+        ctx,
     )
 }
 
@@ -303,7 +309,11 @@ mod tests {
     #[test]
     fn the_report_names_load_memory_disk_and_self_check() {
         let directory = tempfile::tempdir().unwrap();
-        let text = report(directory.path(), &directory.path().join("absent.db"));
+        let text = report(
+            directory.path(),
+            &directory.path().join("absent.db"),
+            &ToolContext::default(),
+        );
         for prefix in ["load average:", "memory:", "disk ", "self-check:"] {
             assert!(
                 text.lines().any(|line| line.starts_with(prefix)),
@@ -321,7 +331,11 @@ mod tests {
     #[test]
     fn every_number_in_the_report_parses() {
         let directory = tempfile::tempdir().unwrap();
-        let text = report(Path::new("/"), &directory.path().join("absent.db"));
+        let text = report(
+            Path::new("/"),
+            &directory.path().join("absent.db"),
+            &ToolContext::default(),
+        );
         for line in text.lines() {
             for token in
                 line.split(|character: char| !(character.is_ascii_digit() || character == '.'))
@@ -343,7 +357,11 @@ mod tests {
     fn a_missing_disk_path_degrades_instead_of_failing() {
         let directory = tempfile::tempdir().unwrap();
         let missing = directory.path().join("gone");
-        let text = report(&missing, &directory.path().join("absent.db"));
+        let text = report(
+            &missing,
+            &directory.path().join("absent.db"),
+            &ToolContext::default(),
+        );
         assert!(
             text.lines()
                 .any(|line| line.starts_with("disk ") && line.ends_with(": unavailable")),
@@ -422,7 +440,12 @@ mod tests {
     #[test]
     fn a_missing_gpu_tool_says_so_instead_of_failing() {
         let directory = tempfile::tempdir().unwrap();
-        let text = report_with(directory.path(), &directory.path().join("absent.db"), None);
+        let text = report_with(
+            directory.path(),
+            &directory.path().join("absent.db"),
+            None,
+            &ToolContext::default(),
+        );
         assert!(
             text.lines()
                 .any(|line| line == "gpu: no GPU tool was found (nvidia-smi is not installed)"),

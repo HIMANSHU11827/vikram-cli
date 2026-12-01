@@ -1,7 +1,12 @@
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::config::plugins_dir;
+
+/// The most stdout/stderr a plugin subprocess may answer with; beyond it the stream is cut so a
+/// runaway plugin cannot flood memory or the tool result.
+const MAX_PLUGIN_OUTPUT: usize = 256 * 1024;
 
 #[derive(Clone, Debug, Default)]
 pub struct PluginRegistry {
@@ -267,6 +272,12 @@ impl PluginRegistry {
             let mut c = std::process::Command::new("node");
             c.arg(&entry_path);
             c
+        } else if entry.to_ascii_lowercase().ends_with(".wasm") {
+            return Err(format!(
+                "plugin `{plugin_name}` entry `{entry}` is a WebAssembly stage handler, not a \
+                 process entry point; plugin.execute runs .py/.sh/.js or an executable. Wasm \
+                 plugins are invoked through the stages and hooks they declare."
+            ));
         } else {
             if !is_executable(&entry_path) {
                 return Err(format!(
@@ -291,10 +302,10 @@ impl PluginRegistry {
         let (out_tx, out_rx) = std::sync::mpsc::channel();
         let (err_tx, err_rx) = std::sync::mpsc::channel();
         match child.stdout.take() {
-            Some(mut pipe) => {
+            Some(pipe) => {
                 std::thread::spawn(move || {
                     let mut buffer = Vec::new();
-                    let _ = std::io::Read::read_to_end(&mut pipe, &mut buffer);
+                    let _ = pipe.take(MAX_PLUGIN_OUTPUT as u64).read_to_end(&mut buffer);
                     let _ = out_tx.send(buffer);
                 });
             }
@@ -303,10 +314,10 @@ impl PluginRegistry {
             }
         }
         match child.stderr.take() {
-            Some(mut pipe) => {
+            Some(pipe) => {
                 std::thread::spawn(move || {
                     let mut buffer = Vec::new();
-                    let _ = std::io::Read::read_to_end(&mut pipe, &mut buffer);
+                    let _ = pipe.take(MAX_PLUGIN_OUTPUT as u64).read_to_end(&mut buffer);
                     let _ = err_tx.send(buffer);
                 });
             }

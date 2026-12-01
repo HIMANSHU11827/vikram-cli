@@ -461,4 +461,114 @@ mod tests {
         assert_eq!(events[0].text, "hello");
         assert!(platform.send("chat-1", "reply").await.success);
     }
+
+    // -- arbitrary-input tests: head parsing and body decoding must never panic ----------------
+
+    /// Deterministic xorshift for the arbitrary-input tests.
+    struct FuzzRng(u64);
+
+    impl FuzzRng {
+        fn next(&mut self) -> u64 {
+            let mut state = self.0;
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            self.0 = state;
+            state
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            if bound == 0 {
+                0
+            } else {
+                (self.next() % bound as u64) as usize
+            }
+        }
+    }
+
+    /// A pseudo-random HTTP-head-shaped string: request lines, header lines, CRLFs and hostile
+    /// bytes mixed together.
+    fn fuzz_head(rng: &mut FuzzRng) -> String {
+        const PIECES: &[&str] = &[
+            "POST",
+            "GET",
+            "/path",
+            "HTTP/1.1",
+            "\r\n",
+            "\n",
+            "Content-Length",
+            ":",
+            " ",
+            "abc",
+            "999999999999999999999",
+            "-1",
+            "Host: x",
+            "content-length: 5",
+            "\r",
+            "\t",
+            "\"",
+            "é",
+            "🙂",
+            "Transfer-Encoding: chunked",
+        ];
+        let mut out = String::new();
+        for _ in 0..1 + rng.below(24) {
+            out.push_str(PIECES[rng.below(PIECES.len())]);
+        }
+        out
+    }
+
+    /// `parse_head` on arbitrary input: `Some` or `None`, never a panic.
+    #[test]
+    fn parse_head_never_panics_on_arbitrary_input() {
+        let mut rng = FuzzRng(0x11CE_5EED_0BAD_F00D);
+        for _ in 0..3000 {
+            let head = fuzz_head(&mut rng);
+            let _ = parse_head(&head);
+        }
+        // Edge cases: empty, only CRLF, NULs, huge content-length digits, duplicate headers.
+        for head in [
+            "",
+            "\r\n\r\n",
+            "POST /x HTTP/1.1\r\n\r\n",
+            "POST /x HTTP/1.1\r\nContent-Length: 18446744073709551616\r\n\r\n",
+            "POST /x HTTP/1.1\r\nContent-Length: -1\r\n\r\n",
+            "POST /x HTTP/1.1\r\nContent-Length: 1\r\ncontent-length: 2\r\n\r\n",
+            "POST /x HTTP/1.1\r\nBadHeaderLine\r\n\r\n",
+            "\u{0}\u{fffd} /x HTTP/1.1\r\n\r\n",
+        ] {
+            let _ = parse_head(head);
+        }
+    }
+
+    /// `find_head_end` and `WebhookRequest::body_text` on arbitrary bytes.
+    #[test]
+    fn body_helpers_never_panics_on_arbitrary_bytes() {
+        let mut rng = FuzzRng(0xABCD_EF01_2345_6789);
+        for _ in 0..3000 {
+            let len = rng.below(512);
+            let body: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+            let _ = find_head_end(&body);
+            let request = WebhookRequest {
+                method: "POST".to_string(),
+                path: "/x".to_string(),
+                headers: Vec::new(),
+                body: body.clone(),
+            };
+            let _ = request.body_text();
+            let _ = request.header("content-length");
+        }
+        // Valid-then-garbage: a real head followed by arbitrary tail bytes.
+        let mut buffer = b"POST /x HTTP/1.1\r\nHost: h\r\n\r\n".to_vec();
+        buffer.extend((0..200).map(|i| (i * 31 + 7) as u8));
+        let end = find_head_end(&buffer).expect("head end found");
+        assert_eq!(&buffer[..end], b"POST /x HTTP/1.1\r\nHost: h\r\n\r\n");
+        let request = WebhookRequest {
+            method: "POST".to_string(),
+            path: "/x".to_string(),
+            headers: Vec::new(),
+            body: buffer[end..].to_vec(),
+        };
+        let _ = request.body_text();
+    }
 }

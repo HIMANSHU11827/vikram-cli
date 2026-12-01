@@ -13,8 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use vikram_contracts::error::{Result as ContractResult, VikramError};
 use vikram_contracts::{
     Appended, AssignmentId, BotId, ContractDecl, EffectId, EntityId, HiveId, HiveMessageId,
-    HiveRosterId, JournalRecord, JournalSink, NewRecord, ProfileId, ProjectId, RecordKind,
-    RelationId, SessionId, TicketEventId, TicketId, TicketMessageId, UserId,
+    JournalRecord, JournalSink, NewRecord, ProfileId, ProjectId, RecordKind, RelationId, SessionId,
+    TicketEventId, TicketId, TicketMessageId, UserId,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -74,6 +74,11 @@ pub const TITLE_MANUAL: &str = "manual";
 pub const TITLE_PENDING: &str = "pending";
 pub const TITLE_READY: &str = "ready";
 pub const TITLE_FAILED: &str = "failed";
+
+/// The fixed title a presence session is created with. It is operator-visible in session
+/// listings and never auto-derived: `title_source` stays `manual`, and the `presence_sessions`
+/// row — not the title — is what marks the session as the designated presence conversation.
+pub const PRESENCE_SESSION_TITLE: &str = "Presence";
 
 /// The projection every session read uses. Appending a column here keeps the six `SELECT` sites
 /// and [`map_session_row`] in step; the positional reader below depends on this exact order.
@@ -298,16 +303,6 @@ pub struct BotRow {
     /// The operator's standing instructions for this bot — its soul. Kept with the row so the bot
     /// is still itself after a restart, and handed back for editing from the panel.
     pub soul: String,
-}
-
-/// A HIVE team: a user-named group of saved agent profiles sharing one dedicated conversation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HiveRosterRow {
-    pub id: HiveRosterId,
-    pub name: String,
-    pub session_id: Option<SessionId>,
-    pub created_ms: u64,
-    pub updated_ms: u64,
 }
 
 /// A human. Accounts never share private data; the id is the boundary every other table hangs off.
@@ -988,31 +983,6 @@ impl Store {
         Ok(())
     }
 
-    /// FTS5-backed session message search. Returns matching session ids ordered by rank.
-    pub fn search_session_text(
-        &self,
-        query: &str,
-        limit: usize,
-    ) -> Result<Vec<(SessionId, String)>> {
-        let conn = self.lock();
-        let mut out = Vec::new();
-        let sql = "SELECT session, snippet(session_fts, 1, '[', ']', '…', 12) \
-                   FROM session_fts WHERE session_fts MATCH ?1 ORDER BY rank LIMIT ?2";
-        if let Ok(mut stmt) = conn.prepare(sql)
-            && let Ok(rows) = stmt.query_map(params![query, limit as i64], |r| {
-                Ok((
-                    SessionId::new(r.get::<_, String>(0)?),
-                    r.get::<_, String>(1)?,
-                ))
-            })
-        {
-            for r in rows.flatten() {
-                out.push(r);
-            }
-        }
-        Ok(out)
-    }
-
     /// The (user, profile) a session was stamped with at creation. `None` for either dimension
     /// means the session predates identity stamping — it is unscoped, the same convention
     /// `entities.profile_id IS NULL` follows for machine-wide rows.
@@ -1214,8 +1184,9 @@ impl Store {
     }
 
     /// Fork a session: a new session that continues *from* the source's conversation. Unlike
-    /// [`Self::duplicate_session`], the fork carries the journal with it, and the fork points
-    /// back at its source via `forked_from` / `parent_session` so the lineage is queryable.
+    /// [`Self::duplicate_session`], the fork carries the journal with it — plus the artifact
+    /// index entries, which point at the same files — and the fork points back at its source
+    /// via `forked_from` / `parent_session` so the lineage is queryable.
     /// One transaction: the new row and every copied journal row commit together, or neither.
     pub fn fork_session(&self, id: &SessionId, now_ms: u64) -> Result<Option<SessionRow>> {
         let src = match self.get_session(id)? {
@@ -1290,21 +1261,17 @@ impl Store {
              FROM usage WHERE session = ?1",
             params![id.as_str(), fork.id.as_str()],
         )?;
+        // Artifact index entries are per-session, so the fork gets its own copies of the
+        // source's rows. The files stay shared paths — nothing is duplicated on disk, and the
+        // source keeps its own entries untouched.
+        tx.execute(
+            "INSERT INTO artifacts (id, session, project_id, bot_id, name, path, kind, mime, size, checksum, source, created_ms, updated_ms)
+             SELECT ?2 || ':' || id, ?2, project_id, bot_id, name, path, kind, mime, size, checksum, source, created_ms, updated_ms
+             FROM artifacts WHERE session = ?1",
+            params![id.as_str(), fork.id.as_str()],
+        )?;
         tx.commit()?;
         Ok(Some(fork))
-    }
-
-    /// Sessions forked *from* `parent`, oldest first.
-    pub fn list_session_forks(&self, parent: &SessionId) -> Result<Vec<SessionRow>> {
-        let conn = self.lock();
-        let sql = format!(
-            "SELECT {SESSION_COLS} FROM sessions WHERE forked_from = ?1 ORDER BY created_ms ASC"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(params![parent.as_str()], map_session_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
     }
 
     /// Build the serializable export of a session: its metadata, its journal and its usage.
@@ -1611,6 +1578,119 @@ impl Store {
         Ok(())
     }
 
+    // ---- presence session -------------------------------------------------
+    //
+    // The presence session is the one designated conversation every surface resolves "talk to
+    // Vikram" to (docs/always-on.md §4.1). The binding lives in `presence_sessions`, keyed by the
+    // identity scope — user and profile, with an absent dimension folded to the empty string the
+    // same way the entity slug index does — so one scope never inherits another's conversation.
+
+    /// The recorded presence session for `identity`'s scope, without creating anything.
+    pub fn presence_session_id(&self, identity: &ActiveIdentity) -> Result<Option<SessionId>> {
+        let (user, profile) = Self::presence_scope(identity);
+        let conn = self.lock();
+        let id = conn
+            .query_row(
+                "SELECT session_id FROM presence_sessions WHERE user_id = ?1 AND profile_id = ?2",
+                params![user, profile],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(id.map(SessionId::new))
+    }
+
+    /// Every recorded presence binding, for inspection and for Phase C's per-scope fan-out.
+    pub fn presence_bindings(&self) -> Result<Vec<PresenceBinding>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT user_id, profile_id, session_id, created_ms FROM presence_sessions \
+             ORDER BY created_ms ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(PresenceBinding {
+                    user: non_empty(row.get::<_, String>(0)?).map(UserId::new),
+                    profile: non_empty(row.get::<_, String>(1)?).map(ProfileId::new),
+                    session: SessionId::new(row.get::<_, String>(2)?),
+                    created_ms: row.get::<_, i64>(3)?.max(0) as u64,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Whether `id` is recorded as some identity scope's presence session.
+    pub fn is_presence_session(&self, id: &SessionId) -> Result<bool> {
+        let conn = self.lock();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM presence_sessions WHERE session_id = ?1",
+            params![id.as_str()],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// Resolve the presence session for `identity`, creating and stamping it on first use.
+    ///
+    /// The returned row is a real session — journaled, listed, forkable — but its
+    /// [`PRESENCE_SESSION_TITLE`] and `manual` title source keep it from ever being renamed by
+    /// auto-titling, and the `presence_sessions` row is what marks it as *the* presence
+    /// conversation rather than just a session named "Presence". A binding whose session row was
+    /// deleted is rebound to a fresh session, so a stale id cannot swallow the next resolution.
+    pub fn presence_session(
+        &self,
+        identity: &ActiveIdentity,
+        cwd: &Path,
+        model: Option<&str>,
+        now_ms: u64,
+    ) -> Result<SessionRow> {
+        if let Some(id) = self.presence_session_id(identity)?
+            && let Some(row) = self.get_session(&id)?
+        {
+            return Ok(row);
+        }
+        let row = self.create_session_with_title(
+            PRESENCE_SESSION_TITLE,
+            cwd,
+            model,
+            now_ms,
+            TITLE_MANUAL,
+            TITLE_READY,
+        )?;
+        // Stamp the ownership like any other session so user/profile deletion cascades reach it.
+        if let Some(user) = &identity.user {
+            self.set_session_user(&row.id, user)?;
+        }
+        if let Some(profile) = &identity.profile {
+            self.set_session_profile(&row.id, profile)?;
+        }
+        let (user, profile) = Self::presence_scope(identity);
+        self.lock().execute(
+            "INSERT INTO presence_sessions (user_id, profile_id, session_id, created_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(user_id, profile_id) DO UPDATE
+             SET session_id = excluded.session_id, created_ms = excluded.created_ms",
+            params![user, profile, row.id.as_str(), now_ms as i64],
+        )?;
+        Ok(row)
+    }
+
+    /// The (user, profile) scope key `presence_sessions` stores, absent dimensions folded to "".
+    fn presence_scope(identity: &ActiveIdentity) -> (String, String) {
+        (
+            identity
+                .user
+                .as_ref()
+                .map(|u| u.as_str().to_owned())
+                .unwrap_or_default(),
+            identity
+                .profile
+                .as_ref()
+                .map(|p| p.as_str().to_owned())
+                .unwrap_or_default(),
+        )
+    }
+
     pub fn touch_session(&self, id: &SessionId, now_ms: u64) -> Result<()> {
         self.lock().execute(
             "UPDATE sessions SET updated_ms = ?2 WHERE id = ?1",
@@ -1628,10 +1708,6 @@ impl Store {
         )?;
         tx.execute(
             "DELETE FROM session_compaction WHERE session = ?1",
-            params![id.as_str()],
-        )?;
-        tx.execute(
-            "UPDATE hive_rosters SET session_id = NULL WHERE session_id = ?1",
             params![id.as_str()],
         )?;
         tx.execute(
@@ -2047,9 +2123,14 @@ impl Store {
                 Some(ts) => format!(", last seen {}", humanize_age(now_ms, ts)),
                 None => String::new(),
             };
+            let aliases = if relation.aliases.is_empty() {
+                String::new()
+            } else {
+                format!(", aka {}", relation.aliases.join(", "))
+            };
             out.push_str(&format!(
-                "\n- {} — {} (closeness {}{})",
-                relation.name, relation.kind, relation.closeness, seen
+                "\n- {} — {} (closeness {}{}){}",
+                relation.name, relation.kind, relation.closeness, seen, aliases
             ));
             for fact in self.relation_facts(&relation.id)?.into_iter().take(6) {
                 let inferred = if fact.source == "inferred" {
@@ -2130,7 +2211,7 @@ impl Store {
         self.lock().execute(
             "INSERT INTO artifacts (id, session, project_id, bot_id, name, path, kind, mime, size, checksum, source, created_ms, updated_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-             ON CONFLICT(path) DO UPDATE SET session = excluded.session, name = excluded.name,
+             ON CONFLICT(path, session) DO UPDATE SET name = excluded.name,
                kind = excluded.kind, mime = excluded.mime, size = excluded.size,
                checksum = excluded.checksum, source = excluded.source, updated_ms = excluded.updated_ms",
             params![
@@ -2276,14 +2357,6 @@ impl Store {
         Ok(rows)
     }
 
-    pub fn delete_file_changes_for_session(&self, session: &SessionId) -> Result<()> {
-        self.lock().execute(
-            "DELETE FROM file_changes WHERE session = ?1",
-            params![session.as_str()],
-        )?;
-        Ok(())
-    }
-
     // ---- usage ----------------------------------------------------------
 
     pub fn record_usage(&self, row: &UsageRow) -> Result<()> {
@@ -2391,14 +2464,6 @@ impl Store {
         Ok(totals)
     }
 
-    pub fn delete_usage_for_session(&self, session: &SessionId) -> Result<()> {
-        self.lock().execute(
-            "DELETE FROM usage WHERE session = ?1",
-            params![session.as_str()],
-        )?;
-        Ok(())
-    }
-
     // ---- bots ----------------------------------------------------------
 
     pub fn save_bot(&self, row: &BotRow) -> Result<()> {
@@ -2461,154 +2526,12 @@ impl Store {
             "UPDATE file_changes SET bot_id = NULL WHERE bot_id = ?1",
             params![id.as_str()],
         )?;
-        tx.execute(
-            "DELETE FROM hive_roster_members WHERE bot = ?1",
-            params![id.as_str()],
-        )?;
         let deleted = tx.execute("DELETE FROM bots WHERE id = ?1", params![id.as_str()])?;
         if deleted == 0 {
             return Err(StoreError::NotFound(format!("bot {}", id.as_str())));
         }
         tx.commit()?;
         Ok(())
-    }
-
-    // ---- teams ----------------------------------------------------------
-
-    pub fn create_hive_roster(&self, name: &str, now_ms: u64) -> Result<HiveRosterRow> {
-        let row = HiveRosterRow {
-            id: HiveRosterId::generate(),
-            name: name.to_owned(),
-            session_id: None,
-            created_ms: now_ms,
-            updated_ms: now_ms,
-        };
-        self.lock().execute(
-            "INSERT INTO hive_rosters (id, name, session_id, created_ms, updated_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                row.id.as_str(),
-                row.name,
-                row.session_id.as_ref().map(|s| s.as_str().to_owned()),
-                row.created_ms as i64,
-                now_ms as i64
-            ],
-        )?;
-        Ok(row)
-    }
-
-    pub fn list_hive_rosters(&self) -> Result<Vec<HiveRosterRow>> {
-        let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT id, name, session_id, created_ms, updated_ms FROM hive_rosters ORDER BY created_ms ASC",
-        )?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(HiveRosterRow {
-                    id: HiveRosterId::new(row.get::<_, String>(0)?),
-                    name: row.get(1)?,
-                    session_id: row.get::<_, Option<String>>(2)?.map(SessionId::new),
-                    created_ms: row.get::<_, i64>(3)? as u64,
-                    updated_ms: row.get::<_, i64>(4)? as u64,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
-
-    pub fn rename_hive_roster(&self, id: &HiveRosterId, name: &str, now_ms: u64) -> Result<()> {
-        let changed = self.lock().execute(
-            "UPDATE hive_rosters SET name = ?2, updated_ms = ?3 WHERE id = ?1",
-            params![id.as_str(), name, now_ms as i64],
-        )?;
-        if changed == 0 {
-            return Err(StoreError::NotFound(format!("roster {}", id.as_str())));
-        }
-        Ok(())
-    }
-
-    pub fn set_hive_roster_session(
-        &self,
-        id: &HiveRosterId,
-        session: Option<&SessionId>,
-        now_ms: u64,
-    ) -> Result<()> {
-        let changed = self.lock().execute(
-            "UPDATE hive_rosters SET session_id = ?2, updated_ms = ?3 WHERE id = ?1",
-            params![
-                id.as_str(),
-                session.map(|s| s.as_str().to_owned()),
-                now_ms as i64
-            ],
-        )?;
-        if changed == 0 {
-            return Err(StoreError::NotFound(format!("roster {}", id.as_str())));
-        }
-        Ok(())
-    }
-
-    pub fn delete_hive_roster(&self, id: &HiveRosterId) -> Result<()> {
-        let mut conn = self.lock();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "DELETE FROM hive_roster_members WHERE roster = ?1",
-            params![id.as_str()],
-        )?;
-        let deleted = tx.execute(
-            "DELETE FROM hive_rosters WHERE id = ?1",
-            params![id.as_str()],
-        )?;
-        if deleted == 0 {
-            return Err(StoreError::NotFound(format!("roster {}", id.as_str())));
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn add_hive_roster_member(&self, roster: &HiveRosterId, bot: &BotId) -> Result<()> {
-        self.lock().execute(
-            "INSERT OR IGNORE INTO hive_roster_members (roster, bot) VALUES (?1, ?2)",
-            params![roster.as_str(), bot.as_str()],
-        )?;
-        Ok(())
-    }
-
-    pub fn remove_hive_roster_member(&self, roster: &HiveRosterId, bot: &BotId) -> Result<()> {
-        self.lock().execute(
-            "DELETE FROM hive_roster_members WHERE roster = ?1 AND bot = ?2",
-            params![roster.as_str(), bot.as_str()],
-        )?;
-        Ok(())
-    }
-
-    pub fn list_hive_roster_members(&self, roster: &HiveRosterId) -> Result<Vec<BotId>> {
-        let conn = self.lock();
-        let mut stmt =
-            conn.prepare("SELECT bot FROM hive_roster_members WHERE roster = ?1 ORDER BY bot ASC")?;
-        let rows = stmt
-            .query_map(params![roster.as_str()], |row| {
-                Ok(BotId::new(row.get::<_, String>(0)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
-
-    /// Drop an agent from every team that references it, so membership never outlives a profile.
-    pub fn remove_bot_from_hive_rosters(&self, bot: &BotId) -> Result<Vec<HiveRosterId>> {
-        let conn = self.lock();
-        let mut stmt = conn.prepare("SELECT roster FROM hive_roster_members WHERE bot = ?1")?;
-        let teams: Vec<HiveRosterId> = stmt
-            .query_map(params![bot.as_str()], |row| {
-                Ok(HiveRosterId::new(row.get::<_, String>(0)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if !teams.is_empty() {
-            conn.execute(
-                "DELETE FROM hive_roster_members WHERE bot = ?1",
-                params![bot.as_str()],
-            )?;
-        }
-        Ok(teams)
     }
 
     // ---- users ----------------------------------------------------------
@@ -2700,10 +2623,6 @@ impl Store {
                 tx.execute("DELETE FROM journal WHERE session = ?1", params![sid])?;
                 tx.execute(
                     "DELETE FROM session_compaction WHERE session = ?1",
-                    params![sid],
-                )?;
-                tx.execute(
-                    "UPDATE hive_rosters SET session_id = NULL WHERE session_id = ?1",
                     params![sid],
                 )?;
                 tx.execute(
@@ -2820,10 +2739,6 @@ impl Store {
             tx.execute("DELETE FROM journal WHERE session = ?1", params![sid])?;
             tx.execute(
                 "DELETE FROM session_compaction WHERE session = ?1",
-                params![sid],
-            )?;
-            tx.execute(
-                "UPDATE hive_rosters SET session_id = NULL WHERE session_id = ?1",
                 params![sid],
             )?;
             tx.execute(
@@ -2972,10 +2887,6 @@ impl Store {
                 params![sid],
             )?;
             tx.execute(
-                "UPDATE hive_rosters SET session_id = NULL WHERE session_id = ?1",
-                params![sid],
-            )?;
-            tx.execute(
                 "UPDATE hive_sessions SET session_id = NULL WHERE session_id = ?1",
                 params![sid],
             )?;
@@ -3082,31 +2993,6 @@ impl Store {
         Ok(rows)
     }
 
-    pub fn list_entities_by_owner(&self, owner: Option<&UserId>) -> Result<Vec<EntityRow>> {
-        let conn = self.lock();
-        let (sql, param): (&str, Option<String>) = match owner {
-            Some(u) => (
-                "SELECT id, owner_user, kind, name, slug, title, role, specialization, description, icon, model, profile_id, status, created_ms, updated_ms
-                 FROM entities WHERE owner_user = ?1 ORDER BY created_ms ASC",
-                Some(u.as_str().to_owned()),
-            ),
-            None => (
-                "SELECT id, owner_user, kind, name, slug, title, role, specialization, description, icon, model, profile_id, status, created_ms, updated_ms
-                 FROM entities WHERE owner_user IS NULL ORDER BY created_ms ASC",
-                None,
-            ),
-        };
-        let mut stmt = conn.prepare(sql)?;
-        let rows = if let Some(p) = param {
-            stmt.query_map(params![p], parse_entity_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        } else {
-            stmt.query_map([], parse_entity_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        Ok(rows)
-    }
-
     pub fn list_entities_by_kind(&self, kind: EntityKind) -> Result<Vec<EntityRow>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
@@ -3134,19 +3020,6 @@ impl Store {
         Ok(rows)
     }
 
-    /// The entities this profile owns alone. Machine-wide rows (`profile_id IS NULL`) are excluded.
-    pub fn list_entities_owned_by_profile(&self, profile: &ProfileId) -> Result<Vec<EntityRow>> {
-        let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT id, owner_user, kind, name, slug, title, role, specialization, description, icon, model, profile_id, status, created_ms, updated_ms
-             FROM entities WHERE profile_id = ?1 ORDER BY created_ms ASC",
-        )?;
-        let rows = stmt
-            .query_map(params![profile.as_str()], parse_entity_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
-
     pub fn get_entity(&self, id: &EntityId) -> Result<Option<EntityRow>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
@@ -3154,38 +3027,6 @@ impl Store {
              FROM entities WHERE id = ?1",
         )?;
         let mut rows = stmt.query(params![id.as_str()])?;
-        if let Some(row) = rows.next()? {
-            Ok(Some(parse_entity_row(row)?))
-        } else {
-            Ok(None)
-        }
-    }
-
-    pub fn get_entity_by_slug(
-        &self,
-        owner: Option<&UserId>,
-        kind: EntityKind,
-        slug: &str,
-    ) -> Result<Option<EntityRow>> {
-        let conn = self.lock();
-        let (sql, params_vec): (&str, Vec<String>) = match owner {
-            Some(u) => (
-                "SELECT id, owner_user, kind, name, slug, title, role, specialization, description, icon, model, profile_id, status, created_ms, updated_ms
-                 FROM entities WHERE owner_user = ?1 AND kind = ?2 AND slug = ?3",
-                vec![u.as_str().to_owned(), kind.as_str().to_owned(), slug.to_owned()],
-            ),
-            None => (
-                "SELECT id, owner_user, kind, name, slug, title, role, specialization, description, icon, model, profile_id, status, created_ms, updated_ms
-                 FROM entities WHERE owner_user IS NULL AND kind = ?1 AND slug = ?2",
-                vec![kind.as_str().to_owned(), slug.to_owned()],
-            ),
-        };
-        let mut stmt = conn.prepare(sql)?;
-        let mut rows = if params_vec.len() == 3 {
-            stmt.query(params![params_vec[0], params_vec[1], params_vec[2]])?
-        } else {
-            stmt.query(params![params_vec[0], params_vec[1]])?
-        };
         if let Some(row) = rows.next()? {
             Ok(Some(parse_entity_row(row)?))
         } else {
@@ -4062,35 +3903,6 @@ impl Store {
         Ok(rows)
     }
 
-    pub fn update_assignment(&self, row: &AssignmentRow) -> Result<()> {
-        let changed = self.lock().execute(
-            "UPDATE assignments SET ticket = ?2, parent_assignment = ?3, assignee_key = ?4, assignee_kind = ?5, entity_id = ?6, title = ?7, description = ?8, status = ?9, strategy = ?10, result = ?11, error = ?12, updated_ms = ?13, completed_ms = ?14 WHERE id = ?1",
-            params![
-                row.id.as_str(),
-                row.ticket.as_str(),
-                row.parent_assignment.as_ref().map(|a| a.as_str().to_owned()),
-                row.assignee_key,
-                row.assignee_kind,
-                row.entity_id.as_ref().map(|e| e.as_str().to_owned()),
-                row.title,
-                row.description,
-                row.status,
-                row.strategy,
-                row.result,
-                row.error,
-                row.updated_ms as i64,
-                row.completed_ms.map(|c| c as i64),
-            ],
-        )?;
-        if changed == 0 {
-            return Err(StoreError::NotFound(format!(
-                "assignment {}",
-                row.id.as_str()
-            )));
-        }
-        Ok(())
-    }
-
     pub fn set_assignment_status(
         &self,
         id: &AssignmentId,
@@ -4136,29 +3948,6 @@ impl Store {
         if changed == 0 {
             return Err(StoreError::NotFound(format!("assignment {}", id.as_str())));
         }
-        Ok(())
-    }
-
-    pub fn delete_assignment(&self, id: &AssignmentId) -> Result<()> {
-        let mut conn = self.lock();
-        let tx = conn.transaction()?;
-        // Children reparent to this assignment's parent (or NULL for a root); message refs detach.
-        tx.execute(
-            "UPDATE assignments SET parent_assignment = (SELECT parent_assignment FROM assignments WHERE id = ?1) WHERE parent_assignment = ?1",
-            params![id.as_str()],
-        )?;
-        tx.execute(
-            "UPDATE ticket_messages SET task_ref = NULL WHERE task_ref = ?1",
-            params![id.as_str()],
-        )?;
-        let deleted = tx.execute(
-            "DELETE FROM assignments WHERE id = ?1",
-            params![id.as_str()],
-        )?;
-        if deleted == 0 {
-            return Err(StoreError::NotFound(format!("assignment {}", id.as_str())));
-        }
-        tx.commit()?;
         Ok(())
     }
 
@@ -4347,12 +4136,6 @@ impl Store {
             )
             .optional()?;
         Ok(seq.map(|s| s as u64))
-    }
-
-    pub fn session_count(&self) -> Result<u64> {
-        let conn = self.lock();
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
-        Ok(count as u64)
     }
 
     // ---- workers ----------------------------------------------------------
@@ -5068,17 +4851,15 @@ fn migrate(conn: &Connection) -> Result<()> {
     if table_exists("agents")? && !table_exists("bots")? {
         conn.execute("ALTER TABLE agents RENAME TO bots", [])?;
     }
-    // Same rename for the roster tables (teams -> hive_rosters, team_members -> hive_roster_members).
-    if table_exists("teams")? && !table_exists("hive_rosters")? {
-        conn.execute("ALTER TABLE teams RENAME TO hive_rosters", [])?;
-    }
-    if table_exists("team_members")? && !table_exists("hive_roster_members")? {
-        conn.execute("ALTER TABLE team_members RENAME TO hive_roster_members", [])?;
-        conn.execute(
-            "ALTER TABLE hive_roster_members RENAME COLUMN team TO roster",
-            [],
-        )?;
-    }
+    // Hive rosters live in the JSON HiveRosterManager (`hive-roster.json`); the store tables were
+    // never populated in production, so they are dropped outright — including the pre-rename
+    // `teams`/`team_members` names an older database may still carry.
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS hive_roster_members;
+         DROP TABLE IF EXISTS hive_rosters;
+         DROP TABLE IF EXISTS team_members;
+         DROP TABLE IF EXISTS teams;",
+    )?;
     // agent_id -> bot_id columns (they store BotId values now).
     for table in ["sessions", "artifacts", "file_changes"] {
         let has_old: bool = conn
@@ -5097,20 +4878,6 @@ fn migrate(conn: &Connection) -> Result<()> {
                 [],
             )?;
         }
-    }
-    let member_agent_col: bool = conn
-        .query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('hive_roster_members') WHERE name = 'agent'",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .map(|n| n > 0)
-        .unwrap_or(false);
-    if member_agent_col {
-        conn.execute(
-            "ALTER TABLE hive_roster_members RENAME COLUMN agent TO bot",
-            [],
-        )?;
     }
     conn.execute_batch(
         r#"
@@ -5139,20 +4906,6 @@ fn migrate(conn: &Connection) -> Result<()> {
         -- profile that was submitted without one, and the panel then announced it as if the bot had
         -- picked it. The fallback is gone, and this clears the word it already left behind.
         UPDATE bots SET role = '' WHERE role = 'assistant';
-
-        CREATE TABLE IF NOT EXISTS hive_rosters (
-            id          TEXT PRIMARY KEY,
-            name        TEXT NOT NULL,
-            session_id  TEXT,
-            created_ms  INTEGER NOT NULL,
-            updated_ms  INTEGER NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS hive_roster_members (
-            roster TEXT NOT NULL,
-            bot    TEXT NOT NULL,
-            PRIMARY KEY (roster, bot)
-        );
 
         CREATE TABLE IF NOT EXISTS journal (
             session  TEXT NOT NULL,
@@ -5231,7 +4984,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         );
 
         CREATE UNIQUE INDEX IF NOT EXISTS entities_slug
-            ON entities(owner_user, kind, slug);
+            ON entities(COALESCE(owner_user, ''), kind, slug, COALESCE(profile_id, ''));
 
         -- Exactly one row. Whichever user, profile and main agent the interface last selected,
         -- so the next start does not begin as nobody.
@@ -5327,6 +5080,20 @@ fn migrate(conn: &Connection) -> Result<()> {
             updated_ms      INTEGER NOT NULL
         );
 
+        -- One designated presence conversation per identity scope (user+profile; the empty
+        -- string folds an absent dimension the same way the entity slug index does). The row
+        -- is the marker that keeps the session distinct from an ordinary chat session; the
+        -- session itself is created lazily by `Store::presence_session`.
+        CREATE TABLE IF NOT EXISTS presence_sessions (
+            user_id     TEXT NOT NULL DEFAULT '',
+            profile_id  TEXT NOT NULL DEFAULT '',
+            session_id  TEXT NOT NULL,
+            created_ms  INTEGER NOT NULL,
+            PRIMARY KEY (user_id, profile_id)
+        );
+        CREATE INDEX IF NOT EXISTS presence_sessions_session
+            ON presence_sessions(session_id);
+
         CREATE TABLE IF NOT EXISTS artifacts (
             id          TEXT PRIMARY KEY,
             session     TEXT NOT NULL,
@@ -5343,7 +5110,7 @@ fn migrate(conn: &Connection) -> Result<()> {
             updated_ms  INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS artifacts_session ON artifacts(session);
-        CREATE UNIQUE INDEX IF NOT EXISTS artifacts_path ON artifacts(path);
+        CREATE UNIQUE INDEX IF NOT EXISTS artifacts_path ON artifacts(path, session);
 
         CREATE TABLE IF NOT EXISTS file_changes (
             id               TEXT PRIMARY KEY,
@@ -5525,6 +5292,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         "TEXT NOT NULL DEFAULT ''",
     )?;
     ensure_profile_scoped_entity_index(conn)?;
+    ensure_artifact_scope_index(conn)?;
 
     // Title provenance. The default is `manual` because a row that predates this column already had
     // its name chosen by whoever created it, and an unrecognised title must never be overwritten by
@@ -5623,8 +5391,10 @@ fn mark_title_migration_done(conn: &Connection) -> Result<()> {
 }
 
 /// Widen the entity slug index to include the profile, so two accounts can each own an agent with the
-/// same slug. Machine-wide rows store NULL and SQLite treats NULLs as distinct, so the index folds
-/// NULL to the empty string and "one machine-wide definition per slug" stays a real constraint.
+/// same slug. Both `owner_user` and `profile_id` are nullable — NULL marks shared/machine-wide rows —
+/// and SQLite treats NULLs as distinct in a unique index, so each is folded to the empty string and
+/// "one machine-wide definition per slug" stays a real constraint. Databases that already let NULL
+/// duplicates in are deduplicated first (newest row wins) or the stricter index could not be built.
 /// Also indexes `profile_id` itself, because every profile-scoped listing filters on it.
 fn ensure_profile_scoped_entity_index(conn: &Connection) -> Result<()> {
     conn.execute_batch("CREATE INDEX IF NOT EXISTS entities_profile ON entities(profile_id);")?;
@@ -5637,14 +5407,46 @@ fn ensure_profile_scoped_entity_index(conn: &Connection) -> Result<()> {
         .optional()?;
     if current
         .as_deref()
-        .is_some_and(|sql| sql.contains("COALESCE"))
+        .is_some_and(|sql| sql.contains("COALESCE(owner_user"))
     {
         return Ok(());
     }
     conn.execute_batch(
-        "DROP INDEX IF EXISTS entities_slug;
+        "DELETE FROM entities WHERE id IN (
+            SELECT id FROM (
+                SELECT id, ROW_NUMBER() OVER (
+                    PARTITION BY COALESCE(owner_user, ''), kind, slug, COALESCE(profile_id, '')
+                    ORDER BY updated_ms DESC, created_ms DESC
+                ) AS rn FROM entities
+            ) WHERE rn > 1
+         );
+         DROP INDEX IF EXISTS entities_slug;
          CREATE UNIQUE INDEX entities_slug
-             ON entities(owner_user, kind, slug, COALESCE(profile_id, ''));",
+             ON entities(COALESCE(owner_user, ''), kind, slug, COALESCE(profile_id, ''));",
+    )?;
+    Ok(())
+}
+
+/// Artifact index entries are per-session — a fork carries its source's rows — so uniqueness is
+/// `(path, session)`, not `path` alone. Databases created under the old rule already satisfy the
+/// wider one; only the index definition has to move.
+fn ensure_artifact_scope_index(conn: &Connection) -> Result<()> {
+    let current: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'artifacts_path'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if current
+        .as_deref()
+        .is_some_and(|sql| sql.contains("session"))
+    {
+        return Ok(());
+    }
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS artifacts_path;
+         CREATE UNIQUE INDEX artifacts_path ON artifacts(path, session);",
     )?;
     Ok(())
 }
@@ -6062,13 +5864,13 @@ mod tests {
             .unwrap();
         {
             let conn = store.lock();
-            conn.execute("DROP TABLE hive_rosters", []).unwrap();
+            conn.execute("DROP TABLE hive_sessions", []).unwrap();
         }
         let err = store
             .delete_session(&row.id)
             .expect_err("a failed cascade must not be swallowed and committed");
         assert!(
-            err.to_string().contains("hive_rosters"),
+            err.to_string().contains("hive_sessions"),
             "names the table: {err}"
         );
         assert!(
@@ -6079,6 +5881,42 @@ mod tests {
                 .any(|s| s.id == row.id),
             "the transaction rolls back, so the session is not half-deleted"
         );
+    }
+
+    #[test]
+    fn legacy_roster_tables_are_dropped_when_an_old_database_is_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vikram.db");
+        {
+            // A database written before the roster tables were removed still carries them —
+            // under both their current and their pre-rename names.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE teams (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+                 CREATE TABLE team_members (team TEXT NOT NULL, agent TEXT NOT NULL);
+                 CREATE TABLE hive_rosters (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+                 CREATE TABLE hive_roster_members (roster TEXT NOT NULL, bot TEXT NOT NULL);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let conn = store.lock();
+        for table in [
+            "teams",
+            "team_members",
+            "hive_rosters",
+            "hive_roster_members",
+        ] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    params![table],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map(|n| n > 0)
+                .unwrap();
+            assert!(!exists, "{table} must be dropped");
+        }
     }
 
     #[test]
@@ -6254,84 +6092,6 @@ mod tests {
         assert_eq!(listed[0].soul, "review every diff before you build");
     }
 
-    #[test]
-    fn teams_round_trip_with_members_and_session_link() {
-        let store = Store::open_in_memory().unwrap();
-        let now = 100;
-        let team = store.create_hive_roster("Forge", now).unwrap();
-        assert_eq!(team.name, "Forge");
-        assert_eq!(team.session_id, None);
-
-        let agent = BotId::generate();
-        store.add_hive_roster_member(&team.id, &agent).unwrap();
-        store.add_hive_roster_member(&team.id, &agent).unwrap(); // idempotent
-        let session = store
-            .create_session("Forge", Path::new("/work"), None, now + 1)
-            .unwrap();
-        store
-            .set_hive_roster_session(&team.id, Some(&session.id), now + 2)
-            .unwrap();
-
-        let listed = store.list_hive_rosters().unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].name, "Forge");
-        assert_eq!(listed[0].session_id.as_ref(), Some(&session.id));
-        assert_eq!(
-            store.list_hive_roster_members(&team.id).unwrap(),
-            vec![agent.clone()]
-        );
-
-        store
-            .rename_hive_roster(&team.id, "Project Orion", now + 3)
-            .unwrap();
-        assert_eq!(store.list_hive_rosters().unwrap()[0].name, "Project Orion");
-
-        store.remove_hive_roster_member(&team.id, &agent).unwrap();
-        assert!(store.list_hive_roster_members(&team.id).unwrap().is_empty());
-    }
-
-    #[test]
-    fn deleting_a_team_cascades_to_membership() {
-        let store = Store::open_in_memory().unwrap();
-        let team = store.create_hive_roster("Nexus", 1).unwrap();
-        store
-            .add_hive_roster_member(&team.id, &BotId::generate())
-            .unwrap();
-        store.delete_hive_roster(&team.id).unwrap();
-        assert!(store.list_hive_rosters().unwrap().is_empty());
-        assert!(store.list_hive_roster_members(&team.id).unwrap().is_empty());
-    }
-
-    #[test]
-    fn removing_an_agent_drops_it_from_every_team() {
-        let store = Store::open_in_memory().unwrap();
-        let agent = BotId::generate();
-        let a = store.create_hive_roster("A", 1).unwrap();
-        let b = store.create_hive_roster("B", 2).unwrap();
-        store.add_hive_roster_member(&a.id, &agent).unwrap();
-        store.add_hive_roster_member(&b.id, &agent).unwrap();
-
-        let affected = store.remove_bot_from_hive_rosters(&agent).unwrap();
-        assert_eq!(affected.len(), 2);
-        assert!(store.list_hive_roster_members(&a.id).unwrap().is_empty());
-        assert!(store.list_hive_roster_members(&b.id).unwrap().is_empty());
-        // Second call is a no-op with no teams affected.
-        assert!(
-            store
-                .remove_bot_from_hive_rosters(&agent)
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn team_names_support_arbitrary_unicode() {
-        let store = Store::open_in_memory().unwrap();
-        let team = store.create_hive_roster("研究小组 🐝", 1).unwrap();
-        assert_eq!(store.list_hive_rosters().unwrap()[0].name, "研究小组 🐝");
-        assert_eq!(team.name, "研究小组 🐝");
-    }
-
     fn entity_row(slug: &str, profile: Option<ProfileId>) -> EntityRow {
         EntityRow {
             id: EntityId::generate(),
@@ -6372,7 +6132,7 @@ mod tests {
         store.save_entity(&beta).unwrap();
         assert_eq!(
             store
-                .list_entities_owned_by_profile(&ProfileId::new("prof-alpha"))
+                .list_entities_for_profile(&ProfileId::new("prof-alpha"))
                 .unwrap(),
             vec![alpha]
         );
@@ -6390,6 +6150,13 @@ mod tests {
     }
 
     #[test]
+    fn a_second_shared_entity_with_the_same_slug_is_refused() {
+        let store = Store::open_in_memory().unwrap();
+        store.save_entity(&entity_row("rudra", None)).unwrap();
+        assert!(store.save_entity(&entity_row("rudra", None)).is_err());
+    }
+
+    #[test]
     fn an_entity_created_for_a_profile_is_listed_only_there() {
         let store = Store::open_in_memory().unwrap();
         let alpha = ProfileId::new("prof-alpha");
@@ -6401,19 +6168,13 @@ mod tests {
 
         let alpha_rows = store.list_entities_for_profile(&alpha).unwrap();
         assert_eq!(alpha_rows.len(), 2, "its own row plus the machine-wide one");
-        assert_eq!(
-            store.list_entities_owned_by_profile(&alpha).unwrap(),
-            vec![scoped.clone()]
-        );
+        assert!(alpha_rows.contains(&scoped));
 
         let beta_rows = store.list_entities_for_profile(&beta).unwrap();
         assert_eq!(beta_rows, vec![shared.clone()]);
         assert!(
-            store
-                .list_entities_owned_by_profile(&beta)
-                .unwrap()
-                .is_empty(),
-            "a machine-wide row is not owned by any profile"
+            !beta_rows.contains(&scoped),
+            "a profile-owned row is not listed for another profile"
         );
 
         assert_eq!(
@@ -6450,22 +6211,13 @@ mod tests {
         };
         store.save_entity(&entity).unwrap();
         assert_eq!(
-            store.list_entities_by_owner(Some(&user.id)).unwrap().len(),
-            1
-        );
-        assert_eq!(
             store
                 .list_entities_by_kind(EntityKind::Agent)
                 .unwrap()
                 .len(),
             1
         );
-        assert!(
-            store
-                .get_entity_by_slug(Some(&user.id), EntityKind::Agent, "rudra")
-                .unwrap()
-                .is_some()
-        );
+        assert_eq!(store.get_entity(&entity.id).unwrap().unwrap().slug, "rudra");
 
         // active identity
         let ident = ActiveIdentity {
@@ -7281,6 +7033,81 @@ mod tests {
         assert_eq!(store.prunable_through_seq(&fork.id).unwrap(), Some(1));
     }
 
+    fn artifact_row(id: &str, session: &SessionId, path: &str) -> ArtifactRow {
+        ArtifactRow {
+            id: id.into(),
+            session: session.clone(),
+            project_id: None,
+            bot: None,
+            name: "result.md".into(),
+            path: PathBuf::from(path),
+            kind: "data".into(),
+            mime: Some("text/markdown".into()),
+            size: 12,
+            checksum: None,
+            source: Some("worker".into()),
+            created_ms: 1,
+            updated_ms: 1,
+        }
+    }
+
+    #[test]
+    fn a_fork_carries_the_source_artifact_index() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store
+            .create_session("with artifact", Path::new("/work"), None, 1)
+            .unwrap();
+        store
+            .register_artifact(&artifact_row("art-1", &session.id, "/work/result.md"))
+            .unwrap();
+
+        let fork = store.fork_session(&session.id, 2).unwrap().unwrap();
+        let fork_rows = store.list_artifacts(Some(&fork.id)).unwrap();
+        assert_eq!(fork_rows.len(), 1, "the fork sees the inherited artifact");
+        assert_eq!(fork_rows[0].session, fork.id);
+        assert_eq!(fork_rows[0].path, PathBuf::from("/work/result.md"));
+        assert_ne!(
+            fork_rows[0].id, "art-1",
+            "the copy gets its own id so both sessions keep a row"
+        );
+
+        let source_rows = store.list_artifacts(Some(&session.id)).unwrap();
+        assert_eq!(source_rows.len(), 1);
+        assert_eq!(source_rows[0].id, "art-1", "the source keeps its own entry");
+
+        // Registering the same path for the fork updates the fork's row, not the source's.
+        let mut again = artifact_row("art-2", &fork.id, "/work/result.md");
+        again.name = "renamed.md".into();
+        again.updated_ms = 9;
+        store.register_artifact(&again).unwrap();
+        let fork_rows = store.list_artifacts(Some(&fork.id)).unwrap();
+        assert_eq!(fork_rows.len(), 1, "same path + same session upserts");
+        assert_eq!(fork_rows[0].name, "renamed.md");
+        assert_eq!(fork_rows[0].updated_ms, 9);
+        let source_rows = store.list_artifacts(Some(&session.id)).unwrap();
+        assert_eq!(source_rows[0].name, "result.md");
+    }
+
+    #[test]
+    fn the_same_path_can_be_indexed_under_two_sessions() {
+        let store = Store::open_in_memory().unwrap();
+        let a = store
+            .create_session("a", Path::new("/work"), None, 1)
+            .unwrap();
+        let b = store
+            .create_session("b", Path::new("/work"), None, 1)
+            .unwrap();
+        store
+            .register_artifact(&artifact_row("art-a", &a.id, "/work/shared.md"))
+            .unwrap();
+        store
+            .register_artifact(&artifact_row("art-b", &b.id, "/work/shared.md"))
+            .unwrap();
+        assert_eq!(store.list_artifacts(Some(&a.id)).unwrap().len(), 1);
+        assert_eq!(store.list_artifacts(Some(&b.id)).unwrap().len(), 1);
+        assert_eq!(store.list_artifacts(None).unwrap().len(), 2);
+    }
+
     #[test]
     fn prune_journal_on_an_empty_store_is_a_noop() {
         let store = Store::open_in_memory().unwrap();
@@ -7993,7 +7820,11 @@ mod tests {
         assert_eq!(promoted[0].id.as_str(), "kanban-free");
         assert_eq!(promoted[0].status, KANBAN_READY);
         assert_eq!(
-            store.get_kanban_card(&KanbanCardId::new("kanban-blocked")).unwrap().unwrap().status,
+            store
+                .get_kanban_card(&KanbanCardId::new("kanban-blocked"))
+                .unwrap()
+                .unwrap()
+                .status,
             KANBAN_TODO,
             "a missing dependency keeps the card todo"
         );
@@ -8053,11 +7884,19 @@ mod tests {
             assert!(store.promote_ready_kanban_cards(100).unwrap().is_empty());
         }
         assert_eq!(
-            store.get_kanban_card(&KanbanCardId::new("kanban-a")).unwrap().unwrap().status,
+            store
+                .get_kanban_card(&KanbanCardId::new("kanban-a"))
+                .unwrap()
+                .unwrap()
+                .status,
             KANBAN_TODO
         );
         assert_eq!(
-            store.get_kanban_card(&KanbanCardId::new("kanban-b")).unwrap().unwrap().status,
+            store
+                .get_kanban_card(&KanbanCardId::new("kanban-b"))
+                .unwrap()
+                .unwrap()
+                .status,
             KANBAN_TODO
         );
     }
@@ -8119,13 +7958,22 @@ mod tests {
             .get_kanban_card(&KanbanCardId::new("kanban-old"))
             .unwrap()
             .unwrap();
-        assert_eq!(old.depends_on, "", "the migration defaults old rows to no deps");
+        assert_eq!(
+            old.depends_on, "",
+            "the migration defaults old rows to no deps"
+        );
         assert_eq!(old.status, KANBAN_READY);
         let mut card = kanban_card("kanban-new", "with deps", KANBAN_TODO);
         card.depends_on = "kanban-old".into();
         store.create_kanban_card(&card).unwrap();
         store
-            .update_kanban_card(&KanbanCardId::new("kanban-old"), Some(KANBAN_DONE), None, None, 10)
+            .update_kanban_card(
+                &KanbanCardId::new("kanban-old"),
+                Some(KANBAN_DONE),
+                None,
+                None,
+                10,
+            )
             .unwrap();
         let promoted = store.promote_ready_kanban_cards(20).unwrap();
         assert_eq!(promoted.len(), 1);

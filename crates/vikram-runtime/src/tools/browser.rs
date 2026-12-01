@@ -32,7 +32,7 @@ impl Tool for BrowserFetch {
         ))
     }
 
-    fn run(&self, args: &Value, _ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         let url = arg_str(args, "url")?;
         let max_length = args
             .get("max_length")
@@ -125,7 +125,7 @@ impl Tool for BrowserFetch {
 
         let out = format!("Title: {title}\nURL: {url}\n\n{content}");
         Ok(ToolOutput {
-            content: truncated(out),
+            content: carried(out, ctx),
             ok: true,
         })
     }
@@ -192,10 +192,10 @@ impl Tool for BrowserDom {
         ))
     }
 
-    fn run(&self, args: &Value, _ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         let url = arg_str(args, "url")?;
         let raw = args.get("raw").and_then(Value::as_bool).unwrap_or(false);
-        let dom = match crate::browser::navigate(&url, browser_timeout(args)) {
+        let dom = match crate::browser::capture::navigate(&url, browser_timeout(args)) {
             Ok(dom) => dom,
             Err(e) => {
                 return Ok(ToolOutput {
@@ -206,7 +206,7 @@ impl Tool for BrowserDom {
         };
         if raw {
             return Ok(ToolOutput {
-                content: truncated(dom),
+                content: carried(dom, ctx),
                 ok: true,
             });
         }
@@ -222,12 +222,12 @@ impl Tool for BrowserDom {
                        calling browser.dom again with raw=true]";
         if text.is_empty() {
             return Ok(ToolOutput {
-                content: truncated(format!("{opening}\n(no readable text)\n{closing}")),
+                content: carried(format!("{opening}\n(no readable text)\n{closing}"), ctx),
                 ok: true,
             });
         }
         Ok(ToolOutput {
-            content: truncated(format!("{opening}\n{text}\n{closing}")),
+            content: carried(format!("{opening}\n{text}\n{closing}"), ctx),
             ok: true,
         })
     }
@@ -264,9 +264,9 @@ impl Tool for BrowserLinks {
         ))
     }
 
-    fn run(&self, args: &Value, _ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         let url = arg_str(args, "url")?;
-        let dom = match crate::browser::navigate(&url, browser_timeout(args)) {
+        let dom = match crate::browser::capture::navigate(&url, browser_timeout(args)) {
             Ok(dom) => dom,
             Err(e) => {
                 return Ok(ToolOutput {
@@ -291,40 +291,57 @@ impl Tool for BrowserLinks {
             }
         }
         Ok(ToolOutput {
-            content: truncated(body),
+            content: carried(body, ctx),
             ok: true,
         })
     }
 }
 
-/// A PNG of a page, written inside the workspace.
+/// A PNG (or JPEG) of a page, written inside the workspace.
+///
+/// Two ways in, because they answer different questions. A `url` renders a page that is not open
+/// yet, in a browser that exits afterwards. A `session` captures the page that *is* open, after
+/// whatever a click or a keystroke did to it — and only that path can capture beyond the viewport.
 pub struct BrowserScreenshot;
 
 impl Tool for BrowserScreenshot {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "browser.screenshot".into(),
-            description: "Render a URL to a PNG with headless Chromium, inside the workspace."
+            description: "Write a PNG or JPEG of a page inside the workspace. Pass `url` to render \
+                          a fresh page, or `session` to capture the page an open browser session is \
+                          on — including what interaction changed, and with `full_page` for more \
+                          than the viewport."
                 .into(),
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "url": {"type": "string"},
-                    "path": {"type": "string"},
-                    "width": {"type": "integer"},
-                    "height": {"type": "integer"},
+                    "url": {"type": "string", "description": "a page to render in a browser that is not open; not with `session`"},
+                    "session": {"type": "string", "description": "an open browser session to capture; not with `url`"},
+                    "path": {"type": "string", "description": "where to write the image, inside the workspace"},
+                    "width": {"type": "integer", "description": "viewport width for a `url` render"},
+                    "height": {"type": "integer", "description": "viewport height for a `url` render"},
+                    "full_page": {"type": "boolean", "description": "capture the whole scrollable page; needs `session`"},
+                    "format": {"type": "string", "enum": ["png", "jpeg"]},
                     "timeout_ms": {"type": "integer"}
                 },
-                "required": ["url", "path"]
+                "required": ["path"]
             }),
         }
     }
 
     fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
-        let _url = arg_str(args, "url")?;
         let path = arg_str(args, "path")?;
+        // A fresh render fetches; a session capture only reads a page this process already opened.
+        let action = match args.get("url").and_then(Value::as_str) {
+            Some(url) if !url.trim().is_empty() => ActionKind::Network,
+            _ => {
+                arg_str(args, "session")?;
+                ActionKind::Read
+            }
+        };
         Ok(PermissionRequest::new(
-            ActionKind::Network,
+            action,
             "browser.screenshot",
             path,
             SideEffect::LocalMutation,
@@ -333,28 +350,117 @@ impl Tool for BrowserScreenshot {
     }
 
     fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
-        let url = arg_str(args, "url")?;
         let raw_path = arg_str(args, "path")?;
         // The workspace check happens before the browser is even looked for: a refusal must not
         // depend on what is installed.
         let (path, display) = canonical_resource(&ctx.workspace_root, &raw_path)?;
-        let width = args.get("width").and_then(Value::as_u64).unwrap_or(1280);
-        let height = args.get("height").and_then(Value::as_u64).unwrap_or(800);
-        let width = width.clamp(1, u64::from(crate::browser::MAX_DIMENSION)) as u32;
-        let height = height.clamp(1, u64::from(crate::browser::MAX_DIMENSION)) as u32;
-        match crate::browser::screenshot(&url, &path, width, height) {
-            Ok(written) => Ok(ToolOutput {
-                // The `IMAGE:` line is the host's artifact marker: the turn loop reads it back
-                // off this result and attaches the file to the assistant reply it belongs to.
-                content: format!(
-                    "wrote {width}x{height} screenshot of {url} to {written}\nIMAGE:{written}"
-                ),
-                ok: true,
-            }),
-            Err(e) => Ok(ToolOutput {
-                content: format!("{e} (target was `{display}`)"),
+        let format = args
+            .get("format")
+            .and_then(Value::as_str)
+            .unwrap_or("png")
+            .to_ascii_lowercase();
+        if format != "png" && format != "jpeg" {
+            return Ok(ToolOutput {
+                content: format!("`{format}` is not a screenshot format; use png or jpeg"),
+                ok: false,
+            });
+        }
+        let full_page = args
+            .get("full_page")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let timeout_ms = browser_timeout(args);
+        let session = args
+            .get("session")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let url = args
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+
+        match (url, session) {
+            (Some(_), Some(_)) => Ok(ToolOutput {
+                content: "pass `url` for a fresh render or `session` for a page already open, not \
+                          both"
+                    .to_string(),
                 ok: false,
             }),
+            (Some(url), None) => {
+                // A one-shot run is a browser that loads one page and exits: it has no scrollable
+                // page to extend and no JPEG writer, and pretending otherwise would write a PNG
+                // under a .jpg name.
+                if full_page {
+                    return Ok(ToolOutput {
+                        content: "`full_page` needs a live `session`; a one-shot render can only \
+                                  capture the viewport"
+                            .to_string(),
+                        ok: false,
+                    });
+                }
+                if format != "png" {
+                    return Ok(ToolOutput {
+                        content:
+                            "a one-shot render writes PNG only; pass `session` for format=jpeg"
+                                .to_string(),
+                        ok: false,
+                    });
+                }
+                let width = args.get("width").and_then(Value::as_u64).unwrap_or(1280);
+                let height = args.get("height").and_then(Value::as_u64).unwrap_or(800);
+                let width = width.clamp(1, u64::from(crate::browser::MAX_DIMENSION)) as u32;
+                let height = height.clamp(1, u64::from(crate::browser::MAX_DIMENSION)) as u32;
+                let bin = match crate::browser::available() {
+                    Some(bin) => bin,
+                    None => {
+                        return Ok(ToolOutput {
+                            content: crate::browser::MISSING_BROWSER.to_string(),
+                            ok: false,
+                        });
+                    }
+                };
+                match crate::browser::screenshot_with(&bin, url, &path, width, height, timeout_ms) {
+                    Ok(written) => Ok(ToolOutput {
+                        // The `IMAGE:` line is the host's artifact marker: the turn loop reads it
+                        // back off this result and attaches the file to the assistant reply it
+                        // belongs to.
+                        content: format!(
+                            "wrote {width}x{height} screenshot of {url} to {written}\nIMAGE:{written}"
+                        ),
+                        ok: true,
+                    }),
+                    Err(e) => Ok(ToolOutput {
+                        content: format!("{e} (target was `{display}`)"),
+                        ok: false,
+                    }),
+                }
+            }
+            (None, Some(session)) => match crate::browser::screenshot_session_for(
+                &browser_owner(ctx),
+                session,
+                &path,
+                &format,
+                full_page,
+                timeout_ms,
+            ) {
+                Ok(written) => Ok(ToolOutput {
+                    content: format!(
+                        "wrote {format} screenshot of {session}'s page to {written}\nIMAGE:{written}"
+                    ),
+                    ok: true,
+                }),
+                Err(e) => Ok(ToolOutput {
+                    content: format!("{e} (target was `{display}`)"),
+                    ok: false,
+                }),
+            },
+            (None, None) => Err(VikramError::ToolInput(
+                "missing required argument: pass `url` for a fresh render or `session` for a page \
+                 already open"
+                    .to_string(),
+            )),
         }
     }
 }
@@ -418,6 +524,58 @@ impl Tool for BrowserOpen {
     }
 }
 
+/// Send an existing session to another page.
+pub struct BrowserNavigate;
+
+impl Tool for BrowserNavigate {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "browser.navigate".into(),
+            description:
+                "Navigate an open browser session to a new URL, keeping the session's cookies, \
+                          history and page. Only http://, https:// and about:blank are allowed. \
+                          The result names the URL the browser actually landed on, so a redirect \
+                          stays visible."
+                    .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "session": {"type": "string"},
+                    "url": {"type": "string"}
+                },
+                "required": ["session", "url"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let session = arg_str(args, "session")?;
+        let url = arg_str(args, "url")?;
+        Ok(PermissionRequest::new(
+            ActionKind::Network,
+            "browser.navigate",
+            resource_summary(&format!("{session}: {url}")),
+            SideEffect::None,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let session = arg_str(args, "session")?;
+        let url = arg_str(args, "url")?;
+        match crate::browser::navigate_session_for(&browser_owner(ctx), &session, &url) {
+            Ok(report) => Ok(ToolOutput {
+                content: carried(report, ctx),
+                ok: true,
+            }),
+            Err(e) => Ok(ToolOutput {
+                content: e,
+                ok: false,
+            }),
+        }
+    }
+}
+
 /// Evaluate JavaScript in a live session.
 pub struct BrowserEval;
 
@@ -457,7 +615,7 @@ impl Tool for BrowserEval {
         let js = arg_str(args, "js")?;
         match crate::browser::eval_for(&browser_owner(ctx), &session, &js) {
             Ok(value) => Ok(ToolOutput {
-                content: truncated(value),
+                content: carried(value, ctx),
                 ok: true,
             }),
             Err(e) => Ok(ToolOutput {
@@ -686,7 +844,7 @@ impl Tool for BrowserText {
                 ok: true,
             }),
             Ok(text) => Ok(ToolOutput {
-                content: truncated(text),
+                content: carried(text, ctx),
                 ok: true,
             }),
             Err(e) => Ok(ToolOutput {
@@ -795,9 +953,541 @@ impl Tool for BrowserSessions {
             body.push_str(&format!("- {line}\n"));
         }
         Ok(ToolOutput {
-            content: truncated(body),
+            content: carried(body, ctx),
             ok: true,
         })
+    }
+}
+
+/// Which pages a session's browser has open.
+pub struct BrowserTabs;
+
+impl Tool for BrowserTabs {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "browser.tabs".into(),
+            description:
+                "List the pages open in an open browser session's browser, marking the one \
+                          the session is driving. The target ids are what browser.tab.switch and \
+                          browser.tab.close take."
+                    .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "session": {"type": "string"}
+                },
+                "required": ["session"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let session = arg_str(args, "session")?;
+        Ok(PermissionRequest::new(
+            ActionKind::Read,
+            "browser.tabs",
+            session,
+            SideEffect::None,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let session = arg_str(args, "session")?;
+        match crate::browser::tabs_for(&browser_owner(ctx), &session) {
+            Ok(report) => Ok(ToolOutput {
+                content: carried(report, ctx),
+                ok: true,
+            }),
+            Err(e) => Ok(ToolOutput {
+                content: e,
+                ok: false,
+            }),
+        }
+    }
+}
+
+/// Open another page in the same browser.
+pub struct BrowserTabOpen;
+
+impl Tool for BrowserTabOpen {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "browser.tab.open".into(),
+            description: "Open a new page in an open session's browser and make it the page later \
+                          browser.* calls drive. The session keeps its cookies and its other tabs."
+                .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "session": {"type": "string"},
+                    "url": {"type": "string"}
+                },
+                "required": ["session", "url"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let session = arg_str(args, "session")?;
+        let url = arg_str(args, "url")?;
+        Ok(PermissionRequest::new(
+            ActionKind::Network,
+            "browser.tab.open",
+            resource_summary(&format!("{session}: {url}")),
+            SideEffect::None,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let session = arg_str(args, "session")?;
+        let url = arg_str(args, "url")?;
+        match crate::browser::tab_open_for(&browser_owner(ctx), &session, &url) {
+            Ok(report) => Ok(ToolOutput {
+                content: carried(report, ctx),
+                ok: true,
+            }),
+            Err(e) => Ok(ToolOutput {
+                content: e,
+                ok: false,
+            }),
+        }
+    }
+}
+
+/// Close one page of a browser.
+pub struct BrowserTabClose;
+
+impl Tool for BrowserTabClose {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "browser.tab.close".into(),
+            description: "Close one page of an open session's browser, by target id or the active \
+                          page when none is named. The last remaining page is refused: a browser \
+                          with no page has nothing left to drive."
+                .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "session": {"type": "string"},
+                    "target": {"type": "string"}
+                },
+                "required": ["session"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let session = arg_str(args, "session")?;
+        let target = args.get("target").and_then(Value::as_str).unwrap_or("");
+        Ok(PermissionRequest::new(
+            ActionKind::Execute,
+            "browser.tab.close",
+            resource_summary(&format!(
+                "{session}: {}",
+                if target.trim().is_empty() {
+                    "close the active page"
+                } else {
+                    target
+                }
+            )),
+            SideEffect::None,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let session = arg_str(args, "session")?;
+        let target = args
+            .get("target")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        match crate::browser::tab_close_for(&browser_owner(ctx), &session, target) {
+            Ok(report) => Ok(ToolOutput {
+                content: report,
+                ok: true,
+            }),
+            Err(e) => Ok(ToolOutput {
+                content: e,
+                ok: false,
+            }),
+        }
+    }
+}
+
+/// Make another open page the session's active one.
+pub struct BrowserTabSwitch;
+
+impl Tool for BrowserTabSwitch {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "browser.tab.switch".into(),
+            description: "Make an already-open page the one an open session drives, so a later \
+                          click, type or text call lands on it. The target ids come from \
+                          browser.tabs."
+                .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "session": {"type": "string"},
+                    "target": {"type": "string"}
+                },
+                "required": ["session", "target"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let session = arg_str(args, "session")?;
+        let target = arg_str(args, "target")?;
+        Ok(PermissionRequest::new(
+            ActionKind::Execute,
+            "browser.tab.switch",
+            resource_summary(&format!("{session}: {target}")),
+            SideEffect::None,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let session = arg_str(args, "session")?;
+        let target = arg_str(args, "target")?;
+        match crate::browser::tab_switch_for(&browser_owner(ctx), &session, &target) {
+            Ok(report) => Ok(ToolOutput {
+                content: report,
+                ok: true,
+            }),
+            Err(e) => Ok(ToolOutput {
+                content: e,
+                ok: false,
+            }),
+        }
+    }
+}
+
+/// Find text in the page the session is on.
+pub struct BrowserFind;
+
+impl Tool for BrowserFind {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "browser.find".into(),
+            description: "Find a plain-text query in an open session's page, case-insensitively, \
+                          and return the number of hits with a short snippet around each. Reads the \
+                          page that is loaded now, after any interaction."
+                .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "session": {"type": "string"},
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer"}
+                },
+                "required": ["session", "query"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let session = arg_str(args, "session")?;
+        let query = arg_str(args, "query")?;
+        Ok(PermissionRequest::new(
+            ActionKind::Read,
+            "browser.find",
+            resource_summary(&format!("{session}: {query}")),
+            SideEffect::None,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let session = arg_str(args, "session")?;
+        let query = arg_str(args, "query")?;
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        match crate::browser::find_for(&browser_owner(ctx), &session, &query, limit) {
+            Ok(report) => Ok(ToolOutput {
+                content: carried(report, ctx),
+                ok: true,
+            }),
+            Err(e) => Ok(ToolOutput {
+                content: e,
+                ok: false,
+            }),
+        }
+    }
+}
+
+/// The accessibility tree of the page the session is on.
+pub struct BrowserA11y;
+
+impl Tool for BrowserA11y {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "browser.a11y".into(),
+            description:
+                "Return the accessibility tree of an open session's page as role, name and \
+                          value lines, indented by depth. Each line carries an index into this \
+                          answer and, when the browser supplies one, the backend node id that \
+                          addresses the same element in a later call."
+                    .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "session": {"type": "string"}
+                },
+                "required": ["session"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let session = arg_str(args, "session")?;
+        Ok(PermissionRequest::new(
+            ActionKind::Read,
+            "browser.a11y",
+            session,
+            SideEffect::None,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let session = arg_str(args, "session")?;
+        match crate::browser::a11y_for(&browser_owner(ctx), &session) {
+            Ok(report) => Ok(ToolOutput {
+                content: carried(report, ctx),
+                ok: true,
+            }),
+            Err(e) => Ok(ToolOutput {
+                content: e,
+                ok: false,
+            }),
+        }
+    }
+}
+
+/// Set a form control's value.
+pub struct BrowserSelect;
+
+impl Tool for BrowserSelect {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "browser.select".into(),
+            description:
+                "Choose an option of a <select> by `value` (or by its visible text), or set \
+                          a checkbox/radio with `checked` — toggling it when `checked` is left \
+                          out. Input and change events are dispatched, so a framework sees the \
+                          change."
+                    .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "session": {"type": "string"},
+                    "selector": {"type": "string"},
+                    "value": {"type": "string"},
+                    "checked": {"type": "boolean"}
+                },
+                "required": ["session", "selector"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let session = arg_str(args, "session")?;
+        let selector = arg_str(args, "selector")?;
+        let described = match args.get("value").and_then(Value::as_str) {
+            Some(value) => value.to_string(),
+            None => match args.get("checked").and_then(Value::as_bool) {
+                Some(checked) => checked.to_string(),
+                None => "nothing".to_string(),
+            },
+        };
+        Ok(PermissionRequest::new(
+            ActionKind::Execute,
+            "browser.select",
+            resource_summary(&format!("{session}: {selector} = {described}")),
+            SideEffect::LocalMutation,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let session = arg_str(args, "session")?;
+        let selector = arg_str(args, "selector")?;
+        let value = args.get("value").and_then(Value::as_str);
+        let checked = args.get("checked").and_then(Value::as_bool);
+        match crate::browser::select_for(&browser_owner(ctx), &session, &selector, value, checked) {
+            Ok(report) => Ok(ToolOutput {
+                content: report,
+                ok: true,
+            }),
+            Err(e) => Ok(ToolOutput {
+                content: e,
+                ok: false,
+            }),
+        }
+    }
+}
+
+/// Submit the form containing an element.
+pub struct BrowserSubmit;
+
+impl Tool for BrowserSubmit {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "browser.submit".into(),
+            description: "Submit the form containing the first element matching a CSS selector, \
+                          using requestSubmit() so validation and submit handlers still run. Works \
+                          when the selector names the form itself or any control inside it."
+                .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "session": {"type": "string"},
+                    "selector": {"type": "string"}
+                },
+                "required": ["session", "selector"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let session = arg_str(args, "session")?;
+        let selector = arg_str(args, "selector")?;
+        Ok(PermissionRequest::new(
+            ActionKind::Execute,
+            "browser.submit",
+            resource_summary(&format!("{session}: submit {selector}")),
+            SideEffect::LocalMutation,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let session = arg_str(args, "session")?;
+        let selector = arg_str(args, "selector")?;
+        match crate::browser::submit_for(&browser_owner(ctx), &session, &selector) {
+            Ok(report) => Ok(ToolOutput {
+                content: report,
+                ok: true,
+            }),
+            Err(e) => Ok(ToolOutput {
+                content: e,
+                ok: false,
+            }),
+        }
+    }
+}
+
+/// Put files into a file input.
+pub struct BrowserUpload;
+
+impl Tool for BrowserUpload {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "browser.upload".into(),
+            description: "Set the files on the <input type=file> matching a CSS selector in an open \
+                          session's page. Every path must be inside the workspace; at most 10 files \
+                          and 25 MB in total are accepted in one call."
+                .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "session": {"type": "string"},
+                    "selector": {"type": "string"},
+                    "files": {"type": "array", "items": {"type": "string"}}
+                },
+                "required": ["session", "selector", "files"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let session = arg_str(args, "session")?;
+        let selector = arg_str(args, "selector")?;
+        let count = arg_array(args, "files")?.len();
+        Ok(PermissionRequest::new(
+            ActionKind::Execute,
+            "browser.upload",
+            resource_summary(&format!("{session}: {selector} <- {count} file(s)")),
+            SideEffect::LocalMutation,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let session = arg_str(args, "session")?;
+        let selector = arg_str(args, "selector")?;
+        let requested = arg_array(args, "files")?;
+        if requested.is_empty() {
+            return Ok(ToolOutput {
+                content: "no files to upload: `files` is empty".to_string(),
+                ok: false,
+            });
+        }
+        if requested.len() > crate::browser::MAX_UPLOAD_FILES {
+            return Ok(ToolOutput {
+                content: format!(
+                    "{} files given; one upload may set at most {}",
+                    requested.len(),
+                    crate::browser::MAX_UPLOAD_FILES
+                ),
+                ok: false,
+            });
+        }
+        // The workspace check comes first, and it is the same resolver every file tool uses: a
+        // symlink out of the workspace is refused before the browser is consulted at all.
+        let mut paths = Vec::with_capacity(requested.len());
+        let mut total = 0u64;
+        for raw in &requested {
+            let Some(text) = raw.as_str() else {
+                return Err(VikramError::ToolInput(
+                    "argument `files` must be an array of strings".to_string(),
+                ));
+            };
+            let (path, display) = canonical_resource(&ctx.workspace_root, text)?;
+            let meta = match std::fs::metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) => {
+                    return Ok(ToolOutput {
+                        content: format!("cannot read `{display}`: {e}"),
+                        ok: false,
+                    });
+                }
+            };
+            if !meta.is_file() {
+                return Ok(ToolOutput {
+                    content: format!("`{display}` is not a file"),
+                    ok: false,
+                });
+            }
+            total = total.saturating_add(meta.len());
+            if total > crate::browser::MAX_UPLOAD_BYTES {
+                return Ok(ToolOutput {
+                    content: format!(
+                        "the files total more than {} bytes; one upload may set at most that much",
+                        crate::browser::MAX_UPLOAD_BYTES
+                    ),
+                    ok: false,
+                });
+            }
+            paths.push(path);
+        }
+        match crate::browser::upload_for(&browser_owner(ctx), &session, &selector, &paths) {
+            Ok(report) => Ok(ToolOutput {
+                content: report,
+                ok: true,
+            }),
+            Err(e) => Ok(ToolOutput {
+                content: e,
+                ok: false,
+            }),
+        }
     }
 }
 
@@ -857,10 +1547,11 @@ impl Tool for CodeReview {
         stat_args.push("--stat".to_string());
 
         let run_git = |gargs: &[String]| -> Result<std::process::Output, std::io::Error> {
-            std::process::Command::new("git")
-                .args(gargs)
-                .current_dir(&ctx.workspace_root)
-                .output()
+            // `git diff` can run repository-configured diff drivers; the sandbox contains them.
+            let mut cmd = std::process::Command::new("git");
+            cmd.args(gargs).current_dir(&ctx.workspace_root);
+            ctx.sandbox.wrap_command(&mut cmd, &ctx.workspace_root);
+            cmd.output()
         };
 
         let stat_out = match run_git(&stat_args) {
@@ -901,7 +1592,7 @@ impl Tool for CodeReview {
         };
 
         Ok(ToolOutput {
-            content: truncated(content),
+            content: carried(content, ctx),
             ok,
         })
     }

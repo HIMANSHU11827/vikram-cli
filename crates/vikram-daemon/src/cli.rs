@@ -11,17 +11,16 @@ use std::time::Duration;
 
 use tokio::sync::Notify;
 
-use crate::daemon::{Daemon, Lock, LockError, owner};
+use crate::daemon::{Daemon, Lock, LockError, Owner, owner};
 use crate::heartbeat::{Beat, BeatKind, Heartbeat, Policy};
 use crate::jobs::{JobManager, NewJob};
 use crate::notify;
 use crate::presence::{Liveness, Presence};
 use crate::runner::HiveRosterOrder;
 use crate::service;
-use crate::store::{Delivery, JobMode, Run, RunStatus, ScheduleStore};
+use crate::store::{JobMode, Run, RunStatus, ScheduleStore};
 use crate::time::{Zone, format_ms, humanize_ms, now_ms, parse_duration};
 use crate::triggers::{EmitOutcome, EventBus, QuietHours, URGENT_PRIORITY};
-use crate::worker::TaskClass;
 
 /// Where the daemon keeps its lock, its log and its service definition.
 pub fn home() -> PathBuf {
@@ -30,7 +29,7 @@ pub fn home() -> PathBuf {
 
 /// The one database every vikram process shares, so a job created in the TUI is the same job the
 /// daemon claims.
-pub fn database() -> PathBuf {
+fn database() -> PathBuf {
     vikram_runtime::config::database_path()
 }
 
@@ -49,6 +48,7 @@ fn open_at(path: &Path) -> Result<ScheduleStore, String> {
 }
 
 /// A store for tests and for callers that already hold one of their own.
+#[cfg(test)]
 pub fn open(path: &Path) -> Result<ScheduleStore, String> {
     open_at(path)
 }
@@ -337,6 +337,16 @@ pub fn heartbeat_set_paused(paused: bool) -> Result<String, String> {
     } else {
         "heartbeat resumed".into()
     })
+}
+
+pub fn heartbeat_set_interval(ms: u64) -> Result<String, String> {
+    let store = store()?;
+    let beats = Heartbeat::new(&store, Policy::default());
+    beats
+        .set_interval_ms(ms as i64)
+        .map_err(|err| err.to_string())?;
+    audit(&home(), &format!("heartbeat interval_ms={ms}"));
+    Ok(format!("heartbeat interval: {}", humanize_ms(ms as i64)))
 }
 
 /// Run all three beats once, now, whatever the schedule said.
@@ -756,6 +766,61 @@ pub fn trigger_signal(
     }
 }
 
+/// Fire a webhook hook on behalf of an authenticated link caller (`POST /triggers/<name>`).
+///
+/// The name is validated again here even though the server checked it: this function is the
+/// boundary the event store trusts, and deny-first means the check lives at the point of write,
+/// not only at the edge. The body is stored verbatim as the event detail, and the same dedup
+/// window every other trigger obeys applies — a burst collapses into the first fire.
+pub fn webhook_fire(name: &str, detail: &str) -> Result<String, String> {
+    if !crate::triggers::hook_name_ok(name) {
+        return Err(format!(
+            "`{name}` is not a hook name: letters, digits and `-._~`, at most {} characters",
+            crate::triggers::HOOK_NAME_MAX
+        ));
+    }
+    let store = store()?;
+    let bus = EventBus::without_wake(store);
+    match bus.emit("webhook", name, detail, now_ms()) {
+        Ok(EmitOutcome::Recorded(row)) => {
+            audit(&home(), &format!("webhook {} seq {}", row.subject, row.seq));
+            Ok(format!(
+                "fired webhook:{} (seq {})\nthe daemon picks it up on its next tick",
+                row.subject, row.seq
+            ))
+        }
+        Ok(EmitOutcome::Deduped) => Ok(format!(
+            "webhook:{name} fired within the last minute already; nothing new was queued"
+        )),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+/// The hook names something is subscribed to — the distinct subjects of enabled jobs whose
+/// schedule is `on webhook[:<name>]`. `GET /triggers` answers with this list; a bare `on webhook`
+/// subscription matches every name, so the list is what is *named*, not what can fire.
+pub fn webhook_hooks() -> Result<Vec<String>, String> {
+    let store = store()?;
+    let jobs = JobManager::new(store);
+    let mut names = std::collections::BTreeSet::new();
+    for job in jobs.list().map_err(|err| err.to_string())? {
+        if !job.enabled {
+            continue;
+        }
+        let Some(trigger) = jobs.trigger_of(&job) else {
+            continue;
+        };
+        if trigger.kind != crate::triggers::TriggerKind::Webhook {
+            continue;
+        }
+        // A bare `on webhook` with no subject catches every hook; there is no name to list.
+        if let Some(name) = trigger.subject {
+            names.insert(name);
+        }
+    }
+    Ok(names.into_iter().collect())
+}
+
 // ---------------------------------------------------------------------------
 // quiet hours
 // ---------------------------------------------------------------------------
@@ -998,32 +1063,6 @@ fn stop_member_in(store: &ScheduleStore, needle: &str, agent: &str) -> Result<St
     Ok(format!("asked {agent} to stop in {}", run.id))
 }
 
-/// Mark a run cancelled once the daemon has honoured the request.
-pub fn finish_cancelled(store: &ScheduleStore, run_id: &str, output: &str) -> Result<(), String> {
-    store
-        .finish_run(
-            run_id,
-            RunStatus::Cancelled,
-            output,
-            "cancelled by operator",
-            Delivery::None,
-        )
-        .map_err(|err| err.to_string())?;
-    Ok(())
-}
-
-/// The task class a job is dispatched as — exposed so the CLI can explain a queue refusal.
-pub fn class_of(mode: JobMode) -> TaskClass {
-    match mode {
-        JobMode::Script | JobMode::Maintenance => TaskClass::Script,
-        JobMode::Agent | JobMode::Delegate => TaskClass::Agent,
-        JobMode::Workflow => TaskClass::Workflow,
-    }
-}
-
-/// `Owner` is re-exported so callers do not have to reach into the daemon module for a status line.
-pub use crate::daemon::Owner;
-
 /// Kept private to this module: the signal handling that turns Ctrl+C and `kill` into one notify.
 async fn wait_for_signal() {
     #[cfg(unix)]
@@ -1047,6 +1086,7 @@ async fn wait_for_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::Delivery;
     use tempfile::TempDir;
 
     fn fixture() -> (TempDir, ScheduleStore) {
@@ -1072,7 +1112,17 @@ mod tests {
         );
         let run = store.begin_run(&job, now_ms(), None).unwrap();
         store
-            .finish_run(&run.id, RunStatus::Ok, "fine", "", Delivery::None)
+            .settle_run(
+                &run.id,
+                RunStatus::Ok,
+                "fine",
+                "",
+                Delivery::None,
+                &job.id,
+                None,
+                None,
+                now_ms(),
+            )
             .unwrap();
         assert_eq!(resolve_run(&store, "nightly").unwrap().id, run.id);
         assert!(
@@ -1200,15 +1250,6 @@ mod tests {
     }
 
     #[test]
-    fn a_script_job_is_dispatched_as_a_script_not_as_an_agent() {
-        assert_eq!(class_of(JobMode::Script), TaskClass::Script);
-        assert_eq!(class_of(JobMode::Agent), TaskClass::Agent);
-        assert_eq!(class_of(JobMode::Delegate), TaskClass::Agent);
-        assert_eq!(class_of(JobMode::Workflow), TaskClass::Workflow);
-        assert_eq!(class_of(JobMode::Maintenance), TaskClass::Script);
-    }
-
-    #[test]
     fn a_maintenance_job_is_accepted_without_a_payload() {
         let job = Draft {
             mode: Some(JobMode::Maintenance),
@@ -1303,7 +1344,17 @@ mod tests {
             .begin_run(&job, job.next_run_ms.unwrap(), None)
             .unwrap();
         store
-            .finish_run(&run.id, RunStatus::Ok, "all good", "", Delivery::None)
+            .settle_run(
+                &run.id,
+                RunStatus::Ok,
+                "all good",
+                "",
+                Delivery::None,
+                &job.id,
+                None,
+                None,
+                now_ms(),
+            )
             .unwrap();
         let read = store.get_run(&run.id).unwrap().unwrap();
         assert_eq!(read.status, RunStatus::Ok);
@@ -1321,7 +1372,17 @@ mod tests {
             .begin_run(&job, job.next_run_ms.unwrap(), None)
             .unwrap();
         store
-            .finish_run(&run.id, RunStatus::Ok, "done", "", Delivery::None)
+            .settle_run(
+                &run.id,
+                RunStatus::Ok,
+                "done",
+                "",
+                Delivery::None,
+                &job.id,
+                None,
+                None,
+                now_ms(),
+            )
             .unwrap();
         // The CLI would read the shared store; here the same rule is checked directly.
         assert_ne!(
@@ -1390,9 +1451,84 @@ mod tests {
             .begin_run(&job, job.next_run_ms.unwrap(), None)
             .unwrap();
         store
-            .finish_run(&run.id, RunStatus::Ok, "done", "", Delivery::None)
+            .settle_run(
+                &run.id,
+                RunStatus::Ok,
+                "done",
+                "",
+                Delivery::None,
+                &job.id,
+                None,
+                None,
+                now_ms(),
+            )
             .unwrap();
         let err = stop_member_in(&store, "crunch", "mira").unwrap_err();
         assert!(err.contains("nothing running"), "{err}");
+    }
+
+    /// `webhook_fire` is the write boundary `POST /triggers/<name>` lands on: the hook name is
+    /// re-checked here, the body is stored verbatim, and the shared dedup window applies.
+    #[test]
+    fn a_webhook_fire_is_validated_at_the_write_boundary_and_deduplicated() {
+        let _guard = crate::HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = TempDir::new().unwrap();
+        unsafe { std::env::set_var("VIKRAM_HOME", dir.path()) };
+
+        // A name that is not a hook name is refused before anything is written.
+        let err = webhook_fire("bad name!", "{}").unwrap_err();
+        assert!(err.contains("not a hook name"), "{err}");
+        assert!(store().unwrap().events_after(0).unwrap().is_empty());
+
+        let fired = webhook_fire("deploy", r#"{"ref":"main"}"#).unwrap();
+        assert!(fired.contains("webhook:deploy"), "{fired}");
+
+        let events = store().unwrap().events_after(0).unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].kind, "webhook");
+        assert_eq!(events[0].subject, "deploy");
+        assert_eq!(events[0].detail, r#"{"ref":"main"}"#);
+
+        // The same hook inside the dedup window collapses into the first fire.
+        let again = webhook_fire("deploy", r#"{"ref":"main"}"#).unwrap();
+        assert!(again.contains("within the last minute"), "{again}");
+        assert_eq!(store().unwrap().events_after(0).unwrap().len(), 1);
+    }
+
+    /// `GET /triggers` answers with the hook names something subscribes to: enabled jobs whose
+    /// schedule is `on webhook:<name>`. A bare `on webhook` catches every name, so it lists none.
+    #[test]
+    fn webhook_hooks_lists_only_the_names_enabled_jobs_subscribe_to() {
+        let _guard = crate::HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = TempDir::new().unwrap();
+        unsafe { std::env::set_var("VIKRAM_HOME", dir.path()) };
+
+        assert!(webhook_hooks().unwrap().is_empty());
+
+        let manager = JobManager::new(store().unwrap());
+        manager
+            .create(
+                NewJob::new("on-deploy", "on webhook:deploy").payload("ship it"),
+                now_ms(),
+            )
+            .unwrap();
+        manager
+            .create(NewJob::new("any-hook", "on webhook"), now_ms())
+            .unwrap();
+        manager
+            .create(
+                NewJob::new("paused", "on webhook:staging").enabled(false),
+                now_ms(),
+            )
+            .unwrap();
+        manager
+            .create(NewJob::new("clock", "every 5m"), now_ms())
+            .unwrap();
+
+        assert_eq!(webhook_hooks().unwrap(), vec!["deploy".to_string()]);
     }
 }

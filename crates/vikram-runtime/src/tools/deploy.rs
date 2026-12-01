@@ -142,7 +142,7 @@ impl Tool for DeployRun {
                 "\ndeploy succeeded: all {total} steps ran; no rollback was needed"
             ));
             return Ok(ToolOutput {
-                content: truncated(report),
+                content: carried(report, ctx),
                 ok: true,
             });
         };
@@ -188,7 +188,7 @@ impl Tool for DeployRun {
         }
 
         Ok(ToolOutput {
-            content: truncated(report),
+            content: carried(report, ctx),
             ok: false,
         })
     }
@@ -281,7 +281,7 @@ fn run_step(command: &str, cwd: &Path, ctx: &ToolContext) -> StepOutcome {
             timed_out: true,
         },
         Err(error) => StepOutcome {
-            body: truncated(format!("the step could not run: {error}")),
+            body: carried(format!("the step could not run: {error}"), ctx),
             ok: false,
             exit_code: -1,
             timed_out: false,
@@ -319,7 +319,7 @@ fn step_body(output: &std::process::Output, timed_out: bool, ctx: &ToolContext) 
             ctx.sandbox.classify_denial(output.status.code(), &stderr),
         );
     }
-    truncated(body)
+    carried(body, ctx)
 }
 
 /// The host shell, matching `shell.run`: `cmd /C` on Windows, `$SHELL -c` elsewhere.

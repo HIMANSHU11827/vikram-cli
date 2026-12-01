@@ -69,14 +69,14 @@ is written: `{ name, version, content_hash, exported_ms, source }`. `import` ski
 | Item | Purpose |
 | - | - |
 | `SkillId::new(&str)` | validate-and-construct |
-| `Catalog::{len, is_empty, diagnostics_at, activation_policy}` | size, filtered diagnostics, policy lookup (`activation_policy` is `pub(crate)`) |
+| `Catalog::activation_policy` | policy lookup for the resolved candidate |
 | `DiagnosticLevel::label` | render a level; `Diagnostic::new` is `pub(crate)` |
 | `TrustPolicy::{load_in, save_in, permission_requests}` | scoped IO, plural conversion |
 | `BundleIndex::{load_in, resolve_in}` | explicit dir and catalog |
 | `History::{load_in, entries, snapshot, previous}` | explicit state dir, full list |
-| `Loader::{report, catalog_listing}` | budget report, catalogue rendering |
+| `Loader::catalog_listing` | catalogue rendering |
 | `Activation::{new, for_agent, in_scope, with_resources}`, `ActivationSet::{get, len, is_empty, clear}`, `SelectionInput::new`, `ActivationSource::label` | builders |
-| `Manager::{create_from, set_metadata, validate}` | mutation helpers |
+| `Manager::{create_from, validate}` | mutation helpers |
 | `lint`, `lint_parts`, `SkillLint`, `LintIssue` | budget lint; used by `Manager::validate` and `vikram-runtime::learning` |
 
 `frontmatter::parse_at`, `render_document` and `parse_document` are `pub(crate)`.

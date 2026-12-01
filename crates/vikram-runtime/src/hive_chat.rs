@@ -343,8 +343,16 @@ mod tests {
     #[test]
     fn claim_run_serializes_runs_per_hive() {
         let m = manager();
-        let (hive, _) = hive_with_member(&m);
-        let (other, _) = hive_with_member(&m);
+        let (hive, ent) = hive_with_member(&m);
+        // A second hive reuses the same member entity: machine-wide slugs are unique, so a
+        // second "rudra" row cannot exist.
+        let user = m.store().create_user("U2", 1).unwrap();
+        let other = m
+            .create(user.id, None, "Anvil", "build", "cooperative", 1)
+            .unwrap();
+        m.add_participant(&other.id, &ent.id, EntityKind::Agent, "member", 1)
+            .unwrap();
+        let other = other.id;
         let guard = m.claim_run(&hive).unwrap();
         assert!(m.claim_run(&hive).is_err());
         // A different hive is not blocked.

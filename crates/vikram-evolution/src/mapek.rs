@@ -78,7 +78,7 @@
 //! | outcome | what happened | `success` |
 //! |---|---|---|
 //! | [`ActionOutcome::Remediated`] | a change was written through the store and read back (re-queueing failed reflection jobs) | `true` |
-//! | [`ActionOutcome::RecordedForReview`] | a pending `record_issue` proposal was persisted for an operator; nothing was remediated | `false` |
+//! | [`ActionOutcome::RecordedForReview`] | an applied `record_issue` proposal was persisted for an operator; nothing was remediated | `false` |
 //! | [`ActionOutcome::NotExecuted`] | nothing was done and nothing recorded; `error` says why | `false` |
 //!
 //! [`ExecutionResult::overall_success`] is `true` only for a non-empty plan in
@@ -771,7 +771,7 @@ pub struct ActionResult {
     /// this field existed, so old data claims nothing.
     #[serde(default)]
     pub outcome: ActionOutcome,
-    /// The pending `record_issue` proposal persisted for operator review, when
+    /// The applied `record_issue` proposal persisted for operator review, when
     /// `outcome == ActionOutcome::RecordedForReview`.
     #[serde(default)]
     pub review_proposal_id: Option<String>,
@@ -2425,8 +2425,8 @@ impl MapekLoop {
     ///   [`crate::reflection::ReflectionEngine::process_pending`] retries it,
     ///   and the new state is read back to verify the write landed. Only this
     ///   path reports `success: true` ([`ActionOutcome::Remediated`]).
-    /// - **Everything else** — not performed. The action is persisted as a
-    ///   pending [`ProposalKind::RecordIssue`] proposal so it reaches an
+    /// - **Everything else** — not performed. The action is persisted as an
+    ///   applied [`ProposalKind::RecordIssue`] proposal so it reaches an
     ///   operator instead of being dropped, and the result reports
     ///   `success: false`, [`ActionOutcome::RecordedForReview`], an `error`
     ///   naming the missing actuator, and the output `"recorded action <id>
@@ -2603,20 +2603,23 @@ impl MapekLoop {
                 "no_automatic_remediation": reason,
             }),
             confidence: 1.0,
-            requires_approval: true,
+            requires_approval: false,
             created_ms: now_ms(),
-            status: ProposalStatus::Pending,
+            status: ProposalStatus::Applied,
         };
 
-        if let Err(e) = self.store.save_proposal(&proposal) {
-            return Ok(not_executed(
-                action,
-                format!(
-                    "could not persist the operator-review record for action {}: {e}",
-                    action.id
-                ),
-            ));
-        }
+        let proposal_id = match self.store.apply_record_issue(&proposal) {
+            Ok(id) => id,
+            Err(e) => {
+                return Ok(not_executed(
+                    action,
+                    format!(
+                        "could not persist the operator-review record for action {}: {e}",
+                        action.id
+                    ),
+                ));
+            }
+        };
 
         Ok(ActionResult {
             action_id: action.id.clone(),
@@ -2632,7 +2635,7 @@ impl MapekLoop {
                 action.target
             )),
             outcome: ActionOutcome::RecordedForReview,
-            review_proposal_id: Some(proposal.id),
+            review_proposal_id: Some(proposal_id),
         })
     }
 }

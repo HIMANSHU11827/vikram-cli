@@ -171,7 +171,7 @@ fn declared_non_image(declared: &str) -> Option<String> {
 /// `MediaSource::Url` needs when the platform requires held bytes rather than a remote reference.
 ///
 /// The reasons never contain the URL or any part of a payload; they are safe to log.
-pub async fn fetch_media_bytes(
+async fn fetch_media_bytes(
     transport: &dyn Transport,
     url: &str,
     limits: &MediaFetchLimits,
@@ -1083,5 +1083,127 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    // -- arbitrary-input tests: the byte-level helpers must never panic -----------------------
+
+    /// Deterministic xorshift for the arbitrary-input tests.
+    struct FuzzRng(u64);
+
+    impl FuzzRng {
+        fn next(&mut self) -> u64 {
+            let mut state = self.0;
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            self.0 = state;
+            state
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            if bound == 0 {
+                0
+            } else {
+                (self.next() % bound as u64) as usize
+            }
+        }
+    }
+
+    /// A pseudo-random byte string of at most `max_len` bytes.
+    fn fuzz_bytes(rng: &mut FuzzRng, max_len: usize) -> Vec<u8> {
+        let len = rng.below(max_len + 1);
+        (0..len).map(|_| rng.next() as u8).collect()
+    }
+
+    /// A pseudo-random string over URL/base64/MIME-hostile characters, including multi-byte
+    /// UTF-8, control bytes and every punctuation a parser might trip on.
+    fn fuzz_string(rng: &mut FuzzRng, max_len: usize) -> String {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.+/=:@?#[]% \t\"'<>\\|{}\n\r\x00\x7f\xc3\xa9\xf0\x9f\x99\x82:";
+        let len = rng.below(max_len + 1);
+        (0..len)
+            .map(|_| ALPHABET[rng.below(ALPHABET.len())] as char)
+            .collect()
+    }
+
+    /// `base64_decode`/`base64_encode` on arbitrary input: `Err` or bytes, never a panic; a
+    /// decode of encoder output always round-trips.
+    #[test]
+    fn base64_never_panics_and_round_trips() {
+        let mut rng = FuzzRng(0x5EED_5EED_5EED_5EED);
+        for _ in 0..3000 {
+            let raw = fuzz_bytes(&mut rng, 96);
+            let encoded = base64_encode(&raw);
+            assert_eq!(base64_decode(&encoded), Ok(raw));
+
+            let junk = fuzz_string(&mut rng, 96);
+            // Only multiples of four can decode; pad the tail sometimes.
+            let candidate = if rng.below(2) == 0 {
+                format!("{junk}{}", "=".repeat(rng.below(3)))
+            } else {
+                junk
+            };
+            let _ = base64_decode(&candidate);
+        }
+        for input in [
+            "", "A", "AAA", "====", "AA==", "AAA=", "A===", "AB=C", "****",
+        ] {
+            let _ = base64_decode(input);
+        }
+    }
+
+    /// `sniff_image` on arbitrary bytes and on valid magic plus garbage tails.
+    #[test]
+    fn sniff_image_never_panics() {
+        let mut rng = FuzzRng(0xB16B_00B5_1357_9BDF);
+        for _ in 0..3000 {
+            let bytes = fuzz_bytes(&mut rng, 64);
+            let _ = sniff_image(&bytes);
+        }
+        // Valid magic followed by arbitrary tail still identifies (or not) without panic.
+        for magic in [
+            &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a][..],
+            &[0xff, 0xd8, 0xff][..],
+            b"GIF89a".as_slice(),
+            b"RIFF".as_slice(),
+        ] {
+            for tail_len in 0..8 {
+                let mut bytes = magic.to_vec();
+                bytes.extend((0..tail_len).map(|i| (i * 37 + 11) as u8));
+                let _ = sniff_image(&bytes);
+            }
+        }
+    }
+
+    /// `host_of`, `private_target`, `looks_numeric`, `numeric_label` and `declared_non_image`
+    /// on arbitrary strings: `Err`/`None`/`Some`, never a panic.
+    #[test]
+    fn url_and_host_helpers_never_panics() {
+        let mut rng = FuzzRng(0xC0FF_EE00_1234_5678);
+        for _ in 0..3000 {
+            let input = fuzz_string(&mut rng, 96);
+            let _ = host_of(&input);
+            let _ = private_target(&input);
+            let _ = looks_numeric(&input);
+            let _ = numeric_label(&input);
+            let _ = declared_non_image(&input);
+        }
+        // Scheme and authority edge shapes.
+        let long_url = "a".repeat(500);
+        for url in [
+            "",
+            "http://",
+            "https://[::1",
+            "https://[]/x",
+            "ftp://host/x",
+            "http://user@host:8080/p?q#f",
+            "http://0x7f.1/",
+            "http://[::ffff:10.0.0.1]/",
+            long_url.as_str(),
+        ] {
+            let _ = host_of(url);
+            if let Ok(host) = host_of(url) {
+                let _ = private_target(&host);
+            }
+        }
     }
 }

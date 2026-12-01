@@ -98,6 +98,9 @@ pub struct Stream {
     turn: Option<String>,
     done_at: Option<u64>,
     plan: Option<PlanCard>,
+    /// The session the live plan belongs to. The bubble is one session's words; a plan from
+    /// another session is not its card, however recently it arrived.
+    plan_session: Option<String>,
 }
 
 impl Stream {
@@ -105,9 +108,21 @@ impl Stream {
         Self::default()
     }
 
-    /// The live plan, if any: at most one card, newest wins, cleared when the turn ends.
+    /// The live plan, if any: at most one card, newest wins, cleared when the turn ends. A plan
+    /// from a session other than the bubble's is not shown: the card belongs to the answer on
+    /// screen, not to whatever the runtime is doing somewhere else.
     pub fn plan(&self) -> Option<&PlanCard> {
-        self.plan.as_ref()
+        match (&self.plan, &self.plan_session) {
+            (Some(_), Some(plan_session))
+                if self
+                    .session
+                    .as_deref()
+                    .is_some_and(|session| session != plan_session) =>
+            {
+                None
+            }
+            (plan, _) => plan.as_ref(),
+        }
     }
 
     /// Fold one event in. `event.ts_ms` is the clock; the overlay reads `view` on its own clock,
@@ -132,12 +147,40 @@ impl Stream {
                 self.begin(session.as_str(), "");
                 self.commit(&committed_text(message));
             }
-            EventKind::PlanUpdated { plan, .. } => {
-                self.plan = PlanCard::from_plan(plan);
-            }
+            EventKind::PlanUpdated { session, plan } => match PlanCard::from_plan(plan) {
+                Some(card) => {
+                    self.plan_session = Some(session.as_str().to_string());
+                    self.plan = Some(card);
+                }
+                // An emptied plan retires only its own session's card.
+                None if self.plan_session.as_deref() == Some(session.as_str()) => {
+                    self.plan = None;
+                    self.plan_session = None;
+                }
+                None => {}
+            },
             // The turn is over: the card goes at once, the bubble holds its last words briefly.
-            EventKind::TurnFinished { .. } | EventKind::Shutdown => {
+            // Only the bubble's own session may close it — a turn finishing elsewhere is not this
+            // answer's end.
+            EventKind::TurnFinished { session, turn, .. } => {
+                if self.plan_session.as_deref() == Some(session.as_str()) {
+                    self.plan = None;
+                    self.plan_session = None;
+                }
+                // The bubble's own turn: same session, and the same turn when the bubble knows
+                // one — a commit can open a bubble without ever naming its turn.
+                let ours = self.session.as_deref() == Some(session.as_str())
+                    && self
+                        .turn
+                        .as_deref()
+                        .is_none_or(|own| own.is_empty() || own == turn.as_str());
+                if ours && self.done_at.is_none() && !self.text.is_empty() {
+                    self.done_at = Some(event.ts_ms);
+                }
+            }
+            EventKind::Shutdown => {
                 self.plan = None;
+                self.plan_session = None;
                 if self.done_at.is_none() && !self.text.is_empty() {
                     self.done_at = Some(event.ts_ms);
                 }
@@ -188,10 +231,13 @@ impl Stream {
         self.session = None;
         self.turn = None;
         self.done_at = None;
+        self.plan = None;
+        self.plan_session = None;
     }
 
     /// A different session or turn starts a new bubble; the same one keeps typing and stops
-    /// holding.
+    /// holding. The card is not touched here: a plan can arrive before its turn's first delta,
+    /// and [`Stream::plan`] already keeps another session's card off the bubble's panel.
     fn begin(&mut self, session: &str, turn: &str) {
         let same = self.session.as_deref() == Some(session)
             && (turn.is_empty() || self.turn.as_deref() == Some(turn));
@@ -601,6 +647,76 @@ mod tests {
             stream.view(ts + 201_000).unwrap().visible_chars,
             MAX_TEXT_CHARS
         );
+    }
+
+    #[test]
+    fn another_sessions_plan_is_not_this_bubbles_card() {
+        let mut stream = Stream::new();
+        stream.absorb(&delta("first"));
+        // A plan for a different session must not ride on this bubble's panel.
+        stream.absorb(&wire(RuntimeEvent::PlanUpdated {
+            session: SessionId::new("ses_2"),
+            plan: PlanView {
+                steps: vec![PlanStepView {
+                    title: "their work".into(),
+                    status: "in_progress".into(),
+                }],
+            },
+        }));
+        assert!(
+            stream.plan().is_none(),
+            "the card belongs to the answer on screen, not another session"
+        );
+
+        // When that session's own bubble opens, its card is there.
+        stream.absorb(&wire(RuntimeEvent::StreamDelta {
+            session: SessionId::new("ses_2"),
+            turn: TurnId::new("turn_9"),
+            text: "second".into(),
+        }));
+        assert_eq!(
+            stream.plan().expect("their plan").steps,
+            vec!["their work".to_string()]
+        );
+    }
+
+    #[test]
+    fn another_sessions_turn_end_does_not_close_this_bubble() {
+        let mut stream = Stream::new();
+        let start = 10_000;
+        stream.absorb(&timed(
+            RuntimeEvent::StreamDelta {
+                session: session(),
+                turn: turn(),
+                text: "still typing".into(),
+            },
+            start,
+        ));
+        stream.absorb(&timed(
+            RuntimeEvent::TurnFinished {
+                session: SessionId::new("ses_2"),
+                turn: TurnId::new("turn_9"),
+                state: vikram_runtime::types::TurnState::Idle,
+                outcome: vikram_runtime::types::TurnOutcome::Completed,
+            },
+            start + 100,
+        ));
+        assert!(
+            stream.view(start + 100 + HOLD_MS + 1).is_some(),
+            "a turn finishing elsewhere is not this answer's end"
+        );
+
+        // A stale finish for an older turn in the same session does not close it either.
+        stream.absorb(&timed(
+            RuntimeEvent::TurnFinished {
+                session: session(),
+                turn: TurnId::new("turn_0"),
+                state: vikram_runtime::types::TurnState::Idle,
+                outcome: vikram_runtime::types::TurnOutcome::Completed,
+            },
+            start + 200,
+        ));
+        assert!(stream.view(start + 200 + HOLD_MS + 1).is_some());
     }
 
     /// A wire event with a chosen `ts_ms`, for a deterministic clock.

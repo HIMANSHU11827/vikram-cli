@@ -11,7 +11,11 @@ permission decisions are runtime-enforced, never UI-enforced.
 - `SideEffect`: None, LocalMutation, ExternalChange, Destructive.
 - `PermissionRequest`: action, verb (e.g. `shell.run`), resource, side_effect, originating_trust.
 - `Decision`: Allow, Deny { reason }, RequireApproval { reason, amendment }.
-- `PermissionMode` (posture): Ask, AcceptEdits, Plan, Smart, Unattended, Yolo, AllowList.
+- `PermissionMode` (posture): `ask`, `accept edit`, `plan`, `auto`, `unattended`, `bypass`,
+  `allow list` — the canonical names `as_str()`/serde emit, identical to the display labels modulo
+  case. The Rust variants are Ask, AcceptEdits, Plan, Auto, Unattended, Bypass, AllowList, and
+  `PermissionMode::parse` still accepts every earlier spelling (`edit-ok`, `smart`, `yolo`,
+  `allow-list`, …).
 - `PermissionPolicy` trait: `evaluate` / `evaluate_at_depth` / `is_specially_allowed` /
   `workspace_root`.
 - `MandatoryFloor`: workspace_root, extra_write_roots, forbidden_from_untrusted,
@@ -50,7 +54,7 @@ permission decisions are runtime-enforced, never UI-enforced.
 11. `PermissionMode::resolve()` applies the posture to a `RequireApproval` — never to a `Deny`.
 
 The default posture is therefore permissive where the effect stays on this machine and local to the
-workspace: `cargo build`, `git status`, `fs.write` and `fs.edit` run without a prompt in `ask`.
+workspace: `cargo build`, `git status`, `fs.write` and `fs.edit` run without a prompt in `accept edit`.
 Anything whose effect leaves the workspace — `sudo`, `mkfs`, `dd of=/dev/…`, `shutdown`, a
 recursive delete or redirect outside the workspace, download-piped-to-shell, `git push` — stops for
 a prompt via the denylist. `security.ask_for_every_command` restores the older ask-before-any-command
@@ -58,14 +62,16 @@ posture; `security.allow_push` is the one escape hatch for `git push`.
 
 ## Postures
 
-- **Ask** (default): reads, in-workspace writes and ordinary commands run; gated actions prompt.
-- **AcceptEdits** (`edit-ok`): ask + workspace writes auto-approved.
-- **Plan**: read-only; mutations refused.
-- **Smart**: deterministic risk tiers (no model call); `Destructive` is never auto-approved.
-- **Unattended**: prompts become denials ("do not retry"). This is what `vikram chat` takes when
-  `--mode` is not given.
-- **Yolo**: prompts auto-approved; the floor and every `Deny` still apply.
-- **AllowList**: only operator-saved rules run quietly; built-in conveniences stop being automatic.
+- **Ask** (`ask`): reads, in-workspace writes and ordinary commands run; gated actions prompt.
+- **Accept edit** (`accept edit`, was `edit-ok`): ask + workspace writes auto-approved.
+- **Plan** (`plan`): read-only; mutations refused.
+- **Auto** (`auto`, was `smart`): deterministic risk tiers (no model call); `Destructive` is never
+  auto-approved.
+- **Unattended** (`unattended`): prompts become denials ("do not retry"). This is what
+  `vikram chat` takes when `--permission` is not given.
+- **Bypass** (`bypass`, was `yolo`): prompts auto-approved; the floor and every `Deny` still apply.
+- **Allow list** (`allow list`, was `allow-list`): only operator-saved rules run quietly;
+  built-in conveniences stop being automatic.
 
 ## Allow-list
 

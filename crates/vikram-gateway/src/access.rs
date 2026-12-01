@@ -1,28 +1,25 @@
 //! Access-policy / authorization (module 4 of the foundation).
 //!
-//! Port of `gateway/platforms/access_policy_mixin.py` and the decision core of
-//! `gateway/authz_mixin.py`. Two layers:
-//!
-//! 1. [`AccessPolicy`] — an adapter's own intake gate (WeCom / Weixin / QQBot / WhatsApp / ...):
-//!    DM pairing vs allowlist vs open vs disabled. Adapters with `enforces_own_access_policy`
-//!    decide at the edge; the central layer delegates to [`OwnPolicySnapshot`] only when no env
-//!    allowlist is configured.
-//! 2. [`authorize_source`] — the central, default-deny union run by the gateway runner. The
-//!    decision order and the deny-by-default stance mirror hermes exactly (see docs/
-//!    gateway-port-plan.md for the full verbatim decision list):
+//! Port of the decision core of hermes `gateway/authz_mixin.py`. There is exactly one layer:
+//! [`authorize_source`], the central, default-deny union run by the gateway runner. Hermes'
+//! second layer — a per-adapter own-policy mixin (`access_policy_mixin.py`, `*_DM_POLICY` /
+//! `*_GROUP_POLICY` env surface) — was deliberately not ported: no adapter in this tree exposes
+//! an intake policy of its own (the adapters that parse an allowlist, e.g. Buzz's
+//! `allowed_pubkeys`, enforce it at dispatch before an event reaches the runner), so a central
+//! snapshot type would be dead surface. The decision order and the deny-by-default stance
+//! mirror hermes exactly (see docs/gateway-port-plan.md for the full verbatim decision list):
 //!
 //!    0. local owner principals (LOCAL / Desktop / TUI) are always authorized
 //!    1. webhook / `trusted_inbound` → allowed (HMAC-verified upstream)
-//!    2. chat-scoped grant: upstream relay delegation, `*_GROUP_ALLOWED_CHATS` env, adapter
-//!       `group_allowed_chats` extra, or an admitted bot via `allow_bots` mode `mentions|all`
+//!    2. chat-scoped grant: `*_GROUP_ALLOWED_CHATS` env, or an admitted bot via `allow_bots`
+//!       mode `mentions|all`
 //!    3. missing user_id → denied
 //!    4. `allow_all` env truthy → allowed
 //!    5. adapter-verified `role_authorized` → allowed
 //!    6. operator-approved pairing code → allowed
 //!    7. assembled allowlists (platform ∪ group-user ∪ global; forum/group only lists) →
 //!       wildcard / principal-match verdict
-//!    8. otherwise (no lists configured): own-policy snapshot → adapter extra allowlist →
-//!       `GATEWAY_ALLOW_ALL_USERS`, else deny
+//!    8. otherwise: `GATEWAY_ALLOW_ALL_USERS`, else deny
 //!
 //! Wire notes kept faithful to hermes: truthy envs are `{true, 1, yes}`; `*` wildcard is the
 //! only wildcard marker; `_GROUP_CHAT_TYPES = {group, forum, channel}` while only
@@ -95,29 +92,6 @@ impl ChatKind {
     }
     pub fn is_forum_family(&self) -> bool {
         matches!(self, ChatKind::Group | ChatKind::Forum)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum OwnPolicy {
-    #[default]
-    Pairing,
-    Allowlist,
-    Open,
-    Disabled,
-}
-
-impl OwnPolicy {
-    pub fn parse(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "allowlist" => OwnPolicy::Allowlist,
-            "open" => OwnPolicy::Open,
-            "disabled" => OwnPolicy::Disabled,
-            _ => OwnPolicy::Pairing,
-        }
-    }
-    pub fn is_open_opt_in(raw: &str) -> bool {
-        is_truthy(raw)
     }
 }
 
@@ -240,51 +214,6 @@ fn normalize_nostr(id: &str) -> String {
     lower.to_string()
 }
 
-/// Snapshot of an adapter's live intake policy (the own-policy layer). Re-reads the live
-/// allowlist on every check so revocation works without a gateway restart.
-#[derive(Clone, Debug, Default)]
-pub struct OwnPolicySnapshot {
-    pub dm_policy: OwnPolicy,
-    pub group_policy: OwnPolicy,
-    pub dm_allow_from: HashSet<String>,
-    pub group_allow_from: HashSet<String>,
-    pub open_dm_opt_in: bool,
-}
-
-/// Config-driven intake gate used by adapters with `enforces_own_access_policy`.
-pub struct AccessPolicy {
-    pub snapshot: OwnPolicySnapshot,
-}
-
-impl AccessPolicy {
-    pub fn new(snapshot: OwnPolicySnapshot) -> Self {
-        Self { snapshot }
-    }
-    pub fn is_dm_allowed(&self, sender_id: &str) -> bool {
-        match self.snapshot.dm_policy {
-            OwnPolicy::Allowlist => allows(&self.snapshot.dm_allow_from, sender_id),
-            OwnPolicy::Open => self.snapshot.open_dm_opt_in,
-            _ => false,
-        }
-    }
-    pub fn is_dm_intake_allowed(&self, sender_id: &str) -> bool {
-        if sender_id.is_empty() {
-            return false;
-        }
-        match self.snapshot.dm_policy {
-            OwnPolicy::Pairing => true,
-            _ => self.is_dm_allowed(sender_id),
-        }
-    }
-    pub fn is_group_allowed(&self, chat_id: &str, _sender_id: &str) -> bool {
-        match self.snapshot.group_policy {
-            OwnPolicy::Allowlist => allows(&self.snapshot.group_allow_from, chat_id),
-            OwnPolicy::Open => true,
-            _ => false,
-        }
-    }
-}
-
 /// What the runner knows about the platform at decision time.
 #[derive(Clone, Debug, Default)]
 pub struct PlatformAuthSpec {
@@ -292,16 +221,7 @@ pub struct PlatformAuthSpec {
     pub allow_all_env: Option<String>,
     pub group_allowed_chats_env: Option<String>,
     pub allow_bots_env: Option<String>,
-    pub allowlist_suppresses_pairing: bool,
-    pub enforces_own_access_policy: bool,
-    pub authorization_is_upstream: bool,
     pub trusted_inbound: bool,
-    pub allow_all_env_extra: Option<String>,
-    /// config.extra allow_from / group_allow_from (Telegram-style adapters under multiplex).
-    pub adapter_extra_allow_from: Option<Vec<String>>,
-    pub adapter_extra_group_allow_from: Option<Vec<String>>,
-    /// What the platform's group-user env list is called, if not Telegram.
-    pub group_user_allowed_env: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -314,55 +234,12 @@ pub struct AuthzInput<'a> {
     pub allow_adapter_delegation: bool,
 }
 
-/// Resolution of the unauthorized-DM behavior ("pair" | "ignore" | "decline").
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnauthorizedDmBehavior {
-    Pair,
-    Ignore,
-    Decline,
-}
-
-pub struct UnauthorizedDmContext {
-    pub per_platform_override: Option<UnauthorizedDmBehavior>,
-    pub explicit_global_non_default: Option<UnauthorizedDmBehavior>,
-    pub dm_policy: Option<OwnPolicy>,
-    pub allowlist_configured: bool,
-    pub is_email: bool,
-}
-
-impl UnauthorizedDmContext {
-    /// hermes `_get_unauthorized_dm_behavior` decision order.
-    pub fn resolve(&self) -> UnauthorizedDmBehavior {
-        if let Some(o) = self.per_platform_override {
-            return o;
-        }
-        if self.is_email {
-            return UnauthorizedDmBehavior::Ignore;
-        }
-        if let Some(g) = self.explicit_global_non_default {
-            return g;
-        }
-        match self.dm_policy {
-            Some(OwnPolicy::Pairing) => return UnauthorizedDmBehavior::Pair,
-            Some(OwnPolicy::Allowlist) | Some(OwnPolicy::Disabled) => {
-                return UnauthorizedDmBehavior::Ignore;
-            }
-            _ => {}
-        }
-        if self.allowlist_configured {
-            return UnauthorizedDmBehavior::Ignore;
-        }
-        UnauthorizedDmBehavior::Pair
-    }
-}
-
 /// The central authorizer. `env` is the process-environment view; `pairing` consulted only
 /// after env allowlists fail (pairing ≠ access).
 pub fn authorize_source(
     input: &AuthzInput,
     env: &dyn EnvLookup,
     pairing: Option<&dyn PairingVerdict>,
-    own: Option<&OwnPolicySnapshot>,
 ) -> bool {
     let source = input.source;
     let platform_value = source.platform.as_str();
@@ -378,11 +255,6 @@ pub fn authorize_source(
     let is_forum = ChatKind::from_chat_type(&source.chat_type).is_forum_family();
 
     // 2. Chat-scoped grant.
-    if input.allow_adapter_delegation
-        && (source.delivered_via_upstream_relay || input.spec.authorization_is_upstream)
-    {
-        return true;
-    }
     if is_group
         && let Some(env_name) = &input.spec.group_allowed_chats_env
         && allows(
@@ -412,11 +284,7 @@ pub fn authorize_source(
     }
 
     // 4. allow-all env.
-    if let Some(env_name) = input
-        .spec
-        .allow_all_env
-        .as_deref()
-        .or(input.spec.allow_all_env_extra.as_deref())
+    if let Some(env_name) = input.spec.allow_all_env.as_deref()
         && let Some(raw) = env.get(env_name)
         && is_truthy(&raw)
     {
@@ -427,18 +295,13 @@ pub fn authorize_source(
         return true;
     }
 
-    // The assembled allowlists are resolved before pairing so `allowlist_suppresses_pairing`
-    // can tell a configured list from an absent one.
+    // The assembled allowlists are resolved before pairing.
     let platform_allowlist = input
         .spec
         .allowed_users_env
         .as_ref()
         .and_then(|k| env.get(k));
-    let group_user_allowlist = input
-        .spec
-        .group_user_allowed_env
-        .as_deref()
-        .or_else(|| group_user_env_for(platform_value))
+    let group_user_allowlist = group_user_env_for(platform_value)
         .filter(|_| is_forum)
         .and_then(|k| env.get(k));
     let group_chat_allowlist = input
@@ -449,19 +312,8 @@ pub fn authorize_source(
         .and_then(|k| env.get(k));
     let global_allowlist = env.get(GLOBAL_ALLOWED_ENV);
 
-    // 6. Operator-approved pairing code — unless the platform asked for an explicit allowlist to
-    // be the only door: a pairing approval must not widen a list the operator bothered to write.
-    let allowlist_configured = [
-        &platform_allowlist,
-        &group_user_allowlist,
-        &group_chat_allowlist,
-        &global_allowlist,
-    ]
-    .iter()
-    .any(|list| list.is_some());
-    let pairing_suppressed = input.spec.allowlist_suppresses_pairing && allowlist_configured;
-    if !pairing_suppressed
-        && let Some(store) = pairing
+    // 6. Operator-approved pairing code.
+    if let Some(store) = pairing
         && store.is_approved(platform_value, user_id)
     {
         // Record a new device of an already-paired human at the only point that
@@ -478,34 +330,7 @@ pub fn authorize_source(
         && group_chat_allowlist.is_none()
         && global_allowlist.is_none()
     {
-        // No env allowlists: delegate to own-policy snapshot, then adapter extras, then global.
-        if input.allow_adapter_delegation
-            && input.spec.enforces_own_access_policy
-            && let Some(snap) = own
-        {
-            if is_group {
-                // hermes rubber-stamps groups when policy == allowlist; open/pairing/disabled → fall through.
-                if snap.group_policy == OwnPolicy::Allowlist {
-                    return true;
-                }
-            } else {
-                return snap.is_dm_allowed_value(user_id);
-            }
-        }
-        if let Some(extra) = &input.spec.adapter_extra_allow_from {
-            let set: HashSet<String> = extra.iter().map(|s| s.trim().to_string()).collect();
-            if allows(&set, user_id) {
-                return true;
-            }
-        }
-        if let Some(extra) = &input.spec.adapter_extra_group_allow_from
-            && is_group
-        {
-            let set: HashSet<String> = extra.iter().map(|s| s.trim().to_string()).collect();
-            if allows(&set, source.chat_id.as_str()) {
-                return true;
-            }
-        }
+        // No env allowlists configured anywhere: the global allow-all is the last door.
         return env.get(GLOBAL_ALLOW_ALL_ENV).is_some_and(|v| is_truthy(&v));
     }
 
@@ -608,16 +433,6 @@ fn principal_matches(
         .is_empty()
 }
 
-impl OwnPolicySnapshot {
-    fn is_dm_allowed_value(&self, user_id: &str) -> bool {
-        match self.dm_policy {
-            OwnPolicy::Allowlist => allows(&self.dm_allow_from, user_id),
-            OwnPolicy::Open => self.open_dm_opt_in,
-            _ => false,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -637,14 +452,7 @@ mod tests {
             allow_all_env: Some("TELEGRAM_ALLOW_ALL_USERS".into()),
             group_allowed_chats_env: Some("TELEGRAM_GROUP_ALLOWED_CHATS".into()),
             allow_bots_env: Some("TELEGRAM_ALLOW_BOTS".into()),
-            allowlist_suppresses_pairing: true,
-            enforces_own_access_policy: false,
-            authorization_is_upstream: false,
             trusted_inbound: false,
-            allow_all_env_extra: None,
-            adapter_extra_allow_from: None,
-            adapter_extra_group_allow_from: None,
-            group_user_allowed_env: None,
         }
     }
 
@@ -671,7 +479,6 @@ mod tests {
             },
             &e,
             None,
-            None,
         ));
     }
 
@@ -688,7 +495,6 @@ mod tests {
                 allow_adapter_delegation: true
             },
             &e,
-            None,
             None,
         ));
     }
@@ -707,7 +513,6 @@ mod tests {
             },
             &e,
             None,
-            None,
         ));
     }
 
@@ -725,7 +530,6 @@ mod tests {
             },
             &e,
             None,
-            None,
         ));
         assert!(!authorize_source(
             &AuthzInput {
@@ -736,7 +540,6 @@ mod tests {
                 allow_adapter_delegation: true
             },
             &env(&[("TELEGRAM_ALLOWED_USERS", "u9")]),
-            None,
             None,
         ));
     }
@@ -755,7 +558,6 @@ mod tests {
             },
             &e,
             None,
-            None,
         ));
     }
 
@@ -772,7 +574,6 @@ mod tests {
                 allow_adapter_delegation: true
             },
             &e,
-            None,
             None,
         ));
     }
@@ -792,7 +593,6 @@ mod tests {
             },
             &e,
             None,
-            None,
         ));
         // channel is NOT forum-family -> TELEGRAM_GROUP_ALLOWED_USERS (sender list) never applies.
         let s = src("telegram", "channel", "-100999", Some("u1"));
@@ -806,7 +606,6 @@ mod tests {
                 allow_adapter_delegation: true
             },
             &e,
-            None,
             None,
         ));
     }
@@ -830,57 +629,6 @@ mod tests {
         assert!(is_truthy("1"));
         assert!(!is_truthy("false"));
         assert!(!is_truthy(""));
-    }
-
-    #[test]
-    fn unauthorized_dm_behavior_order() {
-        let ctx = UnauthorizedDmContext {
-            per_platform_override: Some(UnauthorizedDmBehavior::Decline),
-            explicit_global_non_default: Some(UnauthorizedDmBehavior::Pair),
-            dm_policy: Some(OwnPolicy::Disabled),
-            allowlist_configured: true,
-            is_email: false,
-        };
-        assert_eq!(ctx.resolve(), UnauthorizedDmBehavior::Decline);
-        let ctx = UnauthorizedDmContext {
-            per_platform_override: None,
-            explicit_global_non_default: None,
-            dm_policy: Some(OwnPolicy::Pairing),
-            allowlist_configured: false,
-            is_email: false,
-        };
-        assert_eq!(ctx.resolve(), UnauthorizedDmBehavior::Pair);
-        let ctx = UnauthorizedDmContext {
-            per_platform_override: None,
-            explicit_global_non_default: None,
-            dm_policy: None,
-            allowlist_configured: true,
-            is_email: false,
-        };
-        assert_eq!(ctx.resolve(), UnauthorizedDmBehavior::Ignore);
-        let ctx = UnauthorizedDmContext {
-            per_platform_override: None,
-            explicit_global_non_default: Some(UnauthorizedDmBehavior::Pair),
-            dm_policy: None,
-            allowlist_configured: true,
-            is_email: true,
-        };
-        assert_eq!(ctx.resolve(), UnauthorizedDmBehavior::Ignore);
-    }
-
-    #[test]
-    fn own_policy_intake_semantics() {
-        let snap = OwnPolicySnapshot {
-            dm_policy: OwnPolicy::Pairing,
-            group_policy: OwnPolicy::Disabled,
-            dm_allow_from: HashSet::new(),
-            group_allow_from: HashSet::new(),
-            open_dm_opt_in: false,
-        };
-        let policy = AccessPolicy::new(snap);
-        assert!(policy.is_dm_intake_allowed("anyone"));
-        assert!(!policy.is_dm_intake_allowed(""));
-        assert!(!policy.is_group_allowed("g", "s"));
     }
 
     #[test]
@@ -940,7 +688,6 @@ mod tests {
             },
             &e,
             Some(&pairing),
-            None,
         ));
         assert_eq!(pairing.notes(), vec!["telegram:u1:desktop-2".to_string()]);
         // An unpaired sender's device is never recorded: the deny happens first.
@@ -954,7 +701,6 @@ mod tests {
             },
             &e,
             Some(&pairing),
-            None,
         ));
         assert_eq!(pairing.notes(), vec!["telegram:u1:desktop-2".to_string()]);
         // A device-less message records nothing.
@@ -969,7 +715,6 @@ mod tests {
             },
             &e,
             Some(&pairing),
-            None,
         ));
         assert_eq!(pairing.notes(), vec!["telegram:u1:desktop-2".to_string()]);
     }

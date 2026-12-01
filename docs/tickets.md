@@ -9,7 +9,7 @@
 |---|---|
 | Schema (`tickets`, `ticket_participants`, `ticket_messages`, `assignments`, `ticket_events`) | implemented — `crates/vikram-store/src/lib.rs:3499` |
 | Visibility enforcement | implemented — `crates/vikram-runtime/src/tickets.rs` (`TicketManager`) |
-| Runtime API (`ticket_*`, `ticket_create_hive/bot/subagent_assignment`) | implemented |
+| Runtime API (`TicketManager` via `RuntimeHandle::tickets()`) | implemented |
 | CLI (`vikram tickets …`) | implemented — `crates/vikram-cli/src/main.rs:787` |
 | Automatic multi-agent orchestration | **design only** — see "Remaining limitations" |
 
@@ -125,9 +125,9 @@ The existing journal idempotency substrate prevents duplicate execution on recov
 
 - `vikram_contracts`: IDs + enums.
 - `vikram_store::Store`: durable CRUD.
-- `vikram_runtime::TicketManager`: business logic + visibility enforcement.
-- `vikram_runtime::RuntimeHandle`: `ticket_*` methods and `ticket_create_hive`,
-  `ticket_create_bot`, `ticket_create_subagent_assignment`.
+- `vikram_runtime::TicketManager`: business logic + visibility enforcement, reached through
+  `RuntimeHandle::tickets()` (`create`, `create_hive_ticket`, `create_bot_ticket`,
+  `create_subagent_assignment`, and the rest of the manager surface).
 - `vikram_cli`: `vikram tickets ...` operator commands.
 
 ## Testing
@@ -154,8 +154,11 @@ vikram tickets reopen <id>
 vikram tickets rm <id>
 ```
 
-(`crates/vikram-cli/src/main.rs:787`, dispatch at `:2231`. The earlier pointer to a README section
-was wrong: `README.md` only lists this document in its index.)
+(`crates/vikram-cli/src/main.rs`, `fn tickets`). Mutating subcommands go through
+`vikram_runtime::TicketManager`, so participant authz (`send` refuses a non-participant author,
+`internal` visibility needs admin) and the `ticket_events` journal apply to the CLI exactly as in
+process; `list`/`show` read the store directly as the operator view. (The earlier pointer to a
+README section was wrong: `README.md` only lists this document in its index.)
 
 ## Remaining limitations
 

@@ -69,6 +69,22 @@ struct Shared {
     audit: Arc<Audit>,
     bootstrap: Option<String>,
     tls: Option<Arc<rustls::ServerConfig>>,
+    triggers: Option<Arc<dyn TriggerSink>>,
+}
+
+/// Where a fired webhook hook goes.
+///
+/// The link server owns the HTTP edge — token, tier, audit line — but what a hook *means* belongs
+/// to the embedder: for `vikram link serve` that is the daemon's event store, reached through the
+/// CLI's daemon bindings. Keeping it a trait is what lets this crate stay free of the daemon's
+/// dependency tree, and a server nobody wired a sink into answers 503 rather than pretending.
+pub trait TriggerSink: Send + Sync {
+    /// Record that hook `name` fired, with `detail` the request body verbatim. The return is a
+    /// one-line receipt for the response and the audit detail.
+    fn fire(&self, name: &str, detail: &str) -> Result<String, String>;
+    /// The hook names something subscribes to, sorted. A bare `on webhook` subscription catches
+    /// every name, so the list is what is *named*, not what can fire.
+    fn hooks(&self) -> Result<Vec<String>, String>;
 }
 
 /// A token that authenticated this request.
@@ -86,6 +102,7 @@ pub struct Server {
     audit: Arc<Audit>,
     bootstrap: Option<String>,
     tls: Option<Arc<rustls::ServerConfig>>,
+    triggers: Option<Arc<dyn TriggerSink>>,
 }
 
 /// Stops a server that was started with [`Server::serve_until`] from another thread.
@@ -160,7 +177,15 @@ impl Server {
             audit,
             bootstrap,
             tls,
+            triggers: None,
         })
+    }
+
+    /// Attach the trigger surface (`POST /triggers/<name>`, `GET /triggers`). Without one those
+    /// routes answer 503 — the API shape is stable, the backend is the embedder's choice.
+    pub fn with_triggers(mut self, sink: Arc<dyn TriggerSink>) -> Self {
+        self.triggers = Some(sink);
+        self
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -204,6 +229,7 @@ impl Server {
             audit: self.audit,
             bootstrap: self.bootstrap,
             tls: self.tls,
+            triggers: self.triggers,
         });
         loop {
             if shutdown.is_stopped() {
@@ -347,6 +373,19 @@ fn route(request: &Request, shared: &Shared) -> Response {
             || list_sessions(&auth, shared),
         ),
         ("POST", ["sessions", id, "submit"]) => submit(shared, &auth, id, request),
+        ("GET", ["triggers"]) => guarded(
+            shared,
+            &auth,
+            Action::ListTriggers,
+            None,
+            "triggers",
+            || list_triggers(shared),
+        ),
+        ("POST", ["triggers", name]) => {
+            guarded(shared, &auth, Action::FireTrigger, None, name, || {
+                fire_trigger(shared, name, request)
+            })
+        }
         ("GET", ["link", "tokens"]) => {
             guarded(shared, &auth, Action::ListTokens, None, "tokens", || {
                 list_tokens(shared)
@@ -372,10 +411,6 @@ fn route(request: &Request, shared: &Shared) -> Response {
             || list_approvals(shared),
         ),
         ("POST", ["link", "approvals", id]) => answer_approval(shared, &auth, id, request),
-        ("GET", ["events"]) => Response::json(
-            400,
-            json!({"error": "`/events` is a WebSocket endpoint; send an Upgrade request"}),
-        ),
         _ => Response::json(
             404,
             json!({"error": format!("no route for {} {}", request.method, request.path)}),
@@ -637,6 +672,65 @@ fn submit(shared: &Shared, auth: &Auth, id: &str, request: &Request) -> Response
             Err(err) => Response::json(409, json!({"error": err.to_string()})),
         }
     })
+}
+
+/// `GET /triggers`: the hook names something subscribes to. No sink wired means the route exists
+/// but there is nothing to ask, which is a 503 and not an empty list — an empty list would lie
+/// about whether hooks can fire at all.
+fn list_triggers(shared: &Shared) -> Response {
+    let Some(sink) = &shared.triggers else {
+        return Response::json(
+            503,
+            json!({"error": "this server has no trigger backend; `vikram link serve` wires the daemon's"}),
+        );
+    };
+    match sink.hooks() {
+        Ok(hooks) => Response::json(200, json!({"hooks": hooks})),
+        Err(err) => Response::json(500, json!({"error": err})),
+    }
+}
+
+/// `POST /triggers/<name>`: fire a hook. The name is checked against the shared contract before
+/// the sink is asked — the daemon re-checks at the write boundary, but a bad name is the caller's
+/// mistake and deserves a 400, not a 500. A non-empty body must be a JSON value; it is stored
+/// verbatim as the event's detail.
+fn fire_trigger(shared: &Shared, name: &str, request: &Request) -> Response {
+    if !vikram_contracts::hook::hook_name_ok(name) {
+        return Response::json(
+            400,
+            json!({"error": format!(
+                "`{name}` is not a hook name: letters, digits and `-._~`, at most {} characters",
+                vikram_contracts::hook::HOOK_NAME_MAX
+            )}),
+        );
+    }
+    let Some(sink) = &shared.triggers else {
+        return Response::json(
+            503,
+            json!({"error": "this server has no trigger backend; `vikram link serve` wires the daemon's"}),
+        );
+    };
+    let detail = match std::str::from_utf8(&request.body) {
+        Ok(text) => {
+            if !text.trim().is_empty() && serde_json::from_str::<Value>(text).is_err() {
+                return Response::json(
+                    400,
+                    json!({"error": "the body must be a JSON value (or empty)"}),
+                );
+            }
+            text.to_owned()
+        }
+        Err(err) => {
+            return Response::json(400, json!({"error": format!("body is not utf-8: {err}")}));
+        }
+    };
+    match sink.fire(name, &detail) {
+        Ok(receipt) => Response::json(
+            202,
+            json!({"accepted": true, "hook": name, "receipt": receipt}),
+        ),
+        Err(err) => Response::json(500, json!({"error": err})),
+    }
 }
 
 fn token_row(summary: crate::token::TokenSummary, now: u64) -> Value {

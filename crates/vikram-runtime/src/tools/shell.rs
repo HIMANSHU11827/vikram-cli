@@ -46,10 +46,25 @@ struct ShellCall {
     timeout_ms: u64,
     stdin: Option<String>,
     background: bool,
+    escalate: Option<crate::sandbox::SandboxGrant>,
 }
 
 impl ShellCall {
     fn from_args(args: &Value) -> Result<Self, VikramError> {
+        let escalate = match args.get("escalate") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(raw)) => {
+                let Some(grant) = crate::sandbox::SandboxGrant::parse(raw) else {
+                    return Err(VikramError::ToolInput(format!(
+                        "unknown sandbox grant `{raw}` — expected `network`, `read:<path>`, or `write:<path>`"
+                    )));
+                };
+                Some(grant)
+            }
+            Some(_) => {
+                return Err(VikramError::ToolInput("`escalate` must be a string".into()));
+            }
+        };
         Ok(Self {
             command: arg_str(args, "command")?,
             timeout_ms: args
@@ -62,6 +77,7 @@ impl ShellCall {
                 .get("background")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            escalate,
         })
     }
 
@@ -72,8 +88,28 @@ impl ShellCall {
             timeout_ms,
             stdin: None,
             background: false,
+            escalate: None,
         }
     }
+}
+
+/// The sandbox one call runs under: the session's, plus the grant this call asked for and the
+/// operator approved. The grant applies to this command only — `escalate` returns a copy, so the
+/// session's sandbox is untouched and the next call is confined again.
+fn sandbox_for(call: &ShellCall, ctx: &ToolContext) -> crate::sandbox::Sandbox {
+    let Some(grant) = &call.escalate else {
+        return ctx.sandbox.clone();
+    };
+    let grant = match grant {
+        crate::sandbox::SandboxGrant::ReadPath(path) if path.is_relative() => {
+            crate::sandbox::SandboxGrant::ReadPath(ctx.workspace_root.join(path))
+        }
+        crate::sandbox::SandboxGrant::WritePath(path) if path.is_relative() => {
+            crate::sandbox::SandboxGrant::WritePath(ctx.workspace_root.join(path))
+        }
+        other => other.clone(),
+    };
+    ctx.sandbox.escalate(grant)
 }
 
 /// One command's own log: where it is written, and the handle `output.read` pages it by.
@@ -144,28 +180,33 @@ fn shell_command(call: &ShellCall, ctx: &ToolContext) -> std::process::Command {
     let (program, args) = shell_invocation(&call.command);
     let mut cmd = std::process::Command::new(&program);
     cmd.args(&args);
-    ctx.sandbox.wrap_command(&mut cmd, &ctx.workspace_root);
+    sandbox_for(call, ctx).wrap_command(&mut cmd, &ctx.workspace_root);
     cmd.current_dir(&ctx.workspace_root);
     cmd
 }
 
-/// The body as the transcript should receive it.
-///
-/// With a spool behind the session the original is handed up whole: the host persists it and only
-/// then builds the digest, which is the one order in which `output.read` can return a middle. A
-/// tool that cuts first makes the persisted copy a cut copy while its pointer still names it as the
-/// place to find what is missing. Without a spool the hard cap is all that protects the transcript,
-/// and its marker says what that cost.
-fn carried(body: String, ctx: &ToolContext) -> String {
-    if ctx.spill.enabled() {
-        body
-    } else {
-        truncated(body)
-    }
+/// A check the runtime itself declared — a worker brief's `verify_command` — run exactly the way
+/// `shell.run` runs a command: same shell, same sandbox wrap, same workspace root, same bounded
+/// wait with the session's cancellation honoured. It is not a tool call, so no approval prompt
+/// stands in front of it; the brief that declared it already passed the spawn's Delegate gate,
+/// and the orchestrator — not the worker — chose the command.
+pub(crate) fn run_declared_check(command: &str, ctx: &ToolContext, timeout_ms: u64) -> ToolOutput {
+    run_shell_command(
+        &ShellCall {
+            command: command.to_owned(),
+            timeout_ms,
+            stdin: None,
+            background: false,
+            escalate: None,
+        },
+        ctx,
+    )
 }
 
 /// Shared implementation of the RunShell execution pattern: spawn a shell command in
-/// `ctx.workspace_root`, capture stdout+stderr, enforce a timeout, hand the result up whole.
+/// `ctx.workspace_root`, capture stdout+stderr, enforce a timeout, and hand the body to
+/// `tools::carried`, which stores the original before it cuts the preview — a spooled middle is
+/// then what `output.read` serves back, rather than a promise about a body already cut.
 ///
 /// Enforcement: the command is wrapped by `ctx.sandbox` (bubblewrap on Linux,
 /// Seatbelt on macOS, Job-Objects stub / pass-through elsewhere with a degradation
@@ -259,7 +300,7 @@ fn run_shell_command(call: &ShellCall, ctx: &ToolContext) -> ToolOutput {
         // the grant that would let it through, is the difference between a dead end and a next step.
         append_denial(
             &mut body,
-            ctx.sandbox.classify_denial(output.status.code(), &stderr),
+            sandbox_for(call, ctx).classify_denial(output.status.code(), &stderr),
         );
     }
     ToolOutput {
@@ -379,8 +420,8 @@ pub(crate) fn append_denial(body: &mut String, denial: Option<crate::sandbox::Sa
     body.push_str(&format!("\n[sandbox] denied: {}", denial.reason));
     if let Some(grant) = denial.escalation() {
         body.push_str(&format!(
-            "\n[sandbox] escalation available: {} — ask for it rather than retrying",
-            grant.describe()
+            "\n[sandbox] escalation available: retry the same command with escalate=\"{}\" — it asks the operator for that one grant",
+            grant.arg()
         ));
     }
 }
@@ -421,6 +462,10 @@ impl Tool for RunShell {
                     "background": {
                         "type": "boolean",
                         "description": "start detached and return the pid and log path instead of waiting"
+                    },
+                    "escalate": {
+                        "type": "string",
+                        "description": "one sandbox grant for this command only: `network`, `read:<path>`, or `write:<path>`; the operator is asked before it applies"
                     }
                 },
                 "required": ["command"]
@@ -433,7 +478,7 @@ impl Tool for RunShell {
         // The resource is the whole command, not its first word: policy segment analysis,
         // saved allow rules, and the approval prompt all reason about what actually runs.
         // A shell command is unbounded — it can delete, exfiltrate, or reach the network —
-        // so it is never a routine local mutation: `Smart` auto-allows Execute+LocalMutation,
+        // so it is never a routine local mutation: `Auto` auto-allows Execute+LocalMutation,
         // and answering `ExternalChange`/`Destructive` here is what keeps `shell.run` an
         // ask-by-default verb there. Operator allow rules still decide first, so a saved
         // `allow execute shell.run resource=cargo *` keeps working.
@@ -442,13 +487,21 @@ impl Tool for RunShell {
         } else {
             SideEffect::ExternalChange
         };
-        Ok(PermissionRequest::new(
+        let mut request = PermissionRequest::new(
             ActionKind::Execute,
             "shell.run",
             command,
             side_effect,
             Trust::Model,
-        ))
+        );
+        // A grant widens OS-level isolation, so policy forces a prompt for it even when a saved
+        // allow rule would have covered the bare command.
+        if let Some(raw) = args.get("escalate").and_then(Value::as_str)
+            && let Some(grant) = crate::sandbox::SandboxGrant::parse(raw)
+        {
+            request = request.with_sandbox_grant(grant.describe());
+        }
+        Ok(request)
     }
 
     fn preview(&self, call: &ToolCall, ctx: &ToolContext) -> Option<ApprovalPreview> {
@@ -608,7 +661,7 @@ impl Tool for TerminalTool {
 
         Ok(match result {
             Ok(content) => ToolOutput {
-                content: truncated(content),
+                content: carried(content, ctx),
                 ok: true,
             },
             Err(err) => ToolOutput {
@@ -799,7 +852,7 @@ impl Tool for TestRun {
 }
 
 /// Conservative destructive-command detector. Only fires on unambiguous patterns — a false
-/// positive costs one approval prompt, a false negative auto-runs `rm -rf` under `Smart`.
+/// positive costs one approval prompt, a false negative auto-runs `rm -rf` under `Auto`.
 ///
 /// The command is normalised before matching: lowercased, `${IFS}`/`$IFS` expanded to a plain
 /// space (the classic way to smuggle `rm${IFS}-rf` past a substring list), and every whitespace
@@ -1050,8 +1103,86 @@ mod tests {
         let mut body = String::from("[exit 1]");
         append_denial(&mut body, Some(write));
         assert!(
-            body.contains("escalation available: write /etc/hosts"),
+            body.contains(
+                "escalation available: retry the same command with escalate=\"write:/etc/hosts\""
+            ),
             "{body}"
+        );
+    }
+
+    #[test]
+    fn an_escalate_arg_marks_the_permission_request() {
+        let tool = RunShell;
+        let args = serde_json::json!({
+            "command": "cargo test",
+            "escalate": "network"
+        });
+        let request = tool.permission(&args).unwrap();
+        assert_eq!(request.sandbox_grant.as_deref(), Some("outbound network"));
+
+        let plain = tool
+            .permission(&serde_json::json!({"command": "cargo test"}))
+            .unwrap();
+        assert_eq!(plain.sandbox_grant, None);
+
+        // An unparseable grant never reaches policy: the call fails as bad input instead.
+        assert!(
+            ShellCall::from_args(&serde_json::json!({
+                "command": "cargo test",
+                "escalate": "everything"
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn an_approved_grant_applies_to_one_call_and_relative_paths_anchor_at_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext {
+            workspace_root: dir.path().to_path_buf(),
+            // A confined sandbox, so "not allowed" means something: the disabled default allows all.
+            sandbox: crate::sandbox::Sandbox::detect_with_profile(
+                crate::sandbox::SandboxProfile::Strict,
+                false,
+                vec![],
+            ),
+            ..ToolContext::default()
+        };
+        let outside = std::path::PathBuf::from("/etc/vikram-grant-probe");
+        let call = ShellCall {
+            command: "true".to_owned(),
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            stdin: None,
+            background: false,
+            escalate: Some(crate::sandbox::SandboxGrant::WritePath(
+                std::path::PathBuf::from("target/out"),
+            )),
+        };
+        let sandbox = sandbox_for(&call, &ctx);
+        assert_eq!(
+            sandbox.escalated(),
+            &[crate::sandbox::SandboxGrant::WritePath(
+                dir.path().join("target/out")
+            )],
+            "the relative grant resolved against the workspace"
+        );
+        // The session sandbox itself was not mutated: the next call is confined again.
+        assert!(ctx.sandbox.escalated().is_empty());
+        assert!(!ctx.sandbox.rules().allows_write(&outside));
+
+        // An approved grant for a path outside the workspace opens exactly that path.
+        let widened = sandbox_for(
+            &ShellCall {
+                escalate: Some(crate::sandbox::SandboxGrant::WritePath(outside.clone())),
+                ..call
+            },
+            &ctx,
+        );
+        assert!(widened.rules().allows_write(&outside));
+        assert!(
+            !widened
+                .rules()
+                .allows_write(std::path::Path::new("/etc/other"))
         );
     }
 
@@ -1150,6 +1281,7 @@ mod tests {
             timeout_ms: DEFAULT_TIMEOUT_MS,
             stdin: None,
             background: true,
+            escalate: None,
         };
         let started = std::time::Instant::now();
         let out = run_shell_command(&call, &ctx);
@@ -1210,6 +1342,7 @@ mod tests {
             timeout_ms: DEFAULT_TIMEOUT_MS,
             stdin: Some("hello from stdin\n".to_owned()),
             background: false,
+            escalate: None,
         };
         let out = run_shell_command(&call, &ctx);
         assert!(out.ok, "{}", out.content);
@@ -1219,9 +1352,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_result_too_big_to_carry_is_handed_up_whole_so_the_host_can_spool_it() {
+    fn a_result_too_big_to_carry_is_spooled_whole_before_it_is_cut() {
         // The middle of this output is the only line anyone would want, and it sits well inside the
-        // span a head+tail cut would drop.
+        // span a head+tail cut would drop. The funnel stores the original before it cuts, so the
+        // preview may drop that line while `output.read` still returns it.
         let command = "i=0; while [ $i -lt 800 ]; do echo \"head line $i padding padding padding\";                        i=$((i+1)); done;                        echo BUILD-ERROR-9f3: the actual failure;                        i=0; while [ $i -lt 800 ]; do echo \"tail line $i padding padding padding\";                        i=$((i+1)); done";
         let dir = tempfile::tempdir().unwrap();
         let session = vikram_contracts::SessionId::generate();
@@ -1231,25 +1365,40 @@ mod tests {
             &spooling_ctx,
         );
         assert!(out.ok, "{}", out.content);
-        let at = out
-            .content
-            .find("BUILD-ERROR-9f3")
-            .expect("the middle reaches the host");
         assert!(
-            out.content.len() > MAX_TOOL_OUTPUT,
-            "the tool must not cut what the host can persist: {} bytes",
+            !out.content.contains("BUILD-ERROR-9f3"),
+            "the middle is not carried inline: {} bytes",
+            out.content.len()
+        );
+        assert!(
+            out.content.len() <= MAX_TOOL_OUTPUT + 400,
+            "the preview stays a preview: {} bytes",
             out.content.len()
         );
 
-        // What the host does with it: persist the original, then digest the transcript copy.
+        // The handle the preview names is the copy taken before the cut, so the middle is in it.
+        let start = out
+            .content
+            .find("id=\"")
+            .expect("the preview names a handle")
+            + 4;
+        let handle: String = out.content[start..]
+            .split('"')
+            .next()
+            .expect("the handle is closed")
+            .to_owned();
         let spill = crate::spill::Spill::for_session(dir.path(), &session);
-        let handle = spill
-            .write("call-1", &out.content)
-            .expect("the original is stored");
-        let read = spill.read(&handle, at.saturating_sub(40), 200).unwrap();
+        let middle = (0..120_000)
+            .step_by(crate::spill::SPILL_READ_LIMIT)
+            .map(|offset| {
+                spill
+                    .read(&handle, offset, crate::spill::SPILL_READ_LIMIT)
+                    .unwrap_or_default()
+            })
+            .any(|page| page.contains("BUILD-ERROR-9f3: the actual failure"));
         assert!(
-            read.contains("BUILD-ERROR-9f3: the actual failure"),
-            "the marker in the middle is recoverable from the persisted file: {read}"
+            middle,
+            "the middle the preview dropped is recoverable from the spool"
         );
 
         // Without a store the cap still holds, and its marker says the span is gone.
@@ -1258,8 +1407,7 @@ mod tests {
             &ShellCall::fixed(command.to_owned(), DEFAULT_TIMEOUT_MS),
             &unspooled,
         );
-        assert!(cut.content.len() < out.content.len());
-        assert!(cut.content.len() <= MAX_TOOL_OUTPUT + 200);
+        assert!(cut.content.len() <= MAX_TOOL_OUTPUT + 400);
         assert!(
             cut.content.contains(crate::spill::ELIDED_MARKER),
             "{}",

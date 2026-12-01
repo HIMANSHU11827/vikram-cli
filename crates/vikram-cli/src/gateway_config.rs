@@ -8,10 +8,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
+use vikram_gateway::platforms::bridge::{BridgeConfig, WebhookBridgeAdapter};
 use vikram_gateway::platforms::dingtalk_stream::OPEN_CONNECTION_URL;
 use vikram_gateway::platforms::discord::DISCORD_API_BASE;
 use vikram_gateway::platforms::feishu::FEISHU_API_BASE;
@@ -26,6 +28,9 @@ use vikram_gateway::platforms::telegram::TELEGRAM_API_BASE;
 use vikram_gateway::platforms::wecom::WECOM_WS_URL;
 use vikram_gateway::platforms::whatsapp_cloud::{GRAPH_API_BASE, GRAPH_API_VERSION};
 use vikram_gateway::platforms::yuanbao::YUANBAO_WS_URL;
+use vikram_gateway::registry::{
+    LoadedPlatform, PlatformEntry, PlatformLoader, PlatformRegistry, PlatformSource, RegistryError,
+};
 use vikram_gateway::transport::{HttpRequest, HttpResponse, ReqwestTransport, SharedTransport};
 use vikram_runtime::config::{ensure_home, parse_dotenv, vikram_home};
 
@@ -163,6 +168,16 @@ pub const PLATFORM_SPECS: &[PlatformSpec] = &[
         false,
     ),
     spec(
+        "dingtalk_robot",
+        &["DINGTALK_ACCESS_TOKEN"],
+        &[
+            "DINGTALK_ROBOT_SECRET",
+            "DINGTALK_API_BASE",
+            "DINGTALK_CALLBACK_TOKEN",
+        ],
+        true,
+    ),
+    spec(
         "photon",
         &["PHOTON_SIDECAR_URL", "PHOTON_SIDECAR_TOKEN"],
         &[],
@@ -249,6 +264,116 @@ pub fn platform_specs() -> &'static [PlatformSpec] {
 
 pub fn find_spec(name: &str) -> Option<&'static PlatformSpec> {
     PLATFORM_SPECS.iter().find(|spec| spec.name == name)
+}
+
+/// A webhook platform discovered on disk: a validated `platform.json` manifest
+/// plus whether it is a user install or project-local.
+#[derive(Clone)]
+pub struct UserPlatform {
+    pub config: BridgeConfig,
+    pub source: PlatformSource,
+}
+
+/// Scan the platform discovery roots: `$VIKRAM_HOME/platforms/<name>/platform.json`
+/// (user) and `./.vikram/platforms/<name>/platform.json` (project). A project
+/// manifest shadows a user one of the same name — the closer file wins. Both
+/// sources are opt-in through the registry's activation predicate.
+pub fn discover_user_platforms() -> Vec<UserPlatform> {
+    let mut by_name = std::collections::BTreeMap::new();
+    for config in vikram_gateway::platforms::bridge::discover(&vikram_home().join("platforms")) {
+        by_name.insert(
+            config.name.clone(),
+            UserPlatform {
+                config,
+                source: PlatformSource::User,
+            },
+        );
+    }
+    let project_root = std::env::current_dir()
+        .map(|dir| dir.join(".vikram").join("platforms"))
+        .unwrap_or_default();
+    if project_root != vikram_home().join("platforms") {
+        for config in vikram_gateway::platforms::bridge::discover(&project_root) {
+            by_name.insert(
+                config.name.clone(),
+                UserPlatform {
+                    config,
+                    source: PlatformSource::Project,
+                },
+            );
+        }
+    }
+    by_name.into_values().collect()
+}
+
+/// The registry `gateway::run` activates platforms against: one bundled [`PlatformEntry`] per
+/// [`PlatformSpec`], carrying the spec's required variables as the entry's `required_env` gate.
+/// Activation — not construction — is what the registry owns here: `is_activated`/`check` answer
+/// "would this platform run" from the operator's toggles plus the environment, so the
+/// enable/disable and missing-credential decisions live in `vikram-gateway`'s
+/// [`PlatformRegistry`] rather than being re-derived inside `run`.
+///
+/// Built-in entries keep honest failing loaders: their adapters are constructed
+/// eagerly in `run` because several need async connects and the webhook routes
+/// need concrete adapter types. Discovered user/project platforms are the real
+/// deferred-loader case — `platform.json` manifests load into
+/// [`WebhookBridgeAdapter`] at `connect` time, gated by the source's opt-in
+/// predicate (`plugins.enabled`-style explicit enable through the gateway
+/// toggles).
+pub fn platform_registry() -> PlatformRegistry {
+    let mut registry = PlatformRegistry::new();
+    for spec in PLATFORM_SPECS {
+        let name = spec.name.to_string();
+        let loader: PlatformLoader = Arc::new(move || {
+            Err(RegistryError::load_failed(
+                name.clone(),
+                "built-in platforms are constructed eagerly by gateway::run; lazy registry loading is not wired",
+            ))
+        });
+        let entry = PlatformEntry::bundled(spec.name, spec.name, loader)
+            .with_required_env(spec.required.iter().copied());
+        registry
+            .register(entry)
+            .expect("platform specs have unique names");
+    }
+    for up in discover_user_platforms() {
+        let name = up.config.name.clone();
+        if registry.get(&name).is_some() {
+            eprintln!(
+                "[gateway] platform '{name}' collides with a built-in spec; the built-in wins"
+            );
+            continue;
+        }
+        let dir = up
+            .config
+            .manifest_path()
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_default();
+        let required_env = up.config.required_env.clone();
+        let loader_name = name.clone();
+        let loader: PlatformLoader = Arc::new(move || {
+            let config = BridgeConfig::load(&dir)
+                .map_err(|err| RegistryError::load_failed(loader_name.clone(), err))?;
+            let adapter = WebhookBridgeAdapter::new(config)
+                .map_err(|err| RegistryError::load_failed(loader_name.clone(), err))?;
+            Ok(Arc::new(adapter) as LoadedPlatform)
+        });
+        let entry = match up.source {
+            PlatformSource::User => {
+                PlatformEntry::user(name.clone(), up.config.label.clone(), loader)
+            }
+            PlatformSource::Project => {
+                PlatformEntry::project(name.clone(), up.config.label.clone(), loader)
+            }
+            PlatformSource::Bundled => continue,
+        }
+        .with_required_env(required_env);
+        if let Err(err) = registry.register(entry) {
+            eprintln!("[gateway] could not register platform '{name}': {err}");
+        }
+    }
+    registry
 }
 
 fn unknown_platform(name: &str) -> String {
@@ -397,27 +522,97 @@ fn list() -> Result<(), String> {
             spec.name, state, configured, detail
         );
     }
+    for up in discover_user_platforms() {
+        let name = up.config.name.as_str();
+        let state = match config.toggle(name) {
+            Some(true) => "enabled",
+            Some(false) => "disabled",
+            None => "auto",
+        };
+        let missing: Vec<String> = up
+            .config
+            .required_env
+            .iter()
+            .filter(|var| env(var).is_none())
+            .cloned()
+            .collect();
+        let configured = if missing.is_empty() { "yes" } else { "no" };
+        let source = match up.source {
+            PlatformSource::User => "user",
+            PlatformSource::Project => "project",
+            PlatformSource::Bundled => "bundled",
+        };
+        let detail = if missing.is_empty() {
+            format!("{source} manifest")
+        } else {
+            format!("{source} manifest; missing {}", missing.join(", "))
+        };
+        println!("{:<16} {:<8} {:<11} {}", name, state, configured, detail);
+    }
     println!("toggles: {}", config_path().display());
     Ok(())
 }
 
 fn set_flag(name: &str, enabled: bool) -> Result<(), String> {
-    let spec = find_spec(name).ok_or_else(|| unknown_platform(name))?;
+    let normalized = name.trim().to_lowercase();
+    if let Some(spec) = find_spec(&normalized) {
+        let mut config = load()?;
+        config.set(spec.name, enabled);
+        config.save()?;
+        println!(
+            "{} {}",
+            if enabled { "enabled" } else { "disabled" },
+            spec.name
+        );
+        if enabled {
+            let missing = spec.missing();
+            if !missing.is_empty() {
+                println!(
+                    "note: {} is not configured yet; missing {}",
+                    spec.name,
+                    missing.join(", ")
+                );
+            }
+        }
+        return Ok(());
+    }
+    // Discovered webhook platforms toggle by manifest name; they have no spec
+    // scaffold, so `add` does not apply — the manifest declares its own env.
+    let discovered = discover_user_platforms()
+        .into_iter()
+        .find(|up| up.config.name == normalized);
+    let Some(up) = discovered else {
+        return Err(unknown_platform(name));
+    };
     let mut config = load()?;
-    config.set(spec.name, enabled);
+    config.set(&up.config.name, enabled);
     config.save()?;
     println!(
-        "{} {}",
+        "{} {} ({})",
         if enabled { "enabled" } else { "disabled" },
-        spec.name
+        up.config.name,
+        match up.source {
+            PlatformSource::User => "user manifest",
+            PlatformSource::Project => "project manifest",
+            PlatformSource::Bundled => "manifest",
+        }
     );
     if enabled {
-        let missing = spec.missing();
+        let missing: Vec<&String> = up
+            .config
+            .required_env
+            .iter()
+            .filter(|var| env(var).is_none())
+            .collect();
         if !missing.is_empty() {
             println!(
                 "note: {} is not configured yet; missing {}",
-                spec.name,
-                missing.join(", ")
+                up.config.name,
+                missing
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             );
         }
     }
@@ -1146,6 +1341,12 @@ const VERIFY_PLANS: &[(&str, VerifyPlan)] = &[
         },
     ),
     (
+        "dingtalk_robot",
+        VerifyPlan::Unverified(
+            "a custom robot webhook has no read-only probe; the only proof the token works is a delivered message",
+        ),
+    ),
+    (
         "photon",
         VerifyPlan::Api {
             request: photon_request,
@@ -1563,6 +1764,46 @@ mod tests {
     }
 
     #[test]
+    fn platform_registry_covers_specs_and_gates_activation() {
+        use vikram_gateway::registry::{ActivationContext, DependencyStatus, PlatformSource};
+
+        let registry = platform_registry();
+        assert!(registry.len() >= platform_specs().len());
+        for spec in platform_specs() {
+            let entry = registry.get(spec.name).expect("spec is registered");
+            assert_eq!(entry.source, PlatformSource::Bundled);
+            assert_eq!(
+                entry.required_env,
+                spec.required
+                    .iter()
+                    .map(|name| name.to_string())
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        let env: std::collections::HashMap<String, String> =
+            [("TELEGRAM_BOT_TOKEN".to_string(), "tok".to_string())]
+                .into_iter()
+                .collect();
+        let enabled = BTreeSet::new();
+        let disabled: BTreeSet<String> = ["telegram".to_string()].into_iter().collect();
+        let ctx = ActivationContext::new(&enabled, false, &disabled, &env);
+
+        // An explicit disable wins even with credentials present.
+        assert!(!registry.is_activated("telegram", &ctx));
+        // Allowed but unconfigured stays inactive and reports what is missing.
+        assert!(!registry.is_activated("discord", &ctx));
+        assert_eq!(
+            registry.check("discord", &ctx),
+            DependencyStatus::Missing(vec!["DISCORD_BOT_TOKEN".to_string()])
+        );
+        // A platform with no required env activates unless disabled.
+        assert!(registry.is_activated("a2a", &ctx));
+        // Lazy loading is honestly unwired for built-ins: the loader reports it, never fakes it.
+        assert!(registry.load("telegram").is_err());
+    }
+
+    #[test]
     fn judge_never_turns_a_refusal_into_success() {
         let ok = HttpResponse {
             status: 200,
@@ -1764,5 +2005,90 @@ mod tests {
         let parsed = parse_dotenv("A=\"  padded  \"\nB=plain\n");
         assert_eq!(parsed.get("A").map(String::as_str), Some("  padded  "));
         assert_eq!(parsed.get("B").map(String::as_str), Some("plain"));
+    }
+
+    const BRIDGE_MANIFEST: &str = r#"{
+        "name": "mychat",
+        "label": "My Chat",
+        "required_env": ["MYCHAT_TOKEN"],
+        "webhook": {"path": "/hooks/mychat"},
+        "events": {"chat_id": "chat.id", "text": "msg.text"},
+        "send": {"command": ["mycli", "send", "{chat_id}", "{text}"]}
+    }"#;
+
+    fn write_bridge_manifest(root: &std::path::Path) {
+        let dir = root.join("mychat");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("platform.json"), BRIDGE_MANIFEST).unwrap();
+    }
+
+    #[test]
+    fn discovered_platform_registers_and_gates_on_opt_in() {
+        use vikram_gateway::registry::{ActivationContext, PlatformSource};
+        let (_tmp, _guard) = test_home();
+        write_bridge_manifest(&vikram_home().join("platforms"));
+
+        let found = discover_user_platforms();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].config.name, "mychat");
+        assert_eq!(found[0].source, PlatformSource::User);
+
+        let registry = platform_registry();
+        let entry = registry
+            .get("mychat")
+            .expect("manifest platform registered");
+        assert_eq!(entry.source, PlatformSource::User);
+        assert_eq!(entry.required_env, vec!["MYCHAT_TOKEN".to_string()]);
+
+        // Opt-in semantics: no explicit enable means inactive even with env set.
+        let env: std::collections::HashMap<String, String> =
+            [("MYCHAT_TOKEN".to_string(), "tok".to_string())]
+                .into_iter()
+                .collect();
+        let enabled = BTreeSet::new();
+        let disabled = BTreeSet::new();
+        let ctx = ActivationContext::new(&enabled, false, &disabled, &env);
+        assert!(!registry.is_activated("mychat", &ctx));
+
+        // Explicit enable through the toggle set activates it.
+        let enabled: BTreeSet<String> = ["mychat".to_string()].into_iter().collect();
+        let ctx = ActivationContext::new(&enabled, true, &disabled, &env);
+        assert!(registry.is_activated("mychat", &ctx));
+
+        // The deferred loader builds a real adapter, once.
+        let adapter = registry.connect("mychat", &ctx).unwrap();
+        assert!(registry.is_loaded("mychat"));
+        assert_eq!(registry.load_count("mychat"), 1);
+        drop(adapter);
+    }
+
+    #[test]
+    fn project_manifest_shadows_user_manifest_of_the_same_name() {
+        use vikram_gateway::registry::PlatformSource;
+        let (_tmp, _guard) = test_home();
+        write_bridge_manifest(&vikram_home().join("platforms"));
+        // A project-local ./.vikram/platforms shadows the user install.
+        let project = std::env::current_dir().unwrap().join(".vikram/platforms");
+        write_bridge_manifest(&project);
+
+        let found = discover_user_platforms();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].source, PlatformSource::Project);
+
+        // Remove only what the test created; `remove_dir` refuses a non-empty
+        // `.vikram`, so a real project config is never touched.
+        std::fs::remove_dir_all(&project).ok();
+        std::fs::remove_dir(project.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn enable_and_disable_accept_discovered_platform_names() {
+        let (_tmp, _guard) = test_home();
+        write_bridge_manifest(&vikram_home().join("platforms"));
+
+        set_flag("MyChat", true).unwrap();
+        assert_eq!(load().unwrap().toggle("mychat"), Some(true));
+        set_flag("mychat", false).unwrap();
+        assert!(load().unwrap().is_disabled("mychat"));
     }
 }

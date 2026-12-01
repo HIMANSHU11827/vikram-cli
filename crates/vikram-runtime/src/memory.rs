@@ -908,23 +908,14 @@ fn fts_or_like_scores(conn: &Connection, terms: &[String]) -> Result<HashMap<Str
         let rows = stmt.query_map(params![match_expr], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
         })?;
-        // FTS5 `rank` is negative BM25: 0 means no score contributed, and more
-        // negative = *worse*. A perfect match scores ~0, not ~1, so normalise by
-        // distance from the best (least-negative) rank in the result set rather
-        // than assuming an absolute scale. The squasher keeps the component in
-        // [0, 1] next to the other normalised signals; when every candidate has the
-        // same rank (a tiny corpus) the BM25 component is uniformly high so overlap
-        // decides, which is the honest tie-break.
+        // FTS5 `rank` is negative BM25: lower (more negative) = stronger match.
+        // Normalise each rank through a saturating squasher so the component lands
+        // in [0, 1] next to the other signals; a candidate with no BM25 contribution
+        // clamps to the floor and is decided by overlap and recency instead.
         let collected: Vec<(String, f64)> = rows.collect::<std::result::Result<Vec<_>, _>>()?;
-        let best_rank = collected
-            .iter()
-            .map(|(_, r)| *r)
-            .fold(f64::INFINITY, f64::min);
-        let _ = best_rank;
         for (id, rank) in collected {
-            // Lower (more negative) rank = stronger BM25 evidence. Map the raw
-            // rank through a smooth squasher anchored at the empirical best so the
-            // strongest candidate lands near 1.0 and weaker ones decay from there.
+            // Evidence strength is the distance below zero; the squasher saturates
+            // strong matches near 1.0 while weak ones stay near the floor.
             let gap: f64 = (-rank).max(0.0); // evidence strength, >= 0
             let bm25: f64 = 1.0 - (-gap).exp(); // saturating: strong evidence -> 1
             scores.insert(id, bm25.clamp(0.01_f64, 1.0_f64));

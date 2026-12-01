@@ -358,6 +358,66 @@ fn no_learning_noop() {
 }
 
 #[test]
+fn operator_feedback_produces_a_memory_proposal() {
+    let tmp = tempdir().unwrap();
+    let engine = EvolutionEngine::open_in_memory(tmp.path().join("skills")).unwrap();
+    // A trivial success reflects to nothing — until the operator annotates it.
+    let exp = engine
+        .experience
+        .record(Experience {
+            id: String::new(),
+            timestamp_ms: 0,
+            agent_id: "rudra".into(),
+            project_id: None,
+            task_category: "qa".into(),
+            user_request: "what is 2+2".into(),
+            outcome: ExperienceOutcome::Success,
+            tools_used: vec![],
+            errors: vec![],
+            corrections: vec![],
+            feedback: None,
+            reusable: false,
+            sensitivity: Sensitivity::Public,
+            metadata: serde_json::json!({}),
+        })
+        .unwrap();
+    assert!(
+        engine
+            .reflection
+            .run_reflection(&exp.id, true)
+            .unwrap()
+            .is_empty()
+    );
+
+    // `/feedback` lands after that reflection; annotating and re-reflecting is what turns the
+    // verdict into a staged memory proposal.
+    assert!(
+        engine
+            .experience
+            .set_feedback(&exp.id, Some("too terse"))
+            .unwrap()
+    );
+    let proposals = engine
+        .reflection
+        .reflect_now(&exp.id, "rudra", false)
+        .unwrap();
+    let feedback = proposals
+        .iter()
+        .find(|p| p.kind == ProposalKind::AddMemory)
+        .expect("feedback yields an AddMemory proposal");
+    assert!(
+        feedback.requires_approval,
+        "the policy gate decides, not the reflector"
+    );
+    assert!(
+        feedback.details["content"]
+            .as_str()
+            .unwrap()
+            .contains("too terse")
+    );
+}
+
+#[test]
 fn job_recovery() {
     let tmp = tempdir().unwrap();
     let engine = EvolutionEngine::open_in_memory(tmp.path().join("skills")).unwrap();
@@ -453,4 +513,29 @@ fn regression_rollback_candidate() {
     engine.optimization.rollback(&c.id).unwrap();
     let cands = engine.store.list_candidates(Some("skill:x")).unwrap();
     assert_eq!(cands[0].status, CandidateStatus::RolledBack);
+}
+
+#[test]
+fn self_development_projects_survive_an_engine_restart() {
+    let tmp = tempdir().unwrap();
+    let db = tmp.path().join("evolution.db");
+    let skills = tmp.path().join("skills");
+    {
+        let mut engine = EvolutionEngine::open(db.clone(), skills.clone()).unwrap();
+        engine
+            .self_development
+            .create_skill("demo", "# Demo", "test")
+            .unwrap();
+    }
+    let mut engine = EvolutionEngine::open(db, skills).unwrap();
+    let projects = engine.self_development.list_projects().unwrap();
+    assert_eq!(
+        projects.len(),
+        1,
+        "a fresh engine must rehydrate persisted projects"
+    );
+    assert!(matches!(
+        projects[0].change,
+        vikram_evolution::self_development::DevelopmentChange::CreateSkill { .. }
+    ));
 }

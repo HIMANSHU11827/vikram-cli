@@ -81,10 +81,6 @@ impl Audit {
         })
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
     pub fn record(&self, entry: &AuditEntry) -> Result<(), String> {
         let mut file = self
             .file

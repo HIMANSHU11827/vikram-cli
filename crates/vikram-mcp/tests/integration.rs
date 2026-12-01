@@ -1,5 +1,4 @@
 use serde_json::json;
-use vikram_mcp::discovery::DiscoveryCatalog;
 use vikram_mcp::server::{ExposedTool, McpServer, McpServerConfig};
 use vikram_mcp::visibility::{Visibility, VisibilityManager};
 
@@ -140,18 +139,4 @@ fn visibility_exposed_tools_persist_across_managers() {
     );
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir(&dir);
-}
-
-#[test]
-fn discovery_builtin() {
-    let catalog = DiscoveryCatalog::builtin();
-    assert!(!catalog.entries.is_empty());
-    assert!(catalog.get("filesystem").is_some());
-}
-
-#[test]
-fn discovery_search() {
-    let catalog = DiscoveryCatalog::builtin();
-    let results = catalog.search("git");
-    assert!(!results.is_empty());
 }

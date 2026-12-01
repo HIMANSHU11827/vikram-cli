@@ -713,11 +713,12 @@ pub fn status_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     // the eye has to find again on each frame, and the message outranked the facts the row exists to
     // report. Notices are still recorded; they are simply not this row's business.
     let mut spans: Vec<Span> = Vec::new();
-    // The posture, early in the line so a narrow terminal still shows it: an operator must be able
-    // to see that something is approving without asking.
+    // The permission method, early in the line so a narrow terminal still shows it: an operator must
+    // be able to see that something is approving without asking. The label is the readable name; the
+    // config spelling stays inside `as_str` where the settings file and journal keep it.
     let shield = if theme.ascii { "!" } else { "⛨" };
     spans.push(Span::styled(
-        format!("{shield} {}", app.mode.as_str()),
+        format!("{shield} {}", app.mode.label()),
         theme.status_style(if app.mode.auto_approves() {
             StatusSegment::Accent
         } else {
@@ -939,9 +940,9 @@ pub fn shortcuts(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     } else {
         &[
             ("Enter", "send"),
-            // Tab flips between queue and steer, so the action is the mode, not the queue. Printing
-            // `queue` promised a switch in one direction that the key does not make.
-            ("Tab", "mode"),
+            // Tab flips between queue and steer, so the hint names both. Printing one of them
+            // promised a switch in that direction, which the key never does.
+            ("Tab", "queue/steer"),
             ("Esc", "interrupt"),
             ("Ctrl+C", "stop"),
         ]
@@ -1261,12 +1262,6 @@ fn overlay_content(
             (title, lines, clicks)
         }
         Overlay::HistorySearch {
-            query, selected, ..
-        }
-        | Overlay::ReverseSearch {
-            query, selected, ..
-        }
-        | Overlay::ReverseHistorySearch {
             query, selected, ..
         } => {
             let matches = crate::input::history_matches(app, query);
@@ -2069,6 +2064,7 @@ mod tests {
             model: None,
             messages: vec![Message::user("hi")],
             turn: TurnState::Idle,
+            outcome: None,
             tokens: Default::default(),
             created_ms: 0,
             updated_ms: 0,
@@ -2273,26 +2269,30 @@ mod tests {
     }
 
     #[test]
-    fn status_bar_labels_the_posture_that_is_in_force() {
+    fn status_bar_labels_the_permission_method_in_force() {
         let mut app = app_with_default_bots();
         app.mode = vikram_contracts::PermissionMode::Ask;
         let asked = draw(130, 1, |frame| {
             status_bar(frame, frame.area(), &app, &Theme::new(false))
         });
-        assert!(asked.contains("ask"), "got {asked}");
-        app.mode = vikram_contracts::PermissionMode::Yolo;
+        assert!(
+            asked.contains("Ask"),
+            "the row must name the readable method, not the config spelling: {asked}"
+        );
+        app.mode = vikram_contracts::PermissionMode::Bypass;
         let bypassed = draw(130, 1, |frame| {
             status_bar(frame, frame.area(), &app, &Theme::new(false))
         });
         assert!(
-            bypassed.contains("yolo"),
-            "a posture that approves without asking is still labelled: {bypassed}"
+            bypassed.contains("Bypass"),
+            "a method that approves without asking is still labelled: {bypassed}"
         );
-        // Narrow enough that segments are dropped: the posture is one of the things that survives.
+        // Narrow enough that segments are dropped: the permission method is one of the things that
+        // survives.
         let tight = draw(46, 1, |frame| {
             status_bar(frame, frame.area(), &app, &Theme::new(false))
         });
-        assert!(tight.contains("yolo"), "got {tight}");
+        assert!(tight.contains("Bypass"), "got {tight}");
     }
 
     #[test]
@@ -2315,11 +2315,11 @@ mod tests {
         let rendered = draw(150, 1, |frame| {
             status_bar(frame, frame.area(), &app, &Theme::new(false))
         });
-        // The row opens with the posture and carries no runtime label and no notice: a leading
-        // message shifted every segment after it, so the line no longer has one.
+        // The row opens with the permission method and carries no runtime label and no notice: a
+        // leading message shifted every segment after it, so the line no longer has one.
         assert!(
-            rendered.starts_with("⛨ ask"),
-            "the line opens with the posture: {rendered}"
+            rendered.starts_with("⛨ Accept edit"),
+            "the line opens with the permission method: {rendered}"
         );
         assert!(
             !rendered.contains("Runtime"),
@@ -2427,7 +2427,7 @@ mod tests {
         // the hand looks for, the action is what the head reads.
         for (key, action) in [
             ("Enter", "send"),
-            ("Tab", "mode"),
+            ("Tab", "queue/steer"),
             ("Esc", "interrupt"),
             ("Ctrl+C", "stop"),
         ] {
@@ -2870,6 +2870,7 @@ mod picker_panel_tests {
                 model: Some("nvidia/nemotron-3.5-ultra-550b-a55b".to_owned()),
                 messages: vec![Message::user("hi")],
                 turn: TurnState::Idle,
+                outcome: None,
                 tokens: Default::default(),
                 created_ms: 0,
                 updated_ms: 0,

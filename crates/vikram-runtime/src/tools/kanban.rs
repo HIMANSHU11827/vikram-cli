@@ -71,7 +71,9 @@ fn transition_allowed(from: &str, to: &str) -> bool {
 /// fold into the stored comma-separated form. Missing or empty means no dependencies.
 fn depends_on_arg(args: &Value) -> Result<Option<String>, ToolOutput> {
     let bad = |what: &str| ToolOutput {
-        content: format!("`depends_on` must be an array of card ids or a comma-separated string, not {what}"),
+        content: format!(
+            "`depends_on` must be an array of card ids or a comma-separated string, not {what}"
+        ),
         ok: false,
     };
     match args.get("depends_on") {
@@ -120,10 +122,12 @@ impl Tool for KanbanCreate {
         ToolSpec {
             name: "kanban.create".into(),
             description: "Put a card on the durable kanban board. With no `depends_on` it is \
-                `ready` work a session or bot claims with `kanban.claim`; with dependencies it \
-                starts `todo` and the daemon's sweep promotes it to `ready` once every card it \
-                waits on is `done`. There is no dispatcher — creating a card does not start any \
-                work by itself."
+                `ready` work; with dependencies it starts `todo` and the daemon's sweep promotes \
+                it to `ready` once every card it waits on is `done`. A running daemon also \
+                dispatches `ready` cards that are unassigned or assigned to `daemon` as agent \
+                turns — a card assigned to a named bot waits for that bot's `kanban.claim`. \
+                Creating a card starts no work by itself; it runs when the daemon sweeps or a \
+                worker claims it."
                 .into(),
             schema: json!({
                 "type": "object",
@@ -232,7 +236,7 @@ impl Tool for KanbanList {
         ))
     }
 
-    fn run(&self, args: &Value, _ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         let status = args.get("status").and_then(Value::as_str);
         let assignee = args.get("assignee").and_then(Value::as_str);
         let store = open_store()?;
@@ -245,7 +249,10 @@ impl Tool for KanbanList {
                     });
                 }
                 Ok(ToolOutput {
-                    content: truncated(cards.iter().map(describe).collect::<Vec<_>>().join("\n")),
+                    content: carried(
+                        cards.iter().map(describe).collect::<Vec<_>>().join("\n"),
+                        ctx,
+                    ),
                     ok: true,
                 })
             }
@@ -420,8 +427,7 @@ impl Tool for KanbanUpdate {
             };
             if let Some(desired) = desired
                 && desired != updated.status.as_str()
-                && let Err(err) =
-                    store.update_kanban_card(&id, Some(desired), None, None, now)
+                && let Err(err) = store.update_kanban_card(&id, Some(desired), None, None, now)
             {
                 return Ok(ToolOutput {
                     content: err.to_string(),
@@ -475,7 +481,7 @@ impl Tool for KanbanShow {
         ))
     }
 
-    fn run(&self, args: &Value, _ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         let id = KanbanCardId::new(arg_str(args, "id")?);
         let store = open_store()?;
         match open_card(&store, &id) {
@@ -509,7 +515,7 @@ impl Tool for KanbanShow {
                     content.push_str(&format!("notes:\n{}\n", card.notes));
                 }
                 Ok(ToolOutput {
-                    content: truncated(content),
+                    content: carried(content, ctx),
                     ok: true,
                 })
             }

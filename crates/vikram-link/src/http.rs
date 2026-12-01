@@ -70,14 +70,6 @@ impl Response {
             body: text.into().into_bytes(),
         }
     }
-
-    pub fn empty(status: u16) -> Response {
-        Response {
-            status,
-            content_type: "text/plain; charset=utf-8",
-            body: Vec::new(),
-        }
-    }
 }
 
 fn reason(status: u16) -> &'static str {

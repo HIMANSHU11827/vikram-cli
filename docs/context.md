@@ -18,6 +18,13 @@ per request.
 Identity first: `SOUL.md`, `INSTRUCTIONS.md`, `MEMORY.md`, `TOOLS.md`, `USER.md`,
 `PREFERENCES.md`, `HIVE.md`, `TEAM.md` (hive roster), `AGENTS.md`, `HARNESS.md`, `SKILL.md`.
 
+`HIVE.md` is the hive charter: `hive_run` injects it (from `$VIKRAM_HOME` or the
+workspace, first match wins) into every participant's system context, alongside
+`TEAM.md` — the per-hive roster notes at
+`$VIKRAM_HOME/users/<owner>/hives/<hive-id>/TEAM.md` (shared hives use
+`$VIKRAM_HOME/hives/<hive-id>/`). Only those two sections are added; the entity
+bundle already carries the `AGENTS.md` ladder.
+
 Project instructions are read in every directory of a ladder, in order: `AGENTS.md`,
 `CLAUDE.md`, `.vikram/AGENTS.md`, `.opencode/AGENTS.md` — an `AGENTS.md` above the workspace still
 applies, and the nearest one wins. The assembled ladder is capped at

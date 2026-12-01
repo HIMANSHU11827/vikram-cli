@@ -460,9 +460,15 @@ mod tests {
 
     #[test]
     fn a_switched_off_cactus_is_refused_before_any_archive_is_looked_for() {
-        let off = VoiceConfig::default();
-        assert!(!off.cactus_enabled, "the switch is off out of the box");
-        let err = cactus_guard(&off).expect_err("a default config may not run cactus");
+        let off = VoiceConfig {
+            cactus_enabled: false,
+            ..Default::default()
+        };
+        assert!(
+            !off.cactus_enabled,
+            "the switch can be turned off explicitly"
+        );
+        let err = cactus_guard(&off).expect_err("a switched-off cactus may not run");
         assert!(matches!(err, VoiceError::EngineUnavailable(_)), "{err}");
         assert!(err.to_string().contains("cactus_enabled"), "{err}");
         assert!(

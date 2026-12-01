@@ -6784,4 +6784,257 @@ mod tests {
         );
         assert_eq!(md5_hex(&png_fixture()), GOLDEN_PNG_MD5);
     }
+
+    // -- arbitrary-input tests: every decoder must return Err, never panic ---------------------
+
+    /// Deterministic xorshift for the arbitrary-input tests.
+    struct FuzzRng(u64);
+
+    impl FuzzRng {
+        fn next(&mut self) -> u64 {
+            let mut state = self.0;
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            self.0 = state;
+            state
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            if bound == 0 {
+                0
+            } else {
+                (self.next() % bound as u64) as usize
+            }
+        }
+    }
+
+    /// A pseudo-random byte string of at most `max_len` bytes, biased toward protobuf tag and
+    /// varint lead bytes (0x08, 0x0a, 0xff …) so deep field paths get exercised.
+    fn fuzz_bytes(rng: &mut FuzzRng, max_len: usize) -> Vec<u8> {
+        const HOT: &[u8] = &[
+            0x00, 0x01, 0x08, 0x0a, 0x10, 0x1a, 0x22, 0x2a, 0xff, 0x80, 0x7f,
+        ];
+        let len = rng.below(max_len + 1);
+        (0..len)
+            .map(|_| {
+                if rng.below(3) == 0 {
+                    HOT[rng.below(HOT.len())]
+                } else {
+                    rng.next() as u8
+                }
+            })
+            .collect()
+    }
+
+    /// A pseudo-random string over JSON/URL/signing-hostile characters.
+    fn fuzz_string(rng: &mut FuzzRng, max_len: usize) -> String {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.+/=:@?#[]% \t\"'<>\\|{}&;\n\r\x00\x7f\xc3\xa9\xf0\x9f\x99\x82:";
+        let len = rng.below(max_len + 1);
+        (0..len)
+            .map(|_| ALPHABET[rng.below(ALPHABET.len())] as char)
+            .collect()
+    }
+
+    /// Feed `bytes` through every protobuf decoder entry point. Each must return `Ok` or `Err`;
+    /// an `Ok` result must survive a re-encode without panic.
+    fn exercise_protobuf_decoders(bytes: &[u8]) {
+        if let Ok(msg) = decode_conn_msg(bytes) {
+            let _ = encode_conn_msg(&msg);
+        }
+        let _ = decode_head(bytes);
+        let _ = decode_auth_bind(bytes);
+        let _ = decode_auth_bind_rsp(bytes);
+        let _ = decode_ping_req(bytes);
+        let _ = decode_ping_rsp(bytes);
+        let _ = decode_msg_content(bytes);
+        let _ = decode_push_msg(bytes);
+        let _ = parse_fields(bytes);
+        let _ = Fields::parse(bytes);
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            match decode_varint(bytes, &mut pos) {
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// The protobuf wire decoders on arbitrary bytes, on every truncation of a golden frame, and
+    /// on golden-plus-garbage: `CodecError`, never a panic, never a hang.
+    #[test]
+    fn protobuf_decoders_never_panic_on_arbitrary_input() {
+        let mut rng = FuzzRng(0xBEEF_5EED_0BAD_C0DE);
+        for _ in 0..2500 {
+            let bytes = fuzz_bytes(&mut rng, 192);
+            exercise_protobuf_decoders(&bytes);
+        }
+
+        // Every prefix of a real push payload and of a conn frame: truncated input must error
+        // (the reference silently short-slices; this port reports CodecError::Truncated).
+        for golden in [
+            GOLDEN_PUSH_PAYLOAD,
+            GOLDEN_CONN_MSG_SIMPLE,
+            GOLDEN_AUTH_BIND,
+        ] {
+            let bytes = hex_to_bytes(golden);
+            for cut in 0..=bytes.len() {
+                exercise_protobuf_decoders(&bytes[..cut]);
+            }
+            // Golden prefix then garbage tail.
+            let mut extended = bytes.clone();
+            extended.extend(fuzz_bytes(&mut rng, 64));
+            exercise_protobuf_decoders(&extended);
+        }
+
+        // Edge shapes: empty, all-0xFF, single bytes, deep varint runs.
+        exercise_protobuf_decoders(&[]);
+        exercise_protobuf_decoders(&[0xff; 64]);
+        exercise_protobuf_decoders(&[0x80; 32]);
+        for byte in 0u8..=255 {
+            exercise_protobuf_decoders(&[byte]);
+            exercise_protobuf_decoders(&[byte, byte, byte]);
+        }
+    }
+
+    /// `parse_image_size` and the MIME/name helpers on arbitrary bytes and strings.
+    #[test]
+    fn image_and_name_helpers_never_panic() {
+        let mut rng = FuzzRng(0x1A2B_3C4D_5E6F_7081);
+        for _ in 0..2500 {
+            let bytes = fuzz_bytes(&mut rng, 96);
+            let _ = parse_image_size(&bytes);
+            let text = fuzz_string(&mut rng, 96);
+            let _ = guess_mime_type(&text);
+            let _ = file_extension(&text);
+            let _ = basename_from_url(&text);
+            let _ = resource_id_from_url(&text);
+            let _ = percent_encode(&text);
+            let _ = percent_encode_path(&text);
+            let _ = is_image_filename(&text);
+            let _ = image_format_for_mime(&text);
+        }
+        // Valid image magic plus garbage tail.
+        for magic in [
+            &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a][..],
+            &[0xff, 0xd8, 0xff, 0xe0][..],
+            b"GIF89a".as_slice(),
+            b"RIFF\x00\x00\x00\x00WEBP".as_slice(),
+        ] {
+            for tail in [0usize, 1, 7, 33] {
+                let mut bytes = magic.to_vec();
+                bytes.extend((0..tail).map(|i| (i as u8).wrapping_mul(29)));
+                let _ = parse_image_size(&bytes);
+            }
+        }
+        for filename in [
+            "",
+            ".png",
+            "a.png",
+            "x/../y.jpg?x=1",
+            "noext",
+            "a.",
+            "💯.gif",
+        ] {
+            let _ = guess_mime_type(filename);
+            let _ = is_image_filename(filename);
+        }
+    }
+
+    /// `parse_cos_credentials` on arbitrary JSON values and `cos_sign`/`compute_signature` on
+    /// arbitrary strings: `Err`/`String`, never a panic.
+    #[test]
+    fn cos_helpers_never_panic_on_arbitrary_input() {
+        let mut rng = FuzzRng(0x1234_ABCD_9876_5432);
+        for _ in 0..2000 {
+            // Random JSON text that may or may not parse.
+            let text = fuzz_string(&mut rng, 160);
+            if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                let _ = parse_cos_credentials(&value);
+            }
+            // Structured-but-hostile credential objects.
+            let value = json!({
+                "code": if rng.below(2) == 0 { Value::Null } else { json!(rng.next() as i64) },
+                "msg": fuzz_string(&mut rng, 24),
+                "data": {
+                    "bucketName": fuzz_string(&mut rng, 16),
+                    "location": fuzz_string(&mut rng, 16),
+                    "encryptTmpSecretId": fuzz_string(&mut rng, 16),
+                    "encryptTmpSecretKey": fuzz_string(&mut rng, 16),
+                    "startTime": rng.next() as i64,
+                    "expiredTime": rng.next() as i64,
+                },
+            });
+            let _ = parse_cos_credentials(&value);
+
+            let method = fuzz_string(&mut rng, 12);
+            let path = fuzz_string(&mut rng, 24);
+            let secret_id = fuzz_string(&mut rng, 16);
+            let secret_key = fuzz_string(&mut rng, 16);
+            let pairs: Vec<(String, String)> = (0..rng.below(4))
+                .map(|_| (fuzz_string(&mut rng, 8), fuzz_string(&mut rng, 12)))
+                .collect();
+            let param_refs: Vec<(&str, &str)> = pairs
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let _ = cos_sign(
+                &method,
+                &path,
+                &param_refs,
+                &param_refs,
+                &secret_id,
+                &secret_key,
+                rng.next() as i64,
+                rng.next() as i64,
+            );
+            let _ = compute_signature(
+                &fuzz_string(&mut rng, 16),
+                &fuzz_string(&mut rng, 16),
+                &fuzz_string(&mut rng, 16),
+                &fuzz_string(&mut rng, 16),
+            );
+            let _ = hex_lower(&fuzz_bytes(&mut rng, 48));
+        }
+        // Edge credential payloads.
+        for value in [
+            json!(null),
+            json!([]),
+            json!({}),
+            json!({"code": 0}),
+            json!({"code": -1, "msg": "x"}),
+            json!({"data": "not-an-object"}),
+            json!({"data": {"bucketName": 1, "location": null}}),
+        ] {
+            let _ = parse_cos_credentials(&value);
+        }
+    }
+
+    /// `parse_custom_elem`, `element_text`-adjacent JSON helpers and the URL/text decoders on
+    /// arbitrary strings.
+    #[test]
+    fn text_helpers_never_panic() {
+        let mut rng = FuzzRng(0x0BAD_F00D_1357_9E37);
+        for _ in 0..2000 {
+            let text = fuzz_string(&mut rng, 160);
+            let _ = parse_custom_elem(&text);
+            let _ = custom_elem_text(&text);
+            let _ = rewrite_slash_command(&text);
+            let _ = resource_id_from_url(&text);
+            let _ = json_string(&serde_json::json!({"k": text}), "k");
+            let _ = json_i64(&serde_json::json!({"k": text}), "k");
+        }
+        for text in [
+            "",
+            "{}",
+            "[]",
+            "null",
+            "\"x\"",
+            "{\"elem_type\":1002}",
+            "\u{0}\u{fffd}",
+        ] {
+            let _ = parse_custom_elem(text);
+            let _ = custom_elem_text(text);
+        }
+    }
 }

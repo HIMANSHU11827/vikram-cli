@@ -2,7 +2,7 @@
 
 Status: **implemented** on 2026-11-01 (`docs/research/security/agent-security-and-permissions.md`
 §7 records what shipped). The operator first approved Claude Code's six-mode set, then asked for a
-seventh — `allow-list` — so the shipped set is seven, with rules still on their own axis.
+seventh — `allow list` — so the shipped set is seven, with rules still on their own axis.
 Evidence gathered 2026-11-01 from official docs and the `openai/codex` and `google-gemini/gemini-cli`
 repositories. Every competitor claim in §1–§5 is sourced to an official page or a source file, or
 marked UNVERIFIED in §6; third-party blogs are used for breadth only, never for a claim about
@@ -17,17 +17,17 @@ Seven modes, and rules on a separate axis:
 | # | Mode (upstream name) | VIKRAM alias | Posture |
 |---|---|---|---|
 | 1 | `default` (UI label "Manual") | `ask` | reads run; anything gated prompts |
-| 2 | `acceptEdits` | `edit-ok` | #1 plus workspace writes auto-approved |
+| 2 | `acceptEdits` | `accept edit` | #1 plus workspace writes auto-approved |
 | 3 | `plan` | `plan` | read-only; mutations refused, not deferred |
-| 4 | `auto` | `smart` | everything runs, each action risk-tiered first (see §3) |
+| 4 | `auto` | `auto` | everything runs, each action risk-tiered first (see §3) |
 | 5 | `dontAsk` | `unattended` | anything that would prompt is **denied**, and the model is told not to retry |
-| 6 | `bypassPermissions` | `yolo` | every prompt auto-approved |
-| 7 | *(Cursor's `Allowlist`; ours is the same idea plus the prompt)* | `allow-list` | **only** what a human wrote down runs quietly; everything else prompts, and each prompt proposes the line that would stop it |
+| 6 | `bypassPermissions` | `bypass` | every prompt auto-approved |
+| 7 | *(Cursor's `Allowlist`; ours is the same idea plus the prompt)* | `allow list` | **only** what a human wrote down runs quietly; everything else prompts, and each prompt proposes the line that would stop it |
 
 Rules (`allow` / `ask` / `deny`) are evaluated inside every mode, deny-first, and a `deny` beats an
 `allow` regardless of specificity. Mode is posture toward *prompts*; it is not a permission list.
 That is why `acceptEdits` is a mode while an allow-list is usually not — and why #7 is the exception
-that proves the rule: `allow-list` is still not a permission list, it is a refusal to use the rules
+that proves the rule: `allow list` is still not a permission list, it is a refusal to use the rules
 that are not on one. The list itself lives on the rules axis (`~/.vikram/rules.json`, §7).
 
 `unattended` is the mode that makes Part 8 (always-active runtime, scheduling, background tasks)
@@ -37,7 +37,7 @@ posture whereas "hang forever" is not.
 ## 2. Non-negotiables in every mode
 
 The floor at [vikram-policy/src/lib.rs:114](../../crates/vikram-policy/src/lib.rs) is compiled in
-and survives all seven modes, including `yolo`:
+and survives all seven modes, including `bypass`:
 
 - `grant.*`, `policy.*`, `self.*` refused when the request originates from model- or tool-authored
   content (`ApprovalSource::PolicyAuto` is rejected for untrusted origin at
@@ -64,20 +64,20 @@ confirmed in `packages/cli/src/config/config.ts` (§6). Codex does the same thro
 device file > user config). Claude's managed settings can set `disableBypassPermissionsMode` /
 `disableAutoMode`. There is no shipped runtime where the most permissive mode is unforbiddable.
 
-## 3. `smart` is not upstream's `auto`
+## 3. `auto` is not upstream's `auto`
 
 Claude's `auto` and Qwen Code's `Auto` both use an **AI classifier** on the authority path
 (documented to block `curl | bash`, force-push, secret exfiltration, `rm -rf $VAR`, `--insecure`,
-and to "self-demote after repeated blocks"). VIKRAM's `smart` must not: an agent must never be able
+and to "self-demote after repeated blocks"). VIKRAM's `auto` must not: an agent must never be able
 to grant itself permissions by generating output, and a classifier invoked on model output is a
 model on that path.
 
-`smart` is therefore the deterministic tiering the codebase already supports, on
+`auto` is therefore the deterministic tiering the codebase already supports, on
 `ActionKind` × `SideEffect` ([vikram-contracts/src/policy.rs:10 and :23](../../crates/vikram-contracts/src/policy.rs)),
 as shipped in `auto_allows_tiered`
 ([vikram-contracts/src/policy.rs:279](../../crates/vikram-contracts/src/policy.rs)):
 
-| class | auto-allowed in `smart` |
+| class | auto-allowed in `auto` |
 |---|---|
 | `Read` + `SideEffect::None` | yes |
 | `Write` + `LocalMutation` inside workspace root | yes |
@@ -107,13 +107,13 @@ in `codex-rs/core/src/exec_policy.rs` computes the decision as a pure function o
 | Codex: `--ask-for-approval never` is the documented CI flag; unmatched prompts are rejected by policy in code | `vikram chat` boots in `unattended` unless the operator asked for a prompting posture, and a prompt that still arrives is refused with a reason ([vikram-cli/src/chat.rs:85](../../crates/vikram-cli/src/chat.rs)) | matches, and it is now a named posture rather than an accident of the headless path |
 | Gemini: in non-interactive mode a tool that would prompt is taken away — "In non-interactive mode, exclude tools that require a prompt" (`packages/cli/src/config/config.ts`) | `unattended` converts every prompt into a refusal that tells the model not to retry | same conclusion, reached by posture instead of by tool-list pruning; ours keeps the tool visible so the transcript says what was withheld |
 | Gemini: sandbox is **added** under the permissive flag — "Sandbox is enabled when using `--yolo` … by default", while Codex's `--yolo` removes it | no sandbox layer yet | the two-axis split matters: ours must be explicit, never inherited from a mode |
-| Gemini: `yolo` cannot be set in settings, only by flag, and `admin.secureModeEnabled` "disallows YOLO mode and 'Always allow' options from being used" | `security.disable_yolo` / `disable_auto_approve` / `disable_always_allow` in `ModeAvailability`, checked at activation and at boot (§7); `--mode` is refused with the layer and rule named | matches on the floor. Ours is settable in config like every other mode, but a layer above config always wins |
+| Gemini: `yolo` cannot be set in settings, only by flag, and `admin.secureModeEnabled` "disallows YOLO mode and 'Always allow' options from being used" | `security.disable_bypass` (alias `disable_yolo`) / `disable_auto_approve` / `disable_always_allow` in `ModeAvailability`, checked at activation and at boot (§7); `--mode` is refused with the layer and rule named | matches on the floor. Ours is settable in config like every other mode, but a layer above config always wins |
 | OpenCode: most permissions **default to `allow`**; only `doom_loop` and `external_directory` default to `ask`, and `read` allows everything except `*.env` / `*.env.*` | **no match ⇒ `deny`** (deny-first) | opposite defaults — see §5.6; their `*.env` carve-out inside a permissive default is worth stealing |
 | OpenCode: non-interactive clients "must decide how to handle approval requests"; an unresolved `ask` has no documented auto-reject, and in practice surfaces as a stall | `unattended` denies on the client's behalf, and `vikram chat` refuses a prompt nobody is reading | evidence that mode #5 must be a named posture, not left to each client. Note: an earlier draft of this file cited an OpenCode "`Unattended` ruleset"; **refuted** — the official permissions page documents only `allow`/`ask`/`deny` plus `--auto` (§6) |
-| OpenCode Auto mode: "Explicit `deny` rules are still enforced. Auto mode only changes requests that would otherwise ask" | floor + deny rules survive `yolo` (§2) | the same invariant reached independently, in the product closest to our rules shape |
-| goose `smart_approve`: read-vs-write classification "is interpreted by your LLM provider" | `smart` is deterministic (§3) | do not copy the judge — it puts a model on the authority path, which the spec forbids |
+| OpenCode Auto mode: "Explicit `deny` rules are still enforced. Auto mode only changes requests that would otherwise ask" | floor + deny rules survive `bypass` (§2) | the same invariant reached independently, in the product closest to our rules shape |
+| goose `smart_approve`: read-vs-write classification "is interpreted by your LLM provider" | `auto` is deterministic (§3) | do not copy the judge — it puts a model on the authority path, which the spec forbids |
 | goose: `auto` ("Completely Autonomous") is the **default** mode; per-tool `PermissionLevel` can override it | one global posture per session | per-tool overrides (§5.7); and proof that a permissive default is a product choice |
-| Cursor `--force` (`--yolo` alias): "allows the agent to make direct file changes without confirmation"; `permissions.deny` tokens outrank allow | floor + deny rules survive `yolo` (§2) | agreement on the floor; whether `--force` outranks an explicit deny is undocumented, so we do not claim it either way |
+| Cursor `--force` (`--yolo` alias): "allows the agent to make direct file changes without confirmation"; `permissions.deny` tokens outrank allow | floor + deny rules survive `bypass` (§2) | agreement on the floor; whether `--force` outranks an explicit deny is undocumented, so we do not claim it either way |
 | Cursor `Auto-review` is the default run mode and is a classifier | no classifier anywhere on our authority path | confirms §3: VIKRAM must not follow Cursor here |
 | OpenHands: `ConfirmRisky(threshold: SecurityRisk = HIGH, confirm_unknown: bool = True)` | `Decision::Deny` on no match | the `confirm_unknown` default is the right instinct: unknown risk is treated as risky, never as benign |
 
@@ -165,17 +165,17 @@ What this table is evidence for:
    `requirements.toml`; Claude managed settings). Ours is `ModeAvailability` (§7), checked at boot
    and at activation, and not widen-able from below: a substituted policy is evaluated *before* the
    posture is applied, in the harness and in the kernel, so it cannot answer its way out of `plan`,
-   `allow-list`, or `ask`.
-4. ~~Does `edit-ok` auto-approval need a ticket?~~ — **settled: no, and it must not have one.**
+   `allow list`, or `ask`.
+4. ~~Does `accept edit` auto-approval need a ticket?~~ — **settled: no, and it must not have one.**
    A posture converts *this prompt* into permission for *this request*; it mints neither an
    `ApprovalTicket` nor a `GrantSet` widening. The original position ("yes — it must go through
    `ApprovalTicket`") was the wrong frame: a ticket is the path to *durable* authority, and if a
    config key could issue tickets then the config file becomes a self-granting route. Durability
    goes through the amendment a human approved instead (§7).
-5. ~~`smart`'s `Execute` tier~~ — **settled:** the pair `Execute` × `LocalMutation` auto-allows, no
+5. ~~`auto`'s `Execute` tier~~ — **settled:** the pair `Execute` × `LocalMutation` auto-allows, no
    session grant, no verb-prefix memory (§3). Prompt-every-time was rejected as useless friction;
    grant-widening was rejected because it would make a posture an authority path.
-6. **No-match default.** We deny, OpenCode asks. Deny-first stays: it is what makes `yolo` merely
+6. **No-match default.** We deny, OpenCode asks. Deny-first stays: it is what makes `bypass` merely
    "stop prompting" instead of "grant everything". The user-visible half of this is still open —
    the TUI must say plainly *why* a tool was refused; today the reason string reaches the transcript
    but not a dedicated surface.
@@ -215,10 +215,10 @@ row undocumented).
 
 | Piece | Where | Behaviour |
 |---|---|---|
-| The seven postures | `PermissionMode` in [vikram-contracts/src/policy.rs](../../crates/vikram-contracts/src/policy.rs) | `as_str()` → `ask`, `edit-ok`, `plan`, `smart`, `unattended`, `yolo`, `allow-list`; `parse()` also accepts the upstream spellings (`default`, `acceptEdits`, `auto`, `dontAsk`, `bypassPermissions`) so a config written against another product loads |
-| Posture application | `PermissionMode::resolve` | `Deny` is final and is never postured, in any mode. `plan` denies non-reads; `allow-list` downgrades an unlisted `Allow` back to a prompt carrying the amendment; only `RequireApproval` reaches the per-mode table |
-| Enforcement, not suggestion | `RuntimeInner::judge` ([vikram-runtime/src/runtime.rs](../../crates/vikram-runtime/src/runtime.rs)) and the kernel's dispatch ([vikram-kernel/src/machine.rs](../../crates/vikram-kernel/src/machine.rs)) | both evaluate the policy **first** and apply the posture after, so a replacement `PermissionPolicy` cannot loosen `plan`, `allow-list` or the prompting of `ask` by answering differently. The workspace root comes from `PermissionPolicy::workspace_root()`, defaulting to `None` — the conservative answer |
-| Availability floor | `ModeAvailability::resolve` ([vikram-runtime/src/config.rs:92](../../crates/vikram-runtime/src/config.rs)) | layers, strictest wins, in order `system requirements` → `environment` → `config`. `/etc/vikram/requirements.json` (`VIKRAM_REQUIREMENTS` to relocate), then `VIKRAM_DISABLE_YOLO`, `VIKRAM_DISABLE_AUTO_APPROVE`, `VIKRAM_DISABLE_ALWAYS_ALLOW`, `VIKRAM_ALLOWED_MODES`, then `security.*` in `config.json`. A refused `mode` at boot falls back to `ask` instead of failing; a refused `--mode` is a hard error naming the layer and rule |
+| The seven postures | `PermissionMode` in [vikram-contracts/src/policy.rs](../../crates/vikram-contracts/src/policy.rs) | `as_str()` → `ask`, `accept edit`, `plan`, `auto`, `unattended`, `bypass`, `allow list` — the canonical name is the display label modulo case; `parse()` also accepts every earlier spelling (`edit-ok`, `smart`, `yolo`, `allow-list`, plus the upstream `default`, `acceptEdits`, `dontAsk`, `bypassPermissions`) so a config or journal written before the rename still loads |
+| Posture application | `PermissionMode::resolve` | `Deny` is final and is never postured, in any mode. `plan` denies non-reads; `allow list` downgrades an unlisted `Allow` back to a prompt carrying the amendment; only `RequireApproval` reaches the per-mode table |
+| Enforcement, not suggestion | `RuntimeInner::judge` ([vikram-runtime/src/runtime.rs](../../crates/vikram-runtime/src/runtime.rs)) and the kernel's dispatch ([vikram-kernel/src/machine.rs](../../crates/vikram-kernel/src/machine.rs)) | both evaluate the policy **first** and apply the posture after, so a replacement `PermissionPolicy` cannot loosen `plan`, `allow list` or the prompting of `ask` by answering differently. The workspace root comes from `PermissionPolicy::workspace_root()`, defaulting to `None` — the conservative answer |
+| Availability floor | `ModeAvailability::resolve` ([vikram-runtime/src/config.rs:92](../../crates/vikram-runtime/src/config.rs)) | layers, strictest wins, in order `system requirements` → `environment` → `config`. `/etc/vikram/requirements.json` (`VIKRAM_REQUIREMENTS` to relocate), then `VIKRAM_DISABLE_BYPASS` (`VIKRAM_DISABLE_YOLO` still works), `VIKRAM_DISABLE_AUTO_APPROVE`, `VIKRAM_DISABLE_ALWAYS_ALLOW`, `VIKRAM_ALLOWED_MODES`, then `security.*` in `config.json`. A refused `mode` at boot falls back to `ask` instead of failing; a refused `--mode` is a hard error naming the layer and rule |
 | Keeping an approval | `RuleBook` ([vikram-runtime/src/rules.rs](../../crates/vikram-runtime/src/rules.rs)) → `~/.vikram/rules.json`, mode 0600, atomic write | `answer_approval(approve, persist)` saves the prompt's own proposal; `disable_always_allow` refuses *saving* while still allowing `/allow rm` and `vikram allow rm`, because a machine that forbids keeping must never forbid removing |
 | The amendment grammar | `amendment_for` / `Policy::parse_amendment` | `allow <action> <verb> resource=<scope>`: a command saves its first two words (`cargo test *`), a path saves its directory (`/work/proj/**`), anything else saves itself. Anything not in exactly the shape a prompt would have produced is rejected, so a hand-written `resource=*` cannot be smuggled in as "the approval I already gave" |
 | Two rule tiers | `Policy{rules, defaults, floor}` ([vikram-policy/src/lib.rs](../../crates/vikram-policy/src/lib.rs)) | operator rules are read before built-in defaults; within a tier deny beats ask beats allow, and a compound command is checked segment by segment so `cargo test && rm -rf /` cannot ride a `cargo test *` allowance |

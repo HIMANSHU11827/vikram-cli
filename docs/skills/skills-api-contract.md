@@ -23,7 +23,7 @@ crates/vikram-skills/
 │   ├── paths.rs          # home/skills/bundles dirs, safe path resolution
 │   ├── trust.rs          # TrustPolicy, permission mapping
 │   ├── discovery.rs      # DiscoveryOptions, Catalog
-│   ├── loader.rs         # Loader, LoadedSkill, Budget, BudgetReport
+│   ├── loader.rs         # Loader, LoadedSkill, Budget
 │   ├── activation.rs     # Activation, ActivationSet, Selector (unwired)
 │   ├── manager.rs        # Manager: mutate the user root
 │   ├── bundle.rs         # Bundle, BundleIndex
@@ -299,14 +299,9 @@ impl Catalog {
     pub fn discover(opts: &DiscoveryOptions) -> Catalog;
     pub fn for_workspace_and_persona(workspace: &Path, home: &Path, persona: Option<(&str, PersonaKind)>) -> Catalog;
     pub fn resolve(&self, name: &str) -> Option<&SkillSummary>;
-    pub fn conflicts(&self) -> Vec<(&SkillId, &[SkillSummary])>;
     pub fn list(&self) -> Vec<&SkillSummary>;
     pub fn search(&self, query: &str) -> Vec<&SkillSummary>;
-    pub fn disabled(&self) -> BTreeSet<SkillId>;
-    pub fn refresh(&mut self, opts: &DiscoveryOptions);
-    pub fn len(&self) -> usize;
-    pub fn is_empty(&self) -> bool;
-    pub fn diagnostics_at(&self, level: DiagnosticLevel) -> Vec<&Diagnostic>;
+    pub fn activation_policy(&self, name: &SkillId) -> ActivationPolicy;
 }
 ```
 
@@ -326,11 +321,6 @@ pub struct Budget {
     pub max_resources: usize,       // 32
 }
 
-pub struct BudgetReport {
-    pub catalog_bytes: usize, pub instruction_bytes: usize, pub resource_bytes: usize,
-    pub total_bytes: usize, pub truncated: bool, pub omitted: usize,
-}
-
 pub struct LoadedSkill {
     pub skill: Skill,
     pub instructions: String,
@@ -344,8 +334,6 @@ impl Loader {
     pub fn new(budget: Budget) -> Loader;
     pub fn load(&self, summary: &SkillSummary) -> Result<LoadedSkill>;
     pub fn read_resource(&self, skill: &Skill, rel: &str) -> Result<String>;
-    pub fn read_script(&self, skill: &Skill, rel: &str) -> Result<String>;
-    pub fn report(&self, loaded: &LoadedSkill) -> BudgetReport;
     pub fn catalog_listing(&self, summaries: &[&SkillSummary]) -> (String, bool);
 }
 ```
@@ -397,7 +385,6 @@ impl Manager {
     pub fn create(&self, name: &str, description: &str, body: &str) -> Result<PathBuf>;
     pub fn create_from(&self, name: &str, source_dir: &Path) -> Result<PathBuf>;
     pub fn edit(&self, name: &str, body: &str) -> Result<()>;
-    pub fn set_metadata(&self, name: &str, key: &str, value: Yaml) -> Result<()>;
     pub fn delete(&self, name: &str) -> Result<()>;
     pub fn enable(&self, name: &str) -> Result<()>;
     pub fn disable(&self, name: &str) -> Result<()>;
@@ -486,7 +473,7 @@ impl History {
 `DiagnosticLevel`, `DiscoveryOptions`, `PersonaSource`, `Result`, `SkillError`,
 `Frontmatter`, `Yaml`, `History`, `Manifest`, `hash_dir`, `InstallOutcome`, `InstallSource`,
 `Installer`, `LintIssue`, `REFERENCE_SPRAWL`, `Severity`, `SkillLint`, `lint`, `lint_parts`,
-`Budget`, `BudgetReport`, `LoadedSkill`, `Loader`, `Manager`, `ActivationPolicy`,
+`Budget`, `LoadedSkill`, `Loader`, `Manager`, `ActivationPolicy`,
 `DESCRIPTION_MAX`, `NAME_MAX`, `SkillMetadata`, `VikramExtension`, `bundles_dir`,
 `disabled_path`, `history_dir`, `home`, `persona_skill_dirs`, `project_skill_dirs`,
 `provenance_path`, `resolve_within`, `state_dir`, `user_skill_dirs`, `user_skills_dir`,

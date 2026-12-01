@@ -116,11 +116,6 @@ pub mod surface;
 
 use layout::Config;
 
-/// The renderer's largest LED cell in whole four-pixel steps: 64 steps is a 256 px pitch, which is
-/// the point past which a single cell outgrows the bubble's own type. Mirrored from
-/// `crates/vikram-companion/src/lib.rs` so the sizing here cannot disagree with the drawing there.
-const MAX_CELL_STEPS: f32 = 64.0;
-
 /// The renderer's sphere radius for a UI `unit`.
 ///
 /// This mirrors `crates/vikram-companion/src/lib.rs` (`(unit * 0.15).clamp(28.0, 140.0)`), which is
@@ -136,54 +131,14 @@ pub fn sphere_radius(unit: f32) -> f64 {
 }
 
 /// The side of the square window, in logical pixels.
-///
-/// The result is rounded up to a side the renderer can actually draw (see [`renderable_side`]).
 pub fn window_side(unit: f32, explicit: Option<u32>) -> u32 {
-    let wanted = match explicit {
+    match explicit {
         Some(side) => side.max(args::MIN_SIZE),
         None => {
             let wanted = 2.0 * sphere_radius(unit) + 2.0 * args::WINDOW_PADDING;
             (wanted.ceil() as u32).max(args::MIN_SIZE)
         }
-    };
-    renderable_side(wanted, unit)
-}
-
-/// The renderer's LED pitch for a unit, mirroring `crates/vikram-companion/src/lib.rs` `cell_pixels`
-/// including its clamp: the steps are bounded to 1..=64 there, so the pitch here is 4..=256.
-fn cell_pixels(unit: f32) -> i32 {
-    let steps = ((unit / 110.0 * 1.3) / 4.0)
-        .round()
-        .clamp(1.0, MAX_CELL_STEPS);
-    4 * steps as i32
-}
-
-/// How many LED cells a `side`-pixel square holds, mirroring `Grid::cell_bounds`.
-fn grid_columns(side: u32, unit: f32) -> i32 {
-    let cell = cell_pixels(unit);
-    let origin = (side / 2) as i32;
-    let first = (-origin).div_euclid(cell);
-    let last = (side as i32 - 1 - origin).div_euclid(cell);
-    last - first + 1
-}
-
-/// Round `side` up until the renderer's bloom can composite the frame.
-///
-/// The bloom pass samples 4×4 cells and indexes `columns / STEP`, so a grid whose cell count is
-/// not a multiple of four runs off the end of its texel row — `crates/vikram-companion/src/bloom.rs`
-/// floors where its own doc comment says `ceil`. That is an upstream defect, not a rule of the
-/// renderer; until it is fixed, the overlay asks for a size that does not trip it (at most a
-/// handful of pixels wider than the sphere needs).
-pub fn renderable_side(side: u32, unit: f32) -> u32 {
-    let mut side = side.max(args::MIN_SIZE);
-    let budget = 4 * cell_pixels(unit).max(4) as u32 + 4;
-    for _ in 0..budget {
-        if grid_columns(side, unit) % 4 == 0 {
-            return side;
-        }
-        side += 1;
     }
-    side
 }
 
 /// The overlay's layout settings for a given unit and optional explicit window side.
@@ -208,9 +163,8 @@ mod tests {
     }
 
     #[test]
-    fn the_default_window_renders_without_tripping_the_bloom_pass() {
+    fn the_default_window_renders_a_full_frame() {
         let side = window_side(args::DEFAULT_UNIT, None);
-        assert_eq!(grid_columns(side, args::DEFAULT_UNIT) % 4, 0);
         let frame = vikram_companion::render(
             &vikram_companion::CompanionState::default(),
             side,
@@ -218,21 +172,6 @@ mod tests {
             args::DEFAULT_UNIT,
         );
         assert_eq!(frame.pixels.len(), (side * side * 4) as usize);
-    }
-
-    #[test]
-    fn every_rendered_size_is_a_multiple_of_four_cells() {
-        for unit in [90.0, 180.0, 340.0, 700.0, 1500.0] {
-            for wanted in [40, 97, 134, 220, 301, 640] {
-                let side = renderable_side(wanted, unit);
-                assert_eq!(
-                    grid_columns(side, unit) % 4,
-                    0,
-                    "unit {unit} wanted {wanted} got {side}"
-                );
-                assert!(side >= wanted);
-            }
-        }
     }
 
     #[test]
@@ -245,7 +184,7 @@ mod tests {
     #[test]
     fn an_explicit_size_overrides_the_renderer_sizing() {
         let side = window_side(args::DEFAULT_UNIT, Some(300));
-        assert!((300..304).contains(&side), "got {side}");
+        assert_eq!(side, 300, "got {side}");
         assert_eq!(
             layout_for(args::DEFAULT_UNIT, Some(300)).window,
             side as f64

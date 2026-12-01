@@ -4,13 +4,36 @@ use vikram_contracts::{ActionKind, PermissionRequest, SideEffect, Trust, VikramE
 use crate::SkillRegistry;
 
 use crate::tools::*;
+
+/// The registry the prompt advertises: persona-aware and cached on the runtime, so
+/// `skill.load` resolves exactly the names the catalogue listed — builtins and persona
+/// skills included. Without a live runtime there is no persona; the shared roots, including
+/// the compiled-in builtins, still apply.
+fn registry(ctx: &ToolContext) -> std::sync::Arc<SkillRegistry> {
+    if let Some(inner) = ctx.runtime.as_ref() {
+        let persona = inner.active_persona_skills();
+        return inner
+            .skill_catalog(persona.as_ref().map(|(slug, kind)| (slug.as_str(), *kind)))
+            .registry;
+    }
+    std::sync::Arc::new(SkillRegistry::for_workspace_and_persona(
+        &ctx.workspace_root,
+        &crate::config::vikram_home(),
+        None,
+    ))
+}
+
 pub(crate) struct SkillList;
 
 impl Tool for SkillList {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "skill.list".into(),
-            description: "List available skills (name and description).".into(),
+            description: "List installed skills — versioned procedures and know-how kept on \
+                          disk — as name plus description. Check here before improvising a \
+                          workflow the user may already have; `skill.load` pulls the full \
+                          instructions in."
+                .into(),
             schema: json!({
                 "type": "object",
                 "properties": {}
@@ -29,8 +52,8 @@ impl Tool for SkillList {
     }
 
     fn run(&self, _args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
-        let reg = SkillRegistry::for_workspace(&ctx.workspace_root);
-        let skills = reg.list();
+        let reg = registry(ctx);
+        let skills: Vec<_> = reg.list().into_iter().filter(|s| s.enabled).collect();
         if skills.is_empty() {
             return Ok(ToolOutput {
                 content: "no skills available".into(),
@@ -43,7 +66,7 @@ impl Tool for SkillList {
             .collect::<Vec<_>>()
             .join("\n");
         Ok(ToolOutput {
-            content: truncated(body),
+            content: carried(body, ctx),
             ok: true,
         })
     }
@@ -55,7 +78,10 @@ impl Tool for SkillLoad {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "skill.load".into(),
-            description: "Load a skill's instructions by name.".into(),
+            description: "Load a skill's instructions by name — a versioned procedure, not a \
+                          guess. Reach for one when the task matches a listed skill's description; \
+                          when nothing fits, improvise rather than loading at random."
+                .into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -79,8 +105,12 @@ impl Tool for SkillLoad {
 
     fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         let name = arg_str(args, "name")?;
-        let reg = SkillRegistry::for_workspace(&ctx.workspace_root);
+        let reg = registry(ctx);
         match reg.load(&name) {
+            Some(skill) if !skill.enabled => Ok(ToolOutput {
+                content: format!("skill `{name}` is disabled"),
+                ok: false,
+            }),
             Some(skill) => {
                 let tools = ctx.runtime.as_ref().map(|runtime| &runtime.tools);
                 let admitted = admit_declared(tools, &skill.allowed_tools);
@@ -173,7 +203,10 @@ impl Tool for SkillSearch {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "skill.search".into(),
-            description: "Search available skills by query (name and description).".into(),
+            description: "Search installed skills by name and description — use it when the list \
+                          is long and you need the procedure for this task before writing one \
+                          from scratch."
+                .into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -196,8 +229,12 @@ impl Tool for SkillSearch {
 
     fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         let query = arg_str(args, "query")?;
-        let reg = SkillRegistry::for_workspace(&ctx.workspace_root);
-        let skills = reg.search(&query);
+        let reg = registry(ctx);
+        let skills: Vec<_> = reg
+            .search(&query)
+            .into_iter()
+            .filter(|s| s.enabled)
+            .collect();
         if skills.is_empty() {
             return Ok(ToolOutput {
                 content: "no matching skills".into(),
@@ -210,7 +247,7 @@ impl Tool for SkillSearch {
             .collect::<Vec<_>>()
             .join("\n");
         Ok(ToolOutput {
-            content: truncated(body),
+            content: carried(body, ctx),
             ok: true,
         })
     }
@@ -222,7 +259,9 @@ impl Tool for SkillRead {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "skill.read".into(),
-            description: "Read a resource file bundled with a skill by name and relative path."
+            description: "Read a file bundled inside a skill — references, templates — by name \
+                          and relative path. Use it after `skill.load`, when the instructions \
+                          point at a resource."
                 .into(),
             schema: json!({
                 "type": "object",
@@ -249,10 +288,10 @@ impl Tool for SkillRead {
     fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         let name = arg_str(args, "name")?;
         let rel = arg_str(args, "path")?;
-        let reg = SkillRegistry::for_workspace(&ctx.workspace_root);
+        let reg = registry(ctx);
         match reg.read_resource(&name, &rel) {
             Ok(content) => Ok(ToolOutput {
-                content: truncated(content),
+                content: carried(content, ctx),
                 ok: true,
             }),
             Err(e) => Ok(ToolOutput {

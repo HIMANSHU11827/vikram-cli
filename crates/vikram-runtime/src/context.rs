@@ -135,17 +135,25 @@ const MAX_ENVIRONMENT_MEMO: usize = 64;
 /// byte-identical across steps and the one line that moves.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnvironmentBlock {
-    /// Working directory, platform, git state and the top-level listing. Computed once per turn
-    /// and reused for every step, so it can sit in the provider's cached prefix.
+    /// Working directory, platform, the git branch and the top-level listing. Computed once per
+    /// turn and reused for every step, so it can sit in the provider's cached prefix. The dirty
+    /// counts are deliberately absent: they move every time the agent writes a file, and a change
+    /// here would end the cached prefix ahead of the whole transcript.
     pub stable: String,
     /// The local date and UTC time. It changes, so it is sent after every stable block.
     pub clock: String,
+    /// `N modified, M untracked` when the workspace is a git repository. Volatile like the clock:
+    /// it travels in the suffix so a write during the turn cannot poison the cached prefix.
+    pub churn: Option<String>,
 }
 
-/// Per-turn memo of rendered blocks: the listing and git state are read once per turn, never once
-/// per step and never per tool call. Bounded, oldest first, so one long-running process cannot
-/// grow it without limit.
-static ENVIRONMENT_MEMO: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+/// One memoised entry: the turn+workspace key and its rendered `(stable, churn)` pair.
+type EnvironmentMemoEntry = (String, (String, Option<String>));
+
+/// Per-turn memo of rendered blocks: the listing, git state and churn counts are read once per
+/// turn, never once per step and never per tool call. Bounded, oldest first, so one long-running
+/// process cannot grow it without limit.
+static ENVIRONMENT_MEMO: Mutex<Vec<EnvironmentMemoEntry>> = Mutex::new(Vec::new());
 
 /// The environment block for one turn of one workspace. The stable part is computed on the turn's
 /// first step and returned unchanged for the rest of the turn, even if the agent writes files in
@@ -159,12 +167,13 @@ pub fn environment_block_for_turn(turn: &str, workspace: &Path) -> EnvironmentBl
         guard
             .iter()
             .find(|(seen, _)| seen == &key)
-            .map(|(_, stable)| stable.clone())
+            .map(|(_, (stable, churn))| (stable.clone(), churn.clone()))
     };
     match cached {
-        Some(stable) => EnvironmentBlock {
+        Some((stable, churn)) => EnvironmentBlock {
             stable,
             clock: clock_line(),
+            churn,
         },
         None => {
             let block = environment_block(workspace);
@@ -175,7 +184,7 @@ pub fn environment_block_for_turn(turn: &str, workspace: &Path) -> EnvironmentBl
                 guard.remove(0);
             }
             guard.retain(|(seen, _)| seen != &key);
-            guard.push((key, block.stable.clone()));
+            guard.push((key, (block.stable.clone(), block.churn.clone())));
             block
         }
     }
@@ -186,7 +195,7 @@ pub fn environment_block_for_turn(turn: &str, workspace: &Path) -> EnvironmentBl
 pub fn environment_block(workspace: &Path) -> EnvironmentBlock {
     let cwd = working_directory(workspace);
     let platform = platform_line();
-    let git = git_line(workspace);
+    let (git, churn) = git_facts(workspace);
     let listing = listing_entries(workspace);
     let clock = clock_line();
 
@@ -197,7 +206,11 @@ pub fn environment_block(workspace: &Path) -> EnvironmentBlock {
     if !fits_environment(&stable, &clock) {
         stable = render_environment(&cwd, &platform, None, None);
     }
-    EnvironmentBlock { stable, clock }
+    EnvironmentBlock {
+        stable,
+        clock,
+        churn,
+    }
 }
 
 fn render_environment(
@@ -252,33 +265,45 @@ fn platform_line() -> String {
 }
 
 /// One `git status` per turn: the v2 format carries the branch and every entry, so the branch and
-/// the counts come from the same call. No repository, or no `git` on the machine, reads as "not a
-/// git repository" rather than as a silent omission.
-fn git_line(dir: &Path) -> String {
+/// the counts come from the same call. Returns the stable half — branch only — and the volatile
+/// half — the dirty counts — which the caller sends after the transcript. No repository, or no
+/// `git` on the machine, reads as "not a git repository" rather than as a silent omission.
+fn git_facts(dir: &Path) -> (String, Option<String>) {
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["status", "--porcelain=v2", "--branch"])
+        // A repository can point `core.fsmonitor` at a hook command that `status` runs; these
+        // probes are read-only, so both hook paths are switched off for the one invocation.
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+        ])
         .output();
     let Ok(output) = output else {
-        return "not a git repository".to_owned();
+        return ("not a git repository".to_owned(), None);
     };
     if !output.status.success() {
-        return "not a git repository".to_owned();
+        return ("not a git repository".to_owned(), None);
     }
     let text = String::from_utf8_lossy(&output.stdout);
     match git_summary(&text) {
-        Some(summary) => summary,
+        Some((branch, churn)) => (branch, Some(churn)),
         None => match branch_name(dir) {
-            Some(branch) => format!("branch {branch}"),
-            None => "branch unknown".to_owned(),
+            Some(branch) => (format!("branch {branch}"), None),
+            None => ("branch unknown".to_owned(), None),
         },
     }
 }
 
-/// The branch and counts carried by `git status --porcelain=v2 --branch`. `None` when the output
-/// has no `# branch.head` line, so the caller can fall back rather than invent a branch.
-fn git_summary(porcelain: &str) -> Option<String> {
+/// The branch and counts carried by `git status --porcelain=v2 --branch`, split so the branch can
+/// stay byte-stable while the counts travel as volatile context. `None` when the output has no
+/// `# branch.head` line, so the caller can fall back rather than invent a branch.
+fn git_summary(porcelain: &str) -> Option<(String, String)> {
     let mut branch = None;
     let mut modified = 0usize;
     let mut untracked = 0usize;
@@ -297,8 +322,9 @@ fn git_summary(porcelain: &str) -> Option<String> {
     } else {
         branch
     };
-    Some(format!(
-        "branch {branch}, {modified} modified, {untracked} untracked"
+    Some((
+        format!("branch {branch}"),
+        format!("{modified} modified, {untracked} untracked"),
     ))
 }
 
@@ -306,7 +332,15 @@ fn branch_name(dir: &Path) -> Option<String> {
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "rev-parse",
+            "--abbrev-ref",
+            "HEAD",
+        ])
         .output()
         .ok()?;
     if !output.status.success() {
@@ -1292,8 +1326,11 @@ mod environment_tests {
                          2 R. N... 100644 100644 100644 c d old -> new\n\
                          ? notes.txt\n";
         assert_eq!(
-            git_summary(porcelain).as_deref(),
-            Some("branch main, 2 modified, 1 untracked")
+            git_summary(porcelain),
+            Some((
+                "branch main".to_owned(),
+                "2 modified, 1 untracked".to_owned()
+            ))
         );
         assert_eq!(git_summary("# branch.oid abc\n"), None);
     }

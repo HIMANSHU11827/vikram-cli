@@ -63,7 +63,11 @@ fn native_mismatch_fixture_produces_warning() {
         .with_trust(TrustPolicy::default());
     let catalog = Catalog::discover(&opts);
     // Should have at least one warning (name/dir mismatch).
-    let warnings = catalog.diagnostics_at(vikram_skills::discovery::DiagnosticLevel::Warning);
+    let warnings = catalog
+        .diagnostics
+        .iter()
+        .filter(|d| d.level >= vikram_skills::discovery::DiagnosticLevel::Warning)
+        .count();
     // The mismatch fixture should produce a warning (or be discovered as-is).
     let _ = warnings;
     let _ = catalog;

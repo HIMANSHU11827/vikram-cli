@@ -64,7 +64,10 @@ impl Tool for MemorySave {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "memory.save".into(),
-            description: "Persist a key/value pair to memory.".into(),
+            description: "Persist a key/value pair to durable memory for later sessions — a \
+                          preference, a path, a decision worth keeping. Not this turn's scratch \
+                          work; saving the same key again replaces it."
+                .into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -110,7 +113,10 @@ impl Tool for MemorySearch {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "memory.search".into(),
-            description: "Search memory entries by substring.".into(),
+            description: "Search durable memory by substring — look here before asking the user \
+                          for something they may already have told you. `session.search` finds \
+                          whole past conversations instead of stored facts."
+                .into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -164,7 +170,7 @@ impl Tool for MemorySearch {
             .collect::<Vec<_>>()
             .join("\n");
         Ok(ToolOutput {
-            content: truncated(format!("searched scopes `{searched}`\n{body}")),
+            content: carried(format!("searched scopes `{searched}`\n{body}"), ctx),
             ok: true,
         })
     }
@@ -176,7 +182,9 @@ impl Tool for MemoryList {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "memory.list".into(),
-            description: "List all memory entries in a scope.".into(),
+            description: "List every memory entry in a scope — keys and values — when you do not \
+                          yet know which key holds what `memory.search` would find."
+                .into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -219,7 +227,7 @@ impl Tool for MemoryList {
             .collect::<Vec<_>>()
             .join("\n");
         Ok(ToolOutput {
-            content: truncated(body),
+            content: carried(body, ctx),
             ok: true,
         })
     }
@@ -231,7 +239,9 @@ impl Tool for MemoryDelete {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "memory.delete".into(),
-            description: "Delete a memory entry.".into(),
+            description: "Delete one durable memory entry by key — irreversible; `memory.search` \
+                          or `memory.list` confirms the key first."
+                .into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -375,7 +385,7 @@ impl Tool for MemoryConsolidate {
                     .collect::<Vec<_>>()
                     .join("\n");
                 Ok(ToolOutput {
-                    content: truncated(body),
+                    content: carried(body, ctx),
                     ok: true,
                 })
             }
@@ -410,7 +420,7 @@ impl Tool for MemoryConsolidate {
                     .collect::<Vec<_>>()
                     .join("\n");
                 Ok(ToolOutput {
-                    content: truncated(body),
+                    content: carried(body, ctx),
                     ok: true,
                 })
             }
@@ -464,7 +474,7 @@ impl Tool for MemoryConsolidate {
                     }
                 }
                 Ok(ToolOutput {
-                    content: truncated(body),
+                    content: carried(body, ctx),
                     ok: true,
                 })
             }
@@ -478,7 +488,10 @@ impl Tool for MemoryNote {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "memory.note".into(),
-            description: "Append a free-form note to MEMORY.md or USER.md (Hermes-style).".into(),
+            description: "Append a free-form note to MEMORY.md or USER.md (Hermes-style) — the \
+                          prose files future sessions read. Use it for standing context the user \
+                          states; a single key/value fact belongs in `memory.save`."
+                .into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -517,6 +530,117 @@ impl Tool for MemoryNote {
         Ok(ToolOutput {
             content: format!("noted in {target}"),
             ok: true,
+        })
+    }
+}
+
+/// One tool an external memory provider declared, dispatched back through the provider manager.
+///
+/// The provider's schema is advertised verbatim — the host does not rewrite what the provider
+/// promised. What the host does decide is the permission shape: the `MemoryProvider` trait has
+/// no per-tool effect declaration, so a name whose segments read like a lookup keeps `Read`,
+/// and anything else is treated as a `Write`/`LocalMutation` against the provider's own store.
+/// That is a guess on the conservative side, not a promise the provider can widen.
+pub(crate) struct MemoryProviderTool {
+    name: String,
+    description: String,
+    schema: Value,
+    provider: String,
+}
+
+/// Name segments that mark a provider tool as a read of its store. Matched on `.`/`_`/`-`
+/// separated words so `memory_target` does not read as `get`.
+const PROVIDER_READ_SEGMENTS: &[&str] = &[
+    "search", "get", "list", "read", "query", "recall", "find", "fetch", "lookup", "inspect",
+    "browse", "describe", "show", "status",
+];
+
+fn provider_tool_reads(name: &str) -> bool {
+    name.split(|c: char| !(c.is_alphanumeric()))
+        .any(|segment| PROVIDER_READ_SEGMENTS.contains(&segment.to_lowercase().as_str()))
+}
+
+impl MemoryProviderTool {
+    /// Build the dispatcher for one schema from `MemoryProviderManager::tool_schemas`
+    /// (`{name, description, parameters}`), or `None` when it carries no usable name.
+    pub(crate) fn from_schema(schema: &Value, provider: &str) -> Option<Self> {
+        let name = schema.get("name").and_then(Value::as_str)?.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let description = schema
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("Memory provider tool `{name}`."));
+        let parameters = schema
+            .get("parameters")
+            .or_else(|| schema.get("input_schema"))
+            .filter(|value| value.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+        let description = if provider.is_empty() {
+            description
+        } else {
+            format!("[external memory provider `{provider}`] {description}")
+        };
+        Some(Self {
+            name: name.to_owned(),
+            description,
+            schema: parameters,
+            provider: provider.to_owned(),
+        })
+    }
+}
+
+impl Tool for MemoryProviderTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            schema: self.schema.clone(),
+        }
+    }
+
+    fn permission(&self, _args: &Value) -> Result<PermissionRequest, VikramError> {
+        let (action, side_effect) = if provider_tool_reads(&self.name) {
+            (ActionKind::Read, SideEffect::None)
+        } else {
+            (ActionKind::Write, SideEffect::LocalMutation)
+        };
+        Ok(PermissionRequest::new(
+            action,
+            self.name.clone(),
+            if self.provider.is_empty() {
+                self.name.clone()
+            } else {
+                self.provider.clone()
+            },
+            side_effect,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let Some(runtime) = ctx.runtime.as_ref() else {
+            return Ok(ToolOutput {
+                content: "memory provider tools can only run inside a live session".into(),
+                ok: false,
+            });
+        };
+        let result = runtime
+            .memory_providers()
+            .handle_tool_call(&self.name, args);
+        // Providers answer with a JSON string; an `error` member is the failure shape the
+        // trait's own default returns, so it is the honest `ok` signal available.
+        let ok = serde_json::from_str::<Value>(&result)
+            .ok()
+            .is_none_or(|value| value.get("error").is_none_or(|e| e.is_null()));
+        Ok(ToolOutput {
+            content: carried(result, ctx),
+            ok,
         })
     }
 }
@@ -631,5 +755,55 @@ mod tests {
                 "{action} into global must fail scope check: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_provider_tool_advertises_the_schema_the_provider_declared() {
+        let schema = json!({
+            "name": "mem0_search",
+            "description": "Search mem0.",
+            "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}
+        });
+        let tool = MemoryProviderTool::from_schema(&schema, "mem0").expect("usable schema");
+        let spec = tool.spec();
+        assert_eq!(spec.name, "mem0_search");
+        assert!(spec.description.contains("mem0"), "{}", spec.description);
+        assert_eq!(spec.schema["properties"]["query"]["type"], json!("string"));
+        assert!(MemoryProviderTool::from_schema(&json!({"description": "no name"}), "x").is_none());
+    }
+
+    #[test]
+    fn a_provider_tool_gates_read_by_name_and_everything_else_as_a_write() {
+        let read = MemoryProviderTool::from_schema(
+            &json!({"name": "extmem_recall", "parameters": {}}),
+            "extmem",
+        )
+        .unwrap();
+        let request = read.permission(&json!({})).unwrap();
+        assert_eq!(request.action, ActionKind::Read);
+        assert_eq!(request.side_effect, SideEffect::None);
+
+        let write = MemoryProviderTool::from_schema(
+            &json!({"name": "extmem_store", "parameters": {}}),
+            "extmem",
+        )
+        .unwrap();
+        let request = write.permission(&json!({})).unwrap();
+        assert_eq!(request.action, ActionKind::Write);
+        assert_eq!(request.side_effect, SideEffect::LocalMutation);
+        // `memory_target` must not read as `get`: segments, not substrings.
+        assert!(!provider_tool_reads("extmem_target"));
+    }
+
+    #[test]
+    fn a_provider_tool_without_a_runtime_refuses_instead_of_crashing() {
+        let tool = MemoryProviderTool::from_schema(
+            &json!({"name": "extmem_search", "parameters": {}}),
+            "extmem",
+        )
+        .unwrap();
+        let out = tool.run(&json!({}), &ToolContext::default()).unwrap();
+        assert!(!out.ok);
+        assert!(out.content.contains("live session"), "{}", out.content);
     }
 }

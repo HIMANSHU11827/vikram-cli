@@ -1390,4 +1390,172 @@ mod tests {
             text.len()
         );
     }
+
+    // -- arbitrary-input tests: the chunker must never panic or loop -------------------------
+
+    /// Characters the arbitrary-input generator mixes in: prose, markdown syntax, line endings,
+    /// astral-plane emoji and CJK, so every measurement and fence path sees hostile shapes.
+    const FUZZ_CHARS: &[char] = &[
+        'a', 'Z', '0', ' ', '\n', '\r', '`', '~', '#', '|', '-', '>', '*', '(', ')', '🙂', '日',
+        '　', '\t', '\u{0}', '\u{7f}', '\u{fffd}',
+    ];
+
+    /// Fragments that build fence openers/closers and other structural lines.
+    const FUZZ_FRAGMENTS: &[&str] = &[
+        "a",
+        "word ",
+        " ",
+        "\n",
+        "\r\n",
+        "```",
+        "~~~",
+        "````",
+        "```rust",
+        "``` info `bad`",
+        "# h",
+        "- item",
+        "| a | b |",
+        "para text",
+        "  ",
+        "\t",
+        "```\nbody\n```",
+    ];
+
+    /// A pseudo-random document: fragment runs, single-char runs and lone line endings, so the
+    /// generator hits fences, CRLF, unbreakable words and degenerate whitespace.
+    fn fuzz_text(rng: &mut Rng) -> String {
+        let mut text = String::new();
+        for _ in 0..1 + rng.below(14) {
+            match rng.below(4) {
+                0 => text.push_str(FUZZ_FRAGMENTS[rng.below(FUZZ_FRAGMENTS.len())]),
+                1 => {
+                    let ch = FUZZ_CHARS[rng.below(FUZZ_CHARS.len())];
+                    for _ in 0..rng.below(48) {
+                        text.push(ch);
+                    }
+                }
+                2 => {
+                    for _ in 0..1 + rng.below(16) {
+                        text.push(FUZZ_CHARS[rng.below(FUZZ_CHARS.len())]);
+                    }
+                }
+                _ => text.push_str(if rng.below(3) == 0 { "\r\n" } else { "\n" }),
+            }
+        }
+        text
+    }
+
+    /// The measures a platform can hand `truncate_message`.
+    const FUZZ_MEASURES: [fn(&str) -> usize; 3] = [codepoint_len, utf16_len, str::len];
+
+    /// `truncate_message` on arbitrary text: never panics, never loops, always makes progress,
+    /// and every chunk respects the limit up to the documented single-character escape hatch
+    /// (a chunk cut inside a re-opened fence may overshoot by at most one character plus one line
+    /// ending — see `split_line_to_fit`).
+    #[test]
+    fn truncate_message_never_panics_on_arbitrary_text() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for _ in 0..600 {
+            let text = fuzz_text(&mut rng);
+            let max_len = 8 + rng.below(160);
+            let len_fn = FUZZ_MEASURES[rng.below(FUZZ_MEASURES.len())];
+            let chunks = truncate_message(&text, max_len, len_fn);
+            if text.is_empty() || len_fn(&text) <= max_len {
+                continue;
+            }
+            assert!(!chunks.is_empty(), "non-empty text produced no chunks");
+            // 8 bytes of headroom covers the forced single-char split (max 4 bytes) plus the
+            // synthesized EOL (max 2) plus slack.
+            for chunk in &chunks {
+                assert!(
+                    len_fn(chunk) <= max_len + 8,
+                    "chunk of {} exceeds limit {max_len} by too much: {chunk:?}",
+                    len_fn(chunk)
+                );
+                assert!(!chunk.is_empty(), "an empty chunk was emitted");
+            }
+        }
+    }
+
+    /// `truncate_message` edge cases: empty, all-0xFF-shaped text (max code points), and a
+    /// valid prefix followed by garbage tail at every truncation point of a fenced document.
+    #[test]
+    fn truncate_message_edge_cases() {
+        for max_len in [1usize, 2, 3, 4, 5, 8, 9, 16, 64] {
+            for len_fn in FUZZ_MEASURES {
+                // Empty and whitespace-only (returned verbatim when it fits, else no chunks).
+                assert!(truncate_message("", max_len, len_fn).is_empty());
+                let ws = truncate_message("   \n\t ", max_len, len_fn);
+                assert!(ws.is_empty() || ws == vec!["   \n\t ".to_string()]);
+                // Dense astral text.
+                let dense = "🙂".repeat(200);
+                let chunks = truncate_message(&dense, max_len, len_fn);
+                assert!(!chunks.is_empty());
+                for chunk in &chunks {
+                    assert!(
+                        len_fn(chunk) <= max_len + 8,
+                        "dense chunk {} > {max_len}",
+                        len_fn(chunk)
+                    );
+                }
+            }
+        }
+        // Every strict prefix of a fenced document must terminate.
+        let doc = "```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n\ntrailing prose\n";
+        for cut in 0..=doc.len() {
+            if !doc.is_char_boundary(cut) {
+                continue;
+            }
+            let prefix = &doc[..cut];
+            for len_fn in FUZZ_MEASURES {
+                let chunks = truncate_message(prefix, 24, len_fn);
+                for chunk in &chunks {
+                    assert!(
+                        len_fn(chunk) <= 24 + 8,
+                        "prefix chunk {} > 24",
+                        len_fn(chunk)
+                    );
+                }
+            }
+        }
+        // Golden prefix then garbage tail.
+        let mut garbage = doc.to_string();
+        garbage.push_str("\u{0}\u{fffd}\u{10ffff} `~#|\n\r\n".repeat(30).as_str());
+        for len_fn in FUZZ_MEASURES {
+            let chunks = truncate_message(&garbage, 40, len_fn);
+            assert!(!chunks.is_empty());
+        }
+    }
+
+    /// `split_markdown_atoms` on arbitrary text: never panics, and the atoms always concatenate
+    /// back to the input byte-for-byte.
+    #[test]
+    fn markdown_atoms_never_panic_and_reproduce_input() {
+        let mut rng = Rng(0xDEAD_BEEF_CAFE_F00D);
+        for _ in 0..600 {
+            let text = fuzz_text(&mut rng);
+            let atoms = split_markdown_atoms(&text);
+            let joined: String = atoms.concat();
+            assert_eq!(joined, text, "atoms did not reproduce the input");
+            if text.is_empty() {
+                assert!(atoms.is_empty());
+            }
+        }
+        // Edge shapes: lone CRLF, NULs, unpaired surrogates are impossible in &str but every
+        // scalar value boundary is fair game.
+        for text in [
+            "\r\n",
+            "\n",
+            "\r",
+            "`",
+            "~~",
+            "```",
+            "\u{0}",
+            "🙂\n🙂",
+            "|\n|\n|",
+        ] {
+            let atoms = split_markdown_atoms(text);
+            assert_eq!(atoms.concat(), text);
+        }
+    }
 }

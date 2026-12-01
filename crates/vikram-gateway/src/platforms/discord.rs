@@ -1050,6 +1050,9 @@ pub struct DiscordGateway {
     token: String,
     heartbeat_ms: Mutex<u64>,
     seq: AtomicI64,
+    /// Role ids whose holders the central authorizer treats as pre-approved
+    /// (`DISCORD_ALLOWED_ROLES`). Empty means no role ever verifies.
+    allowed_roles: Vec<String>,
 }
 
 impl DiscordGateway {
@@ -1059,7 +1062,14 @@ impl DiscordGateway {
             token: token.into(),
             heartbeat_ms: Mutex::new(41_250),
             seq: AtomicI64::new(0),
+            allowed_roles: Vec::new(),
         }
+    }
+
+    /// Role ids allowed to skip the allowlist checks, from `DISCORD_ALLOWED_ROLES`.
+    pub fn with_allowed_roles(mut self, roles: Vec<String>) -> Self {
+        self.allowed_roles = roles;
+        self
     }
 
     fn heartbeat_interval(&self) -> u64 {
@@ -1191,14 +1201,14 @@ impl DiscordGateway {
             if value.get("t").and_then(Value::as_str) != Some("MESSAGE_CREATE") {
                 continue;
             }
-            if let Some(event) = parse_discord_message(&value) {
+            if let Some(event) = parse_discord_message(&value, &self.allowed_roles) {
                 return Ok(Some(event));
             }
         }
     }
 }
 
-fn parse_discord_message(payload: &Value) -> Option<MessageEvent> {
+fn parse_discord_message(payload: &Value, allowed_roles: &[String]) -> Option<MessageEvent> {
     let data = payload.get("d")?;
     let author = data.get("author")?;
     if author.get("bot").and_then(Value::as_bool).unwrap_or(false) {
@@ -1229,6 +1239,22 @@ fn parse_discord_message(payload: &Value) -> Option<MessageEvent> {
         .and_then(Value::as_str)
         .map(str::to_owned);
     source.message_id = data.get("id").and_then(Value::as_str).map(str::to_owned);
+    // Guild messages carry `member.roles`; a hit against the configured allowlist is the
+    // adapter-verified role grant the central authorizer's step 5 consumes.
+    if !allowed_roles.is_empty()
+        && data
+            .get("member")
+            .and_then(|member| member.get("roles"))
+            .and_then(Value::as_array)
+            .is_some_and(|roles| {
+                roles.iter().any(|role| {
+                    role.as_str()
+                        .is_some_and(|id| allowed_roles.iter().any(|allowed| allowed == id))
+                })
+            })
+    {
+        source.role_authorized = true;
+    }
 
     let mut event = MessageEvent::new(content, source);
     event.user_id = event.source.user_id.clone();
@@ -2851,5 +2877,38 @@ mod gateway_tests {
         assert_eq!(event.text, "after");
         let sent = socket.sent();
         assert!(sent.iter().any(|value| value["op"] == 1 && value["d"] == 9));
+    }
+
+    #[tokio::test]
+    async fn an_allowed_role_marks_the_source_role_authorized() {
+        let lines = vec![
+            json!({"op": 0, "t": "MESSAGE_CREATE", "s": 1, "d": {
+                "id": "m1", "channel_id": "C1", "guild_id": "G1", "content": "staff here",
+                "author": {"id": "U1", "username": "Mod"},
+                "member": {"roles": ["r-staff", "r-muted"]}
+            }}),
+            json!({"op": 0, "t": "MESSAGE_CREATE", "s": 2, "d": {
+                "id": "m2", "channel_id": "C1", "guild_id": "G1", "content": "pleb here",
+                "author": {"id": "U2", "username": "User"},
+                "member": {"roles": ["r-muted"]}
+            }}),
+            json!({"op": 0, "t": "MESSAGE_CREATE", "s": 3, "d": {
+                "id": "m3", "channel_id": "D1", "content": "dm",
+                "author": {"id": "U3", "username": "Dm"}
+            }}),
+        ]
+        .into_iter()
+        .map(|v| v.to_string())
+        .collect();
+        let socket = MockSocket::new(lines);
+        let gateway = DiscordGateway::new(Arc::clone(&socket) as SharedLineSocket, "bot-token")
+            .with_allowed_roles(vec!["r-staff".to_string()]);
+
+        let staff = gateway.next_event().await.unwrap().expect("staff");
+        assert!(staff.source.role_authorized, "member.roles hit the allowlist");
+        let pleb = gateway.next_event().await.unwrap().expect("pleb");
+        assert!(!pleb.source.role_authorized, "no role overlap, no grant");
+        let dm = gateway.next_event().await.unwrap().expect("dm");
+        assert!(!dm.source.role_authorized, "DMs carry no member.roles");
     }
 }

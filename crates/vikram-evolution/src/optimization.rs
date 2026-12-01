@@ -15,6 +15,12 @@ impl OptimizationEngine {
         &self.store
     }
 
+    /// Every recorded candidate, optionally narrowed to one target. The
+    /// read side of the propose/evaluate/promote lifecycle.
+    pub fn list(&self, target: Option<&str>) -> Result<Vec<OptimizationCandidate>> {
+        self.store.list_candidates(target)
+    }
+
     pub fn propose_candidate(
         &self,
         target: &str,

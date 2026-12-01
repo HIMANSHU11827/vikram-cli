@@ -232,14 +232,15 @@ fn pending_recorded_issues_degrade_then_break_health() {
         HealthStatus::Healthy
     );
 
-    engine
-        .store
-        .save_proposal(&proposal(
-            "p1",
-            ProposalKind::RecordIssue,
-            ProposalStatus::Pending,
-        ))
-        .unwrap();
+    // One distinct issue degrades; identical pending rows are deduped at the source, so each
+    // issue the health math counts must carry its own summary.
+    let mut first = proposal(
+        "p-issue-a",
+        ProposalKind::RecordIssue,
+        ProposalStatus::Pending,
+    );
+    first.summary = "issue-a".to_string();
+    engine.store.save_proposal(&first).unwrap();
     let degraded = engine.mapek.monitor().unwrap();
     assert_eq!(
         degraded.runtime_health.overall_status,
@@ -250,15 +251,14 @@ fn pending_recorded_issues_degrade_then_break_health() {
         HealthStatus::Degraded
     );
 
-    for id in ["p2", "p3"] {
-        engine
-            .store
-            .save_proposal(&proposal(
-                id,
-                ProposalKind::RecordIssue,
-                ProposalStatus::Pending,
-            ))
-            .unwrap();
+    for summary in ["issue-b", "issue-c"] {
+        let mut p = proposal(
+            &format!("p-{summary}"),
+            ProposalKind::RecordIssue,
+            ProposalStatus::Pending,
+        );
+        p.summary = summary.to_string();
+        engine.store.save_proposal(&p).unwrap();
     }
     let unhealthy = engine.mapek.monitor().unwrap();
     assert_eq!(
@@ -717,17 +717,17 @@ fn opportunities_are_derived_from_recorded_failures() {
 #[test]
 fn store_aggregates_cover_proposals_and_jobs() {
     let engine = engine();
-    for (id, status) in [
-        ("p1", ProposalStatus::Pending),
-        ("p2", ProposalStatus::Pending),
-        ("p3", ProposalStatus::Approved),
-        ("p4", ProposalStatus::Rejected),
-        ("p5", ProposalStatus::Applied),
+    // Distinct summaries: two identical pending rows would (correctly) dedupe into one.
+    for (id, summary, status) in [
+        ("p1", "s1", ProposalStatus::Pending),
+        ("p2", "s2", ProposalStatus::Pending),
+        ("p3", "s3", ProposalStatus::Approved),
+        ("p4", "s4", ProposalStatus::Rejected),
+        ("p5", "s5", ProposalStatus::Applied),
     ] {
-        engine
-            .store
-            .save_proposal(&proposal(id, ProposalKind::AddMemory, status))
-            .unwrap();
+        let mut p = proposal(id, ProposalKind::AddMemory, status);
+        p.summary = summary.to_string();
+        engine.store.save_proposal(&p).unwrap();
     }
     let stats = engine.store.proposal_stats().unwrap();
     assert_eq!(stats.total, 5);

@@ -48,7 +48,7 @@ Bots, Hives, and a durable work board.
 - **Hive**: group chat of agents/bots/mixed. Not an entity. Supports sequential and parallel
   execution.
 - **Hive roster**: reusable group configuration for hives (JSON at `~/.vikram/hive-roster.json`,
-  with `hive_rosters` / `hive_roster_members` tables in the store).
+  managed by `HiveRosterManager`).
 - **Ticket**: one persistent unit of work shared by Hive teams, independent bots and sub-agents.
   Carries owner, participants, permissions, conversation, assignments, progress, history, reports.
 
@@ -78,7 +78,7 @@ concurrent multi-table writes; append-only journal per session.
 
 ## Permissions
 
-Deny-first policy + mandatory floor + posture modes, all runtime-enforced. In the default `ask`
+Deny-first policy + mandatory floor + posture modes, all runtime-enforced. In the default `accept edit`
 posture reads run, in-workspace writes run, ordinary in-workspace commands run (a denylist always
 stops for a prompt: privilege escalation, disk formatting, out-of-workspace recursive deletes and
 redirects, download-piped-to-shell, `git push`), and read-only network fetches run while network

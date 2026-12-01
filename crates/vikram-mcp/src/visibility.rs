@@ -31,7 +31,6 @@ pub struct ServerVisibility {
     pub server_name: String,
     pub visibility: Visibility,
     pub exposed_tools: Vec<String>,
-    pub authorized_clients: Vec<String>,
 }
 
 impl ServerVisibility {
@@ -40,7 +39,6 @@ impl ServerVisibility {
             server_name,
             visibility: Visibility::Public,
             exposed_tools: Vec::new(),
-            authorized_clients: Vec::new(),
         }
     }
 }
@@ -151,6 +149,15 @@ impl VisibilityManager {
         self.entries
             .get(name)
             .map(|e| e.visibility.is_public())
+            .unwrap_or(false)
+    }
+
+    /// An empty `exposed_tools` list means every tool on a public server may run; a
+    /// non-empty list is an allowlist of the server's tool names.
+    pub fn is_exposed(&self, name: &str, tool: &str) -> bool {
+        self.entries
+            .get(name)
+            .map(|e| e.exposed_tools.is_empty() || e.exposed_tools.iter().any(|t| t == tool))
             .unwrap_or(false)
     }
 

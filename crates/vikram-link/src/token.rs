@@ -5,7 +5,7 @@
 //! token file would lock every linked device out at once.
 
 use crate::tier::Tier;
-use crate::time::{humanize_ms, now_ms, parse_duration};
+use crate::time::{humanize_ms, parse_duration};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -178,11 +178,13 @@ impl TokenStore {
         &self.path
     }
 
-    pub fn owner(&self) -> Option<&str> {
+    #[cfg(test)]
+    pub(crate) fn owner(&self) -> Option<&str> {
         self.state.owner.as_deref()
     }
 
-    pub fn tokens(&self) -> &[TokenRecord] {
+    #[cfg(test)]
+    pub(crate) fn tokens(&self) -> &[TokenRecord] {
         &self.state.tokens
     }
 
@@ -510,20 +512,6 @@ impl TapSort for Vec<TokenSummary> {
         });
         self
     }
-}
-
-/// A timestamp for a token file, or "never".
-pub fn seen_label(ms: Option<u64>) -> String {
-    match ms {
-        Some(ms) => crate::time::iso8601(ms),
-        None => "never".to_owned(),
-    }
-}
-
-/// The `now` a caller should pass in. Kept here so a test can inject a clock through the same
-/// functions the server uses.
-pub fn clock() -> u64 {
-    now_ms()
 }
 
 #[cfg(test)]

@@ -298,28 +298,47 @@ fn publish(shared: &Arc<Mutex<Tracked>>, position: Option<Point>, availability: 
     }
 }
 
+/// The longest the event socket's pending bytes may grow before they are drained or dropped.
+///
+/// A `mousemove` line is a few dozen bytes and every other event is ignored, so anything past
+/// this is a flood or a line that never ends — either way the buffer is bounded, not grown.
+const MAX_PENDING_BYTES: usize = 16 * 1024;
+
 /// Read whatever the event socket has buffered and return the newest pointer motion in it.
 fn drain_events(stream: &mut Option<UnixStream>, pending: &mut String) -> Option<Point> {
     let mut chunk = [0u8; 4096];
+    let mut latest = None;
     loop {
         let outcome = {
             let Some(stream) = stream.as_mut() else {
-                return latest_in(pending);
+                return latest_in(pending).or(latest);
             };
             stream.read(&mut chunk)
         };
         match outcome {
             Ok(0) => {
                 *stream = None;
-                return latest_in(pending);
+                return latest_in(pending).or(latest);
             }
-            Ok(read) => pending.push_str(&String::from_utf8_lossy(&chunk[..read])),
+            Ok(read) => {
+                pending.push_str(&String::from_utf8_lossy(&chunk[..read]));
+                if pending.len() > MAX_PENDING_BYTES {
+                    // A flood of whole lines is drained for its newest motion; a partial line
+                    // too long to be one is dropped outright.
+                    if let Some(point) = latest_in(pending) {
+                        latest = Some(point);
+                    }
+                    if pending.len() > MAX_PENDING_BYTES {
+                        pending.clear();
+                    }
+                }
+            }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                return latest_in(pending);
+                return latest_in(pending).or(latest);
             }
             Err(_) => {
                 *stream = None;
-                return latest_in(pending);
+                return latest_in(pending).or(latest);
             }
         }
     }
@@ -424,6 +443,63 @@ mod tests {
         assert_eq!(latest_in(&mut pending), None);
         pending.push_str("0,20\n");
         assert_eq!(latest_in(&mut pending), Some(Point::new(10.0, 20.0)));
+    }
+
+    /// Drain `stream` until `writer` has finished, then once more for the tail it left behind.
+    /// Returns the newest motion seen and leaves `pending` as the last call left it.
+    fn drain_until_done(
+        stream: &mut Option<UnixStream>,
+        pending: &mut String,
+        writer: JoinHandle<()>,
+    ) -> Option<Point> {
+        let mut latest = None;
+        while !writer.is_finished() {
+            if let Some(point) = drain_events(stream, pending) {
+                latest = Some(point);
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        writer.join().unwrap();
+        // The writer is gone, so the socket ends: this read takes the rest and sees the close.
+        drain_events(stream, pending).or(latest)
+    }
+
+    #[test]
+    fn an_event_line_that_never_ends_cannot_grow_the_buffer() {
+        let (reader, mut writer) = UnixStream::pair().expect("a socket pair");
+        reader.set_nonblocking(true).expect("nonblocking reads");
+        // One partial line, longer than the cap and with no newline in sight.
+        let flood = "mousemove>>1".repeat(MAX_PENDING_BYTES);
+        let writer = thread::spawn(move || {
+            writer.write_all(flood.as_bytes()).expect("the flood");
+        });
+        let mut pending = String::new();
+        let mut stream = Some(reader);
+        assert_eq!(drain_until_done(&mut stream, &mut pending, writer), None);
+        assert!(
+            pending.len() <= MAX_PENDING_BYTES,
+            "an unterminated flood is dropped, not kept: {} bytes",
+            pending.len()
+        );
+    }
+
+    #[test]
+    fn a_flood_of_whole_event_lines_keeps_the_newest_motion() {
+        let (reader, mut writer) = UnixStream::pair().expect("a socket pair");
+        reader.set_nonblocking(true).expect("nonblocking reads");
+        let mut flood = String::new();
+        for index in 0..3_000 {
+            flood.push_str(&format!("mousemove>>{index}, 0\n"));
+        }
+        assert!(flood.len() > MAX_PENDING_BYTES);
+        let writer = thread::spawn(move || {
+            writer.write_all(flood.as_bytes()).expect("the flood");
+        });
+        let mut pending = String::new();
+        let mut stream = Some(reader);
+        let point = drain_until_done(&mut stream, &mut pending, writer);
+        assert_eq!(point, Some(Point::new(2_999.0, 0.0)));
+        assert!(pending.len() <= MAX_PENDING_BYTES);
     }
 
     #[test]

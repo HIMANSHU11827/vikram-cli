@@ -6,10 +6,27 @@
 
 use clap::Subcommand;
 use std::path::PathBuf;
+use std::sync::Arc;
 use vikram_link::time::{iso8601, now_ms, parse_duration, remaining_label};
 use vikram_link::token::{link_dir, max_temp_ms};
 use vikram_link::{AddRequest, Lifetime, Server, ServerConfig, TokenStore, TokenSummary};
 use vikram_runtime::config::Config;
+
+/// The daemon's event store, seen through the link API's trigger routes. Firing a hook writes a
+/// `webhook` event into the same `daemon_events` table `vikram cron signal` writes to, so jobs
+/// subscribed with `on webhook:<name>` wake on the daemon's next tick — no daemon dependency in
+/// `vikram-link`, and no second event format to keep in step.
+struct DaemonTriggers;
+
+impl vikram_link::TriggerSink for DaemonTriggers {
+    fn fire(&self, name: &str, detail: &str) -> Result<String, String> {
+        vikram_daemon::cli::webhook_fire(name, detail)
+    }
+
+    fn hooks(&self) -> Result<Vec<String>, String> {
+        vikram_daemon::cli::webhook_hooks()
+    }
+}
 
 #[derive(Debug, Subcommand)]
 pub enum LinkAction {
@@ -109,6 +126,7 @@ fn serve(
         .map_err(|e| e.to_string())?;
     let handle = runtime.handle();
 
+    let server = server.with_triggers(Arc::new(DaemonTriggers));
     let now = now_ms();
     let store = TokenStore::at_home()?;
     let live = store
@@ -127,7 +145,7 @@ fn serve(
         "  from another machine: ssh -N -L 7717:127.0.0.1:7717 <this host>, then use http://127.0.0.1:7717"
     );
     println!(
-        "  endpoints: GET /health, GET /sessions, POST /sessions/{{id}}/submit, GET /events (WebSocket)"
+        "  endpoints: GET /health, GET /sessions, POST /sessions/{{id}}/submit, GET /events (WebSocket)\n  triggers:  POST /triggers/<name>, GET /triggers (admin or main token; jobs subscribe with `on webhook:<name>`)"
     );
 
     server.serve(handle, tokio.handle().clone())

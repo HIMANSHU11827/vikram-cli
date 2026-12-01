@@ -516,7 +516,7 @@ impl Tool for MediaPlay {
             Err(refusal) => return Err(VikramError::ProviderRejected(refusal)),
         };
         // The same tier as `shell.run`: playback starts a program and reads the network, so
-        // `Smart` must not auto-run it and a saved allow rule can still cover it.
+        // `Auto` must not auto-run it and a saved allow rule can still cover it.
         Ok(PermissionRequest::new(
             ActionKind::Execute,
             "media.play",

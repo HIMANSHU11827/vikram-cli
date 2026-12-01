@@ -8,7 +8,7 @@ vikram daemon status|health|start [--foreground]|stop|restart|install|uninstall|
 vikram daemon quiet [START] [END] [--off]
 vikram daemon presence|sleep|doze|wake
 vikram cron list|show|history|add|edit|pause|resume|run|remove
-vikram heartbeat status|run|enable|disable|pause|resume
+vikram heartbeat status|run|enable|disable|pause|resume|interval <ms>
 vikram jobs list|inspect|cancel
 ```
 

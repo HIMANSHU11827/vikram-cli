@@ -9,8 +9,6 @@ use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// Liveness. Answerable without a token, and by every tier that has one.
-    Health,
     ListSessions,
     ReadEvents,
     Submit,
@@ -22,12 +20,17 @@ pub enum Action {
     ListTokens,
     ManageTokens,
     ReadAudit,
+    /// Firing a webhook hook (`POST /triggers/<name>`): an external system's way to raise a daemon
+    /// event. Main and admin only — a fired hook can wake jobs, so it is not a read-tier act.
+    FireTrigger,
+    /// Listing the hook names something subscribes to (`GET /triggers`). Same tiers as firing:
+    /// the list tells an automation exactly what it can set off.
+    ListTriggers,
 }
 
 impl Action {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Action::Health => "health",
             Action::ListSessions => "sessions",
             Action::ReadEvents => "events",
             Action::Submit => "submit",
@@ -37,13 +40,14 @@ impl Action {
             Action::ListTokens => "list-tokens",
             Action::ManageTokens => "manage-tokens",
             Action::ReadAudit => "audit",
+            Action::FireTrigger => "fire-trigger",
+            Action::ListTriggers => "list-triggers",
         }
     }
 
     /// The phrase a 403 uses: "tier `bot:alpha` may not <this>".
     fn phrase(&self) -> &'static str {
         match self {
-            Action::Health => "read health",
             Action::ListSessions => "list sessions",
             Action::ReadEvents => "read the event stream",
             Action::Submit => "submit a turn",
@@ -53,6 +57,8 @@ impl Action {
             Action::ListTokens => "list link tokens",
             Action::ManageTokens => "mint or revoke link tokens",
             Action::ReadAudit => "read the audit log",
+            Action::FireTrigger => "fire a webhook trigger",
+            Action::ListTriggers => "list webhook triggers",
         }
     }
 }
@@ -98,7 +104,7 @@ pub fn authorize(
     target: Option<&Target>,
 ) -> Result<(), Denial> {
     match action {
-        Action::Health | Action::ListSessions | Action::ReadEvents => Ok(()),
+        Action::ListSessions | Action::ReadEvents => Ok(()),
         Action::Submit => {
             let Some(target) = target else {
                 return Err(forbidden(tier, action, "no session was named"));
@@ -124,12 +130,12 @@ pub fn authorize(
                 ))
             }
         }
-        Action::ListApprovals => match tier {
+        Action::ListApprovals | Action::FireTrigger | Action::ListTriggers => match tier {
             Tier::Admin | Tier::Main => Ok(()),
             _ => Err(forbidden(
                 tier,
                 action,
-                "approvals belong to the owner and the root assistant",
+                "this belongs to the owner and the root assistant",
             )),
         },
         Action::AnswerApproval { persist } => match (tier, persist) {
@@ -229,6 +235,21 @@ mod tests {
         ] {
             assert!(can("admin", action, None), "admin may {}", action.as_str());
             for tier in ["main", "bots", "bot:alpha", "team", "team:alpha", "read"] {
+                assert!(
+                    !can(tier, action, None),
+                    "`{tier}` may not {}",
+                    action.as_str()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn triggers_belong_to_main_and_admin() {
+        for action in [Action::FireTrigger, Action::ListTriggers] {
+            assert!(can("admin", action, None), "admin may {}", action.as_str());
+            assert!(can("main", action, None), "main may {}", action.as_str());
+            for tier in ["bots", "bot:alpha", "team", "team:alpha", "read"] {
                 assert!(
                     !can(tier, action, None),
                     "`{tier}` may not {}",

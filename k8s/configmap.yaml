@@ -12,9 +12,10 @@ data:
   #
   #  * The struct is `#[serde(default)]` without `deny_unknown_fields`, so a misspelled key is
   #    silently ignored and the default quietly applies. `"max_step"` looks fine and does nothing.
-  #  * `mode` is deserialised from the snake_case Rust variant name (policy.rs:99-100), NOT from the
-  #    short form the CLI and journal use. Valid here: ask, accept_edits, plan, smart, unattended,
-  #    yolo, allow_list. Writing "edit-ok" or "allow-list" fails to parse.
+  #  * `mode` is deserialised through `PermissionMode::parse` (policy.rs), which accepts the
+  #    canonical names and every spelling earlier versions wrote. Canonical names here:
+  #    ask, accept edit, plan, auto, unattended, bypass, allow list. Legacy spellings like
+  #    "edit-ok", "smart", "yolo" and "allow-list" still load.
   #  * "ask" is correct even for a headless pod: the daemon raises a job session from Ask to
   #    Unattended by itself (crates/vikram-daemon/src/runner.rs:151-153), so nothing waits on a
   #    human who is not there. Do not "fix" this to unattended.

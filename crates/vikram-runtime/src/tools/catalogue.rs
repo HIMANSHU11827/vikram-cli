@@ -283,6 +283,260 @@ const REFINEMENTS: &[Refinement] = &[
                       actually happened.",
         params: &[],
     },
+    Refinement {
+        name: "ticket.create",
+        description: "Open a ticket — the shared multi-agent work record several agents \
+                      coordinate through (participants, assignments, a message journal). Use it \
+                      for work more than one agent works on; a solo queue item a session claims \
+                      and finishes is `kanban.*`. You become the owner and may post with \
+                      `ticket.message`.",
+        params: &[],
+    },
+    Refinement {
+        name: "ticket.list",
+        description: "List tickets — the shared work record other agents coordinate on — \
+                      optionally filtered by status or kind. For the claimable work queue use \
+                      `kanban.list` instead.",
+        params: &[],
+    },
+    Refinement {
+        name: "ticket.show",
+        description: "Show one ticket in full: row fields, participants and the last messages \
+                      its visibility rules let you read. Read before posting so the journal stays \
+                      the record of what actually happened.",
+        params: &[],
+    },
+    Refinement {
+        name: "ticket.message",
+        description: "Post a message to a ticket's journal as this session's identity. Only the \
+                      owner and write-capable participants may post — the manager refuses anyone \
+                      else, and `visibility: internal` needs admin. This is how agents coordinate \
+                      on a ticket; it is not the turn's reply to the user.",
+        params: &[],
+    },
+    Refinement {
+        name: "ticket.add_participant",
+        description: "Add a participant to a ticket — the shared multi-agent record — so \
+                      another agent, bot or user can read, post and be assigned work on it. Only \
+                      the ticket owner and admin participants may staff it; a member with write \
+                      access can post but not add anyone. New members default to read+write, no \
+                      admin.",
+        params: &[
+            ("id", "the ticket id"),
+            (
+                "key",
+                "participant key, e.g. `bot:name` or an agent name — the same key space ticket.show prints",
+            ),
+            (
+                "kind",
+                "participant kind: agent (default), bot, user, hive_member",
+            ),
+            ("role", "label for the role, e.g. member or reviewer; `member` when omitted"),
+            ("can_read", "may read the journal (default true)"),
+            (
+                "can_write",
+                "may post messages and take assignments (default true)",
+            ),
+            (
+                "can_admin",
+                "may staff the ticket and post internal notes (default false)",
+            ),
+        ],
+    },
+    Refinement {
+        name: "ticket.remove_participant",
+        description: "Remove a participant from a ticket. Only the owner and admin participants \
+                      may staff it, and the ticket owner cannot be removed — their key is what \
+                      ownership and admin checks resolve against.",
+        params: &[
+            ("id", "the ticket id"),
+            ("key", "participant key to remove, as ticket.show prints it"),
+        ],
+    },
+    Refinement {
+        name: "ticket.assign",
+        description: "Assign work on a ticket to a participant — the unit of staffed work \
+                      several agents divide a ticket into. Only the owner and admin participants \
+                      may create assignments; the assignee should already be a participant \
+                      (`ticket.add_participant`) or the assignment points at a key nobody can \
+                      claim. Creating one moves an `open` ticket to `in_progress`.",
+        params: &[
+            ("id", "the ticket id"),
+            (
+                "assignee",
+                "participant key the work is assigned to, in the ticket's key space",
+            ),
+            ("title", "what this piece of work is"),
+            ("description", "the brief the assignee reads"),
+            (
+                "kind",
+                "the assignee's participant kind: agent (default), bot, user, hive_member",
+            ),
+        ],
+    },
+    Refinement {
+        name: "ticket.assignments",
+        description: "List the assignments on a ticket: who each piece of work went to, its \
+                      status and title. `ticket.show` covers participants and the journal; this is \
+                      the work-division half of the same record.",
+        params: &[("id", "the ticket id")],
+    },
+    // The thin one-liners below were too short to choose a tool by; each says what it does and
+    // which sibling to prefer when two look alike.
+    Refinement {
+        name: "skill.load",
+        description: "Load a skill's full instructions into this session. `skill.list` and \
+                      `skill.search` find it first; loading is what makes its steps followable.",
+        params: &[],
+    },
+    Refinement {
+        name: "computer.type",
+        description: "Type text into the focused window on the desktop. Needs a display; when \
+                      the desktop family is hidden, find it with `tools.search`.",
+        params: &[],
+    },
+    Refinement {
+        name: "code.review",
+        description: "Collect this session's file changes into a review summary — what changed, \
+                      where, and what to check — before calling the work done.",
+        params: &[],
+    },
+    Refinement {
+        name: "browser.fetch",
+        description: "Fetch a URL and return its content as text. For a rendered page use \
+                      `browser.open`; for pixels `browser.screenshot`.",
+        params: &[],
+    },
+    Refinement {
+        name: "plugin.uninstall",
+        description: "Remove an installed plugin's directory. Reversible by reinstalling; \
+                      `plugin.list` shows what is installed first.",
+        params: &[],
+    },
+    Refinement {
+        name: "bot.create",
+        description: "Save a bot profile (name, role, description, optional soul) that sessions \
+                      can run as; `bot.list` and `bot.show` read the store.",
+        params: &[],
+    },
+    Refinement {
+        name: "bot.list",
+        description: "List saved bot profiles — name, role and description — before showing or \
+                      running one.",
+        params: &[],
+    },
+    Refinement {
+        name: "bot.show",
+        description: "Show one saved bot profile in full — role, description, soul — before \
+                      delegating work to it.",
+        params: &[],
+    },
+    Refinement {
+        name: "hive.create",
+        description: "Create a named hive — a group of bots sharing a delegated task; staff it \
+                      with `hive.delegate`.",
+        params: &[],
+    },
+    Refinement {
+        name: "bot.run",
+        description: "Run a task as a saved bot persona in its own session — soul and role \
+                      apply, memory persists. One specialist job; a group is `hive.delegate`.",
+        params: &[],
+    },
+    Refinement {
+        name: "hive.add_member",
+        description: "Add a bot (id or name from `bot.list`) to a hive's roster — required \
+                      before `hive.delegate agent=` can reach it.",
+        params: &[],
+    },
+    Refinement {
+        name: "hive.delegate",
+        description: "Delegate a task to a hive's members and collect their bounded answers; \
+                      the brief must stand alone.",
+        params: &[],
+    },
+    Refinement {
+        name: "hive.delete",
+        description: "Delete a hive and its roster — irreversible, so check `hive.show` first if \
+                      anyone still needs it.",
+        params: &[],
+    },
+    Refinement {
+        name: "hive.list",
+        description: "List hives and their members — which bots share which delegated work.",
+        params: &[],
+    },
+    Refinement {
+        name: "hive.remove_member",
+        description: "Remove a bot from a hive's roster — it stops receiving that hive's \
+                      delegated tasks; the bot profile itself is untouched.",
+        params: &[],
+    },
+    Refinement {
+        name: "hive.show",
+        description: "Show one hive in full — members, delegated tasks and their state.",
+        params: &[],
+    },
+    Refinement {
+        name: "session.read",
+        description: "Read one past session's full transcript once `session.search` has \
+                      named it — the whole conversation, tail-first when it is long.",
+        params: &[],
+    },
+    Refinement {
+        name: "memory.delete",
+        description: "Delete one durable memory entry by key — irreversible; `memory.search` \
+                      confirms the key first.",
+        params: &[],
+    },
+    Refinement {
+        name: "memory.list",
+        description: "List durable memory entries in a scope — keys and values — when search \
+                      terms are not yet known.",
+        params: &[],
+    },
+    Refinement {
+        name: "permission.check",
+        description: "Ask policy whether an action would be permitted now, without running it — \
+                      a dry run for risky calls.",
+        params: &[],
+    },
+    Refinement {
+        name: "process",
+        description: "List or kill OS processes by pid — the escape hatch when `shell.run ps` or \
+                      `kill` is not enough.",
+        params: &[],
+    },
+    Refinement {
+        name: "session.search",
+        description: "Full-text search across past session transcripts (FTS5): what was said \
+                      before, not what was saved to memory.",
+        params: &[],
+    },
+    Refinement {
+        name: "test_run",
+        description: "Run `cargo test` (or `command`) and report the result. Prefer `test.run`, \
+                      which detects the project's real test framework.",
+        params: &[],
+    },
+    Refinement {
+        name: "build_check",
+        description: "Run `cargo build` (or `command`) and report the result. Prefer `build.run`, \
+                      which detects the project's real build system.",
+        params: &[],
+    },
+    Refinement {
+        name: "git.log",
+        description: "Show recent commit history, `limit` commits (default 20). `git.diff` for \
+                      changes; `git` covers status/diff/log/branch/show in one call.",
+        params: &[],
+    },
+    Refinement {
+        name: "git_log",
+        description: "Show recent commit history, `limit` commits (default 20). `git.diff` for \
+                      changes; `git` covers status/diff/log/branch/show in one call.",
+        params: &[],
+    },
 ];
 
 /// Rewrite one tool's prose without touching its wire shape.
@@ -346,12 +600,22 @@ impl ToolSearch {
             .cloned()
             .collect();
         let disabled = self.disabled.lock().expect("disabled lock").clone();
-        tools
+        let mut specs: Vec<ToolSpec> = tools
             .into_iter()
             .map(|tool| tool.spec())
             .filter(|spec| !disabled.contains(&spec.name))
             .map(refine)
-            .collect()
+            .collect();
+        // One capability, one spelling: the same dedup `admit` applies to a request, so a
+        // search never offers `git.commit` and `git_commit` as two tools.
+        let names: BTreeSet<String> = specs.iter().map(|spec| spec.name.clone()).collect();
+        specs.retain(
+            |spec| match crate::tools::families::alias_canonical(&spec.name) {
+                Some(canonical) => !names.contains(canonical),
+                None => true,
+            },
+        );
+        specs
     }
 }
 
@@ -360,11 +624,11 @@ impl Tool for ToolSearch {
         ToolSpec {
             name: "tools.search".into(),
             description:
-                "Find a tool this request did not carry, by name or by what it does, and get its \
-                          schema back. It searches every registered tool — playback, browser, desktop, \
-                          code index, research, plugins, the skill browser, the verification ledger — \
-                          so nothing is out of reach. Try it before imitating a capability with \
-                          `shell.run`. A match stays callable for the rest of the session."
+                "Find a tool this request did not carry, by name or by what it does. It searches \
+                          every registered tool — playback, browser, desktop, code index, research, \
+                          plugins, the skill browser, the verification ledger — so nothing is out \
+                          of reach. Try it before imitating a capability with `shell.run`. A match \
+                          stays callable for the rest of the session; pass `full` for its schema now."
                     .into(),
             schema: serde_json::json!({
                 "type": "object",
@@ -375,7 +639,11 @@ impl Tool for ToolSearch {
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "maximum tools to return with their schemas (default 6, capped at 20)"
+                        "description": "maximum tools to return (default 8, capped at 20)"
+                    },
+                    "full": {
+                        "type": "boolean",
+                        "description": "embed each match's full JSON schema (default: name, description and parameter names only)"
                     }
                 },
                 "required": ["query"]
@@ -400,10 +668,17 @@ impl Tool for ToolSearch {
 
     fn run(&self, args: &Value, _ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         let query = arg_str(args, "query")?;
+        let full = match args.get("full") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => {
+                return Err(VikramError::ToolInput("`full` must be a boolean".into()));
+            }
+        };
         let limit = args
             .get("limit")
             .and_then(Value::as_u64)
-            .unwrap_or(6)
+            .unwrap_or(8)
             .clamp(1, 20) as usize;
         let matches = rank(&self.catalogue(), &query, limit);
         if matches.is_empty() {
@@ -421,19 +696,45 @@ impl Tool for ToolSearch {
                 sticky.insert(spec.name.clone());
             }
         }
-        let body = serde_json::to_string_pretty(&matches).unwrap_or_default();
+        // The compact answer is the point: a match's schema is already on its way with the next
+        // request (that is what sticky means), so embedding twenty schemas here would spend the
+        // digest ceiling on bytes the model is about to be sent anyway. `full` keeps the old
+        // behaviour for a caller that wants the contract in the same breath as the discovery.
+        let body = if full {
+            serde_json::to_string_pretty(&matches).unwrap_or_default()
+        } else {
+            matches
+                .iter()
+                .map(|spec| {
+                    let params = spec
+                        .schema
+                        .get("properties")
+                        .and_then(Value::as_object)
+                        .map(|properties| properties.keys().cloned().collect::<Vec<_>>().join(", "))
+                        .unwrap_or_default();
+                    format!("- {} — {} (params: {params})", spec.name, spec.description)
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         Ok(ToolOutput {
             content: format!(
-                "{} tool(s) are now callable for the rest of this session:\n{body}",
-                matches.len()
+                "{} tool(s) are now callable for the rest of this session — call them by name; \
+                 their schemas arrive with the next request{}:\n{body}",
+                matches.len(),
+                if full { " (embedded below)" } else { "" }
             ),
             ok: true,
         })
     }
 }
 
-/// Rank the catalogue against a query. Pure so the ordering can be tested without a registry: a
-/// name hit outranks a description hit, and the full query as a name prefix outranks both.
+/// Rank the catalogue against a query. Pure so the ordering can be tested without a registry.
+///
+/// The order is deliberate: an exact name beats a name that merely contains the query, which
+/// beats a name built from the query's words (`run tests` finds `test.run` because `test` and
+/// `run` are its segments), which beats a description hit. Terms are matched against name
+/// segments before substrings so `test` scores `test.run` higher than `latest`.
 pub(crate) fn rank(specs: &[ToolSpec], query: &str, limit: usize) -> Vec<ToolSpec> {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
@@ -443,20 +744,36 @@ pub(crate) fn rank(specs: &[ToolSpec], query: &str, limit: usize) -> Vec<ToolSpe
         .split(|c: char| !c.is_alphanumeric())
         .filter(|term| term.len() > 1)
         .collect();
+    // "test run", "test_run" and "test.run" are the same name to a caller; compare on words.
+    let query_words = terms.join(" ");
 
     let mut scored: Vec<(u32, &ToolSpec)> = specs
         .iter()
         .filter_map(|spec| {
             let name = spec.name.to_lowercase();
             let description = spec.description.to_lowercase();
+            let segments: Vec<&str> = name
+                .split(['.', '_', '-'])
+                .filter(|segment| !segment.is_empty())
+                .collect();
+            let name_words = segments.join(" ");
             let mut score = 0;
             if name == query {
                 score += 100;
+            } else if name_words == query_words && !query_words.is_empty() {
+                score += 90;
             } else if name.contains(&query) {
                 score += 50;
+            } else if !query_words.is_empty() && name_words.contains(&query_words) {
+                score += 45;
+            }
+            if description.contains(&query) {
+                score += 5;
             }
             for term in &terms {
-                if name.contains(term) {
+                if segments.contains(term) {
+                    score += 12;
+                } else if name.contains(term) {
                     score += 10;
                 }
                 if description.contains(term) {
@@ -610,7 +927,7 @@ mod tests {
     }
 
     #[test]
-    fn search_returns_a_deferred_schema_and_makes_it_sticky() {
+    fn search_returns_a_compact_entry_and_makes_the_tool_sticky() {
         let registry = registry();
         let search = registry.searcher();
 
@@ -620,13 +937,19 @@ mod tests {
 
         assert!(output.ok, "{}", output.content);
         assert!(
-            output.content.contains("media.play"),
-            "the deferred playback tool must match: {}",
+            output.content.contains("- media.play —"),
+            "the deferred playback tool must match, as a one-line entry: {}",
             output.content
         );
         assert!(
-            output.content.contains("\"description\""),
-            "the full schema comes back, not just a name"
+            output.content.contains("(params:"),
+            "the entry names the parameters without the schema: {}",
+            output.content
+        );
+        assert!(
+            !output.content.contains("\"description\""),
+            "the default answer is compact — the schema rides the next request: {}",
+            output.content
         );
         assert!(
             registry.sticky_names().contains("media.play"),
@@ -640,6 +963,49 @@ mod tests {
                 .iter()
                 .any(|spec| spec.name == "media.play"),
             "a discovered tool rides the next request"
+        );
+    }
+
+    #[test]
+    fn search_with_full_embeds_the_schema_on_request() {
+        let registry = registry();
+        let search = registry.searcher();
+
+        let output = search
+            .run(
+                &json!({"query": "play music", "full": true}),
+                &ToolContext::default(),
+            )
+            .expect("the search runs");
+
+        assert!(output.ok, "{}", output.content);
+        assert!(
+            output.content.contains("\"description\""),
+            "`full` keeps the old behaviour: the schema comes back in the same breath: {}",
+            output.content
+        );
+        assert!(output.content.contains("media.play"));
+    }
+
+    #[test]
+    fn search_defaults_to_eight_matches() {
+        let registry = registry();
+        let search = registry.searcher();
+
+        let output = search
+            .run(&json!({"query": "a"}), &ToolContext::default())
+            .expect("the search runs");
+
+        assert!(output.ok, "{}", output.content);
+        let entries = output
+            .content
+            .lines()
+            .filter(|line| line.starts_with("- "))
+            .count();
+        assert!(
+            entries <= 8,
+            "the default page is small: {entries} entries\n{}",
+            output.content
         );
     }
 
@@ -689,7 +1055,10 @@ mod tests {
                 .expect("the search runs");
             assert!(output.ok, "`{name}`: {}", output.content);
             assert!(
-                output.content.contains(&format!("\"name\": \"{name}\"")),
+                output
+                    .content
+                    .lines()
+                    .any(|line| line.starts_with(&format!("- {name} "))),
                 "`{name}` cannot be discovered: {}",
                 output.content
             );
@@ -751,7 +1120,10 @@ mod tests {
             .expect("the search runs");
 
         assert!(
-            !output.content.contains("\"name\": \"media.play\""),
+            !output
+                .content
+                .lines()
+                .any(|line| line.starts_with("- media.play ")),
             "a disabled tool must not come back from discovery: {}",
             output.content
         );
@@ -781,5 +1153,77 @@ mod tests {
     #[test]
     fn an_empty_query_matches_nothing() {
         assert!(rank(&[spec("fs.read")], "   ", 5).is_empty());
+    }
+
+    #[test]
+    fn a_query_in_plain_words_finds_the_tool_named_for_it() {
+        let specs = vec![
+            ToolSpec {
+                name: "test.run".into(),
+                description: "Detect the test framework and run tests.".into(),
+                schema: json!({"type": "object"}),
+            },
+            ToolSpec {
+                name: "shell.run".into(),
+                description: "Run one shell command in the workspace.".into(),
+                schema: json!({"type": "object"}),
+            },
+        ];
+
+        let ranked = rank(&specs, "run tests", 5);
+
+        assert_eq!(
+            ranked[0].name, "test.run",
+            "the tool whose name is built from the query's words outranks a substring hit"
+        );
+    }
+
+    #[test]
+    fn every_advertised_tool_spec_carries_a_real_description() {
+        let registry = registry();
+        let thin: Vec<String> = registry
+            .specs()
+            .into_iter()
+            .filter(|spec| spec.description.trim().chars().count() < 40)
+            .map(|spec| {
+                format!(
+                    "{} ({} chars)",
+                    spec.name,
+                    spec.description.trim().chars().count()
+                )
+            })
+            .collect();
+        assert!(
+            thin.is_empty(),
+            "these advertised tools have a description too thin to choose by: {thin:?}"
+        );
+    }
+
+    #[test]
+    fn the_catalogue_offers_one_spelling_of_each_alias_pair() {
+        let registry = registry();
+        let search = registry.searcher();
+
+        let output = search
+            .run(
+                &json!({"query": "git commit", "limit": 20}),
+                &ToolContext::default(),
+            )
+            .expect("the search runs");
+
+        assert!(output.ok, "{}", output.content);
+        assert!(
+            output.content.contains("git.commit"),
+            "the canonical spelling must be offered: {}",
+            output.content
+        );
+        assert!(
+            !output
+                .content
+                .lines()
+                .any(|line| line.starts_with("- git_commit ")),
+            "the alias must not be offered beside its canonical spelling: {}",
+            output.content
+        );
     }
 }

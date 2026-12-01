@@ -3,8 +3,10 @@
 //! A preset is a JSON file under `~/.vikram/presets/<name>.json` holding a
 //! strictly-validated subset of `Config`: model/provider selection, context
 //! window and budgeting, memory provider, fallback and title models, posture,
-//! and the `context.*`/`search.*` blocks — leaf by leaf, so applying one never
-//! resets a sibling field the preset does not mention.
+//! companion placement, and the `context.*`/`search.*`/`security.*` blocks —
+//! leaf by leaf, so applying one never resets a sibling field the preset does
+//! not mention. `--set` accepts exactly the keys `vikram config set` does
+//! ([`crate::settings::SETTING_KEYS`]); the two surfaces cannot drift.
 //!
 //! Secrets are structurally absent: `Config` stores only `api_key_env`, the
 //! *name* of the variable holding the key, and presets carry that name and
@@ -25,55 +27,16 @@ use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use vikram_contracts::PermissionMode;
 use vikram_runtime::config::{
-    Config, FallbackEndpoint, SearchBackend, ThinkingEffort, config_path, vikram_home,
+    CompanionMode, Config, FallbackEndpoint, SearchBackend, ThinkingEffort, config_path,
+    vikram_home,
 };
 
 /// The only preset format this build reads and writes.
 const PRESET_VERSION: u64 = 1;
 
-/// Keys `--set` accepts, for the error message when one is refused.
-const ALLOWED_KEYS: &[&str] = &[
-    "model",
-    "provider",
-    "base_url",
-    "fallback_model",
-    "fallback_endpoints",
-    "memory_provider",
-    "api_key_env",
-    "context_window",
-    "workspace_root",
-    "max_steps",
-    "max_output_tokens",
-    "stream_silence_secs",
-    "learning_review_every",
-    "memory_nudge_interval",
-    "verification_nudge_limit",
-    "title_model",
-    "ascii_fallback",
-    "thinking",
-    "thinking_budget_tokens",
-    "thinking_effort",
-    "mode",
-    "security.ask_for_every_command",
-    "security.allow_push",
-    "context.auto_compact",
-    "context.trigger_percent",
-    "context.keep_recent",
-    "context.auto_compact_limit",
-    "context.safety_margin_percent",
-    "context.tool_output_ceiling",
-    "context.memory_retrieval",
-    "context.memory_budget_tokens",
-    "context.project_budget_tokens",
-    "context.delegation_budget_tokens",
-    "context.hive_budget_tokens",
-    "context.max_live_workers",
-    "context.worker_budget_tokens",
-    "search.backend",
-    "search.api_key_env",
-    "search.brave_endpoint",
-    "search.bing_endpoint",
-];
+/// Keys `--set` accepts, for the error message when one is refused. The same
+/// table `vikram config set` implements — one list, so the two cannot drift.
+const ALLOWED_KEYS: &[&str] = crate::settings::SETTING_KEYS;
 
 #[derive(Debug, Subcommand)]
 pub enum PresetsAction {
@@ -210,7 +173,7 @@ pub struct PresetContext {
 }
 
 /// The `security.*` block of a preset: the two command-posture leaves the
-/// runtime reads from config. The floor flags (`disable_yolo`,
+/// runtime reads from config. The floor flags (`disable_bypass` (and its `disable_yolo` alias),
 /// `disable_auto_approve`, `disable_always_allow`, `allowed_modes`) are
 /// deliberately absent — presets may not widen what the layer above allows.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -291,6 +254,9 @@ pub struct PresetConfig {
     pub thinking_effort: Option<Option<ThinkingEffort>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<PermissionMode>,
+    /// Where the desktop companion was last put: `off`, `docked` or `cursor`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub companion: Option<CompanionMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub security: Option<PresetSecurity>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -434,6 +400,7 @@ fn capture(config: &Config) -> PresetConfig {
         thinking_budget_tokens: Some(config.thinking_budget_tokens),
         thinking_effort: Some(config.thinking_effort),
         mode: Some(config.mode),
+        companion: Some(config.companion),
         security: Some(PresetSecurity {
             ask_for_every_command: Some(config.security.ask_for_every_command),
             allow_push: Some(config.security.allow_push),
@@ -527,6 +494,9 @@ fn apply_to(config: &mut Config, preset: &PresetConfig) {
     }
     if let Some(v) = preset.mode {
         config.mode = v;
+    }
+    if let Some(v) = preset.companion {
+        config.companion = v;
     }
     if let Some(security) = &preset.security {
         if let Some(v) = security.ask_for_every_command {
@@ -743,6 +713,14 @@ fn set_field(pc: &mut PresetConfig, key: &str, raw: &str) -> Result<(), String> 
         "mode" => {
             pc.mode =
                 Some(PermissionMode::parse(raw).ok_or_else(|| format!("unknown mode `{raw}`"))?);
+        }
+        "companion" => {
+            pc.companion = Some(CompanionMode::parse(raw).ok_or_else(|| {
+                format!(
+                    "unknown companion placement `{raw}`; choose from {}",
+                    CompanionMode::NAMES
+                )
+            })?);
         }
         "security.ask_for_every_command" => {
             security_of(pc).ask_for_every_command = Some(parse_bool(raw)?);
@@ -1181,6 +1159,7 @@ fn is_signal_key(key: &str) -> bool {
             | "thinking_budget_tokens"
             | "thinking_effort"
             | "mode"
+            | "companion"
             | "auto_compact"
             | "trigger_percent"
             | "keep_recent"
@@ -1975,5 +1954,35 @@ mod tests {
         )
         .unwrap();
         assert!(lines[0].contains("no recurring"), "{lines:?}");
+    }
+
+    #[test]
+    fn preset_set_and_config_set_cover_the_same_key_table() {
+        let mut seen = std::collections::HashSet::new();
+        for key in crate::settings::SETTING_KEYS {
+            assert!(seen.insert(*key), "duplicate key `{key}` in SETTING_KEYS");
+            // A value nothing parses still proves the arm exists: only the
+            // fallthrough arm answers "unknown ...", so any other outcome —
+            // Ok or a parse refusal — means both surfaces know the key.
+            let mut config = Config::default();
+            if let Err(err) = crate::settings::apply_setting(&mut config, key, "probe") {
+                assert!(
+                    !err.starts_with("unknown key"),
+                    "`config set` does not know `{key}`: {err}"
+                );
+            }
+            let mut preset = PresetConfig::default();
+            if let Err(err) = set_field(&mut preset, key, "probe") {
+                assert!(
+                    !err.contains("unknown preset key"),
+                    "`presets --set` does not know `{key}`: {err}"
+                );
+            }
+        }
+        assert_eq!(
+            ALLOWED_KEYS,
+            crate::settings::SETTING_KEYS,
+            "the preset allowlist is the config-set table, not a copy of it"
+        );
     }
 }

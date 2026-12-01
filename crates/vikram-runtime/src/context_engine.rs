@@ -7,6 +7,8 @@
 
 use vikram_contracts::{Block, Message, Role};
 
+use crate::provider::ToolSpec;
+
 /// Where a context-window figure came from. The interface shows this, because a limit the operator
 /// typed and a limit we assumed are not equally trustworthy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,8 +258,35 @@ const MESSAGE_FRAMING: u64 = 4;
 const IMAGE_TOKEN_ESTIMATE: u64 = 850;
 /// A tool call costs its name plus JSON scaffolding on top of its arguments.
 const TOOL_CALL_FRAMING: u64 = 8;
+/// The range calibration may move the ratio inside. A ratio outside it would mean the structural
+/// counter is wrong by more than this factor, which is a bug in the counter rather than a ratio.
+const CALIBRATION_MIN: f64 = 0.4;
+const CALIBRATION_MAX: f64 = 2.5;
+
+/// The one price of one array of tool declarations, in the one unit every caller shares.
+///
+/// Admission (the families ceiling) and reporting (the context budget) both call this. They used to
+/// price the same array separately — a raw count for the ceiling, a calibrated one for the budget —
+/// so a surface could be admitted as 5,000 tokens and reported as 2.5× that.
+///
+/// The estimator is pinned at the top of its clamp because a schema block is built from the
+/// catalogue, not from the conversation: there is no reported usage that could correct it, and a
+/// ceiling that moved with a session's learned ratio would admit a surface it later could not
+/// afford. The top of the clamp is the most a provider can charge, which is what a ceiling binds on.
+pub fn tool_schema_tokens(specs: &[ToolSpec]) -> u64 {
+    let encoded = serde_json::to_string(specs).unwrap_or_default();
+    TokenEstimator::calibrated_ceiling().estimate_text(&encoded)
+}
 
 impl TokenEstimator {
+    /// The calibration a block is priced with when no reported usage could ever correct it.
+    pub fn calibrated_ceiling() -> Self {
+        Self {
+            ratio: CALIBRATION_MAX,
+            observations: 0,
+        }
+    }
+
     pub fn estimate_text(&self, text: &str) -> u64 {
         (self.estimate_raw(text) as f64 * self.ratio).ceil() as u64
     }
@@ -296,10 +325,10 @@ impl TokenEstimator {
             return;
         }
         let observed = reported as f64 / estimated as f64;
-        let observed = observed.clamp(0.4, 2.5);
+        let observed = observed.clamp(CALIBRATION_MIN, CALIBRATION_MAX);
         let weight = (1.0_f64 / (self.observations as f64 + 1.0)).min(0.5);
         self.ratio = self.ratio * (1.0 - weight) + observed * weight;
-        self.ratio = self.ratio.clamp(0.4, 2.5);
+        self.ratio = self.ratio.clamp(CALIBRATION_MIN, CALIBRATION_MAX);
         self.observations += 1;
     }
 

@@ -11,8 +11,8 @@ use vikram_contracts::{Block, Message, Role, VikramError};
 use crate::config::{Config, ThinkingEffort};
 use crate::error::Result;
 use crate::provider::{
-    CompletionRequest, Provider, ProviderEvent, ProviderStream, ThinkingConfig,
-    accepts_reasoning_effort,
+    CompletionRequest, Provider, ProviderEvent, ProviderStream, ThinkingConfig, Usage, UsageSlot,
+    accepts_reasoning_effort, record_when_finished,
 };
 
 pub struct OpenAiProvider {
@@ -23,6 +23,9 @@ pub struct OpenAiProvider {
     context_window: Option<u64>,
     /// Whether this endpoint may be asked to reason, and at which level.
     thinking: ThinkingConfig,
+    /// What the last completed response reported, cached prompt tokens included. Read by the
+    /// runtime through [`Provider::last_usage`]; the stream fills it on `Finished`.
+    usage: UsageSlot,
 }
 
 impl std::fmt::Debug for OpenAiProvider {
@@ -91,6 +94,7 @@ impl OpenAiProvider {
             api_key: api_key.into(),
             context_window,
             thinking: ThinkingConfig::disabled(),
+            usage: crate::provider::usage_slot(),
         }
     }
 
@@ -547,6 +551,10 @@ impl Provider for OpenAiProvider {
         self.context_window
     }
 
+    fn last_usage(&self) -> Option<Usage> {
+        crate::provider::read_usage(&self.usage)
+    }
+
     fn stream(&self, request: CompletionRequest) -> ProviderStream {
         let (tx, rx) =
             tokio::sync::mpsc::channel::<std::result::Result<ProviderEvent, VikramError>>(64);
@@ -555,6 +563,7 @@ impl Provider for OpenAiProvider {
         let api_key = self.api_key.clone();
         let mut body = build_request_body(&request, self.thinking);
         let mut stream_options_stripped = false;
+        let usage = std::sync::Arc::clone(&self.usage);
 
         tokio::spawn(async move {
             let mut attempt = 0u32;
@@ -704,6 +713,7 @@ impl Provider for OpenAiProvider {
                             let _ = tx.send(Err(VikramError::ProviderRejected(text))).await;
                             return;
                         }
+                        record_when_finished(&usage, &events, || pending.usage());
                         if !deliver_events(&tx, events, &mut finished).await {
                             return;
                         }
@@ -725,6 +735,7 @@ impl Provider for OpenAiProvider {
                         let _ = tx.send(Err(VikramError::ProviderRejected(text))).await;
                         return;
                     }
+                    record_when_finished(&usage, &events, || pending.usage());
                     if !deliver_events(&tx, events, &mut finished).await {
                         return;
                     }
@@ -732,8 +743,10 @@ impl Provider for OpenAiProvider {
             }
 
             if !finished {
+                let events = finish_pending(&mut pending);
+                record_when_finished(&usage, &events, || pending.usage());
                 let mut sent_finish = false;
-                for event in finish_pending(&mut pending) {
+                for event in events {
                     if matches!(event, ProviderEvent::Finished { .. }) {
                         sent_finish = true;
                     }
@@ -1011,7 +1024,12 @@ struct ToolAccumulator {
 #[derive(Debug, Default)]
 struct StreamState {
     calls: BTreeMap<usize, ToolAccumulator>,
-    finish: Option<(Option<u64>, Option<u64>)>,
+    finish: Option<Usage>,
+    /// The most recent full report, kept beside `finish` because `finish` is consumed the moment
+    /// the terminal event is emitted while the cache figures still have to reach the provider's
+    /// slot. `Usage::default()` until a usage block arrives, so an endpoint that reports nothing
+    /// records nothing.
+    reported: Usage,
     /// An error the provider reported *inside* a 200 response. OpenAI-compatible endpoints do this
     /// once the headers are out: the failure is in the body, and ignoring it turns a broken request
     /// into an empty answer.
@@ -1021,6 +1039,14 @@ struct StreamState {
     finish_reason: Option<String>,
     /// Set once the truncation note has been emitted, so `[DONE]` and end-of-stream cannot repeat it.
     truncation_noted: bool,
+}
+
+impl StreamState {
+    /// Everything the stream knows about this completion's cost, in the provider-neutral shape
+    /// the runtime journals.
+    fn usage(&self) -> Usage {
+        self.reported
+    }
 }
 
 fn stream_state() -> StreamState {
@@ -1085,20 +1111,33 @@ fn parse_sse_line(line: &str, state: &mut StreamState) -> Option<Vec<ProviderEve
     }
 
     if let Some(usage) = value.get("usage").filter(|v| !v.is_null()) {
-        let input = usage.get("prompt_tokens").and_then(Value::as_u64);
-        let output = usage.get("completion_tokens").and_then(Value::as_u64);
-        if input.is_some() || output.is_some() {
+        let reported = Usage {
+            input_tokens: usage.get("prompt_tokens").and_then(Value::as_u64),
+            output_tokens: usage.get("completion_tokens").and_then(Value::as_u64),
+            // Absent on every endpoint that does not do implicit caching, and then it stays
+            // `None`: a missing `cached_tokens` is not a report of zero cached tokens.
+            cached_prompt_tokens: usage
+                .get("prompt_tokens_details")
+                .and_then(|details| details.get("cached_tokens"))
+                .and_then(Value::as_u64),
+            // The chat-completions wire has one cached number and no cache writes.
+            cache_read_tokens: None,
+            cache_creation_tokens: None,
+        };
+        if reported.is_reported() {
             if !state.calls.is_empty() {
-                state.finish = Some((input, output));
+                state.reported = reported;
+                state.finish = Some(reported);
                 return None;
             }
+            state.reported = reported;
             let mut events = Vec::new();
             if let Some(note) = truncation_note(state) {
                 events.push(note);
             }
             events.push(ProviderEvent::Finished {
-                input_tokens: input,
-                output_tokens: output,
+                input_tokens: reported.input_tokens,
+                output_tokens: reported.output_tokens,
             });
             return Some(events);
         }
@@ -1223,10 +1262,10 @@ fn finish_pending(state: &mut StreamState) -> Vec<ProviderEvent> {
         call.id = id;
         events.push(ProviderEvent::ToolCall(call));
     }
-    if let Some((input, output)) = state.finish.take() {
+    if let Some(reported) = state.finish.take() {
         events.push(ProviderEvent::Finished {
-            input_tokens: input,
-            output_tokens: output,
+            input_tokens: reported.input_tokens,
+            output_tokens: reported.output_tokens,
         });
     }
     events
@@ -1772,7 +1811,7 @@ mod tests {
         );
         // A usage chunk can precede `[DONE]`; the failure must not swallow the finish that
         // follows it.
-        pending.finish = Some((None, None));
+        pending.finish = Some(Usage::default());
         let events = finish_pending(&mut pending);
         match events.first() {
             Some(ProviderEvent::ToolCallRejected { call, content }) => {
@@ -2349,5 +2388,89 @@ mod tests {
             }
             other => panic!("expected a final refusal, got {other:?}"),
         }
+    }
+
+    // ---- cache accounting ----------------------------------------------------------------
+
+    /// OpenAI reports the cached prefix inside `prompt_tokens`, so the rate is the cached part
+    /// over the whole prompt — no addition, or the cached tokens would be counted twice.
+    #[test]
+    fn cached_prompt_tokens_reach_the_recorded_usage() {
+        let mut pending = stream_state();
+        let events = parse_sse_line(
+            r#"data: {"choices":[],"usage":{"prompt_tokens":10000,"completion_tokens":40,"prompt_tokens_details":{"cached_tokens":2500}}}"#,
+            &mut pending,
+        )
+        .unwrap_or_default();
+        assert_eq!(
+            events.last(),
+            Some(&ProviderEvent::Finished {
+                input_tokens: Some(10_000),
+                output_tokens: Some(40),
+            }),
+            "the billed counts are unchanged: {events:?}"
+        );
+
+        let provider = OpenAiProvider::new("http://127.0.0.1:9/v1", "m", "k", None);
+        record_when_finished(&provider.usage, &events, || pending.usage());
+        let usage = provider
+            .last_usage()
+            .expect("the endpoint reported a usage block");
+
+        assert_eq!(usage.cached_prompt_tokens, Some(2_500));
+        assert_eq!(usage.cache_read_tokens, None);
+        assert_eq!(usage.cache_creation_tokens, None);
+        assert_eq!(usage.cache_hit_rate(), Some(0.25));
+    }
+
+    #[test]
+    fn a_usage_block_without_cached_tokens_records_none_and_no_hit_rate() {
+        let mut pending = stream_state();
+        let events = parse_sse_line(
+            r#"data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3}}"#,
+            &mut pending,
+        )
+        .unwrap_or_default();
+
+        let provider = OpenAiProvider::new("http://127.0.0.1:9/v1", "m", "k", None);
+        record_when_finished(&provider.usage, &events, || pending.usage());
+        let usage = provider.last_usage().expect("a usage block was reported");
+
+        assert_eq!(
+            usage.cached_prompt_tokens, None,
+            "an endpoint that never said `cached_tokens` did not say zero"
+        );
+        assert_eq!(
+            usage.cache_hit_rate(),
+            None,
+            "no cache figure means the hit rate is unknown, not 0%"
+        );
+        assert_eq!(usage.input_tokens, Some(12));
+    }
+
+    /// A usage chunk that arrives while a tool call is still being assembled is held until the
+    /// call flushes. The cache numbers have to survive that wait, or every tool-calling turn
+    /// would journal its cache figures as unknown.
+    #[test]
+    fn a_deferred_usage_report_still_carries_the_cache_counters() {
+        let mut pending = stream_state();
+        parse_sse_line(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"fs-_read","arguments":"{}"}}]}}]}"#,
+            &mut pending,
+        );
+        parse_sse_line(
+            r#"data: {"choices":[],"usage":{"prompt_tokens":400,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":300}}}"#,
+            &mut pending,
+        );
+        let events = parse_sse_line("data: [DONE]", &mut pending).unwrap_or_default();
+
+        let provider = OpenAiProvider::new("http://127.0.0.1:9/v1", "m", "k", None);
+        record_when_finished(&provider.usage, &events, || pending.usage());
+        let usage = provider
+            .last_usage()
+            .expect("the deferred report was flushed");
+
+        assert_eq!(usage.cached_prompt_tokens, Some(300));
+        assert_eq!(usage.cache_hit_rate(), Some(0.75));
     }
 }

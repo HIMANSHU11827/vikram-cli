@@ -1,12 +1,13 @@
 //! Retrievable spillover for tool output too large to carry in context.
 //!
 //! An oversized result is digested before it is journaled, so the transcript stays inside the
-//! budget. The bytes are not thrown away: the original is written under the session's own directory
-//! before the digest is built, and the digest names the handle, so `output.read` can hand back any
-//! slice of it. The order is the guarantee — what the pointer advertises is the copy that was
-//! persisted, so a body cut before it got here (`tools::truncated`) is reported as cut instead of
-//! being passed off as complete. The store is per-session by construction — a handle from another
-//! session's directory is not addressable, and the id charset makes traversal impossible.
+//! budget. The bytes are not thrown away: `tools::carried` stores the original here *before* it
+//! cuts the preview, and the preview names the handle, so `output.read` can hand back any slice of
+//! it. The order is the guarantee — what the pointer advertises is the copy that was persisted, so
+//! a body cut before it got here (`tools::truncated`, the no-spool fallback) is reported as cut
+//! instead of being passed off as complete. The store is per-session by construction — a handle
+//! from another session's directory is not addressable, and the id charset makes traversal
+//! impossible.
 
 use std::path::{Path, PathBuf};
 use vikram_contracts::SessionId;
@@ -18,6 +19,23 @@ pub const SPILL_READ_LIMIT: usize = 12_000;
 /// store reads it: a copy containing it is not the original, and saying so is the difference
 /// between a recoverable middle and a confident lie.
 pub const ELIDED_MARKER: &str = "bytes elided";
+
+/// `compaction::digest_tool_output` marks its own cut with this. A copy carrying it was digested
+/// before it was written here, so paging it hands back a body with a hole nobody named.
+const DIGEST_MARKER: &str = "characters to hold context";
+
+/// FNV-1a over the body, so a handle is derived from the bytes rather than handed out from a table:
+/// the same result written twice lands on the same file, and a resume can name the copy it already
+/// has. The length is in the name too, so even a hash collision could not pass one body off as
+/// another. Not a security hash — the id charset is what keeps a handle from escaping this directory.
+fn content_id(text: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("out-{}-{hash:016x}", text.len())
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Spill {
@@ -69,6 +87,16 @@ impl Spill {
         Some(name.trim_end_matches(".txt").to_string())
     }
 
+    /// Store a body the tool itself persisted before cutting it, and return its handle.
+    ///
+    /// The funnel (`tools::carried`) calls this before building the preview, which is the one order
+    /// in which the middle the preview omits is what the handle serves back. `None` means there is
+    /// no store, or the write failed: the caller must fall back to an honest cut, never to a
+    /// preview that points at nothing.
+    pub fn store(&self, text: &str) -> Option<String> {
+        self.write(&content_id(text), text)
+    }
+
     /// Where the file for `id` lives, created on demand but not written.
     ///
     /// A command's own log belongs beside the spooled results: named this way it is paged by the
@@ -99,16 +127,16 @@ impl Spill {
                 "output {id}: {total} characters, nothing at offset {offset}"
             ));
         }
-        let was_cut = text.contains(ELIDED_MARKER);
+        let was_cut = text.contains(ELIDED_MARKER) || text.contains(DIGEST_MARKER);
+        let note = if was_cut {
+            "\n[note: this stored copy was already cut before it was spooled — the marker in it \
+             names the span that is missing, and that span is not in this file, so this page is not \
+             the complete output]"
+        } else {
+            ""
+        };
         Ok(format!(
-            "output {id}: characters {offset}..{end} of {total}\n{window}{}",
-            if was_cut {
-                format!(
-                    "\n[note: this stored copy was already cut before it was spooled — `{ELIDED_MARKER}` marks where, and the span it names is not in this file]"
-                )
-            } else {
-                String::new()
-            }
+            "output {id}: characters {offset}..{end} of {total}\n{window}{note}"
         ))
     }
 }
@@ -122,6 +150,28 @@ pub fn pointer(id: &str, omitted_chars: usize) -> String {
     format!(
         "\n\n[{omitted_chars} characters of the middle are not above; the copy that was written to \
          this session's output spool is `{id}`, paged with output.read(id=\"{id}\", offset, limit)]"
+    )
+}
+
+/// The block a tool puts *first* when it spooled the original itself (`tools::carried`).
+///
+/// It leads the preview because a later digest keeps the head of what it is given: a handle named
+/// only at the seam would be the first thing dropped, and dropping the pointer while keeping the
+/// promise is how a model ends up with a preview and no way back. It says the middle is on disk and
+/// names the exact call that returns it.
+pub fn carried_pointer(id: &str, total_bytes: usize, omitted_bytes: usize) -> String {
+    format!(
+        "[spilled: all {total_bytes} bytes are on this session's output spool as `{id}`, so the \
+         middle is on disk, not lost. Page it with output.read(id=\"{id}\", offset, limit) — the \
+         head and tail below are only the preview; {omitted_bytes} bytes lie between them]\n\n"
+    )
+}
+
+/// The seam marker inside a `carried` preview, where the head and the tail were joined.
+pub fn carried_seam(id: &str, omitted_bytes: usize) -> String {
+    format!(
+        "\n… [{omitted_bytes} bytes of the middle are on disk under `{id}`, not lost — page them \
+         with output.read]…\n"
     )
 }
 
@@ -216,6 +266,23 @@ mod tests {
         assert!(
             read.contains("is not in this file"),
             "the note is explicit that the span is gone: {read}"
+        );
+    }
+
+    #[test]
+    fn a_copy_digested_before_it_was_spooled_is_named_as_cut() {
+        let home = tempfile::tempdir().unwrap();
+        let spill = Spill::for_session(home.path(), &session());
+        let digested = crate::compaction::digest_tool_output(&"z".repeat(40_000), 4_000);
+        let handle = spill.write("call-10", &digested).unwrap();
+        let read = spill.read(&handle, 0, 200).unwrap();
+        assert!(
+            read.contains("already cut before it was spooled"),
+            "the other cut marker is caught too: {read}"
+        );
+        assert!(
+            read.contains("not the complete output"),
+            "a hole is never served as a whole body: {read}"
         );
     }
 

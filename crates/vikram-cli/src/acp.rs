@@ -4,20 +4,26 @@
 //! `session/new` and `session/prompt`, runs each prompt as a real Vikram turn on a real session,
 //! and streams the answer back as `session/update` notifications.
 //!
-//! What this cannot do, because the crate's server loop is a sequential reader and the agent has
-//! no channel to the client:
+//! What this cannot do:
 //!
-//! - `session/cancel` is dropped before any handler sees it (the loop discards notifications), and
-//!   no line is read while a prompt is running, so a turn cannot be interrupted from the editor.
-//! - agent→client requests (`session/request_permission`, `fs/*`, `terminal/*`) cannot be sent,
-//!   so approvals are answered by the runtime's own posture: an `ask` posture is downgraded to
-//!   `unattended`, which runs workspace commands and refuses prompts and network writes.
+//! - agent→client `fs/*` and `terminal/*` requests are never sent — Vikram's own
+//!   tools do not ask the host for them. `session/request_permission` IS sent: an
+//!   approval reaches the host as a real permission prompt, and a host that does
+//!   not answer (or answers no) is a denial, never a silent allow.
 //! - `cwd` from `session/new` is not applied; the runtime confines every session to the workspace
 //!   root in its configuration.
+//!
+//! `session/cancel` IS honoured: the server runs with a notification tap, so a cancel sent
+//! while a prompt is blocked reaches `RuntimeHandle::cancel` on the reader thread and the turn
+//! ends with `stopReason: "cancelled"`.
 
 use crate::chat::{self, Outcome, TurnSurface};
 use std::io::Write;
-use vikram_acp::{AcpServer, InitializeParams, NewSessionParams, PromptParams};
+use std::sync::{Arc, Mutex};
+use vikram_acp::{
+    AcpServer, CancelParams, ClientLink, InitializeParams, NewSessionParams, PermissionOption,
+    PromptParams, RequestPermissionParams, RequestPermissionResult,
+};
 use vikram_contracts::SessionId;
 use vikram_runtime::Runtime;
 use vikram_runtime::RuntimeHandle;
@@ -40,8 +46,32 @@ pub fn serve(config: Config) -> Result<(), String> {
         "vikram: acp serve on stdio (protocol {PROTOCOL_VERSION}, agent vikram {})",
         env!("CARGO_PKG_VERSION")
     );
+    let cancel_slot = Arc::clone(&host.cancel_slot);
     AcpServer::new("vikram")
-        .run(|method, params| host.dispatch(&async_rt, method, params))
+        .run_with_notify(
+            |method, params, link| host.dispatch(&async_rt, method, params, link),
+            move |method, params| {
+                if method != "session/cancel" {
+                    return;
+                }
+                let Some(session_id) = params
+                    .as_ref()
+                    .and_then(|value| serde_json::from_value::<CancelParams>(value.clone()).ok())
+                    .map(|params| params.session_id)
+                else {
+                    return;
+                };
+                let handle = cancel_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(handle) = handle {
+                    // Unknown or idle sessions are harmless: `begin_turn` resets the
+                    // token, so a cancel that lands between turns cancels nothing.
+                    let _ = handle.cancel(&SessionId::new(session_id));
+                }
+            },
+        )
         .map_err(|err| format!("acp serve: {err}"))
 }
 
@@ -57,6 +87,10 @@ struct Agent {
 struct Host {
     config: Config,
     agent: Option<Agent>,
+    /// The live runtime handle, mirrored for the notification thread: a
+    /// `session/cancel` arrives while `session/prompt` still holds the dispatch
+    /// thread, so it cannot go through `dispatch` — it reads this slot instead.
+    cancel_slot: Arc<Mutex<Option<RuntimeHandle>>>,
 }
 
 impl Host {
@@ -64,6 +98,7 @@ impl Host {
         Self {
             config,
             agent: None,
+            cancel_slot: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -72,6 +107,7 @@ impl Host {
         async_rt: &tokio::runtime::Runtime,
         method: &str,
         params: Option<serde_json::Value>,
+        link: &ClientLink,
     ) -> (Option<serde_json::Value>, Option<vikram_acp::JsonRpcError>) {
         match method {
             "initialize" => (Some(initialize(params)), None),
@@ -79,23 +115,14 @@ impl Host {
                 Ok(result) => (Some(result), None),
                 Err(err) => (None, Some(server_error(err))),
             },
-            "session/prompt" => match self.prompt(async_rt, params) {
+            "session/prompt" => match self.prompt(async_rt, params, link) {
                 Ok(result) => (Some(result), None),
                 Err(err) => (None, Some(err)),
             },
-            // A host may send `session/cancel` as a notification, which the server loop drops
-            // before it reaches here. Answering it when it arrives with an id is still better than
-            // an unknown-method error.
-            "session/cancel" => (
-                None,
-                Some(vikram_acp::JsonRpcError {
-                    code: -32601,
-                    message: "session/cancel cannot be honoured: this agent reads one request at \
-                              a time, so a running turn cannot be interrupted"
-                        .into(),
-                    data: None,
-                }),
-            ),
+            // `session/cancel` also arrives as a notification, which the
+            // notification tap handles without queuing behind a running prompt.
+            // Answering the request form keeps a client that sends an id honest.
+            "session/cancel" => self.cancel(params),
             "authenticate" => (Some(serde_json::json!(null)), None),
             other => (
                 None,
@@ -120,6 +147,7 @@ impl Host {
                 ));
             }
             let events = handle.events();
+            *self.cancel_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.clone());
             self.agent = Some(Agent {
                 _runtime: runtime,
                 handle,
@@ -127,6 +155,42 @@ impl Host {
             });
         }
         Ok(self.agent.as_mut().expect("started above"))
+    }
+
+    /// Cancel the turn running on `session_id`. Only meaningful once a session
+    /// exists; the session-level token resets at the next `begin_turn`, so a
+    /// cancel that lands between turns cancels nothing.
+    fn cancel(
+        &mut self,
+        params: Option<serde_json::Value>,
+    ) -> (Option<serde_json::Value>, Option<vikram_acp::JsonRpcError>) {
+        let Some(agent) = self.agent.as_ref() else {
+            return (
+                None,
+                Some(invalid_params(
+                    "no session exists yet; call session/new first",
+                )),
+            );
+        };
+        let params: CancelParams = match params {
+            Some(value) => match serde_json::from_value(value) {
+                Ok(params) => params,
+                Err(err) => {
+                    return (
+                        None,
+                        Some(invalid_params(&format!(
+                            "invalid session/cancel params: {err}"
+                        ))),
+                    );
+                }
+            },
+            None => return (None, Some(invalid_params("session/cancel needs params"))),
+        };
+        let session = SessionId::new(params.session_id);
+        match agent.handle.cancel(&session) {
+            Ok(()) => (Some(serde_json::json!(null)), None),
+            Err(err) => (None, Some(invalid_params(&err.to_string()))),
+        }
     }
 
     fn new_session(
@@ -154,6 +218,7 @@ impl Host {
         &mut self,
         async_rt: &tokio::runtime::Runtime,
         params: Option<serde_json::Value>,
+        link: &ClientLink,
     ) -> Result<serde_json::Value, vikram_acp::JsonRpcError> {
         let Some(value) = params else {
             return Err(invalid_params("session/prompt needs params"));
@@ -189,7 +254,7 @@ impl Host {
                 "unknown session `{session}`; call session/new first"
             )));
         }
-        let mut surface = AcpSurface::new(session.as_str());
+        let mut surface = AcpSurface::with_link(session.as_str(), link.clone());
         let outcome = async_rt
             .block_on(chat::drive_turn(
                 &agent.handle,
@@ -218,6 +283,11 @@ impl Host {
             Outcome::Reported(TurnOutcome::Failed) => {
                 Err(internal_error("the turn failed; see the agent's stderr"))
             }
+            // ACP has no stop reason for "it ran but nobody can read what it did", and inventing
+            // one would tell the host the turn ended cleanly. An error is the honest answer.
+            Outcome::Reported(TurnOutcome::Indeterminate) => Err(internal_error(
+                "the turn's effect could not be established; see the agent's stderr",
+            )),
             Outcome::Incomplete => Err(internal_error(
                 "the turn ended before it reached a terminal state",
             )),
@@ -276,17 +346,26 @@ fn server_error(message: String) -> vikram_acp::JsonRpcError {
     }
 }
 
+/// How long an approval waits for the host's `session/request_permission`
+/// answer. Past it the gate is a denial, matching the runtime's own
+/// "nobody answered" rule.
+const PERMISSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// The turn's answer as the host sees it: `session/update` notifications, one per event.
 struct AcpSurface {
     out: Box<dyn Write>,
     session: String,
+    /// The channel back to the host. `None` only in tests that never reach an
+    /// approval; without it the surface cannot ask, so it must refuse.
+    link: Option<ClientLink>,
 }
 
 impl AcpSurface {
-    fn new(session: &str) -> Self {
+    fn with_link(session: &str, link: ClientLink) -> Self {
         Self {
             out: Box::new(std::io::stdout()),
             session: session.to_owned(),
+            link: Some(link),
         }
     }
 
@@ -295,6 +374,7 @@ impl AcpSurface {
         Self {
             out,
             session: session.to_owned(),
+            link: None,
         }
     }
 
@@ -354,9 +434,60 @@ impl TurnSurface for AcpSurface {
 
     fn plan(&mut self, _done: usize, _total: usize, _step: &str) {}
 
+    fn can_answer_approvals(&self) -> bool {
+        self.link.is_some()
+    }
+
+    fn approval_answer(&mut self, prompt: &ApprovalPrompt) -> (bool, bool) {
+        let Some(link) = self.link.clone() else {
+            self.approval_refused(prompt);
+            return (false, false);
+        };
+        let params = RequestPermissionParams {
+            session_id: self.session.clone(),
+            tool_call: serde_json::json!({
+                "toolCallId": prompt.approval.as_str(),
+                "title": format!("{} {}", prompt.verb, prompt.resource),
+                "kind": "other",
+                "status": "pending",
+                "content": [{
+                    "type": "content",
+                    "content": {"type": "text", "text": prompt.reason},
+                }],
+            }),
+            options: vec![
+                PermissionOption {
+                    option_id: "allow_once".into(),
+                    name: "Allow once".into(),
+                    kind: Some("allow_once".into()),
+                },
+                PermissionOption {
+                    option_id: "allow_always".into(),
+                    name: "Always allow".into(),
+                    kind: Some("allow_always".into()),
+                },
+                PermissionOption {
+                    option_id: "reject".into(),
+                    name: "Reject".into(),
+                    kind: Some("reject_once".into()),
+                },
+            ],
+        };
+        let answer = link.request(
+            "session/request_permission",
+            serde_json::to_value(&params).ok(),
+            PERMISSION_TIMEOUT,
+        );
+        match answer {
+            Ok(value) => permission_outcome(&value, prompt),
+            Err(err) => {
+                eprintln!("[vikram] permission request to host failed ({err}); denying");
+                (false, false)
+            }
+        }
+    }
+
     fn approval_refused(&mut self, prompt: &ApprovalPrompt) {
-        // Nothing is reading an approval, and ACP's permission round-trip needs a bidirectional
-        // channel this server does not have. The refusal is reported where an operator can see it.
         eprintln!(
             "[vikram] denied: nobody to ask — {} {} ({})",
             prompt.verb, prompt.resource, prompt.reason
@@ -368,6 +499,136 @@ impl TurnSurface for AcpSurface {
     }
 
     fn finished(&mut self, _printed: bool) {}
+}
+
+/// Turn a `session/request_permission` result into `(allow, persist)` for
+/// `answer_approval`. Only the options this surface offered map to an allow;
+/// `cancelled`, an unknown optionId, a malformed result and a host error all
+/// land on the same deny, because the permission floor is deny-first.
+fn permission_outcome(value: &serde_json::Value, prompt: &ApprovalPrompt) -> (bool, bool) {
+    let Ok(result) = serde_json::from_value::<RequestPermissionResult>(value.clone()) else {
+        eprintln!("[vikram] malformed permission response; denying");
+        return (false, false);
+    };
+    match (
+        result.outcome.outcome.as_str(),
+        result.outcome.option_id.as_deref(),
+    ) {
+        ("selected", Some("allow_once")) => (true, false),
+        // `persist` only means something when the policy proposed a scope;
+        // without one `answer_approval` would warn about a rule that cannot
+        // be saved, so the honest mapping is "allow this once".
+        ("selected", Some("allow_always")) => (true, prompt.amendment.is_some()),
+        ("selected", Some(other)) => {
+            eprintln!("[vikram] host selected unoffered option `{other}`; denying");
+            (false, false)
+        }
+        ("cancelled", _) => {
+            eprintln!("[vikram] permission prompt cancelled by host; denying");
+            (false, false)
+        }
+        (other, _) => {
+            eprintln!("[vikram] unexpected permission outcome `{other}`; denying");
+            (false, false)
+        }
+    }
+}
+
+/// `vikram acp connect <command...>` — Vikram as an ACP *client*. Spawns the agent
+/// process, answers its initialize/session/prompt calls over stdio, streams
+/// `agent_message_chunk` text to stdout, and reads prompts from stdin one per
+/// line. `/cancel` sends `session/cancel`; `/quit` ends the session. This is the
+/// client half of the protocol: `vikram acp serve` on the other end makes a
+/// self-hosted smoke test (`vikram acp connect -- vikram acp serve`).
+pub fn connect(command: &[String]) -> Result<(), String> {
+    let (program, args) = command
+        .split_first()
+        .ok_or("usage: vikram acp connect <agent command> [args...]")?;
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut client = vikram_acp::AcpClient::spawn(program, &arg_refs)
+        .map_err(|err| format!("acp connect: could not spawn {program}: {err}"))?;
+    client.set_notification_handler(|method, params| {
+        if method == "session/update"
+            && let Some(text) = update_text(params.as_ref())
+        {
+            print!("{text}");
+            let _ = std::io::stdout().flush();
+        }
+    });
+    client
+        .initialize(serde_json::json!({
+            "fs": {"readTextFile": false, "writeTextFile": false},
+            "terminal": false,
+        }))
+        .map_err(|err| format!("acp connect: initialize failed: {err}"))?;
+    let cwd = std::env::current_dir()
+        .map_err(|err| format!("acp connect: no working directory: {err}"))?
+        .to_string_lossy()
+        .into_owned();
+    let session_id = client
+        .new_session(&cwd)
+        .map_err(|err| format!("acp connect: session/new failed: {err}"))?;
+    eprintln!("vikram: acp session {session_id} via {program} (cwd {cwd})");
+    eprintln!("type a prompt per line; /cancel interrupts, /quit exits");
+
+    // stdin is read on its own thread so `/cancel` typed mid-prompt flips the
+    // flag while `prompt_cancellable` is still waiting; routing it through the
+    // line channel would only reach the loop after the prompt already ended.
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (lines_tx, lines_rx) = std::sync::mpsc::channel::<String>();
+    {
+        let cancel = std::sync::Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::stdin().lock().lines() {
+                match line {
+                    Ok(line) if line.trim() == "/cancel" => {
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Ok(line) => {
+                        if lines_tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+
+    while let Ok(line) = lines_rx.recv() {
+        let text = line.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if matches!(text, "/quit" | "/exit") {
+            break;
+        }
+        cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        match client.prompt_cancellable(&session_id, text, &cancel) {
+            Ok(result) => {
+                let reason = result["stopReason"].as_str().unwrap_or("unknown");
+                println!("\n[stopReason: {reason}]");
+            }
+            Err(err) => eprintln!("acp connect: prompt failed: {err}"),
+        }
+    }
+    Ok(())
+}
+
+/// Pull display text out of a `session/update` notification's params. Only
+/// `agent_message_chunk` text blocks produce output; every other update kind
+/// (tool calls, plans, usage) is metadata this REPL does not render.
+fn update_text(params: Option<&serde_json::Value>) -> Option<String> {
+    let update = params?.get("update")?;
+    if update.get("sessionUpdate")?.as_str()? != "agent_message_chunk" {
+        return None;
+    }
+    let content = update.get("content")?;
+    if content.get("type")?.as_str()? != "text" {
+        return None;
+    }
+    content.get("text")?.as_str().map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -410,9 +671,15 @@ mod tests {
             .expect("a test runtime")
     }
 
+    /// A link whose requests go nowhere: these tests never reach an approval,
+    /// so the sink is only there to satisfy the signature.
+    fn link() -> ClientLink {
+        ClientLink::new(Box::new(std::io::sink()))
+    }
+
     #[test]
     fn initialize_announces_the_protocol_and_the_agent() {
-        let (result, error) = host().dispatch(&rt(), "initialize", None);
+        let (result, error) = host().dispatch(&rt(), "initialize", None, &link());
         assert!(error.is_none());
         let result = result.expect("initialize answers");
         assert_eq!(result["protocolVersion"], PROTOCOL_VERSION);
@@ -426,6 +693,7 @@ mod tests {
             &rt(),
             "initialize",
             Some(serde_json::json!({"protocolVersion": 99, "clientCapabilities": {}})),
+            &link(),
         );
         assert_eq!(result.unwrap()["protocolVersion"], PROTOCOL_VERSION);
     }
@@ -433,7 +701,7 @@ mod tests {
     #[test]
     fn initialize_does_not_start_a_runtime() {
         let mut host = host();
-        host.dispatch(&rt(), "initialize", None);
+        host.dispatch(&rt(), "initialize", None, &link());
         assert!(
             host.agent.is_none(),
             "booting a runtime on connect would spend a provider request before the first prompt"
@@ -442,25 +710,33 @@ mod tests {
 
     #[test]
     fn an_unknown_method_is_method_not_found() {
-        let (result, error) = host().dispatch(&rt(), "session/fork", None);
+        let (result, error) = host().dispatch(&rt(), "session/fork", None, &link());
         assert!(result.is_none());
         assert_eq!(error.unwrap().code, -32601);
     }
 
     #[test]
-    fn cancel_is_reported_as_unsupported_rather_than_silently_accepted() {
-        let (result, error) = host().dispatch(&rt(), "session/cancel", None);
-        let error = error.expect("cancel cannot be honoured");
-        assert_eq!(error.code, -32601);
-        assert!(
-            error.message.contains("cannot be interrupted"),
-            "{}",
-            error.message
-        );
+    fn cancel_before_any_session_is_refused_honestly() {
+        let (result, error) = host().dispatch(&rt(), "session/cancel", None, &link());
+        let error = error.expect("cancel with no session cannot be honoured");
+        assert_eq!(error.code, -32602);
+        assert!(error.message.contains("session/new"), "{}", error.message);
         assert!(
             result.is_none(),
             "a JSON-RPC response carries a result or an error, never both"
         );
+    }
+
+    #[test]
+    fn cancel_with_malformed_params_is_invalid_params() {
+        let (result, error) = host().dispatch(
+            &rt(),
+            "session/cancel",
+            Some(serde_json::json!({})),
+            &link(),
+        );
+        assert_eq!(error.unwrap().code, -32602);
+        assert!(result.is_none());
     }
 
     #[test]
@@ -473,6 +749,7 @@ mod tests {
                 "sessionId": "ses-invented",
                 "prompt": [{"type": "text", "text": "hi"}],
             })),
+            &link(),
         );
         assert_eq!(error.unwrap().code, -32602);
         assert!(
@@ -485,7 +762,7 @@ mod tests {
     #[test]
     fn a_prompt_without_params_is_invalid() {
         let mut host = host();
-        let (_result, error) = host.dispatch(&rt(), "session/prompt", None);
+        let (_result, error) = host.dispatch(&rt(), "session/prompt", None, &link());
         assert_eq!(error.unwrap().code, -32602);
     }
 
@@ -496,6 +773,7 @@ mod tests {
             &rt(),
             "session/prompt",
             Some(serde_json::json!({"sessionId": "ses-1", "prompt": []})),
+            &link(),
         );
         assert_eq!(error.unwrap().code, -32602);
     }
@@ -528,6 +806,26 @@ mod tests {
     }
 
     #[test]
+    fn update_text_extracts_only_message_chunks() {
+        let chunk = serde_json::json!({
+            "sessionId": "s",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "hello "},
+            },
+        });
+        assert_eq!(update_text(Some(&chunk)).as_deref(), Some("hello "));
+        // Tool-call and plan updates carry no display text.
+        for kind in ["tool_call", "plan", "agent_thought_chunk"] {
+            let other = serde_json::json!({
+                "update": {"sessionUpdate": kind, "content": {"type": "text", "text": "x"}},
+            });
+            assert_eq!(update_text(Some(&other)), None, "{kind}");
+        }
+        assert_eq!(update_text(None), None);
+    }
+
+    #[test]
     fn the_surface_reports_a_tool_call_in_the_shape_a_host_renders() {
         let out = SharedBuf::default();
         let mut surface = AcpSurface::with_writer("ses-7", Box::new(out.clone()));
@@ -552,5 +850,66 @@ mod tests {
         let mut surface = AcpSurface::with_writer("ses-7", Box::new(out.clone()));
         surface.tool_finished("call-1", "shell.run", false, "exit 1", 4);
         assert_eq!(out.lines()[0]["params"]["update"]["status"], "failed");
+    }
+
+    fn approval_prompt(amendment: Option<&str>) -> ApprovalPrompt {
+        ApprovalPrompt {
+            approval: vikram_contracts::ApprovalId::generate(),
+            session: SessionId::new("ses-7"),
+            verb: "shell.run".into(),
+            resource: "cargo test".into(),
+            reason: "runs a process".into(),
+            amendment: amendment.map(str::to_owned),
+            preview: None,
+        }
+    }
+
+    #[test]
+    fn permission_outcome_maps_only_offered_allows() {
+        let prompt = approval_prompt(None);
+        let selected = |option: &str| serde_json::json!({"outcome": {"outcome": "selected", "optionId": option}});
+        assert_eq!(
+            permission_outcome(&selected("allow_once"), &prompt),
+            (true, false)
+        );
+        // Without a scope proposal there is nothing to persist: allow once.
+        assert_eq!(
+            permission_outcome(&selected("allow_always"), &prompt),
+            (true, false)
+        );
+        let scoped = approval_prompt(Some("scope"));
+        assert_eq!(
+            permission_outcome(&selected("allow_always"), &scoped),
+            (true, true)
+        );
+        for value in [
+            serde_json::json!({"outcome": {"outcome": "selected", "optionId": "bogus"}}),
+            serde_json::json!({"outcome": {"outcome": "cancelled"}}),
+            serde_json::json!({"outcome": {"outcome": "selected"}}),
+            serde_json::json!({"not": "a permission result"}),
+        ] {
+            assert_eq!(
+                permission_outcome(&value, &prompt),
+                (false, false),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_surface_without_a_link_cannot_answer_and_refuses() {
+        let out = SharedBuf::default();
+        let mut surface = AcpSurface::with_writer("ses-7", Box::new(out));
+        assert!(!surface.can_answer_approvals());
+        assert_eq!(
+            surface.approval_answer(&approval_prompt(None)),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn a_surface_with_a_link_can_answer_approvals() {
+        let surface = AcpSurface::with_link("ses-7", link());
+        assert!(surface.can_answer_approvals());
     }
 }

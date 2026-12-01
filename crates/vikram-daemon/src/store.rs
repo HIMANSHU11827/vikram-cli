@@ -93,14 +93,6 @@ impl RunStatus {
             _ => None,
         }
     }
-
-    pub fn terminal(self) -> bool {
-        self != Self::Running
-    }
-
-    pub fn succeeded(self) -> bool {
-        matches!(self, Self::Ok | Self::Skipped)
-    }
 }
 
 /// Whether a result ever reached its destination. `pending` and `failed` are the states that must
@@ -493,24 +485,6 @@ impl ScheduleStore {
         Ok(jobs)
     }
 
-    /// Move a job's next slot, but only if nobody else already moved it. The compare-and-set is
-    /// what stops two scheduler ticks — or two daemons that briefly overlapped — from running the
-    /// same slot twice.
-    pub fn claim(
-        &self,
-        id: &str,
-        expected: Millis,
-        next: Option<Millis>,
-    ) -> Result<bool, StoreError> {
-        let conn = self.lock();
-        let changed = conn.execute(
-            "UPDATE daemon_jobs SET next_run_ms = ?3, last_run_ms = ?2 WHERE id = ?1
-             AND next_run_ms = ?2",
-            params![id, expected, next],
-        )?;
-        Ok(changed == 1)
-    }
-
     /// Claim a slot and open its run row in one commit. The compare-and-set and the INSERT used
     /// to be separate writes, so a crash between them left a slot claimed with no run to show for
     /// it; inside one transaction the pair either both land or neither does.
@@ -546,16 +520,6 @@ impl ScheduleStore {
         let run = begin_run_in(&tx, job, slot_ms, session)?;
         tx.commit()?;
         Ok(Some(run))
-    }
-
-    /// Record a run's outcome on the job row, so `list` can show it without reading run history.
-    pub fn note_outcome(&self, id: &str, status: RunStatus) -> Result<(), StoreError> {
-        let conn = self.lock();
-        conn.execute(
-            "UPDATE daemon_jobs SET last_status = ?2 WHERE id = ?1",
-            params![id, status.as_str()],
-        )?;
-        Ok(())
     }
 
     pub fn set_enabled(&self, id: &str, enabled: bool, now: Millis) -> Result<bool, StoreError> {
@@ -630,6 +594,7 @@ impl ScheduleStore {
 
     /// Start the attempt for a slot. A retried slot gets the next attempt number, which the unique
     /// index keeps honest.
+    #[cfg(test)]
     pub fn begin_run(
         &self,
         job: &Job,
@@ -721,36 +686,6 @@ impl ScheduleStore {
         }
         tx.commit()?;
         Ok(())
-    }
-
-    pub fn finish_run(
-        &self,
-        id: &str,
-        status: RunStatus,
-        output: &str,
-        error: &str,
-        delivery: Delivery,
-    ) -> Result<(), StoreError> {
-        let conn = self.lock();
-        conn.execute(
-            "UPDATE daemon_runs SET finished_ms = ?2, status = ?3, output = ?4, error = ?5,
-                 delivery = ?6 WHERE id = ?1",
-            params![
-                id,
-                crate::time::now_ms(),
-                status.as_str(),
-                output,
-                error,
-                delivery.as_str()
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// Record where a finished run's result went, without touching its status: delivery happens
-    /// after the run is settled, and a delivery that failed must not rewrite what the job did.
-    pub fn set_delivery(&self, id: &str, delivery: Delivery) -> Result<bool, StoreError> {
-        self.set_delivery_note(id, delivery, "")
     }
 
     /// Record where a delivery ended up, and why. The note is what turns `delivery: failed` into
@@ -992,17 +927,6 @@ impl ScheduleStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
-    }
-
-    /// The newest event seq, so a caller can ask "is there anything I have not seen".
-    pub fn latest_event_seq(&self) -> Result<i64, StoreError> {
-        let conn = self.lock();
-        let seq: i64 = conn.query_row(
-            "SELECT COALESCE(MAX(seq), 0) FROM daemon_events",
-            [],
-            |row| row.get(0),
-        )?;
-        Ok(seq)
     }
 
     // -- audit -------------------------------------------------------------------------------
@@ -1272,6 +1196,8 @@ pub enum StoreError {
     Io(#[from] std::io::Error),
     #[error("no job named `{0}`")]
     Missing(String),
+    #[error("{0}")]
+    Invalid(String),
     #[error("kanban board: {0}")]
     Kanban(#[from] vikram_store::StoreError),
 }
@@ -1364,9 +1290,15 @@ mod tests {
         job.next_run_ms = Some(1_000);
         store.insert_job(&job).unwrap();
 
-        assert!(store.claim("job_claim", 1_000, Some(601_000)).unwrap());
+        let first = store
+            .claim_begin_run("job_claim", 1_000, Some(601_000), &job, 1_000, None)
+            .unwrap();
+        assert!(first.is_some());
         assert!(
-            !store.claim("job_claim", 1_000, Some(601_000)).unwrap(),
+            store
+                .claim_begin_run("job_claim", 1_000, Some(601_000), &job, 1_000, None)
+                .unwrap()
+                .is_none(),
             "the second tick must lose the race, not run the slot again"
         );
         let moved = store.get_job("job_claim").unwrap().unwrap();
@@ -1382,7 +1314,17 @@ mod tests {
 
         let first = store.begin_run(&job, 1_000, None).unwrap();
         store
-            .finish_run(&first.id, RunStatus::Failed, "", "boom", Delivery::Pending)
+            .settle_run(
+                &first.id,
+                RunStatus::Failed,
+                "",
+                "boom",
+                Delivery::Pending,
+                &job.id,
+                None,
+                None,
+                1_000,
+            )
             .unwrap();
         let second = store.begin_run(&job, 1_000, None).unwrap();
 
@@ -1418,7 +1360,17 @@ mod tests {
         for slot in 0..6 {
             let run = store.begin_run(&job, slot, None).unwrap();
             store
-                .finish_run(&run.id, RunStatus::Ok, "fine", "", Delivery::None)
+                .settle_run(
+                    &run.id,
+                    RunStatus::Ok,
+                    "fine",
+                    "",
+                    Delivery::None,
+                    &job.id,
+                    None,
+                    None,
+                    slot,
+                )
                 .unwrap();
         }
         let removed = store.prune_runs("job_noisy", 2).unwrap();

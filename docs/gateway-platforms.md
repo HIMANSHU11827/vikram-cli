@@ -1,16 +1,22 @@
 # Gateway platform port — A-to-Z inventory
 
-> **Implemented** — 26 real `PlatformAdapter` impls plus A2A's own JSON-RPC engine in `crates/vikram-gateway/src/platforms/`, all 27 platforms constructed by `vikram gateway` from environment credentials, 1,246 crate tests green (`cargo test -p vikram-gateway`). The adapter crate itself has no runtime dependency; the runtime wiring lives in `crates/vikram-cli/src/gateway.rs`.
+> **Implemented** — 27 real `PlatformAdapter` impls plus A2A's own JSON-RPC engine in `crates/vikram-gateway/src/platforms/`, all 28 platforms constructed by `vikram gateway` from environment credentials, 1,246 crate tests green (`cargo test -p vikram-gateway`). The adapter crate itself has no runtime dependency; the runtime wiring lives in `crates/vikram-cli/src/gateway.rs`.
 > Verified against `101895d` on 2026-11-27.
 
 Source of truth: `~/.hermes/hermes-agent/plugins/platforms/` (27 adapters). This file records what
 each platform actually is, measured from that source, and the port state in
 `crates/vikram-gateway/src/platforms/`.
 
-**What is not here:** `registry.rs` — the lazy registration / deferred-loader / activation-predicate
-machinery ported from `platform_registry.py` — has **no caller** outside its own module. The CLI
-constructs adapters by hand from env vars. Nothing in the tree loads a third-party platform, so
-"plugins can add a platform" is design, not behaviour.
+**`registry.rs`** — the lazy registration / deferred-loader / activation-predicate machinery ported
+from `platform_registry.py` — answers activation *and* loading: `gateway_config::platform_registry()`
+registers one bundled `PlatformEntry` per `PlatformSpec` (required env vars included) plus one entry
+per discovered `platform.json` manifest, and every platform gate in `gateway::run` consults
+`is_activated` through an `ActivationContext` built from the `gateway.json` toggles. Built-in
+entries keep honest failing loaders — their adapters are constructed eagerly (async connects and
+concrete webhook types a `dyn PlatformAdapter` loader cannot express). Manifest platforms are the
+real deferred-loader case: `registry.connect` builds a [`WebhookBridgeAdapter`](../crates/vikram-gateway/src/platforms/bridge.rs)
+from the manifest at connect time, gated by the user/project opt-in predicate, and `gateway::run`
+registers its ingress route from the same config.
 
 Remaining gateway work is tracked in [`docs/roadmap.md`](roadmap.md). Of what this line originally
 listed, cards, reactions and polls have since landed; voice notes, message batches and A2A streaming
@@ -30,7 +36,9 @@ decisions belong to `access::authorize_source`; chat/thread → session keys bel
 Every inbound platform event passes `authorize_source` before it can reach the runtime —
 default-deny. Allow remote senders with `GATEWAY_ALLOW_ALL_USERS=true`, `GATEWAY_ALLOWED_USERS`,
 per-platform `<PLATFORM>_ALLOWED_USERS` / `<PLATFORM>_ALLOW_ALL_USERS` / `<PLATFORM>_GROUP_ALLOWED_CHATS`
-/ `<PLATFORM>_ALLOW_BOTS`, or pairing approvals stored under `$VIKRAM_HOME/pairing`.
+/ `<PLATFORM>_ALLOW_BOTS`, Discord guild role ids via `DISCORD_ALLOWED_ROLES` (comma-separated;
+a `member.roles` hit marks the event adapter-verified and skips the allowlists), or pairing
+approvals stored under `$VIKRAM_HOME/pairing`.
 
 ## Inventory
 
@@ -52,7 +60,7 @@ per-platform `<PLATFORM>_ALLOWED_USERS` / `<PLATFORM>_ALLOW_ALL_USERS` / `<PLATF
 | 14 | whatsapp | 1,545 | Baileys bridge (HTTP) | `WHATSAPP_ENABLED` | `127.0.0.1:3000` bridge | 4096 | **ported** (37 tests) |
 | 15 | whatsapp_cloud | 1,538 | webhook | `WHATSAPP_CLOUD_*` | `graph.facebook.com` | 4096 | **ported** (30 tests) |
 | 16 | weixin | 1,465 | poll / callback | `WEIXIN_ACCOUNT_ID`, `WEIXIN_TOKEN` | `ilinkai.weixin.qq.com` | 2000 | **ported** (36 tests) |
-| 17 | dingtalk | 1,061 | stream WS / webhook | `DINGTALK_CLIENT_ID/SECRET` | `open.dingtalk.com` | 20000 | **ported + wired** (18 + 39 tests, stream mode) |
+| 17 | dingtalk | 1,061 | stream WS / webhook | `DINGTALK_CLIENT_ID/SECRET` | `open.dingtalk.com` | 20000 | **ported + wired** (18 + 39 tests, stream mode; `dingtalk.rs` robot webhook wired as `dingtalk_robot`) |
 | 18 | email | 1,055 | IMAP poll + SMTP | `EMAIL_ADDRESS`, `EMAIL_SMTP_HOST` | SMTP/IMAP | 50 (subject preview) | **ported + wired** (25 tests; TLS + CLI) |
 | 19 | teams | 1,033 | Bot Framework webhook | `TEAMS_CLIENT_ID/SECRET` | `login.microsoftonline.com`, `api.botframework.com` | 28000 | **ported** (50 tests) |
 | 20 | line | 1,001 | webhook | `LINE_CHANNEL_ACCESS_TOKEN/SECRET` | `api.line.me/v2/bot` | 5000/bubble | **ported** (40 tests) |
@@ -91,10 +99,66 @@ platform's reason:
 - inbound parsing into `MessageEvent` (text, captions, media, reply context, update ids);
 - the platform's auth/signature verification for webhook-shaped platforms.
 
+## User-defined webhook platforms (`platform.json`)
+
+Any chat surface that can POST JSON and run a send command or endpoint can become a gateway
+platform without a Rust adapter. Drop a directory containing `platform.json` in either discovery
+root:
+
+- `$VIKRAM_HOME/platforms/<name>/` — user install
+- `./.vikram/platforms/<name>/` — project-local (shadows a user manifest of the same name)
+
+Both sources are **opt-in**: the platform stays inactive until `vikram gateway enable <name>`
+puts it in the toggle set (the registry's `plugins.enabled`-style predicate). `vikram gateway
+list` shows discovered platforms with their source and missing variables.
+
+```json
+{
+  "name": "mychat",
+  "label": "My Chat",
+  "required_env": ["MYCHAT_TOKEN"],
+  "webhook": {
+    "path": "/hooks/mychat",
+    "token_env": "MYCHAT_HOOK_TOKEN"
+  },
+  "events": {
+    "chat_id": "conversation.id",
+    "text": "message.text",
+    "user_id": "user.id",
+    "user_name": "user.display",
+    "message_id": "message.id",
+    "chat_name": "conversation.name",
+    "chat_type": "conversation.kind",
+    "media_urls": "attachments.urls"
+  },
+  "send": {
+    "command": ["mycli", "send", "--to", "{chat_id}", "--text", "{text}"]
+  }
+}
+```
+
+- `webhook.path` — the ingress route (must start with `/`; registered on the webhook listener,
+  so `GATEWAY_WEBHOOK_BIND` must be set for events to arrive).
+- `webhook.token_env` — optional env var holding the shared secret. Callers present it as
+  `?token=`, an `x-webhook-token` header, or `Authorization: Bearer <token>`; comparison is
+  constant-time and an unset/empty env var fails closed. Omit for an open route.
+- `events` — dotted-path mappings into the POSTed JSON (single object or array). `chat_id` and
+  `text` are required; scalars stringify, objects/arrays are rejected. Unmapped optional
+  fields stay `None`.
+- `send` — exactly one of:
+  - `url` — POSTs `{"chat_id","text"}` JSON; optional literal `headers` map.
+  - `command` — argv template run unsandboxed (it is the operator's own bridge); `{chat_id}`
+    and `{text}` substitute per element. Non-zero exit fails the send with stderr.
+- A manifest with no `send` still receives events; sends refuse honestly.
+
+Inbound media is limited to URL strings listed by `events.media_urls`; there is no upload path
+beyond what `send.command`/`send.url` implement yourself.
+
 ## Deliberate differences from hermes
 
-- No Python plugin loader: bundled adapters are Rust modules registered in `platforms/mod.rs`;
-  third-party platforms remain a plugin-host concern, not an adapter concern.
+- No Python plugin loader: bundled adapters are Rust modules registered in `platforms/mod.rs`.
+  Third-party platforms arrive as `platform.json` webhook bridges (above) — HTTP in, HTTP or
+  command out — not as compiled `PlatformAdapter`s; a native-code plugin ABI remains future work.
 - No hidden global state: tokens are constructor arguments, so one process can run two accounts of
   the same platform without environment collisions.
 - No inline sleeps for rate limits: adapters return `retryable` + `retry_after` and the delivery
@@ -109,7 +173,7 @@ adapters use the real verb. Any future adapter must use the real verb rather tha
 
 ## Platform status
 
-All 27 platforms in the inventory are implemented and reachable from `vikram gateway` (26 implement
+All 28 platforms in the inventory are implemented and reachable from `vikram gateway` (27 implement
 `PlatformAdapter`; A2A is its own JSON-RPC engine on `/a2a`). "Wired" is precise here:
 `crates/vikram-gateway` has no `vikram-runtime` dependency (its `Cargo.toml` says so and explains
 why), so the crate owns wire protocols and the CLI owns the turn loop. The three that once waited
@@ -149,7 +213,7 @@ operator surface the table below does not describe: `vikram gateway list|enable|
 | Variable | Platform |
 |---|---|
 | `TELEGRAM_BOT_TOKEN` (+ optional `TELEGRAM_API_BASE` for a mirror/local Bot API) | Telegram |
-| `DISCORD_BOT_TOKEN` (+ `DISCORD_API_BASE`, `DISCORD_GATEWAY_URL`) | Discord (REST send + gateway socket) |
+| `DISCORD_BOT_TOKEN` (+ `DISCORD_API_BASE`, `DISCORD_GATEWAY_URL`, `DISCORD_ALLOWED_ROLES`) | Discord (REST send + gateway socket) |
 | `SIGNAL_HTTP_URL` + `SIGNAL_ACCOUNT` | Signal (`signal-cli-rest-api`) |
 | `NTFY_TOPIC` (+ `NTFY_SERVER_URL`, `NTFY_TOKEN`) | ntfy |
 | `WEIXIN_ACCOUNT_ID` + `WEIXIN_TOKEN` (+ `WEIXIN_BASE_URL`) | Weixin |
@@ -165,6 +229,7 @@ operator surface the table below does not describe: `vikram gateway list|enable|
 | `YUANBAO_APP_ID`, `YUANBAO_APP_SECRET` (+ `YUANBAO_BOT_ID`, `YUANBAO_WS_URL`, `YUANBAO_API_DOMAIN`) | Yuanbao (protobuf over WS) |
 | `BUZZ_RELAY_URL`, `BUZZ_PRIVATE_KEY` (hex or `nsec1…`) | Buzz (Nostr relay) |
 | `DINGTALK_CLIENT_ID`, `DINGTALK_CLIENT_SECRET` | DingTalk Stream Mode |
+| `DINGTALK_ACCESS_TOKEN` (+ `DINGTALK_ROBOT_SECRET`, `DINGTALK_API_BASE`, `DINGTALK_CALLBACK_TOKEN`) | DingTalk custom robot (webhook send + enterprise callback) |
 | `BLUEBUBBLES_SERVER_URL`, `BLUEBUBBLES_PASSWORD` | BlueBubbles (iMessage server) |
 | `WHATSAPP_CLOUD_ACCESS_TOKEN`, `WHATSAPP_CLOUD_PHONE_NUMBER_ID`, `WHATSAPP_CLOUD_APP_SECRET`, `WHATSAPP_CLOUD_VERIFY_TOKEN` | WhatsApp Cloud API |
 | `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER`, `TWILIO_WEBHOOK_URL` | Twilio SMS |
@@ -196,6 +261,7 @@ Run it with `GATEWAY_WEBHOOK_BIND=host:port`:
 | `/bluebubbles` | `BLUEBUBBLES_PASSWORD` | server password via `?password=` or `x-password` |
 | `/whatsapp_cloud` (GET/POST) | `WHATSAPP_CLOUD_APP_SECRET`, `WHATSAPP_CLOUD_VERIFY_TOKEN` | Meta hub challenge + `X-Hub-Signature-256` |
 | `/sms` (POST) | `TWILIO_AUTH_TOKEN`, `TWILIO_WEBHOOK_URL` | `X-Twilio-Signature` over the public URL + form params |
+| `/dingtalk_robot` (POST) | `DINGTALK_CALLBACK_TOKEN` | shared secret via `?token=` or `x-dingtalk-token` (callback signing needs enterprise app credentials a robot token lacks; the route refuses when unset) |
 
 Verified end-to-end for Feishu, Slack and A2A: webhook POST (signed for Slack) → runtime turn → the
 platform send API containing the model's reply; for A2A, `message/send` → `tasks/get` shows the
@@ -291,3 +357,51 @@ fetches them and the CLI submits the turn with images:
   per-URL skips that never drop the text turn;
 - `Transport::execute_bytes` (default refuses) with a real reqwest implementation;
 - images become `ImageSource::Data` blocks with `Trust::External` — pixels inform, never authorize.
+
+## Per-adapter fidelity (trait verb coverage)
+
+Which `PlatformAdapter` verbs each adapter overrides. Anything not listed inherits the trait
+default in `crates/vikram-gateway/src/platform.rs`, which returns a typed refusal — a platform
+without the API never reports a delivery it did not make. A2A is not a `PlatformAdapter` impl (it
+is its own JSON-RPC engine on `/a2a`), and `dingtalk_stream.rs` is the stream transport half of
+DingTalk, so neither appears below.
+
+Regenerate with `scripts/gateway-fidelity.sh` — it greps the adapter files for the trait method
+signatures, so the table cannot drift from the code. Module headers are prose and carry no
+machine-readable capability block; this table is generated from the overrides themselves.
+
+| Adapter | `send_media` | `send_card` | reactions | `send_poll` | `send_draft` |
+|---|---|---|---|---|---|
+| bluebubbles | ✓ | — | — | — | — |
+| buzz | — | — | — (client-only `send_reaction`) | — | — |
+| dingtalk | ✓ | — | — | — | — |
+| discord | ✓ | ✓ | ✓ | — | — |
+| email | ✓ | — | — | — | — |
+| feishu | ✓ | ✓ | ✓ | — | — |
+| google_chat | — | ✓ | — | — | — |
+| irc | — | — | — | — | — |
+| line | ✓ | — | — | — | — |
+| matrix | ✓ | — | ✓ | — | — |
+| mattermost | ✓ | — | — | — | — |
+| ntfy | — | — | — | — | — |
+| photon | ✓ | — | — | — | — |
+| qqbot | ✓ | — | — | — | — |
+| raft | — | — | — | — | — |
+| signal | ✓ | — | — | — | — |
+| simplex | ✓ | — | — | — | — |
+| slack | ✓ | ✓ | ✓ | — | ✓ |
+| sms | — | — | — | — | — |
+| teams | ✓ | ✓ | — | — | — |
+| telegram | ✓ | — | ✓ | — | ✓ |
+| wecom | ✓ | — | — | — | — |
+| weixin | ✓ | — | — | — | — |
+| whatsapp_cloud | ✓ | — | — | — | — |
+| whatsapp | ✓ | — | — | ✓ | — |
+| yuanbao | ✓ | — | — | — | — |
+
+Counts: `send_media` 20, `send_card` 5 (Slack, Feishu, Teams, Google Chat, Discord), reactions 5
+trait impls (Telegram, Discord, Slack, Matrix, Feishu) plus Buzz's client-internal
+`send_reaction` (NIP-25 kind-7 publish — the `PlatformAdapter` trait does not expose it, so
+host-driven reactions still refuse), `send_poll` 1 (WhatsApp bridge), `send_draft` 2 (Telegram,
+Slack). Per-verb semantics are in the "Outbound media", "Reactions, polls, drafts" and "Rich
+cards" sections above.

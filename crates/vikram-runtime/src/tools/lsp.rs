@@ -64,7 +64,7 @@ fn lsp_permission(verb: &str, args: &Value) -> Result<PermissionRequest, VikramE
 }
 
 /// Pretty-print an LSP result. `null` is a real answer ("nothing here"), so it is spelled out.
-fn json_output(verb: &str, value: &Value, empty: &str) -> ToolOutput {
+fn json_output(verb: &str, value: &Value, empty: &str, ctx: &ToolContext) -> ToolOutput {
     if value.is_null() {
         return ToolOutput {
             content: empty.to_string(),
@@ -73,7 +73,7 @@ fn json_output(verb: &str, value: &Value, empty: &str) -> ToolOutput {
     }
     match serde_json::to_string_pretty(value) {
         Ok(text) => ToolOutput {
-            content: truncated(text),
+            content: carried(text, ctx),
             ok: true,
         },
         Err(e) => ToolOutput {
@@ -125,6 +125,7 @@ fn run_lsp_position(
             verb,
             &value,
             &format!("{verb}: nothing at {display}:{line}:{column}"),
+            ctx,
         ),
         Err(err) => lsp_failed(verb, &err),
     })
@@ -146,7 +147,7 @@ fn run_lsp_file(
     };
     Ok(
         match LspPool::global().call(&ctx.workspace_root, &path, |client| query(client, &path)) {
-            Ok(value) => json_output(verb, &value, empty),
+            Ok(value) => json_output(verb, &value, empty, ctx),
             Err(err) => lsp_failed(verb, &err),
         },
     )

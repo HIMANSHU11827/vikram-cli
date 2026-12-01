@@ -946,7 +946,15 @@ impl DialecticEngine {
             insight.last_seen_turn = turn_number;
             match state.insights.get_mut(&(insight.kind, insight.key.clone())) {
                 Some(existing) => {
-                    existing.bump();
+                    if insight.evidence > 1 {
+                        // Cross-turn aggregates carry the window's true count, recomputed
+                        // identically on every cadence turn — adopting it keeps evidence
+                        // honest instead of inflating it once per cadence.
+                        existing.evidence = insight.evidence;
+                        existing.confidence = confidence_for(insight.evidence);
+                    } else {
+                        existing.bump();
+                    }
                     existing.last_seen_turn = turn_number;
                 }
                 None => {
@@ -1118,9 +1126,15 @@ impl DialecticEngine {
     ) -> usize {
         let scope = scope_for_identity(identity);
         let written = self.persist_to_scope(store, &scope);
-        if written > 0
-            && let Ok(legacy) = store.list(DIALECTIC_SCOPE)
-        {
+        // Retirement keys on the scoped shelf holding *anything* — including only the
+        // `meta:turn-count` entry a fully-decayed model still writes. Keying on `written`
+        // would leave the legacy model behind exactly when it has nothing left to say,
+        // and the next load would resurrect insights that already decayed away.
+        let scoped_has_entries = store
+            .list(&scope)
+            .map(|entries| !entries.is_empty())
+            .unwrap_or(false);
+        if scoped_has_entries && let Ok(legacy) = store.list(DIALECTIC_SCOPE) {
             for (key, _) in legacy {
                 let _ = store.delete(&key, DIALECTIC_SCOPE);
             }
@@ -1192,9 +1206,19 @@ impl DialecticEngine {
         store: &MemoryStore,
         identity: &vikram_store::ActiveIdentity,
     ) -> usize {
-        let loaded = self.load_from_scope(store, &scope_for_identity(identity));
+        let scope = scope_for_identity(identity);
+        let loaded = self.load_from_scope(store, &scope);
         if loaded > 0 {
             return loaded;
+        }
+        // A scoped shelf holding only `meta:turn-count` proves the model already migrated
+        // and decayed to nothing; the legacy fallback must not resurrect it.
+        if store
+            .list(&scope)
+            .map(|entries| !entries.is_empty())
+            .unwrap_or(false)
+        {
+            return 0;
         }
         self.load_from_scope(store, DIALECTIC_SCOPE)
     }
@@ -1764,6 +1788,80 @@ mod tests {
         assert_eq!(explicit_tone("i am not tired"), None);
         assert_eq!(explicit_tone("i'm not really happy with that"), None);
         assert_eq!(explicit_tone("i'm never exhausted"), None);
+    }
+
+    #[test]
+    fn cross_turn_evidence_is_the_window_count_not_a_per_cadence_inflation() {
+        let engine = DialecticEngine::new(DialecticConfig {
+            cadence_turns: 2,
+            depth: 20,
+            user_file_path: Some(PathBuf::from("/nonexistent/vikram-dialectic-test/USER.md")),
+            ..DialecticConfig::default()
+        });
+        for _ in 0..6 {
+            engine.observe_turn("let us review the gateway deployment pipeline again");
+        }
+        let habit = engine
+            .insights()
+            .into_iter()
+            .find(|i| i.key.starts_with("focus-"))
+            .expect("a repeated topic becomes a habit");
+        assert_eq!(
+            habit.evidence, 6,
+            "six turns discussed it; cadence must not inflate the count: {habit:?}"
+        );
+    }
+
+    #[test]
+    fn a_fully_decayed_model_does_not_resurrect_from_the_legacy_scope() {
+        let store = MemoryStore::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let account = identity("user-a", "prof-1");
+
+        // An old build persisted the un-scoped model.
+        let legacy = engine_with_user_file(dir.path());
+        legacy.observe_turn_forced("I prefer tabs");
+        assert_eq!(legacy.persist_to(&store), 1);
+
+        // The new build migrates it, then every insight decays away.
+        let migrated = DialecticEngine::new(DialecticConfig {
+            cadence_turns: 1,
+            decay_after_turns: 1,
+            user_file_path: Some(dir.path().join("USER.md")),
+            ..DialecticConfig::default()
+        });
+        assert_eq!(migrated.load_for_identity(&store, &account), 1);
+        // Idle chatter varied enough that nothing re-evidences the preference —
+        // and varied enough that it forms no cross-turn insights of its own.
+        for text in [
+            "could you walk me through how photosynthesis turns sunlight into stored chemical energy",
+            "explain the process by which honeybees communicate the location of flower patches",
+            "what mechanisms let birds navigate thousands of kilometres during seasonal migrations",
+            "describe how glaciers carve valleys and transport enormous quantities of rock debris",
+            "how do cephalopods like octopuses change colour so rapidly for camouflage purposes",
+            "explain why the aurora borealis appears as shifting curtains of coloured light",
+            "what role do mycorrhizal fungi play inside healthy forest soil ecosystems",
+            "describe the sequence of events during a total solar eclipse visible from earth",
+        ] {
+            migrated.observe_turn_forced(text);
+        }
+        assert!(
+            !migrated.decayed_insights().iter().any(|i| i.key == "tabs"),
+            "the preference fully decayed"
+        );
+        migrated.persist_for_identity(&store, &account);
+
+        assert!(
+            store.list(DIALECTIC_SCOPE).unwrap().is_empty(),
+            "the legacy shelf is retired even when the migrated model wrote only meta"
+        );
+        let reloaded = DialecticEngine::new(DialecticConfig::default());
+        assert_eq!(
+            reloaded.load_for_identity(&store, &account),
+            0,
+            "a decayed-away model must not come back through the legacy fallback"
+        );
+        assert!(reloaded.insights().is_empty());
     }
 
     #[test]

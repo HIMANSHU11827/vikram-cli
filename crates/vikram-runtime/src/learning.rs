@@ -419,9 +419,11 @@ impl LearningManager {
     }
 
     pub fn dedup_memory(&self, existing: &[String], candidate: &str) -> bool {
-        // Returns true if candidate is a duplicate of an existing entry.
-        let cand = candidate.trim().to_lowercase();
-        existing.iter().any(|e| e.trim().to_lowercase() == cand)
+        // Returns true if candidate is a duplicate of an existing entry. Comparison is on a
+        // normalized form — case, whitespace runs and edge punctuation folded — so "Use pnpm."
+        // and "use  pnpm" count as the same memory without substring-matching distinct facts.
+        let cand = normalize_memory_text(candidate);
+        existing.iter().any(|e| normalize_memory_text(e) == cand)
     }
 
     pub fn review_prompt(&self) -> &'static str {
@@ -493,14 +495,17 @@ impl TurnGrowth {
     }
 
     /// A tool came back failing. The note names the tool and quotes as much of the result as a
-    /// learning record is worth; a failure log is a pointer, not a copy.
+    /// learning record is worth; a failure log is a pointer, not a copy. The tail is what is
+    /// kept — the end of a compiler or test run is where the error is reported.
     pub fn record_failure(&mut self, name: &str, content: &str) {
-        let line = format!("{name}: {}", content.trim());
-        if line.chars().count() > MAX_GROWTH_ERROR_LEN {
+        let prefix = format!("{name}: ");
+        let room = MAX_GROWTH_ERROR_LEN.saturating_sub(prefix.chars().count());
+        let note = format!("{prefix}{}", bounded_tail(content.trim(), room));
+        if note.chars().count() > MAX_GROWTH_ERROR_LEN {
             self.errors
-                .push(line.chars().take(MAX_GROWTH_ERROR_LEN).collect());
+                .push(note.chars().take(MAX_GROWTH_ERROR_LEN).collect());
         } else {
-            self.errors.push(line);
+            self.errors.push(note);
         }
     }
 
@@ -824,11 +829,14 @@ pub(crate) fn on_turn_end(
     inner: &Arc<crate::runtime::RuntimeInner>,
     session: &crate::session::SessionRuntime,
     request: &str,
-    outcome: crate::types::TurnState,
+    outcome: crate::types::TurnOutcome,
     growth: &TurnGrowth,
 ) {
-    use crate::types::TurnState;
-    if outcome == TurnState::Cancelled {
+    use crate::types::TurnOutcome;
+    // Drained on every path — a turn that records no experience still consumed its
+    // injected artifacts, and they must not leak into the next turn's record.
+    let artifacts = session.drain_context_artifacts();
+    if outcome == TurnOutcome::Cancelled {
         return;
     }
     // Keep the session's shared-scope binding current so recall sees `user:`/`project:`
@@ -845,10 +853,18 @@ pub(crate) fn on_turn_end(
     let corrections = detect_corrections(request);
     if growth.had_tools()
         || !growth.errors.is_empty()
-        || outcome == TurnState::Failed
+        || matches!(outcome, TurnOutcome::Failed | TurnOutcome::Indeterminate)
         || !corrections.is_empty()
     {
-        record_and_reflect(inner, session, request, outcome, growth, &corrections);
+        record_and_reflect(
+            inner,
+            session,
+            request,
+            outcome,
+            growth,
+            &corrections,
+            &artifacts,
+        );
     }
     let nudge_due = inner.memory_nudge_due(session);
     if review_is_due(
@@ -871,9 +887,10 @@ fn record_and_reflect(
     inner: &Arc<crate::runtime::RuntimeInner>,
     session: &crate::session::SessionRuntime,
     request: &str,
-    outcome: crate::types::TurnState,
+    outcome: crate::types::TurnOutcome,
     growth: &TurnGrowth,
     corrections: &[String],
+    artifacts: &[String],
 ) {
     let experience = vikram_evolution::Experience {
         id: String::new(),
@@ -886,7 +903,7 @@ fn record_and_reflect(
         task_category: growth
             .tools
             .first()
-            .cloned()
+            .map(|tool| task_category(tool))
             .unwrap_or_else(|| "conversation".to_owned()),
         user_request: request.chars().take(2_000).collect(),
         outcome: experience_outcome(outcome, growth),
@@ -896,7 +913,7 @@ fn record_and_reflect(
         feedback: None,
         reusable: experience_reusable(growth, outcome),
         sensitivity: vikram_evolution::Sensitivity::Private,
-        metadata: experience_metadata(&session.id, growth, request, corrections),
+        metadata: experience_metadata(&session.id, growth, request, corrections, artifacts),
     };
     let (proposals, repeated_failure) = {
         let engine = inner.learning.evolution.lock().recover();
@@ -1065,8 +1082,15 @@ fn experience_metadata(
     growth: &TurnGrowth,
     request: &str,
     corrections: &[String],
+    artifacts: &[String],
 ) -> serde_json::Value {
     let mut metadata = serde_json::json!({"session": session.as_str()});
+    // Which memories and skills the model actually saw this turn — the attribution
+    // half of "did the injected context help", without which recall can never be
+    // scored against outcomes.
+    if !artifacts.is_empty() {
+        metadata["context"] = serde_json::json!({"injected": artifacts});
+    }
     if let Some(verification) = &growth.verification {
         metadata["verification"] = match verification {
             Verification::Passed => serde_json::json!({"ran": true, "passed": true}),
@@ -1526,11 +1550,11 @@ pub fn config_signals(texts: &[String]) -> serde_json::Map<String, serde_json::V
 /// all returned ok but whose verification went red is partial — "the work finished but did not
 /// verify" is not a success — and anything else with clean errors is a success.
 fn experience_outcome(
-    outcome: crate::types::TurnState,
+    outcome: crate::types::TurnOutcome,
     growth: &TurnGrowth,
 ) -> vikram_evolution::ExperienceOutcome {
-    use crate::types::TurnState;
-    if outcome == TurnState::Failed {
+    use crate::types::TurnOutcome;
+    if matches!(outcome, TurnOutcome::Failed | TurnOutcome::Indeterminate) {
         vikram_evolution::ExperienceOutcome::Failure
     } else if growth.errors.is_empty() {
         vikram_evolution::ExperienceOutcome::Success
@@ -1543,10 +1567,10 @@ fn experience_outcome(
 /// `verify` is stronger evidence than a second tool call, so a verified turn with any tool use
 /// qualifies even below the count. A failed verification keeps `errors` non-empty, so it can
 /// never be reusable.
-fn experience_reusable(growth: &TurnGrowth, outcome: crate::types::TurnState) -> bool {
-    use crate::types::TurnState;
+fn experience_reusable(growth: &TurnGrowth, outcome: crate::types::TurnOutcome) -> bool {
+    use crate::types::TurnOutcome;
     let verified = matches!(growth.verification, Some(Verification::Passed));
-    outcome != TurnState::Failed
+    !matches!(outcome, TurnOutcome::Failed | TurnOutcome::Indeterminate)
         && growth.errors.is_empty()
         && (growth.tools.len() >= 2 || (verified && !growth.tools.is_empty()))
 }
@@ -1878,6 +1902,63 @@ pub(crate) fn apply_or_stage(
         &outcome,
     );
     inner.learning.surface.save();
+}
+
+/// Close the dialectic loop: a `suggestion` insight means the same request kept coming back,
+/// which is exactly what a skill is for. Each distinct routine becomes one staged skill
+/// proposal through the same policy gate every other proposal uses — the operator still
+/// decides (or the configured auto policy applies it). Dedup is by proposal key, so a
+/// rejected or already-staged routine is never offered twice.
+pub(crate) fn stage_dialectic_suggestions(
+    inner: &Arc<crate::runtime::RuntimeInner>,
+    session: &SessionId,
+    insights: &[crate::dialectic::Insight],
+) {
+    let suggestions: Vec<&crate::dialectic::Insight> = insights
+        .iter()
+        .filter(|i| i.kind == crate::dialectic::InsightKind::Suggestion)
+        .collect();
+    if suggestions.is_empty() {
+        return;
+    }
+    let known: std::collections::BTreeSet<String> = inner
+        .learning
+        .surface
+        .all_proposals()
+        .into_iter()
+        .map(|p| p.key)
+        .collect();
+    for insight in suggestions {
+        let key = format!("dialectic-{}", insight.key);
+        if known.contains(&key) {
+            continue;
+        }
+        let request: String = insight.source.trim().chars().take(500).collect();
+        if request.is_empty() {
+            continue;
+        }
+        let content = format!(
+            "The user repeatedly asks for the same thing ({evidence} times in the recent window):\n\n> {request}\n\nTreat this as a saved procedure: when the request matches, follow the approach that worked in previous turns instead of re-deriving it.",
+            evidence = insight.evidence,
+        );
+        apply_or_stage(
+            inner,
+            LearningProposal {
+                id: new_proposal_id(),
+                session: session.clone(),
+                kind: "skill".to_owned(),
+                target: insight.key.trim_start_matches("routine-").to_owned(),
+                action: "create".to_owned(),
+                key,
+                reason: insight.value.clone(),
+                content,
+                status: "pending".to_owned(),
+                created_ms: now_ms(),
+                before: None,
+                after: None,
+            },
+        );
+    }
 }
 
 /// Reverse one auto-applied memory write: restore the value the key held before, or delete the
@@ -2263,6 +2344,29 @@ pub(crate) fn detect_corrections(request: &str) -> Vec<String> {
     vec![text.chars().take(MAX_CORRECTION_LEN).collect()]
 }
 
+/// The experience category for a tool-bearing turn: the tool name's leading segment, so
+/// `fs.read`/`fs.write` group as `fs` and `plugin.<name>` groups as `plugin`. Grouping by the
+/// bare first tool name fragmented every downstream stat — `likely_next_step` could never see
+/// "after file work comes a verify" because each verb was its own category.
+fn task_category(tool: &str) -> String {
+    tool.split('.')
+        .next()
+        .filter(|head| !head.is_empty())
+        .unwrap_or(tool)
+        .to_owned()
+}
+
+/// Fold a memory line to its comparable form: lowercase, whitespace runs collapsed, and
+/// punctuation stripped from both ends. Interior punctuation stays — "pnpm, not npm" and
+/// "pnpm not npm" remain distinct on purpose.
+fn normalize_memory_text(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_matches(|c: char| c.is_ascii_punctuation())
+        .to_lowercase()
+}
+
 fn tail(reason: &str) -> String {
     if reason.trim().is_empty() {
         String::new()
@@ -2370,6 +2474,17 @@ mod tests {
     }
 
     #[test]
+    fn a_long_tool_failure_keeps_its_tail_where_the_error_is() {
+        let mut growth = TurnGrowth::default();
+        let content = format!("{}\nerror: the real failure", "noise ".repeat(200));
+        growth.record_failure("shell.run", &content);
+        let note = &growth.errors[0];
+        assert!(note.starts_with("shell.run: "));
+        assert!(note.ends_with("error: the real failure"), "{note}");
+        assert!(note.chars().count() <= MAX_GROWTH_ERROR_LEN);
+    }
+
+    #[test]
     fn a_long_tool_failure_is_bounded_before_it_is_stored() {
         let mut growth = TurnGrowth::default();
         growth.record_failure("shell.run", &"x".repeat(5_000));
@@ -2424,6 +2539,25 @@ mod tests {
             .is_none(),
             "the approval surface cannot apply an issue record, so it must not offer one"
         );
+    }
+
+    #[test]
+    fn the_experience_category_groups_a_tool_family_not_a_single_verb() {
+        assert_eq!(task_category("fs.read"), "fs");
+        assert_eq!(task_category("fs.write"), "fs");
+        assert_eq!(task_category("plugin.my-tool"), "plugin");
+        assert_eq!(task_category("verify"), "verify");
+        assert_eq!(task_category(""), "");
+    }
+
+    #[test]
+    fn memory_dedup_folds_case_whitespace_and_edge_punctuation() {
+        let mgr = LearningManager::new();
+        let existing = vec!["Use pnpm, not npm.".to_owned()];
+        assert!(mgr.dedup_memory(&existing, "use  pnpm, not npm"));
+        assert!(mgr.dedup_memory(&existing, "USE PNPM, NOT NPM."));
+        assert!(!mgr.dedup_memory(&existing, "use yarn, not npm"));
+        assert!(!mgr.dedup_memory(&existing, "pnpm"));
     }
 
     #[test]
@@ -2561,6 +2695,7 @@ mod tests {
             &TurnGrowth::default(),
             "summarize this file",
             &corrections,
+            &[],
         );
         assert_eq!(metadata["config"]["model"], "gpt-4o");
 
@@ -2569,6 +2704,7 @@ mod tests {
             &session(),
             &TurnGrowth::default(),
             "use claude-sonnet-4 for the review",
+            &[],
             &[],
         );
         assert_eq!(metadata["config"]["model"], "claude-sonnet-4");
@@ -2792,7 +2928,7 @@ mod tests {
         assert!(detail.contains("error[E0308]"), "{detail}");
         assert!(detail.contains("failures: 1"), "{detail}");
 
-        let metadata = experience_metadata(&session(), &growth, "fix the tests", &[]);
+        let metadata = experience_metadata(&session(), &growth, "fix the tests", &[], &[]);
         assert_eq!(metadata["verification"]["step"], "test");
         assert_eq!(metadata["verification"]["kind"], "test_failure");
         assert!(
@@ -2904,19 +3040,25 @@ mod tests {
     fn a_verify_fail_reads_as_partial_not_success() {
         let growth = verify_growth("verify: FAIL step=test kind=test_failure", false);
         assert_eq!(
-            experience_outcome(crate::types::TurnState::Idle, &growth),
+            experience_outcome(crate::types::TurnOutcome::Completed, &growth),
             vikram_evolution::ExperienceOutcome::Partial
         );
-        assert!(!experience_reusable(&growth, crate::types::TurnState::Idle));
+        assert!(!experience_reusable(
+            &growth,
+            crate::types::TurnOutcome::Completed
+        ));
     }
 
     #[test]
     fn a_verified_pass_makes_reusable_below_the_two_tool_bar() {
         let growth = verify_growth("verify: PASS", true);
         assert_eq!(growth.tools, vec!["verify".to_owned()]);
-        assert!(experience_reusable(&growth, crate::types::TurnState::Idle));
+        assert!(experience_reusable(
+            &growth,
+            crate::types::TurnOutcome::Completed
+        ));
         assert_eq!(
-            experience_outcome(crate::types::TurnState::Idle, &growth),
+            experience_outcome(crate::types::TurnOutcome::Completed, &growth),
             vikram_evolution::ExperienceOutcome::Success
         );
     }
@@ -2924,13 +3066,13 @@ mod tests {
     #[test]
     fn verification_metadata_carries_the_verdict() {
         let failed = verify_growth("verify: FAIL step=test kind=lint_failure", false);
-        let metadata = experience_metadata(&session(), &failed, "fix the build", &[]);
+        let metadata = experience_metadata(&session(), &failed, "fix the build", &[], &[]);
         assert_eq!(metadata["verification"]["passed"], false);
         assert_eq!(metadata["verification"]["step"], "test");
         assert_eq!(metadata["verification"]["kind"], "lint_failure");
 
         let clean = TurnGrowth::default();
-        let metadata = experience_metadata(&session(), &clean, "hello", &[]);
+        let metadata = experience_metadata(&session(), &clean, "hello", &[], &[]);
         assert!(metadata.get("verification").is_none());
         assert!(metadata.get("config").is_none());
     }
@@ -2946,14 +3088,14 @@ mod tests {
             project_id: None,
             task_category: "verify".to_owned(),
             user_request: "fix the build".to_owned(),
-            outcome: experience_outcome(crate::types::TurnState::Idle, &growth),
+            outcome: experience_outcome(crate::types::TurnOutcome::Completed, &growth),
             tools_used: growth.tools.clone(),
             errors: growth.errors.clone(),
             corrections: Vec::new(),
             feedback: None,
-            reusable: experience_reusable(&growth, crate::types::TurnState::Idle),
+            reusable: experience_reusable(&growth, crate::types::TurnOutcome::Completed),
             sensitivity: vikram_evolution::Sensitivity::Private,
-            metadata: experience_metadata(&session(), &growth, "fix the build", &[]),
+            metadata: experience_metadata(&session(), &growth, "fix the build", &[], &[]),
         };
         let proposals = vikram_evolution::HeuristicReflector
             .reflect(&experience)
@@ -2978,14 +3120,14 @@ mod tests {
             project_id: None,
             task_category: "verify".to_owned(),
             user_request: "add the endpoint".to_owned(),
-            outcome: experience_outcome(crate::types::TurnState::Idle, &growth),
+            outcome: experience_outcome(crate::types::TurnOutcome::Completed, &growth),
             tools_used: growth.tools.clone(),
             errors: growth.errors.clone(),
             corrections: Vec::new(),
             feedback: None,
-            reusable: experience_reusable(&growth, crate::types::TurnState::Idle),
+            reusable: experience_reusable(&growth, crate::types::TurnOutcome::Completed),
             sensitivity: vikram_evolution::Sensitivity::Private,
-            metadata: experience_metadata(&session(), &growth, "add the endpoint", &[]),
+            metadata: experience_metadata(&session(), &growth, "add the endpoint", &[], &[]),
         };
         let proposals = vikram_evolution::HeuristicReflector
             .reflect(&experience)
@@ -3001,19 +3143,19 @@ mod tests {
     #[test]
     fn a_failed_verification_signature_is_stable_and_passes_have_none() {
         let growth = verify_growth("verify: FAIL step=test kind=test_failure", false);
-        let metadata = experience_metadata(&session(), &growth, "fix tests", &[]);
+        let metadata = experience_metadata(&session(), &growth, "fix tests", &[], &[]);
         assert_eq!(
             metadata_verify_signature(&metadata).as_deref(),
             Some("verify:test:test_failure")
         );
 
         let passed = verify_growth("verify: PASS", true);
-        let metadata = experience_metadata(&session(), &passed, "ok", &[]);
+        let metadata = experience_metadata(&session(), &passed, "ok", &[], &[]);
         assert!(metadata_verify_signature(&metadata).is_none());
 
         // A different failing step is a different signature: no false grouping.
         let other = verify_growth("verify: FAIL step=build kind=compile_error", false);
-        let metadata = experience_metadata(&session(), &other, "fix build", &[]);
+        let metadata = experience_metadata(&session(), &other, "fix build", &[], &[]);
         assert_eq!(
             metadata_verify_signature(&metadata).as_deref(),
             Some("verify:build:compile_error")
@@ -3093,9 +3235,10 @@ mod tests {
             &inner,
             &session,
             "how should the tab be drawn",
-            crate::types::TurnState::Idle,
+            crate::types::TurnOutcome::Completed,
             &growth,
             &["use tabs, not spaces".to_owned()],
+            &[],
         );
         let engine_writes = || {
             inner
@@ -3125,9 +3268,10 @@ mod tests {
             &inner,
             &session,
             "how should the indent be drawn",
-            crate::types::TurnState::Idle,
+            crate::types::TurnOutcome::Completed,
             &growth,
             &["indent with four spaces".to_owned()],
+            &[],
         );
         assert!(
             engine_writes() > 0,
@@ -3156,8 +3300,9 @@ mod tests {
                 &inner,
                 &session,
                 "fix the tests",
-                crate::types::TurnState::Idle,
+                crate::types::TurnOutcome::Completed,
                 &growth,
+                &[],
                 &[],
             )
         };
@@ -3295,6 +3440,72 @@ mod tests {
             "pending"
         );
         assert!(pending_autonomy_requests(&inner).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_dialectic_routine_suggestion_becomes_one_staged_skill_proposal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, _guard) = test_runtime(dir.path()).await;
+        let inner = runtime.handle().inner.clone();
+        inner
+            .learning
+            .surface
+            .set_policy_skill(LearningPolicy::ApprovalRequired);
+        let session = inner.session_list().into_iter().next().unwrap();
+        let insights = vec![crate::dialectic::Insight {
+            kind: crate::dialectic::InsightKind::Suggestion,
+            key: "routine-run-the-tests".to_owned(),
+            value: "recurring request (4x): run the tests".to_owned(),
+            evidence: 4,
+            confidence: 0.8,
+            source: "run the tests".to_owned(),
+            last_seen_turn: 0,
+        }];
+        stage_dialectic_suggestions(&inner, &session.id, &insights);
+        stage_dialectic_suggestions(&inner, &session.id, &insights);
+        let staged: Vec<_> = inner
+            .learning
+            .surface
+            .all_proposals()
+            .into_iter()
+            .filter(|p| p.key == "dialectic-routine-run-the-tests")
+            .collect();
+        assert_eq!(
+            staged.len(),
+            1,
+            "one routine, one proposal, however often seen"
+        );
+        assert_eq!(staged[0].kind, "skill");
+        assert_eq!(staged[0].action, "create");
+        assert_eq!(staged[0].target, "run-the-tests");
+        assert!(staged[0].content.contains("run the tests"));
+    }
+
+    #[tokio::test]
+    async fn a_dialectic_non_suggestion_insight_stages_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, _guard) = test_runtime(dir.path()).await;
+        let inner = runtime.handle().inner.clone();
+        let session = inner.session_list().into_iter().next().unwrap();
+        let insights = vec![crate::dialectic::Insight {
+            kind: crate::dialectic::InsightKind::Preference,
+            key: "prefers-tabs".to_owned(),
+            value: "prefers tabs".to_owned(),
+            evidence: 3,
+            confidence: 0.7,
+            source: "use tabs".to_owned(),
+            last_seen_turn: 0,
+        }];
+        stage_dialectic_suggestions(&inner, &session.id, &insights);
+        assert!(
+            inner
+                .learning
+                .surface
+                .all_proposals()
+                .iter()
+                .all(|p| !p.key.starts_with("dialectic-")),
+            "only recurring-request suggestions become skill proposals"
+        );
     }
 
     #[tokio::test]

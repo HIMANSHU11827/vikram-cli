@@ -109,12 +109,13 @@ fn every_builtin_declares_a_permission_shape() {
             "hive.list" => json!({}),
             "hive.show" => json!({"name": "t"}),
             "hive.delegate" => json!({"hive": "t", "task": "x"}),
+            "hive.add_member" => json!({"hive": "t", "bot": "b"}),
+            "hive.remove_member" => json!({"hive": "t", "bot": "b"}),
             "hive.delete" => json!({"name": "t"}),
             "bot.list" => json!({}),
             "bot.show" => json!({"name": "t"}),
             "bot.create" => json!({"name": "t", "role": "r", "description": "d"}),
-            "agent.list" => json!({}),
-            "agent.show" => json!({"name": "t"}),
+            "bot.run" => json!({"bot": "b", "task": "x"}),
             "skill.list" => json!({}),
             "skill.load" => json!({"name": "x"}),
             "skill.search" => json!({"query": "x"}),
@@ -127,12 +128,30 @@ fn every_builtin_declares_a_permission_shape() {
             "browser.dom" | "browser.links" => json!({"url": "https://example.com"}),
             "browser.screenshot" => json!({"url": "https://example.com", "path": "shot.png"}),
             "browser.open" => json!({"url": "https://example.com"}),
+            "browser.navigate" => {
+                json!({"session": "browser-1", "url": "https://example.com"})
+            }
             "browser.eval" => json!({"session": "browser-1", "js": "document.title"}),
             "browser.click" => json!({"session": "browser-1", "selector": "#go"}),
             "browser.type" => json!({"session": "browser-1", "selector": "#q", "text": "hi"}),
             "browser.scroll" => json!({"session": "browser-1", "x": 0, "y": 200}),
             "browser.text" | "browser.close" => json!({"session": "browser-1"}),
             "browser.sessions" => json!({}),
+            "browser.tabs" | "browser.a11y" => json!({"session": "browser-1"}),
+            "browser.tab.open" => {
+                json!({"session": "browser-1", "url": "https://example.com"})
+            }
+            "browser.tab.close" | "browser.tab.switch" => {
+                json!({"session": "browser-1", "target": "T1"})
+            }
+            "browser.find" => json!({"session": "browser-1", "query": "needle"}),
+            "browser.select" => {
+                json!({"session": "browser-1", "selector": "#lang", "value": "en"})
+            }
+            "browser.submit" => json!({"session": "browser-1", "selector": "#search"}),
+            "browser.upload" => {
+                json!({"session": "browser-1", "selector": "#file", "files": ["a.txt"]})
+            }
             "media.play" => json!({"query": "lofi beats"}),
             "media.stop" | "media.status" => json!({}),
             "code.review" => json!({}),
@@ -144,8 +163,17 @@ fn every_builtin_declares_a_permission_shape() {
             "kanban.create" => json!({"title": "audit the board"}),
             "kanban.list" => json!({}),
             "kanban.claim" | "kanban.update" | "kanban.show" => json!({"id": "kanban-1"}),
+            "ticket.create" => json!({"title": "coordinate the fix"}),
+            "ticket.list" => json!({}),
+            "ticket.show" => json!({"id": "tkt-1"}),
+            "ticket.message" => json!({"id": "tkt-1", "content": "on it"}),
+            "ticket.add_participant" => json!({"id": "tkt-1", "key": "bot:worker"}),
+            "ticket.remove_participant" => json!({"id": "tkt-1", "key": "bot:worker"}),
+            "ticket.assign" => json!({"id": "tkt-1", "assignee": "bot:worker", "title": "fix it"}),
+            "ticket.assignments" => json!({"id": "tkt-1"}),
             "cross_check" => json!({"question": "is rust async supported?", "other_model": "m"}),
             "session.search" => json!({"query": "x"}),
+            "session.read" => json!({"session": "s"}),
             "plugin.execute" => json!({"plugin": "p", "args": "x"}),
             "plugin.list" => json!({}),
             "plugin.install" | "plugin.validate" => json!({"path": "plugins/p"}),
@@ -227,7 +255,7 @@ fn plugin_lifecycle_tools_declare_permission_shapes() {
             "plugin.enable",
             json!({"plugin": "p"}),
             ActionKind::Write,
-            SideEffect::LocalMutation,
+            SideEffect::Destructive,
         ),
         (
             "plugin.disable",
@@ -340,7 +368,7 @@ fn shell_declares_an_execute_side_effect() {
         .unwrap();
     assert_eq!(req.action, ActionKind::Execute);
     assert_eq!(req.verb, "shell.run");
-    // Shell commands are unbounded, so Smart must not auto-allow them as routine
+    // Shell commands are unbounded, so Auto must not auto-allow them as routine
     // local mutations; a destructive one escalates one tier further.
     assert_eq!(req.side_effect, SideEffect::ExternalChange);
 }
@@ -545,7 +573,7 @@ fn diagnostics_declares_execute_permission() {
 fn process_declares_execute_permission() {
     let req = Process.permission(&json!({"action": "list"})).unwrap();
     assert_eq!(req.action, ActionKind::Execute);
-    assert_eq!(req.verb, "process.run");
+    assert_eq!(req.verb, "process");
     assert_eq!(req.side_effect, SideEffect::LocalMutation);
 }
 
@@ -575,7 +603,7 @@ fn process_kill_is_destructive_and_refuses_own_pid() {
 fn task_declares_write_permission() {
     let req = Task.permission(&json!({"action": "list"})).unwrap();
     assert_eq!(req.action, ActionKind::Write);
-    assert_eq!(req.verb, "task.manage");
+    assert_eq!(req.verb, "task");
     assert_eq!(req.side_effect, SideEffect::LocalMutation);
 }
 
@@ -622,11 +650,14 @@ fn web_search_declares_network_permission() {
 
 #[test]
 fn web_search_reports_a_backend_failure_instead_of_an_empty_success() {
-    let out = search_tool_output(Err(crate::search::SearchError::Status {
-        backend: "bing",
-        status: 503,
-        detail: "service unavailable".into(),
-    }));
+    let out = search_tool_output(
+        Err(crate::search::SearchError::Status {
+            backend: "bing",
+            status: 503,
+            detail: "service unavailable".into(),
+        }),
+        &ToolContext::default(),
+    );
     assert!(!out.ok);
     assert!(out.content.contains("503"), "{}", out.content);
     assert!(out.content.contains("web search failed"), "{}", out.content);
@@ -634,18 +665,21 @@ fn web_search_reports_a_backend_failure_instead_of_an_empty_success() {
 
 #[test]
 fn web_search_treats_zero_parsed_results_as_a_failure() {
-    let out = search_tool_output(Ok(Vec::new()));
+    let out = search_tool_output(Ok(Vec::new()), &ToolContext::default());
     assert!(!out.ok, "{}", out.content);
     assert!(out.content.contains("zero results"), "{}", out.content);
 }
 
 #[test]
 fn web_search_renders_title_url_and_snippet_for_the_model() {
-    let out = search_tool_output(Ok(vec![crate::search::SearchResult {
-        title: "Rust".into(),
-        url: "https://www.rust-lang.org/".into(),
-        snippet: "A fast language.".into(),
-    }]));
+    let out = search_tool_output(
+        Ok(vec![crate::search::SearchResult {
+            title: "Rust".into(),
+            url: "https://www.rust-lang.org/".into(),
+            snippet: "A fast language.".into(),
+        }]),
+        &ToolContext::default(),
+    );
     assert!(out.ok, "{}", out.content);
     assert!(out.content.contains("1. Rust"), "{}", out.content);
     assert!(
@@ -790,6 +824,7 @@ fn interactive_browser_tools_are_registered() {
     let names = registry.names();
     for name in [
         "browser.open",
+        "browser.navigate",
         "browser.eval",
         "browser.click",
         "browser.type",
@@ -808,8 +843,9 @@ fn interactive_browser_tools_are_registered() {
 #[test]
 fn interactive_browser_tools_document_the_arguments_they_need() {
     let registry = ToolRegistry::with_builtins();
-    let expected: [(&str, &[&str]); 8] = [
+    let expected: [(&str, &[&str]); 9] = [
         ("browser.open", &["url"]),
+        ("browser.navigate", &["session", "url"]),
         ("browser.eval", &["session", "js"]),
         ("browser.click", &["session", "selector"]),
         ("browser.type", &["session", "selector", "text"]),
@@ -835,10 +871,16 @@ fn interactive_browser_tools_document_the_arguments_they_need() {
 #[test]
 fn interactive_browser_tools_declare_their_permission_shapes() {
     let registry = ToolRegistry::with_builtins();
-    let cases: [(&str, Value, ActionKind, SideEffect); 8] = [
+    let cases: [(&str, Value, ActionKind, SideEffect); 9] = [
         (
             "browser.open",
             json!({"url": "https://example.com"}),
+            ActionKind::Network,
+            SideEffect::None,
+        ),
+        (
+            "browser.navigate",
+            json!({"session": "browser-1", "url": "https://example.com"}),
             ActionKind::Network,
             SideEffect::None,
         ),
@@ -919,11 +961,29 @@ fn an_interaction_names_its_session_and_arguments_as_the_resource() {
         .unwrap();
     assert_eq!(req.resource, "https://example.com/x");
     assert_eq!(req.action, ActionKind::Network);
+
+    // Navigation names both the session it moves and where it is going.
+    let req = BrowserNavigate
+        .permission(&json!({"session": "browser-7", "url": "https://example.com/x"}))
+        .unwrap();
+    assert_eq!(req.resource, "browser-7: https://example.com/x");
+    assert_eq!(req.action, ActionKind::Network);
 }
 
 #[test]
 fn interactive_browser_tools_refuse_a_permission_without_their_arguments() {
     assert!(BrowserOpen.permission(&json!({})).is_err());
+    // Navigation cannot be described to policy without both the session and the URL.
+    assert!(
+        BrowserNavigate
+            .permission(&json!({"url": "https://example.com"}))
+            .is_err()
+    );
+    assert!(
+        BrowserNavigate
+            .permission(&json!({"session": "browser-1"}))
+            .is_err()
+    );
     assert!(BrowserEval.permission(&json!({"js": "1"})).is_err());
     assert!(BrowserClick.permission(&json!({"selector": "#a"})).is_err());
     // The resource names the text being typed, so a call without `text` cannot be described
@@ -997,6 +1057,761 @@ fn browser_sessions_lists_nothing_when_nothing_is_open() {
         output.content.contains("no browser sessions"),
         "{}",
         output.content
+    );
+}
+
+// --- browser.navigate ---------------------------------------------------------------------
+//
+// Navigation reuses a live CDP session, so nothing here launches a browser: the session-lookup
+// and the landed-URL reporting go through a fake session, and every other case is a refusal that
+// happens before the registry is consulted.
+
+#[test]
+fn browser_navigate_is_registered_with_its_arguments() {
+    let registry = ToolRegistry::with_builtins();
+    let tool = registry
+        .get("browser.navigate")
+        .expect("browser.navigate registered");
+    let spec = tool.spec();
+    assert_eq!(spec.name, "browser.navigate");
+    assert!(spec.schema["properties"]["session"].is_object());
+    assert!(spec.schema["properties"]["url"].is_object());
+    let required = spec.schema["required"].as_array().expect("required list");
+    for field in ["session", "url"] {
+        assert!(
+            required.iter().any(|value| value == field),
+            "browser.navigate must require `{field}`"
+        );
+    }
+}
+
+#[test]
+fn browser_navigate_refuses_malformed_arguments() {
+    let (_dir, ctx) = ctx();
+    for args in [
+        json!({"session": "browser-1"}),
+        json!({"url": "https://example.com"}),
+        json!({"session": 7, "url": "https://example.com"}),
+        json!({"session": "browser-1", "url": false}),
+    ] {
+        let err = BrowserNavigate.run(&args, &ctx).unwrap_err();
+        assert!(
+            matches!(err, VikramError::ToolInput(_)),
+            "{args} must be a tool-input error, got {err}"
+        );
+    }
+}
+
+#[test]
+fn browser_navigate_with_an_unknown_session_fails_without_a_browser() {
+    let (_dir, ctx) = ctx();
+    let output = BrowserNavigate
+        .run(
+            &json!({"session": "browser-navigate-missing", "url": "https://example.com"}),
+            &ctx,
+        )
+        .unwrap();
+    assert!(!output.ok, "{output:?}");
+    assert!(
+        output.content.contains("unknown browser session"),
+        "{}",
+        output.content
+    );
+}
+
+#[test]
+fn browser_navigate_refuses_a_forbidden_scheme_before_the_session_lookup() {
+    let (_dir, ctx) = ctx();
+    for url in [
+        "file:///etc/passwd",
+        "data:text/html,<p>x</p>",
+        "javascript:alert(1)",
+    ] {
+        let output = BrowserNavigate
+            .run(
+                &json!({"session": "browser-navigate-missing", "url": url}),
+                &ctx,
+            )
+            .unwrap();
+        assert!(!output.ok, "{url}: {output:?}");
+        assert!(
+            output.content.contains("not a URL the browser may load"),
+            "{url}: {}",
+            output.content
+        );
+        assert!(
+            !output.content.contains("unknown browser session"),
+            "the scheme is refused before the session is looked up: {}",
+            output.content
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn browser_navigate_moves_the_callers_session_and_reports_the_landed_url() {
+    crate::browser::cdp::insert_fake_session_landing_on(
+        "bot:navigate-ok",
+        "browser-navigate-ok",
+        "https://example.com/final",
+    );
+    let ctx = ToolContext {
+        bot: Some("navigate-ok".to_owned()),
+        ..ToolContext::default()
+    };
+
+    let output = BrowserNavigate
+        .run(
+            &json!({"session": "browser-navigate-ok", "url": "http://example.com"}),
+            &ctx,
+        )
+        .unwrap();
+    assert!(output.ok, "{}", output.content);
+    assert!(
+        output.content.contains("https://example.com/final"),
+        "the redirect target is what a caller needs: {}",
+        output.content
+    );
+
+    // Another entity cannot drive the session by id, so the page stays its owner's.
+    let other = ToolContext {
+        bot: Some("navigate-other".to_owned()),
+        ..ToolContext::default()
+    };
+    let output = BrowserNavigate
+        .run(
+            &json!({"session": "browser-navigate-ok", "url": "https://example.com"}),
+            &other,
+        )
+        .unwrap();
+    assert!(!output.ok, "{output:?}");
+    assert!(
+        output.content.contains("unknown browser session"),
+        "{}",
+        output.content
+    );
+
+    crate::browser::close_for("bot:navigate-ok", "browser-navigate-ok").unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn browser_navigate_refuses_a_landing_the_scheme_policy_forbids() {
+    crate::browser::cdp::insert_fake_session_landing_on(
+        "bot:navigate-off",
+        "browser-navigate-off",
+        "file:///etc/passwd",
+    );
+    let ctx = ToolContext {
+        bot: Some("navigate-off".to_owned()),
+        ..ToolContext::default()
+    };
+
+    let output = BrowserNavigate
+        .run(
+            &json!({"session": "browser-navigate-off", "url": "https://example.com"}),
+            &ctx,
+        )
+        .unwrap();
+    assert!(!output.ok, "{output:?}");
+    assert!(
+        output.content.contains("not a URL the browser may load"),
+        "{}",
+        output.content
+    );
+
+    // The refusal is protocol-level, so the session survives and can still be closed.
+    crate::browser::close_for("bot:navigate-off", "browser-navigate-off").unwrap();
+}
+
+// --- browser tabs, page search, accessibility, form controls -------------------------------
+//
+// The fake session answers CDP requests over a real loopback socket, so these tests drive the same
+// code path a browser would: the tool, the registry lookup, the request, and the rendering of the
+// answer. Nothing here needs Chromium installed.
+
+#[test]
+fn the_tab_and_page_tools_are_registered_with_their_arguments() {
+    let registry = ToolRegistry::with_builtins();
+    let expected: [(&str, &[&str]); 9] = [
+        ("browser.tabs", &["session"]),
+        ("browser.tab.open", &["session", "url"]),
+        ("browser.tab.close", &["session", "target"]),
+        ("browser.tab.switch", &["session", "target"]),
+        ("browser.find", &["session", "query", "limit"]),
+        ("browser.a11y", &["session"]),
+        (
+            "browser.select",
+            &["session", "selector", "value", "checked"],
+        ),
+        ("browser.submit", &["session", "selector"]),
+        ("browser.upload", &["session", "selector", "files"]),
+    ];
+    for (name, fields) in expected {
+        let tool = registry
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} registered"));
+        assert_eq!(tool.spec().name, name);
+        for field in fields {
+            assert!(
+                tool.spec().schema["properties"][*field].is_object(),
+                "{name} must document `{field}`"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_tab_and_page_tools_declare_their_permission_shapes() {
+    let registry = ToolRegistry::with_builtins();
+    let cases: [(&str, Value, ActionKind, SideEffect); 9] = [
+        (
+            "browser.tabs",
+            json!({"session": "browser-1"}),
+            ActionKind::Read,
+            SideEffect::None,
+        ),
+        (
+            "browser.tab.open",
+            json!({"session": "browser-1", "url": "https://example.com"}),
+            ActionKind::Network,
+            SideEffect::None,
+        ),
+        (
+            "browser.tab.close",
+            json!({"session": "browser-1", "target": "T1"}),
+            ActionKind::Execute,
+            SideEffect::None,
+        ),
+        (
+            "browser.tab.switch",
+            json!({"session": "browser-1", "target": "T1"}),
+            ActionKind::Execute,
+            SideEffect::None,
+        ),
+        (
+            "browser.find",
+            json!({"session": "browser-1", "query": "needle"}),
+            ActionKind::Read,
+            SideEffect::None,
+        ),
+        (
+            "browser.a11y",
+            json!({"session": "browser-1"}),
+            ActionKind::Read,
+            SideEffect::None,
+        ),
+        (
+            "browser.select",
+            json!({"session": "browser-1", "selector": "#lang", "value": "en"}),
+            ActionKind::Execute,
+            SideEffect::LocalMutation,
+        ),
+        (
+            "browser.submit",
+            json!({"session": "browser-1", "selector": "#search"}),
+            ActionKind::Execute,
+            SideEffect::LocalMutation,
+        ),
+        (
+            "browser.upload",
+            json!({"session": "browser-1", "selector": "#file", "files": ["a.txt", "b.txt"]}),
+            ActionKind::Execute,
+            SideEffect::LocalMutation,
+        ),
+    ];
+    for (name, args, action, side_effect) in cases {
+        let tool = registry.get(name).unwrap_or_else(|| panic!("{name}"));
+        let req = tool.permission(&args).unwrap();
+        assert_eq!(req.action, action, "{name}");
+        assert_eq!(req.verb, name, "{name}");
+        assert_eq!(req.side_effect, side_effect, "{name}");
+        assert_eq!(req.originating_trust, Trust::Model, "{name}");
+    }
+
+    // The resource says what the call will do, not just which session it names.
+    let req = BrowserTabOpen
+        .permission(&json!({"session": "browser-7", "url": "https://example.com/x"}))
+        .unwrap();
+    assert_eq!(req.resource, "browser-7: https://example.com/x");
+    let req = BrowserUpload
+        .permission(&json!({"session": "browser-7", "selector": "#f", "files": ["a", "b"]}))
+        .unwrap();
+    assert_eq!(req.resource, "browser-7: #f <- 2 file(s)");
+    let req = BrowserTabClose
+        .permission(&json!({"session": "browser-7"}))
+        .unwrap();
+    assert_eq!(req.resource, "browser-7: close the active page");
+}
+
+#[test]
+fn the_tab_and_page_tools_refuse_a_permission_without_their_arguments() {
+    for err in [
+        BrowserTabs.permission(&json!({})).unwrap_err(),
+        BrowserTabOpen
+            .permission(&json!({"session": "browser-1"}))
+            .unwrap_err(),
+        BrowserTabOpen
+            .permission(&json!({"url": "https://example.com"}))
+            .unwrap_err(),
+        BrowserTabClose.permission(&json!({})).unwrap_err(),
+        BrowserTabSwitch
+            .permission(&json!({"session": "browser-1"}))
+            .unwrap_err(),
+        BrowserFind
+            .permission(&json!({"session": "browser-1"}))
+            .unwrap_err(),
+        BrowserA11y.permission(&json!({})).unwrap_err(),
+        BrowserSelect
+            .permission(&json!({"session": "browser-1"}))
+            .unwrap_err(),
+        BrowserSubmit
+            .permission(&json!({"session": "browser-1"}))
+            .unwrap_err(),
+        BrowserUpload
+            .permission(&json!({"session": "browser-1", "selector": "#f"}))
+            .unwrap_err(),
+    ] {
+        assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_tabs_listing_shows_only_the_callers_own_browser() {
+    crate::browser::cdp::insert_fake_session_with("bot:tabs-a", "browser-tabs-a", |request| {
+        match request
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+        {
+            "Target.getTargets" => json!({"targetInfos": [
+                {"targetId": "T1", "type": "page", "url": "https://example.com/", "title": "Example"}
+            ]}),
+            "Target.getTargetInfo" => json!({"targetInfo": {"targetId": "T1"}}),
+            _ => json!({}),
+        }
+    });
+    let (_dir, ctx) = ctx();
+    let owner = ToolContext {
+        bot: Some("tabs-a".to_owned()),
+        ..ctx.clone()
+    };
+    let out = BrowserTabs
+        .run(&json!({"session": "browser-tabs-a"}), &owner)
+        .unwrap();
+    assert!(out.ok, "{}", out.content);
+    assert!(
+        out.content.contains("active target `T1`"),
+        "{}",
+        out.content
+    );
+    assert!(
+        out.content.contains("Example — https://example.com/"),
+        "{}",
+        out.content
+    );
+
+    // Another bot cannot list the browser, and cannot switch inside it either.
+    let other = ToolContext {
+        bot: Some("tabs-b".to_owned()),
+        ..ctx
+    };
+    let out = BrowserTabs
+        .run(&json!({"session": "browser-tabs-a"}), &other)
+        .unwrap();
+    assert!(!out.ok, "{}", out.content);
+    assert!(
+        out.content.contains("unknown browser session"),
+        "{}",
+        out.content
+    );
+    let out = BrowserTabSwitch
+        .run(
+            &json!({"session": "browser-tabs-a", "target": "T1"}),
+            &other,
+        )
+        .unwrap();
+    assert!(!out.ok, "{}", out.content);
+    assert!(
+        out.content.contains("unknown browser session"),
+        "{}",
+        out.content
+    );
+
+    crate::browser::close_for("bot:tabs-a", "browser-tabs-a").unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn closing_the_last_page_fails_and_says_how_to_get_another() {
+    crate::browser::cdp::insert_fake_session_with("bot:tab-close", "browser-tab-close", |_| {
+        json!({"targetInfos": [
+            {"targetId": "T1", "type": "page", "url": "about:blank", "title": ""}
+        ]})
+    });
+    let (_dir, ctx) = ctx();
+    let ctx = ToolContext {
+        bot: Some("tab-close".to_owned()),
+        ..ctx
+    };
+
+    let out = BrowserTabClose
+        .run(&json!({"session": "browser-tab-close"}), &ctx)
+        .unwrap();
+    assert!(!out.ok, "{}", out.content);
+    assert!(out.content.contains("last page"), "{}", out.content);
+    assert!(out.content.contains("browser.tab.open"), "{}", out.content);
+
+    crate::browser::close_for("bot:tab-close", "browser-tab-close").unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn a_page_search_returns_the_count_and_a_snippet_per_hit() {
+    crate::browser::cdp::insert_fake_session_with("bot:find-a", "browser-find-a", |request| {
+        if request.get("method").and_then(Value::as_str) == Some("Runtime.evaluate") {
+            return json!({"result": {"type": "object", "value": {
+                "count": 2,
+                "matches": [
+                    {"index": 1, "snippet": "…alpha needle one…"},
+                    {"index": 2, "snippet": "needle two"}
+                ]
+            }}});
+        }
+        json!({})
+    });
+    let (_dir, ctx) = ctx();
+    let ctx = ToolContext {
+        bot: Some("find-a".to_owned()),
+        ..ctx
+    };
+
+    let out = BrowserFind
+        .run(
+            &json!({"session": "browser-find-a", "query": "needle"}),
+            &ctx,
+        )
+        .unwrap();
+    assert!(out.ok, "{}", out.content);
+    assert!(
+        out.content.contains("2 match(es) for `needle`"),
+        "{}",
+        out.content
+    );
+    assert!(
+        out.content.contains("1. …alpha needle one…"),
+        "{}",
+        out.content
+    );
+
+    // An empty query is refused before the page is asked anything.
+    let out = BrowserFind
+        .run(&json!({"session": "browser-find-a", "query": "   "}), &ctx)
+        .unwrap();
+    assert!(!out.ok, "{}", out.content);
+    assert!(out.content.contains("must not be empty"), "{}", out.content);
+
+    crate::browser::close_for("bot:find-a", "browser-find-a").unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn an_accessibility_snapshot_names_roles_and_values() {
+    crate::browser::cdp::insert_fake_session_with("bot:ax-a", "browser-ax-a", |request| {
+        if request.get("method").and_then(Value::as_str) == Some("Accessibility.getFullAXTree") {
+            return json!({"nodes": [
+                {"nodeId": "1", "ignored": false, "role": {"value": "RootWebArea"}, "name": {"value": "Demo"}, "childIds": ["2"]},
+                {"nodeId": "2", "ignored": false, "role": {"value": "textbox"}, "name": {"value": "Email"}, "value": {"value": "a@b.c"}, "backendDOMNodeId": 7, "childIds": []}
+            ]});
+        }
+        json!({})
+    });
+    let (_dir, ctx) = ctx();
+    let ctx = ToolContext {
+        bot: Some("ax-a".to_owned()),
+        ..ctx
+    };
+
+    let out = BrowserA11y
+        .run(&json!({"session": "browser-ax-a"}), &ctx)
+        .unwrap();
+    assert!(out.ok, "{}", out.content);
+    assert!(
+        out.content.contains("2 accessibility node(s)"),
+        "{}",
+        out.content
+    );
+    assert!(
+        out.content.contains("RootWebArea \"Demo\""),
+        "{}",
+        out.content
+    );
+    assert!(
+        out.content
+            .contains("textbox \"Email\" = \"a@b.c\" (backend #7)"),
+        "{}",
+        out.content
+    );
+
+    crate::browser::close_for("bot:ax-a", "browser-ax-a").unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn selecting_an_option_reports_what_the_control_now_holds() {
+    crate::browser::cdp::insert_fake_session_with(
+        "bot:select-a",
+        "browser-select-a",
+        |_| json!({"result": {"type": "object", "value": {"status": "selected", "value": "fr"}}}),
+    );
+    let (_dir, ctx) = ctx();
+    let ctx = ToolContext {
+        bot: Some("select-a".to_owned()),
+        ..ctx
+    };
+
+    let out = BrowserSelect
+        .run(
+            &json!({"session": "browser-select-a", "selector": "#lang", "value": "fr"}),
+            &ctx,
+        )
+        .unwrap();
+    assert!(out.ok, "{}", out.content);
+    assert_eq!(out.content, "selected `fr` in #lang");
+
+    // Neither a value nor a checked flag is a call that cannot be described or run.
+    let out = BrowserSelect
+        .run(
+            &json!({"session": "browser-select-a", "selector": "#lang"}),
+            &ctx,
+        )
+        .unwrap();
+    assert!(!out.ok, "{}", out.content);
+    assert!(out.content.contains("`value`"), "{}", out.content);
+
+    crate::browser::close_for("bot:select-a", "browser-select-a").unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn submitting_a_form_reports_where_it_went() {
+    crate::browser::cdp::insert_fake_session_with(
+        "bot:submit-a",
+        "browser-submit-a",
+        |_| json!({"result": {"type": "object", "value": {"status": "submitted", "action": "/search"}}}),
+    );
+    let (_dir, ctx) = ctx();
+    let ctx = ToolContext {
+        bot: Some("submit-a".to_owned()),
+        ..ctx
+    };
+
+    let out = BrowserSubmit
+        .run(
+            &json!({"session": "browser-submit-a", "selector": "#q"}),
+            &ctx,
+        )
+        .unwrap();
+    assert!(out.ok, "{}", out.content);
+    assert!(
+        out.content
+            .contains("submitted the form containing #q (action /search)"),
+        "{}",
+        out.content
+    );
+
+    crate::browser::close_for("bot:submit-a", "browser-submit-a").unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn an_upload_sets_the_files_and_never_leaves_the_workspace() {
+    crate::browser::cdp::insert_fake_session_with("bot:upload-a", "browser-upload-a", |request| {
+        match request
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+        {
+            "Runtime.evaluate" => json!({"result": {"type": "string", "value": "file"}}),
+            "DOM.getDocument" => json!({"root": {"nodeId": 1}}),
+            "DOM.querySelector" => json!({"nodeId": 4}),
+            _ => json!({}),
+        }
+    });
+    let (dir, ctx) = ctx();
+    std::fs::write(dir.path().join("note.txt"), "hello").unwrap();
+    let ctx = ToolContext {
+        bot: Some("upload-a".to_owned()),
+        ..ctx
+    };
+
+    let out = BrowserUpload
+        .run(
+            &json!({"session": "browser-upload-a", "selector": "#file", "files": ["note.txt"]}),
+            &ctx,
+        )
+        .unwrap();
+    assert!(out.ok, "{}", out.content);
+    assert!(
+        out.content.contains("set 1 file(s) on #file"),
+        "{}",
+        out.content
+    );
+
+    // A path outside the workspace is a policy refusal, not a browser failure.
+    let err = BrowserUpload
+        .run(
+            &json!({"session": "browser-upload-a", "selector": "#file", "files": ["../escape.txt"]}),
+            &ctx,
+        )
+        .unwrap_err();
+    assert!(matches!(err, VikramError::PolicyDenied { .. }), "{err:?}");
+
+    // A file that is not there is reported, with the path it resolved to.
+    let out = BrowserUpload
+        .run(
+            &json!({"session": "browser-upload-a", "selector": "#file", "files": ["missing.txt"]}),
+            &ctx,
+        )
+        .unwrap();
+    assert!(!out.ok, "{}", out.content);
+    assert!(out.content.contains("cannot read"), "{}", out.content);
+
+    // So is a directory, which is never something a file input can hold.
+    std::fs::create_dir_all(dir.path().join("folder")).unwrap();
+    let out = BrowserUpload
+        .run(
+            &json!({"session": "browser-upload-a", "selector": "#file", "files": ["folder"]}),
+            &ctx,
+        )
+        .unwrap();
+    assert!(!out.ok, "{}", out.content);
+    assert!(out.content.contains("is not a file"), "{}", out.content);
+
+    // An empty list is a call that would do nothing.
+    let out = BrowserUpload
+        .run(
+            &json!({"session": "browser-upload-a", "selector": "#file", "files": []}),
+            &ctx,
+        )
+        .unwrap();
+    assert!(!out.ok, "{}", out.content);
+    assert!(out.content.contains("no files"), "{}", out.content);
+
+    crate::browser::close_for("bot:upload-a", "browser-upload-a").unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn a_session_screenshot_captures_the_live_page_and_writes_it() {
+    crate::browser::cdp::insert_fake_session_with("bot:shot-a", "browser-shot-a", |request| {
+        if request.get("method").and_then(Value::as_str) == Some("Page.captureScreenshot") {
+            return json!({"data": "aGVsbG8="});
+        }
+        json!({})
+    });
+    let (dir, ctx) = ctx();
+    let ctx = ToolContext {
+        bot: Some("shot-a".to_owned()),
+        ..ctx
+    };
+
+    let out = BrowserScreenshot
+        .run(
+            &json!({
+                "session": "browser-shot-a",
+                "path": "shots/live.png",
+                "full_page": true,
+                "format": "png"
+            }),
+            &ctx,
+        )
+        .unwrap();
+    assert!(out.ok, "{}", out.content);
+    assert!(out.content.contains("IMAGE:"), "{}", out.content);
+    assert_eq!(
+        std::fs::read(dir.path().join("shots/live.png")).unwrap(),
+        b"hello"
+    );
+
+    // A session capture reads a page that is already open, so it declares a read.
+    let req = BrowserScreenshot
+        .permission(&json!({"session": "browser-shot-a", "path": "shots/live.png"}))
+        .unwrap();
+    assert_eq!(req.action, ActionKind::Read);
+    assert_eq!(req.side_effect, SideEffect::LocalMutation);
+
+    crate::browser::close_for("bot:shot-a", "browser-shot-a").unwrap();
+}
+
+#[test]
+fn a_screenshot_asks_for_exactly_one_of_a_url_or_a_session() {
+    let (_dir, ctx) = ctx();
+
+    let err = BrowserScreenshot
+        .run(&json!({"path": "shot.png"}), &ctx)
+        .unwrap_err();
+    assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
+    assert!(
+        BrowserScreenshot
+            .permission(&json!({"path": "shot.png"}))
+            .is_err()
+    );
+
+    let out = BrowserScreenshot
+        .run(
+            &json!({"url": "https://example.com", "session": "browser-1", "path": "shot.png"}),
+            &ctx,
+        )
+        .unwrap();
+    assert!(!out.ok, "{}", out.content);
+    assert!(out.content.contains("not both"), "{}", out.content);
+
+    // A one-shot render is a browser that loads one page and leaves; it cannot extend the page
+    // and it cannot write JPEG, so asking for either is refused rather than silently downgraded.
+    let out = BrowserScreenshot
+        .run(
+            &json!({"url": "https://example.com", "path": "shot.png", "full_page": true}),
+            &ctx,
+        )
+        .unwrap();
+    assert!(!out.ok, "{}", out.content);
+    assert!(out.content.contains("live `session`"), "{}", out.content);
+
+    let out = BrowserScreenshot
+        .run(
+            &json!({"url": "https://example.com", "path": "shot.jpg", "format": "jpeg"}),
+            &ctx,
+        )
+        .unwrap();
+    assert!(!out.ok, "{}", out.content);
+    assert!(out.content.contains("PNG only"), "{}", out.content);
+
+    let out = BrowserScreenshot
+        .run(
+            &json!({"session": "browser-1", "path": "shot.webp", "format": "webp"}),
+            &ctx,
+        )
+        .unwrap();
+    assert!(!out.ok, "{}", out.content);
+    assert!(out.content.contains("use png or jpeg"), "{}", out.content);
+}
+
+#[test]
+fn a_screenshot_of_an_unknown_session_fails_before_a_browser_is_looked_for() {
+    let (_dir, ctx) = ctx();
+    let out = BrowserScreenshot
+        .run(
+            &json!({"session": "browser-does-not-exist", "path": "shot.png"}),
+            &ctx,
+        )
+        .unwrap();
+    assert!(!out.ok, "{}", out.content);
+    assert!(
+        out.content.contains("unknown browser session"),
+        "{}",
+        out.content
     );
 }
 
@@ -1178,15 +1993,15 @@ fn bot_create_is_registered() {
 }
 
 #[test]
-fn agent_list_is_registered() {
+fn the_agent_aliases_of_bot_list_and_show_are_not_registered() {
+    // `agent.list`/`agent.show` were exact duplicates of `bot.list`/`bot.show` — same store,
+    // same rows — under a second vocabulary. They are gone; `bot.*` is the one spelling.
     let registry = ToolRegistry::with_builtins();
-    assert!(registry.names().contains(&"agent.list".to_string()));
-}
-
-#[test]
-fn agent_show_is_registered() {
-    let registry = ToolRegistry::with_builtins();
-    assert!(registry.names().contains(&"agent.show".to_string()));
+    let names = registry.names();
+    assert!(!names.contains(&"agent.list".to_string()));
+    assert!(!names.contains(&"agent.show".to_string()));
+    assert!(names.contains(&"bot.list".to_string()));
+    assert!(names.contains(&"bot.show".to_string()));
 }
 
 #[test]
@@ -1213,22 +2028,6 @@ fn bot_create_declares_write_permission() {
     assert_eq!(req.action, ActionKind::Write);
     assert_eq!(req.verb, "bot.create");
     assert_eq!(req.side_effect, SideEffect::LocalMutation);
-}
-
-#[test]
-fn agent_list_declares_read_permission() {
-    let req = AgentList.permission(&json!({})).unwrap();
-    assert_eq!(req.action, ActionKind::Read);
-    assert_eq!(req.verb, "agent.list");
-    assert_eq!(req.side_effect, SideEffect::None);
-}
-
-#[test]
-fn agent_show_declares_read_permission() {
-    let req = AgentShow.permission(&json!({"name": "t"})).unwrap();
-    assert_eq!(req.action, ActionKind::Read);
-    assert_eq!(req.verb, "agent.show");
-    assert_eq!(req.side_effect, SideEffect::None);
 }
 
 // --- language server tools -----------------------------------------------------------------
@@ -1777,6 +2576,89 @@ fn relation_tool_round_trips_scoped_to_the_active_identity() {
     assert!(deleted.ok, "{}", deleted.content);
     let after = Relation.run(&json!({"action": "list"}), &ctx).unwrap();
     assert!(!after.content.contains("Mom"), "{}", after.content);
+}
+
+#[test]
+fn relation_tool_records_and_reads_facts() {
+    let (_dir, ctx, store, _env) = relation_ctx();
+    let user = store.create_user("alice", 1).unwrap();
+    let profile = store.create_profile(&user.id, "default", 1).unwrap();
+    store
+        .set_active_identity(&vikram_store::ActiveIdentity {
+            user: Some(user.id.clone()),
+            profile: Some(profile.id.clone()),
+            main_agent: None,
+        })
+        .unwrap();
+    Relation
+        .run(
+            &json!({"action": "save", "kind": "person", "name": "Mom"}),
+            &ctx,
+        )
+        .unwrap();
+
+    // A fact on a relation that does not exist is refused, not silently created.
+    let missing = Relation
+        .run(
+            &json!({"action": "fact", "kind": "person", "name": "Nobody", "key": "k", "value": "v"}),
+            &ctx,
+        )
+        .unwrap();
+    assert!(!missing.ok, "{}", missing.content);
+
+    let fact = Relation
+        .run(
+            &json!({"action": "fact", "kind": "person", "name": "Mom", "key": "allergic_to", "value": "shellfish", "source": "told"}),
+            &ctx,
+        )
+        .unwrap();
+    assert!(fact.ok, "{}", fact.content);
+
+    let facts = Relation
+        .run(
+            &json!({"action": "facts", "kind": "person", "name": "Mom"}),
+            &ctx,
+        )
+        .unwrap();
+    assert!(
+        facts.content.contains("allergic_to: shellfish"),
+        "{}",
+        facts.content
+    );
+
+    let got = Relation
+        .run(
+            &json!({"action": "get", "kind": "person", "name": "Mom"}),
+            &ctx,
+        )
+        .unwrap();
+    assert!(
+        got.content.contains("allergic_to: shellfish"),
+        "{}",
+        got.content
+    );
+
+    let touched = Relation
+        .run(
+            &json!({"action": "touch", "kind": "person", "name": "Mom"}),
+            &ctx,
+        )
+        .unwrap();
+    assert!(touched.ok, "{}", touched.content);
+    let row = store
+        .get_relation(&user.id, &profile.id, "person", "Mom")
+        .unwrap()
+        .expect("row exists");
+    assert!(row.last_seen_ms.is_some(), "touch stamps last_seen");
+
+    // Oversized facts are refused before they reach the store.
+    let huge = Relation
+        .run(
+            &json!({"action": "fact", "kind": "person", "name": "Mom", "key": "k", "value": "x".repeat(600)}),
+            &ctx,
+        )
+        .unwrap_err();
+    assert!(matches!(huge, VikramError::ToolInput(_)), "{huge:?}");
 }
 
 #[test]

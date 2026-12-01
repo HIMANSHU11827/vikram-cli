@@ -46,16 +46,6 @@ impl Default for Budget {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct BudgetReport {
-    pub catalog_tokens: u64,
-    pub instruction_bytes: usize,
-    pub resource_bytes: usize,
-    pub total_bytes: usize,
-    pub truncated: bool,
-    pub omitted: usize,
-}
-
 #[derive(Clone, Debug)]
 pub struct LoadedSkill {
     pub skill: Skill,
@@ -78,8 +68,12 @@ impl Loader {
     }
 
     /// Stage B. Reads `SKILL.md`, parses the metadata, enumerates resources, applies budgets.
+    /// A disabled skill refuses to load: `vikram skills disable` is a decision, not a hint.
     pub fn load(&self, summary: &SkillSummary) -> Result<LoadedSkill> {
         let name = summary.name.as_str().to_string();
+        if !summary.enabled {
+            return Err(SkillError::Disabled { name });
+        }
         let text = match summary.scope {
             Scope::Builtin => match builtin::find(&name) {
                 Some(skill) => skill.content.to_string(),
@@ -166,18 +160,6 @@ impl Loader {
         self.read_text(skill, rel, self.budget.resource_bytes)
     }
 
-    /// Stage C for a script. Refused outright at trust levels that do not allow scripts; the
-    /// content is never executed here regardless.
-    pub fn read_script(&self, skill: &Skill, rel: &str) -> Result<String> {
-        if !skill.summary.trust.allows_scripts() {
-            return Err(SkillError::UntrustedScript {
-                name: skill.summary.name.as_str().to_string(),
-                level: skill.summary.trust,
-            });
-        }
-        self.read_text(skill, rel, self.budget.instruction_bytes)
-    }
-
     fn read_text(&self, skill: &Skill, rel: &str, limit: usize) -> Result<String> {
         let name = skill.summary.name.as_str().to_string();
         if skill.summary.scope == Scope::Builtin {
@@ -215,18 +197,6 @@ impl Loader {
         Ok(text)
     }
 
-    pub fn report(&self, loaded: &LoadedSkill) -> BudgetReport {
-        let resource_bytes: usize = loaded.skill.resources.iter().map(listing_cost).sum();
-        BudgetReport {
-            catalog_tokens: self.budget.catalog_tokens,
-            instruction_bytes: loaded.instructions_bytes,
-            resource_bytes,
-            total_bytes: loaded.instructions_bytes.saturating_add(resource_bytes),
-            truncated: loaded.truncated || !loaded.omitted.is_empty(),
-            omitted: loaded.omitted.len(),
-        }
-    }
-
     /// Stage A listing: one line per skill, priced in the tokens the whole workspace counts with.
     ///
     /// A catalogue that does not fit degrades in two steps before it gives anything up: every skill
@@ -235,14 +205,21 @@ impl Loader {
     /// the only way the model learns a skill exists — and `skill.load` still returns the full text.
     pub fn catalog_listing(&self, summaries: &[&SkillSummary]) -> (String, bool) {
         let budget = self.budget.catalog_tokens;
-        let full = render(summaries, Line::Full);
+        // Disabled skills are not advertised: the operator turned them off, so the prompt
+        // must not offer them back.
+        let summaries: Vec<&SkillSummary> = summaries
+            .iter()
+            .copied()
+            .filter(|summary| summary.enabled)
+            .collect();
+        let full = render(&summaries, Line::Full);
         if tokens(&full) <= budget {
             return (full, false);
         }
         let trimmed = format!(
             "{}\n… (catalog descriptions trimmed to fit a {budget}-token budget; \
              skill.load returns the full text)\n",
-            render(summaries, Line::Purpose)
+            render(&summaries, Line::Purpose)
         );
         if tokens(&trimmed) <= budget {
             return (trimmed, true);
@@ -250,7 +227,7 @@ impl Loader {
         let bare = format!(
             "{}\n… (catalog descriptions and scopes omitted to fit a {budget}-token budget; \
              skill.load returns the full text and the scope)\n",
-            render(summaries, Line::Name)
+            render(&summaries, Line::Name)
         );
         (bare, true)
     }
@@ -445,6 +422,35 @@ mod tests {
     }
 
     #[test]
+    fn a_disabled_skill_refuses_to_load() {
+        let tmp = tempfile::tempdir().expect("temp");
+        let dir = tmp.path().join("alpha");
+        write_skill(&dir, "body");
+        let loader = Loader::new(Budget::default());
+        let disabled = SkillSummary {
+            enabled: false,
+            ..summary(&dir, "alpha", TrustLevel::UserTrusted)
+        };
+        let err = loader.load(&disabled).expect_err("disabled must refuse");
+        assert!(matches!(err, SkillError::Disabled { .. }), "{err}");
+    }
+
+    #[test]
+    fn the_catalog_listing_omits_disabled_skills() {
+        let tmp = tempfile::tempdir().expect("temp");
+        let dir = tmp.path().join("alpha");
+        let on = summary(&dir, "alpha", TrustLevel::UserTrusted);
+        let off = SkillSummary {
+            enabled: false,
+            ..described(&dir, "beta", "Beta thing")
+        };
+        let loader = Loader::new(Budget::default());
+        let (listing, _) = loader.catalog_listing(&[&on, &off]);
+        assert!(listing.contains("alpha"), "{listing}");
+        assert!(!listing.contains("beta"), "{listing}");
+    }
+
+    #[test]
     fn enumerates_resources_sorted_and_without_skill_file() {
         let tmp = tempfile::tempdir().expect("temp");
         let dir = tmp.path().join("alpha");
@@ -555,10 +561,6 @@ mod tests {
             .expect("load");
         assert!(loaded.skill.resources.len() < 3);
         assert!(!loaded.omitted.is_empty());
-        let report = loader.report(&loaded);
-        assert!(report.total_bytes <= 40);
-        assert!(report.truncated);
-        assert_eq!(report.omitted, loaded.omitted.len());
     }
 
     #[test]
@@ -591,7 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn read_resource_refuses_scripts_and_untrusted_scripts_are_refused_too() {
+    fn read_resource_refuses_scripts_at_every_trust_level() {
         let tmp = tempfile::tempdir().expect("temp");
         let dir = tmp.path().join("alpha");
         write_skill(&dir, "body");
@@ -606,18 +608,12 @@ mod tests {
             loader.read_resource(&trusted.skill, "scripts/run.sh"),
             Err(SkillError::UntrustedScript { .. })
         ));
-        assert_eq!(
-            loader
-                .read_script(&trusted.skill, "scripts/run.sh")
-                .expect("script"),
-            "echo hi"
-        );
 
         let untrusted = loader
             .load(&summary(&dir, "alpha", TrustLevel::Community))
             .expect("load");
         assert!(matches!(
-            loader.read_script(&untrusted.skill, "scripts/run.sh"),
+            loader.read_resource(&untrusted.skill, "scripts/run.sh"),
             Err(SkillError::UntrustedScript { .. })
         ));
     }

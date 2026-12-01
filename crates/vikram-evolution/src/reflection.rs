@@ -58,6 +58,30 @@ impl Reflector for HeuristicReflector {
                 status: ProposalStatus::Pending,
             });
         }
+        // Operator feedback -> user memory proposal. `/feedback` writes the field after the
+        // turn-end reflection already ran, so this is the proposal that makes the verdict
+        // reach memory; the runtime's learning policy decides whether it applies or stages.
+        if let Some(feedback) = &exp.feedback {
+            out.push(LearningProposal {
+                id: gen_id("prop"),
+                experience_id: Some(exp.id.clone()),
+                agent_id: exp.agent_id.clone(),
+                kind: ProposalKind::AddMemory,
+                summary: "Record operator feedback as user memory".to_string(),
+                details: serde_json::json!({
+                    "layer": "user",
+                    "content": format!(
+                        "Operator feedback on a {} turn ({}): {feedback}",
+                        exp.task_category,
+                        exp.outcome.as_str()
+                    ),
+                }),
+                confidence: 0.9,
+                requires_approval: true,
+                created_ms: now,
+                status: ProposalStatus::Pending,
+            });
+        }
         // Failures -> record issue
         if exp.outcome == ExperienceOutcome::Failure || !exp.errors.is_empty() {
             out.push(LearningProposal {
@@ -206,8 +230,18 @@ impl ReflectionEngine {
         for (idx, p) in proposals.iter_mut().enumerate() {
             p.id = format!("prop-{}-{}", exp.id, idx);
         }
-        for p in &proposals {
-            self.store.save_proposal(p)?;
+        for p in &mut proposals {
+            if p.kind == ProposalKind::RecordIssue {
+                // Recording a failure is bookkeeping, not a decision, so it is applied now
+                // instead of joining a queue nobody can meaningfully approve. The store folds
+                // repeats of the same summary into one applied record, which is what stops a
+                // run of denials from accumulating a pending row per turn.
+                p.status = ProposalStatus::Applied;
+                p.requires_approval = false;
+                p.id = self.store.apply_record_issue(p)?;
+            } else {
+                self.store.save_proposal(p)?;
+            }
         }
         // Apply low-risk memory additions automatically. Errors are
         // propagated, not swallowed with `let _ =`.

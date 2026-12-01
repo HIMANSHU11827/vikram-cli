@@ -16,7 +16,7 @@ use tokio::sync::{broadcast, oneshot};
 use vikram_contracts::journal::JournalSink;
 use vikram_contracts::{
     ActionKind, ApprovalId, BotId, Decision, Message, PermissionMode, PermissionRequest, Posture,
-    RecordKind, Role, SessionId,
+    RecordKind, Role, SessionId, TurnId,
 };
 use vikram_policy::{CapabilityScope, Conventions, MandatoryFloor, Policy, ResourcePattern, Rule};
 use vikram_store::Store;
@@ -96,6 +96,9 @@ const SELF_CHECK_OPPORTUNITY_EVERY: u64 = 24;
 /// dedup that keeps `evolution.auto_cycle` to one MAPE-K cycle per interval across restarts.
 const EVOLUTION_CYCLE_NAMESPACE: &str = "runtime.evolution_cycle";
 const EVOLUTION_CYCLE_ID: &str = "last";
+/// Adaptation triggers evaluated per scheduled cycle — bounded so one noisy
+/// metrics window cannot fan out into a strategy storm.
+const ADAPTATIONS_PER_CYCLE: usize = 3;
 /// `engine_records` namespace benchmarks persist under (mirrors the private
 /// `self_evaluation::BENCHMARK_NAMESPACE` the CLI reads the same way).
 const BENCHMARK_NAMESPACE: &str = "self_evaluation.benchmark";
@@ -690,6 +693,12 @@ pub(crate) struct RuntimeInner {
     /// [`crate::pipeline::StageRegistry::run_blocking`].
     pub executor: tokio::runtime::Handle,
     pub skills: std::sync::Mutex<SkillRegistry>,
+    /// The persona-aware catalogue the prompt injects, cached across provider steps and
+    /// rediscovered only when the skill roots' metadata fingerprint changes.
+    pub skill_catalog_cache: std::sync::Mutex<Option<crate::skills::SkillCatalogCache>>,
+    /// Selector output per turn, keyed by turn id, so every provider step of a turn reuses
+    /// one activation decision instead of rescoring the request text.
+    pub skill_activations: std::sync::Mutex<HashMap<String, crate::skills::SkillActivationCache>>,
     // `evolution` field moved into `LearningState` (see `learning` above).
     pub workspace: WorkspaceManager,
     pub approvals: Mutex<HashMap<ApprovalId, PendingApproval>>,
@@ -731,6 +740,12 @@ pub(crate) struct RuntimeInner {
     /// for the life of the process, and a failed listing is remembered briefly so an endpoint
     /// that cannot answer is not re-asked every turn.
     pub served_models: Mutex<Option<ServedModels>>,
+    /// Speculative compaction summaries keyed by session. `maybe_speculate_fold` starts the
+    /// provider round-trip as a turn ends; `prepare_context_with_model` collects the result at
+    /// the next safe boundary instead of blocking on a fresh one. An entry is taken — never
+    /// reused — because `apply_warm_fold` re-validates the transcript it would splice into.
+    pub warm_folds:
+        Mutex<HashMap<SessionId, tokio::task::JoinHandle<Option<crate::compaction::WarmFold>>>>,
 }
 
 /// One cached answer to "what does this endpoint serve". `models: None` records a listing that
@@ -1131,6 +1146,87 @@ impl RuntimeInner {
         Some((slug.to_owned(), kind))
     }
 
+    /// The persona-aware skill catalogue for the prompt. Provider steps share one cached
+    /// discovery: the registry is rebuilt only when the skill roots' metadata fingerprint
+    /// changes, and `changed` tells the caller to emit `SkillsChanged` exactly then.
+    pub(crate) fn skill_catalog(
+        &self,
+        persona: Option<(&str, vikram_skills::PersonaKind)>,
+    ) -> crate::skills::SkillCatalog {
+        let home = crate::config::vikram_home();
+        let key = persona.map(|(slug, kind)| (slug.to_owned(), kind));
+        let persona_ref = key.as_ref().map(|(slug, kind)| (slug.as_str(), *kind));
+        let fingerprint = vikram_skills::discovery::fingerprint_for_workspace(
+            &self.workspace_root,
+            &home,
+            persona_ref,
+        );
+        let mut guard = self.skill_catalog_cache.lock().unwrap_or_else(|e| {
+            eprintln!("vikram: skill catalog lock mutex poisoned; recovering");
+            e.into_inner()
+        });
+        if let Some(cached) = guard.as_ref()
+            && cached.workspace_root == self.workspace_root
+            && cached.persona == key
+            && cached.fingerprint == fingerprint
+        {
+            return crate::skills::SkillCatalog {
+                registry: Arc::clone(&cached.registry),
+                fingerprint,
+                changed: false,
+            };
+        }
+        let registry = Arc::new(SkillRegistry::for_workspace_and_persona(
+            &self.workspace_root,
+            &home,
+            persona_ref,
+        ));
+        *guard = Some(crate::skills::SkillCatalogCache {
+            workspace_root: self.workspace_root.clone(),
+            persona: key,
+            fingerprint,
+            registry: Arc::clone(&registry),
+        });
+        crate::skills::SkillCatalog {
+            registry,
+            fingerprint,
+            changed: true,
+        }
+    }
+
+    /// The selector's activation plan for one turn, computed once and reused by every
+    /// provider step. Keyed by turn id and invalidated with the catalog fingerprint, so a
+    /// mid-turn skill change reselects on the next step.
+    pub(crate) fn skill_activation(
+        &self,
+        turn: &str,
+        request_text: &str,
+        fingerprint: u64,
+        registry: &SkillRegistry,
+    ) -> crate::skills::SkillActivation {
+        let mut guard = self.skill_activations.lock().unwrap_or_else(|e| {
+            eprintln!("vikram: skill activations lock mutex poisoned; recovering");
+            e.into_inner()
+        });
+        if let Some(cached) = guard.get(turn)
+            && cached.fingerprint == fingerprint
+        {
+            return cached.activation.clone();
+        }
+        let activation = registry.activation_for(request_text);
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(
+            turn.to_owned(),
+            crate::skills::SkillActivationCache {
+                fingerprint,
+                activation: activation.clone(),
+            },
+        );
+        activation
+    }
+
     /// The model a session starts on: the selected persona's own model when it declares one, and
     /// the global setting otherwise. Resolved once, at creation, so a persona selected mid-session
     /// never rewrites the endpoint a live conversation is already talking to.
@@ -1183,7 +1279,7 @@ impl RuntimeInner {
     }
 
     /// The whole decision under one session's capability envelope. `Deny` is final in
-    /// `PermissionMode::resolve`, so no posture — not even `yolo` — can widen a scope denial,
+    /// `PermissionMode::resolve`, so no posture — not even `bypass` — can widen a scope denial,
     /// and both gate entry points come through here, so a view cannot invent its own answer.
     pub fn judge_scoped(
         &self,
@@ -1378,7 +1474,10 @@ impl RuntimeInner {
     }
 
     /// The fixed cost of a request: tool schemas plus the system messages built for this turn.
-    /// Measured with the same estimator as the transcript, or the two numbers cannot be added.
+    ///
+    /// The prefix is measured with the session's estimator and the schemas with the pinned one the
+    /// admission ceiling uses, so the number the operator sees and the number the gate bound on are
+    /// the same figure; a session's learned ratio never moves the schema half.
     fn request_overhead(
         &self,
         estimator: &crate::context_engine::TokenEstimator,
@@ -1389,10 +1488,13 @@ impl RuntimeInner {
 
     /// What the tool declarations cost in every request, on their own. Surfaced separately because
     /// it is the one part of the overhead an operator can actually shrink, by disabling a server.
-    pub fn tool_schema_tokens(&self, estimator: &crate::context_engine::TokenEstimator) -> u64 {
-        let schemas =
-            serde_json::to_string(&self.tools.specs_for_mode(self.mode())).unwrap_or_default();
-        estimator.estimate_text(&schemas)
+    ///
+    /// The session estimator is accepted but not consulted: a schema block is priced by the one
+    /// owner at the top of the calibration clamp, so the number an operator sees here is the same
+    /// number the admission ceiling bound on. Letting the learned ratio move it would make the
+    /// budget disagree with the gate again.
+    pub fn tool_schema_tokens(&self, _estimator: &crate::context_engine::TokenEstimator) -> u64 {
+        crate::context_engine::tool_schema_tokens(&self.tools.specs_for_mode(self.mode()))
     }
 
     /// Whether a provider failure is the recoverable "you sent me too much" kind.
@@ -1415,7 +1517,7 @@ impl RuntimeInner {
     }
 
     /// The dialectic supplement (layer 2) for this turn's prefix, or nothing at all.
-    /// Layer 1 is [`Self::retrieved_memory`] (base context); layer 2 is the user model
+    /// Layer 1 is [`Self::retrieved_memory_detailed`] (base context); layer 2 is the user model
     /// derived heuristically from earlier turns. Both are host-assembled, budgeted, and
     /// labelled so the context meter can price them separately.
     pub fn dialectic_supplement(&self) -> Option<String> {
@@ -1456,10 +1558,13 @@ impl RuntimeInner {
 
     /// Observe the just-finished user turn for the dialectic user model and persist any new
     /// insights. Runs on the configured cadence; local and deterministic, so it costs no
-    /// model tokens.
-    pub fn observe_dialectic_turn(&self, user_text: &str) {
-        if self.dialectic.observe_turn(user_text).is_empty() {
-            return;
+    /// model tokens. Returns the insights this observation produced so the caller can close
+    /// loops the supplement alone cannot (a recurring-request suggestion becomes a staged
+    /// skill proposal).
+    pub fn observe_dialectic_turn(&self, user_text: &str) -> Vec<crate::dialectic::Insight> {
+        let insights = self.dialectic.observe_turn(user_text);
+        if insights.is_empty() {
+            return insights;
         }
         let identity = self.store.get_active_identity().unwrap_or_else(|e| {
             self.emit(RuntimeEvent::Notice {
@@ -1469,13 +1574,20 @@ impl RuntimeInner {
             Default::default()
         });
         let _ = self.dialectic.persist_for_identity(&self.memory, &identity);
+        insights
     }
 
     /// Relevant long-term memory for this turn, inside the configured budget, or nothing at all.
     ///
     /// Terms come from the most recent instruction rather than the whole transcript, because the
-    /// thing worth remembering is what the agent is being asked about now.
-    pub fn retrieved_memory(&self, session: &Arc<SessionRuntime>) -> Option<String> {
+    /// thing worth remembering is what the agent is being asked about now. Also returns the
+    /// `scope:key` labels of the entries actually injected, so the learning pipeline can
+    /// attribute a turn's outcome to the memories the model saw; entries trimmed by the
+    /// budget are not listed.
+    pub fn retrieved_memory_detailed(
+        &self,
+        session: &Arc<SessionRuntime>,
+    ) -> Option<(String, Vec<String>)> {
         if !self
             .config
             .read()
@@ -1493,6 +1605,7 @@ impl RuntimeInner {
             .context
             .memory_budget_tokens;
         let mut block = String::new();
+        let mut injected: Vec<String> = Vec::new();
         let mut spent = 0u64;
         let transcript = session.messages();
         let query = transcript
@@ -1577,12 +1690,37 @@ impl RuntimeInner {
                         }
                         memory_spent += cost;
                         used += 1;
+                        // File-shelf entries carry the shelf name as both scope and key.
+                        let label = if key == scope {
+                            format!("recall:{scope}:file")
+                        } else {
+                            format!("recall:{scope}:{key}")
+                        };
+                        injected.push(label);
                         memory_block.push_str(&line);
                     }
                     if used > 0 {
                         block.push_str(&memory_block);
                         spent = memory_spent;
                     }
+                }
+            }
+            // An external memory provider's prefetch is the recall half of the extension
+            // point: `queue_prefetch_all` warmed it at turn start and this is where its answer
+            // lands, labelled apart from the builtin recall above so the model (and the
+            // experience records behind `injected`) can tell the two stores apart.
+            let provider_recall = self
+                .memory_providers()
+                .prefetch_external(&query, session.id.as_str());
+            if !provider_recall.trim().is_empty() {
+                let section = format!(
+                    "External memory provider recall (a registered memory provider's own retrieval; may be stale, verify before relying on it):\n{provider_recall}\n"
+                );
+                let cost = estimator.estimate_text(&section);
+                if spent + cost <= budget_tokens {
+                    block.push_str(&section);
+                    spent += cost;
+                    injected.push("provider:external".to_owned());
                 }
             }
         }
@@ -1600,45 +1738,33 @@ impl RuntimeInner {
                 spent += cost;
             }
         }
-        // Standing relationships are small and always relevant: the head of the relation table,
-        // one line each, against whatever budget the memory and experience lines left.
-        let relation_lines = self.known_relations();
-        if !relation_lines.is_empty() {
-            let section = format!(
-                "People and projects the user knows:\n{}\n",
-                relation_lines.join("\n")
-            );
+        // Standing relationships are small and always relevant: the head of the relation table
+        // with its facts, against whatever budget the memory and experience lines left.
+        let relations = self.known_relations();
+        if !relations.is_empty() {
+            let section = format!("{relations}\n");
             let cost = estimator.estimate_text(&section);
             if spent + cost <= budget_tokens {
                 block.push_str(&section);
             }
         }
-        if block.is_empty() { None } else { Some(block) }
+        if block.is_empty() {
+            None
+        } else {
+            Some((block, injected))
+        }
     }
 
-    /// The head of the active identity's relationship table as compact prompt lines — closest
-    /// first, capped at ten — or nothing when there is no active identity or no relations.
-    fn known_relations(&self) -> Vec<String> {
+    /// The active identity's relationship context — names, closeness, last-seen and recorded
+    /// facts — or nothing when there is no active identity or no relations.
+    fn known_relations(&self) -> String {
         let identity = self.store.get_active_identity().unwrap_or_default();
         let (Some(user), Some(profile)) = (identity.user, identity.profile) else {
-            return Vec::new();
+            return String::new();
         };
-        let Ok(rows) = self.store.list_relations(&user, &profile) else {
-            return Vec::new();
-        };
-        rows.iter()
-            .take(10)
-            .map(|row| {
-                let mut line = format!(
-                    "- {} — {} (closeness {})",
-                    row.name, row.kind, row.closeness
-                );
-                if !row.aliases.is_empty() {
-                    line.push_str(&format!(" (aka {})", row.aliases.join(", ")));
-                }
-                line
-            })
-            .collect()
+        self.store
+            .relation_context(&user, &profile, 10, crate::types::now_ms())
+            .unwrap_or_default()
     }
 
     /// The last few experiences recorded for this session's agent, as compact outcome lines,
@@ -1697,7 +1823,7 @@ impl RuntimeInner {
 
     /// Content words worth matching on, longest first, capped so one broad instruction cannot
     /// pull in the entire memory table.
-    fn retrieval_terms(query: &str) -> Vec<String> {
+    pub(crate) fn retrieval_terms(query: &str) -> Vec<String> {
         const STOP: &[&str] = &[
             "the", "and", "with", "that", "this", "from", "have", "has", "are", "was", "were",
             "will", "would", "could", "should", "about", "into", "your", "you", "for", "not",
@@ -1786,6 +1912,38 @@ impl RuntimeInner {
         (estimator, budget, policy)
     }
 
+    /// Dispatch one hook point from async runtime code. A process hook may block for up to
+    /// `HOOK_TIMEOUT`, so the dispatch rides the blocking pool exactly like the turn loop's
+    /// `run_hook`; the outcome is journaled under the point's name either way.
+    async fn point_hook(
+        self: &Arc<Self>,
+        session: &Arc<SessionRuntime>,
+        turn: &TurnId,
+        point: crate::hooks::HookPoint,
+        details: serde_json::Value,
+    ) -> crate::hooks::HookOutcome {
+        let ctx = crate::hooks::HookContext::new(point)
+            .with_session(session.id.as_str())
+            .with_turn(turn.as_str())
+            .with_workspace(self.workspace_root.display().to_string())
+            .with_model(self.model())
+            .with_details(details);
+        let point_name = point.as_str();
+        let runtime = Arc::clone(self);
+        let outcome = match tokio::task::spawn_blocking(move || runtime.dispatch_hook(&ctx)).await {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                self.emit(RuntimeEvent::Notice {
+                    level: NoticeLevel::Warn,
+                    text: format!("a plugin hook could not be dispatched: {err}"),
+                });
+                crate::hooks::HookOutcome::default()
+            }
+        };
+        self.journal_hook(&session.id, point_name, &outcome);
+        outcome
+    }
+
     /// Build the transcript to send, folding the old span with the model as its author.
     ///
     /// A fold is the one place the runtime rewrites its own history, so a keyword classifier is a
@@ -1793,9 +1951,10 @@ impl RuntimeInner {
     /// model under an explicit retention instruction and falls back to the deterministic fold —
     /// announcing which path ran — when the answer is unusable.
     pub async fn prepare_context_with_model(
-        &self,
+        self: &Arc<Self>,
         session: &Arc<SessionRuntime>,
         prefix: &[Message],
+        turn: &TurnId,
     ) -> (Vec<Message>, crate::context_engine::ContextBudget) {
         use crate::compaction::should_compact;
 
@@ -1810,19 +1969,99 @@ impl RuntimeInner {
             .auto_compact
             && should_compact(&estimator, &transcript, &budget, &policy)
         {
-            let folded = self
-                .fold_once_with_model(&session.id, &transcript, &estimator, &budget, &policy)
-                .await
-                .map(|(folded, _)| folded);
-            match folded {
-                Some(folded) => transcript = folded,
-                None => {
-                    if let Some((folded, _)) =
-                        self.fold_once(&session.id, &transcript, &estimator, &budget, &policy)
-                    {
+            let pre_compact = self
+                .point_hook(
+                    session,
+                    turn,
+                    crate::hooks::HookPoint::PreCompact,
+                    serde_json::json!({
+                        "trigger": "auto",
+                        "messages": transcript.len(),
+                        "estimated_tokens": estimator.estimate_messages(&transcript),
+                    }),
+                )
+                .await;
+            if let Some(denied) = &pre_compact.effect.deny {
+                self.emit(RuntimeEvent::Notice {
+                    level: NoticeLevel::Warn,
+                    text: format!("auto-compact vetoed by plugin: {denied}"),
+                });
+                let transcript = self.prune_tail(session, transcript, &estimator, &budget, &policy);
+                return (transcript, budget);
+            }
+            let mut folded_report = None;
+            let mut folded_now = false;
+            // A fold speculated when the last turn ended is usually already answered: applying it
+            // splices the summary over the same prefix it covered and keeps whatever the tail has
+            // grown since. `apply_warm_fold` refuses a transcript that moved underneath it, and a
+            // missing or invalid warm fold falls through to the inline path unchanged.
+            let warm = self.take_warm_fold(&session.id).await;
+            if let Some(outcome) = warm.and_then(|warm| {
+                let through_seq = self
+                    .store
+                    .journal()
+                    .last_seq(&session.id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0);
+                crate::compaction::apply_warm_fold(
+                    &estimator,
+                    &transcript,
+                    &budget,
+                    through_seq,
+                    &warm,
+                )
+            }) {
+                let length_before = transcript.len();
+                if let Some(folded) = self.apply_fold(
+                    &session.id,
+                    &outcome.messages,
+                    &outcome.report,
+                    length_before,
+                ) {
+                    folded_report = Some(outcome.report);
+                    folded_now = true;
+                    transcript = folded;
+                }
+            }
+            if !folded_now {
+                match self
+                    .fold_once_with_model(&session.id, &transcript, &estimator, &budget, &policy)
+                    .await
+                {
+                    Some((folded, report)) => {
+                        folded_report = Some(report);
+                        folded_now = true;
                         transcript = folded;
                     }
+                    None => {
+                        if let Some((folded, report)) =
+                            self.fold_once(&session.id, &transcript, &estimator, &budget, &policy)
+                        {
+                            folded_report = Some(report);
+                            folded_now = true;
+                            transcript = folded;
+                        }
+                    }
                 }
+            }
+            if folded_now {
+                self.point_hook(
+                    session,
+                    turn,
+                    crate::hooks::HookPoint::PostCompact,
+                    serde_json::json!({
+                        "trigger": "auto",
+                        "messages": transcript.len(),
+                        "report": folded_report.map(|report| serde_json::json!({
+                            "folded": report.folded,
+                            "kept": report.kept,
+                            "before_tokens": report.before_tokens,
+                            "after_tokens": report.after_tokens,
+                        })),
+                    }),
+                )
+                .await;
             }
         }
 
@@ -1896,8 +2135,46 @@ impl RuntimeInner {
                 .context,
         );
         let transcript = live.messages();
-        self.fold_once(session, &transcript, &estimator, &budget, &policy)
-            .map(|(_, report)| report)
+        let base = || {
+            crate::hooks::HookContext::new(crate::hooks::HookPoint::PreCompact)
+                .with_session(session.as_str())
+                .with_workspace(self.workspace_root.display().to_string())
+                .with_model(self.model())
+        };
+        let pre_compact = self.dispatch_hook_journaled(
+            session,
+            &base().with_details(serde_json::json!({
+                "trigger": "manual",
+                "messages": transcript.len(),
+            })),
+        );
+        if let Some(denied) = &pre_compact.effect.deny {
+            self.emit(RuntimeEvent::Notice {
+                level: NoticeLevel::Warn,
+                text: format!("compact vetoed by plugin: {denied}"),
+            });
+            return None;
+        }
+        let folded = self.fold_once(session, &transcript, &estimator, &budget, &policy);
+        if let Some((_, report)) = &folded {
+            self.dispatch_hook_journaled(
+                session,
+                &crate::hooks::HookContext::new(crate::hooks::HookPoint::PostCompact)
+                    .with_session(session.as_str())
+                    .with_workspace(self.workspace_root.display().to_string())
+                    .with_model(self.model())
+                    .with_details(serde_json::json!({
+                        "trigger": "manual",
+                        "report": {
+                            "folded": report.folded,
+                            "kept": report.kept,
+                            "before_tokens": report.before_tokens,
+                            "after_tokens": report.after_tokens,
+                        },
+                    })),
+            );
+        }
+        folded.map(|(_, report)| report)
     }
 
     /// Fold the transcript once, journal the marker, publish the result, and hand back what to send.
@@ -1974,6 +2251,7 @@ impl RuntimeInner {
                     let prompt = format!("{}\n\n{}", request.instruction, request.transcript);
                     let completion = crate::provider::CompletionRequest {
                         model,
+                        prefix_len: 1,
                         messages: vec![Message::user(prompt)],
                         tools: Vec::new(),
                         max_output_tokens: Some(
@@ -2024,6 +2302,106 @@ impl RuntimeInner {
             through_seq: report.through_seq,
         });
         Some(folded.to_vec())
+    }
+
+    /// Collect the fold speculated when this session's last turn ended, if one was started.
+    /// Awaiting a finished handle costs nothing; one still in flight waits exactly as long as
+    /// the inline summarizer call it replaces would have.
+    async fn take_warm_fold(&self, session: &SessionId) -> Option<crate::compaction::WarmFold> {
+        let handle = self
+            .warm_folds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session)?;
+        match handle.await {
+            Ok(fold) => fold,
+            Err(err) => {
+                self.emit(RuntimeEvent::Notice {
+                    level: NoticeLevel::Warn,
+                    text: format!("a speculative compaction summary was lost: {err}"),
+                });
+                None
+            }
+        }
+    }
+
+    /// Start the summarizer half of a fold in the background once the transcript has crossed the
+    /// compaction trigger, so the next `prepare_context_with_model` finds the round-trip already
+    /// done. The budget is priced with an empty prefix — the tool schemas, the bulk of the
+    /// overhead, are always counted — which can only err toward speculating a little early or a
+    /// little late, never toward an invalid fold: `apply_warm_fold` re-checks everything against
+    /// the real budget and transcript at apply time.
+    pub(crate) fn maybe_speculate_fold(&self, session: &Arc<SessionRuntime>) {
+        // The same gate `prepare_context_with_model` applies: speculating for a session whose
+        // operator turned auto-compaction off would spend a provider call on a fold that can
+        // never be applied.
+        if !self
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .context
+            .auto_compact
+        {
+            return;
+        }
+        let transcript = session.messages();
+        let estimator = session.estimator();
+        let budget = self.context_budget(session, &[]);
+        let policy = crate::compaction::CompactionPolicy::from_config(
+            &self
+                .config
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .context,
+        );
+        if !crate::compaction::should_compact(&estimator, &transcript, &budget, &policy) {
+            return;
+        }
+        {
+            let folds = self.warm_folds.lock().unwrap_or_else(|e| e.into_inner());
+            if folds.contains_key(&session.id) {
+                return;
+            }
+        }
+        let Some(provider) = self
+            .provider
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            return;
+        };
+        let model = provider.model().to_owned();
+        let handle = self.executor.spawn(async move {
+            crate::compaction::speculate_fold(
+                &estimator,
+                &transcript,
+                &budget,
+                &policy,
+                |request| {
+                    let provider = Arc::clone(&provider);
+                    let model = model.clone();
+                    async move {
+                        let prompt = format!("{}\n\n{}", request.instruction, request.transcript);
+                        let completion = crate::provider::CompletionRequest {
+                            model,
+                            prefix_len: 1,
+                            messages: vec![Message::user(prompt)],
+                            tools: Vec::new(),
+                            max_output_tokens: Some(
+                                u32::try_from(request.max_tokens).unwrap_or(u32::MAX),
+                            ),
+                        };
+                        collect_completion(&provider, completion, SUMMARY_TIMEOUT).await
+                    }
+                },
+            )
+            .await
+        });
+        self.warm_folds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session.id.clone(), handle);
     }
 
     /// Append the compaction marker. The summary is stored with the number of messages it folded,
@@ -2608,6 +2986,48 @@ impl RuntimeInner {
             }
         }
 
+        // Self-adaptation rides the same opt-in cadence: detect opportunities
+        // from recorded metrics, pick the best strategy within the risk
+        // ceiling, and apply it. Actions the engine cannot carry out persist
+        // `record_issue` proposals for operator review; `ConsolidateMemory`
+        // is the one that mutates real state. A failure here must not sink a
+        // cycle that already ran, so errors are counted, not propagated.
+        let mut adaptations_run = 0usize;
+        let mut adaptation_proposals = 0usize;
+        if let Ok(triggers) = engine.self_adaptation.detect_adaptation_opportunities() {
+            let constraints = vikram_evolution::AdaptationConstraints {
+                max_risk: vikram_evolution::RiskLevel::Medium,
+                max_cost_tokens: None,
+                require_improvement: false,
+            };
+            for trigger in triggers.iter().take(ADAPTATIONS_PER_CYCLE) {
+                let Ok(strategies) = engine.self_adaptation.generate_strategies(trigger) else {
+                    continue;
+                };
+                let Ok(Some(strategy)) = engine
+                    .self_adaptation
+                    .select_strategy(&strategies, &constraints)
+                else {
+                    continue;
+                };
+                if let Ok(result) = engine.self_adaptation.apply_adaptation(&strategy) {
+                    adaptations_run += 1;
+                    adaptation_proposals += result.review_proposal_ids.len();
+                }
+            }
+        }
+
+        // The self-model refreshes on the same cadence: `inspect_runtime`
+        // persists a versioned snapshot of store-derived state, so
+        // `get_self_model`/capability checks read this cycle's picture after
+        // a restart instead of nothing at all. A failure is counted, not
+        // propagated — the cycle's real work already ran.
+        let self_model_version = engine
+            .self_awareness
+            .inspect_runtime()
+            .map(|model| model.version)
+            .unwrap_or(0);
+
         // The stamp is the dedup: if it cannot be persisted the next tick would run again,
         // so a failed write is an error, not a silent double-cycle risk.
         engine
@@ -2621,6 +3041,9 @@ impl RuntimeInner {
                     "execution_success": cycle.execution_success,
                     "benchmarks_run": benchmarks_run,
                     "benchmarks_failed": benchmarks_failed,
+                    "adaptations_run": adaptations_run,
+                    "adaptation_proposals": adaptation_proposals,
+                    "self_model_version": self_model_version,
                 }),
             )
             .map_err(|e| e.to_string())?;
@@ -2642,6 +3065,8 @@ impl RuntimeInner {
                 "failure_reason": cycle.failure_reason.as_deref(),
                 "benchmarks_run": benchmarks_run,
                 "benchmarks_failed": benchmarks_failed,
+                "adaptations_run": adaptations_run,
+                "adaptation_proposals": adaptation_proposals,
             }),
         });
 
@@ -2655,6 +3080,11 @@ impl RuntimeInner {
         if auto_benchmark {
             text.push_str(&format!(
                 "; {benchmarks_run} benchmark(s) run, {benchmarks_failed} failed"
+            ));
+        }
+        if adaptations_run > 0 {
+            text.push_str(&format!(
+                "; {adaptations_run} adaptation(s) applied, {adaptation_proposals} action(s) recorded for review"
             ));
         }
         Ok(Some(text))
@@ -2945,6 +3375,7 @@ impl RuntimeInner {
             };
             let request = crate::provider::CompletionRequest {
                 model: inner.model(),
+                prefix_len: 1,
                 messages: vec![vikram_contracts::Message::user(format!(
                     "{}\n\nConversation:\n{}",
                     inner.learning.surface.review_prompt(),
@@ -3093,6 +3524,7 @@ impl RuntimeInner {
                 Some(provider) => {
                     let request = crate::provider::CompletionRequest {
                         model: inner.title_model(),
+                        prefix_len: 1,
                         messages: vec![vikram_contracts::Message::user(titling::prompt(&seed))],
                         tools: Vec::new(),
                         // A title is a few words. The cap is what keeps this a cheap call.
@@ -3201,8 +3633,9 @@ impl RuntimeInner {
 /// to answer a prompt. One table means a posture change lands everywhere instead of drifting
 /// between a session and the tools it serves.
 ///
-/// `mode` is the live posture, not `config.mode`: a runtime's posture changes during a session,
-/// and only [`PermissionMode::Unattended`] changes the network conventions.
+/// `mode` is the live posture, not `config.mode`. It is kept on the signature because sessions
+/// change posture mid-run, but it no longer decides the network conventions: a read runs quietly
+/// in every posture and a write still prompts (which an unattended run answers with "no").
 pub fn builtin_policy(
     config: &Config,
     workspace_root: &Path,
@@ -3231,11 +3664,13 @@ pub fn builtin_policy(
     } else {
         Rule::allow(ActionKind::Execute, ResourcePattern::Any)
     };
-    // A headless run has nobody to answer a prompt, so a network read stays shut unless the
-    // sandbox profile already permits network. Every other posture reads freely.
+    // A read-only network call changes nothing outside this machine, so it runs quietly in
+    // every posture — a headless run must still be able to search and browse. A network write
+    // (upload, publish, authenticate) is not a read: it falls through to the prompt rule below,
+    // and a posture with nobody to answer the prompt refuses it.
+    let _ = mode;
     let conventions = Conventions {
-        allow_network_read: mode != PermissionMode::Unattended
-            || config.security.sandbox.allow_network,
+        allow_network_read: true,
         allow_push: config.security.allow_push,
     };
     let mut defaults = vec![
@@ -3258,7 +3693,7 @@ pub fn builtin_policy(
     ];
     // `readOnlyHint` is the remote server's claim about itself, not something this process
     // verified, so an MCP call is never quiet because the server labelled it a read. An operator
-    // rule for the call — or `yolo` — is the only thing that makes it run unattended.
+    // rule for the call — or `bypass` — is the only thing that makes it run unattended.
     defaults.push(
         Rule::ask(
             ActionKind::Execute,
@@ -3455,6 +3890,8 @@ impl Runtime {
             stages,
             executor: tokio::runtime::Handle::current(),
             skills,
+            skill_catalog_cache: Mutex::new(None),
+            skill_activations: Mutex::new(HashMap::new()),
             workspace,
             approvals: Mutex::new(HashMap::new()),
             questions: Mutex::new(HashMap::new()),
@@ -3472,7 +3909,63 @@ impl Runtime {
             self_check_ticks: AtomicU64::new(0),
             activity_seq: AtomicU64::new(0),
             served_models: Mutex::new(None),
+            warm_folds: Mutex::new(HashMap::new()),
         });
+
+        // Contract negotiation is enforced at boot, not at the first call that needed it: the
+        // policy the runtime will build and the journal it writes through must both declare a
+        // contract this host speaks, or boot refuses with ContractIncompatible.
+        {
+            let boot_config = inner.config.read().unwrap_or_else(|e| e.into_inner());
+            let boot_policy = builtin_policy(
+                &boot_config,
+                &inner.workspace_root,
+                inner.mode(),
+                inner
+                    .rules
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .snapshot(),
+            );
+            drop(boot_config);
+            vikram_contracts::Versioned::contract(&boot_policy)
+                .satisfied_by(vikram_contracts::HOST_CONTRACT)?;
+            inner
+                .store
+                .journal()
+                .contract()
+                .satisfied_by(vikram_contracts::HOST_CONTRACT)?;
+        }
+
+        // An external memory provider's declared tools become ordinary registered tools. Each
+        // call resolves its name back through the provider manager, which knows which provider
+        // owns it; a name a builtin already owns is skipped rather than allowed to shadow it.
+        // Registration happens here rather than inside `with_plugins` because the provider set
+        // is a boot input, and `add_external` after boot registers the provider but not its
+        // tools — a documented limitation of the programmatic seam.
+        {
+            let schemas = inner.memory_providers().tool_schemas();
+            for schema in &schemas {
+                let Some(name) = schema.get("name").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                let provider = inner
+                    .memory_providers()
+                    .provider_for_tool(name)
+                    .unwrap_or_default();
+                let Some(tool) = crate::tools::MemoryProviderTool::from_schema(schema, &provider)
+                else {
+                    continue;
+                };
+                if inner.tools.contains(name) {
+                    eprintln!(
+                        "vikram: memory provider tool `{name}` collides with a registered tool; skipped"
+                    );
+                    continue;
+                }
+                inner.tools.register(Box::new(tool));
+            }
+        }
 
         if let Some(reason) = evolution_fallback {
             inner.emit(RuntimeEvent::Notice {
@@ -3491,9 +3984,18 @@ impl Runtime {
                 .evolution
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            engine.self_config.attach_surface(Arc::new(
-                crate::config_surface::RuntimeConfigSurface::new(inner.clone()),
+            let surface = Arc::new(crate::config_surface::RuntimeConfigSurface::new(
+                inner.clone(),
             ));
+            engine.self_config.attach_surface(surface.clone());
+            // Self-recovery shares the same surface: a config rollback or a
+            // snapshot's config capture can never exceed what self_config may
+            // write. The workspace root lets snapshot capture record the real
+            // git HEAD; source restore itself stays intent-only.
+            engine.self_recovery.attach_surface(surface);
+            engine
+                .self_recovery
+                .attach_workspace_root(inner.workspace_root.clone());
         }
 
         // Plugins declaring `components.stages` become stage handlers, competing with native
@@ -3747,6 +4249,16 @@ impl Runtime {
                     visibility: std::sync::Arc::clone(&mcp_inner.mcp_visibility),
                 };
                 mcp_inner.tools.register(Box::new(mcp_tool));
+            }
+            // The wire protocol's non-tool half — resources, prompts, server listing — is only
+            // reachable if something exposes it; `mcp.access` is that door.
+            if configured > 0 {
+                mcp_inner
+                    .tools
+                    .register(Box::new(crate::tools::mcp::McpAccess {
+                        registry: Arc::clone(&mcp_inner.mcp),
+                        visibility: Arc::clone(&mcp_inner.mcp_visibility),
+                    }));
             }
             if let Err(err) = result {
                 for state in &server_states {
@@ -4544,6 +5056,68 @@ impl RuntimeHandle {
             text: "cancelling".into(),
         });
         Ok(())
+    }
+
+    /// Attach the operator's feedback to this session's most recent recorded experience.
+    /// `/feedback <text>` — the field has been stored since experiences existed but nothing
+    /// wrote it; this is the writer. Feedback lands on the newest experience whose metadata
+    /// names this session, so a `/feedback` right after a turn annotates that turn.
+    pub fn record_feedback(&self, session: &SessionId, text: &str) -> Result<String> {
+        let sess = self
+            .inner
+            .session(session)
+            .ok_or_else(|| RuntimeError::SessionNotFound(session.clone()))?;
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(RuntimeError::InvalidState(
+                "feedback needs text — `/feedback <what was wrong or right>`".into(),
+            ));
+        }
+        let agent_id = sess
+            .bot()
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "main".to_owned());
+        let engine = self
+            .inner
+            .learning
+            .evolution
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let experiences = engine
+            .experience
+            .list(Some(&agent_id), 100)
+            .map_err(|e| RuntimeError::Store(e.to_string()))?;
+        // Newest first; the first row naming this session is the turn the operator means.
+        let target = experiences
+            .iter()
+            .find(|exp| {
+                exp.metadata.get("session").and_then(|value| value.as_str())
+                    == Some(session.as_str())
+            })
+            .ok_or_else(|| {
+                RuntimeError::InvalidState(
+                    "no recorded turn in this session to attach feedback to".into(),
+                )
+            })?;
+        let id = target.id.clone();
+        let request: String = target.user_request.chars().take(80).collect();
+        engine
+            .experience
+            .set_feedback(&id, Some(text))
+            .map_err(|e| RuntimeError::Store(e.to_string()))?;
+        // Feedback lands after the turn-end reflection already ran, so reflect the annotated
+        // row now: the operator's verdict becomes a proposal the learning policy can apply or
+        // stage, instead of sitting unread until some unrelated re-reflection.
+        let auto_memory =
+            self.inner.learning.surface.policy_memory() == crate::learning::LearningPolicy::Auto;
+        if let Ok(proposals) = engine.reflection.reflect_now(&id, &agent_id, auto_memory) {
+            for proposal in proposals {
+                if let Some(mapped) = crate::learning::proposal_from_evolution(&proposal, session) {
+                    crate::learning::apply_or_stage(&self.inner, mapped);
+                }
+            }
+        }
+        Ok(format!("feedback recorded on {id} — \"{request}\""))
     }
 
     /// Fold this conversation now. `/compact`.
@@ -5822,323 +6396,6 @@ impl RuntimeHandle {
         &self.inner.tickets.manager
     }
 
-    pub fn ticket_create(
-        &self,
-        owner_key: &str,
-        owner_kind: &str,
-        kind: &str,
-        title: &str,
-        request: &str,
-    ) -> Result<vikram_contracts::TicketId> {
-        let now = now_ms();
-        let row = self
-            .inner
-            .tickets
-            .create(
-                owner_key, owner_kind, kind, title, request, "", None, None, None, None, now,
-            )
-            .map_err(RuntimeError::InvalidState)?;
-        Ok(row.id)
-    }
-
-    pub fn ticket_get(
-        &self,
-        id: &vikram_contracts::TicketId,
-    ) -> Result<Option<vikram_store::TicketRow>> {
-        self.inner
-            .tickets
-            .get(id)
-            .map_err(RuntimeError::InvalidState)
-    }
-
-    pub fn ticket_list(&self) -> Result<Vec<vikram_store::TicketRow>> {
-        self.inner
-            .tickets
-            .list()
-            .map_err(RuntimeError::InvalidState)
-    }
-
-    pub fn ticket_list_by_owner(&self, owner_key: &str) -> Result<Vec<vikram_store::TicketRow>> {
-        self.inner
-            .tickets
-            .list_by_owner(owner_key)
-            .map_err(RuntimeError::InvalidState)
-    }
-
-    pub fn ticket_list_by_kind(&self, kind: &str) -> Result<Vec<vikram_store::TicketRow>> {
-        self.inner
-            .tickets
-            .list_by_kind(kind)
-            .map_err(RuntimeError::InvalidState)
-    }
-
-    pub fn ticket_list_by_status(&self, status: &str) -> Result<Vec<vikram_store::TicketRow>> {
-        self.inner
-            .tickets
-            .list_by_status(status)
-            .map_err(RuntimeError::InvalidState)
-    }
-
-    pub fn ticket_search(&self, query: &str) -> Result<Vec<vikram_store::TicketRow>> {
-        self.inner
-            .tickets
-            .search(query)
-            .map_err(RuntimeError::InvalidState)
-    }
-
-    pub fn ticket_close(&self, id: &vikram_contracts::TicketId, actor: &str) -> Result<()> {
-        self.inner
-            .tickets
-            .close(id, actor, now_ms())
-            .map_err(RuntimeError::InvalidState)
-    }
-
-    pub fn ticket_reopen(&self, id: &vikram_contracts::TicketId, actor: &str) -> Result<()> {
-        self.inner
-            .tickets
-            .reopen(id, actor, now_ms())
-            .map_err(RuntimeError::InvalidState)
-    }
-
-    pub fn ticket_cancel(&self, id: &vikram_contracts::TicketId, actor: &str) -> Result<()> {
-        self.inner
-            .tickets
-            .cancel(id, actor, now_ms())
-            .map_err(RuntimeError::InvalidState)
-    }
-
-    pub fn ticket_set_result(
-        &self,
-        id: &vikram_contracts::TicketId,
-        result: &str,
-        actor: &str,
-    ) -> Result<()> {
-        self.inner
-            .tickets
-            .set_result(id, result, actor, now_ms())
-            .map_err(RuntimeError::InvalidState)
-    }
-
-    pub fn ticket_set_failure(
-        &self,
-        id: &vikram_contracts::TicketId,
-        reason: &str,
-        actor: &str,
-    ) -> Result<()> {
-        self.inner
-            .tickets
-            .set_failure(id, reason, actor, now_ms())
-            .map_err(RuntimeError::InvalidState)
-    }
-
-    pub fn ticket_delete(&self, id: &vikram_contracts::TicketId) -> Result<()> {
-        self.inner
-            .tickets
-            .delete(id)
-            .map_err(RuntimeError::InvalidState)
-    }
-
-    pub fn ticket_add_participant(&self, row: &vikram_store::TicketParticipantRow) -> Result<()> {
-        self.inner
-            .tickets
-            .add_participant(row)
-            .map_err(RuntimeError::InvalidState)
-    }
-
-    pub fn ticket_participants(
-        &self,
-        id: &vikram_contracts::TicketId,
-    ) -> Result<Vec<vikram_store::TicketParticipantRow>> {
-        self.inner
-            .tickets
-            .participants(id)
-            .map_err(RuntimeError::InvalidState)
-    }
-
-    pub fn ticket_post_message(
-        &self,
-        ticket: &vikram_contracts::TicketId,
-        author_key: &str,
-        author_kind: &str,
-        content: &str,
-        visibility: &str,
-    ) -> Result<vikram_store::TicketMessageRow> {
-        let now = now_ms();
-        self.inner
-            .tickets
-            .post_message(
-                ticket,
-                author_key,
-                author_kind,
-                content,
-                visibility,
-                None,
-                now,
-            )
-            .map_err(RuntimeError::InvalidState)
-    }
-
-    pub fn ticket_messages(
-        &self,
-        ticket: &vikram_contracts::TicketId,
-        viewer_key: &str,
-    ) -> Result<Vec<vikram_store::TicketMessageRow>> {
-        self.inner
-            .tickets
-            .messages_for(ticket, viewer_key)
-            .map_err(RuntimeError::InvalidState)
-    }
-
-    pub fn ticket_create_assignment(
-        &self,
-        ticket: &vikram_contracts::TicketId,
-        assignee_key: &str,
-        assignee_kind: &str,
-        entity_id: Option<vikram_contracts::EntityId>,
-        title: &str,
-        description: &str,
-    ) -> Result<vikram_store::AssignmentRow> {
-        let now = now_ms();
-        self.inner
-            .tickets
-            .create_assignment(
-                ticket,
-                assignee_key,
-                assignee_kind,
-                entity_id,
-                title,
-                description,
-                None,
-                None,
-                now,
-            )
-            .map_err(RuntimeError::InvalidState)
-    }
-
-    pub fn ticket_assignments(
-        &self,
-        ticket: &vikram_contracts::TicketId,
-    ) -> Result<Vec<vikram_store::AssignmentRow>> {
-        self.inner
-            .tickets
-            .assignments(ticket)
-            .map_err(RuntimeError::InvalidState)
-    }
-
-    pub fn ticket_complete_assignment(
-        &self,
-        id: &vikram_contracts::AssignmentId,
-        result: &str,
-        actor: &str,
-    ) -> Result<()> {
-        self.inner
-            .tickets
-            .complete_assignment(id, result, actor, now_ms())
-            .map_err(RuntimeError::InvalidState)
-    }
-
-    pub fn ticket_fail_assignment(
-        &self,
-        id: &vikram_contracts::AssignmentId,
-        error: &str,
-        actor: &str,
-    ) -> Result<()> {
-        self.inner
-            .tickets
-            .fail_assignment(id, error, actor, now_ms())
-            .map_err(RuntimeError::InvalidState)
-    }
-
-    pub fn ticket_update_assignment_status(
-        &self,
-        id: &vikram_contracts::AssignmentId,
-        status: &str,
-        actor: &str,
-    ) -> Result<()> {
-        self.inner
-            .tickets
-            .update_assignment_status(id, status, actor, now_ms())
-            .map_err(RuntimeError::InvalidState)
-    }
-
-    pub fn ticket_events(
-        &self,
-        ticket: &vikram_contracts::TicketId,
-    ) -> Result<Vec<vikram_store::TicketEventRow>> {
-        self.inner
-            .tickets
-            .events(ticket)
-            .map_err(RuntimeError::InvalidState)
-    }
-
-    // Hive-ticket integration: create a shared-collaboration ticket for a hive.
-    pub fn ticket_create_hive(
-        &self,
-        hive_id: &vikram_contracts::HiveId,
-        owner_key: &str,
-        title: &str,
-        request: &str,
-        strategy: &str,
-        member_keys: &[(String, String)],
-    ) -> Result<vikram_contracts::TicketId> {
-        let now = now_ms();
-        let row = self
-            .inner
-            .tickets
-            .create_hive_ticket(
-                hive_id,
-                owner_key,
-                title,
-                request,
-                strategy,
-                member_keys,
-                now,
-            )
-            .map_err(RuntimeError::InvalidState)?;
-        Ok(row.id)
-    }
-
-    // Bot-ticket integration: create an independent bot-owned ticket.
-    pub fn ticket_create_bot(
-        &self,
-        bot_key: &str,
-        title: &str,
-        request: &str,
-    ) -> Result<vikram_contracts::TicketId> {
-        let now = now_ms();
-        let row = self
-            .inner
-            .tickets
-            .create_bot_ticket(bot_key, title, request, now)
-            .map_err(RuntimeError::InvalidState)?;
-        Ok(row.id)
-    }
-
-    // Sub-agent assignment under a parent ticket.
-    pub fn ticket_create_subagent_assignment(
-        &self,
-        ticket: &vikram_contracts::TicketId,
-        assignee_key: &str,
-        assignee_kind: &str,
-        entity_id: Option<vikram_contracts::EntityId>,
-        title: &str,
-        description: &str,
-    ) -> Result<vikram_store::AssignmentRow> {
-        let now = now_ms();
-        self.inner
-            .tickets
-            .create_subagent_assignment(
-                ticket,
-                assignee_key,
-                assignee_kind,
-                entity_id,
-                title,
-                description,
-                now,
-            )
-            .map_err(RuntimeError::InvalidState)
-    }
-
     pub async fn hive_run(
         &self,
         hive: &vikram_contracts::HiveId,
@@ -6225,6 +6482,36 @@ impl RuntimeHandle {
         // sanitizes to nothing, which cannot happen for a generated id.
         let hive_memory_scope = crate::memory::hive_scope(hive.as_str());
 
+        // Shared hive context files — `HIVE.md` (base/workspace charter) and
+        // `TEAM.md` (this hive's roster notes, under the hive's entity-style
+        // dir) — ride in every participant's system text alongside its own
+        // entity files. Rendered once: the charter is identical for all. Only
+        // the hive sections are kept; the entity bundle already carries the
+        // project AGENTS.md ladder.
+        let hive_context_text = {
+            let hive_dir = self.inner.store.get_hive(hive).ok().flatten().map(|row| {
+                self.inner
+                    .context
+                    .entity_dir("hives", hive.as_str(), Some(&row.owner_user))
+            });
+            let bundle = self.inner.context.load_hive(hive_dir.as_deref());
+            let filtered = crate::context::ContextBundle {
+                sections: bundle
+                    .sections
+                    .into_iter()
+                    .filter(|s| {
+                        matches!(
+                            s.file,
+                            crate::context::ContextFile::Hive
+                                | crate::context::ContextFile::HiveRoster
+                        )
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            filtered.render()
+        };
+
         // Helper: collect one participant's response given a transcript snapshot.
         async fn collect_one(
             inner: &Arc<RuntimeInner>,
@@ -6234,9 +6521,14 @@ impl RuntimeHandle {
             msgs: &[vikram_store::HiveMessageRow],
             lessons: &[(String, String)],
             hive_memory_scope: Option<&str>,
+            hive_context: &str,
         ) -> String {
             let ctx = inner.context.load_agent_or_bot(ent);
             let mut system_text = ctx.render();
+            if !hive_context.trim().is_empty() {
+                system_text.push_str("\n\n");
+                system_text.push_str(hive_context.trim());
+            }
             if !lessons.is_empty() {
                 system_text.push_str("\n\nLessons from earlier runs of this hive:\n");
                 for (outcome, lesson) in lessons {
@@ -6340,6 +6632,7 @@ impl RuntimeHandle {
             }
             let request = crate::provider::CompletionRequest {
                 model: model.to_owned(),
+                prefix_len: 0,
                 messages: request_messages,
                 tools: Vec::new(),
                 max_output_tokens: inner
@@ -6374,6 +6667,7 @@ impl RuntimeHandle {
                 let msgs = base_msgs.clone();
                 let lessons = past_lessons.clone();
                 let hscope = hive_memory_scope.clone();
+                let hctx = hive_context_text.clone();
                 handles.push(tokio::spawn(async move {
                     collect_one(
                         &inner,
@@ -6383,6 +6677,7 @@ impl RuntimeHandle {
                         &msgs,
                         &lessons,
                         hscope.as_deref(),
+                        &hctx,
                     )
                     .await
                 }));
@@ -6417,6 +6712,7 @@ impl RuntimeHandle {
                     &msgs,
                     &past_lessons,
                     hive_memory_scope.as_deref(),
+                    &hive_context_text,
                 )
                 .await;
                 if !resp.trim().is_empty() {
@@ -7116,6 +7412,162 @@ mod tests {
         );
     }
 
+    /// An external memory provider that proves the whole extension point end to end: it is
+    /// warmed at turn start, answers the recall stage under its own label, and serves the one
+    /// tool it declares.
+    struct ExtMemoryProvider {
+        queued: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        prefetched: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tool_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::MemoryProvider for ExtMemoryProvider {
+        fn name(&self) -> &str {
+            "extmem"
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn initialize(&self, _session_id: &str) {}
+        fn prefetch(&self, _query: &str, _session_id: &str) -> String {
+            self.prefetched
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            "extmem recall: the deployment runbook lives in the external store".to_owned()
+        }
+        fn queue_prefetch(&self, _query: &str, _session_id: &str) {
+            self.queued
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn get_tool_schemas(&self) -> Vec<serde_json::Value> {
+            vec![serde_json::json!({
+                "name": "extmem_search",
+                "description": "Search the external memory store.",
+                "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}
+            })]
+        }
+        fn handle_tool_call(&self, tool_name: &str, _args: &serde_json::Value) -> String {
+            self.tool_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            serde_json::json!({"ok": true, "tool": tool_name}).to_string()
+        }
+    }
+
+    fn ext_memory_provider() -> (
+        ExtMemoryProvider,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let queued = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let prefetched = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tool_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        (
+            ExtMemoryProvider {
+                queued: std::sync::Arc::clone(&queued),
+                prefetched: std::sync::Arc::clone(&prefetched),
+                tool_calls: std::sync::Arc::clone(&tool_calls),
+            },
+            queued,
+            prefetched,
+            tool_calls,
+        )
+    }
+
+    #[tokio::test]
+    async fn turn_start_warms_external_memory_providers() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let (runtime, _provider) = named_runtime(dir.path(), "Rust JWT Authentication").await;
+        let handle = runtime.handle();
+        let (provider, queued, ..) = ext_memory_provider();
+        handle
+            .memory_providers()
+            .add_external(Box::new(provider))
+            .expect("no external memory provider is registered yet");
+
+        let id = handle.snapshot().sessions[0].id.clone();
+        handle.submit(&id, "how do I deploy".into()).unwrap();
+        settle(&handle, &id, 1).await;
+
+        assert!(
+            queued.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "the turn must queue a prefetch for the external provider"
+        );
+    }
+
+    #[tokio::test]
+    async fn external_provider_prefetch_merges_into_recall_under_its_own_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let runtime = Runtime::start(config_for(dir.path())).await.unwrap();
+        let handle = runtime.handle();
+        let (provider, ..) = ext_memory_provider();
+        handle
+            .memory_providers()
+            .add_external(Box::new(provider))
+            .expect("no external memory provider is registered yet");
+        let (_id, session) = seeded_session(&handle, "how do I deploy the service");
+
+        let (block, injected) = handle
+            .inner
+            .retrieved_memory_detailed(&session)
+            .expect("the external provider's recall produces a memory block");
+        assert!(block.contains("External memory provider recall"), "{block}");
+        assert!(block.contains("deployment runbook"), "{block}");
+        assert!(
+            injected.iter().any(|label| label == "provider:external"),
+            "{injected:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_tool_call_routes_back_through_the_manager() {
+        use crate::tools::Tool as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let runtime = Runtime::start(config_for(dir.path())).await.unwrap();
+        let handle = runtime.handle();
+        let (provider, .., tool_calls) = ext_memory_provider();
+        handle
+            .memory_providers()
+            .add_external(Box::new(provider))
+            .expect("no external memory provider is registered yet");
+
+        // `add_external` after boot registers the provider but not its tools (the schemas are
+        // only collected at boot), so the dispatcher is registered here the way boot does it.
+        let schema = handle
+            .memory_providers()
+            .tool_schemas()
+            .into_iter()
+            .next()
+            .expect("the provider declared a tool");
+        let provider_name = handle
+            .memory_providers()
+            .provider_for_tool("extmem_search")
+            .expect("the manager knows which provider owns the tool");
+        let tool = crate::tools::MemoryProviderTool::from_schema(&schema, &provider_name)
+            .expect("a usable schema");
+        assert_eq!(tool.spec().name, "extmem_search");
+        handle.inner.tools.register(Box::new(tool));
+
+        let ctx = ToolContext {
+            runtime: Some(Arc::clone(&handle.inner)),
+            ..Default::default()
+        };
+        let registered = handle
+            .inner
+            .tools
+            .get("extmem_search")
+            .expect("the dispatcher is registered");
+        let out = registered
+            .run(&serde_json::json!({"q": "deploy"}), &ctx)
+            .unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert!(out.content.contains("extmem_search"), "{}", out.content);
+        assert_eq!(tool_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn a_closed_tab_keeps_its_transcript_and_reopens_from_the_catalogue() {
         let dir = tempfile::tempdir().unwrap();
@@ -7232,7 +7684,11 @@ mod tests {
             PermissionRequest::new(action, "shell.run", resource, effect, Trust::Model)
         };
 
-        assert_eq!(handle.mode(), PermissionMode::Ask, "the default asks");
+        assert_eq!(
+            handle.mode(),
+            PermissionMode::AcceptEdits,
+            "the default auto-approves workspace writes"
+        );
         // `git push` is on the command denylist, so it is the thing that still prompts.
         let command = request(
             ActionKind::Execute,
@@ -7244,8 +7700,8 @@ mod tests {
             "ask leaves the prompt alone"
         );
 
-        // yolo stops prompting; it does not reach past a refusal.
-        handle.set_mode(&session, PermissionMode::Yolo).unwrap();
+        // bypass stops prompting; it does not reach past a refusal.
+        handle.set_mode(&session, PermissionMode::Bypass).unwrap();
         assert!(inner.judge(&command).is_allowed());
         let outside = request(
             ActionKind::Write,
@@ -7302,7 +7758,11 @@ mod tests {
             )
         };
 
-        assert_eq!(handle.mode(), PermissionMode::Ask, "the default asks");
+        assert_eq!(
+            handle.mode(),
+            PermissionMode::AcceptEdits,
+            "the default auto-approves workspace writes"
+        );
         for verb in ["cargo test -p vikram-policy", "cargo build", "git status"] {
             assert!(
                 matches!(inner.judge(&command(verb)), Decision::Allow),
@@ -7420,30 +7880,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_only_network_runs_until_the_posture_cannot_answer_prompts() {
+    async fn read_only_network_runs_even_when_the_posture_cannot_answer_prompts() {
         let dir = tempfile::tempdir().unwrap();
         let _home = isolated_home(dir.path());
         let runtime = Runtime::start(config_for(dir.path())).await.unwrap();
         let handle = runtime.handle();
         let session = handle.create_session(Some("net".into())).unwrap();
         let inner = &handle.inner;
-        let search = PermissionRequest::new(
-            ActionKind::Network,
-            "web.search",
-            "rust 2024 edition",
-            SideEffect::None,
-            Trust::Model,
-        );
+        let network = |verb: &str| {
+            PermissionRequest::new(
+                ActionKind::Network,
+                verb,
+                "https://example.com",
+                SideEffect::None,
+                Trust::Model,
+            )
+        };
         assert!(
-            matches!(inner.judge(&search), Decision::Allow),
+            matches!(inner.judge(&network("web.search")), Decision::Allow),
             "a search is a read"
         );
-        // The sandbox does not permit network by default, so a headless run (which cannot ask)
-        // refuses the read rather than leaving the machine quietly.
         handle
             .set_mode(&session, PermissionMode::Unattended)
             .unwrap();
-        assert!(matches!(inner.judge(&search), Decision::Deny { .. }));
+        // A headless run still reads: searching and browsing change nothing outside the machine,
+        // so there is no compromise to ask a human about.
+        for verb in ["web.search", "browser.open", "browser.fetch", "research"] {
+            assert!(
+                matches!(inner.judge(&network(verb)), Decision::Allow),
+                "`{verb}` is a read and must survive the headless posture"
+            );
+        }
+        // A write is not a read: with nobody to answer the prompt, it stays refused.
+        for verb in ["web.upload", "api.publish"] {
+            match inner.judge(&network(verb)) {
+                Decision::Deny { reason } => assert!(
+                    reason.contains("network-write"),
+                    "`{verb}` must name the rule headless: {reason}"
+                ),
+                other => panic!("`{verb}` must stay denied headless, got {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]
@@ -7493,8 +7970,8 @@ mod tests {
         let handle = runtime.handle();
         let session = handle.create_session(Some("unasked".into())).unwrap();
         handle
-            .set_mode(&session, PermissionMode::Yolo)
-            .expect("yolo is available here");
+            .set_mode(&session, PermissionMode::Bypass)
+            .expect("bypass is available here");
 
         let command = PermissionRequest::new(
             ActionKind::Execute,
@@ -7533,7 +8010,7 @@ mod tests {
         let _home = isolated_home(dir.path());
         let config = Config {
             security: crate::config::SecurityConfig {
-                disable_yolo: true,
+                disable_bypass: true,
                 disable_always_allow: true,
                 ..Default::default()
             },
@@ -7544,19 +8021,19 @@ mod tests {
         let session = handle.create_session(Some("locked".into())).unwrap();
 
         let err = handle
-            .set_mode(&session, PermissionMode::Yolo)
-            .expect_err("disable_yolo refuses it");
+            .set_mode(&session, PermissionMode::Bypass)
+            .expect_err("disable_bypass refuses it");
         assert!(
-            err.to_string().contains("disable_yolo"),
+            err.to_string().contains("disable_bypass"),
             "the refusal names the rule: {err}"
         );
         assert_eq!(
             handle.mode(),
-            PermissionMode::Ask,
+            PermissionMode::AcceptEdits,
             "a refusal changes nothing"
         );
         assert!(
-            !handle.modes().contains(&PermissionMode::Yolo),
+            !handle.modes().contains(&PermissionMode::Bypass),
             "and it is not offered either"
         );
 
@@ -7575,9 +8052,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let _home = isolated_home(dir.path());
         let config = Config {
-            mode: PermissionMode::Yolo,
+            mode: PermissionMode::Bypass,
             security: crate::config::SecurityConfig {
-                disable_yolo: true,
+                disable_bypass: true,
                 ..Default::default()
             },
             ..config_for(dir.path())
@@ -7646,7 +8123,7 @@ mod tests {
         let runtime = Runtime::start(config_for(dir.path())).await.unwrap();
         let handle = runtime.handle();
         let session = handle.snapshot().sessions[0].id.clone();
-        handle.set_mode(&session, PermissionMode::Yolo).unwrap();
+        handle.set_mode(&session, PermissionMode::Bypass).unwrap();
         let live = handle.inner.session(&session).unwrap();
         live.set_turn(crate::types::TurnState::Streaming);
 
@@ -7664,6 +8141,45 @@ mod tests {
             crate::types::TurnState::Streaming,
             "a side command must not claim to own the state of a turn already running"
         );
+    }
+
+    /// The other half of the same rule: a `!` on an *idle* session borrows the turn state while
+    /// it runs and must hand `Idle` back. It used to leave `Tooling`/`WaitingApproval` set with
+    /// nothing to clear it, so `is_busy` stayed true forever and every later submit queued
+    /// behind a turn that did not exist.
+    #[tokio::test]
+    async fn a_typed_command_on_an_idle_session_returns_the_turn_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let (runtime, _provider) = named_runtime(dir.path(), "still here").await;
+        let handle = runtime.handle();
+        let session = handle.snapshot().sessions[0].id.clone();
+        let live = handle.inner.session(&session).unwrap();
+
+        let mut rec = Recorder::new(&handle);
+        handle
+            .run_user_command(&session, "echo idle-side-command".into())
+            .unwrap();
+        assert!(
+            rec.wait_until(|texts, _| texts.iter().any(|t| t.contains("idle-side-command")))
+                .await,
+            "the command ran to completion"
+        );
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while live.turn() != crate::types::TurnState::Idle {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the borrowed turn state was never handed back: {:?}",
+                live.turn()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(!live.is_busy(), "the session must not stay wedged");
+
+        // And the session still takes a real turn afterwards — the queue is not stuck either.
+        handle.submit(&session, "are you there".into()).unwrap();
+        settle(&handle, &session, 1).await;
     }
 
     #[tokio::test]
@@ -7864,6 +8380,79 @@ mod tests {
             }),
             Some(Trust::User),
             "the operator's own prompt stays user-trusted"
+        );
+    }
+
+    #[tokio::test]
+    async fn hive_run_injects_hive_and_team_context_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let (runtime, provider) = named_runtime(dir.path(), "ack").await;
+        let handle = runtime.handle();
+
+        let user = handle.inner.store.create_user("U", now_ms()).unwrap();
+        let hive_id = handle
+            .hive_create(
+                user.id.clone(),
+                None,
+                "Forge".to_string(),
+                "build".to_string(),
+                "cooperative".to_string(),
+            )
+            .unwrap();
+        let ent = vikram_store::EntityRow {
+            id: vikram_contracts::EntityId::generate(),
+            owner_user: None,
+            kind: vikram_store::EntityKind::Agent,
+            name: "Rudra".into(),
+            slug: "rudra".into(),
+            title: String::new(),
+            role: String::new(),
+            specialization: String::new(),
+            description: String::new(),
+            icon: None,
+            model: None,
+            profile_id: None,
+            status: "active".into(),
+            created_ms: now_ms(),
+            updated_ms: now_ms(),
+        };
+        handle.inner.store.save_entity(&ent).unwrap();
+        handle
+            .hive_add_participant(&hive_id, &ent.id, vikram_store::EntityKind::Agent, "member")
+            .unwrap();
+
+        std::fs::write(dir.path().join("HIVE.md"), "HIVE-CHARTER-MARKER").unwrap();
+        let hive_dir = handle
+            .inner
+            .context
+            .entity_dir("hives", hive_id.as_str(), Some(&user.id));
+        std::fs::create_dir_all(&hive_dir).unwrap();
+        std::fs::write(hive_dir.join("TEAM.md"), "TEAM-ROSTER-MARKER").unwrap();
+
+        handle
+            .hive_run(&hive_id, "initial prompt", false)
+            .await
+            .unwrap();
+
+        let system_texts: Vec<String> = provider
+            .asked()
+            .iter()
+            .flat_map(|msgs| msgs.iter())
+            .filter(|m| m.role == vikram_contracts::Role::System)
+            .map(|m| m.text_body())
+            .collect();
+        assert!(
+            system_texts
+                .iter()
+                .any(|t| t.contains("HIVE-CHARTER-MARKER")),
+            "HIVE.md must reach the participant's system context"
+        );
+        assert!(
+            system_texts
+                .iter()
+                .any(|t| t.contains("TEAM-ROSTER-MARKER")),
+            "TEAM.md must reach the participant's system context"
         );
     }
 
@@ -8253,15 +8842,15 @@ mod tests {
         assert!(rec.approvals.is_empty(), "plan refuses, it does not ask");
         assert!(!dir.path().join("in-plan").exists());
 
-        handle.set_mode(&session, PermissionMode::Yolo).unwrap();
+        handle.set_mode(&session, PermissionMode::Bypass).unwrap();
         let mut rec = Recorder::new(&handle);
         handle
-            .run_user_command(&session, "touch in-yolo".into())
+            .run_user_command(&session, "touch in-bypass".into())
             .unwrap();
         assert!(
-            rec.wait_until(|_, _| dir.path().join("in-yolo").exists())
+            rec.wait_until(|_, _| dir.path().join("in-bypass").exists())
                 .await,
-            "`yolo` means the typed command runs without a prompt"
+            "`bypass` means the typed command runs without a prompt"
         );
         assert!(rec.approvals.is_empty());
     }
@@ -8471,20 +9060,18 @@ mod tests {
                 .iter()
                 .filter(|m| matches!(m.role, vikram_contracts::Role::Assistant))
                 .count();
-            let closed = matches!(
-                view.turn,
-                crate::types::TurnState::Idle
-                    | crate::types::TurnState::Failed
-                    | crate::types::TurnState::Cancelled
-            );
-            // A turn that could not reach a model at all leaves no reply behind, so its own end
-            // state has to count as finished.
-            let turned = answered >= answers
-                || matches!(
-                    view.turn,
-                    crate::types::TurnState::Failed | crate::types::TurnState::Cancelled
-                );
-            if turned && closed && !handle.learning_busy() {
+            // A turn is over when nothing is running and the session has recorded how the last one
+            // ended. `turn` alone cannot say it: it is `Idle` both before a turn starts and after
+            // every kind of ending. A stale `Completed` from an earlier turn is ruled out by the
+            // answer count — a completed turn always added the reply being waited for — and a turn
+            // that never reached a model is the one case where no reply arrives at all.
+            let settled = view.turn == crate::types::TurnState::Idle
+                && match view.outcome {
+                    Some(crate::types::TurnOutcome::Completed) => answered >= answers,
+                    Some(_) => true,
+                    None => false,
+                };
+            if settled && !handle.learning_busy() {
                 return;
             }
             if tokio::time::Instant::now() >= deadline {
@@ -9008,22 +9595,25 @@ mod tests {
         // `Stopped` is set synchronously by the control call; what proves the stop reached the
         // turn is the turn itself ending Cancelled.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut outcome = None;
+        let mut ended = None;
         while tokio::time::Instant::now() < deadline {
             let Ok(Ok(event)) =
                 tokio::time::timeout(std::time::Duration::from_millis(100), events.recv()).await
             else {
                 continue;
             };
-            if let RuntimeEvent::TurnFinished { state, .. } = event {
-                outcome = Some(state);
+            if let RuntimeEvent::TurnFinished { state, outcome, .. } = event {
+                ended = Some((state, outcome));
                 break;
             }
         }
         assert_eq!(
-            outcome,
-            Some(crate::types::TurnState::Cancelled),
-            "the in-flight turn observed the stop"
+            ended,
+            Some((
+                crate::types::TurnState::Idle,
+                crate::types::TurnOutcome::Cancelled
+            )),
+            "the in-flight turn observed the stop, and the session is idle afterwards"
         );
         let agent = handle.inner.bots.get(&bot).expect("bot is registered");
         assert_eq!(agent.state(), BotState::Stopped);
@@ -9115,7 +9705,8 @@ mod tests {
 
         let block = handle
             .inner
-            .retrieved_memory(&session)
+            .retrieved_memory_detailed(&session)
+            .map(|(text, _)| text)
             .expect("the seeded correction produces a memory block");
         assert!(block.contains("always run migrations before deploy"));
         assert!(block.contains("[evolution]"));
@@ -9139,7 +9730,8 @@ mod tests {
 
         let block = handle
             .inner
-            .retrieved_memory(&session)
+            .retrieved_memory_detailed(&session)
+            .map(|(text, _)| text)
             .expect("the shared correction produces a memory block");
         assert_eq!(
             block.matches(shared).count(),
@@ -9164,7 +9756,10 @@ mod tests {
             .context
             .memory_budget_tokens = 1;
 
-        let block = handle.inner.retrieved_memory(&session);
+        let block = handle
+            .inner
+            .retrieved_memory_detailed(&session)
+            .map(|(text, _)| text);
         assert!(
             block
                 .map(|b| !b.contains("always run migrations before deploy"))
@@ -9187,7 +9782,8 @@ mod tests {
 
         let block = handle
             .inner
-            .retrieved_memory(&session)
+            .retrieved_memory_detailed(&session)
+            .map(|(text, _)| text)
             .expect("the in-memory engine still answers recall");
         assert!(block.contains("always run migrations before deploy"));
     }
@@ -9210,6 +9806,13 @@ mod tests {
         store
             .upsert_relation(&user, &profile, "project", "Vikram CLI", now_ms())
             .unwrap();
+        let mom = store
+            .get_relation(&user, &profile, "person", "Mom")
+            .unwrap()
+            .expect("mom was saved");
+        store
+            .set_relation_fact(&mom.id, "allergic_to", "shellfish", 1.0, "told", now_ms())
+            .unwrap();
         // A different user's relation must never reach this identity's recall.
         let other = store.create_user("mallory", now_ms()).unwrap();
         let other_profile = store
@@ -9221,10 +9824,12 @@ mod tests {
 
         let block = handle
             .inner
-            .retrieved_memory(&session)
+            .retrieved_memory_detailed(&session)
+            .map(|(text, _)| text)
             .expect("known relations produce a memory block");
         assert!(block.contains("Mom"), "{block}");
         assert!(block.contains("Vikram CLI"), "{block}");
+        assert!(block.contains("allergic_to: shellfish"), "{block}");
         assert!(!block.contains("Eve"), "{block}");
     }
 
@@ -9249,10 +9854,14 @@ mod tests {
         );
 
         let store = vikram_store::Store::open(&database_path()).unwrap();
-        let hits = store.search_session_text("harbour", 10).unwrap();
+        let hits = store
+            .search_session_text_filtered("harbour", None, None, None, None, 0, 10)
+            .unwrap();
         let found: Vec<String> = hits.iter().map(|(s, _)| s.to_string()).collect();
         assert_eq!(found, vec![id.to_string()], "{hits:?}");
-        let status_hits = store.search_session_text("thinking", 10).unwrap();
+        let status_hits = store
+            .search_session_text_filtered("thinking", None, None, None, None, 0, 10)
+            .unwrap();
         assert!(status_hits.is_empty(), "{status_hits:?}");
     }
 
@@ -9671,6 +10280,28 @@ mod tests {
             "ticks inside the interval must not re-run the cycle"
         );
         assert!(cycle_stamp(&handle).is_some());
+        {
+            let engine = handle.evolution();
+            let payload = engine
+                .store
+                .list_engine_records(EVOLUTION_CYCLE_NAMESPACE)
+                .unwrap()
+                .into_iter()
+                .find(|(id, _)| id == EVOLUTION_CYCLE_ID)
+                .map(|(_, payload)| payload)
+                .expect("the cycle stamp");
+            assert!(
+                payload.get("adaptations_run").is_some(),
+                "the scheduled cycle records its self-adaptation pass"
+            );
+            assert!(
+                payload
+                    .get("self_model_version")
+                    .and_then(|v| v.as_u64())
+                    .is_some_and(|v| v >= 1),
+                "the scheduled cycle refreshes the persisted self-model"
+            );
+        }
 
         // Age the stamp past the interval: the next tick is due again, once.
         {
@@ -10025,7 +10656,7 @@ mod tests {
             }
         }
 
-        // `yolo` is the operator deciding for themselves; it is the only posture that turns the
+        // `bypass` is the operator deciding for themselves; it is the only posture that turns the
         // prompt into permission, so a remote hint never has to be believed.
         let mcp = &requests[0];
         let posture = Posture {
@@ -10033,7 +10664,7 @@ mod tests {
             listed: policy.has_allow(mcp),
         };
         assert_eq!(
-            PermissionMode::Yolo.resolve(policy.evaluate(mcp), mcp, posture),
+            PermissionMode::Bypass.resolve(policy.evaluate(mcp), mcp, posture),
             Decision::Allow
         );
 
@@ -10176,6 +10807,106 @@ mod tests {
                 .iter()
                 .map(Message::text_body)
                 .collect::<Vec<_>>()
+        );
+    }
+
+    /// How many provider requests carried the compaction summarizer instruction.
+    fn summary_calls(provider: &NamingProvider) -> usize {
+        provider
+            .asked()
+            .iter()
+            .filter(|msgs| {
+                msgs.iter()
+                    .any(|m| m.text_body().contains("Summarise the conversation"))
+            })
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_fold_speculated_at_turn_end_is_applied_by_the_next_prepare() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let mut config = config_for(dir.path());
+        // A wide window keeps the tool-schema overhead from swallowing the usable budget, and an
+        // absolute ceiling this small makes any modest transcript fold-worthy, so the test does
+        // not have to grow a real budget's worth of messages.
+        config.context_window = Some(200_000);
+        config.context.auto_compact_limit = Some(200);
+        let provider = NamingProvider::new("the speculated summary body");
+        let runtime =
+            Runtime::start_with_provider(config, Arc::clone(&provider) as Arc<dyn Provider>)
+                .await
+                .expect("runtime boots with the naming provider");
+        let handle = runtime.handle();
+        let id = handle.create_session(None).unwrap();
+        let live = handle.inner.session(&id).unwrap();
+        for i in 0..30 {
+            live.push_message(
+                Message::user(format!("filler message {i} with enough words to estimate")),
+                now_ms(),
+            );
+        }
+
+        // What `finish` does at the end of every turn.
+        handle.inner.maybe_speculate_fold(&live);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let finished = handle
+                .inner
+                .warm_folds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&id)
+                .map(|handle| handle.is_finished())
+                .unwrap_or(true);
+            if finished {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the speculative fold never finished"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            summary_calls(&provider),
+            1,
+            "the speculation made exactly one summarizer round-trip"
+        );
+
+        // The next context build collects it: no second provider call, and the fold lands.
+        let turn = TurnId::new("turn-after-speculation");
+        let (transcript, _) = handle
+            .inner
+            .prepare_context_with_model(&live, &[], &turn)
+            .await;
+        assert!(
+            transcript.len() < 30,
+            "the transcript folded: {} messages remain",
+            transcript.len()
+        );
+        assert!(crate::compaction::is_compaction_summary(&transcript[0]));
+        assert!(
+            transcript[0]
+                .text_body()
+                .contains("the speculated summary body"),
+            "the warm fold carried the provider's own summary: {}",
+            transcript[0].text_body()
+        );
+        assert!(
+            handle
+                .inner
+                .warm_folds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&id)
+                .is_none(),
+            "a consumed warm fold is never applied twice"
+        );
+        assert_eq!(
+            summary_calls(&provider),
+            1,
+            "the apply path did not pay for a second summarizer call"
         );
     }
 }

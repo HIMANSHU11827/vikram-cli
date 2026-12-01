@@ -20,17 +20,6 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SandboxMode {
-    /// Direct host execution; policy still enforced.
-    NoSandbox,
-    /// Per-session/per-agent isolation; selective.
-    Selective,
-    /// All applicable tool execution isolated.
-    Full,
-}
-
 /// What a sandboxed command is allowed to reach. Named profiles are the only supported way to
 /// pick a policy: `Off`, `Build`, `Strict`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,16 +49,6 @@ impl SandboxProfile {
     /// Whether the profile is meant to reach the network. `Build` is; `Strict` and `Off` are not.
     pub fn wants_network(self) -> bool {
         matches!(self, Self::Build)
-    }
-
-    /// Accepts the profile names a config file or a CLI flag would carry.
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "off" | "none" | "disabled" => Some(Self::Off),
-            "build" | "cargo" => Some(Self::Build),
-            "strict" | "default" => Some(Self::Strict),
-            _ => None,
-        }
     }
 }
 
@@ -285,6 +264,12 @@ impl SandboxRules {
             "TZ",
             "SSL_CERT_FILE",
             "SSL_CERT_DIR",
+            // Commit identity is not a secret, and without it a sandboxed `git commit` has no
+            // author once `$HOME` (and its gitconfig) is hidden behind the profile's tmpfs.
+            "GIT_AUTHOR_NAME",
+            "GIT_AUTHOR_EMAIL",
+            "GIT_COMMITTER_NAME",
+            "GIT_COMMITTER_EMAIL",
         ]
         .into_iter()
         .map(str::to_owned)
@@ -337,6 +322,35 @@ impl SandboxGrant {
             Self::WritePath(path) => format!("write {}", path.display()),
             Self::Network => "outbound network".to_string(),
         }
+    }
+
+    /// The `escalate` argument spelling [`Self::parse`] accepts, so a denial can name the exact
+    /// retry instead of describing a capability the model has to re-encode.
+    pub fn arg(&self) -> String {
+        match self {
+            Self::ReadPath(path) => format!("read:{}", path.display()),
+            Self::WritePath(path) => format!("write:{}", path.display()),
+            Self::Network => "network".to_string(),
+        }
+    }
+
+    /// Parse the `escalate` argument a tool call carries: `network`, `read:<path>`, or
+    /// `write:<path>`. Relative paths resolve against the caller's workspace later; the grant
+    /// itself only records where the access points.
+    pub fn parse(arg: &str) -> Option<Self> {
+        let arg = arg.trim();
+        if arg.eq_ignore_ascii_case("network") {
+            return Some(Self::Network);
+        }
+        if let Some(path) = arg.strip_prefix("read:") {
+            let path = path.trim();
+            return (!path.is_empty()).then(|| Self::ReadPath(PathBuf::from(path)));
+        }
+        if let Some(path) = arg.strip_prefix("write:") {
+            let path = path.trim();
+            return (!path.is_empty()).then(|| Self::WritePath(PathBuf::from(path)));
+        }
+        None
     }
 }
 
@@ -494,14 +508,6 @@ impl SandboxDenial {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ResourceLimits {
-    pub max_memory_bytes: Option<u64>,
-    pub max_cpu_seconds: Option<u64>,
-    pub max_open_files: Option<u64>,
-    pub max_processes: Option<u64>,
-}
-
 /// What this host can actually enforce. `enforcing_wrapper` is false when the kernel supports
 /// Landlock but nothing in this crate applies it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -516,7 +522,6 @@ pub struct LandlockStatus {
 
 #[derive(Clone, Debug)]
 pub struct Sandbox {
-    pub mode: SandboxMode,
     pub profile: SandboxProfile,
     mechanism: SandboxMechanism,
     paths: SandboxPaths,
@@ -529,33 +534,9 @@ pub struct Sandbox {
     /// across clones because an escalated copy faces the same wrap path.
     degraded: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     profile_path: Option<PathBuf>,
-    resource_limits: ResourceLimits,
 }
 
 impl Sandbox {
-    pub fn detect(mode: SandboxMode, allow_network: bool, extra_read_only: Vec<PathBuf>) -> Self {
-        Self::detect_with_limits(
-            mode,
-            allow_network,
-            extra_read_only,
-            ResourceLimits::default(),
-        )
-    }
-
-    pub fn detect_with_limits(
-        mode: SandboxMode,
-        allow_network: bool,
-        extra_read_only: Vec<PathBuf>,
-        limits: ResourceLimits,
-    ) -> Self {
-        Self::detect_with_profile(
-            profile_for_mode(mode),
-            allow_network,
-            extra_read_only,
-            limits,
-        )
-    }
-
     /// The entry point for a caller that picks a profile. `allow_network` can only narrow what
     /// the profile grants: `Build` with `false` loses the network, `Strict` with `true` keeps it
     /// unshared. Nothing here widens a profile.
@@ -563,7 +544,6 @@ impl Sandbox {
         profile: SandboxProfile,
         allow_network: bool,
         extra_read_only: Vec<PathBuf>,
-        limits: ResourceLimits,
     ) -> Self {
         let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let mut paths = SandboxPaths::from_env(workspace_root);
@@ -574,7 +554,6 @@ impl Sandbox {
 
         if profile == SandboxProfile::Off {
             return Self {
-                mode: SandboxMode::NoSandbox,
                 profile,
                 mechanism: SandboxMechanism::PassThrough,
                 paths,
@@ -584,7 +563,6 @@ impl Sandbox {
                 passthrough_reason: Some("sandbox disabled by profile (off)".into()),
                 degraded: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 profile_path: None,
-                resource_limits: limits,
             };
         }
 
@@ -594,7 +572,6 @@ impl Sandbox {
             .flatten();
 
         Self {
-            mode: mode_for_profile(profile),
             profile,
             mechanism,
             paths,
@@ -604,13 +581,11 @@ impl Sandbox {
             passthrough_reason,
             degraded: std::sync::Arc::new(std::sync::Mutex::new(None)),
             profile_path,
-            resource_limits: limits,
         }
     }
 
     pub fn disabled(reason: impl Into<String>) -> Self {
         Self {
-            mode: SandboxMode::NoSandbox,
             profile: SandboxProfile::Off,
             mechanism: SandboxMechanism::PassThrough,
             paths: SandboxPaths::from_env("."),
@@ -620,24 +595,17 @@ impl Sandbox {
             passthrough_reason: Some(reason.into()),
             degraded: std::sync::Arc::new(std::sync::Mutex::new(None)),
             profile_path: None,
-            resource_limits: ResourceLimits::default(),
         }
     }
 
     pub fn mechanism(&self) -> SandboxMechanism {
         self.mechanism
     }
-    pub fn mode(&self) -> SandboxMode {
-        self.mode
-    }
     pub fn profile(&self) -> SandboxProfile {
         self.profile
     }
     pub fn reason(&self) -> Option<&str> {
         self.passthrough_reason.as_deref()
-    }
-    pub fn limits(&self) -> ResourceLimits {
-        self.resource_limits
     }
     pub fn escalated(&self) -> &[SandboxGrant] {
         &self.grants
@@ -709,8 +677,7 @@ impl Sandbox {
             }
         };
         let mut lines = vec![format!(
-            "mode={:?} profile={} mechanism={:?} enforced={}",
-            self.mode,
+            "profile={} mechanism={:?} enforced={}",
             self.profile.as_str(),
             self.mechanism,
             self.is_enforced()
@@ -956,21 +923,6 @@ impl Sandbox {
                     .unwrap_or_else(|| "no isolation".into()),
             ),
         }
-    }
-}
-
-fn profile_for_mode(mode: SandboxMode) -> SandboxProfile {
-    match mode {
-        SandboxMode::NoSandbox => SandboxProfile::Off,
-        SandboxMode::Selective | SandboxMode::Full => SandboxProfile::Strict,
-    }
-}
-
-fn mode_for_profile(profile: SandboxProfile) -> SandboxMode {
-    match profile {
-        SandboxProfile::Off => SandboxMode::NoSandbox,
-        SandboxProfile::Build => SandboxMode::Selective,
-        SandboxProfile::Strict => SandboxMode::Full,
     }
 }
 
@@ -1447,11 +1399,6 @@ mod tests {
     #[test]
     fn strict_is_the_default_profile() {
         assert_eq!(SandboxProfile::default(), SandboxProfile::Strict);
-        assert_eq!(profile_for_mode(SandboxMode::Full), SandboxProfile::Strict);
-        assert_eq!(
-            profile_for_mode(SandboxMode::NoSandbox),
-            SandboxProfile::Off
-        );
     }
 
     #[test]
@@ -1459,17 +1406,6 @@ mod tests {
         assert!(SandboxProfile::Build.wants_network());
         assert!(!SandboxProfile::Strict.wants_network());
         assert!(!SandboxProfile::Off.wants_network());
-    }
-
-    #[test]
-    fn profile_parses_from_a_config_value() {
-        assert_eq!(SandboxProfile::parse("Build"), Some(SandboxProfile::Build));
-        assert_eq!(
-            SandboxProfile::parse(" strict "),
-            Some(SandboxProfile::Strict)
-        );
-        assert_eq!(SandboxProfile::parse("off"), Some(SandboxProfile::Off));
-        assert_eq!(SandboxProfile::parse("yolo"), None);
     }
 
     #[test]
@@ -1595,28 +1531,13 @@ mod tests {
 
     #[test]
     fn caller_can_only_narrow_the_profile() {
-        let strict = Sandbox::detect_with_profile(
-            SandboxProfile::Strict,
-            true,
-            vec![],
-            ResourceLimits::default(),
-        );
+        let strict = Sandbox::detect_with_profile(SandboxProfile::Strict, true, vec![]);
         assert!(!strict.rules().network, "strict must not be widened");
 
-        let build_narrowed = Sandbox::detect_with_profile(
-            SandboxProfile::Build,
-            false,
-            vec![],
-            ResourceLimits::default(),
-        );
+        let build_narrowed = Sandbox::detect_with_profile(SandboxProfile::Build, false, vec![]);
         assert!(!build_narrowed.rules().network, "build may be narrowed");
 
-        let build = Sandbox::detect_with_profile(
-            SandboxProfile::Build,
-            true,
-            vec![],
-            ResourceLimits::default(),
-        );
+        let build = Sandbox::detect_with_profile(SandboxProfile::Build, true, vec![]);
         assert!(build.rules().network);
     }
 
@@ -1626,7 +1547,6 @@ mod tests {
             SandboxProfile::Strict,
             false,
             vec![PathBuf::from("/opt/vendor")],
-            ResourceLimits::default(),
         );
         assert_eq!(
             sandbox.rules().read_only,
@@ -1638,12 +1558,7 @@ mod tests {
 
     #[test]
     fn escalation_grants_exactly_one_capability() {
-        let strict = Sandbox::detect_with_profile(
-            SandboxProfile::Strict,
-            false,
-            vec![],
-            ResourceLimits::default(),
-        );
+        let strict = Sandbox::detect_with_profile(SandboxProfile::Strict, false, vec![]);
         let networked = strict.escalate(SandboxGrant::Network);
         assert!(networked.rules().network);
         assert!(!strict.rules().network, "the original policy is untouched");
@@ -1658,6 +1573,36 @@ mod tests {
         );
         assert!(!with_cache.rules().network);
         assert_eq!(with_cache.rules().read_write.len(), 2);
+    }
+
+    #[test]
+    fn a_grant_arg_parses_and_round_trips_through_arg() {
+        assert_eq!(SandboxGrant::parse("network"), Some(SandboxGrant::Network));
+        assert_eq!(SandboxGrant::parse("NETWORK"), Some(SandboxGrant::Network));
+        assert_eq!(
+            SandboxGrant::parse("read:/home/dev/.cargo"),
+            Some(SandboxGrant::ReadPath(PathBuf::from("/home/dev/.cargo")))
+        );
+        assert_eq!(
+            SandboxGrant::parse("write:target/out"),
+            Some(SandboxGrant::WritePath(PathBuf::from("target/out")))
+        );
+        for bad in ["", "net", "read:", "write:", "read /x", "exec:rm"] {
+            assert_eq!(SandboxGrant::parse(bad), None, "`{bad}` must not parse");
+        }
+        // `arg` is the spelling `parse` accepts, so a denial's retry hint is copy-pasteable.
+        for grant in [
+            SandboxGrant::Network,
+            SandboxGrant::ReadPath(PathBuf::from("/a b")),
+            SandboxGrant::WritePath(PathBuf::from("rel/dir")),
+        ] {
+            assert_eq!(
+                SandboxGrant::parse(&grant.arg()),
+                Some(grant.clone()),
+                "{}",
+                grant.arg()
+            );
+        }
     }
 
     #[test]
@@ -1771,29 +1716,19 @@ mod tests {
         assert!(report.contains("profile=off"));
         assert!(report.contains("enforced=false"));
         assert!(report.contains("unenforced:"));
-        assert!(report.contains("mode=NoSandbox"));
+        assert!(report.contains("mechanism=PassThrough"));
         assert!(!report.contains("enforced=true"));
     }
 
     #[test]
     fn describe_names_the_profile_and_network_state() {
-        let sandbox = Sandbox::detect_with_profile(
-            SandboxProfile::Build,
-            true,
-            vec![],
-            ResourceLimits::default(),
-        );
+        let sandbox = Sandbox::detect_with_profile(SandboxProfile::Build, true, vec![]);
         let report = sandbox.describe();
         assert!(report.contains("profile=build"));
         assert!(report.contains("network=shared"));
         assert!(report.contains("filesystem rw:"));
         assert!(report.contains("enforced="));
-        let strict = Sandbox::detect_with_profile(
-            SandboxProfile::Strict,
-            false,
-            vec![],
-            ResourceLimits::default(),
-        );
+        let strict = Sandbox::detect_with_profile(SandboxProfile::Strict, false, vec![]);
         assert!(strict.describe().contains("network=denied"));
     }
 
@@ -1801,13 +1736,7 @@ mod tests {
     #[test]
     fn describe_reports_landlock_as_available_but_unused() {
         let status = landlock_status();
-        let report = Sandbox::detect_with_profile(
-            SandboxProfile::Strict,
-            false,
-            vec![],
-            ResourceLimits::default(),
-        )
-        .describe();
+        let report = Sandbox::detect_with_profile(SandboxProfile::Strict, false, vec![]).describe();
         if status.lsm_present {
             assert!(report.contains("landlock: lsm present"));
             assert!(report.contains("not used for enforcement"));
@@ -1831,12 +1760,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn verify_matches_the_mechanism() {
-        let sandbox = Sandbox::detect_with_profile(
-            SandboxProfile::Strict,
-            false,
-            vec![],
-            ResourceLimits::default(),
-        );
+        let sandbox = Sandbox::detect_with_profile(SandboxProfile::Strict, false, vec![]);
         let (ok, message) = sandbox.verify();
         assert_eq!(ok, sandbox.is_enforced());
         assert!(!message.is_empty());
@@ -1863,7 +1787,6 @@ mod tests {
     /// asserted without depending on the host's real `$HOME`.
     fn seatbelt_sandbox(home: &Path) -> Sandbox {
         Sandbox {
-            mode: SandboxMode::Full,
             profile: SandboxProfile::Strict,
             mechanism: SandboxMechanism::Seatbelt,
             paths: SandboxPaths {
@@ -1879,7 +1802,6 @@ mod tests {
             passthrough_reason: None,
             degraded: std::sync::Arc::new(std::sync::Mutex::new(None)),
             profile_path: None,
-            resource_limits: ResourceLimits::default(),
         }
     }
 
@@ -1967,7 +1889,6 @@ mod tests {
     #[test]
     fn a_pass_through_profile_says_unavailable_not_disabled() {
         let sandbox = Sandbox {
-            mode: SandboxMode::Full,
             profile: SandboxProfile::Strict,
             mechanism: SandboxMechanism::PassThrough,
             paths: SandboxPaths::from_env("."),
@@ -1977,7 +1898,6 @@ mod tests {
             passthrough_reason: Some("bubblewrap not installed".into()),
             degraded: std::sync::Arc::new(std::sync::Mutex::new(None)),
             profile_path: None,
-            resource_limits: ResourceLimits::default(),
         };
         let notice = sandbox.enforcement_notice().expect("a degradation notice");
         assert!(notice.contains("sandbox unavailable"));
@@ -1987,16 +1907,16 @@ mod tests {
     }
 
     #[test]
-    fn no_sandbox_mode_is_passthrough() {
-        let sandbox = Sandbox::detect(SandboxMode::NoSandbox, true, vec![]);
+    fn the_off_profile_is_passthrough() {
+        let sandbox = Sandbox::detect_with_profile(SandboxProfile::Off, true, vec![]);
         assert_eq!(sandbox.mechanism(), SandboxMechanism::PassThrough);
         assert_eq!(sandbox.profile(), SandboxProfile::Off);
         assert!(sandbox.reason().is_some());
     }
 
     #[test]
-    fn full_mode_detects_something_honest() {
-        let sandbox = Sandbox::detect(SandboxMode::Full, false, vec![]);
+    fn strict_detects_something_honest() {
+        let sandbox = Sandbox::detect_with_profile(SandboxProfile::Strict, false, vec![]);
         assert!(!sandbox.is_enforced() || sandbox.enforcement_notice().is_none());
         let (ok, msg) = sandbox.verify();
         assert_eq!(ok, sandbox.is_enforced());
@@ -2036,12 +1956,7 @@ mod tests {
 
     #[test]
     fn wrap_command_rewrites_the_argv_for_the_caller_workspace() {
-        let sandbox = Sandbox::detect_with_profile(
-            SandboxProfile::Strict,
-            false,
-            vec![],
-            ResourceLimits::default(),
-        );
+        let sandbox = Sandbox::detect_with_profile(SandboxProfile::Strict, false, vec![]);
         if sandbox.mechanism() != SandboxMechanism::Bubblewrap {
             return;
         }
@@ -2062,12 +1977,7 @@ mod tests {
     #[test]
     #[ignore = "spawns a real bubblewrap jail; run with --ignored"]
     fn cargo_home_is_writable_inside_the_jail() {
-        let sandbox = Sandbox::detect_with_profile(
-            SandboxProfile::Build,
-            true,
-            vec![],
-            ResourceLimits::default(),
-        );
+        let sandbox = Sandbox::detect_with_profile(SandboxProfile::Build, true, vec![]);
         if !sandbox.is_enforced() {
             eprintln!("no enforcing mechanism on this host; nothing to test");
             return;
@@ -2103,12 +2013,7 @@ mod tests {
     #[test]
     #[ignore = "spawns a real bubblewrap jail; run with --ignored"]
     fn strict_profile_denies_network_inside_the_jail() {
-        let sandbox = Sandbox::detect_with_profile(
-            SandboxProfile::Strict,
-            false,
-            vec![],
-            ResourceLimits::default(),
-        );
+        let sandbox = Sandbox::detect_with_profile(SandboxProfile::Strict, false, vec![]);
         if !sandbox.is_enforced() {
             eprintln!("no enforcing mechanism on this host; nothing to test");
             return;

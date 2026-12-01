@@ -473,10 +473,6 @@ fn run_step(workspace_root: &Path, step: &PlanStep, sandbox: &Sandbox) -> StepRe
     sandbox.wrap_command(&mut cmd, workspace_root);
     cmd.current_dir(workspace_root);
     let sandbox_note = sandbox.enforcement_notice();
-    #[cfg(not(target_os = "windows"))]
-    if let Ok(vars) = std::env::var("CARGO_INCREMENTAL") {
-        cmd.env("CARGO_INCREMENTAL", vars);
-    }
 
     let mut timed_out = false;
     let output = match wait_with_timeout(&mut cmd, step.timeout, None) {

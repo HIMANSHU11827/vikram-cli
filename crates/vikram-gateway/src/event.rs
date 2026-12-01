@@ -234,10 +234,6 @@ pub struct SessionSource {
     pub auto_thread_initial_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prospective_thread_id: Option<String>,
-    /// Wire-invisible trust signal: came over the authenticated relay WebSocket.
-    /// Never serialized so a peer cannot forge it.
-    #[serde(skip)]
-    pub delivered_via_upstream_relay: bool,
     /// Wire-invisible: key of a conversation its chat has moved past.
     #[serde(skip)]
     pub detached_route: Option<String>,
@@ -276,7 +272,6 @@ impl SessionSource {
             auto_thread_created: false,
             auto_thread_initial_name: None,
             prospective_thread_id: None,
-            delivered_via_upstream_relay: false,
             detached_route: None,
         }
     }

@@ -75,11 +75,30 @@ fn open_existing(db: &Path) -> Result<Store, String> {
     Store::open(db).map_err(|e| e.to_string())
 }
 
+const STATUSES: &[&str] = &[
+    KANBAN_TODO,
+    KANBAN_READY,
+    KANBAN_RUNNING,
+    KANBAN_REVIEW,
+    KANBAN_DONE,
+    KANBAN_FAILED,
+];
+
 fn list(
     store: &Store,
     status: Option<&str>,
     assignee: Option<&str>,
 ) -> Result<Vec<String>, String> {
+    // An unknown status filters to zero rows, which reads as an empty board — a typo must be
+    // named, not reported as "no kanban cards".
+    if let Some(status) = status
+        && !STATUSES.contains(&status)
+    {
+        return Err(format!(
+            "unknown status `{status}`; choose from {}",
+            STATUSES.join(", ")
+        ));
+    }
     let rows = store
         .list_kanban_cards(status, assignee)
         .map_err(|e| e.to_string())?;
@@ -241,14 +260,7 @@ fn dispatch_status(store: &Store, now: u64) -> Result<Vec<String>, String> {
         }
     }
     let mut out = vec![format!("{} card(s) on the board", rows.len())];
-    for status in [
-        KANBAN_TODO,
-        KANBAN_READY,
-        KANBAN_RUNNING,
-        KANBAN_REVIEW,
-        KANBAN_DONE,
-        KANBAN_FAILED,
-    ] {
+    for status in STATUSES {
         out.push(format!(
             "  {status}: {}",
             counts.get(status).copied().unwrap_or(0)
@@ -348,6 +360,19 @@ mod tests {
         )]);
         let lines = list(&store, Some("running"), None).unwrap();
         assert_eq!(lines, vec!["no kanban cards".to_string()]);
+    }
+
+    #[test]
+    fn a_misspelled_status_is_named_not_reported_as_an_empty_board() {
+        let (_dir, store) = store_with(vec![card_row(
+            "kanban-a",
+            "audit the board",
+            KANBAN_DONE,
+            0,
+        )]);
+        let err = list(&store, Some("don"), None).expect_err("`don` is not a status");
+        assert!(err.contains("unknown status `don`"), "{err}");
+        assert!(err.contains("done"), "{err}");
     }
 
     #[test]

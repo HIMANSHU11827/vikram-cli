@@ -44,7 +44,7 @@ use tungstenite::http::Uri;
 use tungstenite::protocol::WebSocket;
 use vikram_companion::{CompanionState, Mood};
 use vikram_link::wire::{EventKind, WireEvent};
-use vikram_runtime::types::TurnState;
+use vikram_runtime::types::TurnOutcome;
 
 /// Where `vikram link serve` puts its event stream with no flags.
 pub const DEFAULT_URL: &str = "ws://127.0.0.1:7717/events";
@@ -102,15 +102,31 @@ pub fn now_ms() -> u64 {
 
 /// The URL to open, with `VIKRAM_LINK_TOKEN` as the query token when the environment has one and
 /// the URL does not already name a token. Secrets are `vlink_` plus hex, so nothing needs escaping.
+///
+/// "Already names a token" means a `token` parameter in the query — `?mytoken=` or a `token=` in
+/// the path or fragment is not one — and a `#fragment` stays last: a query appended after it
+/// would be part of the fragment, not the request.
 pub fn with_token(url: &str, token: Option<&str>) -> String {
     let Some(token) = token.map(str::trim).filter(|token| !token.is_empty()) else {
         return url.to_owned();
     };
-    if url.contains("token=") {
+    let (base, fragment) = match url.split_once('#') {
+        Some((base, fragment)) => (base, Some(fragment)),
+        None => (url, None),
+    };
+    let has_token = base.split_once('?').is_some_and(|(_, query)| {
+        query
+            .split('&')
+            .any(|pair| pair.split('=').next() == Some("token"))
+    });
+    if has_token {
         return url.to_owned();
     }
-    let separator = if url.contains('?') { '&' } else { '?' };
-    format!("{url}{separator}token={token}")
+    let separator = if base.contains('?') { '&' } else { '?' };
+    match fragment {
+        Some(fragment) => format!("{base}{separator}token={token}#{fragment}"),
+        None => format!("{base}{separator}token={token}"),
+    }
 }
 
 /// One line of the stream, as this client understands it.
@@ -218,8 +234,12 @@ pub fn absorb(prev: &BridgeState, event: &WireEvent) -> BridgeState {
 
         EventKind::ToolFinished { ok: false, .. } => BridgeState::upset(event.ts_ms),
 
-        EventKind::TurnFinished { state, .. } => match state {
-            TurnState::Failed | TurnState::Cancelled => BridgeState::upset(event.ts_ms),
+        // Read the verdict, not the activity: a finished, a refused and a cut-off answer all leave
+        // the session `Idle` now, so `state` can no longer tell them apart.
+        EventKind::TurnFinished { outcome, .. } => match outcome {
+            TurnOutcome::Failed | TurnOutcome::Indeterminate | TurnOutcome::Cancelled => {
+                BridgeState::upset(event.ts_ms)
+            }
             _ => BridgeState::idle(),
         },
 
@@ -583,8 +603,8 @@ fn read_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vikram_runtime::types::TurnOutcome;
     use vikram_contracts::{ApprovalId, SessionId, ToolCallId, TurnId};
+    use vikram_runtime::types::TurnState;
     use vikram_runtime::types::{Metrics, RuntimeEvent, RuntimeStatus};
 
     fn session() -> SessionId {
@@ -741,19 +761,19 @@ mod tests {
 
     #[test]
     fn a_failed_or_cancelled_turn_is_upset() {
-        for turn_state in [TurnState::Failed, TurnState::Cancelled] {
+        for outcome in [
+            TurnOutcome::Failed,
+            TurnOutcome::Indeterminate,
+            TurnOutcome::Cancelled,
+        ] {
             let finished = wire(RuntimeEvent::TurnFinished {
                 session: session(),
                 turn: turn(),
-                state: turn_state,
-                outcome: if matches!(turn_state, TurnState::Failed) {
-                    TurnOutcome::Failed
-                } else {
-                    TurnOutcome::Cancelled
-                },
+                state: TurnState::Idle,
+                outcome,
             });
             let state = state_for(&finished, &BridgeState::working());
-            assert_eq!(state.mood, Mood::Upset, "{turn_state:?}");
+            assert_eq!(state.mood, Mood::Upset, "{outcome:?}");
             assert!(!state.thinking);
         }
     }
@@ -1005,6 +1025,21 @@ mod tests {
         assert_eq!(
             with_token("ws://host:1/events?since=7", Some("vlink_env")),
             "ws://host:1/events?since=7&token=vlink_env"
+        );
+        assert_eq!(
+            with_token("ws://host:1/events?mytoken=vlink_x", Some("vlink_env")),
+            "ws://host:1/events?mytoken=vlink_x&token=vlink_env",
+            "a longer parameter name is not the token"
+        );
+        assert_eq!(
+            with_token("ws://host:1/events#frag?token=vlink_x", Some("vlink_env")),
+            "ws://host:1/events?token=vlink_env#frag?token=vlink_x",
+            "the query goes before the fragment, and a token inside it does not count"
+        );
+        assert_eq!(
+            with_token("ws://host:1/token=path", Some("vlink_env")),
+            "ws://host:1/token=path?token=vlink_env",
+            "a token= in the path is not the query token"
         );
     }
 

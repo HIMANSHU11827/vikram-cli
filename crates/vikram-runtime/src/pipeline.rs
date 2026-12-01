@@ -41,7 +41,7 @@ use crate::provider::CompletionRequest;
 use crate::runtime::RuntimeInner;
 use crate::session::SessionRuntime;
 use crate::turn::AgentRun;
-use crate::types::{BotProfile, TurnState};
+use crate::types::{BotProfile, TurnOutcome};
 
 /// The boxed future a [`StageHandler`] returns. Boxed because the trait must be object-safe.
 pub type StageFuture<'a> =
@@ -160,17 +160,32 @@ pub struct ContextBuildPayload {
     pub profile: Option<BotProfile>,
     /// What the `memory_recall` stage produced for this step.
     pub memory_text: Option<String>,
-    /// The assembled system prefix, in injection order. Written by the stage.
+    /// The assembled system prefix, in injection order — the stable half only. Written by the
+    /// stage. Volatile per-turn context goes to `suffix` instead, so providers with automatic
+    /// prefix caching (OpenAI-compatible endpoints) keep the transcript inside the cached prefix.
     pub prefix: Vec<Message>,
     /// The context-meter label for each prefix message, parallel to `prefix`. Written by the stage.
     pub labels: Vec<&'static str>,
+    /// Per-turn context that changes between provider rounds — retrieved memory, the dialectic
+    /// supplement, code-index context, hook injections, the clock. Assembled after the transcript
+    /// on the wire; see [`Self::prefix`].
+    pub suffix: Vec<Message>,
+    /// The context-meter label for each suffix message, parallel to `suffix`.
+    pub suffix_labels: Vec<&'static str>,
 }
 
 /// What the `provider_request` stage is given and what it leaves behind.
 pub struct ProviderRequestPayload {
-    /// The assembled request — prefix plus the transcript fitted to the budget — which the stage
-    /// may extend before building the request.
+    /// The assembled request — stable prefix, then the transcript fitted to the budget, then the
+    /// volatile suffix — which the stage may extend before building the request.
     pub messages: Vec<Message>,
+    /// How many leading messages of `messages` are the stable host-built prefix. Carried through
+    /// so the request can mark the cache boundary.
+    pub prefix_len: usize,
+    /// Index into `messages` where the volatile region begins — the suffix assembled after the
+    /// transcript. Hook prepends must land here, never at index 0: ahead of the prefix they would
+    /// poison every provider's cache on each turn.
+    pub volatile_start: usize,
     /// The [`CompletionRequest`] the stage built. `None` after `Done` is a stage bug; the turn
     /// fails on it rather than sending nothing.
     pub request: Option<CompletionRequest>,
@@ -227,7 +242,7 @@ pub struct ResponseCommitPayload {
 /// What the `turn_end` stage is given.
 pub struct TurnEndPayload {
     /// How the turn ended. Already decided — the stage observes, it does not choose.
-    pub outcome: TurnState,
+    pub outcome: TurnOutcome,
     /// Provider rounds the turn spent.
     pub steps: u64,
     /// Output tokens the turn produced, as counted so far.
@@ -629,6 +644,8 @@ fn stage_payload_details(payload: &StagePayload) -> Value {
             "memory_text": payload.memory_text,
             "prefix": payload.prefix,
             "labels": payload.labels,
+            "suffix": payload.suffix,
+            "suffix_labels": payload.suffix_labels,
         }),
         StagePayload::ProviderRequest(payload) => json!({
             "messages": payload.messages,
@@ -715,13 +732,16 @@ fn apply_stage_effect(
             }
         }
         StagePayload::ContextBuild(payload) => {
+            // Prepends land at the front of the volatile suffix: ahead of the context that
+            // changes every round, but after the transcript — inside the stable prefix they
+            // would poison every provider's cache on each turn.
             for (index, text) in effect.prepend.iter().enumerate() {
-                payload.prefix.insert(index, Message::system(text.clone()));
-                payload.labels.insert(index, "plugin");
+                payload.suffix.insert(index, Message::system(text.clone()));
+                payload.suffix_labels.insert(index, "plugin");
             }
             for text in effect.append.iter().chain(effect.text.iter()) {
-                payload.prefix.push(Message::system(text.clone()));
-                payload.labels.push("plugin");
+                payload.suffix.push(Message::system(text.clone()));
+                payload.suffix_labels.push("plugin");
             }
         }
         StagePayload::ProviderRequest(payload) => {
@@ -736,9 +756,10 @@ fn apply_stage_effect(
                 request.max_output_tokens = Some(max);
             }
             for (index, text) in effect.prepend.iter().enumerate() {
-                request
-                    .messages
-                    .insert(index, Message::system(text.clone()));
+                request.messages.insert(
+                    payload.volatile_start + index,
+                    Message::system(text.clone()),
+                );
             }
             for text in effect.append.iter().chain(effect.text.iter()) {
                 request.messages.push(Message::system(text.clone()));
@@ -999,6 +1020,7 @@ impl StageRegistry {
     }
 
     /// Whether a native handler is registered for `point` (the builtin default does not count).
+    #[cfg(test)]
     pub fn is_registered(&self, point: StagePoint) -> bool {
         self.registrations
             .read()
@@ -1708,7 +1730,7 @@ mod tests {
 
     /// Records the outcome figures the `turn_end` stage is shown.
     struct TurnEndSpy {
-        seen: Arc<Mutex<Vec<(crate::types::TurnState, u64, u64)>>>,
+        seen: Arc<Mutex<Vec<(crate::types::TurnOutcome, u64, u64)>>>,
     }
 
     impl StageHandler for TurnEndSpy {
@@ -1735,7 +1757,7 @@ mod tests {
         handle: &crate::runtime::RuntimeHandle,
         session: &vikram_contracts::SessionId,
         text: &str,
-    ) -> crate::types::TurnState {
+    ) -> crate::types::TurnOutcome {
         let mut events = handle.events();
         handle
             .submit(session, text.into())
@@ -1751,8 +1773,8 @@ mod tests {
             else {
                 continue;
             };
-            if let RuntimeEvent::TurnFinished { state, .. } = event {
-                return state;
+            if let RuntimeEvent::TurnFinished { outcome, .. } = event {
+                return outcome;
             }
         }
     }
@@ -2088,6 +2110,8 @@ mod tests {
                 memory_text: None,
                 prefix: Vec::new(),
                 labels: Vec::new(),
+                suffix: Vec::new(),
+                suffix_labels: Vec::new(),
             }),
         );
         registry

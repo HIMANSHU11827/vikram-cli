@@ -307,7 +307,8 @@ pub async fn run_interactive(
                 eprintln!(
                     "/new            start a fresh session\n\
                      /session <id>   continue an existing session\n\
-                     /mode <name>    change the approval posture\n\
+                     /permissions <name>  change the approval posture\n\
+                     /feedback <text>  annotate the last turn's recorded experience\n\
                      /exit           leave (same as Ctrl+D)"
                 );
             }
@@ -329,9 +330,13 @@ pub async fn run_interactive(
                     handle
                         .set_mode(&session, mode)
                         .map_err(|err| err.to_string())?;
-                    eprintln!("[vikram] mode is now {}", mode.as_str());
+                    eprintln!("[vikram] permission method is now {}", mode.label());
                 }
-                None => eprintln!("[vikram] unknown mode `{name}`"),
+                None => eprintln!("[vikram] unknown permission method `{name}`"),
+            },
+            Some(Slash::Feedback(text)) => match handle.record_feedback(&session, &text) {
+                Ok(note) => eprintln!("[vikram] {note}"),
+                Err(err) => eprintln!("[vikram] {err}"),
             },
             Some(Slash::Unknown(name)) => eprintln!("[vikram] unknown command `/{name}`"),
             None => {
@@ -389,7 +394,21 @@ pub trait TurnSurface {
     fn tool_finished(&mut self, call: &str, name: &str, ok: bool, summary: &str, duration_ms: u64);
     fn notice(&mut self, level: NoticeLevel, text: &str);
     fn plan(&mut self, done: usize, total: usize, step: &str);
+    /// Whether this surface can put an approval question in front of a person.
+    /// A surface that can keeps the prompting posture instead of taking the
+    /// headless downgrade; everyone else answers through [`Self::approval_answer`]'s
+    /// default, which is always no.
+    fn can_answer_approvals(&self) -> bool {
+        false
+    }
     fn approval_refused(&mut self, prompt: &ApprovalPrompt);
+    /// Ask the surface whether this approval may run, returning
+    /// `(allow, persist)` for [`RuntimeHandle::answer_approval`]. The default
+    /// refuses: a surface with no one to ask must never silently allow.
+    fn approval_answer(&mut self, prompt: &ApprovalPrompt) -> (bool, bool) {
+        self.approval_refused(prompt);
+        (false, false)
+    }
     fn error(&mut self, text: &str);
     /// The turn is over; `printed` says whether any text was written.
     fn finished(&mut self, printed: bool);
@@ -560,13 +579,20 @@ async fn stream_turn_with(
     let mut saw_error = false;
     let mut printed = false;
     let mut terminal = None;
-    // A pipe has no human at it. `ask` in a headless run would block forever, and answering it by
-    // approving everything would be the runtime granting permission to itself, so a headless run
-    // takes the refusing posture unless the operator chose another one with `--mode`. Commands
-    // whose effect stays inside the workspace still run; only prompts, denylisted commands and
-    // network writes are refused. The interactive prompt has the same constraint: its answers are
-    // not wired to approvals.
-    if handle.mode() == PermissionMode::Ask {
+    // A pipe has no human at it. Every method that can still put a question in front of a person —
+    // `ask`, `accept edit` (the default) and `auto` — would block a headless run forever on the first
+    // hazard, so a headless run takes the refusing method unless the operator chose one that
+    // cannot ask (`bypass`, `allow list`, `plan`, `unattended`) — or the surface can answer the
+    // question itself, as an ACP host does through `session/request_permission`. Commands whose
+    // effect stays inside the workspace still run; only prompts, denylisted commands and network
+    // writes are refused. The interactive prompt has the same constraint: its answers are not
+    // wired to approvals.
+    if !surface.can_answer_approvals()
+        && matches!(
+            handle.mode(),
+            PermissionMode::Ask | PermissionMode::AcceptEdits | PermissionMode::Auto
+        )
+    {
         handle
             .set_mode(session, PermissionMode::Unattended)
             .map_err(|err| err.to_string())?;
@@ -610,12 +636,12 @@ async fn stream_turn_with(
                 surface.tool_finished(call.as_str(), &name, ok, &summary, duration_ms);
             }
             Ok(RuntimeEvent::ApprovalRequested(prompt)) if prompt.session == *session => {
-                // Only reachable when the operator chose a prompting posture for a headless run.
-                // Nothing is reading this, so the honest answer is no, never a silent yes. What the
-                // call would have done is printed under the refusal: a log read afterwards should
-                // say more than the name of a tool that was never allowed to run.
-                surface.approval_refused(&prompt);
-                let _ = handle.answer_approval(&prompt.approval, false, false);
+                // The surface decides: headless surfaces refuse through the
+                // default `approval_answer`, while a host that can ask (ACP)
+                // answers for real. A late or absent answer is still a no,
+                // never a silent yes.
+                let (allow, persist) = surface.approval_answer(&prompt);
+                let _ = handle.answer_approval(&prompt.approval, allow, persist);
             }
             Ok(RuntimeEvent::Error { text }) => {
                 surface.error(&text);
@@ -852,6 +878,7 @@ enum Slash {
     New,
     Switch(String),
     Mode(String),
+    Feedback(String),
     Unknown(String),
 }
 
@@ -865,7 +892,14 @@ fn parse_slash(line: &str) -> Option<Slash> {
         "help" | "?" => Slash::Help,
         "new" => Slash::New,
         "session" if !argument.is_empty() => Slash::Switch(argument),
-        "mode" if !argument.is_empty() => Slash::Mode(argument),
+        "permission" | "permissions" | "mode" if !argument.is_empty() => Slash::Mode(argument),
+        // The whole remainder is the feedback text, not one word: `/feedback too verbose here`.
+        "feedback" => {
+            let text = rest[rest.find(char::is_whitespace).unwrap_or(rest.len())..]
+                .trim()
+                .to_owned();
+            Slash::Feedback(text)
+        }
         _ => Slash::Unknown(name),
     })
 }
@@ -1038,9 +1072,28 @@ mod tests {
             parse_slash("/session ses-1"),
             Some(Slash::Switch("ses-1".into()))
         );
+        assert_eq!(
+            parse_slash("/permissions plan"),
+            Some(Slash::Mode("plan".into()))
+        );
+        assert_eq!(
+            parse_slash("/permission plan"),
+            Some(Slash::Mode("plan".into()))
+        );
+        // `/mode` is the spelling the help used to advertise and `--mode` still uses; it has to
+        // reach the same posture switch rather than answer "unknown command".
         assert_eq!(parse_slash("/mode plan"), Some(Slash::Mode("plan".into())));
         assert_eq!(parse_slash("/mode"), Some(Slash::Unknown("mode".into())));
         assert_eq!(parse_slash("/wat"), Some(Slash::Unknown("wat".into())));
+        // `/feedback` keeps the whole remainder — the text is the point, not one word.
+        assert_eq!(
+            parse_slash("/feedback too terse, missed the edge case"),
+            Some(Slash::Feedback("too terse, missed the edge case".into()))
+        );
+        assert_eq!(
+            parse_slash("/feedback"),
+            Some(Slash::Feedback(String::new()))
+        );
         assert_eq!(parse_slash("explain this repo"), None);
         assert_eq!(parse_slash(""), None);
         assert_eq!(parse_slash("/"), Some(Slash::Unknown(String::new())));

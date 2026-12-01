@@ -194,6 +194,44 @@ Notes:
   `vikram-sandbox`): the policy engine still gates every tool, but there is no jail.
 - The daemon has a `ScheduledTask` service backend; `vikram cron` works without it.
 
+### PowerShell and cmd
+
+The same binary runs from either shell; only the syntax for setting variables differs.
+
+```powershell
+# PowerShell — session-scoped env vars (not persisted)
+$env:OPENAI_API_KEY = "sk-..."
+$env:VIKRAM_HOME = "$env:USERPROFILE\.vikram"   # optional; this is already the default
+.\target\release\vikram doctor
+.\target\release\vikram
+```
+
+```bat
+:: cmd.exe
+set OPENAI_API_KEY=sk-...
+set VIKRAM_HOME=%USERPROFILE%\.vikram
+vikram doctor
+vikram
+```
+
+What the code does on Windows (`crates/vikram-runtime/src/config.rs`, `tools/shell.rs`,
+`pty.rs`, `crates/vikram-skills/src/paths.rs`):
+
+- **State home** is `%VIKRAM_HOME%`, else `%USERPROFILE%\.vikram` — `%HOME%` is usually unset on
+  Windows, so `USERPROFILE` is the real fallback. Skills resolve the same way.
+- **`shell.run`** executes through `%COMSPEC% /C <command>` (falls back to `cmd` when
+  `COMSPEC` is unset). **Interactive PTY sessions** use `%COMSPEC%`, falling back to
+  `powershell.exe`. Write commands in cmd or PowerShell syntax — POSIX forms like `ls -la`,
+  `$VAR` and `export FOO=bar` will not work; use Git Bash or WSL for those.
+- **Executable lookup** (`which()`) honours `%PATHEXT%` (`.EXE;.CMD;.BAT;.COM` by default), so
+  `tesseract` resolves to `tesseract.exe`.
+- **No OS sandbox**: the Job Objects backend is a stub and degrades to pass-through — commands
+  run with your user privileges. The deny-first policy engine still gates every tool call; the
+  missing piece is kernel isolation, not authorization.
+- `install.sh` refuses Windows; build with `cargo` as above. The companion overlay is
+  Linux-only, and `computer.*` desktop automation is unsupported — `vikram doctor` reports both
+  rather than failing.
+
 ## Android (Termux)
 
 See `docs/termux.md`; the short version:

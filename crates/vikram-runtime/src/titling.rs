@@ -83,7 +83,8 @@ const STOP_WORDS: &[&str] = &[
     "without", "from", "into", "is", "are", "was", "were", "be", "been", "being", "it", "its",
     "this", "that", "these", "those", "i", "you", "we", "they", "he", "she", "my", "your", "our",
     "please", "pls", "can", "could", "would", "should", "will", "shall", "do", "does", "did",
-    "make", "want", "need", "some", "any", "about", "how", "what", "why", "when", "where",
+    "make", "want", "need", "some", "any", "about", "how", "what", "why", "when", "where", "here",
+    "there",
 ];
 
 /// The instruction the title comes back from. Deliberately short and strict: a small model follows
@@ -184,7 +185,6 @@ pub fn sanitize(raw: &str) -> Option<String> {
     ] {
         let lower = text.to_lowercase();
         if lower.starts_with(prefix) {
-            text[0..prefix.len()].make_ascii_lowercase();
             text = text[prefix.len()..]
                 .trim_start_matches([':', '-', ' '])
                 .to_owned();
@@ -217,6 +217,12 @@ pub fn sanitize(raw: &str) -> Option<String> {
         || FORBIDDEN.contains(&bare)
         || NON_MEANINGFUL.contains(&bare)
         || is_placeholder(&text)
+        // "hello there" is not on any list verbatim, but every word in it is filler —
+        // a title with no content word names nothing.
+        || flat.split_whitespace().all(|w| {
+            let w = w.trim_matches(|c: char| !c.is_alphanumeric());
+            STOP_WORDS.contains(&w) || NON_MEANINGFUL.contains(&w)
+        })
     {
         return None;
     }
@@ -368,6 +374,8 @@ mod tests {
             "Session 3",
             "New Session",
             "ok",
+            "hello there",
+            "hi and hello",
         ] {
             assert_eq!(sanitize(bad), None, "must refuse {bad:?}");
         }

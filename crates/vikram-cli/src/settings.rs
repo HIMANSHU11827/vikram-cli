@@ -18,9 +18,66 @@ use std::process::Command;
 
 use vikram_contracts::PermissionMode;
 use vikram_runtime::RuntimeHandle;
-use vikram_runtime::config::{CompanionMode, Config, FallbackEndpoint, ModeAvailability};
+use vikram_runtime::config::{
+    CompanionMode, Config, FallbackEndpoint, ModeAvailability, ThinkingEffort,
+};
 use vikram_runtime::provider::is_provider_kind;
 use vikram_voice::VoiceConfig;
+
+/// Every key [`apply_setting`] accepts, spelled out once so `presets --set` offers the same
+/// set and a test can prove the two tables never drift. The match below is the behaviour;
+/// this list is the contract `config set`, the settings panel's docs and the preset allowlist
+/// all quote.
+pub(crate) const SETTING_KEYS: &[&str] = &[
+    "model",
+    "base_url",
+    "api_key_env",
+    "provider",
+    "fallback_model",
+    "memory_provider",
+    "stream_silence_secs",
+    "learning_review_every",
+    "memory_nudge_interval",
+    "verification_nudge_limit",
+    "fallback_endpoints",
+    "context_window",
+    "workspace_root",
+    "max_steps",
+    "max_output_tokens",
+    "ascii_fallback",
+    "mode",
+    "thinking",
+    "thinking_budget_tokens",
+    "thinking_effort",
+    "title_model",
+    "security.ask_for_every_command",
+    "security.allow_push",
+    "context.auto_compact",
+    "context.trigger_percent",
+    "context.keep_recent",
+    "context.auto_compact_limit",
+    "context.safety_margin_percent",
+    "context.tool_output_ceiling",
+    "context.memory_retrieval",
+    "context.memory_budget_tokens",
+    "context.delegation_budget_tokens",
+    "context.hive_budget_tokens",
+    "context.max_live_workers",
+    "context.worker_budget_tokens",
+    "context.project_budget_tokens",
+    "search.backend",
+    "search.api_key_env",
+    "search.brave_endpoint",
+    "search.bing_endpoint",
+    "companion",
+];
+
+/// Whether `value` clears an optional field: an empty value or `null` writes `None`, the same
+/// sentinel `presets --set`'s `parse_opt` honours, so `config set` can clear what it can set.
+fn cleared(value: &str) -> bool {
+    let value = value.trim();
+    value.is_empty() || value == "null"
+}
 
 /// Apply one `key = value` to a configuration in memory.
 ///
@@ -78,26 +135,48 @@ pub fn apply_setting(config: &mut Config, key: &str, value: &str) -> Result<(), 
             .parse::<u64>()
             .map(|v| config.memory_nudge_interval = v)
             .map_err(|_| "expected an integer".to_owned()),
+        "verification_nudge_limit" => value
+            .parse::<u32>()
+            .map(|v| config.verification_nudge_limit = v)
+            .map_err(|_| "expected an integer".to_owned()),
         "fallback_endpoints" => {
             config.fallback_endpoints = parse_fallback_endpoints(value)?;
             Ok(())
         }
-        "context_window" => value
-            .parse::<u64>()
-            .map(|v| config.context_window = Some(v))
-            .map_err(|_| "expected an integer".to_owned()),
+        "context_window" => {
+            if cleared(value) {
+                config.context_window = None;
+                Ok(())
+            } else {
+                value
+                    .parse::<u64>()
+                    .map(|v| config.context_window = Some(v))
+                    .map_err(|_| "expected an integer".to_owned())
+            }
+        }
         "workspace_root" => {
-            config.workspace_root = Some(PathBuf::from(value));
+            config.workspace_root = if cleared(value) {
+                None
+            } else {
+                Some(PathBuf::from(value))
+            };
             Ok(())
         }
         "max_steps" => value
             .parse::<u32>()
             .map(|v| config.max_steps = v)
             .map_err(|_| "expected an integer".to_owned()),
-        "max_output_tokens" => value
-            .parse::<u32>()
-            .map(|v| config.max_output_tokens = Some(v))
-            .map_err(|_| "expected an integer".to_owned()),
+        "max_output_tokens" => {
+            if cleared(value) {
+                config.max_output_tokens = None;
+                Ok(())
+            } else {
+                value
+                    .parse::<u32>()
+                    .map(|v| config.max_output_tokens = Some(v))
+                    .map_err(|_| "expected an integer".to_owned())
+            }
+        }
         "ascii_fallback" => value
             .parse::<bool>()
             .map(|v| config.ascii_fallback = v)
@@ -129,6 +208,32 @@ pub fn apply_setting(config: &mut Config, key: &str, value: &str) -> Result<(), 
             .parse::<bool>()
             .map(|v| config.thinking = v)
             .map_err(|_| "expected true or false".to_owned()),
+        "thinking_budget_tokens" => {
+            if cleared(value) {
+                config.thinking_budget_tokens = None;
+                Ok(())
+            } else {
+                value
+                    .parse::<u32>()
+                    .map(|v| config.thinking_budget_tokens = Some(v))
+                    .map_err(|_| "expected an integer".to_owned())
+            }
+        }
+        "thinking_effort" => {
+            if cleared(value) {
+                config.thinking_effort = None;
+                Ok(())
+            } else {
+                ThinkingEffort::parse(value)
+                    .map(|v| config.thinking_effort = Some(v))
+                    .ok_or_else(|| {
+                        format!(
+                            "unknown thinking effort `{value}` ({})",
+                            ThinkingEffort::NAMES
+                        )
+                    })
+            }
+        }
         "title_model" => {
             config.title_model = value.to_owned();
             Ok(())
@@ -145,10 +250,17 @@ pub fn apply_setting(config: &mut Config, key: &str, value: &str) -> Result<(), 
             .parse::<u32>()
             .map(|v| config.context.keep_recent = v)
             .map_err(|_| "expected an integer".to_owned()),
-        "context.auto_compact_limit" => value
-            .parse::<u64>()
-            .map(|v| config.context.auto_compact_limit = Some(v))
-            .map_err(|_| "expected an integer".to_owned()),
+        "context.auto_compact_limit" => {
+            if cleared(value) {
+                config.context.auto_compact_limit = None;
+                Ok(())
+            } else {
+                value
+                    .parse::<u64>()
+                    .map(|v| config.context.auto_compact_limit = Some(v))
+                    .map_err(|_| "expected an integer".to_owned())
+            }
+        }
         "context.safety_margin_percent" => value
             .parse::<u8>()
             .map(|v| config.context.safety_margin_percent = v)
@@ -202,6 +314,14 @@ pub fn apply_setting(config: &mut Config, key: &str, value: &str) -> Result<(), 
             config.search.bing_endpoint = value.to_owned();
             Ok(())
         }
+        "security.ask_for_every_command" => value
+            .parse::<bool>()
+            .map(|v| config.security.ask_for_every_command = v)
+            .map_err(|_| "expected true or false".to_owned()),
+        "security.allow_push" => value
+            .parse::<bool>()
+            .map(|v| config.security.allow_push = v)
+            .map_err(|_| "expected true or false".to_owned()),
         "companion" => match CompanionMode::parse(value) {
             Some(mode) => {
                 config.companion = mode;
@@ -704,40 +824,12 @@ pub fn deactivate() -> bool {
     owned || recorded
 }
 
-/// Where the overlay records the sphere it is drawing: one file for the whole machine.
-///
-/// The overlay owns writing it — it is the process that knows it has a surface — and this side only
-/// reads it, so any interface can stop a sphere it did not start.
-fn recorded_pid_path() -> PathBuf {
-    vikram_runtime::config::vikram_home()
-        .join("companion")
-        .join("pid")
-}
-
-/// Whether `pid` is a companion overlay rather than a stranger wearing a recycled pid.
-#[cfg(target_os = "linux")]
-fn is_overlay(pid: u32) -> bool {
-    match std::fs::read(format!("/proc/{pid}/cmdline")) {
-        // NUL-separated argv; the binary's own name is enough to recognise it.
-        Ok(cmdline) => String::from_utf8_lossy(&cmdline).contains("vikram-companion-overlay"),
-        Err(_) => false,
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn is_overlay(_pid: u32) -> bool {
-    // Nowhere to check a process's identity, so a recorded pid is never trusted enough to signal.
-    false
-}
-
-/// The pid of a sphere this process did not start, when one is alive.
+/// The pid of a sphere this process did not start, when one is alive. The overlay records its
+/// own pid at `$VIKRAM_HOME/companion/pid` ([`vikram_companion_overlay::instance`]); this side
+/// only reads it, so any interface can stop a sphere it did not start.
 pub fn recorded() -> Option<u32> {
-    let pid: u32 = std::fs::read_to_string(recorded_pid_path())
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
-    (pid != 0 && pid != std::process::id() && is_overlay(pid)).then_some(pid)
+    let pid = vikram_companion_overlay::instance::read()?;
+    (pid != std::process::id() && vikram_companion_overlay::instance::live(pid)).then_some(pid)
 }
 
 /// Whether any sphere is on screen, whoever started it.
@@ -751,10 +843,11 @@ pub fn on_screen() -> bool {
 /// overlay that ignores the polite signal must not outlive the switch that turned it off. The
 /// record is removed either way, so a stale pid cannot make the next read claim a sphere.
 pub fn stop_recorded() -> Option<u32> {
+    use vikram_companion_overlay::instance;
     let pid = match recorded() {
         Some(pid) => pid,
         None => {
-            let _ = std::fs::remove_file(recorded_pid_path());
+            let _ = instance::clear();
             return None;
         }
     };
@@ -764,17 +857,17 @@ pub fn stop_recorded() -> Option<u32> {
         libc::kill(pid as i32, libc::SIGTERM);
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while std::time::Instant::now() < deadline && is_overlay(pid) {
+    while std::time::Instant::now() < deadline && instance::live(pid) {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    if is_overlay(pid) {
+    if instance::live(pid) {
         #[cfg(unix)]
         // SAFETY: as above; the polite request was ignored, so the surface is being taken down.
         unsafe {
             libc::kill(pid as i32, libc::SIGKILL);
         }
     }
-    let _ = std::fs::remove_file(recorded_pid_path());
+    let _ = instance::clear();
     Some(pid)
 }
 
@@ -1064,6 +1157,51 @@ mod tests {
     }
 
     #[test]
+    fn optional_fields_set_and_clear_like_the_preset_table() {
+        let mut config = base_config();
+        config.context_window = Some(8192);
+        config.workspace_root = Some(PathBuf::from("/tmp"));
+        config.max_output_tokens = Some(4096);
+        config.context.auto_compact_limit = Some(1_000);
+        config.thinking_budget_tokens = Some(2_048);
+        config.thinking_effort = Some(ThinkingEffort::High);
+
+        apply_setting(&mut config, "thinking_effort", "low").expect("a named effort");
+        assert_eq!(config.thinking_effort, Some(ThinkingEffort::Low));
+
+        // Empty and `null` are the same sentinel `presets --set` honours: both write `None`.
+        for key in [
+            "context_window",
+            "workspace_root",
+            "max_output_tokens",
+            "context.auto_compact_limit",
+            "thinking_budget_tokens",
+            "thinking_effort",
+        ] {
+            apply_setting(&mut config, key, "").expect("empty clears the field");
+        }
+        assert_eq!(config.context_window, None);
+        assert_eq!(config.workspace_root, None);
+        assert_eq!(config.max_output_tokens, None);
+        assert_eq!(config.context.auto_compact_limit, None);
+        assert_eq!(config.thinking_budget_tokens, None);
+        assert_eq!(config.thinking_effort, None);
+
+        config.context_window = Some(8192);
+        apply_setting(&mut config, "context_window", "null").expect("null clears too");
+        assert_eq!(config.context_window, None);
+
+        // The preset-side keys `config set` used to refuse now land on the same fields.
+        apply_setting(&mut config, "verification_nudge_limit", "5").expect("a nudge limit");
+        apply_setting(&mut config, "security.ask_for_every_command", "true")
+            .expect("a posture switch");
+        apply_setting(&mut config, "security.allow_push", "true").expect("a posture switch");
+        assert_eq!(config.verification_nudge_limit, 5);
+        assert!(config.security.ask_for_every_command);
+        assert!(config.security.allow_push);
+    }
+
+    #[test]
     fn a_voice_row_writes_the_voice_file_and_reads_back_on() {
         let tmp = tempfile::tempdir().expect("a temporary home");
         let _guard = vikram_runtime::config::lock_security_env();
@@ -1121,7 +1259,7 @@ mod tests {
     fn a_posture_a_layer_refused_is_not_a_step_in_its_own_cycle() {
         let available = vec![PermissionMode::Plan, PermissionMode::Ask];
         assert_eq!(
-            next_mode(PermissionMode::Yolo, &available),
+            next_mode(PermissionMode::Bypass, &available),
             PermissionMode::Plan,
             "the list, not the current value, decides what is reachable"
         );

@@ -12,7 +12,7 @@ use std::time::Duration;
 use std::sync::Arc;
 use vikram_contracts::{Block, BotId, Message, PermissionMode, Role, SessionId};
 use vikram_runtime::config::Config;
-use vikram_runtime::types::{RuntimeEvent, RuntimeStatus, TurnState};
+use vikram_runtime::types::{RuntimeEvent, RuntimeStatus, TurnOutcome};
 use vikram_runtime::{BotControl, Runtime, RuntimeHandle};
 
 use crate::presence::{DISK_REASON, Liveness, Presence};
@@ -107,11 +107,6 @@ impl AgentRequest {
         self.model = Some(model.into());
         self
     }
-
-    pub fn waiting_for_approval(mut self) -> Self {
-        self.unattended = false;
-        self
-    }
 }
 
 /// Run one agent turn in a fresh session and wait for it to settle.
@@ -193,11 +188,13 @@ async fn turn(config: Config, request: AgentRequest, title: String) -> RunOutcom
             }
             Ok(RuntimeEvent::TurnFinished {
                 session: sid,
-                state,
+                outcome,
                 ..
             }) if sid == session => {
-                if !matches!(state, TurnState::Idle | TurnState::Cancelled) {
-                    failure.get_or_insert_with(|| format!("the turn ended {state:?}"));
+                // The verdict, not the activity: a finished, a stopped and a cut-off turn all
+                // leave the session idle, so only the outcome can say which happened.
+                if !matches!(outcome, TurnOutcome::Completed | TurnOutcome::Cancelled) {
+                    failure.get_or_insert_with(|| format!("the turn ended {}", outcome.as_str()));
                 }
                 break;
             }
@@ -273,11 +270,6 @@ impl DelegateRequest {
 
     pub fn model(mut self, model: impl Into<String>) -> Self {
         self.model = Some(model.into());
-        self
-    }
-
-    pub fn waiting_for_approval(mut self) -> Self {
-        self.unattended = false;
         self
     }
 }
@@ -364,11 +356,6 @@ impl HiveRosterRequest {
 
     pub fn model(mut self, model: impl Into<String>) -> Self {
         self.model = Some(model.into());
-        self
-    }
-
-    pub fn waiting_for_approval(mut self) -> Self {
-        self.unattended = false;
         self
     }
 }
@@ -706,8 +693,8 @@ async fn wait_for(
     children: &[(SessionId, BotId)],
     denied: &mut usize,
     stop: Option<&StopProbe>,
-) -> (Vec<(SessionId, TurnState)>, Option<String>, Vec<BotId>) {
-    let mut finished: Vec<(SessionId, TurnState)> = Vec::new();
+) -> (Vec<(SessionId, TurnOutcome)>, Option<String>, Vec<BotId>) {
+    let mut finished: Vec<(SessionId, TurnOutcome)> = Vec::new();
     let mut failure: Option<String> = None;
     let mut stopped: Vec<BotId> = Vec::new();
     while finished.len() < children.len() {
@@ -742,10 +729,10 @@ async fn wait_for(
             }
             Ok(RuntimeEvent::TurnFinished {
                 session: sid,
-                state,
+                outcome,
                 ..
             }) if children.iter().any(|(child, _)| *child == sid) => {
-                finished.push((sid, state));
+                finished.push((sid, outcome));
             }
             Ok(RuntimeEvent::Shutdown) => {
                 failure.get_or_insert_with(|| "the runtime shut down mid-turn".to_string());
@@ -776,7 +763,7 @@ async fn pause_learning(handle: &RuntimeHandle) {
 fn outcome_of(
     handle: &RuntimeHandle,
     sid: SessionId,
-    state: Option<TurnState>,
+    state: Option<TurnOutcome>,
     failure: &Option<String>,
     denied: usize,
 ) -> RunOutcome {
@@ -787,13 +774,16 @@ fn outcome_of(
         .find(|session| session.id == sid)
         .and_then(|session| answer_text(&session.messages));
     let mut outcome = match state {
-        Some(TurnState::Idle) | Some(TurnState::Cancelled) => match answer {
+        // A turn that produced an answer is finished, whether it ended by finishing or by the
+        // operator stopping it. Anything short of whole — truncated, refused, out of budget,
+        // failed, indeterminate — is a failed job, and the spelling says which.
+        Some(TurnOutcome::Completed | TurnOutcome::Cancelled) => match answer {
             Some(text) if !text.trim().is_empty() => {
                 RunOutcome::finished(text, Some(sid.to_string()))
             }
             _ => RunOutcome::failed("the agent finished without saying anything"),
         },
-        Some(other) => RunOutcome::failed(format!("the turn ended {other:?}")),
+        Some(other) => RunOutcome::failed(format!("the turn ended {}", other.as_str())),
         None => RunOutcome::failed(
             failure
                 .clone()

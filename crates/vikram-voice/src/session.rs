@@ -137,12 +137,31 @@ pub trait Synthesizer: Send {
         self.synthesize(text)
     }
 
+    /// The raw-PCM producer for this reply, when the engine can hand samples to the player as it
+    /// makes them instead of a finished WAV. `None` means the WAV path: synthesize, then play.
+    ///
+    /// Additive on purpose: every existing caller still gets WAV bytes from
+    /// [`synthesize`](Self::synthesize), and an engine that cannot stream inherits this default.
+    /// The session pairs the producer with the player's own raw arguments.
+    fn raw_producer(&self) -> Option<RawProducer> {
+        None
+    }
+
     /// Degrade notes accumulated at run time (voice resolution, fallbacks taken). Unlike
     /// [`Recognizer::notes`] these are not taken: which voice is speaking belongs in every
     /// status, not only the first one after a failure.
     fn notes(&mut self) -> Vec<String> {
         Vec::new()
     }
+}
+
+/// A helper process that emits raw s16le mono PCM on stdout as it synthesizes, plus the rate the
+/// player has to be told because a raw stream carries no header. Built by the synthesizer, which
+/// knows the voice; the session supplies the player half.
+pub struct RawProducer {
+    pub program: String,
+    pub args: Vec<String>,
+    pub sample_rate: u16,
 }
 
 /// Play WAV bytes.
@@ -591,6 +610,76 @@ fn degrade_note(piper_installed: bool) -> String {
     }
 }
 
+/// piper wants the reciprocal of a word rate: 175 wpm is `--length_scale 1.0`, 350 is 0.5.
+fn length_scale_for(rate: u32) -> String {
+    format!("{:.2}", 175.0 / rate.max(1) as f32)
+}
+
+/// The rate a piper voice emits when its sidecar says nothing. Piper needs the `.onnx.json`
+/// beside a voice to run at all, so this is a last resort rather than a normal path.
+const DEFAULT_PIPER_RATE: u16 = 22_050;
+
+/// Piper writes `<voice>.onnx.json` next to `<voice>.onnx`; appending rather than replacing the
+/// extension keeps the model name intact.
+fn sidecar_path(model: &Path) -> PathBuf {
+    let mut name = model.as_os_str().to_owned();
+    name.push(".json");
+    PathBuf::from(name)
+}
+
+/// The `audio.sample_rate` a piper voice's sidecar declares. `None` for an absent, malformed or
+/// rate-less sidecar, so the caller decides what to assume instead of being handed a guess.
+fn sample_rate_from_sidecar(json: &str) -> Option<u16> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let rate = value.get("audio")?.get("sample_rate")?.as_u64()?;
+    u16::try_from(rate).ok().filter(|rate| *rate > 0)
+}
+
+fn voice_sample_rate(model: &Path) -> Option<u16> {
+    sample_rate_from_sidecar(&fs::read_to_string(sidecar_path(model)).ok()?)
+}
+
+/// Piper's raw-output arguments: the same voice, rate and volume as the file path, but PCM on
+/// stdout instead of a WAV on disk.
+pub(crate) fn piper_raw_args(voice: &Path, length_scale: &str, volume: f32) -> Vec<String> {
+    vec![
+        "--model".to_owned(),
+        voice.to_string_lossy().into_owned(),
+        "--output_raw".to_owned(),
+        "--length_scale".to_owned(),
+        length_scale.to_owned(),
+        "--volume".to_owned(),
+        format!("{:.2}", volume.clamp(0.0, 1.0)),
+    ]
+}
+
+/// Raw-mode arguments for a player helper, or `None` when this helper cannot be driven with a
+/// bare PCM stream. `paplay` reads stdin only when no FILE is given — `-` is opened as a file
+/// and fails with `No such file or directory` — while `aplay` takes `-` for stdin.
+fn player_raw_args(player: &str, sample_rate: u16) -> Option<Vec<String>> {
+    let rate = sample_rate.to_string();
+    match player {
+        "paplay" => Some(vec![
+            "--raw".to_owned(),
+            "--format=s16le".to_owned(),
+            format!("--rate={rate}"),
+            "--channels=1".to_owned(),
+        ]),
+        "aplay" => Some(vec![
+            "-f".to_owned(),
+            "S16_LE".to_owned(),
+            "-r".to_owned(),
+            rate,
+            "-c".to_owned(),
+            "1".to_owned(),
+            "-t".to_owned(),
+            "raw".to_owned(),
+            "-".to_owned(),
+        ]),
+        _ => None,
+    }
+}
+
 /// The TTS half: a piper voice when one is configured or discoverable, espeak-ng otherwise.
 /// Playback is not its job — it returns WAV bytes for the player stage.
 pub struct HelperSynth {
@@ -640,7 +729,7 @@ impl HelperSynth {
 
     /// piper wants the reciprocal of a word rate: 175 wpm is `--length_scale 1.0`, 350 is 0.5.
     fn length_scale(&self) -> String {
-        format!("{:.2}", 175.0 / self.rate.max(1) as f32)
+        length_scale_for(self.rate)
     }
 
     /// espeak-ng's `-a` runs 0..=200 for the same range this config calls 0..=1.
@@ -657,7 +746,9 @@ impl Synthesizer for HelperSynth {
     fn synthesize_cancellable(&self, text: &str, cancel: &CancelToken) -> Result<Vec<u8>> {
         cancel.check()?;
         let piper = which(&self.helper).is_some();
-        let espeak = which(&self.fallback).is_some();
+        // No silent espeak-ng substitution: a fallback runs only when `tts_fallback` explicitly
+        // names a tool on PATH. Default (empty) means speech fails loudly with an install hint.
+        let explicit_fallback = !self.fallback.trim().is_empty() && which(&self.fallback).is_some();
         let scratch = Scratch::new()?;
         let output = scratch.path().join("reply.wav");
         let output_name = output.to_string_lossy();
@@ -678,7 +769,7 @@ impl Synthesizer for HelperSynth {
                 &volume,
             ];
             run_cancellable(&self.helper, &args, Some(text.as_bytes()), 60, cancel)?;
-        } else if espeak {
+        } else if explicit_fallback {
             self.note(degrade_note(piper));
             let rate = self.rate.to_string();
             let amplitude = self.espeak_amplitude();
@@ -692,12 +783,38 @@ impl Synthesizer for HelperSynth {
             args.push("--");
             args.push(text);
             run_cancellable(&self.fallback, &args, None, 60, cancel)?;
-        } else {
+        } else if !piper {
             return Err(VoiceError::MissingHelper(missing_tool_message(
                 &self.helper,
             )));
+        } else {
+            return Err(VoiceError::MissingHelper(format!(
+                "no {} voice model; download a Piper voice (e.g. en_GB-alan-low.onnx + .onnx.json) \
+                 into ~/.vikram/models/piper or set tts_voice",
+                self.helper
+            )));
         }
         fs::read(&output).map_err(|err| VoiceError::Helper(format!("read speech: {err}")))
+    }
+
+    /// Piper speaking into a pipe instead of a file. `None` when piper is not on PATH or no voice
+    /// is resolved: the WAV path then says why in its own words, and the operator gets one error,
+    /// not two.
+    fn raw_producer(&self) -> Option<RawProducer> {
+        let voice = self.voice.as_deref()?;
+        which(&self.helper)?;
+        let sample_rate = voice_sample_rate(voice).unwrap_or_else(|| {
+            self.note(format!(
+                "no readable .onnx.json beside {}; assuming {DEFAULT_PIPER_RATE} Hz for raw playback",
+                voice.display()
+            ));
+            DEFAULT_PIPER_RATE
+        });
+        Some(RawProducer {
+            program: self.helper.clone(),
+            args: piper_raw_args(voice, &self.length_scale(), self.volume),
+            sample_rate,
+        })
     }
 
     fn notes(&mut self) -> Vec<String> {
@@ -813,6 +930,15 @@ impl Synthesizer for VoiceSynth {
                     }
                 }
             }
+        }
+    }
+
+    /// Raw PCM only from the local voice. A cloud provider is the one that speaks first, and its
+    /// audio never reaches this path: the WAV path keeps its existing fallback to the local voice.
+    fn raw_producer(&self) -> Option<RawProducer> {
+        match self {
+            Self::Local(local) => local.raw_producer(),
+            Self::Cloud { .. } | Self::Compatible { .. } => None,
         }
     }
 
@@ -1388,6 +1514,9 @@ where
     }
 
     fn speak_turn(&mut self, text: &str) -> Result<()> {
+        if let Some(turn) = self.try_raw_turn(text) {
+            return turn;
+        }
         let wav = self.synth.synthesize_cancellable(text, &self.cancel)?;
         if wav.is_empty() {
             return Err(VoiceError::InvalidAudio(
@@ -1397,10 +1526,64 @@ where
         self.player.play_cancellable(&wav, &self.cancel)
     }
 
+    /// The streaming fast path: the local voice's raw PCM straight into the player helper, so
+    /// playback starts on the first samples instead of after the last. `None` means "no plan, use
+    /// the WAV path". A failure the operator could already have heard is `Some(Err)`: speaking
+    /// the reply again from the top would be worse than reporting it.
+    fn try_raw_turn(&mut self, text: &str) -> Option<Result<()>> {
+        let producer = self.synth.raw_producer()?;
+        // A named output device belongs to the built-in player; paplay would go to the server's
+        // default sink instead, so a named device keeps the WAV path that honours it.
+        if self
+            .config
+            .output_device
+            .as_deref()
+            .is_some_and(|name| !name.trim().is_empty())
+        {
+            return None;
+        }
+        // The consumer is the configured player helper in a raw-capable mode. Nothing is
+        // substituted here: a helper that cannot take raw samples leaves the WAV path in charge,
+        // which keeps its own fallback tiers.
+        let player = self.config.player_helper.trim();
+        let player_name = Path::new(player)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| player.to_owned());
+        let player_args = player_raw_args(&player_name, producer.sample_rate)?;
+        which(player)?;
+        if let Err(err) = self.cancel.check() {
+            return Some(Err(err));
+        }
+        match crate::helpers::stream_piped(
+            (&producer.program, &producer.args),
+            (player, &player_args),
+            text,
+            60,
+            &self.cancel,
+        ) {
+            Ok(()) => Some(Ok(())),
+            // The player never ran: nothing was heard, so the WAV path — with its own fallback
+            // tiers — speaks instead. Said out loud rather than swallowed.
+            Err(failure) if failure.player_failed => {
+                self.note(&format!(
+                    "raw playback through {player} failed after {} bytes ({}); using the WAV path",
+                    failure.bytes, failure.error
+                ));
+                None
+            }
+            Err(failure) => Some(Err(failure.error)),
+        }
+    }
+
     /// Speak a reply sentence by sentence: the first sentence starts playing while the second is
     /// still being synthesized, so the operator hears Vikram begin instead of waiting out the
     /// whole reply. Cancellation stops synthesis and playback; a synthesis failure on sentence N
     /// still plays 1..N-1 first, because those sentences are already spoken.
+    ///
+    /// The local voice goes one step further when it can: [`try_raw_turn`](Self::try_raw_turn)
+    /// pipes piper's raw PCM into the player, so the first sentence is audible before the reply's
+    /// WAV would have existed and the sentence split is not needed at all.
     pub fn speak_streaming(&mut self, text: &str) -> Result<()>
     where
         Y: Sync,
@@ -1422,7 +1605,9 @@ where
         }
         let chunks = sentences(&spoken);
         self.phase = VoicePhase::Speaking;
-        let turn = if chunks.len() == 1 {
+        let turn = if let Some(turn) = self.try_raw_turn(&spoken) {
+            turn
+        } else if chunks.len() == 1 {
             self.speak_turn(&chunks[0])
         } else {
             self.stream_turn(&chunks)
@@ -1507,6 +1692,200 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn the_length_scale_is_the_reciprocal_of_the_word_rate() {
+        assert_eq!(length_scale_for(175), "1.00");
+        assert_eq!(length_scale_for(350), "0.50");
+        assert_eq!(length_scale_for(87), "2.01");
+        // A zero rate is a config bug, not a division by zero.
+        assert_eq!(length_scale_for(0), "175.00");
+    }
+
+    #[test]
+    fn piper_raw_args_name_the_voice_and_ask_for_pcm_on_stdout() {
+        let args = piper_raw_args(Path::new("/voices/en_GB-alan-low.onnx"), "0.50", 0.8);
+        assert_eq!(
+            args,
+            vec![
+                "--model",
+                "/voices/en_GB-alan-low.onnx",
+                "--output_raw",
+                "--length_scale",
+                "0.50",
+                "--volume",
+                "0.80",
+            ]
+        );
+        // The file path's flags must not leak in: a raw stream is not written to a file.
+        assert!(!args.iter().any(|arg| arg == "--output_file"));
+    }
+
+    #[test]
+    fn piper_volume_is_clamped_into_range() {
+        let args = piper_raw_args(Path::new("v.onnx"), "1.00", 4.0);
+        assert_eq!(args.last().map(String::as_str), Some("1.00"));
+    }
+
+    #[test]
+    fn the_player_is_told_the_rate_and_that_the_stream_is_raw() {
+        let paplay = player_raw_args("paplay", 16_000).expect("paplay can play raw pcm");
+        assert!(paplay.iter().any(|arg| arg == "--raw"));
+        assert!(paplay.iter().any(|arg| arg == "--format=s16le"));
+        assert!(paplay.iter().any(|arg| arg == "--rate=16000"));
+        assert!(paplay.iter().any(|arg| arg == "--channels=1"));
+        // paplay opens `-` as a file and fails; stdin is only read when no FILE is given.
+        assert!(!paplay.iter().any(|arg| arg == "-"));
+
+        let aplay = player_raw_args("aplay", 22_050).expect("aplay can play raw pcm");
+        assert_eq!(
+            aplay,
+            vec!["-f", "S16_LE", "-r", "22050", "-c", "1", "-t", "raw", "-"]
+        );
+    }
+
+    #[test]
+    fn a_helper_that_cannot_read_raw_pcm_has_no_plan() {
+        assert!(player_raw_args("mpv", 16_000).is_none());
+        assert!(player_raw_args("", 16_000).is_none());
+    }
+
+    #[test]
+    fn the_sidecar_sits_beside_the_model_with_json_appended() {
+        assert_eq!(
+            sidecar_path(Path::new("/voices/en_GB-alan-low.onnx")),
+            PathBuf::from("/voices/en_GB-alan-low.onnx.json")
+        );
+    }
+
+    #[test]
+    fn the_sample_rate_comes_from_the_sidecars_audio_block() {
+        // The shape piper writes, and the rate this machine's voice actually declares.
+        let json =
+            r#"{"audio":{"sample_rate":16000,"quality":"low"},"espeak":{"voice":"en-gb-x-rp"}}"#;
+        assert_eq!(sample_rate_from_sidecar(json), Some(16_000));
+        let other = r#"{"audio":{"sample_rate":22050}}"#;
+        assert_eq!(sample_rate_from_sidecar(other), Some(22_050));
+    }
+
+    #[test]
+    fn an_absent_or_broken_sidecar_yields_no_rate_instead_of_a_guess() {
+        assert_eq!(sample_rate_from_sidecar("{}"), None);
+        assert_eq!(sample_rate_from_sidecar(r#"{"audio":{}}"#), None);
+        assert_eq!(sample_rate_from_sidecar("not json at all"), None);
+        assert_eq!(
+            sample_rate_from_sidecar(r#"{"audio":{"sample_rate":0}}"#),
+            None
+        );
+        assert_eq!(
+            sample_rate_from_sidecar(r#"{"audio":{"sample_rate":96000}}"#),
+            None,
+            "a rate that cannot be a u16 is not a rate this player can be told"
+        );
+    }
+
+    #[test]
+    fn a_voice_with_a_sidecar_reports_its_rate_and_one_without_reports_none() {
+        let scratch = Scratch::new().unwrap();
+        let model = scratch.path().join("voice.onnx");
+        std::fs::write(&model, b"not a model").unwrap();
+        assert_eq!(voice_sample_rate(&model), None);
+        std::fs::write(sidecar_path(&model), br#"{"audio":{"sample_rate":16000}}"#).unwrap();
+        assert_eq!(voice_sample_rate(&model), Some(16_000));
+    }
+
+    /// A synthesizer that always offers a raw producer, so the session's own gates are what the
+    /// test is measuring.
+    struct PlanSynth;
+    impl Synthesizer for PlanSynth {
+        fn synthesize(&self, _: &str) -> Result<Vec<u8>> {
+            Ok(b"RIFFfake".to_vec())
+        }
+
+        fn raw_producer(&self) -> Option<RawProducer> {
+            Some(RawProducer {
+                program: "cat".into(),
+                args: Vec::new(),
+                sample_rate: 16_000,
+            })
+        }
+    }
+
+    fn plan_session(
+        config: VoiceConfig,
+    ) -> VoiceSession<FakeSource, FakeRecognizer, PlanSynth, FakePlayer> {
+        VoiceSession::with_parts(
+            config,
+            FakeSource(Vec::new()),
+            FakeRecognizer {
+                text: None,
+                calls: Arc::new(AtomicUsize::new(0)),
+            },
+            PlanSynth,
+            FakePlayer(Arc::new(Mutex::new(Vec::new()))),
+        )
+    }
+
+    #[test]
+    fn a_player_that_cannot_take_raw_samples_keeps_the_wav_path() {
+        let config = VoiceConfig {
+            enabled: true,
+            player_helper: "mpv".into(),
+            ..Default::default()
+        };
+        assert!(
+            plan_session(config).try_raw_turn("hello").is_none(),
+            "no substitution: a helper without raw mode leaves the WAV path in charge"
+        );
+    }
+
+    #[test]
+    fn a_named_output_device_keeps_the_wav_path() {
+        let config = VoiceConfig {
+            enabled: true,
+            player_helper: "cat".into(),
+            output_device: Some("Studio Monitors".into()),
+            ..Default::default()
+        };
+        assert!(
+            plan_session(config).try_raw_turn("hello").is_none(),
+            "paplay would go to the server default and ignore the named device"
+        );
+    }
+
+    #[test]
+    fn a_raw_turn_without_a_raw_capable_player_is_not_a_failure_and_says_nothing() {
+        let config = VoiceConfig {
+            enabled: true,
+            player_helper: "mpv".into(),
+            ..Default::default()
+        };
+        let mut session = plan_session(config);
+        assert!(session.try_raw_turn("hello").is_none());
+        assert!(
+            session.notes.lock().unwrap().is_empty(),
+            "no plan is not a failure, so nothing is said about it"
+        );
+    }
+
+    #[test]
+    fn a_synthesizer_that_cannot_stream_has_no_raw_producer() {
+        // The default is what keeps every existing engine on the WAV path.
+        assert!(FakeSynth(b"RIFFfake".to_vec()).raw_producer().is_none());
+    }
+
+    #[test]
+    fn a_missing_piper_leaves_the_wav_path_to_report_it() {
+        let config = VoiceConfig {
+            tts_helper: "piper-that-is-not-installed".into(),
+            tts_voice: Some(PathBuf::from("/voices/en_GB-alan-low.onnx")),
+            ..Default::default()
+        };
+        assert!(
+            HelperSynth::new(&config).raw_producer().is_none(),
+            "no piper means no plan, and one honest error from the file path"
+        );
+    }
 
     struct FakeSource(Vec<i16>);
     impl AudioSource for FakeSource {

@@ -96,7 +96,7 @@ impl Tool for WebSearch {
         ))
     }
 
-    fn run(&self, args: &Value, _ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         let query = arg_str(args, "query")?;
         let limit = args
             .get("limit")
@@ -132,7 +132,7 @@ impl Tool for WebSearch {
 
         let outcome =
             crate::search::search(&config.search, api_key.as_deref(), &client, &query, limit);
-        let output = search_tool_output(outcome);
+        let output = search_tool_output(outcome, ctx);
         if output.ok {
             cache_put(key, output.content.clone());
         }
@@ -144,10 +144,11 @@ impl Tool for WebSearch {
 /// failure: an empty success would tell the model a search happened when it did not.
 pub(crate) fn search_tool_output(
     outcome: Result<Vec<crate::search::SearchResult>, crate::search::SearchError>,
+    ctx: &ToolContext,
 ) -> ToolOutput {
     match outcome {
         Ok(results) if !results.is_empty() => ToolOutput {
-            content: truncated(crate::search::render(&results)),
+            content: carried(crate::search::render(&results), ctx),
             ok: true,
         },
         Ok(_) => ToolOutput {

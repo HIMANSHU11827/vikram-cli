@@ -80,7 +80,7 @@ Guiding rules:
 - [ ] **CI matrix.** Three-OS `cargo test --workspace` with browser/computer tests skipped
   explicitly, and the known-red fmt baseline cleared.
 - [ ] **Windows sandbox (Job Objects).** Optional isolation; documented behaviour.
-- [ ] **PowerShell/cmd examples** in docs for Windows users.
+- [x] **PowerShell/cmd examples** in docs for Windows users. ✅ `docs/install.md` §Windows.
 - [x] **Termux docs.** `docs/termux.md`. ✅
 - [x] **Docker scaffolding.** `Dockerfile` present; image build pending network parity.
 

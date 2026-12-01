@@ -15,7 +15,7 @@ permission request, run. Built-ins plus MCP-provided tools are registered in `To
 
 Everything else is admitted by a fact the host can observe cheaply (`tools/families.rs`). The real
 family names are `Core`, `Fs`, `Search`, `Shell`, `CodeIntelligence`, `Memory`, `Agents`,
-`Messaging`, `Plugins`, `Media`, `Remote`, `Desktop` and `Meta`:
+`Messaging`, `Plugins`, `Media`, `Browser`, `Remote`, `Desktop` and `Meta`:
 
 | Family | Opened by | Examples |
 |---|---|---|
@@ -23,24 +23,25 @@ family names are `Core`, `Fs`, `Search`, `Shell`, `CodeIntelligence`, `Memory`, 
 | `CodeIntelligence` | `.vikram/codeindex.db` or a build manifest in the workspace | `codeindex`, `code_search`, `lsp.*` |
 | `Desktop` | a Wayland/X display | `computer.*` |
 | `Plugins` | at least one installed plugin declares a tool | `plugin.*`, plugin callables |
-| `Messaging` + `Remote` | `gateway.json` enables a platform | `message.*`, `browser.*`, `deploy.run` |
+| `Messaging` + `Remote` | `gateway.json` enables a platform | `message.*`, `deploy.run` |
 | `Media` | `mpv` on `PATH` | `media.play/stop/status` |
+| `Browser` | a Chromium-family browser binary is present | `browser.*` |
 | `Fs`, `Search`, `Shell`, `Memory`, `Agents`, `Meta` | on demand only — never in the default request | `fs.delete`, `web.search`, `process`, `memory.*`, `hive.*`, `verify.status` |
 
-The result is capped at `MAX_TOOLS = 40` and `MAX_SCHEMA_TOKENS = 4000`; when the ceiling bites,
-whole optional families are dropped in a fixed order (`Media`, `Messaging`, `Desktop`, `Plugins`,
-`Remote`, `Memory`, `Agents`, `Shell`, `Search`, `Fs`, `CodeIntelligence`) and `Core` tools, sticky
-tools and unclassified tools are never dropped. Every registered tool remains registered and
-callable — `specs_for_mode` only decides what the model is told exists.
+The result is capped at `MAX_TOOLS = 40` and `MAX_SCHEMA_TOKENS = 13300`; when the ceiling bites,
+whole optional families are dropped in a fixed order (`Browser`, `Media`, `Messaging`, `Desktop`,
+`Plugins`, `Remote`, `Memory`, `Agents`, `Shell`, `Search`, `Fs`, `CodeIntelligence`) and `Core`
+tools, sticky tools and unclassified tools are never dropped. Every registered tool remains
+registered and callable — `specs_for_mode` only decides what the model is told exists.
 
 **`tools.search` is the way in.** It searches the deferred catalogue and returns a matching
 schema; the tool it returns becomes sticky. A tool that is called without being advertised also
 becomes sticky instead of failing, so a model that remembers a tool name does not lose the
 capability — it loses only the token it did not spend up front.
 
-The per-mode schema counts are pinned too: `ask`/`edit-ok`/`allow-list`/`smart`/`yolo` 125,
-`unattended` 114 (interactive and destructive tools are hidden), `plan` 59 (reads plus
-`update_plan`).
+The per-mode schema counts are pinned by tests in `tools/core.rs`: interactive modes carry the
+full admitted surface, `unattended` hides interactive and destructive tools, and `plan` is a
+bounded read-only set.
 
 ## Built-ins
 
@@ -50,7 +51,9 @@ The per-mode schema counts are pinned too: `ask`/`edit-ok`/`allow-list`/`smart`/
   `diagnostics.collect`
 - Web and browser: `web.search`, `browser.fetch`, `browser.open`, `browser.dom`, `browser.text`,
   `browser.links`, `browser.click`, `browser.type`, `browser.scroll`, `browser.screenshot`,
-  `browser.eval`, `browser.sessions`, `browser.close`
+  `browser.eval`, `browser.sessions`, `browser.close`, plus tab and page tools —
+  `browser.navigate`, `browser.tabs`, `browser.tab.open/close/switch`, `browser.find`,
+  `browser.a11y`, `browser.select`, `browser.submit`, `browser.upload`
 - Documents and data: `doc.read`, `db.backup`, `deploy.run`
 - Git: `git`, plus both spellings of each verb — `git.status`/`git_status`,
   `git.diff`/`git_diff`, `git.log`/`git_log`, and `git.commit`/`git_commit`,
@@ -66,13 +69,16 @@ The per-mode schema counts are pinned too: `ask`/`edit-ok`/`allow-list`/`smart`/
 - Research: `research`, `cross_check`
 - Memory and relations: `memory.save`, `memory.search`, `memory.list`, `memory.delete`,
   `memory.note`, `memory.consolidate`, `relation`
-- Sessions: `session.search`
+- Sessions: `session.search`, `session.read`
 - Work board: `kanban.create`, `kanban.list`, `kanban.claim`, `kanban.update`, `kanban.show`
+- Tickets: `ticket.create`, `ticket.list`, `ticket.show`, `ticket.message` — the shared
+  multi-agent work record; staffing participants and assignments stays on the `vikram tickets`
+  CLI
 - Interactivity: `ask_user`, `permission.check`, `update_plan`,
   `message.poll`, `message.card`, `message.draft`, `message.react`
 - Delegation and Hive: `spawn_worker`, `worker.collect`, `worker.note`, `worker.notes`,
-  `worker.resume`, `hive.create`, `hive.list`, `hive.show`, `hive.delegate`, `hive.delete`,
-  `agent.list`, `agent.show`, `bot.list`, `bot.show`, `bot.create`
+  `worker.resume`, `hive.create`, `hive.list`, `hive.show`, `hive.delegate`, `hive.add_member`,
+  `hive.remove_member`, `hive.delete`, `bot.list`, `bot.show`, `bot.create`, `bot.run`
 - Skills: `skill.list`, `skill.load`, `skill.search`, `skill.read`
 - Plugins: `plugin.list`, `plugin.install`, `plugin.uninstall`, `plugin.enable`,
   `plugin.disable`, `plugin.validate`, `plugin.inspect`, `plugin.deps`, `plugin.execute`, plus one
@@ -80,6 +86,8 @@ The per-mode schema counts are pinned too: `ask`/`edit-ok`/`allow-list`/`smart`/
 - Discovery: `tools.search`
 - MCP: each discovered remote tool is registered as `mcp.{server}.{tool}`, judged from the
   server's own annotations where it gives them, and gated under the policy verb `mcp.call`.
+  `mcp.access` reaches the rest of the wire protocol — `servers`, `resources`/`resource`,
+  `prompts`/`prompt` — under the `mcp.access` verb, with the same private-server gate.
 
 The authoritative list is what `vikram tools` prints and `/tools` in the TUI shows; a name that is
 not in the registry is not a capability.
@@ -116,6 +124,19 @@ in place (`context.tool_output_ceiling`, 6000 by default) and spool the full tex
 ## Notes
 
 Spawned commands are sandboxed when the sandbox is enabled. The runtime's default sandbox profile is
-`build`; `strict`, `off` and `allow_network` are configuration choices. `media.play` deliberately
-runs outside the sandbox: its network and audio socket are the point, and a player that cannot
-reach either would report success and play nothing. Timeouts are set per tool, not globally.
+`build`; `strict`, `off` and `allow_network` are configuration choices. The wrap covers `shell.run`,
+verification runs, `deploy.run`, `doc`/`threat` checks, the `git.*` tools, `code.review`'s diff
+probes, and the hive diagnostics `cargo check`. `media.play` deliberately runs outside the
+sandbox: its network and audio socket are the point, and a player that cannot reach either would
+report success and play nothing. `terminal.exec` targets remote/docker/ssh backends, where the
+backend itself is the isolation boundary. Timeouts are set per tool, not globally.
+
+Sandboxed `git` calls get the same repository-code containment `shell.run` has always had —
+hooks, diff drivers and fsmonitor hooks run inside the sandbox — plus a `-c` commit identity
+(`GIT_AUTHOR_*`/`GIT_COMMITTER_*` or the `vikram` defaults) because `$HOME` and its gitconfig are
+hidden under `build`/`strict` and command environment cannot cross `--clearenv`.
+
+When the sandbox refuses a command it names the grant that would clear it, and `shell.run` accepts
+`escalate` (`network`, `read:<path>`, `write:<path>`) to retry once with exactly that capability.
+An escalated call always prompts — a saved allow rule covers the command, never the grant — and
+the grant applies to that one command only.

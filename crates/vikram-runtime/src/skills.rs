@@ -31,6 +31,60 @@ pub struct Skill {
     pub scope: String,
 }
 
+/// At most this many skills activate per turn: one or two, never a flood.
+const MAX_SKILL_ACTIVATIONS: usize = 2;
+
+/// The selector's verdict on one turn's request text, computed once and reused by every
+/// provider step of that turn.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SkillActivation {
+    /// One-line "relevant skills" hint prepended to the catalogue message for `Suggested`
+    /// picks; `None` when nothing was suggested.
+    pub hint: Option<String>,
+    /// `(name, instructions)` for `Auto` picks, already truncated by the loader's budget.
+    pub bodies: Vec<(String, String)>,
+}
+
+/// The prompt's skill catalogue as cached on the runtime: the registry plus the fingerprint
+/// of the roots it was discovered from, so provider steps reuse it until a skill file,
+/// the persona or the disabled list changes on disk.
+pub(crate) struct SkillCatalogCache {
+    pub workspace_root: PathBuf,
+    pub persona: Option<(String, vikram_skills::PersonaKind)>,
+    pub fingerprint: u64,
+    pub registry: std::sync::Arc<SkillRegistry>,
+}
+
+/// The catalogue a [`crate::runtime::RuntimeInner::skill_catalog`] call resolved to.
+pub(crate) struct SkillCatalog {
+    pub registry: std::sync::Arc<SkillRegistry>,
+    /// Metadata fingerprint of the roots `registry` was discovered from.
+    pub fingerprint: u64,
+    /// `true` when this call rediscovered the catalog — the caller emits `SkillsChanged` then.
+    pub changed: bool,
+}
+
+/// One turn's cached [`SkillActivation`], keyed by turn id and invalidated with the catalog
+/// fingerprint so a mid-turn skill change reselects on the next step.
+pub(crate) struct SkillActivationCache {
+    pub fingerprint: u64,
+    pub activation: SkillActivation,
+}
+
+/// The first line of a description, capped so one verbose skill cannot spend the whole hint.
+fn short_description(description: &str) -> String {
+    const CAP: usize = 80;
+    let line = description.lines().next().unwrap_or_default().trim();
+    if line.len() <= CAP {
+        return line.to_string();
+    }
+    let mut end = CAP;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", line[..end].trim_end())
+}
+
 /// Registry of discovered skills.
 #[derive(Clone)]
 pub struct SkillRegistry {
@@ -88,20 +142,10 @@ impl SkillRegistry {
         Self::scan(&Self::default_dir())
     }
 
-    /// Scan the default directory plus project-level skill directories.
+    /// Scan the default directory plus project-level skill directories — the same roots and
+    /// the same builtins [`Self::for_workspace_and_persona`] finds with no persona.
     pub fn for_workspace(workspace: &Path) -> Self {
-        let mut opts = DiscoveryOptions::roots_only();
-        for (scope, compat, root) in paths::user_skill_dirs() {
-            opts = opts.with_root(scope, compat, root);
-        }
-        for (scope, compat, root) in paths::project_skill_dirs(workspace) {
-            opts = opts.with_root(scope, compat, root);
-        }
-        let catalog = Catalog::discover(&opts);
-        Self {
-            catalog,
-            loader: Loader::new(vikram_skills::Budget::default()),
-        }
+        Self::for_workspace_and_persona(workspace, &paths::home(), None)
     }
 
     /// Scan the shared directories plus one persona's own skill folder, so an agent carries the
@@ -158,6 +202,56 @@ impl SkillRegistry {
     pub fn catalog_listing(&self) -> (String, bool) {
         let summaries = self.catalog.list();
         self.loader.catalog_listing(&summaries)
+    }
+
+    /// The selector's verdict on one request text, computed once per turn and reused by every
+    /// provider step: `Auto` skills contribute their budgeted instructions, `Suggested` skills
+    /// a one-line hint prepended to the catalogue message, and `Manual` skills never activate.
+    /// At most [`MAX_SKILL_ACTIVATIONS`] skills activate so a chatty catalog cannot flood the
+    /// prefix.
+    pub(crate) fn activation_for(&self, request_text: &str) -> SkillActivation {
+        let mut input = vikram_skills::SelectionInput::new(request_text);
+        input.limit = MAX_SKILL_ACTIVATIONS * 2;
+        let picks = vikram_skills::Selector::default().select(&self.catalog, &input);
+        let mut activation = SkillActivation::default();
+        let mut suggested: Vec<String> = Vec::new();
+        let mut activated = 0usize;
+        for pick in picks {
+            if activated >= MAX_SKILL_ACTIVATIONS {
+                break;
+            }
+            let Some(summary) = self.catalog.resolve(pick.name.as_str()) else {
+                continue;
+            };
+            match self.catalog.activation_policy(&pick.name) {
+                vikram_skills::ActivationPolicy::Auto => {
+                    if let Ok(loaded) = self.loader.load(summary)
+                        && !loaded.instructions.trim().is_empty()
+                    {
+                        activation
+                            .bodies
+                            .push((pick.name.to_string(), loaded.instructions));
+                        activated += 1;
+                    }
+                }
+                vikram_skills::ActivationPolicy::Suggested => {
+                    suggested.push(format!(
+                        "{} — {}",
+                        pick.name,
+                        short_description(&summary.description)
+                    ));
+                    activated += 1;
+                }
+                vikram_skills::ActivationPolicy::Manual => {}
+            }
+        }
+        if !suggested.is_empty() {
+            activation.hint = Some(format!(
+                "relevant skills: {} (bodies load on demand through skill.load)",
+                suggested.join("; ")
+            ));
+        }
+        activation
     }
 
     /// Search skills by free-text query (metadata only).

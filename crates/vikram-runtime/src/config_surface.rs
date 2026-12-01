@@ -98,6 +98,10 @@ impl ConfigSurface for RuntimeConfigSurface {
     fn writable(&self, key: &str) -> bool {
         WRITABLE.contains(&key)
     }
+
+    fn keys(&self) -> Vec<String> {
+        WRITABLE.iter().map(|k| k.to_string()).collect()
+    }
 }
 
 impl RuntimeConfigSurface {

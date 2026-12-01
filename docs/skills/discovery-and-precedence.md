@@ -122,9 +122,9 @@ catalog first, so a typo cannot write a junk entry that disables a future skill.
 ## Diagnostics
 
 Every skill that cannot be parsed stays in the catalog with `valid: false` and an `Error`
-diagnostic carrying the path. `Catalog::diagnostics_at(level)` filters; `diagnostics` is
-the full audit trail. Levels are `Info`, `Warning`, `Error`, and `diagnostics_at(Warning)`
-includes `Error` because the levels are ordered.
+diagnostic carrying the path. `diagnostics` is the full audit trail; filter it by `level`.
+Levels are `Info`, `Warning`, `Error`, and a `Warning` filter includes `Error` because the
+levels are ordered.
 
 Nothing in discovery is silently dropped except entries excluded by name, symlinks when
 `follow_symlinks` is false, and directories deeper than `max_depth`.

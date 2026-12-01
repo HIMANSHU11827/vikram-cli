@@ -4,6 +4,7 @@
 //! that works on the same durable store, so there is no second source of truth.
 
 mod acp;
+mod approvals;
 mod archive;
 mod bench;
 mod chat;
@@ -26,6 +27,7 @@ mod skills;
 mod terminal;
 mod tools;
 mod transforms;
+mod usage;
 mod voice;
 mod workers;
 
@@ -60,9 +62,17 @@ struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     workspace: Option<PathBuf>,
 
-    /// Posture toward approvals for this process: ask, edit-ok, plan, smart, unattended, yolo,
-    /// allow-list. A posture refused by a layer above this runtime is an error, never a fallback.
-    #[arg(long, global = true, value_name = "MODE")]
+    /// Permission method for this process: ask, accept edit, plan, auto, unattended, bypass,
+    /// allow list. A method refused by a layer above this runtime is an error, never a fallback.
+    ///
+    /// `--mode` stays as a hidden alias so existing invocations keep working; it is no longer
+    /// shown, because the permission methods are the only "modes" this product had.
+    #[arg(
+        long = "permission",
+        alias = "mode",
+        global = true,
+        value_name = "METHOD"
+    )]
     mode: Option<String>,
 
     #[command(subcommand)]
@@ -81,7 +91,7 @@ enum Command {
         #[arg(long)]
         fresh: bool,
         /// Stay in the prompt: each line is one turn on the same session. `/help` lists the
-        /// commands the prompt understands (`/new`, `/session <id>`, `/mode <name>`, `/exit`).
+        /// commands the prompt understands (`/new`, `/session <id>`, `/permissions <name>`, `/exit`).
         #[arg(long, short = 'i')]
         interactive: bool,
         /// Attach an image from a local file. Repeat the flag for more than one.
@@ -99,6 +109,15 @@ enum Command {
     Sessions {
         #[command(subcommand)]
         action: SessionsAction,
+    },
+    /// Show token usage from the durable ledger.
+    Usage {
+        /// Only this session: its totals plus recent ledger rows.
+        #[arg(long)]
+        session: Option<String>,
+        /// Ledger rows to show with --session.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
     },
     /// Manage project directories sessions can work in.
     Project {
@@ -137,7 +156,9 @@ enum Command {
         #[command(subcommand)]
         action: voice::VoiceAction,
     },
-    /// Scaffold a new project (AGENTS.md, .vikram/config.json, README.md).
+    /// Scaffold a new project (AGENTS.md, .vikram/config.json, README.md). The config is a
+    /// starting point Vikram reads only when VIKRAM_HOME points at `.vikram` — the operator's
+    /// own `~/.vikram/config.json` is untouched.
     Init {
         /// Directory to initialize (defaults to the current directory).
         path: Option<PathBuf>,
@@ -146,6 +167,11 @@ enum Command {
     Allow {
         #[command(subcommand)]
         action: AllowAction,
+    },
+    /// Mine approval history for rules worth keeping, and dry-run the policy evaluator.
+    Approvals {
+        #[command(subcommand)]
+        action: approvals::ApprovalsAction,
     },
     /// List built-in tools.
     Tools {
@@ -604,6 +630,11 @@ enum HeartbeatAction {
     Pause,
     /// Let it wake again.
     Resume,
+    /// Set how often the heartbeat ticks, in milliseconds.
+    Interval {
+        /// Milliseconds between beats, 1000–86400000.
+        ms: u64,
+    },
     /// Run every beat once, now.
     Run,
 }
@@ -639,7 +670,7 @@ enum CronAction {
     },
     /// Raise an internal event that jobs can subscribe to with `on <trigger>`.
     Signal {
-        /// The event: postbox, job.settled or notify.
+        /// The event: postbox, file.changed, job.settled, notify or webhook.
         event: String,
         /// What the event is about (usually a job id).
         #[arg(long)]
@@ -935,12 +966,11 @@ enum ConfigAction {
     Show,
     /// Write a default configuration file if none exists.
     Init,
-    /// Set one key: model, base_url, api_key_env, context_window, workspace_root,
-    /// max_steps, max_output_tokens, ascii_fallback, thinking, mode,
-    /// context.auto_compact, context.trigger_percent, context.keep_recent,
-    /// context.auto_compact_limit, context.safety_margin_percent,
-    /// context.tool_output_ceiling, context.memory_retrieval, context.memory_budget_tokens,
-    /// context.delegation_budget_tokens, context.hive_budget_tokens, companion.
+    /// Set one settings key — the same table `vikram presets create --set` documents:
+    /// model, base_url, api_key_env, provider, fallback_model, fallback_endpoints,
+    /// memory_provider, mode, thinking, title_model, workspace_root, context_window,
+    /// max_steps, max_output_tokens, ascii_fallback, stream_silence_secs,
+    /// learning_review_every, memory_nudge_interval, context.*, search.*, companion.
     Set { key: String, value: String },
     /// Print the configuration file path.
     Path,
@@ -955,6 +985,13 @@ enum AcpAction {
     /// Serve the Agent Client Protocol on stdio. The host (an editor) speaks JSON-RPC 2.0 over
     /// this process's stdin/stdout; diagnostics go to stderr.
     Serve,
+    /// Spawn an ACP agent process and drive it from this terminal: each stdin line is a prompt,
+    /// streamed agent text goes to stdout, `/cancel` interrupts, `/quit` exits.
+    Connect {
+        /// The agent command and its arguments, e.g. `vikram acp connect -- other-agent --flag`.
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -1044,7 +1081,7 @@ fn main() -> std::process::ExitCode {
             Some(mode) => mode,
             None => {
                 eprintln!(
-                    "vikram: unknown mode `{name}`; choose from {}",
+                    "vikram: unknown permission method `{name}`; choose from {}",
                     vikram_runtime::config::ModeAvailability::resolve(&config.security)
                         .available()
                         .iter()
@@ -1055,7 +1092,7 @@ fn main() -> std::process::ExitCode {
                 return std::process::ExitCode::FAILURE;
             }
         };
-        // Checked against the layers above this runtime, so `--mode yolo` on a locked machine
+        // Checked against the layers above this runtime, so `--mode bypass` on a locked machine
         // fails loudly here instead of quietly starting as something else.
         if let Some((rule, layer)) =
             vikram_runtime::config::ModeAvailability::resolve(&config.security).refusal(requested)
@@ -1121,7 +1158,9 @@ fn main() -> std::process::ExitCode {
             };
             if json {
                 return std::process::ExitCode::from(
-                    runtime().block_on(chat::run_json(config, text, fresh, image)).exit_code(),
+                    runtime()
+                        .block_on(chat::run_json(config, text, fresh, image))
+                        .exit_code(),
                 );
             }
             let turn = async move {
@@ -1138,6 +1177,7 @@ fn main() -> std::process::ExitCode {
             run_async(steer_cmd(config, id, text))
         }
         Command::Sessions { action } => sessions(action),
+        Command::Usage { session, limit } => exit(usage::run(session, limit)),
         Command::Project { action } => projects(action),
         Command::Workspace { action } => workspace_cmd(action),
         Command::Files { action } => files(action),
@@ -1151,6 +1191,7 @@ fn main() -> std::process::ExitCode {
         },
         Command::Init { path } => init(path),
         Command::Allow { action } => allow_command(action, &config),
+        Command::Approvals { action } => exit(approvals::run(action, &config)),
         Command::Tools { action } => {
             let action =
                 action.unwrap_or_else(|| tools::ToolsAction::List(tools::ListArgs::default()));
@@ -1162,6 +1203,7 @@ fn main() -> std::process::ExitCode {
         }
         Command::Acp { action } => match action.unwrap_or(AcpAction::Serve) {
             AcpAction::Serve => exit(acp::serve(config)),
+            AcpAction::Connect { command } => exit(acp::connect(&command)),
         },
         Command::Skills { action } => {
             let action = action.unwrap_or_else(|| skills::SkillsAction::List(Default::default()));
@@ -1656,7 +1698,7 @@ fn files(action: FilesAction) -> std::process::ExitCode {
     exit(result)
 }
 
-fn format_age(now_ms: u64, then_ms: u64) -> String {
+pub(crate) fn format_age(now_ms: u64, then_ms: u64) -> String {
     let age_s = now_ms.saturating_sub(then_ms) / 1_000;
     if age_s < 60 {
         return "just now".to_owned();
@@ -2266,7 +2308,10 @@ async fn hive(action: HiveAction) -> Result<(), String> {
 
 fn tickets(action: TicketsAction) -> std::process::ExitCode {
     let result = (|| -> Result<(), String> {
-        let store = open_store()?;
+        let store = std::sync::Arc::new(open_store()?);
+        // Mutations go through TicketManager so participant authz and the event journal
+        // apply to the CLI exactly as they do in-process; reads stay on the store.
+        let mgr = vikram_runtime::TicketManager::new(std::sync::Arc::clone(&store));
         let now = vikram_runtime::types::now_ms();
         match action {
             TicketsAction::List { kind, status } => {
@@ -2336,40 +2381,21 @@ fn tickets(action: TicketsAction) -> std::process::ExitCode {
                 request,
                 owner,
             } => {
-                let row = vikram_store::TicketRow {
-                    id: vikram_contracts::TicketId::generate(),
-                    owner_key: owner.clone(),
-                    owner_kind: "user".into(),
-                    title: title.clone(),
-                    description: "".into(),
-                    request: request.clone(),
-                    kind: kind.clone(),
-                    status: "open".into(),
-                    parent_ticket: None,
-                    hive_id: None,
-                    session_id: None,
-                    strategy: None,
-                    result: None,
-                    failure_reason: None,
-                    created_ms: now,
-                    updated_ms: now,
-                    closed_ms: None,
-                };
-                let saved = store.create_ticket(&row).map_err(|e| e.to_string())?;
-                store
-                    .add_ticket_participant(&vikram_store::TicketParticipantRow {
-                        ticket: saved.id.clone(),
-                        participant_key: owner,
-                        participant_kind: "user".into(),
-                        entity_id: None,
-                        user_id: None,
-                        role: "owner".into(),
-                        can_read: true,
-                        can_write: true,
-                        can_admin: true,
-                        joined_ms: now,
-                    })
-                    .map_err(|e| e.to_string())?;
+                let saved = mgr.create(
+                    &owner, "user", &kind, &title, &request, "", None, None, None, None, now,
+                )?;
+                mgr.add_participant(&vikram_store::TicketParticipantRow {
+                    ticket: saved.id.clone(),
+                    participant_key: owner,
+                    participant_kind: "user".into(),
+                    entity_id: None,
+                    user_id: None,
+                    role: "owner".into(),
+                    can_read: true,
+                    can_write: true,
+                    can_admin: true,
+                    joined_ms: now,
+                })?;
                 println!("{}", saved.id);
             }
             TicketsAction::AddParticipant {
@@ -2378,23 +2404,18 @@ fn tickets(action: TicketsAction) -> std::process::ExitCode {
                 kind,
             } => {
                 let tid = vikram_contracts::TicketId::new(ticket);
-                if store.get_ticket(&tid).map_err(|e| e.to_string())?.is_none() {
-                    return Err(format!("ticket {tid} not found"));
-                }
-                store
-                    .add_ticket_participant(&vikram_store::TicketParticipantRow {
-                        ticket: tid,
-                        participant_key: participant,
-                        participant_kind: kind,
-                        entity_id: None,
-                        user_id: None,
-                        role: "member".into(),
-                        can_read: true,
-                        can_write: true,
-                        can_admin: false,
-                        joined_ms: now,
-                    })
-                    .map_err(|e| e.to_string())?;
+                mgr.add_participant(&vikram_store::TicketParticipantRow {
+                    ticket: tid,
+                    participant_key: participant,
+                    participant_kind: kind,
+                    entity_id: None,
+                    user_id: None,
+                    role: "member".into(),
+                    can_read: true,
+                    can_write: true,
+                    can_admin: false,
+                    joined_ms: now,
+                })?;
                 println!("added");
             }
             TicketsAction::Send {
@@ -2405,22 +2426,7 @@ fn tickets(action: TicketsAction) -> std::process::ExitCode {
                 visibility,
             } => {
                 let tid = vikram_contracts::TicketId::new(ticket);
-                if store.get_ticket(&tid).map_err(|e| e.to_string())?.is_none() {
-                    return Err(format!("ticket {tid} not found"));
-                }
-                let msg = vikram_store::TicketMessageRow {
-                    id: vikram_contracts::TicketMessageId::generate(),
-                    ticket: tid,
-                    author_key: author,
-                    author_kind: kind,
-                    content,
-                    visibility,
-                    ts_ms: now,
-                    task_ref: None,
-                };
-                store
-                    .append_ticket_message(&msg)
-                    .map_err(|e| e.to_string())?;
+                mgr.post_message(&tid, &author, &kind, &content, &visibility, None, now)?;
                 println!("sent");
             }
             TicketsAction::Assign {
@@ -2430,67 +2436,42 @@ fn tickets(action: TicketsAction) -> std::process::ExitCode {
                 title,
             } => {
                 let tid = vikram_contracts::TicketId::new(ticket);
-                if store.get_ticket(&tid).map_err(|e| e.to_string())?.is_none() {
-                    return Err(format!("ticket {tid} not found"));
-                }
-                let a = vikram_store::AssignmentRow {
-                    id: vikram_contracts::AssignmentId::generate(),
-                    ticket: tid,
-                    parent_assignment: None,
-                    assignee_key: assignee.clone(),
-                    assignee_kind: kind,
-                    entity_id: None,
-                    title,
-                    description: "".into(),
-                    status: "assigned".into(),
-                    strategy: None,
-                    result: None,
-                    error: None,
-                    created_ms: now,
-                    updated_ms: now,
-                    completed_ms: None,
-                };
-                let saved = store.create_assignment(&a).map_err(|e| e.to_string())?;
+                let saved = mgr
+                    .create_assignment(&tid, &assignee, &kind, None, &title, "", None, None, now)?;
                 println!("{}", saved.id);
             }
             TicketsAction::Complete { assignment, result } => {
                 let aid = vikram_contracts::AssignmentId::new(assignment);
-                if store
-                    .get_assignment(&aid)
-                    .map_err(|e| e.to_string())?
-                    .is_none()
-                {
-                    return Err(format!("assignment {aid} not found"));
-                }
-                store
-                    .set_assignment_result(&aid, &result, now)
-                    .map_err(|e| e.to_string())?;
+                let row = mgr
+                    .get_assignment(&aid)?
+                    .ok_or_else(|| format!("assignment {aid} not found"))?;
+                mgr.complete_assignment(&aid, &result, &row.assignee_key, now)?;
                 println!("completed");
             }
             TicketsAction::Close { id } => {
                 let tid = vikram_contracts::TicketId::new(id);
-                if store.get_ticket(&tid).map_err(|e| e.to_string())?.is_none() {
-                    return Err(format!("ticket {tid} not found"));
-                }
-                store
-                    .set_ticket_status(&tid, "completed", now)
-                    .map_err(|e| e.to_string())?;
+                let owner = mgr
+                    .get(&tid)?
+                    .ok_or_else(|| format!("ticket {tid} not found"))?
+                    .owner_key;
+                mgr.close(&tid, &owner, now)?;
                 println!("closed");
             }
             TicketsAction::Reopen { id } => {
                 let tid = vikram_contracts::TicketId::new(id);
-                if store.get_ticket(&tid).map_err(|e| e.to_string())?.is_none() {
-                    return Err(format!("ticket {tid} not found"));
-                }
-                store.reopen_ticket(&tid, now).map_err(|e| e.to_string())?;
+                let owner = mgr
+                    .get(&tid)?
+                    .ok_or_else(|| format!("ticket {tid} not found"))?
+                    .owner_key;
+                mgr.reopen(&tid, &owner, now)?;
                 println!("reopened");
             }
             TicketsAction::Rm { id } => {
                 let tid = vikram_contracts::TicketId::new(id);
-                if store.get_ticket(&tid).map_err(|e| e.to_string())?.is_none() {
+                if mgr.get(&tid)?.is_none() {
                     return Err(format!("ticket {tid} not found"));
                 }
-                store.delete_ticket(&tid).map_err(|e| e.to_string())?;
+                mgr.delete(&tid)?;
                 println!("removed");
             }
         }
@@ -2823,7 +2804,7 @@ struct ServeExecutor {
 /// The same evaluator a runtime turn consults: [`vikram_runtime::runtime::builtin_policy`] builds
 /// it from this config and workspace, so `mcp serve` shares the runtime's table instead of
 /// keeping a second copy that drifts. `mcp serve` has no session and no one to ask, so
-/// [`PermissionMode::Yolo`] resolves the posture below — `approved_tools` is the operator's grant
+/// [`PermissionMode::Bypass`] resolves the posture below — `approved_tools` is the operator's grant
 /// for this surface, while `Deny` rules and the mandatory floor still apply.
 fn serve_policy(config: &Config, workspace_root: &std::path::Path) -> vikram_policy::Policy {
     let mut rules = vikram_runtime::rules::RuleBook::open();
@@ -2831,7 +2812,7 @@ fn serve_policy(config: &Config, workspace_root: &std::path::Path) -> vikram_pol
     vikram_runtime::runtime::builtin_policy(
         config,
         workspace_root,
-        vikram_contracts::PermissionMode::Yolo,
+        vikram_contracts::PermissionMode::Bypass,
         rules.snapshot(),
     )
 }
@@ -2850,7 +2831,7 @@ impl vikram_mcp::server::ToolExecutor for ServeExecutor {
         // here: a saved deny, a config override or a mandatory-floor veto refuses the call instead
         // of being computed and thrown away.
         let request = tool.permission(&arguments).map_err(|e| e.to_string())?;
-        let decision = vikram_contracts::PermissionMode::Yolo.resolve(
+        let decision = vikram_contracts::PermissionMode::Bypass.resolve(
             self.policy.evaluate_at_depth(&request, 0),
             &request,
             vikram_contracts::Posture::default(),
@@ -3243,7 +3224,7 @@ fn config_command(action: ConfigAction, config: Config) -> std::process::ExitCod
             let outcome = settings::apply_setting(&mut config, &key, &value).and_then(|()| {
                 config
                     .save()
-                    .map_err(|_| "could not write config".to_owned())
+                    .map_err(|err| format!("could not write config: {err}"))
             });
             match outcome {
                 Ok(()) => {
@@ -3401,6 +3382,7 @@ fn heartbeat(action: HeartbeatAction) -> std::process::ExitCode {
         HeartbeatAction::Disable => report(cli::heartbeat_set_enabled(false)),
         HeartbeatAction::Pause => report(cli::heartbeat_set_paused(true)),
         HeartbeatAction::Resume => report(cli::heartbeat_set_paused(false)),
+        HeartbeatAction::Interval { ms } => report(cli::heartbeat_set_interval(ms)),
         HeartbeatAction::Run => report(cli::heartbeat_run()),
     }
 }
@@ -3530,11 +3512,13 @@ fn init(path: Option<PathBuf>) -> std::process::ExitCode {
             .map_err(|e| format!("create {}: {e}", vikram_dir.display()))?;
         let config_path = vikram_dir.join("config.json");
         if !config_path.exists() {
-            let cfg = Config {
-                base_url: String::new(),
-                model: String::new(),
-                ..Config::default()
-            };
+            // A scaffolded config has to pass `vikram config validate` on its own, so it
+            // carries the default endpoint's suggested model rather than the empty strings
+            // `Config::default` leaves for the operator to discover.
+            let mut cfg = Config::default();
+            if let Some(preset) = vikram_runtime::providers::provider_preset("openai") {
+                preset.apply(&mut cfg);
+            }
             let body =
                 serde_json::to_string_pretty(&cfg).map_err(|e| format!("serialize config: {e}"))?;
             std::fs::write(&config_path, body)
@@ -3560,6 +3544,15 @@ fn init(path: Option<PathBuf>) -> std::process::ExitCode {
             for file in &created {
                 println!("created {file}");
             }
+        }
+        if created.contains(&".vikram/config.json") {
+            println!(
+                "note: vikram reads $VIKRAM_HOME/config.json — to use this project's config, \
+                 run with VIKRAM_HOME={} (e.g. `VIKRAM_HOME={} vikram chat`), or copy it into \
+                 your own home",
+                vikram_dir.display(),
+                vikram_dir.display()
+            );
         }
         Ok(())
     })();

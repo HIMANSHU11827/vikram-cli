@@ -135,19 +135,6 @@ impl Manager {
         paths::atomic_write(&source.file, document.as_bytes())
     }
 
-    /// Sets one top-level frontmatter key. A change that would make the skill unloadable (an
-    /// empty description, an invalid name) is refused before anything is written.
-    pub fn set_metadata(&self, name: &str, key: &str, value: Yaml) -> Result<()> {
-        let (id, dir) = self.dir_for(name)?;
-        let source = SkillSource::locate(&dir)?;
-        let text =
-            fs::read_to_string(&source.file).map_err(|err| SkillError::io(&source.file, &err))?;
-        let fm = Frontmatter::parse_at(&text, &source.file)?;
-        let document = frontmatter::render_document(&fm.with(key, value), &fm.body);
-        self.check_document(&document, &source.file, id.as_str())?;
-        paths::atomic_write(&source.file, document.as_bytes())
-    }
-
     /// Moves the skill into `<state>/trash/<name>-<ts>`. Never deletes outright.
     pub fn delete(&self, name: &str) -> Result<()> {
         let (id, dir) = self.dir_for(name)?;
@@ -682,33 +669,6 @@ mod tests {
     }
 
     #[test]
-    fn set_metadata_persists_a_new_key() {
-        let (_tmp, manager) = temp_manager();
-        let dir = manager.create("alpha", "desc", "body").expect("create");
-        manager
-            .set_metadata("alpha", "license", Yaml::Str("MIT".to_string()))
-            .expect("set");
-        let text = fs::read_to_string(dir.join(SKILL_FILE)).expect("read");
-        assert!(text.contains("license: MIT"));
-
-        let fm = Frontmatter::parse(&text).expect("parse");
-        assert_eq!(fm.get("license").and_then(Yaml::as_str), Some("MIT"));
-        assert_eq!(fm.body, "body");
-    }
-
-    #[test]
-    fn set_metadata_refuses_to_break_the_skill() {
-        let (_tmp, manager) = temp_manager();
-        let dir = manager.create("alpha", "desc", "body").expect("create");
-        let err = manager
-            .set_metadata("alpha", "description", Yaml::Str(String::new()))
-            .expect_err("empty description");
-        assert!(matches!(err, SkillError::MissingField { .. }));
-        let text = fs::read_to_string(dir.join(SKILL_FILE)).expect("read");
-        assert!(text.contains("description: desc"));
-    }
-
-    #[test]
     fn delete_moves_the_skill_to_the_trash() {
         let (_tmp, manager) = temp_manager();
         let dir = manager.create("alpha", "desc", "body").expect("create");
@@ -765,7 +725,7 @@ mod tests {
         assert!(!catalog.resolve("alpha").expect("found").enabled);
         assert!(
             catalog
-                .disabled()
+                .disabled_names
                 .contains(&SkillId::new("alpha").expect("id"))
         );
 

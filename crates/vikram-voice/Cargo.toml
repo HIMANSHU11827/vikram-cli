@@ -23,6 +23,9 @@ wavo = { path = "../../vendor/wavo", default-features = false, features = ["hub"
 # The default local engine: Whistle for speech. Safe handle only — every `unsafe` call into
 # libcactus lives in `vikram-cactus-sys`, so this crate's `unsafe_code = "forbid"` still holds.
 vikram-cactus = { path = "../vikram-cactus" }
+# The iGPU already in this build through wavo's wgpu: used for the once-per-take PCM resample
+# when a device opens, with the CPU path as the fallback everywhere.
+vikram-gpu = { path = "../vikram-gpu" }
 
 [dev-dependencies]
 tempfile.workspace = true

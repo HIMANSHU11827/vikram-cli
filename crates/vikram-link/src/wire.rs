@@ -21,7 +21,7 @@ use vikram_contracts::{
 use vikram_runtime::types::{
     ActivityEvent, ApprovalPrompt, BackgroundTask, BotSnapshot, BotState, ContextMeter,
     HiveRosterSnapshot, Metrics, NoticeLevel, PlanView, RuntimeEvent, RuntimeStatus,
-    SessionSnapshot, TurnState, now_ms,
+    SessionSnapshot, TurnOutcome, TurnState, now_ms,
 };
 
 /// The session an event belongs to, when it belongs to one. This is what the event filter keys on:
@@ -228,7 +228,12 @@ pub enum EventKind {
     TurnFinished {
         session: SessionId,
         turn: TurnId,
+        /// What the session is doing now — `Idle`, because the turn is over. Kept for the views
+        /// that draw activity; the verdict is `outcome`.
         state: TurnState,
+        /// How the turn ended. A remote view had only `state` before, which says `Idle` for a
+        /// finished, a refused and a cut-off answer alike, so it could not tell them apart.
+        outcome: TurnOutcome,
     },
     BotChanged(BotRow),
     AgentRemoved {
@@ -436,13 +441,12 @@ impl From<&RuntimeEvent> for WireEvent {
                 session,
                 turn,
                 state,
-                // The link wire format predates the outcome field; adding it to `EventKind` is a
-                // protocol change for a crate this edit does not own.
-                outcome: _,
+                outcome,
             } => EventKind::TurnFinished {
                 session: session.clone(),
                 turn: turn.clone(),
                 state: *state,
+                outcome: *outcome,
             },
             RuntimeEvent::BotChanged(bot) => EventKind::BotChanged(BotRow::from(bot)),
             RuntimeEvent::AgentRemoved(bot) => EventKind::AgentRemoved { bot: bot.clone() },
@@ -572,7 +576,9 @@ pub fn lagged(missed: u64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vikram_runtime::types::{ActivityKind, BotProfile, ContextPart, PlanStepView, TaskState, TurnOutcome};
+    use vikram_runtime::types::{
+        ActivityKind, BotProfile, ContextPart, PlanStepView, TaskState, TurnOutcome,
+    };
 
     fn session() -> SessionSnapshot {
         SessionSnapshot {
@@ -582,6 +588,7 @@ mod tests {
             model: Some("test-model".into()),
             messages: vec![Message::user("hello")],
             turn: TurnState::Streaming,
+            outcome: Some(TurnOutcome::Completed),
             tokens: Default::default(),
             created_ms: 1_000,
             updated_ms: 2_000,
@@ -916,6 +923,35 @@ mod tests {
             events.len(),
             35,
             "every RuntimeEvent variant is covered exactly once"
+        );
+    }
+
+    /// A remote view has to be able to tell a cut-off answer from a finished one. The session's
+    /// `state` cannot say it — both end `Idle` — so the wire carries the typed outcome too.
+    #[test]
+    fn a_finished_turn_carries_its_verdict_over_the_wire() {
+        let event = RuntimeEvent::TurnFinished {
+            session: SessionId::new("ses_1"),
+            turn: TurnId::new("turn_1"),
+            state: TurnState::Idle,
+            outcome: TurnOutcome::Truncated,
+        };
+        let wire = WireEvent::from(&event);
+        match &wire.event {
+            EventKind::TurnFinished { outcome, state, .. } => {
+                assert_eq!(*outcome, TurnOutcome::Truncated);
+                assert_eq!(
+                    *state,
+                    TurnState::Idle,
+                    "the state is activity, and says nothing about the verdict"
+                );
+            }
+            other => panic!("a finished turn projected as {other:?}"),
+        }
+        let line = serde_json::to_string(&wire).expect("a wire event serialises");
+        assert!(
+            line.contains("\"outcome\":\"truncated\""),
+            "the verdict is on the wire, not inferred by the client: {line}"
         );
     }
 

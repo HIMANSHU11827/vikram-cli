@@ -8,7 +8,7 @@ use futures_util::Stream;
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use vikram_contracts::{Block, Message, ToolCall, VikramError};
 
@@ -176,12 +176,20 @@ pub struct CompletionRequest {
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
     pub max_output_tokens: Option<u32>,
+    /// How many leading messages are the host-built context prefix — the stable system blocks the
+    /// turn assembles before the transcript. Providers that plan cache breakpoints must only
+    /// treat `Trust::Host` blocks inside this span as the stable boundary: a `Role::System`
+    /// message living in the transcript (a compaction summary, a worker brief) is host-authored
+    /// too, but it sits after per-turn content, so letting it move the breakpoint would pull the
+    /// volatile blocks into the cached prefix and lose the cache every step.
+    pub prefix_len: usize,
 }
 
 impl CompletionRequest {
     pub fn new(model: impl Into<String>, messages: Vec<Message>, tools: Vec<ToolSpec>) -> Self {
         Self {
             model: model.into(),
+            prefix_len: messages.len(),
             messages,
             tools,
             max_output_tokens: None,
@@ -226,6 +234,137 @@ pub enum ProviderEvent {
 pub type ProviderStream =
     Pin<Box<dyn Stream<Item = std::result::Result<ProviderEvent, VikramError>> + Send>>;
 
+/// What one completion cost, as the endpoint itself reported it. Every field is optional because
+/// a number nobody sent is unknown, not zero: a fabricated `0` would read as a measured miss and
+/// make every caching claim look falsified.
+///
+/// The cache figures are three fields rather than one because the wires count differently.
+/// Anthropic reports `cache_read_input_tokens` and `cache_creation_input_tokens` beside an
+/// `input_tokens` that excludes both; OpenAI reports `cached_tokens` as a *subset* of
+/// `prompt_tokens`. [`Self::cache_hit_rate`] absorbs that difference so an operator reads one
+/// number instead of two conventions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    /// Prompt tokens billed at the plain input price. On Anthropic this excludes cache reads and
+    /// cache writes; on OpenAI it includes the cached prefix.
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    /// Anthropic `usage.cache_read_input_tokens`: prefix tokens served from the cache.
+    pub cache_read_tokens: Option<u64>,
+    /// Anthropic `usage.cache_creation_input_tokens`: prefix tokens written to the cache.
+    pub cache_creation_tokens: Option<u64>,
+    /// OpenAI `usage.prompt_tokens_details.cached_tokens`.
+    pub cached_prompt_tokens: Option<u64>,
+}
+
+impl Usage {
+    /// Whether the endpoint said anything at all. Distinct from "everything was zero", which is
+    /// only knowable when a field carries `Some(0)`.
+    pub fn is_reported(&self) -> bool {
+        self.input_tokens.is_some()
+            || self.output_tokens.is_some()
+            || self.cache_read_tokens.is_some()
+            || self.cache_creation_tokens.is_some()
+            || self.cached_prompt_tokens.is_some()
+    }
+
+    /// The whole prompt this completion processed, in whichever convention the wire used.
+    /// Anthropic's `input_tokens` excludes cache reads and writes, so they are added back; OpenAI's
+    /// `prompt_tokens` already contains its cached subset and is returned as-is. This is the
+    /// figure context accounting wants — the anchor, the estimator's calibration and the meter all
+    /// describe the prompt's size, not the plain-rate slice of it. `None` when the endpoint
+    /// reported no input count.
+    pub fn prompt_total_tokens(&self) -> Option<u64> {
+        let input = self.input_tokens?;
+        if self.cache_read_tokens.is_some() || self.cache_creation_tokens.is_some() {
+            return Some(
+                input
+                    + self.cache_read_tokens.unwrap_or(0)
+                    + self.cache_creation_tokens.unwrap_or(0),
+            );
+        }
+        Some(input)
+    }
+
+    /// The prompt the cache did not answer, in whichever convention filled the fields: OpenAI's
+    /// cached count is subtracted from the prompt that contains it, while Anthropic's writes are
+    /// added because its `input_tokens` excludes them. `None` when the arithmetic cannot be
+    /// supported — a rate computed from a denominator nobody reported would be invented.
+    fn uncached_input_tokens(&self) -> Option<u64> {
+        let input = self.input_tokens?;
+        match self.cached_prompt_tokens {
+            // A cached count larger than the prompt it came from is a broken payload, not a hit.
+            Some(cached) => input.checked_sub(cached),
+            None => Some(input + self.cache_creation_tokens.unwrap_or(0)),
+        }
+    }
+
+    /// Share of the prompt the cache answered: `cached / (cached + uncached input)`. `None` when
+    /// no cache figure was reported, or when there is no prompt to divide by — an empty prompt is
+    /// unknown, never a 100% (or 0%) hit rate.
+    pub fn cache_hit_rate(&self) -> Option<f64> {
+        let cached = self.cached_prompt_tokens.or(self.cache_read_tokens)?;
+        let total = cached + self.uncached_input_tokens()?;
+        (total > 0).then(|| cached as f64 / total as f64)
+    }
+
+    /// The record a journal can store as-is. A number the endpoint did not report is `null`
+    /// rather than `0`, and the rate is `null` when it cannot be derived, so absence survives
+    /// into whatever reads the journal back.
+    pub fn status_record(&self) -> Value {
+        serde_json::json!({
+            "input_tokens": self.input_tokens,
+            "cache_read_tokens": self.cache_read_tokens,
+            "cache_creation_tokens": self.cache_creation_tokens,
+            "cached_prompt_tokens": self.cached_prompt_tokens,
+            "cache_hit_rate": self.cache_hit_rate(),
+        })
+    }
+}
+
+/// Where a provider parks the accounting of the completion it just streamed. A `Mutex` rather
+/// than separate atomics because the five numbers are one completion's report and must be read
+/// as such: a half-updated pair would show a hit rate for a prompt nobody billed.
+pub(crate) type UsageSlot = Arc<Mutex<Option<Usage>>>;
+
+pub(crate) fn usage_slot() -> UsageSlot {
+    Arc::new(Mutex::new(None))
+}
+
+/// Store one completion's report. A provider that reported nothing leaves whatever was there, so
+/// the slot never turns "unknown" into a zeroed record.
+pub(crate) fn record_usage(slot: &Mutex<Option<Usage>>, usage: Usage) {
+    if !usage.is_reported() {
+        return;
+    }
+    if let Ok(mut slot) = slot.lock() {
+        *slot = Some(usage);
+    }
+}
+
+pub(crate) fn read_usage(slot: &Mutex<Option<Usage>>) -> Option<Usage> {
+    slot.lock().ok().and_then(|slot| *slot)
+}
+
+/// Record the numbers attached to a batch of events, but only when that batch *is* the finish:
+/// the report belongs to a completed completion, and a provider that fails mid-stream has not
+/// spent a prompt the caller should bill against the cache.
+///
+/// The closure is what keeps this shared between two providers that accumulate usage in two
+/// different structs.
+pub(crate) fn record_when_finished(
+    slot: &Mutex<Option<Usage>>,
+    events: &[ProviderEvent],
+    usage: impl FnOnce() -> Usage,
+) {
+    if events
+        .iter()
+        .any(|event| matches!(event, ProviderEvent::Finished { .. }))
+    {
+        record_usage(slot, usage());
+    }
+}
+
 pub trait Provider: Send + Sync {
     fn name(&self) -> &str;
     fn model(&self) -> &str;
@@ -233,6 +372,15 @@ pub trait Provider: Send + Sync {
     /// window would corrupt the context metric.
     fn context_window(&self) -> Option<u64>;
     fn stream(&self, request: CompletionRequest) -> ProviderStream;
+    /// The accounting from the last completion this provider finished, when the endpoint reported
+    /// one. `None` is "nothing was said" — a provider that does not report usage keeps this
+    /// default, so no implementation is forced to invent a number to satisfy the trait.
+    ///
+    /// One instance keeps one slot, so concurrent turns sharing a provider overwrite each other:
+    /// the value is a point sample of the latest completion, not a ledger.
+    fn last_usage(&self) -> Option<Usage> {
+        None
+    }
     /// Downcasting hook for wrappers ([`EndpointChainProvider`] and tests). Providers that do
     /// not need it keep the default `None`.
     fn as_any(&self) -> Option<&dyn std::any::Any> {
@@ -331,11 +479,19 @@ fn build(config: &crate::config::Config) -> crate::Result<Option<Arc<dyn Provide
 pub struct FallbackProvider {
     primary: Arc<dyn Provider>,
     fallback: Arc<dyn Provider>,
+    /// Filled by the stream from whichever provider actually answered. Reading the children
+    /// directly would report an earlier turn's cache numbers when the primary failed before its
+    /// first token.
+    usage: UsageSlot,
 }
 
 impl FallbackProvider {
     pub fn new(primary: Arc<dyn Provider>, fallback: Arc<dyn Provider>) -> Self {
-        Self { primary, fallback }
+        Self {
+            primary,
+            fallback,
+            usage: usage_slot(),
+        }
     }
 }
 
@@ -352,23 +508,32 @@ impl Provider for FallbackProvider {
         self.primary.context_window()
     }
 
+    fn last_usage(&self) -> Option<Usage> {
+        read_usage(&self.usage)
+    }
+
     fn stream(&self, request: CompletionRequest) -> ProviderStream {
         let mut fallback_request = without_reasoning(request.clone());
         fallback_request.model = self.fallback.model().to_owned();
         Box::pin(FallbackStream {
             current: self.primary.stream(request),
+            current_provider: Arc::clone(&self.primary),
             pending: Some((self.fallback.clone(), fallback_request)),
             started: false,
+            usage: Arc::clone(&self.usage),
         })
     }
 }
 
 struct FallbackStream {
     current: ProviderStream,
+    /// The provider `current` belongs to, so a finish can be attributed to the right accounting.
+    current_provider: Arc<dyn Provider>,
     /// Held until needed: `Provider::stream` spawns the request eagerly, so building the
     /// fallback up front would send it twice.
     pending: Option<(Arc<dyn Provider>, CompletionRequest)>,
     started: bool,
+    usage: UsageSlot,
 }
 
 impl Stream for FallbackStream {
@@ -383,6 +548,11 @@ impl Stream for FallbackStream {
                     if !matches!(event, ProviderEvent::Retrying { .. }) {
                         self.started = true;
                     }
+                    if matches!(event, ProviderEvent::Finished { .. })
+                        && let Some(usage) = self.current_provider.last_usage()
+                    {
+                        record_usage(&self.usage, usage);
+                    }
                     return Poll::Ready(Some(Ok(event)));
                 }
                 Poll::Ready(Some(Err(err))) => {
@@ -393,6 +563,7 @@ impl Stream for FallbackStream {
                         return Poll::Ready(Some(Err(err)));
                     };
                     self.current = provider.stream(request);
+                    self.current_provider = provider;
                 }
                 other => return other,
             }
@@ -409,12 +580,18 @@ impl Stream for FallbackStream {
 /// another endpoint without corrupting the transcript.
 pub struct EndpointChainProvider {
     providers: Vec<Arc<dyn Provider>>,
+    /// Filled by the stream from the endpoint that answered, not from the first one in the
+    /// chain: after a failover the primary's slot still holds whatever it reported last time.
+    usage: UsageSlot,
 }
 
 impl EndpointChainProvider {
     pub fn new(providers: Vec<Arc<dyn Provider>>) -> Self {
         debug_assert!(!providers.is_empty());
-        Self { providers }
+        Self {
+            providers,
+            usage: usage_slot(),
+        }
     }
 
     /// How many endpoints the chain can try, primary first.
@@ -440,6 +617,10 @@ impl Provider for EndpointChainProvider {
         self.providers[0].context_window()
     }
 
+    fn last_usage(&self) -> Option<Usage> {
+        read_usage(&self.usage)
+    }
+
     fn stream(&self, request: CompletionRequest) -> ProviderStream {
         let mut pending = VecDeque::new();
         for provider in self.providers.iter().skip(1) {
@@ -451,8 +632,10 @@ impl Provider for EndpointChainProvider {
         }
         Box::pin(EndpointChainStream {
             current: self.providers[0].stream(request),
+            current_provider: Arc::clone(&self.providers[0]),
             pending,
             started: false,
+            usage: Arc::clone(&self.usage),
         })
     }
 
@@ -463,10 +646,14 @@ impl Provider for EndpointChainProvider {
 
 struct EndpointChainStream {
     current: ProviderStream,
+    /// The endpoint `current` belongs to, so the cache figures are attributed to the one that
+    /// actually answered.
+    current_provider: Arc<dyn Provider>,
     /// Held until needed: `Provider::stream` spawns the request eagerly, so building the
     /// fallbacks up front would send every endpoint the same prompt.
     pending: VecDeque<(Arc<dyn Provider>, CompletionRequest)>,
     started: bool,
+    usage: UsageSlot,
 }
 
 impl Stream for EndpointChainStream {
@@ -479,6 +666,11 @@ impl Stream for EndpointChainStream {
                     if !matches!(event, ProviderEvent::Retrying { .. }) {
                         self.started = true;
                     }
+                    if matches!(event, ProviderEvent::Finished { .. })
+                        && let Some(usage) = self.current_provider.last_usage()
+                    {
+                        record_usage(&self.usage, usage);
+                    }
                     return Poll::Ready(Some(Ok(event)));
                 }
                 Poll::Ready(Some(Err(err))) => {
@@ -490,6 +682,7 @@ impl Stream for EndpointChainStream {
                         return Poll::Ready(Some(Err(err)));
                     };
                     self.current = provider.stream(request);
+                    self.current_provider = provider;
                 }
                 other => return other,
             }
@@ -507,6 +700,7 @@ mod tests {
         events: Vec<std::result::Result<ProviderEvent, VikramError>>,
         seen_model: std::sync::Mutex<Vec<String>>,
         seen_messages: std::sync::Mutex<Vec<Vec<vikram_contracts::Block>>>,
+        usage: Option<Usage>,
     }
 
     impl MockProvider {
@@ -516,7 +710,14 @@ mod tests {
                 events,
                 seen_model: std::sync::Mutex::new(Vec::new()),
                 seen_messages: std::sync::Mutex::new(Vec::new()),
+                usage: None,
             }
+        }
+
+        /// What this provider claims the endpoint reported for its completion.
+        fn with_usage(mut self, usage: Usage) -> Self {
+            self.usage = Some(usage);
+            self
         }
 
         /// How many reasoning blocks each request this provider received carried.
@@ -544,6 +745,9 @@ mod tests {
         }
         fn context_window(&self) -> Option<u64> {
             None
+        }
+        fn last_usage(&self) -> Option<Usage> {
+            self.usage
         }
         fn stream(&self, request: CompletionRequest) -> ProviderStream {
             if let Ok(mut seen) = self.seen_model.lock() {
@@ -976,5 +1180,236 @@ mod tests {
             .expect("a configured model builds");
         assert_eq!(provider.model(), "primary-model");
         unsafe { std::env::remove_var("VIKRAM_PROVIDER_TEST_KEY") };
+    }
+
+    // ---- cache accounting ----------------------------------------------------------------
+
+    /// The same prompt reads as 90% cached on both wires even though they count it differently:
+    /// Anthropic's `input_tokens` excludes the cache, OpenAI's `prompt_tokens` contains it.
+    #[test]
+    fn cache_hit_rate_divides_reads_by_the_whole_prompt_in_either_wire_convention() {
+        let anthropic = Usage {
+            input_tokens: Some(1_000),
+            cache_read_tokens: Some(9_000),
+            cache_creation_tokens: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(
+            anthropic.cache_hit_rate(),
+            Some(0.9),
+            "reads over reads plus the plain input Anthropic reports separately"
+        );
+
+        let openai = Usage {
+            input_tokens: Some(10_000),
+            cached_prompt_tokens: Some(9_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            openai.cache_hit_rate(),
+            Some(0.9),
+            "cached_tokens is a subset of prompt_tokens, so the cached part is not added twice"
+        );
+    }
+
+    /// A write is a real prompt the cache did not answer, so a cold first turn reads as a
+    /// measured 0% rather than as "unknown" — the difference between "caching is off" and
+    /// "caching is on and this prompt was new".
+    #[test]
+    fn cache_writes_count_as_input_the_cache_did_not_answer() {
+        let cold = Usage {
+            input_tokens: Some(1_000),
+            cache_read_tokens: Some(0),
+            cache_creation_tokens: Some(3_000),
+            ..Default::default()
+        };
+        assert_eq!(cold.cache_hit_rate(), Some(0.0));
+    }
+
+    #[test]
+    fn cache_hit_rate_is_none_when_no_cache_figure_was_reported() {
+        let plain = Usage {
+            input_tokens: Some(120),
+            output_tokens: Some(7),
+            ..Default::default()
+        };
+        assert_eq!(
+            plain.cache_hit_rate(),
+            None,
+            "input without a cache figure is unknown, and 0% would be a fabricated measurement"
+        );
+        assert_eq!(Usage::default().cache_hit_rate(), None);
+    }
+
+    #[test]
+    fn cache_hit_rate_is_never_derived_from_a_missing_denominator() {
+        let orphan = Usage {
+            cache_read_tokens: Some(5_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            orphan.cache_hit_rate(),
+            None,
+            "a cached count with no prompt beside it would become a made-up 100%"
+        );
+    }
+
+    #[test]
+    fn cache_hit_rate_refuses_to_divide_by_an_empty_prompt() {
+        let empty = Usage {
+            input_tokens: Some(0),
+            cache_read_tokens: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(empty.cache_hit_rate(), None, "0/0 is unknown, not 100%");
+
+        let fully_cached = Usage {
+            input_tokens: Some(0),
+            cache_read_tokens: Some(5_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            fully_cached.cache_hit_rate(),
+            Some(1.0),
+            "a prompt served entirely from the cache really is a 100% hit"
+        );
+    }
+
+    #[test]
+    fn the_status_record_keeps_unknown_numbers_null() {
+        let usage = Usage {
+            input_tokens: Some(900),
+            output_tokens: Some(3),
+            cache_read_tokens: Some(100),
+            ..Default::default()
+        };
+
+        let record = usage.status_record();
+
+        assert_eq!(record["input_tokens"], serde_json::json!(900));
+        assert_eq!(record["cache_read_tokens"], serde_json::json!(100));
+        assert_eq!(record["cache_creation_tokens"], Value::Null);
+        assert_eq!(record["cached_prompt_tokens"], Value::Null);
+        assert_eq!(record["cache_hit_rate"], serde_json::json!(0.1));
+        assert_eq!(
+            record["cache_hit_rate"].as_f64(),
+            Some(0.1),
+            "the journal stores the derived rate, not a number a provider sent"
+        );
+    }
+
+    #[test]
+    fn a_provider_that_reports_no_usage_leaves_the_slot_unknown() {
+        let slot = usage_slot();
+
+        record_usage(&slot, Usage::default());
+
+        assert_eq!(
+            read_usage(&slot),
+            None,
+            "a provider with nothing to say must not turn unknown into a zeroed record"
+        );
+    }
+
+    #[test]
+    fn usage_is_recorded_only_when_the_batch_is_the_finish() {
+        let slot = usage_slot();
+        let reported = Usage {
+            input_tokens: Some(10),
+            cache_read_tokens: Some(90),
+            ..Default::default()
+        };
+
+        record_when_finished(&slot, &[ProviderEvent::TextDelta("hi".into())], || {
+            Usage::default()
+        });
+        assert_eq!(
+            read_usage(&slot),
+            None,
+            "a delta is not a completed completion"
+        );
+
+        record_when_finished(
+            &slot,
+            &[ProviderEvent::Finished {
+                input_tokens: Some(10),
+                output_tokens: None,
+            }],
+            || reported,
+        );
+        assert_eq!(read_usage(&slot), Some(reported));
+    }
+
+    #[tokio::test]
+    async fn a_fallback_reports_the_usage_of_the_provider_that_answered() {
+        let answered = Usage {
+            input_tokens: Some(10),
+            cache_read_tokens: Some(90),
+            ..Default::default()
+        };
+        let primary = Arc::new(MockProvider::new("primary-model", vec![Err(transient())]));
+        let fallback = Arc::new(
+            MockProvider::new(
+                "fallback-model",
+                vec![Ok(ProviderEvent::Finished {
+                    input_tokens: Some(10),
+                    output_tokens: None,
+                })],
+            )
+            .with_usage(answered),
+        );
+        let provider = FallbackProvider::new(primary.clone(), fallback.clone());
+        let _: Vec<_> = provider.stream(request()).collect::<Vec<_>>().await;
+
+        assert_eq!(
+            provider.last_usage(),
+            Some(answered),
+            "the cache figures belong to whoever spent the prompt, not to the primary that failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_chain_reports_the_usage_of_the_endpoint_that_answered() {
+        let answered = Usage {
+            input_tokens: Some(4_000),
+            cache_read_tokens: Some(1_000),
+            ..Default::default()
+        };
+        let first = Arc::new(MockProvider::new("first-model", vec![Err(transient())]));
+        let second = Arc::new(MockProvider::new("second-model", vec![Err(transient())]));
+        let third = Arc::new(
+            MockProvider::new(
+                "third-model",
+                vec![Ok(ProviderEvent::Finished {
+                    input_tokens: Some(4_000),
+                    output_tokens: None,
+                })],
+            )
+            .with_usage(answered),
+        );
+        let chain = EndpointChainProvider::new(vec![first, second, third]);
+        let _: Vec<_> = chain.stream(request()).collect::<Vec<_>>().await;
+
+        assert_eq!(chain.last_usage(), Some(answered));
+    }
+
+    #[tokio::test]
+    async fn a_wrapper_reports_no_usage_when_the_endpoint_reported_none() {
+        let primary = Arc::new(MockProvider::new(
+            "primary-model",
+            vec![Ok(ProviderEvent::Finished {
+                input_tokens: None,
+                output_tokens: None,
+            })],
+        ));
+        let fallback = Arc::new(MockProvider::new("fallback-model", vec![]));
+        let provider = FallbackProvider::new(primary, fallback);
+        let _: Vec<_> = provider.stream(request()).collect::<Vec<_>>().await;
+
+        assert_eq!(
+            provider.last_usage(),
+            None,
+            "an unreported completion stays unknown through the wrapper"
+        );
     }
 }

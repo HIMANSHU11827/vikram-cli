@@ -7,6 +7,7 @@
 //! it changing.
 
 pub mod error;
+pub mod hook;
 pub mod ids;
 pub mod journal;
 pub mod message;
@@ -16,7 +17,7 @@ pub mod ticket;
 pub mod trust;
 pub mod version;
 
-pub use error::{Result, ToolOutcome, VikramError};
+pub use error::{Result, VikramError};
 pub use journal::{Appended, InMemoryJournal, JournalRecord, JournalSink, NewRecord, RecordKind};
 pub use message::{Block, ImageSource, Message, Role, ToolCall};
 pub use meter::{CancellationToken, TokenMeter};
@@ -33,12 +34,14 @@ pub use version::{
 pub use ids::{
     AgentId, ApprovalId, AssignmentId, BotId, EffectId, EntityId, HiveId, HiveMessageId,
     HiveRosterId, ProfileId, ProjectId, RelationId, SessionId, TicketEventId, TicketId,
-    TicketMessageId, ToolCallId, TurnId, UserId, WorkspaceId,
+    TicketMessageId, ToolCallId, TurnId, UserId,
 };
 pub use ticket::*;
 
-/// The contract version this crate speaks. A component declaring a newer major than the host
-/// offers is refused at activation rather than failing at run time.
+/// The contract version this crate speaks. The runtime checks it at boot against the policy and
+/// journal it builds in, so a component declaring a newer major than the host offers is refused
+/// before the first turn rather than failing at run time. Plugin manifests do not declare
+/// contracts yet; when they do, activation is where the same check belongs.
 pub const HOST_CONTRACT: ContractSpec = ContractSpec::new(1, 0);
 
 #[cfg(test)]

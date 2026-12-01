@@ -70,8 +70,7 @@ before listing, no allowlist by default.
 
 - Scripts are classified by extension (`sh`, `bash`, `zsh`, `fish`, `py`, `js`, `mjs`,
   `cjs`, `ts`, `rb`, `pl`, `ps1`, `lua`).
-- `Loader::read_resource` refuses a script outright (`UntrustedScript`); `read_script` only
-  works at `Builtin`, `Verified` or `UserTrusted`.
+- `Loader::read_resource` refuses a script outright (`UntrustedScript`).
 - Nothing executes them. Shell execution goes through the shell tool and the normal
   approval path; there is no sandbox.
 - `allowed-tools` is not enforcement — do not rely on it for safety.

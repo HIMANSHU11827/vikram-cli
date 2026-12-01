@@ -3,7 +3,7 @@
 > Verified against `101895d` on 2026-11-27. Claims below were checked against the code; anything unverified was removed.
 
 Hooks are the extension surface for modifying the agent turn. A plugin contributes hooks through
-its manifest; the host evaluates them at 14 points across the turn loop
+its manifest; the host evaluates them at 17 points across the turn loop
 (`crates/vikram-runtime/src/hooks.rs`). Nothing is replaced: the default context assembly, model
 call and tool execution still run, and the hook changes what they receive.
 
@@ -15,9 +15,12 @@ call and tool execution still run, and the hook changes what they receive.
 | `user_input` | A user message enters a turn, before it is durable | `agents` | The message text (rewritable) |
 | `turn_start` | The turn is accepted, about to assemble context | `agents` | The request text |
 | `context_build` | System prefix assembled, before the transcript is fitted | `agents` | The assembled context text |
+| `pre_compact` | The transcript is over budget and a fold is about to run (auto or `/compact`) | `agents` | Fold trigger details; `deny` vetoes the fold |
+| `post_compact` | The transcript was folded and the shortened version is live | `agents` | Fold report (folded/kept/token counts) |
 | `memory_recall` | Long-term memory is being read into the context | `tools` | Recalled text (withhold/rewrite) |
 | `model_request` | The completion request is built, before it is sent | `agents` | Request text; may cap output |
 | `tool_call` | A tool call is about to be judged by policy and run | `tools` | Tool name + arguments |
+| `approval_request` | Policy judged a call as needing operator approval, before the prompt is shown | `tools` | Verb, resource, reason; `deny` refuses without asking |
 | `memory_write` | A `memory.*` call is about to be judged and run | `tools` | Tool name + arguments |
 | `tool_result` | A tool returned, before its output is committed | `tools` | Tool name, arguments, result |
 | `response_delivery` | Assistant prose is about to be committed | `agents` | The reply text (rewritable) |
@@ -26,8 +29,9 @@ call and tool execution still run, and the hook changes what they receive.
 | `delegation_end` | A delegated answer is handed back | `agents` | Delegation details |
 | `session_end` | A session leaves the live set | `agents` | — |
 
-A tool-surface point (`tool_call`, `tool_result`, `memory_recall`, `memory_write`) requires the
-`tools` permission and accepts a `tool` glob; every other point requires `agents`. A `tool_call`
+A tool-surface point (`tool_call`, `approval_request`, `tool_result`, `memory_recall`,
+`memory_write`) requires the `tools` permission and accepts a `tool` glob; every other point
+requires `agents`. A `tool_call`
 hook therefore judges rewritten arguments, and a `tool_result` hook can withhold or replace content
 before the model sees it.
 

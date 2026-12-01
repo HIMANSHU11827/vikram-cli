@@ -157,6 +157,18 @@ impl EvolutionStore {
             .map_err(|e| EvolutionError::Store(e.to_string()))?;
         Ok(row)
     }
+    /// Attach feedback to a recorded experience. `None` clears the field. Returns false when no
+    /// row matches the id.
+    pub fn set_experience_feedback(&self, id: &str, feedback: Option<&str>) -> Result<bool> {
+        let conn = self.lock();
+        let changed = conn
+            .execute(
+                "UPDATE experiences SET feedback=?1 WHERE id=?2",
+                params![feedback, id],
+            )
+            .map_err(|e| EvolutionError::Store(e.to_string()))?;
+        Ok(changed > 0)
+    }
     pub fn list_experiences(
         &self,
         agent_id: Option<&str>,
@@ -313,10 +325,7 @@ impl EvolutionStore {
     }
     pub fn delete_memory(&self, id: &str) -> Result<bool> {
         let conn = self.lock();
-        let n = conn
-            .execute("DELETE FROM memory_entries WHERE id=?1", params![id])
-            .map_err(|e| EvolutionError::Store(e.to_string()))?;
-        Ok(n > 0)
+        delete_memory_conn(&conn, id)
     }
     pub fn count_memory(&self) -> Result<usize> {
         let now = crate::types::now_ms() as i64;
@@ -349,12 +358,93 @@ impl EvolutionStore {
     pub fn save_proposal(&self, p: &LearningProposal) -> Result<()> {
         let details = to_json(&p.details)?;
         let conn = self.lock();
+        // Dedupe at the source: a second identical pending proposal reuses the row already
+        // queued instead of piling a duplicate on top of it. Kind + summary is the identity
+        // this table exposes; target/scope live inside `details`, so an equal summary with a
+        // different payload is still the same decision and must not be queued twice.
+        if p.status == ProposalStatus::Pending {
+            let existing: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM proposals WHERE status='pending' AND kind=?1 AND summary=?2 LIMIT 1",
+                    params![p.kind.as_str(), p.summary],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| EvolutionError::Store(e.to_string()))?;
+            if existing.as_deref().is_some_and(|id| id != p.id) {
+                return Ok(());
+            }
+        }
         conn.execute(
             "INSERT OR REPLACE INTO proposals (id,experience_id,agent_id,kind,summary,details,confidence,requires_approval,created_ms,status)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             params![p.id, p.experience_id, p.agent_id, p.kind.as_str(), p.summary, details, p.confidence, p.requires_approval as i64, p.created_ms as i64, p.status.as_str()],
         ).map_err(|e| EvolutionError::Store(e.to_string()))?;
         Ok(())
+    }
+
+    /// Persist a `record_issue` as bookkeeping and apply it immediately: recording a failure is
+    /// not a decision that needs a human, so the row is stored `applied` and never queues for
+    /// approval. Idempotent — an existing `record_issue` with the same summary (pending or
+    /// applied) is reused, and identical pending duplicates are collapsed into it, so the same
+    /// failure is recorded once instead of once per turn. Returns the id that now holds the record.
+    ///
+    /// `details` keeps the row's payload and folds each repeat into an `occurrences` count with
+    /// the latest payload under `latest`, so a repeated failure is still visible after the first.
+    pub fn apply_record_issue(&self, p: &LearningProposal) -> Result<String> {
+        let details = to_json(&p.details)?;
+        let conn = self.lock();
+        let existing: Option<(String, String)> = conn
+            .query_row(
+                "SELECT id, details FROM proposals WHERE kind='record_issue' AND summary=?1 \
+                 ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, created_ms ASC LIMIT 1",
+                params![p.summary],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| EvolutionError::Store(e.to_string()))?;
+        if let Some((id, previous)) = existing {
+            // Drain a backlog too: identical pending records are bookkeeping that was never a
+            // human decision, so collapse them into the one row we keep instead of promoting a
+            // pile of duplicates into "applied".
+            conn.execute(
+                "DELETE FROM proposals WHERE kind='record_issue' AND summary=?1 AND status='pending' AND id<>?2",
+                params![p.summary, id],
+            )
+            .map_err(|e| EvolutionError::Store(e.to_string()))?;
+            conn.execute(
+                "UPDATE proposals SET status='applied', requires_approval=0 WHERE id=?1",
+                params![id],
+            )
+            .map_err(|e| EvolutionError::Store(e.to_string()))?;
+            let mut merged: serde_json::Value =
+                from_json(&previous).unwrap_or_else(|_| serde_json::json!({}));
+            if let serde_json::Value::Object(map) = &mut merged {
+                let occurrences = map
+                    .get("occurrences")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(1)
+                    + 1;
+                map.insert(
+                    "occurrences".to_string(),
+                    serde_json::Value::from(occurrences),
+                );
+                map.insert("latest".to_string(), p.details.clone());
+                let merged_json = to_json(&merged)?;
+                conn.execute(
+                    "UPDATE proposals SET details=?1, requires_approval=0 WHERE id=?2",
+                    params![merged_json, id],
+                )
+                .map_err(|e| EvolutionError::Store(e.to_string()))?;
+            }
+            return Ok(id);
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO proposals (id,experience_id,agent_id,kind,summary,details,confidence,requires_approval,created_ms,status)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![p.id, p.experience_id, p.agent_id, ProposalKind::RecordIssue.as_str(), p.summary, details, p.confidence, 0i64, p.created_ms as i64, ProposalStatus::Applied.as_str()],
+        ).map_err(|e| EvolutionError::Store(e.to_string()))?;
+        Ok(p.id.clone())
     }
     pub fn list_proposals(&self, status: Option<&str>) -> Result<Vec<LearningProposal>> {
         let conn = self.lock();
@@ -782,6 +872,16 @@ pub(crate) fn save_memory_conn(conn: &Connection, m: &MemoryEntry) -> Result<()>
         params![m.id, m.layer.as_str(), m.scope, m.key, m.value, m.status.as_str(), m.confidence, m.source_experience, m.provenance, m.created_ms as i64, m.updated_ms as i64, m.expires_ms.map(|x|x as i64), m.superseded_by],
     ).map_err(|e| EvolutionError::Store(e.to_string()))?;
     Ok(())
+}
+
+/// Delete one memory row on an already-locked connection — the same
+/// statement as [`EvolutionStore::delete_memory`], for use inside
+/// [`EvolutionStore::transact`].
+pub(crate) fn delete_memory_conn(conn: &Connection, id: &str) -> Result<bool> {
+    let n = conn
+        .execute("DELETE FROM memory_entries WHERE id=?1", params![id])
+        .map_err(|e| EvolutionError::Store(e.to_string()))?;
+    Ok(n > 0)
 }
 
 /// Find the live entry for `(layer, scope, key)` on an already-locked
@@ -1651,5 +1751,122 @@ mod tests {
         assert!(memories.iter().any(|m| m.id == "mem-dead-new"));
         // Live rows are never pruned even when old.
         assert!(memories.iter().any(|m| m.id == "mem-live"));
+    }
+
+    #[test]
+    fn two_identical_pending_proposals_are_one_row() {
+        let store = EvolutionStore::open_in_memory().unwrap();
+        let now = now_ms();
+        store
+            .save_proposal(&proposal("p1", ProposalStatus::Pending, now))
+            .unwrap();
+        store
+            .save_proposal(&proposal("p2", ProposalStatus::Pending, now + 1))
+            .unwrap();
+        let pending = store.list_proposals(Some("pending")).unwrap();
+        assert_eq!(
+            pending.len(),
+            1,
+            "an identical pending proposal is reused, not queued twice"
+        );
+        assert_eq!(pending[0].id, "p1");
+
+        // A different summary is a different decision and still queues.
+        let mut other = proposal("p3", ProposalStatus::Pending, now + 2);
+        other.summary = "a distinct issue".to_string();
+        store.save_proposal(&other).unwrap();
+        assert_eq!(store.list_proposals(Some("pending")).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn record_issue_bookkeeping_is_applied_immediately_and_once() {
+        let store = EvolutionStore::open_in_memory().unwrap();
+        let mut first = proposal("issue-1", ProposalStatus::Pending, 1);
+        first.details = serde_json::json!({"errors": ["boom-1"], "outcome": "failure"});
+        assert_eq!(store.apply_record_issue(&first).unwrap(), "issue-1");
+        assert!(
+            store.list_proposals(Some("pending")).unwrap().is_empty(),
+            "recording an issue is bookkeeping and never queues for approval"
+        );
+        let applied = store.list_proposals(Some("applied")).unwrap();
+        assert_eq!(applied.len(), 1);
+        assert!(!applied[0].requires_approval);
+        assert_eq!(applied[0].details["errors"][0], "boom-1");
+
+        // The same summary again folds into the same applied record, not a second row.
+        let mut second = proposal("issue-2", ProposalStatus::Pending, 2);
+        second.details = serde_json::json!({"errors": ["boom-2"], "outcome": "failure"});
+        assert_eq!(
+            store.apply_record_issue(&second).unwrap(),
+            "issue-1",
+            "a repeat reuses the applied record"
+        );
+        let applied = store.list_proposals(Some("applied")).unwrap();
+        assert_eq!(applied.len(), 1, "a repeat must not add a second row");
+        assert_eq!(applied[0].details["occurrences"], 2);
+        assert_eq!(applied[0].details["latest"]["errors"][0], "boom-2");
+    }
+
+    #[test]
+    fn applying_a_record_issue_drains_a_legacy_pending_backlog() {
+        let store = EvolutionStore::open_in_memory().unwrap();
+        // A pre-dedupe database can hold several identical pending rows; seed that shape raw.
+        {
+            let conn = store.lock();
+            for (id, created) in [("d1", 1i64), ("d2", 2), ("d3", 3)] {
+                conn.execute(
+                    "INSERT INTO proposals (id,experience_id,agent_id,kind,summary,details,confidence,requires_approval,created_ms,status)
+                     VALUES (?1,NULL,'a','record_issue','s','{}',0.5,1,?2,'pending')",
+                    rusqlite::params![id, created],
+                )
+                .unwrap();
+            }
+        }
+        assert_eq!(store.list_proposals(Some("pending")).unwrap().len(), 3);
+        let mut fresh = proposal("d4", ProposalStatus::Pending, 4);
+        fresh.details = serde_json::json!({"errors": ["boom"]});
+        store.apply_record_issue(&fresh).unwrap();
+        assert!(
+            store.list_proposals(Some("pending")).unwrap().is_empty(),
+            "a backlog of identical issue records is bookkeeping, not a queue"
+        );
+        assert_eq!(store.list_proposals(Some("applied")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn experience_feedback_round_trips_and_clears() {
+        let store = EvolutionStore::open_in_memory().unwrap();
+        store.save_experience(&experience("exp-1", 1)).unwrap();
+
+        assert!(
+            store
+                .set_experience_feedback("exp-1", Some("too terse"))
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .get_experience("exp-1")
+                .unwrap()
+                .unwrap()
+                .feedback
+                .as_deref(),
+            Some("too terse")
+        );
+
+        assert!(store.set_experience_feedback("exp-1", None).unwrap());
+        assert!(
+            store
+                .get_experience("exp-1")
+                .unwrap()
+                .unwrap()
+                .feedback
+                .is_none()
+        );
+
+        assert!(
+            !store
+                .set_experience_feedback("exp-missing", Some("x"))
+                .unwrap()
+        );
     }
 }

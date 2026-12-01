@@ -335,6 +335,10 @@ impl SelfEvaluationEngine {
     ///   `metadata.duration_ms` / `metadata.tokens_used` keys producers may
     ///   record (`0` when nothing recorded them).
     ///
+    /// - `skill_effectiveness` — share of experiences that had an injected
+    ///   skill (`metadata.context.injected` entries prefixed `skill:`) and
+    ///   succeeded (`0.0` when no experience recorded an injected skill).
+    ///
     /// Everything else is *not measured*: it is reported as `0.0` and named in
     /// the `not measured from store data` note by
     /// [`NOT_MEASURED_FIELDS`].
@@ -345,22 +349,22 @@ impl SelfEvaluationEngine {
         )?;
         // Counts and averages always come from the *same* window: the recent
         // one when it holds enough samples, else the whole recorded history.
-        let (counts, avg_duration_ms, avg_tokens, window_label) =
-            if stats.recent.total >= metrics::MIN_SAMPLE {
-                (
-                    stats.recent,
-                    stats.recent_avg_duration_ms,
-                    stats.recent_avg_tokens,
-                    format!("the last {}h", metrics::DEFAULT_WINDOW_MS / 3_600_000),
-                )
-            } else {
-                (
-                    stats.all_time,
-                    stats.all_time_avg_duration_ms,
-                    stats.all_time_avg_tokens,
-                    "all recorded history".to_string(),
-                )
-            };
+        let all_time = stats.recent.total < metrics::MIN_SAMPLE;
+        let (counts, avg_duration_ms, avg_tokens, window_label) = if !all_time {
+            (
+                stats.recent,
+                stats.recent_avg_duration_ms,
+                stats.recent_avg_tokens,
+                format!("the last {}h", metrics::DEFAULT_WINDOW_MS / 3_600_000),
+            )
+        } else {
+            (
+                stats.all_time,
+                stats.all_time_avg_duration_ms,
+                stats.all_time_avg_tokens,
+                "all recorded history".to_string(),
+            )
+        };
         let data_points = counts.total;
         let sufficient_data = data_points >= metrics::MIN_SAMPLE;
 
@@ -388,6 +392,50 @@ impl SelfEvaluationEngine {
             NOT_MEASURED_FIELDS.join(", ")
         ));
 
+        // `skill_effectiveness` is the one field the injected-artifact attribution
+        // (`metadata.context.injected`) can now answer: the share of this task type's
+        // experiences that carried at least one injected skill and still succeeded.
+        // No injected-skill experiences means "not measured", reported as 0.0.
+        let scanned = self
+            .store
+            .list_experiences(None, SKILL_EFFECTIVENESS_SCAN)
+            .unwrap_or_default();
+        let skill_experiences: Vec<&crate::types::Experience> = scanned
+            .iter()
+            .filter(|e| {
+                e.task_category == benchmark.task_type
+                    && (all_time || e.timestamp_ms + metrics::DEFAULT_WINDOW_MS >= now_ms())
+            })
+            .filter(|e| {
+                e.metadata
+                    .get("context")
+                    .and_then(|c| c.get("injected"))
+                    .and_then(|i| i.as_array())
+                    .is_some_and(|items| {
+                        items
+                            .iter()
+                            .any(|i| i.as_str().is_some_and(|s| s.starts_with("skill:")))
+                    })
+            })
+            .collect();
+        let skill_effectiveness = if skill_experiences.is_empty() {
+            notes.push(
+                "skill_effectiveness not measured: no experience recorded an injected skill"
+                    .to_string(),
+            );
+            0.0
+        } else {
+            let successes = skill_experiences
+                .iter()
+                .filter(|e| e.outcome == crate::types::ExperienceOutcome::Success)
+                .count();
+            notes.push(format!(
+                "skill_effectiveness from {} experience(s) with an injected skill",
+                skill_experiences.len()
+            ));
+            rate(successes, skill_experiences.len())
+        };
+
         let metrics = PerformanceMetrics {
             task_completion_rate: rate(counts.non_failure(), counts.total),
             task_correctness: rate(counts.success, counts.total),
@@ -404,7 +452,7 @@ impl SelfEvaluationEngine {
             recovery_rate: 0.0,
             regression_rate: 0.0,
             user_corrections: counts.with_corrections as u32,
-            skill_effectiveness: 0.0,
+            skill_effectiveness,
         };
 
         Ok(BenchmarkSample {
@@ -526,8 +574,10 @@ const NOT_MEASURED_FIELDS: &[&str] = &[
     "resource_consumption",
     "recovery_rate",
     "regression_rate",
-    "skill_effectiveness",
 ];
+
+/// Upper bound on experiences scanned for `skill_effectiveness` attribution.
+const SKILL_EFFECTIVENESS_SCAN: usize = 500;
 
 /// Outcome of evaluating one benchmark against recorded experiences.
 #[derive(Clone, Debug)]

@@ -292,6 +292,7 @@ pub fn disable() -> Result<String, ServiceError> {
 }
 
 /// Whether a unit file is in place.
+#[cfg(test)]
 pub fn is_installed(spec: &Spec) -> bool {
     unit_path(platform(), &spec.home).is_some_and(|path| path.exists())
 }

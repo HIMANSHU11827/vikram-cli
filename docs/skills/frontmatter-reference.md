@@ -183,7 +183,7 @@ also reaches `vikram.tags`.
 | `AlreadyExists { name, path }` | create, import, duplicate or export target already exists |
 | `MissingDependency { owner, name }` | a **bundle** names a member the catalog does not have |
 | `CircularDependency { chain }` | declared, never constructed |
-| `UntrustedScript { name, level }` | `Loader::read_resource` on a script, or `read_script` at a level where `allows_scripts()` is false |
+| `UntrustedScript { name, level }` | `Loader::read_resource` on a script |
 | `TooLarge { what, size, limit }` | description over 1024 bytes, or a resource over its read budget |
 | `MissingResource { name, rel }` | resource absent, or any resource read on a builtin |
 | `UpdateConflict { name, path }` | rollback found local edits |

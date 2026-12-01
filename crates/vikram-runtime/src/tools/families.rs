@@ -19,7 +19,10 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use vikram_contracts::ActionKind;
+
 use crate::tools::ToolSpec;
+use crate::tools::core::ToolGate;
 
 /// The catalogue is grouped by what a tool is *for*, not by which file it lives in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -46,7 +49,9 @@ pub enum ToolFamily {
     Plugins,
     /// Playback of music or video.
     Media,
-    /// The browser and deployment: anything that acts on a host this one does not own.
+    /// The browser: driving pages in the Chromium session the host can launch.
+    Browser,
+    /// Deployment to a host this one does not own.
     Remote,
     /// Screenshots, synthetic input, OCR, clipboard, notifications.
     Desktop,
@@ -69,6 +74,7 @@ impl ToolFamily {
             ToolFamily::Messaging => "messaging",
             ToolFamily::Plugins => "plugins",
             ToolFamily::Media => "media",
+            ToolFamily::Browser => "browser",
             ToolFamily::Remote => "remote",
             ToolFamily::Desktop => "desktop",
             ToolFamily::Meta => "meta",
@@ -91,21 +97,33 @@ pub struct SessionFacts {
     pub gateway: bool,
     /// A media player binary is on `PATH`.
     pub media: bool,
+    /// A Chromium-family browser binary is on `PATH` or at a well-known location.
+    pub browser: bool,
 }
 
 /// The hard ceiling a request's tool declarations must fit under. Both numbers are deliberate:
 /// above forty tools the model starts forgetting what it was given, and the schema block is the one
 /// part of the prompt an operator can shrink without losing the conversation.
 ///
-/// The token ceiling is measured against the core set, not guessed: the working set plus the
-/// improvisation kit costs about 3,700 tokens on its own, so a 4,000 ceiling left no room for any
-/// inferred family and quietly turned every fact into decoration — a source workspace asked for
-/// code intelligence and got the same eighteen tools back. Five thousand fits the core set and one
-/// whole inferred family, and still refuses the rest: with every fact true the surface is 39 tools
-/// at 6,159 tokens, so the ceiling is what keeps a request from growing back to the 14,461 tokens
-/// this policy replaced.
+/// The token figure is measured through the one estimator that prices schema blocks at all
+/// ([`crate::context_engine::tool_schema_tokens`], pinned at the top of its calibration clamp), not
+/// guessed. The core set is 21 tools at 10,650 tokens; core plus code intelligence is 29 tools at
+/// ~13,550; core plus fs is 27 tools at ~13,350. A 4,000 ceiling admitted no inferred family and
+/// quietly turned every fact into decoration — a source workspace asked for symbol tools and got the
+/// same eighteen back — and 5,000 did the same once the ceiling and the budget priced schemas with
+/// one estimator instead of two. 13,700 is the smallest value that admits the default surface and
+/// one whole inferred family with a little room for a sticky discovery; the next family still does
+/// not fit, and on a flood of unclassified names [`MAX_TOOLS`] binds first, so this ceiling stays a
+/// backstop rather than the only limit.
+///
+/// 13,700 is an exact fit plus slack, not a round number: it is the measured price of the
+/// twenty-one core declarations plus the eight code-intelligence ones (~13,550), byte for byte as
+/// `catalogue.rs` writes their prose, plus ~150 tokens of headroom. Editing a description in
+/// `catalogue.rs`, or adding a property to a tool's schema, moves that price — re-measure with the
+/// `surface_tests` prints in `core.rs` and update this constant (and the core-set figure above) in
+/// the same change, or admission starts trimming a family to pay for a sentence.
 pub const MAX_TOOLS: usize = 40;
-pub const MAX_SCHEMA_TOKENS: u64 = 5000;
+pub const MAX_SCHEMA_TOKENS: u64 = 13_700;
 
 /// The families a session with these facts is sent. Pure: the same facts always give the same set,
 /// which is what makes the policy testable without a machine attached.
@@ -127,56 +145,498 @@ pub fn families_for(facts: SessionFacts) -> BTreeSet<ToolFamily> {
     if facts.media {
         families.insert(ToolFamily::Media);
     }
+    if facts.browser {
+        families.insert(ToolFamily::Browser);
+    }
     families
+}
+
+/// One row of the catalogue: a family, the gate every tool in the row shares, and the registered
+/// names it covers.
+///
+/// The family and the gate sit in the same row because they classify the same name. Two tables over
+/// one name is how a tool came to be classified for a posture and unclassified for a family with
+/// nothing failing; one row per registered name is the shape that cannot drift, and the invariant
+/// test below walks the real registry to keep it that way.
+struct Class {
+    family: ToolFamily,
+    gate: ToolGate,
+    names: &'static [&'static str],
+}
+
+const fn class(
+    family: ToolFamily,
+    action: ActionKind,
+    destructive: bool,
+    interactive: bool,
+    names: &'static [&'static str],
+) -> Class {
+    Class {
+        family,
+        gate: ToolGate {
+            action,
+            destructive,
+            interactive,
+        },
+        names,
+    }
+}
+
+/// Every registered tool, exactly once. `family_of` and `core::gate_for` are two views of this one
+/// table: the family decides which schema set a request carries, the gate decides whether the
+/// posture may see it. A name this build does not register — an extension family, a plugin
+/// callable, an MCP server's tool — is not in here, and each view falls back to its prefix rule.
+const CATALOGUE: &[Class] = &[
+    // The working set: a turn can do real work without asking for anything else. `update_plan` is
+    // the one write-shaped name that keeps the Read gate — its permission is `Write` with no side
+    // effect, and a read-only posture still needs it to say what it is doing.
+    class(
+        ToolFamily::Core,
+        ActionKind::Read,
+        false,
+        false,
+        &[
+            "fs.glob",
+            "fs.list",
+            "fs.read",
+            "git",
+            "memory.search",
+            "output.read",
+            "search.text",
+            "skill.load",
+            "tools.search",
+            "update_plan",
+            "worker.collect",
+            "worker.status",
+        ],
+    ),
+    class(
+        ToolFamily::Core,
+        ActionKind::Write,
+        false,
+        false,
+        &["fs.edit", "fs.patch", "fs.write", "memory.save"],
+    ),
+    class(
+        ToolFamily::Core,
+        ActionKind::Execute,
+        false,
+        false,
+        &["shell.run", "verify"],
+    ),
+    // The improvisation kit: look something up, remember it, hand a job to a worker. Not "nice to
+    // have" — their absence is what makes a model reach for `shell.run` to imitate a capability it
+    // was never shown.
+    class(
+        ToolFamily::Core,
+        ActionKind::Network,
+        false,
+        false,
+        &["web.search"],
+    ),
+    class(
+        ToolFamily::Core,
+        ActionKind::Delegate,
+        false,
+        false,
+        &["spawn_worker"],
+    ),
+    // Needs a human at the keyboard: an unattended run cannot answer, so the schema is dead.
+    class(
+        ToolFamily::Core,
+        ActionKind::Read,
+        false,
+        true,
+        &["ask_user"],
+    ),
+    // Auxiliary file work a core tool does not cover. `fs.delete` is the irreversible one; a move,
+    // copy or append is an ordinary write whose arguments policy judges per call.
+    class(
+        ToolFamily::Fs,
+        ActionKind::Read,
+        false,
+        false,
+        &["doc.read"],
+    ),
+    class(
+        ToolFamily::Fs,
+        ActionKind::Write,
+        false,
+        false,
+        &["db.backup", "fs.append", "fs.copy", "fs.move"],
+    ),
+    class(
+        ToolFamily::Fs,
+        ActionKind::Write,
+        true,
+        false,
+        &["fs.delete"],
+    ),
+    // Deeper research than one `web.search`: several queries merged into one digest, and a second
+    // model asked the same question. Deferred, and reachable by search.
+    class(
+        ToolFamily::Search,
+        ActionKind::Network,
+        false,
+        false,
+        &["cross_check", "research"],
+    ),
+    // Command running beyond `shell.run` and `verify`: PTY, build/test verbs, git writes. The
+    // read-only git verbs and the system probes stay readable in plan mode; `task` writes runtime
+    // state; the rest run something.
+    class(
+        ToolFamily::Shell,
+        ActionKind::Read,
+        false,
+        false,
+        &[
+            "git.diff",
+            "git.log",
+            "git.status",
+            "git_diff",
+            "git_log",
+            "git_status",
+            "system.status",
+            "system.threats",
+        ],
+    ),
+    class(
+        ToolFamily::Shell,
+        ActionKind::Write,
+        false,
+        false,
+        &["task"],
+    ),
+    class(
+        ToolFamily::Shell,
+        ActionKind::Execute,
+        false,
+        false,
+        &[
+            "build.run",
+            "build_check",
+            "diagnostics.collect",
+            "git.branch",
+            "git.commit",
+            "git.stash",
+            "git_branch",
+            "git_commit",
+            "git_stash",
+            "process",
+            "terminal",
+            "terminal.exec",
+            "test.run",
+            "test_run",
+        ],
+    ),
+    // LSP, the code index, and symbol search. Building the index writes; reading through it does
+    // not.
+    class(
+        ToolFamily::CodeIntelligence,
+        ActionKind::Read,
+        false,
+        false,
+        &[
+            "code.review",
+            "code_search",
+            "lsp.definition",
+            "lsp.diagnostics",
+            "lsp.hover",
+            "lsp.references",
+            "lsp.symbols",
+        ],
+    ),
+    class(
+        ToolFamily::CodeIntelligence,
+        ActionKind::Write,
+        false,
+        false,
+        &["codeindex"],
+    ),
+    // Durable memory and recall across sessions. Deleting a memory or a relation is irreversible.
+    class(
+        ToolFamily::Memory,
+        ActionKind::Read,
+        false,
+        false,
+        &["memory.list", "session.read", "session.search"],
+    ),
+    class(
+        ToolFamily::Memory,
+        ActionKind::Write,
+        false,
+        false,
+        &["memory.consolidate", "memory.note"],
+    ),
+    class(
+        ToolFamily::Memory,
+        ActionKind::Write,
+        true,
+        false,
+        &["memory.delete", "relation"],
+    ),
+    // Delegation, hives, workers, bots, and the shared work board.
+    class(
+        ToolFamily::Agents,
+        ActionKind::Read,
+        false,
+        false,
+        &[
+            "bot.list",
+            "bot.show",
+            "hive.list",
+            "hive.show",
+            "kanban.list",
+            "kanban.show",
+            "ticket.assignments",
+            "ticket.list",
+            "ticket.show",
+            "worker.list",
+        ],
+    ),
+    class(
+        ToolFamily::Agents,
+        ActionKind::Write,
+        false,
+        false,
+        &[
+            "bot.create",
+            "hive.add_member",
+            "hive.create",
+            "hive.remove_member",
+            "kanban.claim",
+            "kanban.create",
+            "kanban.update",
+            "ticket.add_participant",
+            "ticket.assign",
+            "ticket.create",
+            "ticket.message",
+            "ticket.remove_participant",
+        ],
+    ),
+    class(
+        ToolFamily::Agents,
+        ActionKind::Delegate,
+        false,
+        false,
+        &[
+            "bot.run",
+            "hive.delegate",
+            "worker.cancel",
+            "worker.note",
+            "worker.notes",
+            "worker.resume",
+            "worker.stop",
+        ],
+    ),
+    class(
+        ToolFamily::Agents,
+        ActionKind::Write,
+        true,
+        false,
+        &["hive.delete"],
+    ),
+    // Message drafting and reacting: needs a gateway that can send, and a human to answer.
+    class(
+        ToolFamily::Messaging,
+        ActionKind::Read,
+        false,
+        true,
+        &[
+            "message.card",
+            "message.draft",
+            "message.poll",
+            "message.react",
+        ],
+    ),
+    // The plugin lifecycle. The read-only verbs keep the Read gate; running a plugin executes;
+    // enabling one writes; installing or removing one is irreversible.
+    class(
+        ToolFamily::Plugins,
+        ActionKind::Read,
+        false,
+        false,
+        &[
+            "plugin.deps",
+            "plugin.inspect",
+            "plugin.list",
+            "plugin.validate",
+        ],
+    ),
+    class(
+        ToolFamily::Plugins,
+        ActionKind::Write,
+        false,
+        false,
+        &["plugin.disable", "plugin.enable"],
+    ),
+    class(
+        ToolFamily::Plugins,
+        ActionKind::Execute,
+        false,
+        false,
+        &["plugin.execute"],
+    ),
+    class(
+        ToolFamily::Plugins,
+        ActionKind::Write,
+        true,
+        false,
+        &["plugin.install", "plugin.uninstall"],
+    ),
+    // Playback of music or video.
+    class(
+        ToolFamily::Media,
+        ActionKind::Read,
+        false,
+        false,
+        &["media.status"],
+    ),
+    class(
+        ToolFamily::Media,
+        ActionKind::Execute,
+        false,
+        false,
+        &["media.play", "media.stop"],
+    ),
+    // The browser: driving pages in the Chromium session the host can launch. Fetching a page is
+    // a network read; driving one runs something on the page.
+    class(
+        ToolFamily::Browser,
+        ActionKind::Read,
+        false,
+        false,
+        &[
+            "browser.sessions",
+            "browser.text",
+            "browser.tabs",
+            "browser.find",
+            "browser.a11y",
+        ],
+    ),
+    class(
+        ToolFamily::Browser,
+        ActionKind::Network,
+        false,
+        false,
+        &[
+            "browser.dom",
+            "browser.fetch",
+            "browser.links",
+            "browser.navigate",
+            "browser.open",
+            "browser.screenshot",
+            "browser.tab.open",
+        ],
+    ),
+    class(
+        ToolFamily::Browser,
+        ActionKind::Execute,
+        false,
+        false,
+        &[
+            "browser.click",
+            "browser.close",
+            "browser.eval",
+            "browser.scroll",
+            "browser.select",
+            "browser.submit",
+            "browser.tab.close",
+            "browser.tab.switch",
+            "browser.type",
+            "browser.upload",
+        ],
+    ),
+    // Deployment runs something on a host this one does not own.
+    class(
+        ToolFamily::Remote,
+        ActionKind::Execute,
+        false,
+        false,
+        &["deploy.run"],
+    ),
+    // Screenshots, synthetic input, OCR, clipboard, notifications.
+    class(
+        ToolFamily::Desktop,
+        ActionKind::Read,
+        false,
+        false,
+        &[
+            "computer.clipboard_read",
+            "computer.look",
+            "computer.ocr",
+            "computer.read_screen",
+            "computer.status",
+            "computer.windows",
+        ],
+    ),
+    class(
+        ToolFamily::Desktop,
+        ActionKind::Write,
+        false,
+        false,
+        &["computer.clipboard_write", "computer.screenshot"],
+    ),
+    class(
+        ToolFamily::Desktop,
+        ActionKind::Execute,
+        false,
+        false,
+        &[
+            "computer.click",
+            "computer.key",
+            "computer.notify",
+            "computer.scroll",
+            "computer.type",
+        ],
+    ),
+    // Self-description is not free: the ledger, the permission probe and the skill browser are all
+    // reachable through `tools.search`, so they do not ride every request.
+    class(
+        ToolFamily::Meta,
+        ActionKind::Read,
+        false,
+        false,
+        &[
+            "permission.check",
+            "skill.list",
+            "skill.read",
+            "skill.search",
+            "verify.status",
+        ],
+    ),
+];
+
+/// The row that classifies `name`, if this build registers it.
+fn row_of(name: &str) -> Option<&'static Class> {
+    CATALOGUE.iter().find(|class| class.names.contains(&name))
+}
+
+/// Every name the catalogue classifies, for the invariant test that walks the registry.
+#[cfg(test)]
+fn catalogue_names() -> impl Iterator<Item = &'static str> {
+    CATALOGUE
+        .iter()
+        .flat_map(|class| class.names.iter().copied())
+}
+
+/// The gate for a registered tool, for `core::gate_for` to read. `None` means the catalogue does not
+/// know the name; `gate_for` decides what an unregistered name falls back to.
+pub(crate) fn gate_of_registered(name: &str) -> Option<ToolGate> {
+    row_of(name).map(|class| class.gate)
 }
 
 /// The family a tool name belongs to, or `None` for a name this build does not know — a plugin's
 /// callable, an extension another crate installed. An unknown name is never hidden: we cannot
 /// judge what we cannot classify, and hiding it would take a capability away silently.
+///
+/// A registered name is answered by `CATALOGUE`; the prefixes only classify names this build does
+/// not register, so an extension family or a plugin callable still rides a request.
 pub fn family_of(name: &str) -> Option<ToolFamily> {
+    if let Some(class) = row_of(name) {
+        return Some(class.family);
+    }
     Some(match name {
-        // The working set: a turn can do real work without asking for anything else. The last
-        // group is the improvisation kit — find a file, look something up, remember it, hand a job
-        // to a worker. Those are not "nice to have": their absence is what makes a model reach for
-        // `shell.run` to imitate a capability it was never shown.
-        "fs.read" | "fs.write" | "fs.edit" | "fs.list" | "fs.glob" | "search.text"
-        | "shell.run" | "update_plan" | "ask_user" | "verify" | "git" | "tools.search"
-        | "output.read" | "skill.load" => ToolFamily::Core,
-
-        "web.search" | "memory.save" | "memory.search" | "spawn_worker" => ToolFamily::Core,
-
-        "fs.delete" | "fs.move" | "fs.copy" | "fs.append" | "doc.read" | "db.backup" => {
-            ToolFamily::Fs
-        }
-
-        // Deeper research than one `web.search`: several queries merged into one digest, and a
-        // second model asked the same question. Deferred, and reachable by search.
-        "research" | "cross_check" => ToolFamily::Search,
-
-        "terminal"
-        | "terminal.exec"
-        | "build.run"
-        | "test.run"
-        | "build_check"
-        | "test_run"
-        | "process"
-        | "task"
-        | "diagnostics.collect"
-        | "system.status"
-        | "system.threats" => ToolFamily::Shell,
-
-        "codeindex" | "code_search" | "code.review" => ToolFamily::CodeIntelligence,
-
-        "relation" | "session.search" => ToolFamily::Memory,
-
-        "worker.collect" => ToolFamily::Agents,
-
-        // Self-description is not free: the ledger, the permission probe and the skill browser are
-        // all reachable through `tools.search`, so they do not ride every request.
-        "verify.status" | "permission.check" | "skill.list" | "skill.search" | "skill.read" => {
-            ToolFamily::Meta
-        }
-
         name if name.starts_with("git.") || name.starts_with("git_") => ToolFamily::Shell,
         name if name.starts_with("lsp.") => ToolFamily::CodeIntelligence,
         name if name.starts_with("memory.") => ToolFamily::Memory,
@@ -184,15 +644,15 @@ pub fn family_of(name: &str) -> Option<ToolFamily> {
         name if name.starts_with("hive.")
             || name.starts_with("bot.")
             || name.starts_with("agent.")
-            || name.starts_with("kanban.") =>
+            || name.starts_with("kanban.")
+            || name.starts_with("ticket.") =>
         {
             ToolFamily::Agents
         }
         name if name.starts_with("message.") => ToolFamily::Messaging,
         name if name.starts_with("plugin.") => ToolFamily::Plugins,
         name if name.starts_with("media.") => ToolFamily::Media,
-        "deploy.run" => ToolFamily::Remote,
-        name if name.starts_with("browser.") => ToolFamily::Remote,
+        name if name.starts_with("browser.") => ToolFamily::Browser,
         name if name.starts_with("computer.") => ToolFamily::Desktop,
         _ => return None,
     })
@@ -286,13 +746,14 @@ pub fn detect(workspace: Option<&Path>) -> SessionFacts {
         plugins: false,
         gateway: gateway_enabled(),
         media: on_path("mpv"),
+        browser: crate::browser::discovery::available().is_some(),
     }
 }
 
 /// Families are offered to the ceiling in this order, the ones a coding turn leans on first. A
 /// family is taken whole or not at all, so the model never sees half of one and concludes the rest
 /// does not exist; the ones that do not fit stay one `tools.search` away.
-const FAMILY_PRIORITY: [ToolFamily; 11] = [
+const FAMILY_PRIORITY: [ToolFamily; 12] = [
     ToolFamily::CodeIntelligence,
     ToolFamily::Fs,
     ToolFamily::Search,
@@ -304,6 +765,7 @@ const FAMILY_PRIORITY: [ToolFamily; 11] = [
     ToolFamily::Desktop,
     ToolFamily::Messaging,
     ToolFamily::Media,
+    ToolFamily::Browser,
 ];
 
 /// The only tools the ceiling cannot remove. Everything else — an optional family, a sticky tool,
@@ -342,6 +804,32 @@ fn fits(
         .map(|(_, spec)| spec.clone())
         .collect();
     schema_tokens(&subset) <= MAX_SCHEMA_TOKENS
+}
+
+/// Registered names that spell a capability a sibling name already carries — the underscore
+/// spellings kept for callers that learned them before the dotted convention, and the fixed
+/// `test_run`/`build_check` runners that `test.run`/`build.run` cover with framework detection.
+/// Every alias stays registered and callable: a call by name still runs and still goes sticky.
+/// What changes is advertisement — a request never carries both spellings of one capability, so
+/// the model does not learn there are two tools where there is one.
+const ALIASES: &[(&str, &str)] = &[
+    // (canonical, alias)
+    ("git.status", "git_status"),
+    ("git.diff", "git_diff"),
+    ("git.log", "git_log"),
+    ("git.commit", "git_commit"),
+    ("git.branch", "git_branch"),
+    ("git.stash", "git_stash"),
+    ("test.run", "test_run"),
+    ("build.run", "build_check"),
+];
+
+/// The canonical spelling of an alias, if `name` is one.
+pub(crate) fn alias_canonical(name: &str) -> Option<&'static str> {
+    ALIASES
+        .iter()
+        .find(|(_, alias)| *alias == name)
+        .map(|(canonical, _)| *canonical)
 }
 
 /// The specs a request carries, filled in four buckets and bounded by both ceilings.
@@ -388,6 +876,20 @@ pub fn admit(
         }
     }
 
+    // One capability, one advertised spelling: an alias is dropped whenever its canonical name
+    // also made the request. An alias discovered alone still rides — it is the only spelling
+    // the session has seen, and hiding it would break the sticky promise.
+    let advertised: BTreeSet<&str> = specs
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| taken.contains(index))
+        .map(|(_, spec)| spec.name.as_str())
+        .collect();
+    taken.retain(|index| match alias_canonical(&specs[*index].name) {
+        Some(canonical) => !advertised.contains(canonical),
+        None => true,
+    });
+
     specs
         .into_iter()
         .enumerate()
@@ -396,10 +898,10 @@ pub fn admit(
         .collect()
 }
 
-/// What a set of declarations costs, counted exactly the way the context meter counts it.
+/// What a set of declarations costs. Delegates to the context engine so this ceiling and the context
+/// budget price the same array with the same estimator: one quantity, one unit, one owner.
 pub fn schema_tokens(specs: &[ToolSpec]) -> u64 {
-    let encoded = serde_json::to_string(specs).unwrap_or_default();
-    vikram_contracts::TokenMeter::estimate(&encoded)
+    crate::context_engine::tool_schema_tokens(specs)
 }
 
 #[cfg(test)]
@@ -431,6 +933,7 @@ mod tests {
             ToolFamily::Plugins,
             ToolFamily::Messaging,
             ToolFamily::Remote,
+            ToolFamily::Browser,
             ToolFamily::CodeIntelligence,
             ToolFamily::Shell,
         ] {
@@ -473,6 +976,13 @@ mod tests {
                 },
                 ToolFamily::Media,
             ),
+            (
+                SessionFacts {
+                    browser: true,
+                    ..Default::default()
+                },
+                ToolFamily::Browser,
+            ),
         ];
         for (facts, expected) in cases {
             let families = families_for(facts);
@@ -507,6 +1017,7 @@ mod tests {
             ("fs.read", ToolFamily::Core),
             ("fs.write", ToolFamily::Core),
             ("fs.edit", ToolFamily::Core),
+            ("fs.patch", ToolFamily::Core),
             ("fs.list", ToolFamily::Core),
             ("search.text", ToolFamily::Core),
             ("shell.run", ToolFamily::Core),
@@ -541,14 +1052,18 @@ mod tests {
             ("memory.note", ToolFamily::Memory),
             ("relation", ToolFamily::Memory),
             ("session.search", ToolFamily::Memory),
-            ("worker.collect", ToolFamily::Agents),
+            ("worker.collect", ToolFamily::Core),
+            ("worker.status", ToolFamily::Core),
+            ("worker.list", ToolFamily::Agents),
             ("hive.create", ToolFamily::Agents),
             ("kanban.create", ToolFamily::Agents),
+            ("ticket.create", ToolFamily::Agents),
+            ("ticket.assign", ToolFamily::Agents),
             ("message.poll", ToolFamily::Messaging),
             ("plugin.execute", ToolFamily::Plugins),
             ("plugin.send", ToolFamily::Plugins),
             ("media.play", ToolFamily::Media),
-            ("browser.fetch", ToolFamily::Remote),
+            ("browser.fetch", ToolFamily::Browser),
             ("deploy.run", ToolFamily::Remote),
             ("computer.click", ToolFamily::Desktop),
             ("verify.status", ToolFamily::Meta),
@@ -556,6 +1071,63 @@ mod tests {
         ];
         for (name, expected) in cases {
             assert_eq!(family_of(name), Some(expected), "`{name}`");
+        }
+    }
+
+    /// One name, one table. This is the seam named in the master architecture (§14, "one name, two
+    /// tables"): `gate_for` and `family_of` used to be two hand-kept tables over the same 133 names,
+    /// and only one of them was checked against the registry, so a tool could be classified for a
+    /// posture and unclassified for a family with nothing failing.
+    #[test]
+    fn every_registered_tool_has_exactly_one_catalogue_entry() {
+        let registered: BTreeSet<String> =
+            crate::tools::ToolRegistry::with_builtins_ignoring_home()
+                .names()
+                .into_iter()
+                .collect();
+
+        let mut catalogued: BTreeSet<&'static str> = BTreeSet::new();
+        let mut duplicates: Vec<&'static str> = Vec::new();
+        for name in catalogue_names() {
+            if !catalogued.insert(name) {
+                duplicates.push(name);
+            }
+        }
+
+        let unclassified: Vec<&String> = registered
+            .iter()
+            .filter(|name| !catalogued.contains(name.as_str()))
+            .collect();
+        assert!(
+            unclassified.is_empty(),
+            "registered but missing from the catalogue: {unclassified:?}; add a row carrying the \
+             family and the gate so no posture or family can silently hide it"
+        );
+
+        let stale: Vec<&&str> = catalogued
+            .iter()
+            .filter(|name| !registered.contains(**name))
+            .collect();
+        assert!(
+            stale.is_empty(),
+            "catalogued but not registered: {stale:?}; a row nothing can call is a claim the \
+             registry does not keep"
+        );
+
+        assert!(
+            duplicates.is_empty(),
+            "in the catalogue more than once: {duplicates:?}"
+        );
+
+        for class in CATALOGUE {
+            for name in class.names {
+                assert_eq!(family_of(name), Some(class.family), "`{name}` family");
+                assert_eq!(
+                    crate::tools::core::gate_for(name),
+                    Some(class.gate),
+                    "`{name}` gate"
+                );
+            }
         }
     }
 
@@ -674,12 +1246,128 @@ mod tests {
     }
 
     #[test]
+    fn an_alias_never_rides_beside_its_canonical_spelling() {
+        let specs = vec![
+            spec("fs.read"),
+            spec("git.commit"),
+            spec("git_commit"),
+            spec("test.run"),
+            spec("test_run"),
+        ];
+        let sticky: BTreeSet<String> = ["git.commit", "git_commit", "test.run", "test_run"]
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+
+        let kept = admit(specs.clone(), SessionFacts::default(), &sticky);
+        let names = names(&kept);
+
+        assert!(names.contains(&"git.commit"), "{names:?}");
+        assert!(names.contains(&"test.run"), "{names:?}");
+        assert!(
+            !names.contains(&"git_commit") && !names.contains(&"test_run"),
+            "two spellings of one capability must not both be advertised: {names:?}"
+        );
+    }
+
+    #[test]
+    fn an_alias_discovered_alone_still_rides_the_request() {
+        let specs = vec![spec("fs.read"), spec("git.commit"), spec("git_commit")];
+        let sticky: BTreeSet<String> = ["git_commit".to_owned()].into_iter().collect();
+
+        let kept = admit(specs, SessionFacts::default(), &sticky);
+
+        assert!(
+            names(&kept).contains(&"git_commit"),
+            "the alias is the only spelling the session found, so hiding it would break the \
+             sticky promise"
+        );
+    }
+
+    #[test]
     fn schema_tokens_grows_with_the_declaration() {
         let small = vec![spec("fs.read")];
         let mut large = small.clone();
         large[0].description = "word ".repeat(400);
 
         assert!(schema_tokens(&large) > schema_tokens(&small));
+    }
+
+    /// Admission and the context budget must price the same array with the same function: the
+    /// defect this guards against had a surface admitted as 5,000 tokens and reported as 12,000.
+    #[test]
+    fn admission_and_budgeting_price_a_schema_set_identically() {
+        let registry = crate::tools::ToolRegistry::with_builtins_ignoring_home();
+        for mode in [
+            vikram_contracts::PermissionMode::Ask,
+            vikram_contracts::PermissionMode::Plan,
+        ] {
+            let specs = registry.specs_for_mode(mode);
+            assert_eq!(
+                schema_tokens(&specs),
+                crate::context_engine::tool_schema_tokens(&specs),
+                "the admission ceiling and the context budget priced the same surface differently"
+            );
+        }
+    }
+
+    #[test]
+    fn the_default_surface_fits_and_a_sixty_tool_flood_is_trimmed() {
+        let registry = crate::tools::ToolRegistry::with_builtins_ignoring_home();
+        let default = registry.specs_for_mode(vikram_contracts::PermissionMode::Ask);
+        assert!(
+            default.len() <= MAX_TOOLS,
+            "{} tools in the default surface",
+            default.len()
+        );
+        assert!(
+            schema_tokens(&default) <= MAX_SCHEMA_TOKENS,
+            "the default surface alone costs {} tokens, more than the {} it must fit",
+            schema_tokens(&default),
+            MAX_SCHEMA_TOKENS
+        );
+        assert!(
+            names(&default).contains(&"tools.search"),
+            "discovery is core"
+        );
+
+        // A fact must still buy something, or the ceiling has turned every observation into
+        // decoration again.
+        let indexed = crate::tools::ToolRegistry::with_session_facts(SessionFacts {
+            code_index: true,
+            ..Default::default()
+        })
+        .specs_for_mode(vikram_contracts::PermissionMode::Ask);
+        assert!(
+            names(&indexed).contains(&"code_search"),
+            "a code index must admit the code-intelligence family: {indexed:?}",
+            indexed = names(&indexed)
+        );
+
+        let mut flood = default.clone();
+        for index in 0..60 {
+            flood.push(spec(&format!("mcp.remote.tool{index}")));
+        }
+        let kept = admit(flood, SessionFacts::default(), &BTreeSet::new());
+        assert!(kept.len() <= MAX_TOOLS, "{} tools admitted", kept.len());
+        assert!(schema_tokens(&kept) <= MAX_SCHEMA_TOKENS);
+        assert!(names(&kept).contains(&"fs.read"), "core is pinned");
+    }
+
+    /// `spawn_worker`'s success output names `worker.collect`, and `worker.status` is how a
+    /// parent watches the worker it just started — a core tool may not advertise a deferred one.
+    #[test]
+    fn the_worker_result_tools_ride_every_request() {
+        let advertised = crate::tools::ToolRegistry::with_builtins_ignoring_home()
+            .specs_for_mode(vikram_contracts::PermissionMode::Ask);
+        let names = names(&advertised);
+
+        assert!(names.contains(&"worker.collect"), "{names:?}");
+        assert!(names.contains(&"worker.status"), "{names:?}");
+        assert!(
+            !names.contains(&"worker.list"),
+            "the rest of the agents family stays deferred: {names:?}"
+        );
     }
 
     #[test]

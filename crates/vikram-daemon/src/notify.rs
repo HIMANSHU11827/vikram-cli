@@ -116,35 +116,21 @@ impl Report {
     }
 }
 
-/// How a session delivery is performed. The daemon owns the running runtime, so it supplies this
-/// closure instead of this module owning a runtime of its own.
-pub type SessionSink<'a> = dyn Fn(&str, &str) -> Result<(), String> + Send + Sync + 'a;
-
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum NotifyError {
     #[error("unknown delivery target `{0}`: use local, session:<id>, webhook:<url> or none")]
     Unknown(String),
 }
 
-/// Deliver `notice` to `destination`, and say whether it arrived.
-pub async fn deliver(
-    destination: &Destination,
-    notice: &Notice,
-    home: &Path,
-    sink: Option<&SessionSink<'_>>,
-) -> Report {
+/// Deliver `notice` to `destination`, and say whether it arrived. A `session:` destination never
+/// reaches this function: the daemon posts those through its own runtime before asking.
+pub async fn deliver(destination: &Destination, notice: &Notice, home: &Path) -> Report {
     match destination {
         Destination::None => Report::yes("nowhere to deliver"),
         Destination::Local => append_log(home, &notice.line()),
-        Destination::Session(id) => match sink {
-            Some(sink) => match sink(id, &notice.line()) {
-                Ok(()) => Report::yes(format!("session {id}")),
-                Err(err) => Report::no(format!("session {id}: {err}")),
-            },
-            // Without a sink there is no runtime listening, and pretending otherwise would tell the
-            // operator a report was handed over when nobody was there to take it.
-            None => Report::no(format!("session {id}: no runtime is listening")),
-        },
+        Destination::Session(id) => Report::no(format!(
+            "session {id}: session reports are posted by the daemon"
+        )),
         Destination::Webhook(url) => post_webhook(url, notice).await,
     }
 }
@@ -256,45 +242,16 @@ mod tests {
     #[tokio::test]
     async fn a_local_delivery_is_a_line_the_log_really_holds() {
         let home = tempfile::tempdir().unwrap();
-        let report = deliver(&Destination::Local, &notice(), home.path(), None).await;
+        let report = deliver(&Destination::Local, &notice(), home.path()).await;
         assert!(report.delivered, "{report:?}");
         let written = std::fs::read_to_string(log_path(home.path())).unwrap();
         assert!(written.contains("nightly report"), "{written}");
         assert!(written.contains("3 findings"), "{written}");
 
         // A second delivery appends rather than replacing: the log is history, not a status slot.
-        deliver(&Destination::Local, &notice(), home.path(), None).await;
+        deliver(&Destination::Local, &notice(), home.path()).await;
         let written = std::fs::read_to_string(log_path(home.path())).unwrap();
         assert_eq!(written.lines().count(), 2, "{written}");
-    }
-
-    #[tokio::test]
-    async fn a_session_delivery_without_a_runtime_is_reported_as_undelivered() {
-        let home = tempfile::tempdir().unwrap();
-        let report = deliver(
-            &Destination::Session("ses_1".into()),
-            &notice(),
-            home.path(),
-            None,
-        )
-        .await;
-        assert!(!report.delivered);
-        assert!(report.detail.contains("no runtime"), "{report:?}");
-    }
-
-    #[tokio::test]
-    async fn a_session_delivery_that_the_runtime_refuses_is_not_a_success() {
-        let home = tempfile::tempdir().unwrap();
-        let sink = |_: &str, _: &str| Err("session is closed".to_string());
-        let report = deliver(
-            &Destination::Session("ses_1".into()),
-            &notice(),
-            home.path(),
-            Some(&sink),
-        )
-        .await;
-        assert!(!report.delivered);
-        assert!(report.detail.contains("closed"), "{report:?}");
     }
 
     #[tokio::test]
@@ -303,14 +260,14 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let file = home.path().join("not-a-directory");
         std::fs::write(&file, b"x").unwrap();
-        let report = deliver(&Destination::Local, &notice(), &file, None).await;
+        let report = deliver(&Destination::Local, &notice(), &file).await;
         assert!(!report.delivered, "{report:?}");
     }
 
     #[tokio::test]
     async fn nothing_to_deliver_is_not_a_failure() {
         let home = tempfile::tempdir().unwrap();
-        let report = deliver(&Destination::None, &notice(), home.path(), None).await;
+        let report = deliver(&Destination::None, &notice(), home.path()).await;
         assert!(report.delivered);
     }
 
@@ -359,7 +316,7 @@ mod tests {
     async fn a_webhook_that_answers_200_really_receives_the_notice() {
         let home = tempfile::tempdir().unwrap();
         let (url, server) = once_responder(200);
-        let report = deliver(&Destination::Webhook(url), &notice(), home.path(), None).await;
+        let report = deliver(&Destination::Webhook(url), &notice(), home.path()).await;
         let request = server.join().expect("server");
         assert!(report.delivered, "{report:?}");
         assert!(request.starts_with("POST /hook "), "{request}");
@@ -371,7 +328,7 @@ mod tests {
     async fn a_webhook_that_answers_500_is_not_a_delivery() {
         let home = tempfile::tempdir().unwrap();
         let (url, server) = once_responder(500);
-        let report = deliver(&Destination::Webhook(url), &notice(), home.path(), None).await;
+        let report = deliver(&Destination::Webhook(url), &notice(), home.path()).await;
         let _ = server.join();
         assert!(!report.delivered, "{report:?}");
         assert!(report.detail.contains("500"), "{report:?}");

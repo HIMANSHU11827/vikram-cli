@@ -35,6 +35,29 @@ const TYPE_CHARACTERS_TIMEOUT: Duration = Duration::from_secs(30);
 /// kilobytes; this only stops a wedged endpoint from filling memory.
 const MAX_HTTP_BYTES: usize = 4 * 1024 * 1024;
 
+/// The most pages one `browser.tabs` answer lists. A browser with more is a curiosity, and a wall
+/// of target ids would crowd out the one line that says which page is active.
+const MAX_TABS: usize = 50;
+
+/// The most matches one `browser.find` call reports. The count is always the real one, so a page
+/// that mentions a word four hundred times still says so after the list is cut.
+const MAX_FIND_MATCHES: usize = 50;
+
+/// Characters of context kept on each side of a match, so a snippet reads as a sentence rather
+/// than as a word floating on its own.
+const FIND_CONTEXT_CHARS: usize = 60;
+
+/// The most accessibility nodes one `browser.a11y` answer lists. A full tree of a real page runs
+/// to thousands of nodes; past this the shape has stopped telling the caller anything new.
+const MAX_AX_NODES: usize = 200;
+
+/// The most files one `browser.upload` call may set on a file input.
+pub const MAX_UPLOAD_FILES: usize = 10;
+
+/// The largest total size of the files one `browser.upload` call may set. Reading a directory by
+/// accident is a different failure; this only stops a call from handing the page a whole disk.
+pub const MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
+
 /// The scope every session belongs to when the caller carries no entity identity — the
 /// operator's own pages. `crate::tools` maps a turn with no bot and no agent here, so the
 /// main agent keeps one shared set of sessions exactly as before.
@@ -52,6 +75,13 @@ struct Session {
     next_id: u64,
     /// The throwaway profile Chromium is running with, removed when the session ends.
     profile: PathBuf,
+    /// The page target this session is driving, once `Target.getTargetInfo` has named it. `None`
+    /// means "ask the browser", which is what a session opened before tabs existed knows.
+    target: Option<String>,
+    /// The flattened CDP session attached to [`Session::target`]; `None` drives the socket's own
+    /// page. A flattened id is what lets one socket reach a page other than the one it connected
+    /// to, so opening or switching a tab costs an attach rather than a second WebSocket.
+    child_session: Option<String>,
 }
 
 impl Session {
@@ -60,9 +90,38 @@ impl Session {
     /// Events and replies to other ids are discarded rather than buffered: nothing here
     /// subscribes to events, and a buffer would only grow.
     fn call(&mut self, method: &str, params: Value, deadline: Instant) -> Result<Value, Failure> {
+        self.call_attached(method, params, None, deadline)
+    }
+
+    /// [`call`] against the page this session currently drives, rather than the socket's own.
+    ///
+    /// `Target.*` goes through [`call`] (it is a browser-level domain), while everything that acts
+    /// on a document — `Runtime`, `Input`, `DOM`, `Accessibility`, `Page.captureScreenshot` — goes
+    /// through here, so the same socket follows a tab switch without reconnecting.
+    fn call_page(
+        &mut self,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Value, Failure> {
+        let child = self.child_session.clone();
+        self.call_attached(method, params, child.as_deref(), deadline)
+    }
+
+    /// One request, optionally addressed to an attached target session.
+    fn call_attached(
+        &mut self,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+        deadline: Instant,
+    ) -> Result<Value, Failure> {
         self.next_id += 1;
         let id = self.next_id;
-        let request = json!({"id": id, "method": method, "params": params});
+        let mut request = json!({"id": id, "method": method, "params": params});
+        if let Some(session) = session {
+            request["sessionId"] = json!(session);
+        }
         let text = serde_json::to_string(&request)
             .map_err(|e| Failure::Transport(format!("cannot encode `{method}`: {e}")))?;
         self.socket
@@ -113,7 +172,7 @@ impl Session {
 
     /// `Runtime.evaluate`, returning the reply's `result` object.
     fn evaluate(&mut self, js: &str, deadline: Instant) -> Result<Value, Failure> {
-        let result = self.call(
+        let result = self.call_page(
             "Runtime.evaluate",
             json!({
                 "expression": js,
@@ -154,6 +213,7 @@ impl Drop for Session {
 /// The distinction matters: a transport failure means the socket is unusable and the session
 /// must die, while a protocol failure means the browser answered and simply refused the request
 /// (a bad selector, a throwing script), so the session is still perfectly good.
+#[derive(Debug)]
 enum Failure {
     Transport(String),
     Protocol(String),
@@ -241,13 +301,15 @@ pub fn open_with_for(bin: &Path, owner: &str, url: &str) -> Result<String, Strin
         socket,
         next_id: 0,
         profile,
+        target: None,
+        child_session: None,
     };
     let deadline = Instant::now() + timeout;
     // `Page.enable` is optional for navigating, so a browser that refuses it is not fatal.
     let _ = session.call("Page.enable", json!({}), deadline);
     if let Err(e) = navigate_to(&mut session, url, deadline) {
         session.shutdown();
-        return Err(e);
+        return Err(e.into_message());
     }
 
     let id = session_id(counter().fetch_add(1, Ordering::Relaxed) + 1);
@@ -256,6 +318,30 @@ pub fn open_with_for(bin: &Path, owner: &str, url: &str) -> Result<String, Strin
         .map_err(|_| "browser session registry poisoned".to_string())?;
     reg.insert((owner.to_string(), id.clone()), session);
     Ok(id)
+}
+
+/// Send an open session to another URL, keeping its cookies, history and profile.
+///
+/// This is the difference from [`open`]: the page is replaced, the session is not. The landed URL
+/// is what is reported, because a redirect is the page's choice and the session's page is whatever
+/// the browser ended on. Both the requested and the landed URL must pass the same scheme policy
+/// [`open`] applies, so an allowed page cannot hand the session to a `file:` URL.
+///
+/// Named `navigate_session` rather than `navigate` because [`crate::browser::navigate`] is already
+/// the one-shot, throw-the-page-away path this crate has always had.
+pub fn navigate_session(session: &str, url: &str) -> Result<String, String> {
+    navigate_session_for(DEFAULT_SCOPE, session, url)
+}
+
+/// [`navigate_session`] resolving `session` only inside `owner`'s scope.
+pub fn navigate_session_for(owner: &str, session: &str, url: &str) -> Result<String, String> {
+    // The scheme is checked before the session is looked up, so a refused URL reads the same
+    // whether or not the session exists.
+    validate_url(url)?;
+    with_session(owner, session, |s| {
+        navigate_to(s, url, call_deadline())?;
+        Ok(format!("navigated {session} to {}", s.url))
+    })
 }
 
 /// Evaluate `js` in the session's page and return the result as a string.
@@ -320,7 +406,7 @@ pub fn click_for(owner: &str, session: &str, selector: &str) -> Result<String, S
         scroll_into_view(s, selector)?;
         let rect = measure(s, selector)?;
         for kind in ["mousePressed", "mouseReleased"] {
-            s.call(
+            s.call_page(
                 "Input.dispatchMouseEvent",
                 mouse_params(kind, rect.x, rect.y),
                 call_deadline(),
@@ -376,7 +462,7 @@ pub fn scroll(session: &str, x: i64, y: i64) -> Result<String, String> {
 /// [`scroll`] resolving `session` only inside `owner`'s scope.
 pub fn scroll_for(owner: &str, session: &str, x: i64, y: i64) -> Result<String, String> {
     with_session(owner, session, |s| {
-        s.call(
+        s.call_page(
             "Input.dispatchMouseEvent",
             wheel_params(x, y),
             call_deadline(),
@@ -401,18 +487,762 @@ pub fn key_for(owner: &str, session: &str, combo: &str) -> Result<String, String
     let stroke =
         parse_key_combo(combo).ok_or_else(|| format!("cannot parse key combo `{combo}`"))?;
     with_session(owner, session, |s| {
-        s.call(
+        s.call_page(
             "Input.dispatchKeyEvent",
             stroke.down_params(),
             call_deadline(),
         )?;
-        s.call(
+        s.call_page(
             "Input.dispatchKeyEvent",
             stroke.up_params(),
             call_deadline(),
         )?;
         Ok(format!("pressed `{combo}`"))
     })
+}
+
+// --- tabs and the active page ---------------------------------------------------------------
+//
+// A session owns one browser process, and a browser can own several pages. The socket a session
+// opened is attached to one of them; `Target.attachToTarget` with `flatten: true` is what lets that
+// same socket drive another, because the attached session id rides every page-domain request. No
+// second WebSocket and no debugger-port lookup is needed to follow a tab.
+
+/// One open page, as `Target.getTargets` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PageTarget {
+    id: String,
+    url: String,
+    title: String,
+}
+
+/// Every page in the browser, in the order the browser lists them.
+fn page_targets(session: &mut Session, deadline: Instant) -> Result<Vec<PageTarget>, Failure> {
+    let result = session.call("Target.getTargets", json!({}), deadline)?;
+    let empty = Vec::new();
+    let infos = result
+        .get("targetInfos")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty);
+    let mut pages = Vec::new();
+    for info in infos {
+        if info.get("type").and_then(Value::as_str) != Some("page") {
+            continue;
+        }
+        let Some(id) = info.get("targetId").and_then(Value::as_str) else {
+            continue;
+        };
+        pages.push(PageTarget {
+            id: id.to_string(),
+            url: info
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            title: info
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        });
+    }
+    Ok(pages)
+}
+
+/// The target the session is driving. Asked once and remembered, because the answer only changes
+/// when a tab is opened or switched.
+fn active_target(session: &mut Session, deadline: Instant) -> Result<Option<String>, Failure> {
+    if let Some(id) = &session.target {
+        return Ok(Some(id.clone()));
+    }
+    match session.call("Target.getTargetInfo", json!({}), deadline) {
+        Ok(result) => {
+            let id = result
+                .pointer("/targetInfo/targetId")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            session.target = id.clone();
+            Ok(id)
+        }
+        // A browser that will not name its own page can still list its pages; only "which one is
+        // active" is lost, and the list says so rather than refusing to answer.
+        Err(Failure::Protocol(_)) => Ok(None),
+        Err(transport) => Err(transport),
+    }
+}
+
+/// Attach the socket to `target` and make it the page every later call drives.
+fn attach_target(session: &mut Session, target: &str, deadline: Instant) -> Result<(), Failure> {
+    let result = session.call(
+        "Target.attachToTarget",
+        json!({"targetId": target, "flatten": true}),
+        deadline,
+    )?;
+    let child = result
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Failure::Protocol(format!("the browser did not attach to `{target}`")))?;
+    session.target = Some(target.to_string());
+    session.child_session = Some(child.to_string());
+    // Optional for everything this module does; a page that refuses it is still drivable.
+    let _ = session.call_page("Page.enable", json!({}), deadline);
+    Ok(())
+}
+
+/// Re-read `location.href` so the session reports the page it is actually on.
+///
+/// A page in the middle of navigating can refuse the script; that is not a reason to drop the
+/// session, so a protocol failure leaves the old URL in place and only a broken socket propagates.
+fn refresh_url(session: &mut Session, deadline: Instant) -> Result<(), Failure> {
+    match session.evaluate("location.href", deadline) {
+        Ok(reply) => {
+            let url = describe_value(reply.get("result"));
+            if !url.is_empty() && url != "undefined" {
+                session.url = url;
+            }
+            Ok(())
+        }
+        Err(Failure::Protocol(_)) => Ok(()),
+        Err(transport) => Err(transport),
+    }
+}
+
+/// Every page open in `session`'s browser, with the active one marked.
+pub fn tabs(session: &str) -> Result<String, String> {
+    tabs_for(DEFAULT_SCOPE, session)
+}
+
+/// [`tabs`] resolving `session` only inside `owner`'s scope.
+pub fn tabs_for(owner: &str, session: &str) -> Result<String, String> {
+    with_session(owner, session, |s| {
+        let deadline = call_deadline();
+        let pages = page_targets(s, deadline)?;
+        if pages.is_empty() {
+            return Err(Failure::Protocol(format!(
+                "session {session} reports no open pages"
+            )));
+        }
+        let active = active_target(s, deadline)?;
+        let mut body = match &active {
+            Some(id) => format!(
+                "{} page(s) in this browser; active target `{id}`:\n",
+                pages.len()
+            ),
+            None => format!("{} page(s) in this browser:\n", pages.len()),
+        };
+        for page in pages.iter().take(MAX_TABS) {
+            let marker = if Some(&page.id) == active.as_ref() {
+                "*"
+            } else {
+                " "
+            };
+            let title = page.title.trim();
+            let title = if title.is_empty() {
+                "(untitled)"
+            } else {
+                title
+            };
+            body.push_str(&format!(
+                "{marker} {}  {title} — {}\n",
+                page.id,
+                clip(&page.url, 120)
+            ));
+        }
+        if pages.len() > MAX_TABS {
+            body.push_str(&format!("… and {} more page(s)\n", pages.len() - MAX_TABS));
+        }
+        Ok(body)
+    })
+}
+
+/// Open a new page in the same browser and make it the session's active page.
+pub fn tab_open(session: &str, url: &str) -> Result<String, String> {
+    tab_open_for(DEFAULT_SCOPE, session, url)
+}
+
+/// [`tab_open`] resolving `session` only inside `owner`'s scope.
+pub fn tab_open_for(owner: &str, session: &str, url: &str) -> Result<String, String> {
+    validate_url(url)?;
+    with_session(owner, session, |s| {
+        let deadline = call_deadline();
+        let result = s.call("Target.createTarget", json!({"url": url}), deadline)?;
+        let target = result
+            .get("targetId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Failure::Protocol("the browser created no page".to_string()))?
+            .to_string();
+        attach_target(s, &target, deadline)?;
+        refresh_url(s, deadline)?;
+        let url = s.url.clone();
+        let pages = page_targets(s, deadline)?.len();
+        Ok(format!(
+            "opened tab `{target}` on {url}\n{pages} page(s) open; it is the active page now"
+        ))
+    })
+}
+
+/// Close one page of the browser, refusing to leave it with none.
+///
+/// A browser with no page target has nothing for the socket to drive, and the session would be a
+/// handle onto a dead endpoint. Closing the *active* page therefore re-attaches to a surviving one,
+/// so the next click lands somewhere real instead of on a target that no longer exists.
+pub fn tab_close(session: &str, target: Option<&str>) -> Result<String, String> {
+    tab_close_for(DEFAULT_SCOPE, session, target)
+}
+
+/// [`tab_close`] resolving `session` only inside `owner`'s scope.
+pub fn tab_close_for(owner: &str, session: &str, target: Option<&str>) -> Result<String, String> {
+    with_session(owner, session, |s| {
+        let deadline = call_deadline();
+        let pages = page_targets(s, deadline)?;
+        if pages.len() <= 1 {
+            return Err(Failure::Protocol(
+                "this is the last page in the browser; closing it would leave nothing to drive — \
+                 open another with browser.tab.open first"
+                    .to_string(),
+            ));
+        }
+        let active = active_target(s, deadline)?;
+        let closing = match target.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) => id.to_string(),
+            None => active
+                .clone()
+                .or_else(|| pages.first().map(|page| page.id.clone()))
+                .ok_or_else(|| Failure::Protocol("no page to close".to_string()))?,
+        };
+        if !pages.iter().any(|page| page.id == closing) {
+            return Err(Failure::Protocol(format!(
+                "no open page with target `{closing}`"
+            )));
+        }
+        let result = s.call("Target.closeTarget", json!({"targetId": closing}), deadline)?;
+        if result.get("success").and_then(Value::as_bool) == Some(false) {
+            return Err(Failure::Protocol(format!(
+                "the browser refused to close `{closing}`"
+            )));
+        }
+        let surviving = pages
+            .iter()
+            .find(|page| page.id != closing)
+            .map(|page| page.id.clone());
+        if active.as_deref() == Some(closing.as_str())
+            && let Some(next) = surviving
+        {
+            attach_target(s, &next, deadline)?;
+            refresh_url(s, deadline)?;
+        }
+        let left = pages.len() - 1;
+        Ok(format!(
+            "closed tab `{closing}`; {left} page(s) left{}",
+            if active.as_deref() == Some(closing.as_str()) {
+                match &s.target {
+                    Some(id) => format!(", active target `{id}`"),
+                    None => String::new(),
+                }
+            } else {
+                String::new()
+            }
+        ))
+    })
+}
+
+/// Make an existing page the session's active page.
+pub fn tab_switch(session: &str, target: &str) -> Result<String, String> {
+    tab_switch_for(DEFAULT_SCOPE, session, target)
+}
+
+/// [`tab_switch`] resolving `session` only inside `owner`'s scope.
+pub fn tab_switch_for(owner: &str, session: &str, target: &str) -> Result<String, String> {
+    require_non_empty(target, "target")?;
+    with_session(owner, session, |s| {
+        let deadline = call_deadline();
+        let pages = page_targets(s, deadline)?;
+        if !pages.iter().any(|page| page.id == target) {
+            return Err(Failure::Protocol(format!(
+                "no open page with target `{target}`"
+            )));
+        }
+        s.call(
+            "Target.activateTarget",
+            json!({"targetId": target}),
+            deadline,
+        )?;
+        attach_target(s, target, deadline)?;
+        refresh_url(s, deadline)?;
+        Ok(format!("switched to tab `{target}` on {}", s.url))
+    })
+}
+
+// --- searching a page, and the accessibility tree -------------------------------------------
+
+/// Find `query` in the active page's text and report each hit with a short snippet.
+pub fn find(session: &str, query: &str) -> Result<String, String> {
+    find_for(DEFAULT_SCOPE, session, query, None)
+}
+
+/// [`find`] resolving `session` only inside `owner`'s scope; `limit` caps the matches listed.
+pub fn find_for(
+    owner: &str,
+    session: &str,
+    query: &str,
+    limit: Option<usize>,
+) -> Result<String, String> {
+    require_non_empty(query, "query")?;
+    let limit = limit.unwrap_or(MAX_FIND_MATCHES).clamp(1, MAX_FIND_MATCHES);
+    with_session(owner, session, |s| {
+        let reply = s.evaluate(&js_find(query, limit, FIND_CONTEXT_CHARS), call_deadline())?;
+        render_find(query, reply_value(&reply))
+    })
+}
+
+/// The accessibility tree of the active page, as role/name/value lines with an index per node.
+pub fn a11y(session: &str) -> Result<String, String> {
+    a11y_for(DEFAULT_SCOPE, session)
+}
+
+/// [`a11y`] resolving `session` only inside `owner`'s scope.
+pub fn a11y_for(owner: &str, session: &str) -> Result<String, String> {
+    with_session(owner, session, |s| {
+        let deadline = call_deadline();
+        // Enabling is what makes the tree available; a browser that already exposes it refuses
+        // the enable with "already enabled", which is not a failure worth reporting.
+        let _ = s.call_page("Accessibility.enable", json!({}), deadline);
+        let result = s.call_page("Accessibility.getFullAXTree", json!({}), deadline)?;
+        let empty = Vec::new();
+        let nodes = result
+            .get("nodes")
+            .and_then(Value::as_array)
+            .unwrap_or(&empty);
+        Ok(render_ax_tree(nodes))
+    })
+}
+
+// --- form controls --------------------------------------------------------------------------
+
+/// Set a `<select>`'s value, or toggle a checkbox/radio, dispatching `input` and `change`.
+pub fn select(
+    session: &str,
+    selector: &str,
+    value: Option<&str>,
+    checked: Option<bool>,
+) -> Result<String, String> {
+    select_for(DEFAULT_SCOPE, session, selector, value, checked)
+}
+
+/// [`select`] resolving `session` only inside `owner`'s scope.
+pub fn select_for(
+    owner: &str,
+    session: &str,
+    selector: &str,
+    value: Option<&str>,
+    checked: Option<bool>,
+) -> Result<String, String> {
+    require_non_empty(selector, "selector")?;
+    if value.is_none() && checked.is_none() {
+        return Err(
+            "say what to set: `value` for a <select>, `checked` for a checkbox or radio"
+                .to_string(),
+        );
+    }
+    with_session(owner, session, |s| {
+        let reply = s.evaluate(&js_select(selector, value, checked), call_deadline())?;
+        let answer = reply_value(&reply)
+            .cloned()
+            .ok_or_else(|| no_element(selector))?;
+        let status = answer
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        match status {
+            "selected" => Ok(format!(
+                "selected `{}` in {selector}",
+                answer
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+            )),
+            "toggled" => Ok(format!(
+                "{selector} is now {}",
+                if answer.get("checked").and_then(Value::as_bool) == Some(true) {
+                    "checked"
+                } else {
+                    "unchecked"
+                }
+            )),
+            "no-option" => Err(Failure::Protocol(format!(
+                "`{}` is not an option of {selector}",
+                value.unwrap_or_default()
+            ))),
+            "missing-value" => Err(Failure::Protocol(format!(
+                "{selector} is a <select>; say which `value` to select"
+            ))),
+            "not-togglable" => Err(Failure::Protocol(format!(
+                "{selector} is a `{}`, not a <select>, checkbox or radio",
+                answer
+                    .get("tag")
+                    .and_then(Value::as_str)
+                    .unwrap_or("element")
+            ))),
+            _ => Err(Failure::Protocol(format!(
+                "selector matched no element: {selector}"
+            ))),
+        }
+    })
+}
+
+/// Submit the form containing `selector`.
+pub fn submit(session: &str, selector: &str) -> Result<String, String> {
+    submit_for(DEFAULT_SCOPE, session, selector)
+}
+
+/// [`submit`] resolving `session` only inside `owner`'s scope.
+pub fn submit_for(owner: &str, session: &str, selector: &str) -> Result<String, String> {
+    require_non_empty(selector, "selector")?;
+    with_session(owner, session, |s| {
+        let reply = s.evaluate(&js_submit(selector), call_deadline())?;
+        let answer = reply_value(&reply)
+            .cloned()
+            .ok_or_else(|| no_element(selector))?;
+        match answer
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+        {
+            "submitted" => Ok(format!(
+                "submitted the form containing {selector}{}",
+                match answer.get("action").and_then(Value::as_str) {
+                    Some(action) if !action.is_empty() => format!(" (action {action})"),
+                    _ => String::new(),
+                }
+            )),
+            "no-form" => Err(Failure::Protocol(format!(
+                "{selector} is not inside a form"
+            ))),
+            _ => Err(no_element(selector)),
+        }
+    })
+}
+
+/// Set `files` on the `<input type=file>` matching `selector`.
+///
+/// The paths are the caller's business (they must already be canonical and inside the workspace);
+/// this only talks to the browser, so a refusal about a path reads the same whether or not the page
+/// exists.
+pub fn upload(session: &str, selector: &str, files: &[PathBuf]) -> Result<String, String> {
+    upload_for(DEFAULT_SCOPE, session, selector, files)
+}
+
+/// [`upload`] resolving `session` only inside `owner`'s scope.
+pub fn upload_for(
+    owner: &str,
+    session: &str,
+    selector: &str,
+    files: &[PathBuf],
+) -> Result<String, String> {
+    require_non_empty(selector, "selector")?;
+    if files.is_empty() {
+        return Err("no files to upload".to_string());
+    }
+    if files.len() > MAX_UPLOAD_FILES {
+        return Err(format!(
+            "{} files given; one upload may set at most {MAX_UPLOAD_FILES}",
+            files.len()
+        ));
+    }
+    with_session(owner, session, |s| {
+        let deadline = call_deadline();
+        let reply = s.evaluate(&js_file_input(selector), deadline)?;
+        match reply_value(&reply).and_then(Value::as_str) {
+            None => return Err(no_element(selector)),
+            Some("file") => {}
+            Some(other) => {
+                return Err(Failure::Protocol(format!(
+                    "{selector} is a `{other}` input, not a file input"
+                )));
+            }
+        }
+        let document = s.call_page("DOM.getDocument", json!({"depth": 0}), deadline)?;
+        let root = document
+            .pointer("/root/nodeId")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| Failure::Protocol("the browser returned no document".to_string()))?;
+        let found = s.call_page(
+            "DOM.querySelector",
+            json!({"nodeId": root, "selector": selector}),
+            deadline,
+        )?;
+        let node = found.get("nodeId").and_then(Value::as_i64).unwrap_or(0);
+        if node == 0 {
+            return Err(no_element(selector));
+        }
+        let paths: Vec<String> = files
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        s.call_page(
+            "DOM.setFileInputFiles",
+            json!({"files": paths, "nodeId": node}),
+            deadline,
+        )?;
+        Ok(format!("set {} file(s) on {selector}", files.len()))
+    })
+}
+
+/// Capture the active page of a live session.
+///
+/// Unlike [`crate::browser::screenshot`], the page is already open, so what is captured is the
+/// page *after* any interaction — a modal that a click opened, a scrolled-to section — and
+/// `full_page` can ask for more than the viewport.
+pub fn screenshot_session(
+    session: &str,
+    out_path: &Path,
+    format: &str,
+    full_page: bool,
+    timeout_ms: u64,
+) -> Result<String, String> {
+    screenshot_session_for(
+        DEFAULT_SCOPE,
+        session,
+        out_path,
+        format,
+        full_page,
+        timeout_ms,
+    )
+}
+
+/// [`screenshot_session`] resolving `session` only inside `owner`'s scope.
+pub fn screenshot_session_for(
+    owner: &str,
+    session: &str,
+    out_path: &Path,
+    format: &str,
+    full_page: bool,
+    timeout_ms: u64,
+) -> Result<String, String> {
+    if format != "png" && format != "jpeg" {
+        return Err(format!(
+            "`{format}` is not a screenshot format; use png or jpeg"
+        ));
+    }
+    with_session(owner, session, |s| {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(1_000, 120_000));
+        let mut params = json!({"format": format, "captureBeyondViewport": full_page});
+        if full_page {
+            // Beyond the viewport is only meaningful when the capture comes from the surface
+            // rather than from the compositor's current frame.
+            params["fromSurface"] = json!(true);
+        }
+        let result = s.call_page("Page.captureScreenshot", params, deadline)?;
+        let data = result
+            .get("data")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Failure::Protocol("the browser returned no screenshot".to_string()))?;
+        let bytes = base64_decode(data).map_err(Failure::Protocol)?;
+        if bytes.is_empty() {
+            return Err(Failure::Protocol(
+                "the browser returned an empty screenshot".to_string(),
+            ));
+        }
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                Failure::Protocol(format!("cannot create `{}`: {e}", parent.display()))
+            })?;
+        }
+        std::fs::write(out_path, &bytes).map_err(|e| {
+            Failure::Protocol(format!("cannot write `{}`: {e}", out_path.display()))
+        })?;
+        Ok(out_path.display().to_string())
+    })
+}
+
+// --- rendering the answers -----------------------------------------------------------------
+
+/// `text` cut to `limit` characters, with a marker when something was dropped.
+fn clip(text: &str, limit: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+/// What [`js_find`] answered, as the text a model reads.
+fn render_find(query: &str, value: Option<&Value>) -> Result<String, Failure> {
+    let Some(value) = value else {
+        return Err(Failure::Protocol(
+            "the page returned no search result".to_string(),
+        ));
+    };
+    let count = value.get("count").and_then(Value::as_u64).unwrap_or(0);
+    if count == 0 {
+        return Ok(format!("no matches for `{query}`"));
+    }
+    let empty = Vec::new();
+    let matches = value
+        .get("matches")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty);
+    let mut body = format!("{count} match(es) for `{query}`:\n");
+    for (position, item) in matches.iter().enumerate() {
+        let snippet = item
+            .get("snippet")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let at = item
+            .get("index")
+            .and_then(Value::as_u64)
+            .unwrap_or(position as u64 + 1);
+        body.push_str(&format!("  {at}. {snippet}\n"));
+    }
+    if count as usize > matches.len() {
+        body.push_str(&format!(
+            "… and {} more match(es) not listed\n",
+            count as usize - matches.len()
+        ));
+    }
+    Ok(body)
+}
+
+/// The `childIds` of an accessibility node.
+fn ax_children(node: &Value) -> Vec<&str> {
+    node.get("childIds")
+        .and_then(Value::as_array)
+        .map(|ids| ids.iter().filter_map(Value::as_str).collect::<Vec<&str>>())
+        .unwrap_or_default()
+}
+
+/// One `role`/`name`/`value` field of an accessibility node. CDP wraps each in `{type, value}`.
+fn ax_field(node: &Value, name: &str) -> String {
+    node.get(name)
+        .and_then(|field| field.get("value"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// A full accessibility tree as indented lines, one node each, index first.
+///
+/// The index is the node's position in this answer — a short handle for "the third button" — and
+/// the `backendDOMNodeId`, when the browser supplies one, is the durable address for a later call.
+fn render_ax_tree(nodes: &[Value]) -> String {
+    let mut by_id: HashMap<&str, &Value> = HashMap::new();
+    for node in nodes {
+        if let Some(id) = node.get("nodeId").and_then(Value::as_str) {
+            by_id.insert(id, node);
+        }
+    }
+    let mut claimed: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for node in nodes {
+        for child in ax_children(node) {
+            claimed.insert(child);
+        }
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    for node in nodes {
+        let Some(id) = node.get("nodeId").and_then(Value::as_str) else {
+            continue;
+        };
+        if claimed.contains(id) {
+            continue;
+        }
+        walk_ax(node, 0, &by_id, &mut lines, &mut total);
+    }
+    if total == 0 {
+        return "the page exposes no accessibility nodes".to_string();
+    }
+    let mut body = format!("{total} accessibility node(s):\n");
+    body.push_str(&lines.join("\n"));
+    if total > lines.len() {
+        body.push_str(&format!(
+            "\n… and {} more node(s) not listed",
+            total - lines.len()
+        ));
+    }
+    body
+}
+
+/// One node and its subtree, depth-first. An `ignored` node contributes no line of its own, but
+/// its children are still walked at the same depth, so nothing reachable is lost.
+fn walk_ax(
+    node: &Value,
+    depth: usize,
+    by_id: &HashMap<&str, &Value>,
+    lines: &mut Vec<String>,
+    total: &mut usize,
+) {
+    let ignored = node
+        .get("ignored")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !ignored {
+        *total += 1;
+        if lines.len() < MAX_AX_NODES {
+            let role = ax_field(node, "role");
+            let role = if role.is_empty() {
+                "node".to_string()
+            } else {
+                role
+            };
+            let name = ax_field(node, "name");
+            let value = ax_field(node, "value");
+            let mut line = format!("[{}] {}{role}", lines.len(), "  ".repeat(depth.min(20)));
+            if !name.is_empty() {
+                line.push_str(&format!(" {:?}", name));
+            }
+            if !value.is_empty() {
+                line.push_str(&format!(" = {:?}", value));
+            }
+            if let Some(backend) = node.get("backendDOMNodeId").and_then(Value::as_i64) {
+                line.push_str(&format!(" (backend #{backend})"));
+            }
+            lines.push(line);
+        }
+    }
+    let next_depth = if ignored { depth } else { depth + 1 };
+    for child in ax_children(node) {
+        if let Some(child) = by_id.get(child) {
+            walk_ax(child, next_depth, by_id, lines, total);
+        }
+    }
+}
+
+/// Decode the base64 a CDP screenshot arrives in.
+///
+/// Hand-rolled for the same reason the HTTP GET is: one alphabet, no streaming, and no reason to
+/// add a dependency for twenty lines. Whitespace is ignored and `=` ends the payload, which is
+/// exactly what the debugger emits.
+fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let mut buffer = 0u32;
+    let mut bits = 0u32;
+    for ch in text.chars() {
+        let value = match ch {
+            'A'..='Z' => ch as u32 - 'A' as u32,
+            'a'..='z' => ch as u32 - 'a' as u32 + 26,
+            '0'..='9' => ch as u32 - '0' as u32 + 52,
+            '+' => 62,
+            '/' => 63,
+            '=' => break,
+            other if other.is_whitespace() => continue,
+            other => {
+                return Err(format!(
+                    "the browser's screenshot was not base64: `{other}`"
+                ));
+            }
+        };
+        buffer = (buffer << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buffer >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
 }
 
 /// The rendered, visible text of the page (`document.body.innerText`).
@@ -859,13 +1689,13 @@ fn connect(endpoint: &str, port: u16, timeout: Duration) -> Result<WebSocket<Tcp
 }
 
 /// Navigate an open session and give the page a chance to finish loading.
-fn navigate_to(session: &mut Session, url: &str, deadline: Instant) -> Result<(), String> {
-    validate_url(url)?;
-    let result = session
-        .call("Page.navigate", json!({"url": url}), deadline)
-        .map_err(Failure::into_message)?;
+fn navigate_to(session: &mut Session, url: &str, deadline: Instant) -> Result<(), Failure> {
+    validate_url(url).map_err(Failure::Protocol)?;
+    let result = session.call_page("Page.navigate", json!({"url": url}), deadline)?;
     if let Some(problem) = result.get("errorText").and_then(Value::as_str) {
-        return Err(format!("the browser could not load {url}: {problem}"));
+        return Err(Failure::Protocol(format!(
+            "the browser could not load {url}: {problem}"
+        )));
     }
     // Not an event subscription: `Page.navigate` resolves before subresources are done, so the
     // page is polled until it says it is complete. A page that never gets there is not an error
@@ -878,7 +1708,7 @@ fn navigate_to(session: &mut Session, url: &str, deadline: Instant) -> Result<()
                     break;
                 }
             }
-            Err(Failure::Transport(message)) => return Err(message),
+            Err(Failure::Transport(message)) => return Err(Failure::Transport(message)),
             Err(Failure::Protocol(_)) => break,
         }
         std::thread::sleep(POLL_INTERVAL);
@@ -886,12 +1716,11 @@ fn navigate_to(session: &mut Session, url: &str, deadline: Instant) -> Result<()
     // A redirect is the page's choice, not the caller's: what it ended on must pass the same
     // scheme policy the requested URL did, or an allowed https:// page could land the session
     // on a file: page nobody approved. The landed URL is also what the session reports.
-    let landed = session
-        .evaluate("location.href", call_deadline())
-        .map_err(Failure::into_message)?;
+    let landed = session.evaluate("location.href", call_deadline())?;
     let landed = describe_value(landed.get("result"));
-    validate_url(&landed)
-        .map_err(|e| format!("the page navigated somewhere policy forbids: {e}"))?;
+    validate_url(&landed).map_err(|e| {
+        Failure::Protocol(format!("the page navigated somewhere policy forbids: {e}"))
+    })?;
     session.url = landed;
     Ok(())
 }
@@ -1082,6 +1911,110 @@ pub fn js_clear_value(selector: &str) -> String {
 /// JavaScript that returns the page's visible text.
 pub fn js_text() -> String {
     "(() => { const body = document.body; return body ? body.innerText : ''; })()".to_string()
+}
+
+/// JavaScript that finds `query` in the page's text nodes, case-insensitively.
+///
+/// Text nodes rather than `document.body.innerText`, because a snippet has to know *where* a hit
+/// was to cut a window around it. `count` is the true number of hits; `matches` stops at `limit`
+/// so a word that appears a thousand times cannot flood the answer.
+pub fn js_find(query: &str, limit: usize, context: usize) -> String {
+    let query = js_string(query);
+    format!(
+        "(() => {{ const needle = ({query} || '').toLowerCase(); \
+             if (!needle) return {{count: 0, matches: []}}; \
+             const root = document.body || document.documentElement; \
+             if (!root) return {{count: 0, matches: []}}; \
+             const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT); \
+             const matches = []; let count = 0; let node; \
+             while ((node = walker.nextNode())) {{ \
+               const text = node.nodeValue || ''; if (!text) continue; \
+               const lower = text.toLowerCase(); let from = 0; \
+               while (true) {{ \
+                 const at = lower.indexOf(needle, from); if (at < 0) break; \
+                 count += 1; \
+                 if (matches.length < {limit}) {{ \
+                   const start = Math.max(0, at - {context}); \
+                   const end = Math.min(text.length, at + needle.length + {context}); \
+                   const snippet = (start > 0 ? '…' : '') + text.slice(start, end).trim() + \
+                     (end < text.length ? '…' : ''); \
+                   matches.push({{index: count, snippet: snippet}}); \
+                 }} \
+                 from = at + needle.length; \
+               }} \
+             }} \
+             return {{count: count, matches: matches}}; }})()"
+    )
+}
+
+/// JavaScript that sets a `<select>`'s value or toggles a checkbox/radio.
+///
+/// Both paths dispatch `input` and `change` after the state is set: a framework tracking its own
+/// copy of the value only learns about a script assignment from the event. A checkbox's handler for
+/// `click` does not run — this sets the state and announces it, it does not press the control; use
+/// `browser.click` when the page's own click handler is what matters. A `<select>` accepts an
+/// option's `value`, or failing that its visible text, because that is what a caller reads off the
+/// page. `null` for `value`/`checked` means "not given".
+pub fn js_select(selector: &str, value: Option<&str>, checked: Option<bool>) -> String {
+    let sel = js_string(selector);
+    let value = match value {
+        Some(value) => js_string(value),
+        None => "null".to_string(),
+    };
+    let checked = match checked {
+        Some(checked) => checked.to_string(),
+        None => "null".to_string(),
+    };
+    format!(
+        "(() => {{ const el = document.querySelector({sel}); if (!el) return null; \
+             const tag = el.tagName; \
+             if (tag === 'SELECT') {{ \
+               if ({value} === null) return {{status: 'missing-value'}}; \
+               const options = Array.prototype.slice.call(el.options); \
+               const chosen = options.find(o => o.value === {value}) || \
+                 options.find(o => (o.text || '').trim() === {value}); \
+               if (!chosen) return {{status: 'no-option'}}; \
+               el.value = chosen.value; \
+               el.dispatchEvent(new Event('input', {{bubbles: true}})); \
+               el.dispatchEvent(new Event('change', {{bubbles: true}})); \
+               return {{status: 'selected', value: el.value}}; \
+             }} \
+             if (tag === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) {{ \
+               const next = ({checked} === null) ? !el.checked : {checked}; \
+               el.checked = next; \
+               el.dispatchEvent(new Event('input', {{bubbles: true}})); \
+               el.dispatchEvent(new Event('change', {{bubbles: true}})); \
+               return {{status: 'toggled', checked: el.checked}}; \
+             }} \
+             return {{status: 'not-togglable', tag: tag.toLowerCase()}}; }})()"
+    )
+}
+
+/// JavaScript that submits the form containing `selector`.
+///
+/// `requestSubmit()` is preferred because it runs validation and fires `submit`; `form.submit()`
+/// is the fallback for a page that removed it, and it is the browser's own submit path either way.
+pub fn js_submit(selector: &str) -> String {
+    let sel = js_string(selector);
+    format!(
+        "(() => {{ const el = document.querySelector({sel}); if (!el) return null; \
+             const form = el.tagName === 'FORM' ? el : el.form; \
+             if (!form) return {{status: 'no-form'}}; \
+             const action = form.getAttribute('action') || ''; \
+             if (typeof form.requestSubmit === 'function') {{ form.requestSubmit(); }} \
+             else {{ form.submit(); }} \
+             return {{status: 'submitted', action: action}}; }})()"
+    )
+}
+
+/// JavaScript that reports the `type` of the element matching `selector`, so an upload can refuse
+/// an input that is not a file input before the DOM domain is asked to set files on it.
+pub fn js_file_input(selector: &str) -> String {
+    let sel = js_string(selector);
+    format!(
+        "(() => {{ const el = document.querySelector({sel}); if (!el) return null; \
+             return el.type || ''; }})()"
+    )
 }
 
 /// The `value` inside a `Runtime.evaluate` reply, ignoring its `type` wrapper.
@@ -1427,6 +2360,8 @@ fn fake_session_with(answer: impl Fn(&Value) -> Value + Send + 'static) -> Sessi
         socket,
         next_id: 0,
         profile: PathBuf::new(),
+        target: None,
+        child_session: None,
     }
 }
 
@@ -1437,6 +2372,30 @@ pub(crate) fn insert_fake_session(owner: &str, id: &str) {
         .lock()
         .expect("registry")
         .insert((owner.to_string(), id.to_string()), fake_session());
+}
+
+/// Register a fake session whose far end answers each CDP request through `answer`, so a test can
+/// exercise a whole call path — tabs, a page search, a form control — with no browser installed.
+#[cfg(test)]
+pub(crate) fn insert_fake_session_with(
+    owner: &str,
+    id: &str,
+    answer: impl Fn(&Value) -> Value + Send + 'static,
+) {
+    registry().lock().expect("registry").insert(
+        (owner.to_string(), id.to_string()),
+        fake_session_with(answer),
+    );
+}
+
+/// Register a fake session that reports a finished load and `location` as where it landed, so a
+/// navigation through the registry can be exercised without a browser.
+#[cfg(test)]
+pub(crate) fn insert_fake_session_landing_on(owner: &str, id: &str, location: &str) {
+    registry().lock().expect("registry").insert(
+        (owner.to_string(), id.to_string()),
+        fake_session_landing_on(location),
+    );
 }
 
 /// A fake session that reports a finished load and `location.href` as `location`, so
@@ -2216,12 +3175,14 @@ mod tests {
         // not keep a page policy never allowed.
         let mut session = fake_session_landing_on("file:///etc/passwd");
         let err = navigate_to(&mut session, "https://example.com", call_deadline())
-            .expect_err("a file: landing must be refused");
+            .expect_err("a file: landing must be refused")
+            .into_message();
         assert!(err.contains("not a URL the browser may load"), "{err}");
 
         let mut session = fake_session_landing_on("data:text/html,<p>x</p>");
         let err = navigate_to(&mut session, "https://example.com", call_deadline())
-            .expect_err("a data: landing must be refused");
+            .expect_err("a data: landing must be refused")
+            .into_message();
         assert!(err.contains("not a URL the browser may load"), "{err}");
     }
 
@@ -2311,5 +3272,408 @@ mod tests {
         assert!(err.contains("unknown browser session"), "{err}");
         assert!(!list_sessions().contains(&"browser-named-owner".to_string()));
         close_for("bot:someone", "browser-named-owner").unwrap();
+    }
+
+    // --- navigating an existing session ----------------------------------------------------
+
+    #[test]
+    #[cfg(unix)]
+    fn navigating_keeps_the_session_and_reports_where_it_landed() {
+        insert_fake_session_landing_on("nav-owner", "browser-nav-1", "https://example.com/final");
+
+        let report =
+            navigate_session_for("nav-owner", "browser-nav-1", "http://example.com").unwrap();
+        assert!(report.contains("https://example.com/final"), "{report}");
+        // The session survives the navigation: it is still the owner's and still answers.
+        assert_eq!(
+            eval_for("nav-owner", "browser-nav-1", "1+1").unwrap(),
+            "pong"
+        );
+
+        // Another owner cannot reach it by id, exactly like a never-opened session.
+        let err = navigate_session_for("other-owner", "browser-nav-1", "https://example.com")
+            .unwrap_err();
+        assert!(err.contains("unknown browser session"), "{err}");
+
+        close_for("nav-owner", "browser-nav-1").unwrap();
+    }
+
+    #[test]
+    fn navigating_to_a_forbidden_scheme_is_refused_before_the_session_lookup() {
+        let err = navigate_session_for("main", "browser-nope", "file:///etc/passwd").unwrap_err();
+        assert!(err.contains("not a URL the browser may load"), "{err}");
+        assert!(!err.contains("unknown browser session"), "{err}");
+    }
+
+    // --- tabs -----------------------------------------------------------------------------
+
+    #[test]
+    #[cfg(unix)]
+    fn tabs_lists_pages_and_marks_the_active_target() {
+        insert_fake_session_with("tab-owner", "browser-tabs-1", |request| {
+            match request
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+            {
+                "Target.getTargets" => json!({"targetInfos": [
+                    {"targetId": "T1", "type": "page", "url": "https://example.com/", "title": "Example"},
+                    {"targetId": "T2", "type": "page", "url": "about:blank", "title": ""},
+                    {"targetId": "W1", "type": "worker", "url": "https://example.com/w.js", "title": ""}
+                ]}),
+                "Target.getTargetInfo" => json!({"targetInfo": {"targetId": "T1"}}),
+                _ => json!({}),
+            }
+        });
+
+        let listing = tabs_for("tab-owner", "browser-tabs-1").unwrap();
+        assert!(listing.contains("2 page(s)"), "{listing}");
+        assert!(listing.contains("active target `T1`"), "{listing}");
+        assert!(
+            listing.contains("* T1  Example — https://example.com/"),
+            "{listing}"
+        );
+        assert!(
+            listing.contains("  T2  (untitled) — about:blank"),
+            "{listing}"
+        );
+        assert!(!listing.contains("W1"), "a worker is not a page: {listing}");
+
+        close_for("tab-owner", "browser-tabs-1").unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn closing_the_only_page_is_refused_rather_than_emptying_the_browser() {
+        insert_fake_session_with("close-owner", "browser-close-1", |_| {
+            json!({"targetInfos": [
+                {"targetId": "T1", "type": "page", "url": "about:blank", "title": ""}
+            ]})
+        });
+
+        let err = tab_close_for("close-owner", "browser-close-1", None).unwrap_err();
+        assert!(err.contains("last page"), "{err}");
+        // The refusal names the way forward instead of just saying no.
+        assert!(err.contains("browser.tab.open"), "{err}");
+
+        close_for("close-owner", "browser-close-1").unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn closing_or_switching_to_a_target_that_is_not_open_is_refused() {
+        let two_pages = |_request: &Value| {
+            json!({"targetInfos": [
+                {"targetId": "T1", "type": "page", "url": "about:blank", "title": ""},
+                {"targetId": "T2", "type": "page", "url": "about:blank", "title": ""}
+            ]})
+        };
+        insert_fake_session_with("missing-owner", "browser-missing-1", two_pages);
+
+        let err = tab_close_for("missing-owner", "browser-missing-1", Some("nope")).unwrap_err();
+        assert!(err.contains("no open page with target `nope`"), "{err}");
+        let err = tab_switch_for("missing-owner", "browser-missing-1", "nope").unwrap_err();
+        assert!(err.contains("no open page with target `nope`"), "{err}");
+
+        close_for("missing-owner", "browser-missing-1").unwrap();
+    }
+
+    #[test]
+    fn opening_a_tab_refuses_a_forbidden_scheme_before_the_session_lookup() {
+        let err = tab_open_for("main", "browser-nope", "file:///etc/passwd").unwrap_err();
+        assert!(err.contains("not a URL the browser may load"), "{err}");
+        assert!(!err.contains("unknown browser session"), "{err}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_tab_tools_resolve_a_session_only_inside_its_owners_scope() {
+        insert_fake_session("tab-scope-owner", "browser-tab-scope");
+        for err in [
+            tabs_for("someone-else", "browser-tab-scope").unwrap_err(),
+            tab_open_for("someone-else", "browser-tab-scope", "https://example.com").unwrap_err(),
+            tab_close_for("someone-else", "browser-tab-scope", None).unwrap_err(),
+            tab_switch_for("someone-else", "browser-tab-scope", "T1").unwrap_err(),
+            find_for("someone-else", "browser-tab-scope", "x", None).unwrap_err(),
+            a11y_for("someone-else", "browser-tab-scope").unwrap_err(),
+            select_for("someone-else", "browser-tab-scope", "#a", Some("x"), None).unwrap_err(),
+            submit_for("someone-else", "browser-tab-scope", "#a").unwrap_err(),
+            upload_for(
+                "someone-else",
+                "browser-tab-scope",
+                "#f",
+                &[PathBuf::from("/tmp/x")],
+            )
+            .unwrap_err(),
+        ] {
+            assert!(err.contains("unknown browser session"), "{err}");
+        }
+        close_for("tab-scope-owner", "browser-tab-scope").unwrap();
+    }
+
+    // --- searching a page -----------------------------------------------------------------
+
+    #[test]
+    #[cfg(unix)]
+    fn a_page_search_reports_every_hit_and_lists_a_bounded_number() {
+        insert_fake_session_with("find-owner", "browser-find-1", |request| {
+            if request.get("method").and_then(Value::as_str) == Some("Runtime.evaluate") {
+                return json!({"result": {"type": "object", "value": {
+                    "count": 3,
+                    "matches": [
+                        {"index": 1, "snippet": "…first needle here…"},
+                        {"index": 2, "snippet": "second needle"}
+                    ]
+                }}});
+            }
+            json!({})
+        });
+
+        let report = find_for("find-owner", "browser-find-1", "needle", None).unwrap();
+        assert!(report.contains("3 match(es) for `needle`"), "{report}");
+        assert!(report.contains("  1. …first needle here…"), "{report}");
+        assert!(report.contains("  2. second needle"), "{report}");
+        assert!(
+            report.contains("and 1 more match(es) not listed"),
+            "the count is the page's, the list is bounded: {report}"
+        );
+
+        close_for("find-owner", "browser-find-1").unwrap();
+    }
+
+    #[test]
+    fn a_page_search_needs_a_query() {
+        let err = find_for("main", "browser-nope", "   ", None).unwrap_err();
+        assert!(err.contains("`query` must not be empty"), "{err}");
+    }
+
+    #[test]
+    fn a_page_search_with_no_hits_says_so() {
+        let rendered = render_find("absent", Some(&json!({"count": 0, "matches": []}))).unwrap();
+        assert_eq!(rendered, "no matches for `absent`");
+    }
+
+    // --- the accessibility tree -----------------------------------------------------------
+
+    #[test]
+    #[cfg(unix)]
+    fn an_accessibility_snapshot_is_an_indented_tree_with_an_index_per_node() {
+        insert_fake_session_with("ax-owner", "browser-ax-1", |request| {
+            match request
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+            {
+                "Accessibility.getFullAXTree" => json!({"nodes": [
+                    {"nodeId": "1", "ignored": false, "role": {"value": "RootWebArea"}, "name": {"value": "Example"}, "childIds": ["2", "3"]},
+                    {"nodeId": "2", "ignored": false, "role": {"value": "heading"}, "name": {"value": "Hello"}, "backendDOMNodeId": 12, "childIds": []},
+                    {"nodeId": "3", "ignored": true, "role": {"value": "none"}, "childIds": ["4"]},
+                    {"nodeId": "4", "ignored": false, "role": {"value": "button"}, "name": {"value": "Sign in"}, "value": {"value": "on"}, "childIds": []}
+                ]}),
+                _ => json!({}),
+            }
+        });
+
+        let tree = a11y_for("ax-owner", "browser-ax-1").unwrap();
+        assert!(tree.contains("3 accessibility node(s):"), "{tree}");
+        assert!(tree.contains("[0] RootWebArea \"Example\""), "{tree}");
+        assert!(
+            tree.contains("[1]   heading \"Hello\" (backend #12)"),
+            "{tree}"
+        );
+        // An ignored node keeps its children one level up rather than dropping them.
+        assert!(tree.contains("[2]   button \"Sign in\" = \"on\""), "{tree}");
+
+        close_for("ax-owner", "browser-ax-1").unwrap();
+    }
+
+    #[test]
+    fn an_accessibility_tree_with_nothing_in_it_says_so() {
+        assert_eq!(
+            render_ax_tree(&[]),
+            "the page exposes no accessibility nodes"
+        );
+    }
+
+    // --- form controls --------------------------------------------------------------------
+
+    #[test]
+    #[cfg(unix)]
+    fn an_absent_option_is_reported_rather_than_silently_left_alone() {
+        insert_fake_session_with(
+            "select-owner",
+            "browser-select-1",
+            |_| json!({"result": {"type": "object", "value": {"status": "no-option"}}}),
+        );
+
+        let err = select_for(
+            "select-owner",
+            "browser-select-1",
+            "#lang",
+            Some("klingon"),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("`klingon` is not an option of #lang"), "{err}");
+
+        close_for("select-owner", "browser-select-1").unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn selecting_a_missing_element_is_refused_by_name() {
+        insert_fake_session_with(
+            "select-missing",
+            "browser-select-2",
+            |_| json!({"result": {"type": "object", "value": null}}),
+        );
+
+        let err = select_for(
+            "select-missing",
+            "browser-select-2",
+            "#gone",
+            Some("x"),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("selector matched no element: #gone"), "{err}");
+
+        close_for("select-missing", "browser-select-2").unwrap();
+    }
+
+    #[test]
+    fn a_select_without_a_value_or_a_checked_flag_is_refused_before_the_browser() {
+        let err = select_for("main", "browser-nope", "#a", None, None).unwrap_err();
+        assert!(err.contains("`value`"), "{err}");
+        assert!(!err.contains("unknown browser session"), "{err}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_form_control_that_cannot_be_toggled_says_what_it_is() {
+        insert_fake_session_with(
+            "toggle-owner",
+            "browser-toggle-1",
+            |_| json!({"result": {"type": "object", "value": {"status": "not-togglable", "tag": "div"}}}),
+        );
+
+        let err = select_for(
+            "toggle-owner",
+            "browser-toggle-1",
+            "#panel",
+            None,
+            Some(true),
+        )
+        .unwrap_err();
+        assert!(err.contains("is a `div`"), "{err}");
+
+        close_for("toggle-owner", "browser-toggle-1").unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn submitting_an_element_outside_a_form_is_refused() {
+        insert_fake_session_with(
+            "submit-owner",
+            "browser-submit-1",
+            |_| json!({"result": {"type": "object", "value": {"status": "no-form"}}}),
+        );
+
+        let err = submit_for("submit-owner", "browser-submit-1", "#orphan").unwrap_err();
+        assert!(err.contains("#orphan is not inside a form"), "{err}");
+
+        close_for("submit-owner", "browser-submit-1").unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn uploading_refuses_an_input_that_is_not_a_file_input() {
+        insert_fake_session_with("upload-owner", "browser-upload-1", |request| {
+            if request.get("method").and_then(Value::as_str) == Some("Runtime.evaluate") {
+                return json!({"result": {"type": "string", "value": "text"}});
+            }
+            json!({})
+        });
+
+        let err = upload_for(
+            "upload-owner",
+            "browser-upload-1",
+            "#note",
+            &[PathBuf::from("/tmp/x")],
+        )
+        .unwrap_err();
+        assert!(err.contains("is a `text` input, not a file input"), "{err}");
+
+        close_for("upload-owner", "browser-upload-1").unwrap();
+    }
+
+    #[test]
+    fn an_upload_with_no_files_or_too_many_is_refused_before_the_browser() {
+        let err = upload_for("main", "browser-nope", "#f", &[]).unwrap_err();
+        assert!(err.contains("no files to upload"), "{err}");
+        let many: Vec<PathBuf> = (0..=MAX_UPLOAD_FILES)
+            .map(|n| PathBuf::from(format!("/tmp/{n}")))
+            .collect();
+        let err = upload_for("main", "browser-nope", "#f", &many).unwrap_err();
+        assert!(err.contains(&MAX_UPLOAD_FILES.to_string()), "{err}");
+        assert!(!err.contains("unknown browser session"), "{err}");
+    }
+
+    // --- capturing a live page -------------------------------------------------------------
+
+    #[test]
+    fn a_session_screenshot_refuses_a_format_the_browser_does_not_write() {
+        let err = screenshot_session_for(
+            "main",
+            "browser-nope",
+            Path::new("/tmp/out.webp"),
+            "webp",
+            false,
+            1_000,
+        )
+        .unwrap_err();
+        assert!(err.contains("use png or jpeg"), "{err}");
+        assert!(!err.contains("unknown browser session"), "{err}");
+    }
+
+    // --- the small helpers ------------------------------------------------------------------
+
+    #[test]
+    fn base64_payloads_decode_to_the_bytes_they_stand_for() {
+        assert_eq!(base64_decode("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(base64_decode("AP+A").unwrap(), vec![0x00, 0xFF, 0x80]);
+        assert!(base64_decode("aGVs bG8=\n").unwrap() == b"hello");
+        assert!(base64_decode("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_payload_that_is_not_base64_is_refused_with_the_offending_character() {
+        let err = base64_decode("aGV$sbG8=").unwrap_err();
+        assert!(err.contains('$'), "{err}");
+    }
+
+    #[test]
+    fn a_search_query_is_embedded_as_a_javascript_string() {
+        let js = js_find("a'b\"c", 5, 10);
+        assert!(js.contains(r#""a'b\"c""#), "{js}");
+        assert!(js.contains("matches.length < 5"), "{js}");
+    }
+
+    #[test]
+    fn a_select_sends_the_value_and_the_checked_flag_separately() {
+        let js = js_select("#a", Some("blue"), None);
+        assert!(js.contains(r#"o.value === "blue""#), "{js}");
+        assert!(js.contains("(null === null) ? !el.checked : null"), "{js}");
+        let js = js_select("#a", None, Some(false));
+        assert!(
+            js.contains("const next = (false === null) ? !el.checked : false;"),
+            "{js}"
+        );
+    }
+
+    #[test]
+    fn long_text_is_clipped_with_a_marker() {
+        assert_eq!(clip("short", 10), "short");
+        assert_eq!(clip("abcdef", 3), "abc…");
     }
 }

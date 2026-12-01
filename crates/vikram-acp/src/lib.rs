@@ -1,7 +1,12 @@
 //! Agent Client Protocol (ACP) — client and server over JSON-RPC 2.0 on stdio.
 //!
-//! EXPERIMENTAL — no crate in the workspace depends on this yet. Known gaps before use:
-//! `new_session` cannot pass `mcpServers`. `WorkspaceAgentRequestHandler` implements
+//! EXPERIMENTAL. `vikram-cli` uses both halves: `acp serve` hosts editors via
+//! [`AcpServer`], and `acp connect` drives an external agent through
+//! [`AcpClient`] (which also streams `session/update` notifications through
+//! [`AcpClient::set_notification_handler`] and sends `session/cancel` as the
+//! spec's bare notification via [`AcpClient::send_notification`]). Known gaps
+//! before use: `new_session` cannot pass `mcpServers`.
+//! `WorkspaceAgentRequestHandler` implements
 //! `session/request_permission`, `fs/read_text_file`, and `fs/write_text_file` for real,
 //! confined to a workspace root. The `terminal/*` methods stay `-32601` unless the handler is
 //! built with [`WorkspaceAgentRequestHandler::with_terminal_support`]; those terminals are
@@ -19,7 +24,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -982,6 +987,9 @@ fn agent_request_response(
 
 // ---------- ACP Client ----------
 
+/// `(method, params)` tap for agent→client notifications.
+type NotifyTap = dyn Fn(&str, Option<Value>) + Send;
+
 pub struct AcpClient {
     child: Option<Child>,
     stdin: Option<std::process::ChildStdin>,
@@ -989,6 +997,9 @@ pub struct AcpClient {
     request_timeout: Duration,
     next_id: i64,
     agent_handler: Box<dyn AgentRequestHandler>,
+    /// Bare notifications from the agent (`session/update` chunks and friends).
+    /// They carry no id and get no reply; without a tap they are dropped.
+    notify: Box<NotifyTap>,
 }
 
 impl AcpClient {
@@ -1000,6 +1011,7 @@ impl AcpClient {
             request_timeout: Duration::from_secs(300),
             next_id: 1,
             agent_handler: Box::new(NoopAgentRequestHandler),
+            notify: Box::new(|_, _| {}),
         }
     }
 
@@ -1037,6 +1049,7 @@ impl AcpClient {
             request_timeout: Duration::from_secs(300),
             next_id: 1,
             agent_handler: Box::new(NoopAgentRequestHandler),
+            notify: Box::new(|_, _| {}),
         })
     }
 
@@ -1050,6 +1063,17 @@ impl AcpClient {
         self.agent_handler = Box::new(handler);
     }
 
+    /// Install a tap for agent→client *notifications* (`session/update`,
+    /// `session/notification`, ...). They arrive while a `send_request` is
+    /// waiting for its response; the tap sees `(method, params)` and nothing
+    /// is sent back. Defaults to dropping them.
+    pub fn set_notification_handler<N: Fn(&str, Option<Value>) + Send + 'static>(
+        &mut self,
+        handler: N,
+    ) {
+        self.notify = Box::new(handler);
+    }
+
     fn alloc_id(&mut self) -> i64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -1057,19 +1081,31 @@ impl AcpClient {
     }
 
     /// Handle one inbound line from the agent. Returns `Some` when it is the
-    /// response to `our_id`; agent→client requests are answered by `handler`.
+    /// response to `our_id`; agent→client requests are answered by `handler`,
+    /// bare notifications (a `method` with no `id`) go to `notify`.
     fn handle_inbound<W: Write>(
         out: &mut W,
         line: &str,
         our_id: i64,
         handler: &dyn AgentRequestHandler,
+        notify: &dyn Fn(&str, Option<Value>),
     ) -> Result<Option<JsonRpcResponse>> {
         let value: Value = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(_) => return Ok(None),
         };
         if value.get("method").is_some() {
-            // Agent→client request or notification, not a response to us.
+            // A notification has no id: forward it, never answer it.
+            if value.get("id").is_none() {
+                if let (Some(method), params) = (
+                    value.get("method").and_then(Value::as_str),
+                    value.get("params").cloned(),
+                ) {
+                    notify(method, params);
+                }
+                return Ok(None);
+            }
+            // Agent→client request, not a response to us.
             if let Ok(req) = serde_json::from_value::<JsonRpcRequest>(value.clone()) {
                 let resp = agent_request_response(handler, &req);
                 writeln!(out, "{}", serde_json::to_string(&resp)?)?;
@@ -1085,9 +1121,51 @@ impl AcpClient {
         Ok(None)
     }
 
+    /// Send a JSON-RPC notification: a `method` with `params` and no `id`.
+    /// Per the spec these get no response, so nothing is awaited — which is
+    /// also why `cancel` must be one: a prompt blocked server-side cannot
+    /// answer a request, but it can always read a notification.
+    pub fn send_notification(&mut self, method: &str, params: Option<Value>) -> Result<()> {
+        let mut note = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": method,
+        });
+        if let Some(params) = params {
+            note["params"] = params;
+        }
+        let line = serde_json::to_string(&note)?;
+        let stdin = self.stdin.as_mut().ok_or(AcpError::NotConnected)?;
+        writeln!(stdin, "{line}")?;
+        stdin.flush()?;
+        Ok(())
+    }
+
     pub fn send_request(&mut self, method: &str, params: Option<Value>) -> Result<JsonRpcResponse> {
+        self.send_request_inner(method, params, None)
+    }
+
+    /// `send_request` plus a cancellation flag: while awaiting the response the
+    /// flag is polled, and the first time it is set a `session/cancel`
+    /// notification (with the `sessionId` from `params`, when present) is sent
+    /// to the agent. The request itself still waits for its real response —
+    /// a well-behaved agent answers the prompt with `stopReason: "cancelled"`.
+    pub fn send_request_cancellable(
+        &mut self,
+        method: &str,
+        params: Option<Value>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<JsonRpcResponse> {
+        self.send_request_inner(method, params, Some(cancel))
+    }
+
+    fn send_request_inner(
+        &mut self,
+        method: &str,
+        params: Option<Value>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<JsonRpcResponse> {
         let id = self.alloc_id();
-        let req = JsonRpcRequest::new(id, method, params);
+        let req = JsonRpcRequest::new(id, method, params.clone());
         let line = serde_json::to_string(&req)?;
         let stdin = self.stdin.as_mut().ok_or(AcpError::NotConnected)?;
         writeln!(stdin, "{line}")?;
@@ -1095,15 +1173,44 @@ impl AcpClient {
 
         let rx = self.rx.as_mut().ok_or(AcpError::NotConnected)?;
         let deadline = Instant::now() + self.request_timeout;
+        let mut cancel_sent = false;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(AcpError::Protocol("request timeout".into()));
             }
-            let line = match rx.recv_timeout(remaining) {
+            // Poll in short slices so a cancel flag is noticed promptly even
+            // when the agent is silent; 50ms is far below any human reaction.
+            let wait = remaining.min(Duration::from_millis(50));
+            let line = match rx.recv_timeout(wait) {
                 Ok(line) => line,
                 Err(RecvTimeoutError::Timeout) => {
-                    return Err(AcpError::Protocol("request timeout".into()));
+                    if let Some(flag) = cancel
+                        && !cancel_sent
+                        && flag.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        cancel_sent = true;
+                        let session = params
+                            .as_ref()
+                            .and_then(|p| p.get("sessionId").cloned())
+                            .unwrap_or(Value::Null);
+                        // Inline write: `self.stdin` is a disjoint field from
+                        // the `self.rx` borrow held by this loop, so a
+                        // `&mut self` method call would not compile here.
+                        let note = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/cancel",
+                            "params": {"sessionId": session},
+                        });
+                        let note = serde_json::to_string(&note)?;
+                        let out = self.stdin.as_mut().ok_or(AcpError::NotConnected)?;
+                        writeln!(out, "{note}")?;
+                        out.flush()?;
+                    }
+                    if remaining <= wait {
+                        return Err(AcpError::Protocol("request timeout".into()));
+                    }
+                    continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     return Err(AcpError::Protocol("eof".into()));
@@ -1114,7 +1221,8 @@ impl AcpClient {
             }
             let stdin = self.stdin.as_mut().ok_or(AcpError::NotConnected)?;
             let handler = &*self.agent_handler;
-            if let Some(resp) = Self::handle_inbound(stdin, &line, id, handler)? {
+            let notify = &*self.notify;
+            if let Some(resp) = Self::handle_inbound(stdin, &line, id, handler, notify)? {
                 return Ok(resp);
             }
         }
@@ -1163,12 +1271,34 @@ impl AcpClient {
         Ok(resp.result.unwrap_or(Value::Null))
     }
 
+    /// `prompt` that honours a cancel flag: setting it mid-turn sends
+    /// `session/cancel` to the agent while this call keeps waiting for the
+    /// prompt's real response.
+    pub fn prompt_cancellable(
+        &mut self,
+        session_id: &str,
+        text: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Value> {
+        let params = serde_json::to_value(PromptParams {
+            session_id: session_id.to_string(),
+            prompt: vec![ContentBlock::text(text)],
+        })?;
+        let resp = self.send_request_cancellable("session/prompt", Some(params), cancel)?;
+        if let Some(err) = resp.error {
+            return Err(AcpError::Protocol(err.message));
+        }
+        Ok(resp.result.unwrap_or(Value::Null))
+    }
+
+    /// `session/cancel` is a notification in ACP — no id, no response. Sending
+    /// it as a request would deadlock against an agent whose prompt is still
+    /// running and cannot answer until the cancel lands.
     pub fn cancel(&mut self, session_id: &str) -> Result<()> {
         let params = serde_json::to_value(CancelParams {
             session_id: session_id.to_string(),
         })?;
-        let _ = self.send_request("session/cancel", Some(params))?;
-        Ok(())
+        self.send_notification("session/cancel", Some(params))
     }
 
     pub fn shutdown(&mut self) {
@@ -1195,6 +1325,136 @@ impl Drop for AcpClient {
 
 // ---------- ACP Server (minimal stdio) ----------
 
+/// Why an agent→client request did not produce a host answer.
+#[derive(Debug, Error)]
+pub enum ClientLinkError {
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("json: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("request timeout")]
+    Timeout,
+    #[error("host error {code}: {message}")]
+    Host { code: i64, message: String },
+    #[error("protocol io lock poisoned")]
+    Poisoned,
+}
+
+/// Shared protocol state: the stdout writer every response and every
+/// agent→client request serializes through, plus the in-flight request table
+/// the reader thread fulfils as responses arrive.
+struct SharedIo {
+    next_agent_id: u64,
+    pending: HashMap<String, Sender<std::result::Result<Value, JsonRpcError>>>,
+    out: Box<dyn Write + Send>,
+}
+
+/// A handle the dispatch handler uses to ask the host a question
+/// (`session/request_permission` today) and wait for the answer. The reader
+/// thread keeps reading stdin the whole time, so a `request` blocked inside a
+/// `session/prompt` dispatch never starves the channel that would answer it —
+/// including the `session/cancel` notification tap.
+#[derive(Clone)]
+pub struct ClientLink {
+    shared: Arc<Mutex<SharedIo>>,
+}
+
+impl ClientLink {
+    /// `out` is the process's stdout in `serve`; tests inject a buffer.
+    pub fn new(out: Box<dyn Write + Send>) -> Self {
+        Self {
+            shared: Arc::new(Mutex::new(SharedIo {
+                next_agent_id: 0,
+                pending: HashMap::new(),
+                out,
+            })),
+        }
+    }
+
+    /// Ask the host `method` and wait up to `timeout` for its response. The id
+    /// is a string namespaced to this agent, so it cannot collide with an id
+    /// the host chose for a request of its own.
+    pub fn request(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+    ) -> std::result::Result<Value, ClientLinkError> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let id = {
+            let mut shared = self.shared.lock().map_err(|_| ClientLinkError::Poisoned)?;
+            shared.next_agent_id += 1;
+            let id = format!("vkrm-{}", shared.next_agent_id);
+            shared.pending.insert(id.clone(), tx);
+            let req = JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Value::String(id.clone()),
+                method: method.to_owned(),
+                params,
+            };
+            let line = serde_json::to_string(&req)?;
+            if let Err(err) = writeln!(shared.out, "{line}").and_then(|()| shared.out.flush()) {
+                shared.pending.remove(&id);
+                return Err(ClientLinkError::Io(err));
+            }
+            id
+        };
+        match rx.recv_timeout(timeout) {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(err)) => Err(ClientLinkError::Host {
+                code: err.code,
+                message: err.message,
+            }),
+            Err(RecvTimeoutError::Timeout) => {
+                if let Ok(mut shared) = self.shared.lock() {
+                    shared.pending.remove(&id);
+                }
+                Err(ClientLinkError::Timeout)
+            }
+            // The reader thread owns every sender; it can only drop one by
+            // removing the pending entry, which only this function does.
+            Err(RecvTimeoutError::Disconnected) => Err(ClientLinkError::Poisoned),
+        }
+    }
+}
+
+/// A line with an `id` and no `method` is a response. Ours answer a pending
+/// [`ClientLink::request`]; anything else is stray and dropped — replying to
+/// it would be a protocol lie to the host.
+fn is_response_line(line: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    value.get("method").is_none() && value.get("id").is_some()
+}
+
+fn fulfill_link_response(shared: &Arc<Mutex<SharedIo>>, line: &str) {
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return;
+    };
+    let Ok(mut guard) = shared.lock() else {
+        return;
+    };
+    let Some(id) = value.get("id").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(tx) = guard.pending.remove(id) else {
+        return;
+    };
+    let answer = match value.get("error") {
+        Some(error) => match serde_json::from_value::<JsonRpcError>(error.clone()) {
+            Ok(err) => Err(err),
+            Err(_) => Err(JsonRpcError {
+                code: -32603,
+                message: "malformed error".into(),
+                data: None,
+            }),
+        },
+        None => Ok(value.get("result").cloned().unwrap_or(Value::Null)),
+    };
+    let _ = tx.send(answer);
+}
+
 pub struct AcpServer {
     agent_name: String,
 }
@@ -1207,26 +1467,74 @@ impl AcpServer {
     }
 
     /// Run the server on stdin/stdout, dispatching requests to the provided handler.
-    /// The handler receives (method, params) and returns (result, error).
-    pub fn run<F>(&self, mut handler: F) -> Result<()>
+    /// The handler receives (method, params, link) and returns (result, error);
+    /// `link` is how the handler asks the host agent→client questions.
+    pub fn run<F>(&self, handler: F) -> Result<()>
     where
-        F: FnMut(&str, Option<Value>) -> (Option<Value>, Option<JsonRpcError>),
+        F: FnMut(&str, Option<Value>, &ClientLink) -> (Option<Value>, Option<JsonRpcError>),
     {
-        let stdin = std::io::stdin();
-        let mut stdout = std::io::stdout();
-        let reader = BufReader::new(stdin);
-        for line in reader.lines() {
-            let line = line?;
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
+        self.run_with_notify(handler, |_, _| {})
+    }
+
+    /// Run like [`run`], but notifications are forwarded to `notify` the moment
+    /// the reader thread sees them instead of queueing behind a blocked request
+    /// handler. This is what lets a host's `session/cancel` interrupt a prompt
+    /// that is still running: the notification never waits for the prompt's
+    /// response. Notifications get no reply, per JSON-RPC.
+    ///
+    /// Requests still dispatch strictly in arrival order on this thread; only
+    /// the notification tap runs concurrently. Lines answering a
+    /// [`ClientLink::request`] never reach the dispatch thread at all — the
+    /// reader fulfils them directly, which is what keeps a permission prompt
+    /// from deadlocking the prompt it belongs to.
+    pub fn run_with_notify<F, N>(&self, handler: F, notify: N) -> Result<()>
+    where
+        F: FnMut(&str, Option<Value>, &ClientLink) -> (Option<Value>, Option<JsonRpcError>),
+        N: Fn(&str, Option<Value>) + Send + 'static,
+    {
+        let link = ClientLink::new(Box::new(std::io::stdout()));
+        Self::run_inner(std::io::stdin(), link, handler, notify)
+    }
+
+    /// The reader/dispatch core, split from stdio so tests can feed it a pipe
+    /// and watch what it writes back.
+    fn run_inner<R, F, N>(reader: R, link: ClientLink, mut handler: F, notify: N) -> Result<()>
+    where
+        R: Read + Send + 'static,
+        F: FnMut(&str, Option<Value>, &ClientLink) -> (Option<Value>, Option<JsonRpcError>),
+        N: Fn(&str, Option<Value>) + Send + 'static,
+    {
+        let shared = Arc::clone(&link.shared);
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(reader);
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some((method, params)) = notification_parts(trimmed) {
+                    notify(&method, params);
+                    continue;
+                }
+                if is_response_line(trimmed) {
+                    fulfill_link_response(&shared, trimmed);
+                    continue;
+                }
+                if tx.send(trimmed.to_string()).is_err() {
+                    break;
+                }
             }
-            Self::dispatch_line(trimmed, &mut handler, &mut stdout)?;
+        });
+
+        for line in rx {
+            Self::dispatch_line(&line, &mut handler, &link)?;
         }
         Ok(())
     }
 
-    fn write_error(out: &mut dyn Write, id: Value, code: i64, message: &str) -> Result<()> {
+    fn write_error(link: &ClientLink, id: Value, code: i64, message: &str) -> Result<()> {
         let resp = JsonRpcResponse {
             jsonrpc: "2.0".into(),
             id,
@@ -1237,19 +1545,30 @@ impl AcpServer {
                 data: None,
             }),
         };
-        writeln!(out, "{}", serde_json::to_string(&resp)?)?;
-        out.flush()?;
+        Self::write_response(link, &resp)
+    }
+
+    /// Every byte on stdout goes through the link's shared writer, so a
+    /// dispatch response and an agent→client request can never interleave
+    /// mid-line.
+    fn write_response(link: &ClientLink, resp: &JsonRpcResponse) -> Result<()> {
+        let mut shared = link
+            .shared
+            .lock()
+            .map_err(|_| AcpError::Protocol("io lock poisoned".into()))?;
+        writeln!(shared.out, "{}", serde_json::to_string(resp)?)?;
+        shared.out.flush()?;
         Ok(())
     }
 
-    fn dispatch_line<F>(line: &str, handler: &mut F, out: &mut dyn Write) -> Result<()>
+    fn dispatch_line<F>(line: &str, handler: &mut F, link: &ClientLink) -> Result<()>
     where
-        F: FnMut(&str, Option<Value>) -> (Option<Value>, Option<JsonRpcError>),
+        F: FnMut(&str, Option<Value>, &ClientLink) -> (Option<Value>, Option<JsonRpcError>),
     {
         let value: Value = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(_) => {
-                return Self::write_error(out, Value::Null, -32700, "Parse error");
+                return Self::write_error(link, Value::Null, -32700, "Parse error");
             }
         };
         let req = match serde_json::from_value::<JsonRpcRequest>(value.clone()) {
@@ -1259,24 +1578,34 @@ impl AcpServer {
                     return Ok(());
                 }
                 let id = value.get("id").cloned().unwrap_or(Value::Null);
-                return Self::write_error(out, id, -32600, "Invalid Request");
+                return Self::write_error(link, id, -32600, "Invalid Request");
             }
         };
-        let (result, error) = handler(&req.method, req.params.clone());
+        let (result, error) = handler(&req.method, req.params.clone(), link);
         let resp = JsonRpcResponse {
             jsonrpc: "2.0".into(),
             id: req.id.clone(),
             result,
             error,
         };
-        writeln!(out, "{}", serde_json::to_string(&resp)?)?;
-        out.flush()?;
-        Ok(())
+        Self::write_response(link, &resp)
     }
 
     pub fn agent_name(&self) -> &str {
         &self.agent_name
     }
+}
+
+/// The `(method, params)` of a JSON-RPC *notification* — a message with a
+/// `method` and no `id`. Requests, responses and malformed lines return `None`
+/// so the dispatch loop handles them exactly as before.
+fn notification_parts(line: &str) -> Option<(String, Option<Value>)> {
+    let value: Value = serde_json::from_str(line).ok()?;
+    if value.get("id").is_some() {
+        return None;
+    }
+    let method = value.get("method")?.as_str()?.to_string();
+    Some((method, value.get("params").cloned()))
 }
 
 #[cfg(test)]
@@ -1296,6 +1625,28 @@ mod tests {
         let c = ContentBlock::text("hi");
         assert_eq!(c.kind, "text");
         assert_eq!(c.text.as_deref(), Some("hi"));
+    }
+    #[test]
+    fn notification_parts_only_matches_bare_notifications() {
+        // A notification: method, params, no id.
+        let (method, params) = notification_parts(
+            r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s-1"}}"#,
+        )
+        .unwrap();
+        assert_eq!(method, "session/cancel");
+        assert_eq!(params.unwrap()["sessionId"], "s-1");
+
+        // A request has an id and must reach the dispatch loop, not the tap.
+        assert!(
+            notification_parts(r#"{"jsonrpc":"2.0","id":7,"method":"session/prompt","params":{}}"#)
+                .is_none()
+        );
+        // A response has no method at all.
+        assert!(notification_parts(r#"{"jsonrpc":"2.0","id":7,"result":{}}"#).is_none());
+        // Malformed input is the dispatch loop's parse error, not a notification.
+        assert!(notification_parts("not json").is_none());
+        // A method that is not a string is not a notification either.
+        assert!(notification_parts(r#"{"method":42}"#).is_none());
     }
     #[test]
     fn initialize_params_roundtrip() {
@@ -1376,7 +1727,7 @@ mod tests {
         line: &str,
         our_id: i64,
     ) -> Result<Option<JsonRpcResponse>> {
-        AcpClient::handle_inbound(out, line, our_id, &NoopAgentRequestHandler)
+        AcpClient::handle_inbound(out, line, our_id, &NoopAgentRequestHandler, &|_, _| {})
     }
 
     #[test]
@@ -1482,7 +1833,7 @@ mod tests {
 
     fn handle_inbound_with(handler: &dyn AgentRequestHandler, line: &str) -> JsonRpcResponse {
         let mut out = Vec::new();
-        AcpClient::handle_inbound(&mut out, line, 1, handler).unwrap();
+        AcpClient::handle_inbound(&mut out, line, 1, handler, &|_, _| {}).unwrap();
         serde_json::from_slice(out.trim_ascii()).unwrap()
     }
 
@@ -1563,13 +1914,75 @@ mod tests {
         assert!(matches!(err, AcpError::Protocol(ref m) if m == "request timeout"));
     }
 
-    fn dispatch(lines: &[&str]) -> String {
-        let mut out: Vec<u8> = Vec::new();
-        let mut handler = |_: &str, _: Option<Value>| (Some(serde_json::json!({})), None);
-        for line in lines {
-            AcpServer::dispatch_line(line, &mut handler, &mut out).unwrap();
+    /// A `Write + Send` buffer both the link and the test can look at.
+    #[derive(Clone, Default)]
+    struct SharedOut(Arc<Mutex<Vec<u8>>>);
+
+    impl SharedOut {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
         }
-        String::from_utf8(out).unwrap()
+    }
+
+    impl Write for SharedOut {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A `BufRead`-shaped stdin fed one line per channel message; closing the
+    /// sender is EOF.
+    struct ChanReader {
+        rx: std::sync::mpsc::Receiver<String>,
+        pending: Vec<u8>,
+        pos: usize,
+    }
+
+    impl ChanReader {
+        fn new(rx: std::sync::mpsc::Receiver<String>) -> Self {
+            Self {
+                rx,
+                pending: Vec::new(),
+                pos: 0,
+            }
+        }
+    }
+
+    impl Read for ChanReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            loop {
+                if self.pos < self.pending.len() {
+                    let n = (self.pending.len() - self.pos).min(buf.len());
+                    buf[..n].copy_from_slice(&self.pending[self.pos..self.pos + n]);
+                    self.pos += n;
+                    return Ok(n);
+                }
+                match self.rx.recv() {
+                    Ok(line) => {
+                        self.pending = line.into_bytes();
+                        self.pending.push(b'\n');
+                        self.pos = 0;
+                    }
+                    Err(_) => return Ok(0),
+                }
+            }
+        }
+    }
+
+    fn dispatch(lines: &[&str]) -> String {
+        let out = SharedOut::default();
+        let link = ClientLink::new(Box::new(out.clone()));
+        let mut handler =
+            |_: &str, _: Option<Value>, _: &ClientLink| (Some(serde_json::json!({})), None);
+        for line in lines {
+            AcpServer::dispatch_line(line, &mut handler, &link).unwrap();
+        }
+        out.text()
     }
 
     #[test]
@@ -2073,5 +2486,240 @@ mod tests {
         let resp: Value = serde_json::from_str(lines[0]).unwrap();
         assert_eq!(resp["id"], serde_json::json!(1));
         assert!(resp["result"].is_object());
+    }
+
+    #[test]
+    fn client_routes_notifications_to_tap_not_responses() {
+        let mut out: Vec<u8> = Vec::new();
+        let seen = std::sync::Mutex::new(Vec::<(String, Value)>::new());
+        let notify = |method: &str, params: Option<Value>| {
+            seen.lock()
+                .unwrap()
+                .push((method.to_string(), params.unwrap_or(Value::Null)));
+        };
+        // A notification must produce no outbound reply.
+        let resp = AcpClient::handle_inbound(
+            &mut out,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk"}}}"#,
+            1,
+            &NoopAgentRequestHandler,
+            &notify,
+        )
+        .unwrap();
+        assert!(resp.is_none());
+        assert!(out.is_empty());
+        // A response with our id still returns normally and is not notified.
+        let resp = AcpClient::handle_inbound(
+            &mut out,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}"#,
+            1,
+            &NoopAgentRequestHandler,
+            &notify,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(resp.result.unwrap()["stopReason"], "end_turn");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, "session/update");
+    }
+
+    #[test]
+    fn response_classification_only_matches_id_without_method() {
+        assert!(is_response_line(
+            r#"{"jsonrpc":"2.0","id":"vkrm-1","result":{}}"#
+        ));
+        assert!(is_response_line(
+            r#"{"jsonrpc":"2.0","id":7,"error":{"code":1,"message":"x"}}"#
+        ));
+        // A request has a method; a notification has neither id nor result.
+        assert!(!is_response_line(
+            r#"{"jsonrpc":"2.0","id":"vkrm-1","method":"m","params":{}}"#
+        ));
+        assert!(!is_response_line(
+            r#"{"jsonrpc":"2.0","method":"session/cancel","params":{}}"#
+        ));
+        assert!(!is_response_line("not json"));
+    }
+
+    #[test]
+    fn fulfill_link_response_drops_stray_ids() {
+        let link = ClientLink::new(Box::new(SharedOut::default()));
+        fulfill_link_response(
+            &link.shared,
+            r#"{"jsonrpc":"2.0","id":"vkrm-99","result":{}}"#,
+        );
+        // A numeric id can never be one of ours (they are `vkrm-N` strings).
+        fulfill_link_response(&link.shared, r#"{"jsonrpc":"2.0","id":3,"result":{}}"#);
+        assert!(link.shared.lock().unwrap().pending.is_empty());
+    }
+
+    #[test]
+    fn link_request_times_out_and_retires_its_pending_entry() {
+        let out = SharedOut::default();
+        let link = ClientLink::new(Box::new(out.clone()));
+        let err = link
+            .request(
+                "session/request_permission",
+                None,
+                Duration::from_millis(50),
+            )
+            .unwrap_err();
+        assert!(matches!(err, ClientLinkError::Timeout));
+        assert!(link.shared.lock().unwrap().pending.is_empty());
+        // The next request gets the next id: timeouts do not leak `vkrm-1`.
+        let _ = link.request("m", None, Duration::from_millis(10));
+        let text = out.text();
+        assert!(text.contains(r#""id":"vkrm-2""#), "{text}");
+    }
+
+    /// A host request whose handler asks the client a question and waits for
+    /// the answer: the whole point of `ClientLink`. The response line is fed
+    /// back only after the agent's request is observed on the wire, so this
+    /// exercises the reader thread fulfilling `pending` while dispatch is
+    /// blocked inside `handler`.
+    #[test]
+    fn run_inner_round_trips_an_agent_request_through_the_link() {
+        let out = SharedOut::default();
+        let link = ClientLink::new(Box::new(out.clone()));
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<String>();
+        let notified = Arc::new(Mutex::new(Vec::<String>::new()));
+        let notified_reader = Arc::clone(&notified);
+        let server = std::thread::spawn(move || {
+            AcpServer::run_inner(
+                ChanReader::new(in_rx),
+                link,
+                |method, _params, link| {
+                    if method == "ask" {
+                        let answer = link
+                            .request(
+                                "session/request_permission",
+                                Some(serde_json::json!({"sessionId": "s"})),
+                                Duration::from_secs(10),
+                            )
+                            .unwrap();
+                        return (Some(answer), None);
+                    }
+                    (Some(serde_json::json!({"echo": method})), None)
+                },
+                move |method, _| notified_reader.lock().unwrap().push(method.to_string()),
+            )
+        });
+
+        in_tx
+            .send(
+                r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s"}}"#.into(),
+            )
+            .unwrap();
+        in_tx
+            .send(r#"{"jsonrpc":"2.0","id":1,"method":"ask"}"#.into())
+            .unwrap();
+        // A stray response must not disturb the pending request.
+        in_tx
+            .send(r#"{"jsonrpc":"2.0","id":"vkrm-77","result":{}}"#.into())
+            .unwrap();
+
+        // Wait for the agent's request to reach the wire, then answer it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let agent_id = loop {
+            let text = out.text();
+            if let Some(line) = text.lines().find(|l| l.contains("request_permission")) {
+                let req: Value = serde_json::from_str(line).unwrap();
+                break req["id"].as_str().unwrap().to_string();
+            }
+            assert!(Instant::now() < deadline, "agent request never written");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(agent_id.starts_with("vkrm-"));
+        in_tx
+            .send(format!(
+                r#"{{"jsonrpc":"2.0","id":"{agent_id}","result":{{"outcome":{{"outcome":"selected","optionId":"allow_once"}}}}}}"#
+            ))
+            .unwrap();
+
+        // The dispatch response to the host's `ask` request carries the host's answer.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = out.text();
+            if let Some(line) = text.lines().find(|l| l.contains(r#""id":1"#)) {
+                let resp: Value = serde_json::from_str(line).unwrap();
+                assert_eq!(
+                    resp["result"]["outcome"]["optionId"], "allow_once",
+                    "the link's answer became the request's result"
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "dispatch response never written");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(notified.lock().unwrap().as_slice(), ["session/cancel"]);
+
+        drop(in_tx);
+        server.join().unwrap().unwrap();
+    }
+
+    /// Two prompts in a row: the second dispatch must still work after the
+    /// first one's permission round-trip, proving nothing about the link is
+    /// single-use.
+    #[test]
+    fn run_inner_answers_a_second_request_after_a_link_round_trip() {
+        let out = SharedOut::default();
+        let link = ClientLink::new(Box::new(out.clone()));
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<String>();
+        let server = std::thread::spawn(move || {
+            AcpServer::run_inner(
+                ChanReader::new(in_rx),
+                link,
+                |method, _params, link| {
+                    if method == "ask" {
+                        let answer = link
+                            .request("m", None, Duration::from_secs(10))
+                            .unwrap_or(Value::Null);
+                        return (Some(answer), None);
+                    }
+                    (Some(serde_json::json!({"echo": method})), None)
+                },
+                |_, _| {},
+            )
+        });
+        in_tx
+            .send(r#"{"jsonrpc":"2.0","id":1,"method":"ask"}"#.into())
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let agent_id = loop {
+            let text = out.text();
+            if let Some(line) = text.lines().find(|l| l.contains(r#""method":"m""#)) {
+                let req: Value = serde_json::from_str(line).unwrap();
+                break req["id"].as_str().unwrap().to_string();
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        in_tx
+            .send(format!(
+                r#"{{"jsonrpc":"2.0","id":"{agent_id}","result":{{"ok":true}}}}"#
+            ))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if out.text().contains(r#""id":1"#) {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        in_tx
+            .send(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#.into())
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if out.text().contains(r#""id":2"#) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "second dispatch never answered");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(in_tx);
+        server.join().unwrap().unwrap();
     }
 }

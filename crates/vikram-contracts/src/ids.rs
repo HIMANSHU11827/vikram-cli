@@ -45,6 +45,8 @@ macro_rules! id_type {
 id_type!(SessionId, "ses");
 id_type!(TurnId, "turn");
 id_type!(BotId, "bot");
+// Legacy alias for BotId: the agent-profile tables were renamed `bots`, and old rows and
+// journals still carry `agent-` ids. Kept so those records keep parsing.
 id_type!(AgentId, "agent");
 id_type!(HiveRosterId, "hrost");
 id_type!(EffectId, "eff");
@@ -60,7 +62,6 @@ id_type!(AssignmentId, "asg");
 id_type!(TicketMessageId, "tmsg");
 id_type!(TicketEventId, "tev");
 id_type!(ProjectId, "proj");
-id_type!(WorkspaceId, "ws");
 id_type!(RelationId, "rel");
 
 #[cfg(test)]

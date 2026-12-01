@@ -67,11 +67,19 @@ pub struct Config {
     /// memory. `0` disables the nudge. Defaults to 10.
     #[serde(default = "default_memory_nudge_interval")]
     pub memory_nudge_interval: u64,
-    /// How many times a turn that changed files is sent back to verify before its answer is
-    /// delivered. The answer being held is delivered when the budget runs out, so `0` is legal
-    /// and simply delivers the first text-only answer. Defaults to 3.
+    /// How many times a turn is sent back before its answer is delivered — the turn-wide cap on
+    /// every stop gate's nudges, and the bound on a turn that keeps announcing, claiming or
+    /// leaving edits unproved. The answer being held is delivered when the budget runs out, so `0`
+    /// is legal and simply delivers the first text-only answer. Defaults to 3.
     #[serde(default = "default_verification_nudge_limit")]
     pub verification_nudge_limit: u32,
+    /// Wall-clock budget for one turn, separate from `max_steps`: a step count cannot bound a turn
+    /// whose steps each take minutes. On expiry the turn stops where it stands, commits the answer
+    /// it was holding, and records `budget_exhausted`. `None` — the default — sets no deadline;
+    /// a worker's own profile is where a tight one belongs, because an interactive turn may
+    /// legitimately think for a while.
+    #[serde(default)]
+    pub turn_deadline_secs: Option<u64>,
     /// A cheaper model used only to name sessions. Empty means the main model is used. Title
     /// generation is a few words of output, so spending the reasoning model on it is waste the
     /// operator pays for on every new conversation.
@@ -91,8 +99,9 @@ pub struct Config {
     /// nothing rather than a level the operator never chose.
     #[serde(default)]
     pub thinking_effort: Option<ThinkingEffort>,
-    /// The posture toward prompts this process starts in. Changeable live in the terminal
-    /// interface; the headless path takes it from here or from `--mode`.
+    /// The permission method this process starts in. Defaults to `accept edit`: editing the workspace
+    /// is the job, so it does not wait for a human. Changeable live in the terminal interface; the
+    /// headless path takes it from here or from `--permission`.
     pub mode: PermissionMode,
     /// Settings from the layer that decides which postures may be turned on at all.
     #[serde(default)]
@@ -242,9 +251,11 @@ impl ThinkingEffort {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SecurityConfig {
-    /// `yolo` may not be activated by anything, including this file.
-    pub disable_yolo: bool,
-    /// No posture that approves without a human: `edit-ok`, `smart`, `yolo`.
+    /// `bypass` may not be activated by anything, including this file. `disable_yolo` is the
+    /// spelling earlier versions wrote; it still loads.
+    #[serde(alias = "disable_yolo")]
+    pub disable_bypass: bool,
+    /// No posture that approves without a human: `accept edit`, `auto`, `bypass`.
     pub disable_auto_approve: bool,
     /// Nothing may be written to the durable allow-list, so every approval is good for one request
     /// only. This is about persistence, not about the run itself: `ask` still works, it just forgets.
@@ -328,8 +339,8 @@ fn default_stream_silence_secs() -> u64 {
 
 impl SecurityConfig {
     fn forbids(&self, mode: PermissionMode) -> Option<&'static str> {
-        if mode.is_bypass() && self.disable_yolo {
-            return Some("`security.disable_yolo`");
+        if mode.is_bypass() && self.disable_bypass {
+            return Some("`security.disable_bypass`");
         }
         if mode.auto_approves() && self.disable_auto_approve {
             return Some("`security.disable_auto_approve`");
@@ -455,9 +466,10 @@ impl ModeAvailability {
         self.refusal(mode).is_none()
     }
 
-    /// The posture to fall back on when the requested one is forbidden. `ask` first, because it is
-    /// the posture that can always do the work it is asked to do with a human in the loop; `plan`
-    /// only when the layers left nothing else, since it refuses every mutation.
+    /// The permission method to fall back on when the requested one is forbidden. `ask` first,
+    /// because it is the method that can always do the work it is asked to do with a human in the
+    /// loop; `plan` only when the layers left nothing else, since it refuses every mutation. This
+    /// is the *fallback* for a forbidden method, not the default — the default is `accept edit`.
     pub fn fallback_mode(&self) -> PermissionMode {
         if self.permits(PermissionMode::Ask) {
             return PermissionMode::Ask;
@@ -469,8 +481,8 @@ impl ModeAvailability {
             PermissionMode::AllowList,
             PermissionMode::Unattended,
             PermissionMode::AcceptEdits,
-            PermissionMode::Smart,
-            PermissionMode::Yolo,
+            PermissionMode::Auto,
+            PermissionMode::Bypass,
         ];
         order
             .into_iter()
@@ -529,7 +541,7 @@ fn env_requirements() -> SecurityConfig {
         (!modes.is_empty()).then_some(modes)
     });
     SecurityConfig {
-        disable_yolo: forbidden("VIKRAM_DISABLE_YOLO"),
+        disable_bypass: forbidden("VIKRAM_DISABLE_BYPASS") || forbidden("VIKRAM_DISABLE_YOLO"),
         disable_auto_approve: forbidden("VIKRAM_DISABLE_AUTO_APPROVE"),
         disable_always_allow: forbidden("VIKRAM_DISABLE_ALWAYS_ALLOW"),
         allowed_modes: allowed,
@@ -688,6 +700,7 @@ impl Default for Config {
             learning_review_every: 0,
             memory_nudge_interval: 10,
             verification_nudge_limit: 3,
+            turn_deadline_secs: None,
             title_model: String::new(),
             ascii_fallback: false,
             thinking: false,
@@ -1049,6 +1062,7 @@ pub fn lock_security_env() -> std::sync::MutexGuard<'static, ()> {
     for name in [
         "VIKRAM_HOME",
         "VIKRAM_REQUIREMENTS",
+        "VIKRAM_DISABLE_BYPASS",
         "VIKRAM_DISABLE_YOLO",
         "VIKRAM_DISABLE_AUTO_APPROVE",
         "VIKRAM_DISABLE_ALWAYS_ALLOW",
@@ -1281,7 +1295,7 @@ mod tests {
     }
 
     #[test]
-    fn a_config_written_before_modes_exist_still_loads_as_ask() {
+    fn a_config_written_before_modes_exist_still_loads_as_the_default() {
         let dir = tempfile::tempdir().unwrap();
         let _home = isolated_home(dir.path());
         std::fs::write(
@@ -1290,7 +1304,7 @@ mod tests {
         )
         .unwrap();
         let config = Config::load().unwrap();
-        assert_eq!(config.mode, PermissionMode::Ask);
+        assert_eq!(config.mode, PermissionMode::AcceptEdits);
         assert_eq!(config.security, SecurityConfig::default());
         assert_eq!(config.search, SearchConfig::default());
     }
@@ -1323,21 +1337,24 @@ mod tests {
         let _env = lock_env();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("requirements.json");
-        std::fs::write(&path, r#"{"disable_yolo":true}"#).unwrap();
+        std::fs::write(&path, r#"{"disable_bypass":true}"#).unwrap();
         unsafe { std::env::set_var("VIKRAM_REQUIREMENTS", &path) };
 
         let availability = ModeAvailability::resolve(&SecurityConfig::default());
-        assert!(!availability.permits(PermissionMode::Yolo));
+        assert!(!availability.permits(PermissionMode::Bypass));
         assert_eq!(
-            availability.refusal(PermissionMode::Yolo),
-            Some(("`security.disable_yolo`", "system requirements"))
+            availability.refusal(PermissionMode::Bypass),
+            Some(("`security.disable_bypass`", "system requirements"))
         );
+        // The spelling earlier versions wrote still loads through the serde alias.
+        let legacy: SecurityConfig = serde_json::from_str(r#"{"disable_yolo":true}"#).unwrap();
+        assert!(legacy.disable_bypass);
         // The operator's own config cannot widen what the system layer refused.
         let widened = ModeAvailability::resolve(&SecurityConfig {
-            allowed_modes: Some(vec![PermissionMode::Yolo]),
+            allowed_modes: Some(vec![PermissionMode::Bypass]),
             ..Default::default()
         });
-        assert!(!widened.permits(PermissionMode::Yolo));
+        assert!(!widened.permits(PermissionMode::Bypass));
     }
 
     #[test]
@@ -1362,8 +1379,8 @@ mod tests {
         unsafe { std::env::set_var("VIKRAM_DISABLE_AUTO_APPROVE", "1") };
         let availability = ModeAvailability::resolve(&SecurityConfig::default());
         for mode in [
-            PermissionMode::Yolo,
-            PermissionMode::Smart,
+            PermissionMode::Bypass,
+            PermissionMode::Auto,
             PermissionMode::AcceptEdits,
         ] {
             assert!(
@@ -1386,22 +1403,22 @@ mod tests {
             availability.available(),
             vec![PermissionMode::Ask, PermissionMode::Plan]
         );
-        assert!(!availability.permits(PermissionMode::Smart));
+        assert!(!availability.permits(PermissionMode::Auto));
     }
 
     #[test]
     fn a_forbidden_starting_mode_falls_back_to_the_strictest_one_left() {
         let _env = lock_env();
         let availability = ModeAvailability::resolve(&SecurityConfig {
-            allowed_modes: Some(vec![PermissionMode::Yolo, PermissionMode::Smart]),
+            allowed_modes: Some(vec![PermissionMode::Bypass, PermissionMode::Auto]),
             ..Default::default()
         });
-        assert_eq!(availability.fallback_mode(), PermissionMode::Smart);
+        assert_eq!(availability.fallback_mode(), PermissionMode::Auto);
         let nothing_but_yolo = ModeAvailability::resolve(&SecurityConfig {
-            allowed_modes: Some(vec![PermissionMode::Yolo]),
+            allowed_modes: Some(vec![PermissionMode::Bypass]),
             ..Default::default()
         });
-        assert_eq!(nothing_but_yolo.fallback_mode(), PermissionMode::Yolo);
+        assert_eq!(nothing_but_yolo.fallback_mode(), PermissionMode::Bypass);
         // A layer that permits nothing at all still leaves the prompting posture.
         assert_eq!(
             ModeAvailability::empty().fallback_mode(),
@@ -1419,12 +1436,12 @@ mod tests {
             "the picker cannot omit a mode the runtime accepts: {:?}",
             open.available()
         );
-        // `allow-list` prompts for what is not listed, so it is not an auto-approval and survives
+        // `allow list` prompts for what is not listed, so it is not an auto-approval and survives
         // the switch that forbids approving without a human.
         unsafe { std::env::set_var("VIKRAM_DISABLE_AUTO_APPROVE", "1") };
         let strict = ModeAvailability::resolve(&SecurityConfig::default());
         assert!(strict.permits(PermissionMode::AllowList));
-        assert!(!strict.available().contains(&PermissionMode::Yolo));
+        assert!(!strict.available().contains(&PermissionMode::Bypass));
         unsafe { std::env::remove_var("VIKRAM_DISABLE_AUTO_APPROVE") };
     }
 

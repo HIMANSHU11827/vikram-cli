@@ -400,14 +400,19 @@ fn mapek_cycle_does_not_claim_success_when_it_remediated_nothing() {
     );
     assert!(reason.contains("no automatic remediation"), "{reason}");
 
-    // The escalation is real: one pending issue proposal, for an operator.
+    // The escalation is real and recorded at once — bookkeeping, not a queue a human must clear.
     let pending = engine.store.list_proposals(Some("pending")).unwrap();
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].kind, ProposalKind::RecordIssue);
-    assert_eq!(pending[0].status, ProposalStatus::Pending);
-    assert!(pending[0].requires_approval);
-    assert_eq!(pending[0].agent_id, "mapek");
-    assert_eq!(pending[0].details["source"], "mapek");
+    assert!(
+        pending.is_empty(),
+        "a record_issue is applied, never left pending"
+    );
+    let applied = engine.store.list_proposals(Some("applied")).unwrap();
+    assert_eq!(applied.len(), 1);
+    assert_eq!(applied[0].kind, ProposalKind::RecordIssue);
+    assert_eq!(applied[0].status, ProposalStatus::Applied);
+    assert!(!applied[0].requires_approval);
+    assert_eq!(applied[0].agent_id, "mapek");
+    assert_eq!(applied[0].details["source"], "mapek");
 }
 
 #[test]
@@ -453,7 +458,8 @@ fn mapek_records_for_review_instead_of_claiming_the_action_ran() {
         .unwrap()
         .expect("the operator-review proposal must be persisted");
     assert_eq!(stored.kind, ProposalKind::RecordIssue);
-    assert_eq!(stored.status, ProposalStatus::Pending);
+    assert_eq!(stored.status, ProposalStatus::Applied);
+    assert!(!stored.requires_approval);
     assert_eq!(stored.details["action_id"], "action-1");
     assert_eq!(stored.details["action_type"], "improvement");
 
@@ -558,8 +564,16 @@ fn mapek_escalates_jobs_that_exhausted_their_retries() {
     let failed = engine.store.list_failed_jobs(10).unwrap();
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0].attempts, 3);
+    assert!(
+        engine
+            .store
+            .list_proposals(Some("pending"))
+            .unwrap()
+            .is_empty(),
+        "the escalation is recorded applied, never queued pending"
+    );
     assert_eq!(
-        engine.store.list_proposals(Some("pending")).unwrap().len(),
+        engine.store.list_proposals(Some("applied")).unwrap().len(),
         1
     );
 }
@@ -618,7 +632,8 @@ fn self_adaptation_does_not_report_unapplied_strategies_as_applied() {
         .unwrap()
         .expect("the escalation must be persisted");
     assert_eq!(stored.kind, ProposalKind::RecordIssue);
-    assert_eq!(stored.status, ProposalStatus::Pending);
+    assert_eq!(stored.status, ProposalStatus::Applied);
+    assert!(!stored.requires_approval);
     assert_eq!(stored.details["strategy_id"], strategy.id);
     assert_eq!(stored.details["action"], "switch_model");
     assert_eq!(stored.details["value"], "gpt-3.5-turbo");
@@ -650,9 +665,17 @@ fn self_adaptation_records_every_unapplied_action_of_a_multi_action_strategy() {
     assert!(!result.applied);
     assert_eq!(result.not_applied.len(), 2);
     assert_eq!(result.review_proposal_ids.len(), 2);
-    // Both requests are visible to an operator, each one traceable.
-    let pending = engine.store.list_proposals(Some("pending")).unwrap();
-    assert_eq!(pending.len(), 2);
+    // Both requests are visible to an operator, each one traceable and already recorded.
+    assert!(
+        engine
+            .store
+            .list_proposals(Some("pending"))
+            .unwrap()
+            .is_empty(),
+        "record_issue bookkeeping never queues"
+    );
+    let applied = engine.store.list_proposals(Some("applied")).unwrap();
+    assert_eq!(applied.len(), 2);
     for id in &result.review_proposal_ids {
         assert!(engine.store.get_proposal(id).unwrap().is_some());
     }
@@ -674,4 +697,114 @@ fn legacy_action_result_payloads_do_not_claim_remediation() {
     assert_eq!(result.action_id, "action-legacy");
     assert_eq!(result.outcome, ActionOutcome::NotExecuted);
     assert!(result.review_proposal_id.is_none());
+}
+
+#[test]
+fn record_issue_bookkeeping_auto_applies_once_while_create_skill_still_queues() {
+    let engine = EvolutionEngine::open_in_memory(std::path::PathBuf::from("/tmp/skills")).unwrap();
+
+    let experience = |outcome: vikram_evolution::ExperienceOutcome,
+                      reusable: bool,
+                      errors: Vec<String>,
+                      request: &str| {
+        vikram_evolution::Experience {
+            id: String::new(),
+            timestamp_ms: 0,
+            agent_id: "main".to_string(),
+            project_id: None,
+            task_category: "web".to_string(),
+            user_request: request.to_string(),
+            outcome,
+            tools_used: vec!["web.search".to_string()],
+            errors,
+            corrections: vec![],
+            feedback: None,
+            reusable,
+            sensitivity: vikram_evolution::Sensitivity::Private,
+            metadata: serde_json::json!({}),
+        }
+    };
+    let record_issues = || {
+        engine
+            .store
+            .list_proposals(Some("applied"))
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.kind == ProposalKind::RecordIssue)
+            .collect::<Vec<_>>()
+    };
+
+    // A denied tool call fails the turn and surfaces as a RecordIssue.
+    let failed = engine
+        .experience
+        .record(experience(
+            vikram_evolution::ExperienceOutcome::Failure,
+            false,
+            vec!["web.search: permission denied".to_string()],
+            "search the docs",
+        ))
+        .unwrap();
+    let proposals = engine.reflection.run_reflection(&failed.id, false).unwrap();
+    assert!(
+        proposals
+            .iter()
+            .any(|p| p.kind == ProposalKind::RecordIssue),
+        "a failure must reflect to a RecordIssue, got {proposals:?}"
+    );
+    assert_eq!(
+        record_issues().len(),
+        1,
+        "the failure is recorded exactly once"
+    );
+    assert!(
+        engine
+            .store
+            .list_proposals(Some("pending"))
+            .unwrap()
+            .is_empty()
+    );
+
+    // A second failure of the same shape reuses the record instead of adding another row.
+    let again = engine
+        .experience
+        .record(experience(
+            vikram_evolution::ExperienceOutcome::Failure,
+            false,
+            vec!["web.search: permission denied".to_string()],
+            "search again",
+        ))
+        .unwrap();
+    engine.reflection.run_reflection(&again.id, false).unwrap();
+    let applied = record_issues();
+    assert_eq!(applied.len(), 1, "a repeat is not a second pending row");
+    assert!(
+        applied[0].details["occurrences"].as_u64().unwrap_or(0) >= 2,
+        "the repeat is folded into the record: {:?}",
+        applied[0].details
+    );
+
+    // A reusable success still stages CreateSkill for approval; it is not auto-applied.
+    let ok = engine
+        .experience
+        .record(experience(
+            vikram_evolution::ExperienceOutcome::Success,
+            true,
+            vec![],
+            "add the endpoint",
+        ))
+        .unwrap();
+    let proposals = engine.reflection.run_reflection(&ok.id, false).unwrap();
+    assert!(
+        proposals
+            .iter()
+            .any(|p| p.kind == ProposalKind::CreateSkill),
+        "a reusable success must propose a skill, got {proposals:?}"
+    );
+    let pending = engine.store.list_proposals(Some("pending")).unwrap();
+    assert!(
+        pending
+            .iter()
+            .any(|p| p.kind == ProposalKind::CreateSkill && p.requires_approval),
+        "CreateSkill still lands pending for a human to judge"
+    );
 }

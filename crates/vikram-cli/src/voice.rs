@@ -104,6 +104,10 @@ pub enum VoiceAction {
         #[command(flatten)]
         overrides: OverrideArgs,
     },
+    /// List the audio input and output devices this machine offers; the first of each list is
+    /// the system default. Names are what `voice config set voice.input_device` /
+    /// `voice.output_device` accept.
+    Devices,
     /// Show or change the saved voice configuration.
     Config {
         #[command(subcommand)]
@@ -969,7 +973,7 @@ pub async fn chat(runtime_config: Config, action: VoiceAction) -> Result<(), Str
             spoken.len()
         );
     }
-    if let Err(err) = session.speak(spoken) {
+    if let Err(err) = session.speak_streaming(spoken) {
         report_notes(&mut session);
         eprintln!("voice: reply not spoken: {err}");
     }
@@ -978,6 +982,25 @@ pub async fn chat(runtime_config: Config, action: VoiceAction) -> Result<(), Str
 
 pub fn run(action: VoiceAction) -> Result<(), String> {
     match action {
+        VoiceAction::Devices => {
+            for (label, devices) in [
+                ("input", vikram_voice::input_devices()),
+                ("output", vikram_voice::output_devices()),
+            ] {
+                println!("{label}:");
+                match devices {
+                    Ok(names) if names.is_empty() => println!("  (none)"),
+                    Ok(names) => {
+                        for (index, name) in names.iter().enumerate() {
+                            let tag = if index == 0 { " (default)" } else { "" };
+                            println!("  {name}{tag}");
+                        }
+                    }
+                    Err(err) => println!("  unavailable: {err}"),
+                }
+            }
+            Ok(())
+        }
         VoiceAction::Config { action } => config_command(action),
         VoiceAction::Model { action } => model_command(action),
         VoiceAction::Status { asr_model } => {
@@ -1125,7 +1148,7 @@ pub fn run(action: VoiceAction) -> Result<(), String> {
             let mut session = VoiceSession::start(config).map_err(|err| err.to_string())?;
             #[cfg(unix)]
             let guard = interrupt::Guard::install(session.cancel_token());
-            let result = session.speak(&text);
+            let result = session.speak_streaming(&text);
             #[cfg(unix)]
             drop(guard);
             if let Err(VoiceError::Cancelled) = result {
@@ -1457,7 +1480,11 @@ mod tests {
 
     #[test]
     fn status_shows_the_cactus_switch_and_the_effective_engine() {
-        let off = VoiceConfig::default();
+        let off = VoiceConfig {
+            cactus_enabled: false,
+            asr_engine: AsrEngineChoice::Wavo,
+            ..Default::default()
+        };
         let line = cactus_line(&off);
         assert!(
             line.starts_with("cactus models: off (vikram voice config set cactus_enabled true)"),

@@ -499,6 +499,7 @@ fn render_span(old: &[Message]) -> String {
 }
 
 /// The deterministic fold, labelled. What a caller uses when it has no summarizer to offer.
+#[cfg(test)]
 pub fn compact_deterministic(
     estimator: &TokenEstimator,
     messages: &[Message],
@@ -515,6 +516,124 @@ pub fn compact_deterministic(
     })
 }
 
+/// A model summary computed ahead of need, before the fold it will become is certain.
+///
+/// Speculation runs the expensive half — the provider round-trip — while the turn is still
+/// finishing, so the next `prepare` can apply the result instead of blocking on it. The fold
+/// itself is only decided at apply time: [`apply_warm_fold`] re-derives the plan against the
+/// transcript as it stands then, which may have grown at the tail since the speculation ran.
+#[derive(Clone, Debug)]
+pub struct WarmFold {
+    /// `1` when the transcript already starts with a fold summary (the body starts after it).
+    pub body_offset: usize,
+    /// How many body messages the summary covers: `body[..split]`.
+    pub split: usize,
+    /// Hash of [`render_span`] over that covered span, so a transcript rewritten underneath the
+    /// speculation (a manual fold, a prune, a resumed session) is refused rather than spliced.
+    pub span_hash: u64,
+    /// The summarizer's raw answer, trimmed. The fold header is rendered at apply time, when the
+    /// kept count and `through_seq` are finally known.
+    pub summary: String,
+}
+
+fn span_hash(span: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    span.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Run only the summarizer half of [`compact_with_summarizer`], early.
+///
+/// Returns the pieces [`apply_warm_fold`] needs, or `None` on any of the same disqualifiers the
+/// inline path checks (no plan, summarizer error, empty or over-ceiling answer). There is no
+/// deterministic fallback here: that path costs nothing, so it stays inline where it belongs.
+pub async fn speculate_fold<F, Fut>(
+    estimator: &TokenEstimator,
+    messages: &[Message],
+    budget: &ContextBudget,
+    policy: &CompactionPolicy,
+    summarize: F,
+) -> Option<WarmFold>
+where
+    F: FnOnce(SummaryRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<String, String>>,
+{
+    let plan = plan_fold(estimator, messages, policy, 0)?;
+    let goal = summary_ceiling(budget);
+    let span = render_span(plan.old);
+    let request = SummaryRequest {
+        instruction: match previous_checkpoint(messages) {
+            Some(checkpoint) => merge_instruction(&checkpoint),
+            None => SUMMARY_INSTRUCTION.to_owned(),
+        },
+        transcript: span.clone(),
+        max_tokens: goal,
+    };
+    let body = summarize(request).await.ok()?.trim().to_owned();
+    if body.is_empty() || estimator.estimate_text(&body) > goal {
+        return None;
+    }
+    Some(WarmFold {
+        body_offset: usize::from(is_compaction_summary(&messages[0])),
+        split: plan.old.len(),
+        span_hash: span_hash(&span),
+        summary: body,
+    })
+}
+
+/// Turn a [`WarmFold`] into a [`FoldOutcome`] against the transcript as it stands *now*.
+///
+/// The covered span is a prefix, so messages appended since the speculation ran stay verbatim
+/// behind the summary — the fold is just less aggressive than a fresh plan would be, never less
+/// correct. Anything that would make the splice dishonest — a rewritten prefix, a shifted body
+/// offset, a summary that no longer fits the ceiling — returns `None` and the caller falls back
+/// to the inline fold.
+pub fn apply_warm_fold(
+    estimator: &TokenEstimator,
+    messages: &[Message],
+    budget: &ContextBudget,
+    through_seq: u64,
+    warm: &WarmFold,
+) -> Option<FoldOutcome> {
+    if messages.is_empty() {
+        return None;
+    }
+    let offset = usize::from(is_compaction_summary(&messages[0]));
+    if offset != warm.body_offset {
+        return None;
+    }
+    let body = &messages[offset..];
+    if warm.split == 0 || body.len() <= warm.split {
+        return None;
+    }
+    let span = render_span(&body[..warm.split]);
+    if span_hash(&span) != warm.span_hash {
+        return None;
+    }
+    let summary_body = warm.summary.trim();
+    if summary_body.is_empty() || estimator.estimate_text(summary_body) > summary_ceiling(budget) {
+        return None;
+    }
+    let plan = FoldPlan {
+        old: &body[..warm.split],
+        recent: &body[warm.split..],
+        before_tokens: estimator.estimate_messages(messages),
+        through_seq,
+    };
+    let summary = format!(
+        "{}{summary_body}\n",
+        fold_header(plan.old.len(), plan.recent.len(), through_seq)
+    );
+    let (messages, report) = finish_fold(estimator, &plan, summary)?;
+    Some(FoldOutcome {
+        messages,
+        report,
+        source: FoldSource::Model,
+        fallback_reason: None,
+    })
+}
+
 /// Fold with a model in the loop, and fall back to the keyword fold when it cannot deliver.
 ///
 /// `summarize` is handed the pre-fold transcript under an explicit retention instruction and must
@@ -526,6 +645,9 @@ pub fn compact_deterministic(
 /// that frees too little context — is replaced by `compact`, and `FoldOutcome::source`/
 /// `fallback_reason` say which path ran. The fold header stays this module's: replay identifies a
 /// summary by its opening sentence.
+///
+/// Callers holding a [`WarmFold`] for this session should try [`apply_warm_fold`] first: the
+/// speculation path in `speculate_fold` exists so this round-trip usually already happened.
 pub async fn compact_with_summarizer<F, Fut>(
     estimator: &TokenEstimator,
     messages: &[Message],
@@ -538,12 +660,6 @@ where
     F: FnOnce(SummaryRequest) -> Fut,
     Fut: std::future::Future<Output = Result<String, String>>,
 {
-    // TODO(compaction-async): this fold runs inline in the turn, so the step blocks on a full
-    // provider round-trip before the next request can be built. The fix is to spawn this future as
-    // a background task and apply the fold at the next safe boundary. Exact call site:
-    // `Runtime::fold_once_with_model`, crates/vikram-runtime/src/runtime.rs:1948, where the turn
-    // awaits `compact_with_summarizer(...)`. Merging and correctness land first; nothing here is
-    // half-async.
     let plan = plan_fold(estimator, messages, policy, through_seq)?;
     let goal = summary_ceiling(budget);
     let request = SummaryRequest {
@@ -1176,6 +1292,7 @@ pub fn project_from_journal(
 
 /// How long each finished turn in this journal took, keyed by the index of the assistant message
 /// it ended with.
+#[cfg(test)]
 pub fn turn_durations(records: &[vikram_contracts::JournalRecord]) -> BTreeMap<usize, u64> {
     replay_transcript(records.iter().map(|record| {
         (
@@ -2676,5 +2793,91 @@ mod tests {
             Some("sig-tail"),
             "the fold keeps the tail verbatim, signature included"
         );
+    }
+
+    #[tokio::test]
+    async fn a_warm_fold_applies_to_the_same_and_a_grown_transcript() {
+        let e = TokenEstimator::default();
+        let msgs = long_transcript();
+        let warm = speculate_fold(&e, &msgs, &budget(), &policy(), |_| {
+            std::future::ready(Ok::<String, String>(
+                "### Decisions\n- keep the store as the source of truth".to_owned(),
+            ))
+        })
+        .await
+        .expect("speculation produces a warm fold");
+
+        let same = apply_warm_fold(&e, &msgs, &budget(), 90, &warm)
+            .expect("the unchanged transcript accepts the warm fold");
+        assert_eq!(same.source, FoldSource::Model);
+        assert!(same.messages[0].text_body().contains("source of truth"));
+        assert!(pairing_is_consistent(&same.messages));
+
+        // The turn kept talking after the speculation ran: the tail grew, the folded prefix did
+        // not, so the same summary still applies — just over a longer verbatim tail.
+        let mut grown = msgs.clone();
+        grown.push(Message::user("and one more thing"));
+        let grown_outcome = apply_warm_fold(&e, &grown, &budget(), 91, &warm)
+            .expect("a tail that only grew still accepts the warm fold");
+        assert_eq!(
+            grown_outcome.messages.last().unwrap().text_body(),
+            "and one more thing",
+            "everything after the folded prefix stays verbatim"
+        );
+        assert!(pairing_is_consistent(&grown_outcome.messages));
+    }
+
+    #[tokio::test]
+    async fn a_warm_fold_refuses_a_rewritten_prefix() {
+        let e = TokenEstimator::default();
+        let mut msgs = long_transcript();
+        let warm = speculate_fold(&e, &msgs, &budget(), &policy(), |_| {
+            std::future::ready(Ok::<String, String>("a summary".to_owned()))
+        })
+        .await
+        .expect("speculation produces a warm fold");
+
+        // Something inside the covered span changed — a manual edit, a replay repair — so the
+        // summary no longer describes what it would replace.
+        msgs[1] = Message::user("a different opening entirely");
+        assert!(apply_warm_fold(&e, &msgs, &budget(), 90, &warm).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_warm_fold_refuses_a_transcript_that_already_folded() {
+        let e = TokenEstimator::default();
+        let msgs = long_transcript();
+        let warm = speculate_fold(&e, &msgs, &budget(), &policy(), |_| {
+            std::future::ready(Ok::<String, String>("a summary".to_owned()))
+        })
+        .await
+        .expect("speculation produces a warm fold");
+
+        // A fold landed between speculation and application: the body now starts one message
+        // later, so the recorded offset no longer lines up.
+        let mut folded = vec![Message::text(
+            Role::System,
+            fold_summary(40, 3, 90, "earlier fold"),
+            Trust::Host,
+        )];
+        folded.extend(msgs.iter().cloned());
+        assert!(apply_warm_fold(&e, &folded, &budget(), 91, &warm).is_none());
+    }
+
+    #[tokio::test]
+    async fn speculation_yields_nothing_the_inline_path_would_reject() {
+        let e = TokenEstimator::default();
+        let msgs = long_transcript();
+        for answer in [
+            Err("provider down".to_owned()),
+            Ok("   \n".to_owned()),
+            Ok("x".repeat(50_000)),
+        ] {
+            let warm = speculate_fold(&e, &msgs, &budget(), &policy(), |_| {
+                std::future::ready(answer.clone())
+            })
+            .await;
+            assert!(warm.is_none(), "{answer:?} must not produce a warm fold");
+        }
     }
 }

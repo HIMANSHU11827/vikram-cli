@@ -1,4 +1,4 @@
-use crate::ids::{ApprovalId, ToolCallId};
+use crate::ids::ApprovalId;
 use thiserror::Error;
 
 pub type Result<T> = std::result::Result<T, VikramError>;
@@ -53,39 +53,9 @@ pub enum VikramError {
     BudgetExhausted(u32),
 }
 
-impl VikramError {
-    /// Transient failures may be retried without changing the journal; terminal ones may not.
-    pub fn is_retryable(&self) -> bool {
-        matches!(self, Self::ProviderTransient(_) | Self::Storage(_))
-    }
-
-    pub fn is_permission_failure(&self) -> bool {
-        matches!(
-            self,
-            Self::PolicyDenied { .. } | Self::ApprovalRequired { .. }
-        )
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ToolOutcome {
-    Completed { call: ToolCallId, content: String },
-    Failed { call: ToolCallId, error: String },
-    Denied { call: ToolCallId, reason: String },
-    Cancelled { call: ToolCallId },
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn transient_and_terminal_errors_are_classified_differently() {
-        assert!(VikramError::ProviderTransient("429".into()).is_retryable());
-        assert!(!VikramError::Cancelled.is_retryable());
-        assert!(!VikramError::PolicyDenied { reason: "x".into() }.is_retryable());
-        assert!(VikramError::PolicyDenied { reason: "x".into() }.is_permission_failure());
-    }
 
     #[test]
     fn errors_render_the_context_an_operator_needs() {

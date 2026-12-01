@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use vikram_companion::Mood;
 use vikram_link::wire::EventKind;
-use vikram_runtime::types::TurnState;
+use vikram_runtime::types::TurnOutcome;
 
 use crate::bridge::BridgeState;
 use crate::mode::Mode;
@@ -174,7 +174,7 @@ pub fn reaction(kind: &EventKind) -> Reaction {
     match kind {
         EventKind::ToolFinished { ok: true, .. } => Reaction::Bounce,
         EventKind::TurnFinished {
-            state: TurnState::Failed | TurnState::Cancelled,
+            outcome: TurnOutcome::Failed | TurnOutcome::Indeterminate | TurnOutcome::Cancelled,
             ..
         } => Reaction::Dim,
         _ => Reaction::None,
@@ -410,7 +410,7 @@ fn progress(now: Instant, started: Option<Instant>, duration: Duration) -> f32 {
 mod tests {
     use super::*;
     use vikram_link::wire::WireEvent;
-    use vikram_runtime::types::{RuntimeEvent, TurnOutcome};
+    use vikram_runtime::types::{RuntimeEvent, TurnOutcome, TurnState};
 
     fn base() -> Instant {
         Instant::now()
@@ -681,14 +681,14 @@ mod tests {
         let failed = RuntimeEvent::TurnFinished {
             session: vikram_contracts::SessionId::new("ses_1"),
             turn: vikram_contracts::TurnId::new("turn_1"),
-            state: TurnState::Failed,
+            state: TurnState::Idle,
             outcome: TurnOutcome::Failed,
         };
         assert_eq!(reaction(&WireEvent::from(&failed).event), Reaction::Dim);
         let cancelled = RuntimeEvent::TurnFinished {
             session: vikram_contracts::SessionId::new("ses_1"),
             turn: vikram_contracts::TurnId::new("turn_1"),
-            state: TurnState::Cancelled,
+            state: TurnState::Idle,
             outcome: TurnOutcome::Cancelled,
         };
         assert_eq!(reaction(&WireEvent::from(&cancelled).event), Reaction::Dim);

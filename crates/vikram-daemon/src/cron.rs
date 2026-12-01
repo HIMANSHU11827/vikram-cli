@@ -218,24 +218,6 @@ impl Schedule {
             Schedule::Event { trigger } => format!("on {}", trigger.describe()),
         }
     }
-
-    /// A stable name for the shape, for tables and for tests.
-    pub fn kind(&self) -> &'static str {
-        match self {
-            Schedule::Once { .. } => "once",
-            Schedule::Every { .. } => "every",
-            Schedule::Cron { .. } => "cron",
-            Schedule::Event { .. } => "event",
-        }
-    }
-
-    /// The zone the schedule is read in. A period has no wall clock, so it reports `local`.
-    pub fn zone(&self) -> Zone {
-        match self {
-            Schedule::Cron { zone, .. } => zone.clone(),
-            _ => Zone::Local,
-        }
-    }
 }
 
 impl fmt::Display for Schedule {
@@ -325,31 +307,6 @@ impl CronExpr {
     /// The expression as it was written.
     pub fn source(&self) -> &str {
         &self.source
-    }
-
-    /// Whether a civil reading matches every field.
-    pub fn matches(&self, civil: &Civil) -> bool {
-        let (year, month, day) = (civil.year, civil.month, civil.day);
-        if self.month & (1 << month) == 0 {
-            return false;
-        }
-        if self.hour & (1 << civil.hour) == 0 || self.minute & (1 << civil.minute) == 0 {
-            return false;
-        }
-        let day_ok = self.day & (1 << day) != 0;
-        let days_in_month = time::days_in_month(year, month);
-        // A `31` in a 30 day month can never match, and must not be treated as "any day".
-        let day_ok = day_ok && day <= days_in_month;
-        let weekday_ok = self.weekday & (1 << cron_weekday(civil)) != 0;
-        match (self.day_restricted, self.weekday_restricted) {
-            // Neither restricted: every day matches.
-            (false, false) => true,
-            // One restricted: only that one decides.
-            (true, false) => day_ok,
-            (false, true) => weekday_ok,
-            // Both restricted: the traditional union.
-            (true, true) => day_ok || weekday_ok,
-        }
     }
 
     /// The first instant in `zone` strictly after `after` that matches this expression.
@@ -676,10 +633,23 @@ mod tests {
     #[test]
     fn lists_ranges_and_steps_all_combine() {
         let expression = cron("0,30 9-17 * * *");
-        assert!(expression.matches(&Civil::new(2026, 11, 3, 9, 0, 0)));
-        assert!(expression.matches(&Civil::new(2026, 11, 3, 17, 30, 0)));
-        assert!(!expression.matches(&Civil::new(2026, 11, 3, 18, 0, 0)));
-        assert!(!expression.matches(&Civil::new(2026, 11, 3, 9, 15, 0)));
+        assert_eq!(
+            expression.next_after(Zone::Utc, at(2026, 11, 3, 8, 59)),
+            Some(at(2026, 11, 3, 9, 0))
+        );
+        assert_eq!(
+            expression.next_after(Zone::Utc, at(2026, 11, 3, 17, 29)),
+            Some(at(2026, 11, 3, 17, 30))
+        );
+        assert_eq!(
+            expression.next_after(Zone::Utc, at(2026, 11, 3, 17, 31)),
+            Some(at(2026, 11, 4, 9, 0)),
+            "18:00 is outside the hours and 9:15 is outside the minutes"
+        );
+        assert_eq!(
+            expression.next_after(Zone::Utc, at(2026, 11, 3, 9, 14)),
+            Some(at(2026, 11, 3, 9, 30))
+        );
     }
 
     #[test]
@@ -713,14 +683,43 @@ mod tests {
             "an instant that has passed does not come back"
         );
 
-        for (spec, kind) in [
-            ("@hourly", "cron"),
-            ("*/10 * * * *", "cron"),
-            ("0 9 * * *", "cron"),
-            ("every 2h", "every"),
-            ("in 30m", "once"),
+        for (spec, expected) in [
+            (
+                "@hourly",
+                Schedule::Cron {
+                    fields: CronExpr::parse("0 * * * *").unwrap(),
+                    zone: Zone::Utc,
+                },
+            ),
+            (
+                "*/10 * * * *",
+                Schedule::Cron {
+                    fields: CronExpr::parse("*/10 * * * *").unwrap(),
+                    zone: Zone::Utc,
+                },
+            ),
+            (
+                "0 9 * * *",
+                Schedule::Cron {
+                    fields: CronExpr::parse("0 9 * * *").unwrap(),
+                    zone: Zone::Utc,
+                },
+            ),
+            (
+                "every 2h",
+                Schedule::Every {
+                    period: 7_200_000,
+                    from: now,
+                },
+            ),
+            (
+                "in 30m",
+                Schedule::Once {
+                    at: now + 1_800_000,
+                },
+            ),
         ] {
-            assert_eq!(Schedule::parse(spec, Zone::Utc, now).unwrap().kind(), kind);
+            assert_eq!(Schedule::parse(spec, Zone::Utc, now).unwrap(), expected);
         }
     }
 
@@ -815,7 +814,6 @@ mod tests {
     fn an_event_schedule_has_no_next_slot_and_names_its_trigger() {
         let schedule =
             Schedule::parse("on job.settled:nightly", Zone::Utc, at(2026, 11, 3, 0, 0)).unwrap();
-        assert_eq!(schedule.kind(), "event");
         assert_eq!(schedule.describe(), "on job.settled:nightly");
         assert_eq!(schedule.next_after(at(2026, 11, 3, 0, 0)), None);
         assert!(matches!(schedule, Schedule::Event { .. }));

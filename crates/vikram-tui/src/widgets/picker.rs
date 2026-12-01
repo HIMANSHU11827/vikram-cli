@@ -90,22 +90,6 @@ pub enum PickerKind {
     Approvals,
     /// Key bindings and shortcuts
     Keys,
-    /// Run git diff
-    Diff,
-    /// Run test suite
-    Test,
-    /// Build workspace
-    Build,
-    /// Clear conversation
-    Clear,
-    /// Start new session
-    NewSession,
-    /// Quit VIKRAM
-    Exit,
-    /// Rename current session
-    RenameSession,
-    /// Close current session
-    CloseSession,
     /// Scheduled jobs and the daemon that runs them
     Background,
 }
@@ -193,22 +177,13 @@ impl PickerKind {
             // did nothing when pressed, which is worse than no button at all: the footer now shows
             // only the one thing that does work, `esc close`.
             Self::Status | Self::Usage | Self::Context | Self::Doctor | Self::Version => &[],
-            // The panel's own hint row promises `enter changes the posture` and `ctrl+a saves a
-            // rule`, so those are the two verbs it must actually answer to.
+            // The panel's own hint row promises `enter changes the permission method` and
+            // `ctrl+a saves a rule`, so those are the two verbs it must actually answer to.
             Self::Permissions => &[
-                (Verb::Choose, '\n', "change mode"),
+                (Verb::Choose, '\n', "change permission method"),
                 (Verb::Prompt, 'a', "save a rule"),
             ],
-            Self::Approvals
-            | Self::Keys
-            | Self::Diff
-            | Self::Test
-            | Self::Build
-            | Self::Clear
-            | Self::NewSession
-            | Self::Exit
-            | Self::RenameSession
-            | Self::CloseSession => &[(Verb::Choose, '\n', "open")],
+            Self::Approvals | Self::Keys => &[(Verb::Choose, '\n', "open")],
             Self::Background => &[(Verb::Toggle, '\n', "pause/resume")],
         }
     }
@@ -263,7 +238,7 @@ impl PickerKind {
         match self {
             Self::Model => "model",
             Self::Provider => "provider",
-            Self::Mode => "mode",
+            Self::Mode => "permission",
             Self::Allow => "allow",
             Self::Shell => "shell",
             Self::Bot => "bot",
@@ -287,14 +262,6 @@ impl PickerKind {
             Self::Version => "version",
             Self::Approvals => "approvals",
             Self::Keys => "keys",
-            Self::Diff => "diff",
-            Self::Test => "test",
-            Self::Build => "build",
-            Self::Clear => "clear",
-            Self::NewSession => "new",
-            Self::Exit => "exit",
-            Self::RenameSession => "rename",
-            Self::CloseSession => "close",
             Self::Background => "background",
         }
     }
@@ -838,9 +805,10 @@ pub fn picker_body(picker: &Picker, theme: &Theme, width: u16) -> PickerBody {
     }
 }
 
-/// The body on its own, for a caller that only draws it. Clicks need [`picker_body`], which also
-/// says where the rows landed.
-pub fn picker_lines(picker: &Picker, theme: &Theme) -> Vec<Line<'static>> {
+/// The body on its own, for tests. Clicks need [`picker_body`], which also says where the rows
+/// landed.
+#[cfg(test)]
+fn picker_lines(picker: &Picker, theme: &Theme) -> Vec<Line<'static>> {
     picker_body(picker, theme, 72).lines
 }
 
@@ -927,19 +895,19 @@ mod tests {
             PickerKind::Command,
             "Commands",
             vec![
-                PickerItem::new("/model", "choose the model", "model"),
-                PickerItem::new("/mode", "choose the posture", "mode"),
+                PickerItem::new("/permission", "choose the permission method", "permission"),
+                PickerItem::new("/permissions", "policy and saved rules", "permissions"),
             ],
         );
-        picker.type_str("mode");
+        picker.type_str("permission");
         assert_eq!(
             picker.selected_item().unwrap().value,
-            "mode",
-            "`mode` contains `mode` and `model` contains `mode`; the exact name has to win"
+            "permission",
+            "`permission` is a prefix of `permissions`; the exact name has to win"
         );
         assert_eq!(
             picker.visible(),
-            vec![1, 0],
+            vec![0, 1],
             "both still offered, best first"
         );
     }

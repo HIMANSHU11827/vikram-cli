@@ -175,9 +175,6 @@ fn file_changes_are_recorded_and_scoped_to_session() {
 
     assert_eq!(store.list_file_changes(&s1.id).unwrap().len(), 1);
     assert!(store.list_file_changes(&s2.id).unwrap().is_empty());
-
-    store.delete_file_changes_for_session(&s1.id).unwrap();
-    assert!(store.list_file_changes(&s1.id).unwrap().is_empty());
 }
 
 #[test]
@@ -560,10 +557,7 @@ fn a_fork_copies_the_journal_and_points_at_its_source() {
     assert_eq!(copied[0].seq, source[0].seq);
     assert_eq!(copied[1].payload, source[1].payload);
 
-    // The lineage is queryable both ways.
-    let forks = store.list_session_forks(&s.id).unwrap();
-    assert_eq!(forks.len(), 1);
-    assert_eq!(forks[0].id, fork.id);
+    // The lineage is recorded on the fork itself.
     let stored = store.get_session(&fork.id).unwrap().unwrap();
     assert_eq!(stored.forked_from.as_ref(), Some(&s.id));
 
@@ -578,6 +572,43 @@ fn a_fork_copies_the_journal_and_points_at_its_source() {
     // A fork of a fork points at the immediate source.
     let nested = store.fork_session(&fork.id, now).unwrap().unwrap();
     assert_eq!(nested.forked_from.as_ref(), Some(&fork.id));
+}
+
+#[test]
+fn a_fork_carries_the_source_artifact_index() {
+    let store = Store::open_in_memory().unwrap();
+    let now = now();
+    let s = store
+        .create_session("with artifact", Path::new("/work"), None, now)
+        .unwrap();
+    store
+        .register_artifact(&ArtifactRow {
+            id: "art-1".into(),
+            session: s.id.clone(),
+            project_id: None,
+            bot: None,
+            name: "chart.png".into(),
+            path: Path::new("/work/out/chart.png").into(),
+            kind: "image".into(),
+            mime: Some("image/png".into()),
+            size: 42,
+            checksum: Some("abc".into()),
+            source: Some("tool:image.generate".into()),
+            created_ms: now,
+            updated_ms: now,
+        })
+        .unwrap();
+
+    let fork = store.fork_session(&s.id, now).unwrap().unwrap();
+    let inherited = store.list_artifacts(Some(&fork.id)).unwrap();
+    assert_eq!(inherited.len(), 1, "the fork lists the source's artifact");
+    assert_eq!(inherited[0].path, Path::new("/work/out/chart.png"));
+    assert_ne!(inherited[0].id, "art-1");
+    assert_eq!(
+        store.list_artifacts(Some(&s.id)).unwrap().len(),
+        1,
+        "the source keeps its own entry"
+    );
 }
 
 #[test]

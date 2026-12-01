@@ -29,7 +29,7 @@ impl Tool for CrossCheck {
                     "question": {"type": "string", "description": "the question both models are asked"},
                     "other_model": {"type": "string", "description": "the second model to compare against; it is required"}
                 },
-                "required": ["question"]
+                "required": ["question", "other_model"]
             }),
         }
     }
@@ -155,7 +155,7 @@ impl Tool for CrossCheck {
             judge.as_deref(),
         );
         Ok(ToolOutput {
-            content: truncated(output.content),
+            content: carried(output.content, ctx),
             ok: output.ok,
         })
     }
@@ -551,6 +551,7 @@ async fn complete(
 ) -> Result<String, String> {
     let request = CompletionRequest {
         model: model.to_owned(),
+        prefix_len: messages.len(),
         messages,
         tools: Vec::new(),
         max_output_tokens: Some(ANSWER_TOKENS),
@@ -882,6 +883,13 @@ mod tests {
         assert_eq!(spec.schema["properties"]["question"]["type"], "string");
         assert_eq!(spec.schema["properties"]["other_model"]["type"], "string");
         assert_eq!(spec.schema["required"][0], "question");
+        assert!(
+            spec.schema["required"]
+                .as_array()
+                .is_some_and(|required| required.iter().any(|item| item == "other_model")),
+            "run() refuses a call without `other_model`, so the schema must require it: {}",
+            spec.schema
+        );
 
         let permission = tool
             .permission(&json!({"question": "q", "other_model": "m"}))

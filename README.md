@@ -172,9 +172,9 @@ supporting         vikram-skills · vikram-mcp · vikram-sandbox · vikram-termi
 
 ## Security model
 
-- **Deny-first policy** with posture modes: `ask` (default), `edit-ok`, `plan` (read-only),
-  `smart`, `unattended`, `yolo`, `allow-list`.
-- **The default posture is permissive where the effect is local.** In `ask`, reads run, writes
+- **Deny-first policy** with posture modes: `ask`, `accept edit` (default), `plan` (read-only),
+  `auto`, `unattended`, `bypass`, `allow list`.
+- **The default posture is permissive where the effect is local.** In `accept edit`, reads run, writes
   inside the workspace run, and ordinary commands (`cargo build`, `git status`) run — the command
   denylist still stops for a prompt on `sudo`, `mkfs`, recursive deletes outside the workspace,
   device writes, power-state changes, download-piped-to-shell and `git push`. Network reads run;

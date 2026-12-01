@@ -7,9 +7,8 @@
 //! A command says *what kind of thing it is*, not how to print it:
 //!
 //! - [`Outcome::Picker`] — the command cannot be answered in one word, so it opens the chooser for
-//!   that kind and the chosen row is the instruction.
-//! - [`Outcome::Info`] — the answer is a panel of what the runtime already knows. It is read-only
-//!   because there is nothing to choose: inventing a list of options here would be a lie.
+//!   that kind and the chosen row is the instruction. A read-only answer is a picker too: there
+//!   is nothing to choose, so inventing a list of options here would be a lie.
 //! - [`Outcome::Action`] — it does exactly one thing and closes.
 //!
 //! Nothing in this file performs an action or reads the runtime; the host does that. That keeps the
@@ -23,7 +22,6 @@ use crate::widgets::PickerKind;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Picker(PickerKind),
-    Info,
     Action,
 }
 
@@ -49,7 +47,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "permissions",
         aliases: &[],
-        description: "Approval posture, policy and saved rules",
+        description: "Permission method, policy and saved rules",
         outcome: Outcome::Picker(PickerKind::Permissions),
     },
     Command {
@@ -176,6 +174,12 @@ pub const COMMANDS: &[Command] = &[
         name: "compact",
         aliases: &["summarise", "summarize"],
         description: "Fold this conversation's older turns into a summary now",
+        outcome: Outcome::Action,
+    },
+    Command {
+        name: "feedback",
+        aliases: &[],
+        description: "Tell the runtime what was wrong or right about the last turn",
         outcome: Outcome::Action,
     },
     Command {

@@ -8,7 +8,10 @@ impl Tool for AskUser {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "ask_user".into(),
-            description: "Ask the user a question and get a response.".into(),
+            description: "Ask the user a blocking question and get a response. Use it when you \
+                          need a decision or missing information before proceeding — not for \
+                          things you can find out yourself."
+                .into(),
             schema: json!({
                 "type": "object",
                 "properties": {

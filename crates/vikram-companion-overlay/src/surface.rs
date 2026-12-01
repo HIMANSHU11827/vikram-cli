@@ -1316,7 +1316,7 @@ mod tests {
         vikram_link::wire::WireEvent::from(&vikram_runtime::types::RuntimeEvent::TurnFinished {
             session: vikram_contracts::SessionId::new("ses_1"),
             turn: vikram_contracts::TurnId::new("turn_1"),
-            state: vikram_runtime::types::TurnState::Failed,
+            state: vikram_runtime::types::TurnState::Idle,
             outcome: vikram_runtime::types::TurnOutcome::Failed,
         })
     }

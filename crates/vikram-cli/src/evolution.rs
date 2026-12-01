@@ -68,6 +68,56 @@ pub enum EvolutionAction {
     Approvals,
     /// Report self-recovery state and run the restart-recovery pass.
     Recover,
+    /// Capture a self-recovery snapshot of the current state.
+    ///
+    /// Snapshots are operator-driven: nothing schedules them. A snapshot records
+    /// store tallies, per-skill head versions, and the full live memory entries —
+    /// the state `restore-memory` can put back.
+    Snapshot {
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// List self-recovery snapshots.
+    Snapshots,
+    /// Restore the memory entries a snapshot recorded.
+    ///
+    /// Live entries the snapshot does not know are removed; recorded entries
+    /// are written back (superseded rows resurrect, archived rows return to
+    /// active). Entries already expired stay dead.
+    RestoreMemory {
+        /// Snapshot id (see `vikram evolution snapshots`).
+        id: String,
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Restore the config values a snapshot recorded.
+    ///
+    /// Writes back through the same `ConfigSurface` allowlist `self_config`
+    /// uses — the CLI surface accepts only `context:memory_budget_tokens`, so
+    /// a snapshot's other keys are refused honestly. Snapshots taken before
+    /// config capture, or on a host with no surface, record `Pending`.
+    RestoreConfig {
+        /// Snapshot id (see `vikram evolution snapshots`).
+        id: String,
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Record a source-restore request against a snapshot.
+    ///
+    /// Snapshots capture the git HEAD of the workspace they ran in, but this
+    /// engine is not permitted to check out or revert the user's repository —
+    /// so this records the request with the recorded SHA and the precise
+    /// reason it cannot run. It is an audit entry, not a restore.
+    RestoreSource {
+        /// Snapshot id (see `vikram evolution snapshots`).
+        id: String,
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Run one MAPE-K cycle: monitor → analyze → plan → execute.
     ///
     /// Mutates the store: bumps the durable cycle count, records decisions and
@@ -132,6 +182,72 @@ pub enum EvolutionAction {
         #[arg(long)]
         yes: bool,
     },
+    /// List self-development projects recorded in the store.
+    Develop,
+    /// Start a self-development project that creates a skill.
+    DevelopSkill {
+        /// Skill name.
+        name: String,
+        /// File holding the skill's Markdown content.
+        file: std::path::PathBuf,
+        /// Why this skill is being developed.
+        #[arg(long)]
+        reason: String,
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Advance a self-development project one lifecycle stage.
+    DevelopAdvance {
+        /// Project id (see `vikram evolution develop`).
+        id: String,
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Run a self-development project through all remaining stages.
+    DevelopRun {
+        /// Project id (see `vikram evolution develop`).
+        id: String,
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Independently review a self-development project's recorded stages.
+    DevelopReview {
+        /// Project id (see `vikram evolution develop`).
+        id: String,
+    },
+    /// Mark a self-development project rolled back.
+    ///
+    /// No stage produces an applied artifact, so this is a status transition
+    /// on the durable record — the project's history is kept.
+    DevelopRollback {
+        /// Project id (see `vikram evolution develop`).
+        id: String,
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// List optimization candidates, optionally for one target.
+    Candidates {
+        /// Only candidates recorded for this target.
+        #[arg(long)]
+        target: Option<String>,
+    },
+    /// Roll a skill back to a recorded version.
+    ///
+    /// Restores the old content as a *new* version — history is append-only,
+    /// so the rollback itself can be rolled back.
+    SkillRollback {
+        /// Skill name.
+        name: String,
+        /// Version number to restore.
+        version: u32,
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 pub fn run(action: Option<EvolutionAction>) -> Result<(), String> {
@@ -159,7 +275,19 @@ fn open_existing_engine(db: &Path, skills_root: &Path) -> Result<EvolutionEngine
 }
 
 fn open_engine(db: &Path, skills_root: &Path) -> Result<EvolutionEngine, String> {
-    EvolutionEngine::open(db.to_path_buf(), skills_root.to_path_buf()).map_err(|e| e.to_string())
+    let mut engine = EvolutionEngine::open(db.to_path_buf(), skills_root.to_path_buf())
+        .map_err(|e| e.to_string())?;
+    // Self-recovery gets the same honest wiring the CLI already gives
+    // self_config for `trial`: the config-file surface (one writable key) and
+    // the cwd as the workspace root, so `snapshot` captures real config
+    // values and `git rev-parse HEAD` when the operator runs inside a repo.
+    engine
+        .self_recovery
+        .attach_surface(std::sync::Arc::new(ConfigFileSurface));
+    if let Ok(cwd) = std::env::current_dir() {
+        engine.self_recovery.attach_workspace_root(cwd);
+    }
+    Ok(engine)
 }
 
 fn dispatch(engine: &mut EvolutionEngine, action: &EvolutionAction) -> Result<Vec<String>, String> {
@@ -178,6 +306,11 @@ fn dispatch(engine: &mut EvolutionEngine, action: &EvolutionAction) -> Result<Ve
         EvolutionAction::Ask { text } => ask_lines(engine, text),
         EvolutionAction::Approvals => approvals_lines(engine),
         EvolutionAction::Recover => recover_lines(engine),
+        EvolutionAction::Snapshot { yes } => snapshot_lines(engine, *yes),
+        EvolutionAction::Snapshots => snapshots_lines(engine),
+        EvolutionAction::RestoreMemory { id, yes } => restore_memory_lines(engine, id, *yes),
+        EvolutionAction::RestoreConfig { id, yes } => restore_config_lines(engine, id, *yes),
+        EvolutionAction::RestoreSource { id, yes } => restore_source_lines(engine, id, *yes),
         EvolutionAction::Curator {
             sweep,
             limit,
@@ -192,6 +325,21 @@ fn dispatch(engine: &mut EvolutionEngine, action: &EvolutionAction) -> Result<Ve
         } => trial_lines(engine, key, value, benchmark),
         EvolutionAction::Approve { id, yes } => approval_decision_lines(engine, id, true, *yes),
         EvolutionAction::Reject { id, yes } => approval_decision_lines(engine, id, false, *yes),
+        EvolutionAction::Develop => develop_lines(engine),
+        EvolutionAction::DevelopSkill {
+            name,
+            file,
+            reason,
+            yes,
+        } => develop_skill_lines(engine, name, file, reason, *yes),
+        EvolutionAction::DevelopAdvance { id, yes } => develop_advance_lines(engine, id, *yes),
+        EvolutionAction::DevelopRun { id, yes } => develop_run_lines(engine, id, *yes),
+        EvolutionAction::DevelopReview { id } => develop_review_lines(engine, id),
+        EvolutionAction::DevelopRollback { id, yes } => develop_rollback_lines(engine, id, *yes),
+        EvolutionAction::Candidates { target } => candidates_lines(engine, target.as_deref()),
+        EvolutionAction::SkillRollback { name, version, yes } => {
+            skill_rollback_lines(engine, name, *version, *yes)
+        }
     }
 }
 
@@ -541,6 +689,242 @@ fn skills_lines(engine: &EvolutionEngine, name: Option<&str>) -> Result<Vec<Stri
     }
 }
 
+fn develop_lines(engine: &mut EvolutionEngine) -> Result<Vec<String>, String> {
+    use vikram_evolution::self_development::DevelopmentChange;
+    let projects = engine
+        .self_development
+        .list_projects()
+        .map_err(|e| e.to_string())?;
+    if projects.is_empty() {
+        return Ok(vec!["no self-development projects recorded".to_string()]);
+    }
+    let now = now_ms();
+    let mut out = Vec::with_capacity(projects.len());
+    for p in projects {
+        let kind = match &p.change {
+            DevelopmentChange::CreateSkill { name, .. } => format!("create skill `{name}`"),
+            DevelopmentChange::ImproveSkill { name, .. } => format!("improve skill `{name}`"),
+            DevelopmentChange::CreateTool { spec, .. } => format!("create tool: {spec}"),
+            DevelopmentChange::DevelopAgent { spec } => format!("develop agent: {spec}"),
+            DevelopmentChange::ModifySourceCode { .. } => "modify source code".to_string(),
+            DevelopmentChange::CreateWorkflow { .. } => "create workflow".to_string(),
+        };
+        out.push(format!(
+            "{}  {}  stage={:?}  status={:?}  {}",
+            p.id,
+            truncate(&kind, 60),
+            p.current_stage,
+            p.status,
+            crate::format_age(now, p.created_ms)
+        ));
+    }
+    Ok(out)
+}
+
+fn develop_skill_lines(
+    engine: &mut EvolutionEngine,
+    name: &str,
+    file: &std::path::Path,
+    reason: &str,
+    yes: bool,
+) -> Result<Vec<String>, String> {
+    let content = std::fs::read_to_string(file)
+        .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+    confirm_or_abort(
+        yes,
+        &format!(
+            "start a self-development project creating skill `{name}`? \
+             It runs the recorded 14-stage lifecycle; nothing is published \
+             until the stages pass. [y/N] "
+        ),
+    )?;
+    let project = engine
+        .self_development
+        .create_skill(name, &content, reason)
+        .map_err(|e| e.to_string())?;
+    Ok(vec![format!(
+        "project {} started: create skill `{name}` — stage {:?}, status {:?}; \
+         run it with `vikram evolution develop-run {}` (or step stages with \
+         `develop-advance`)",
+        project.id, project.current_stage, project.status, project.id
+    )])
+}
+
+fn develop_advance_lines(
+    engine: &mut EvolutionEngine,
+    id: &str,
+    yes: bool,
+) -> Result<Vec<String>, String> {
+    confirm_or_abort(
+        yes,
+        &format!("advance self-development project `{id}` one stage? [y/N] "),
+    )?;
+    let result = engine
+        .self_development
+        .advance_stage(id)
+        .map_err(|e| e.to_string())?;
+    let mut out = vec![format!(
+        "stage {:?}: {}",
+        result.stage,
+        if result.success { "ok" } else { "FAILED" }
+    )];
+    if !result.output.trim().is_empty() {
+        out.push(truncate(&result.output, 200));
+    }
+    Ok(out)
+}
+
+fn develop_run_lines(
+    engine: &mut EvolutionEngine,
+    id: &str,
+    yes: bool,
+) -> Result<Vec<String>, String> {
+    confirm_or_abort(
+        yes,
+        &format!("run self-development project `{id}` through all remaining stages? [y/N] "),
+    )?;
+    let mut out = Vec::new();
+    // 14 stages plus the terminal finish call; the bound only guards a
+    // lifecycle that somehow never records completion.
+    for _ in 0..32 {
+        let result = engine
+            .self_development
+            .advance_stage(id)
+            .map_err(|e| e.to_string())?;
+        out.push(format!(
+            "stage {:?}: {}",
+            result.stage,
+            if result.success { "ok" } else { "FAILED" }
+        ));
+        if !result.output.trim().is_empty() {
+            out.push(truncate(&result.output, 200));
+        }
+        let done = engine
+            .self_development
+            .list_projects()
+            .map_err(|e| e.to_string())?
+            .iter()
+            .find(|p| p.id == id)
+            .is_some_and(|p| p.completed_ms.is_some());
+        if done {
+            break;
+        }
+    }
+    let status = engine
+        .self_development
+        .list_projects()
+        .map_err(|e| e.to_string())?
+        .iter()
+        .find(|p| p.id == id)
+        .map(|p| format!("{:?}", p.status))
+        .unwrap_or_else(|| "unknown".to_string());
+    out.push(format!("project {id} finished: status {status}"));
+    Ok(out)
+}
+
+fn develop_review_lines(engine: &mut EvolutionEngine, id: &str) -> Result<Vec<String>, String> {
+    let review = engine
+        .self_development
+        .review_change(id)
+        .map_err(|e| e.to_string())?;
+    let mut out = vec![format!(
+        "review of {id}: {}",
+        if review.approved {
+            "approved"
+        } else {
+            "not approved"
+        }
+    )];
+    for finding in &review.findings {
+        out.push(format!("  finding: {}", truncate(finding, 160)));
+    }
+    for rec in &review.recommendations {
+        out.push(format!("  recommendation: {}", truncate(rec, 160)));
+    }
+    Ok(out)
+}
+
+fn develop_rollback_lines(
+    engine: &mut EvolutionEngine,
+    id: &str,
+    yes: bool,
+) -> Result<Vec<String>, String> {
+    confirm_or_abort(
+        yes,
+        &format!("mark self-development project `{id}` rolled back? [y/N] "),
+    )?;
+    engine
+        .self_development
+        .rollback_change(id)
+        .map_err(|e| e.to_string())?;
+    Ok(vec![format!(
+        "project {id} marked RolledBack — its stage history is kept"
+    )])
+}
+
+fn candidates_lines(engine: &EvolutionEngine, target: Option<&str>) -> Result<Vec<String>, String> {
+    let candidates = engine
+        .optimization
+        .list(target)
+        .map_err(|e| e.to_string())?;
+    if candidates.is_empty() {
+        return Ok(vec![match target {
+            Some(t) => format!("no optimization candidates for target `{t}`"),
+            None => "no optimization candidates recorded".to_string(),
+        }]);
+    }
+    let now = now_ms();
+    let mut out = Vec::with_capacity(candidates.len());
+    for c in &candidates {
+        let parent = c
+            .parent_version
+            .as_deref()
+            .map(|p| format!(" parent={p}"))
+            .unwrap_or_default();
+        let reason = c
+            .rejection_reason
+            .as_deref()
+            .map(|r| format!("  ({})", truncate(r, 60)))
+            .unwrap_or_default();
+        out.push(format!(
+            "{}  {}  {}  {}  {}{}{}",
+            c.id,
+            c.target,
+            c.status.as_str(),
+            truncate(&c.change_description, 70),
+            crate::format_age(now, c.created_ms),
+            parent,
+            reason
+        ));
+    }
+    Ok(out)
+}
+
+fn skill_rollback_lines(
+    engine: &mut EvolutionEngine,
+    name: &str,
+    version: u32,
+    yes: bool,
+) -> Result<Vec<String>, String> {
+    confirm_or_abort(
+        yes,
+        &format!(
+            "roll skill `{name}` back to v{version}? This writes a new version \
+             holding the old content. [y/N] "
+        ),
+    )?;
+    let restored = engine
+        .skills
+        .rollback(name, version)
+        .map_err(|e| e.to_string())?;
+    Ok(vec![format!(
+        "{name} restored as v{} (content of v{}) — {}",
+        restored.version,
+        version,
+        crate::format_age(now_ms(), restored.created_ms)
+    )])
+}
+
 fn evaluate_lines(engine: &mut EvolutionEngine) -> Result<Vec<String>, String> {
     let opportunities = engine
         .self_improvement
@@ -697,6 +1081,10 @@ impl vikram_evolution::self_config::ConfigSurface for ConfigFileSurface {
     fn writable(&self, key: &str) -> bool {
         key == "context:memory_budget_tokens"
     }
+
+    fn keys(&self) -> Vec<String> {
+        vec!["context:memory_budget_tokens".to_string()]
+    }
 }
 
 fn metric_line(metrics: &vikram_evolution::PerformanceMetrics) -> String {
@@ -743,6 +1131,37 @@ fn trial_lines(
     }
     if let Some(after) = outcome.after.as_ref() {
         lines.push(format!("after: {}", metric_line(after)));
+    }
+
+    // A measured trial is exactly what the optimization ledger models: record
+    // it as a candidate plus an evaluation so `vikram evolution candidates`
+    // and `pareto_frontier` see real before/after data, not only skill edits.
+    // `passed` means the after-score beat the before-score; a bookkeeping
+    // failure must not fail a trial that already decided keep/rollback.
+    if let (Some(before), Some(after)) = (outcome.before.as_ref(), outcome.after.as_ref()) {
+        let score_of = |m: &vikram_evolution::PerformanceMetrics| -> f64 {
+            (f64::from(m.task_completion_rate) + f64::from(m.task_correctness)) / 2.0
+        };
+        let recorded = (|| -> vikram_evolution::Result<()> {
+            let candidate = engine.optimization.propose_candidate(
+                &format!("config:{}", outcome.target),
+                None,
+                &format!("trial {} = {}", key, value),
+                value,
+            )?;
+            let metrics = serde_json::json!({
+                "success": after.task_completion_rate,
+                "correctness": after.task_correctness,
+            });
+            engine
+                .optimization
+                .evaluate(&candidate.id, benchmark, metrics, score_of(before))?;
+            Ok(())
+        })();
+        if recorded.is_err() {
+            lines
+                .push("note: trial could not be recorded as an optimization candidate".to_string());
+        }
     }
     Ok(lines)
 }
@@ -848,6 +1267,131 @@ fn recover_lines(engine: &mut EvolutionEngine) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+fn snapshot_lines(engine: &mut EvolutionEngine, yes: bool) -> Result<Vec<String>, String> {
+    confirm_or_abort(
+        yes,
+        "capture a self-recovery snapshot of the current state?",
+    )?;
+    let snap = engine
+        .self_recovery
+        .create_snapshot()
+        .map_err(|e| e.to_string())?;
+    let memory = snap
+        .memory_state
+        .get("live_memory")
+        .and_then(|v| v.as_array())
+        .map(|entries| entries.len())
+        .unwrap_or(0);
+    let config_values = snap
+        .configuration
+        .get("config_values")
+        .and_then(|v| v.as_object())
+        .map(|values| values.len())
+        .unwrap_or(0);
+    Ok(vec![
+        format!("snapshot {} captured", snap.id),
+        format!(
+            "  {} skill version(s), {} live memory entr(ies), {} config value(s), git={}",
+            snap.skills_version.len(),
+            memory,
+            config_values,
+            snap.git_commit.as_deref().unwrap_or("none (not a repo)"),
+        ),
+        "restore it with `vikram evolution restore-memory <id>`".to_string(),
+    ])
+}
+
+fn snapshots_lines(engine: &mut EvolutionEngine) -> Result<Vec<String>, String> {
+    let snaps = engine
+        .self_recovery
+        .list_snapshots()
+        .map_err(|e| e.to_string())?;
+    if snaps.is_empty() {
+        return Ok(vec!["no self-recovery snapshots recorded".to_string()]);
+    }
+    let mut out = vec![format!("{} snapshot(s), newest first:", snaps.len())];
+    for snap in snaps.iter().rev() {
+        let memory = snap
+            .memory_state
+            .get("live_memory")
+            .and_then(|v| v.as_array())
+            .map(|entries| format!("{} memory entr(ies)", entries.len()))
+            .unwrap_or_else(|| "tally-only memory state".to_string());
+        out.push(format!(
+            "  {}  {}  {} skill(s)  {}  git={}",
+            snap.id,
+            snap.timestamp_ms,
+            snap.skills_version.len(),
+            memory,
+            snap.git_commit.as_deref().unwrap_or("none"),
+        ));
+    }
+    Ok(out)
+}
+
+fn restore_memory_lines(
+    engine: &mut EvolutionEngine,
+    id: &str,
+    yes: bool,
+) -> Result<Vec<String>, String> {
+    confirm_or_abort(
+        yes,
+        &format!(
+            "restore memory from snapshot {id}? Live entries the snapshot does not \
+             record will be removed; this cannot be undone except by a newer snapshot"
+        ),
+    )?;
+    let op = engine
+        .self_recovery
+        .restore_memory_state(id)
+        .map_err(|e| e.to_string())?;
+    Ok(vec![format!(
+        "memory restore {}: {} — {}",
+        op.id,
+        format!("{:?}", op.status),
+        op.reason
+    )])
+}
+
+fn restore_config_lines(
+    engine: &mut EvolutionEngine,
+    id: &str,
+    yes: bool,
+) -> Result<Vec<String>, String> {
+    confirm_or_abort(yes, &format!("restore configuration from snapshot {id}?"))?;
+    let op = engine
+        .self_recovery
+        .restore_configuration(id)
+        .map_err(|e| e.to_string())?;
+    Ok(vec![format!(
+        "config restore {}: {} — {}",
+        op.id,
+        format!("{:?}", op.status),
+        op.reason
+    )])
+}
+
+fn restore_source_lines(
+    engine: &mut EvolutionEngine,
+    id: &str,
+    yes: bool,
+) -> Result<Vec<String>, String> {
+    confirm_or_abort(
+        yes,
+        &format!("record a source-restore request against snapshot {id}?"),
+    )?;
+    let op = engine
+        .self_recovery
+        .restore_source(id)
+        .map_err(|e| e.to_string())?;
+    Ok(vec![format!(
+        "source restore {}: {} — {}",
+        op.id,
+        format!("{:?}", op.status),
+        op.reason
+    )])
+}
+
 fn confirm_or_abort(yes: bool, question: &str) -> Result<(), String> {
     if yes {
         Ok(())
@@ -910,7 +1454,7 @@ fn cycle_lines(engine: &mut EvolutionEngine, yes: bool) -> Result<Vec<String>, S
     ));
     out.push(
         "state: cycle count and knowledge base persisted; unremediated actions leave \
-         pending record_issue proposals and a mapek_execution_incomplete event"
+         applied record_issue records and a mapek_execution_incomplete event"
             .to_string(),
     );
     Ok(out)
@@ -1079,7 +1623,7 @@ mod tests {
     use super::*;
     use vikram_evolution::types::{
         Experience, KnowledgeStatus, LearningProposal, MemoryEntry, MemoryLayer, ProposalKind,
-        Sensitivity,
+        Sensitivity, SkillVersion,
     };
 
     fn engine_at(tmp: &tempfile::TempDir) -> EvolutionEngine {
@@ -1897,6 +2441,17 @@ mod tests {
     fn recover_says_on_record_when_a_pass_has_history() {
         let tmp = tempfile::tempdir().unwrap();
         let mut engine = engine_at(&tmp);
+        engine
+            .store
+            .save_skill_version(&SkillVersion {
+                skill_name: "demo".to_string(),
+                version: 1,
+                content: "v1 body".to_string(),
+                created_ms: 1,
+                parent_version: None,
+                change_description: "seed".to_string(),
+            })
+            .unwrap();
         engine
             .self_recovery
             .rollback_skill_version("demo", 1)

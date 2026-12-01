@@ -10,7 +10,7 @@
 //! The gateway is a headless surface, so it runs unattended: anything needing approval is refused
 //! rather than waiting for a human who is not there.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -38,6 +38,7 @@ use vikram_gateway::platform::{
 };
 use vikram_gateway::platforms::bluebubbles::BlueBubblesAdapter;
 use vikram_gateway::platforms::buzz::{BuzzAdapter, BuzzConfig, BuzzKeypair};
+use vikram_gateway::platforms::dingtalk::DingTalkAdapter;
 use vikram_gateway::platforms::dingtalk_stream::Credential as DingTalkCredential;
 use vikram_gateway::platforms::discord::{DiscordAdapter, DiscordGateway};
 use vikram_gateway::platforms::email::EmailAdapter;
@@ -62,6 +63,7 @@ use vikram_gateway::platforms::weixin::WeixinAdapter;
 use vikram_gateway::platforms::whatsapp::WhatsAppAdapter;
 use vikram_gateway::platforms::whatsapp_cloud::WhatsAppCloudAdapter;
 use vikram_gateway::platforms::yuanbao::{YuanbaoAdapter, YuanbaoConfig};
+use vikram_gateway::registry::{ActivationContext, PlatformRegistry};
 use vikram_gateway::routing::{SessionKeyOptions, build_session_key};
 use vikram_gateway::socket::{
     SharedLineSocket, TcpLineSocket, TlsLineSocket, WsBinarySocket, WsSocket,
@@ -133,7 +135,6 @@ fn auth_spec(platform: &str) -> PlatformAuthSpec {
         // the upstream credential was already verified (access.rs decision 1). Its events carry
         // no user id, which the central layer would otherwise deny outright.
         trusted_inbound: platform == "a2a",
-        ..PlatformAuthSpec::default()
     }
 }
 
@@ -163,6 +164,36 @@ fn supervised(
     ReconnectablePlatform::new(platform, Arc::new(rebuild))
 }
 
+/// What the platform registry says about one platform's activation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlatformGate {
+    /// The operator did not disable it and every required variable resolves.
+    Active,
+    /// `vikram gateway disable` switched it off; wins over missing credentials, as before.
+    Disabled,
+    /// Allowed, but required credential variables are missing.
+    Unconfigured,
+}
+
+/// Ask the registry whether `name` would be brought up under `ctx`.
+///
+/// `is_activated` already folds the toggle predicate and the `required_env` gate together; the
+/// disabled check only decides which report bucket an inactive platform lands in, so an explicit
+/// disable is still reported as disabled even when its credentials are also absent.
+fn platform_gate(
+    registry: &PlatformRegistry,
+    ctx: &ActivationContext<'_>,
+    name: &str,
+) -> PlatformGate {
+    if registry.is_activated(name, ctx) {
+        return PlatformGate::Active;
+    }
+    if ctx.disabled.contains(name) {
+        return PlatformGate::Disabled;
+    }
+    PlatformGate::Unconfigured
+}
+
 pub async fn run(config: Config) -> Result<(), String> {
     let runtime = Runtime::start(config)
         .await
@@ -175,96 +206,141 @@ pub async fn run(config: Config) -> Result<(), String> {
     let toggles = gateway_config::load_for_run();
     let mut disabled: Vec<&'static str> = Vec::new();
 
-    if toggles.is_disabled("telegram") {
-        disabled.push("telegram");
-    } else if let Some(token) = env("TELEGRAM_BOT_TOKEN") {
-        let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
-        let api_base = env("TELEGRAM_API_BASE");
-        let adapter = TelegramAdapter::new(transport.into_shared(), token.clone());
-        // A mirror or a local Bot API server; unset means the public endpoint.
-        let adapter = match api_base.clone() {
-            Some(base) => adapter.with_api_base(base),
-            None => adapter,
-        };
-        platforms.push(supervised(
-            Arc::new(TelegramPlatform::new(adapter)),
-            move || {
-                let token = token.clone();
-                let api_base = api_base.clone();
-                Box::pin(async move {
-                    let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
-                    let mut adapter = TelegramAdapter::new(transport.into_shared(), token);
-                    if let Some(base) = api_base {
-                        adapter = adapter.with_api_base(base);
-                    }
-                    if !adapter.connect(true).await {
-                        return Err("telegram connect probe failed".to_string());
-                    }
-                    Ok(Arc::new(TelegramPlatform::new(adapter)) as Arc<dyn GatewayPlatform>)
-                })
-            },
-        ));
-    } else {
-        skipped.push("telegram (TELEGRAM_BOT_TOKEN)".into());
+    // Activation is the registry's call, not each gate's: `platform_registry` carries every
+    // spec's required env vars, and this context feeds it the toggles as its enabled/disabled
+    // sets. Every `platform_gate` below consults `is_activated`, so "is platform X active" has
+    // exactly one answer.
+    let registry = gateway_config::platform_registry();
+    let mut enabled_names = BTreeSet::new();
+    let mut disabled_names = BTreeSet::new();
+    for spec in gateway_config::platform_specs() {
+        if toggles.is_disabled(spec.name) {
+            disabled_names.insert(spec.name.to_string());
+        } else if toggles.toggle(spec.name) == Some(true) {
+            enabled_names.insert(spec.name.to_string());
+        }
     }
+    // Discovered user/project webhook platforms join the same toggle sets so
+    // `vikram gateway enable|disable <name>` works for manifest platforms too.
+    let user_platforms = gateway_config::discover_user_platforms();
+    for up in &user_platforms {
+        let name = up.config.name.as_str();
+        if toggles.is_disabled(name) {
+            disabled_names.insert(name.to_string());
+        } else if toggles.toggle(name) == Some(true) {
+            enabled_names.insert(name.to_string());
+        }
+    }
+    let env_lookup = ProcessEnv;
+    let activation = ActivationContext::new(
+        &enabled_names,
+        !enabled_names.is_empty(),
+        &disabled_names,
+        &env_lookup,
+    );
 
-    if toggles.is_disabled("discord") {
-        disabled.push("discord");
-    } else if let Some(token) = env("DISCORD_BOT_TOKEN") {
-        let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
-        let mut adapter = DiscordAdapter::new(transport.into_shared(), token.clone());
-        if let Some(base) = env("DISCORD_API_BASE") {
-            adapter = adapter.with_api_base(base);
+    match (
+        platform_gate(&registry, &activation, "telegram"),
+        env("TELEGRAM_BOT_TOKEN"),
+    ) {
+        (PlatformGate::Disabled, _) => disabled.push("telegram"),
+        (PlatformGate::Active, Some(token)) => {
+            let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
+            let api_base = env("TELEGRAM_API_BASE");
+            let adapter = TelegramAdapter::new(transport.into_shared(), token.clone());
+            // A mirror or a local Bot API server; unset means the public endpoint.
+            let adapter = match api_base.clone() {
+                Some(base) => adapter.with_api_base(base),
+                None => adapter,
+            };
+            platforms.push(supervised(
+                Arc::new(TelegramPlatform::new(adapter)),
+                move || {
+                    let token = token.clone();
+                    let api_base = api_base.clone();
+                    Box::pin(async move {
+                        let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
+                        let mut adapter = TelegramAdapter::new(transport.into_shared(), token);
+                        if let Some(base) = api_base {
+                            adapter = adapter.with_api_base(base);
+                        }
+                        if !adapter.connect(true).await {
+                            return Err("telegram connect probe failed".to_string());
+                        }
+                        Ok(Arc::new(TelegramPlatform::new(adapter)) as Arc<dyn GatewayPlatform>)
+                    })
+                },
+            ));
         }
-        let gateway_url = env("DISCORD_GATEWAY_URL")
-            .unwrap_or_else(|| vikram_gateway::platforms::discord::DISCORD_GATEWAY_URL.to_string());
-        let socket = WsSocket::connect(&gateway_url).map_err(|err| err.to_string())?;
-        let gateway = DiscordGateway::new(socket.into_shared(), token.clone());
-        match gateway.identify().await {
-            Ok(()) => {
-                let rebuild_token = token.clone();
-                let rebuild_url = gateway_url.clone();
-                let rebuild_base = env("DISCORD_API_BASE");
-                platforms.push(supervised(
-                    Arc::new(DiscordPlatform::new(adapter, gateway)),
-                    move || {
-                        let token = rebuild_token.clone();
-                        let gateway_url = rebuild_url.clone();
-                        let api_base = rebuild_base.clone();
-                        Box::pin(async move {
-                            let transport =
-                                ReqwestTransport::new().map_err(|err| err.to_string())?;
-                            let mut adapter =
-                                DiscordAdapter::new(transport.into_shared(), token.clone());
-                            if let Some(base) = api_base {
-                                adapter = adapter.with_api_base(base);
-                            }
-                            let socket =
-                                WsSocket::connect(&gateway_url).map_err(|err| err.to_string())?;
-                            let gateway = DiscordGateway::new(socket.into_shared(), token.clone());
-                            gateway
-                                .identify()
-                                .await
-                                .map_err(|err| format!("discord identify: {err}"))?;
-                            Ok(Arc::new(DiscordPlatform::new(adapter, gateway))
-                                as Arc<dyn GatewayPlatform>)
-                        })
-                    },
-                ));
-            }
-            Err(err) => eprintln!("[gateway] discord identify failed: {err}"),
-        }
-    } else {
-        skipped.push("discord (DISCORD_BOT_TOKEN)".into());
+        _ => skipped.push("telegram (TELEGRAM_BOT_TOKEN)".into()),
     }
 
     match (
-        toggles.is_disabled("signal"),
+        platform_gate(&registry, &activation, "discord"),
+        env("DISCORD_BOT_TOKEN"),
+    ) {
+        (PlatformGate::Disabled, _) => disabled.push("discord"),
+        (PlatformGate::Active, Some(token)) => {
+            let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
+            let mut adapter = DiscordAdapter::new(transport.into_shared(), token.clone());
+            if let Some(base) = env("DISCORD_API_BASE") {
+                adapter = adapter.with_api_base(base);
+            }
+            let gateway_url = env("DISCORD_GATEWAY_URL").unwrap_or_else(|| {
+                vikram_gateway::platforms::discord::DISCORD_GATEWAY_URL.to_string()
+            });
+            let socket = WsSocket::connect(&gateway_url).map_err(|err| err.to_string())?;
+            let gateway = DiscordGateway::new(socket.into_shared(), token.clone())
+                .with_allowed_roles(discord_allowed_roles());
+            match gateway.identify().await {
+                Ok(()) => {
+                    let rebuild_token = token.clone();
+                    let rebuild_url = gateway_url.clone();
+                    let rebuild_base = env("DISCORD_API_BASE");
+                    platforms.push(supervised(
+                        Arc::new(DiscordPlatform::new(adapter, gateway)),
+                        move || {
+                            let token = rebuild_token.clone();
+                            let gateway_url = rebuild_url.clone();
+                            let api_base = rebuild_base.clone();
+                            Box::pin(async move {
+                                let transport =
+                                    ReqwestTransport::new().map_err(|err| err.to_string())?;
+                                let mut adapter =
+                                    DiscordAdapter::new(transport.into_shared(), token.clone());
+                                if let Some(base) = api_base {
+                                    adapter = adapter.with_api_base(base);
+                                }
+                                let socket = WsSocket::connect(&gateway_url)
+                                    .map_err(|err| err.to_string())?;
+                                let gateway = DiscordGateway::new(
+                                    socket.into_shared(),
+                                    token.clone(),
+                                )
+                                .with_allowed_roles(discord_allowed_roles());
+                                gateway
+                                    .identify()
+                                    .await
+                                    .map_err(|err| format!("discord identify: {err}"))?;
+                                Ok(Arc::new(DiscordPlatform::new(adapter, gateway))
+                                    as Arc<dyn GatewayPlatform>)
+                            })
+                        },
+                    ));
+                }
+                Err(err) => eprintln!("[gateway] discord identify failed: {err}"),
+            }
+        }
+        _ => skipped.push("discord (DISCORD_BOT_TOKEN)".into()),
+    }
+
+    match (
+        platform_gate(&registry, &activation, "signal"),
         env("SIGNAL_HTTP_URL"),
         env("SIGNAL_ACCOUNT"),
     ) {
-        (true, _, _) => disabled.push("signal"),
-        (false, Some(base), Some(account)) => {
+        (PlatformGate::Disabled, _, _) => disabled.push("signal"),
+        (PlatformGate::Active, Some(base), Some(account)) => {
             let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
             let rebuild_base = base.clone();
             let rebuild_account = account.clone();
@@ -292,9 +368,12 @@ pub async fn run(config: Config) -> Result<(), String> {
         _ => skipped.push("signal (SIGNAL_HTTP_URL, SIGNAL_ACCOUNT)".into()),
     }
 
-    match (toggles.is_disabled("ntfy"), env("NTFY_TOPIC")) {
-        (true, _) => disabled.push("ntfy"),
-        (false, Some(topic)) => {
+    match (
+        platform_gate(&registry, &activation, "ntfy"),
+        env("NTFY_TOPIC"),
+    ) {
+        (PlatformGate::Disabled, _) => disabled.push("ntfy"),
+        (PlatformGate::Active, Some(topic)) => {
             let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
             let server = env("NTFY_SERVER_URL").unwrap_or_else(|| "https://ntfy.sh".into());
             let rebuild_server = server.clone();
@@ -327,12 +406,12 @@ pub async fn run(config: Config) -> Result<(), String> {
     }
 
     match (
-        toggles.is_disabled("weixin"),
+        platform_gate(&registry, &activation, "weixin"),
         env("WEIXIN_ACCOUNT_ID"),
         env("WEIXIN_TOKEN"),
     ) {
-        (true, _, _) => disabled.push("weixin"),
-        (false, Some(account), Some(token)) => {
+        (PlatformGate::Disabled, _, _) => disabled.push("weixin"),
+        (PlatformGate::Active, Some(account), Some(token)) => {
             let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
             let base =
                 env("WEIXIN_BASE_URL").unwrap_or_else(|| "https://ilinkai.weixin.qq.com".into());
@@ -365,38 +444,41 @@ pub async fn run(config: Config) -> Result<(), String> {
         _ => skipped.push("weixin (WEIXIN_ACCOUNT_ID, WEIXIN_TOKEN)".into()),
     }
 
-    if toggles.is_disabled("simplex") {
-        disabled.push("simplex");
-    } else if let Some(url) = env("SIMPLEX_WS_URL") {
-        let socket = WsSocket::connect(&url).map_err(|err| err.to_string())?;
-        let rebuild_url = url.clone();
-        platforms.push(supervised(
-            Arc::new(SimplexPlatform::new(SimplexAdapter::new(
-                socket.into_shared(),
-            ))),
-            move || {
-                let url = rebuild_url.clone();
-                Box::pin(async move {
-                    let socket = WsSocket::connect(&url).map_err(|err| err.to_string())?;
-                    let mut adapter = SimplexAdapter::new(socket.into_shared());
-                    if !adapter.connect(true).await {
-                        return Err("simplex connect probe failed".to_string());
-                    }
-                    Ok(Arc::new(SimplexPlatform::new(adapter)) as Arc<dyn GatewayPlatform>)
-                })
-            },
-        ));
-    } else {
-        skipped.push("simplex (SIMPLEX_WS_URL)".into());
+    match (
+        platform_gate(&registry, &activation, "simplex"),
+        env("SIMPLEX_WS_URL"),
+    ) {
+        (PlatformGate::Disabled, _) => disabled.push("simplex"),
+        (PlatformGate::Active, Some(url)) => {
+            let socket = WsSocket::connect(&url).map_err(|err| err.to_string())?;
+            let rebuild_url = url.clone();
+            platforms.push(supervised(
+                Arc::new(SimplexPlatform::new(SimplexAdapter::new(
+                    socket.into_shared(),
+                ))),
+                move || {
+                    let url = rebuild_url.clone();
+                    Box::pin(async move {
+                        let socket = WsSocket::connect(&url).map_err(|err| err.to_string())?;
+                        let mut adapter = SimplexAdapter::new(socket.into_shared());
+                        if !adapter.connect(true).await {
+                            return Err("simplex connect probe failed".to_string());
+                        }
+                        Ok(Arc::new(SimplexPlatform::new(adapter)) as Arc<dyn GatewayPlatform>)
+                    })
+                },
+            ));
+        }
+        _ => skipped.push("simplex (SIMPLEX_WS_URL)".into()),
     }
 
     match (
-        toggles.is_disabled("irc"),
+        platform_gate(&registry, &activation, "irc"),
         env("IRC_SERVER"),
         env("IRC_NICKNAME"),
     ) {
-        (true, _, _) => disabled.push("irc"),
-        (false, Some(server), Some(nickname)) => {
+        (PlatformGate::Disabled, _, _) => disabled.push("irc"),
+        (PlatformGate::Active, Some(server), Some(nickname)) => {
             let port = env("IRC_PORT")
                 .and_then(|value| value.parse::<u16>().ok())
                 .unwrap_or(6667);
@@ -437,12 +519,12 @@ pub async fn run(config: Config) -> Result<(), String> {
     }
 
     match (
-        toggles.is_disabled("matrix"),
+        platform_gate(&registry, &activation, "matrix"),
         env("MATRIX_HOMESERVER"),
         env("MATRIX_ACCESS_TOKEN"),
     ) {
-        (true, _, _) => disabled.push("matrix"),
-        (false, Some(homeserver), Some(token)) => {
+        (PlatformGate::Disabled, _, _) => disabled.push("matrix"),
+        (PlatformGate::Active, Some(homeserver), Some(token)) => {
             let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
             let rebuild_home = homeserver.clone();
             let rebuild_token = token.clone();
@@ -471,13 +553,13 @@ pub async fn run(config: Config) -> Result<(), String> {
     }
 
     match (
-        toggles.is_disabled("mattermost"),
+        platform_gate(&registry, &activation, "mattermost"),
         env("MATTERMOST_URL"),
         env("MATTERMOST_TOKEN"),
         env("MATTERMOST_CHANNEL_ID"),
     ) {
-        (true, _, _, _) => disabled.push("mattermost"),
-        (false, Some(base), Some(token), Some(channel)) => {
+        (PlatformGate::Disabled, _, _, _) => disabled.push("mattermost"),
+        (PlatformGate::Active, Some(base), Some(token), Some(channel)) => {
             let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
             let rebuild_base = base.clone();
             let rebuild_token = token.clone();
@@ -508,39 +590,42 @@ pub async fn run(config: Config) -> Result<(), String> {
             .push("mattermost (MATTERMOST_URL, MATTERMOST_TOKEN, MATTERMOST_CHANNEL_ID)".into()),
     }
 
-    if toggles.is_disabled("whatsapp") {
-        disabled.push("whatsapp");
-    } else if let Some(base) = env("WHATSAPP_BRIDGE_URL") {
-        let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
-        let rebuild_base = base.clone();
-        platforms.push(supervised(
-            Arc::new(WhatsAppPlatform::new(WhatsAppAdapter::new(
-                transport.into_shared(),
-                base,
-            ))),
-            move || {
-                let base = rebuild_base.clone();
-                Box::pin(async move {
-                    let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
-                    let mut adapter = WhatsAppAdapter::new(transport.into_shared(), base);
-                    if !adapter.connect(true).await {
-                        return Err("whatsapp connect probe failed".to_string());
-                    }
-                    Ok(Arc::new(WhatsAppPlatform::new(adapter)) as Arc<dyn GatewayPlatform>)
-                })
-            },
-        ));
-    } else {
-        skipped.push("whatsapp (WHATSAPP_BRIDGE_URL)".into());
+    match (
+        platform_gate(&registry, &activation, "whatsapp"),
+        env("WHATSAPP_BRIDGE_URL"),
+    ) {
+        (PlatformGate::Disabled, _) => disabled.push("whatsapp"),
+        (PlatformGate::Active, Some(base)) => {
+            let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
+            let rebuild_base = base.clone();
+            platforms.push(supervised(
+                Arc::new(WhatsAppPlatform::new(WhatsAppAdapter::new(
+                    transport.into_shared(),
+                    base,
+                ))),
+                move || {
+                    let base = rebuild_base.clone();
+                    Box::pin(async move {
+                        let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
+                        let mut adapter = WhatsAppAdapter::new(transport.into_shared(), base);
+                        if !adapter.connect(true).await {
+                            return Err("whatsapp connect probe failed".to_string());
+                        }
+                        Ok(Arc::new(WhatsAppPlatform::new(adapter)) as Arc<dyn GatewayPlatform>)
+                    })
+                },
+            ));
+        }
+        _ => skipped.push("whatsapp (WHATSAPP_BRIDGE_URL)".into()),
     }
 
     match (
-        toggles.is_disabled("wecom"),
+        platform_gate(&registry, &activation, "wecom"),
         env("WECOM_BOT_ID"),
         env("WECOM_SECRET"),
     ) {
-        (true, _, _) => disabled.push("wecom"),
-        (false, Some(bot_id), Some(secret)) => {
+        (PlatformGate::Disabled, _, _) => disabled.push("wecom"),
+        (PlatformGate::Active, Some(bot_id), Some(secret)) => {
             let url = env("WECOM_WEBSOCKET_URL")
                 .unwrap_or_else(|| vikram_gateway::platforms::wecom::WECOM_WS_URL.to_string());
             let socket = WsSocket::connect(&url).map_err(|err| err.to_string())?;
@@ -584,13 +669,13 @@ pub async fn run(config: Config) -> Result<(), String> {
     }
 
     match (
-        toggles.is_disabled("email"),
+        platform_gate(&registry, &activation, "email"),
         env("EMAIL_FROM"),
         env("EMAIL_SMTP_HOST"),
         env("EMAIL_IMAP_HOST"),
     ) {
-        (true, _, _, _) => disabled.push("email"),
-        (false, Some(from), Some(smtp_host), Some(imap_host)) => {
+        (PlatformGate::Disabled, _, _, _) => disabled.push("email"),
+        (PlatformGate::Active, Some(from), Some(smtp_host), Some(imap_host)) => {
             let tls = env("EMAIL_TLS").map(|v| v != "false").unwrap_or(true);
             let smtp_port = env("EMAIL_SMTP_PORT")
                 .and_then(|v| v.parse::<u16>().ok())
@@ -701,12 +786,12 @@ pub async fn run(config: Config) -> Result<(), String> {
     }
 
     match (
-        toggles.is_disabled("yuanbao"),
+        platform_gate(&registry, &activation, "yuanbao"),
         env("YUANBAO_APP_ID"),
         env("YUANBAO_APP_SECRET"),
     ) {
-        (true, _, _) => disabled.push("yuanbao"),
-        (false, Some(app_id), Some(app_secret)) => {
+        (PlatformGate::Disabled, _, _) => disabled.push("yuanbao"),
+        (PlatformGate::Active, Some(app_id), Some(app_secret)) => {
             let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
             let base = YuanbaoConfig::default();
             let config = YuanbaoConfig {
@@ -767,12 +852,12 @@ pub async fn run(config: Config) -> Result<(), String> {
     }
 
     match (
-        toggles.is_disabled("buzz"),
+        platform_gate(&registry, &activation, "buzz"),
         env("BUZZ_RELAY_URL"),
         env("BUZZ_PRIVATE_KEY"),
     ) {
-        (true, _, _) => disabled.push("buzz"),
-        (false, Some(_), Some(_)) => match BuzzKeypair::from_env() {
+        (PlatformGate::Disabled, _, _) => disabled.push("buzz"),
+        (PlatformGate::Active, Some(_), Some(_)) => match BuzzKeypair::from_env() {
             Ok(keys) => match BuzzAdapter::dial(keys.clone(), BuzzConfig::from_env()) {
                 Ok(mut adapter) => {
                     if adapter.connect(false).await {
@@ -808,12 +893,12 @@ pub async fn run(config: Config) -> Result<(), String> {
     }
 
     match (
-        toggles.is_disabled("dingtalk"),
+        platform_gate(&registry, &activation, "dingtalk"),
         env("DINGTALK_CLIENT_ID"),
         env("DINGTALK_CLIENT_SECRET"),
     ) {
-        (true, _, _) => disabled.push("dingtalk"),
-        (false, Some(client_id), Some(client_secret)) => {
+        (PlatformGate::Disabled, _, _) => disabled.push("dingtalk"),
+        (PlatformGate::Active, Some(client_id), Some(client_secret)) => {
             let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
             let stream = vikram_gateway::platforms::dingtalk_stream::DingTalkStream::new(
                 DingTalkCredential::new(client_id.clone(), client_secret.clone()),
@@ -852,12 +937,12 @@ pub async fn run(config: Config) -> Result<(), String> {
     }
 
     match (
-        toggles.is_disabled("photon"),
+        platform_gate(&registry, &activation, "photon"),
         env("PHOTON_SIDECAR_URL"),
         env("PHOTON_SIDECAR_TOKEN"),
     ) {
-        (true, _, _) => disabled.push("photon"),
-        (false, Some(url), Some(token)) => {
+        (PlatformGate::Disabled, _, _) => disabled.push("photon"),
+        (PlatformGate::Active, Some(url), Some(token)) => {
             let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
             let adapter = PhotonAdapter::new(transport.into_shared(), url.clone(), token.clone());
             let stream_url = format!("{}/inbound", url.trim_end_matches('/'));
@@ -873,12 +958,12 @@ pub async fn run(config: Config) -> Result<(), String> {
     let mut webhook_routes = 0usize;
 
     match (
-        toggles.is_disabled("bluebubbles"),
+        platform_gate(&registry, &activation, "bluebubbles"),
         env("BLUEBUBBLES_SERVER_URL"),
         env("BLUEBUBBLES_PASSWORD"),
     ) {
-        (true, _, _) => disabled.push("bluebubbles"),
-        (false, Some(server), Some(password)) => {
+        (PlatformGate::Disabled, _, _) => disabled.push("bluebubbles"),
+        (PlatformGate::Active, Some(server), Some(password)) => {
             let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
             let adapter = Arc::new(BlueBubblesAdapter::new(
                 transport.into_shared(),
@@ -926,15 +1011,15 @@ pub async fn run(config: Config) -> Result<(), String> {
     }
 
     match (
-        toggles.is_disabled("whatsapp_cloud"),
+        platform_gate(&registry, &activation, "whatsapp_cloud"),
         env("WHATSAPP_CLOUD_ACCESS_TOKEN"),
         env("WHATSAPP_CLOUD_PHONE_NUMBER_ID"),
         env("WHATSAPP_CLOUD_APP_SECRET"),
         env("WHATSAPP_CLOUD_VERIFY_TOKEN"),
     ) {
-        (true, _, _, _, _) => disabled.push("whatsapp_cloud"),
+        (PlatformGate::Disabled, _, _, _, _) => disabled.push("whatsapp_cloud"),
         (
-            false,
+            PlatformGate::Active,
             Some(token),
             Some(phone_id),
             Some(app_secret),
@@ -1002,14 +1087,20 @@ pub async fn run(config: Config) -> Result<(), String> {
     }
 
     match (
-        toggles.is_disabled("sms"),
+        platform_gate(&registry, &activation, "sms"),
         env("TWILIO_ACCOUNT_SID"),
         env("TWILIO_AUTH_TOKEN"),
         env("TWILIO_FROM_NUMBER"),
         env("TWILIO_WEBHOOK_URL"),
     ) {
-        (true, _, _, _, _) => disabled.push("sms"),
-        (false, Some(account_sid), Some(auth_token), Some(from), Some(webhook_url)) => {
+        (PlatformGate::Disabled, _, _, _, _) => disabled.push("sms"),
+        (
+            PlatformGate::Active,
+            Some(account_sid),
+            Some(auth_token),
+            Some(from),
+            Some(webhook_url),
+        ) => {
             let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
             let adapter = Arc::new(SmsAdapter::new(
                 transport.into_shared(),
@@ -1062,50 +1153,66 @@ pub async fn run(config: Config) -> Result<(), String> {
         ),
     }
 
-    let webhook_bind = env("GATEWAY_WEBHOOK_BIND");
-
-    if webhook_bind.is_some() {
-        if toggles.is_disabled("feishu") {
-            disabled.push("feishu");
-        } else if let (Some(app_id), Some(app_secret)) =
-            (env("FEISHU_APP_ID"), env("FEISHU_APP_SECRET"))
-        {
+    // DingTalk's custom robot: outbound goes to `{api_base}/robot/send` with the access token
+    // (plus HMAC signing when the robot has a secret); inbound is the enterprise-bot callback the
+    // adapter's `parse_webhook` reads. Callback signature verification needs the enterprise app's
+    // credentials, which a robot token does not carry — so the route authenticates posts itself
+    // with the shared `DINGTALK_CALLBACK_TOKEN` (`?token=` or `x-dingtalk-token`), and refuses
+    // outright when none is configured rather than accepting anonymous posts.
+    match (
+        platform_gate(&registry, &activation, "dingtalk_robot"),
+        env("DINGTALK_ACCESS_TOKEN"),
+    ) {
+        (PlatformGate::Disabled, _) => disabled.push("dingtalk_robot"),
+        (PlatformGate::Active, Some(token)) => {
             let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
-            let mut adapter = FeishuAdapter::new(transport.into_shared(), app_id, app_secret);
-            if let Some(token) = env("FEISHU_VERIFICATION_TOKEN") {
-                adapter = adapter.with_verification_token(token);
-            }
-            if let Some(base) = env("FEISHU_API_BASE") {
+            let mut adapter = DingTalkAdapter::new(
+                transport.into_shared(),
+                token,
+                env("DINGTALK_ROBOT_SECRET"),
+            );
+            if let Some(base) = env("DINGTALK_API_BASE") {
                 adapter = adapter.with_api_base(base);
             }
             let adapter = Arc::new(adapter);
-            let platform = WebhookPlatform::new("feishu", adapter.clone());
+            let platform = WebhookPlatform::new("dingtalk_robot", adapter.clone());
             let sender = platform.sender();
             let route_adapter = Arc::clone(&adapter);
+            let callback_token = env("DINGTALK_CALLBACK_TOKEN");
             webhook_hub = webhook_hub.route(
-                "/feishu",
+                "/dingtalk_robot",
                 event_route(move |request| {
                     let adapter = Arc::clone(&route_adapter);
                     let sender = sender.clone();
+                    let callback_token = callback_token.clone();
                     Box::pin(async move {
+                        if request.method != "POST" {
+                            return (405, "method not allowed".to_string());
+                        }
+                        let query = parse_query(&request.path);
+                        let presented = query_value(&query, "token")
+                            .map(str::to_string)
+                            .or_else(|| {
+                                request
+                                    .header("x-dingtalk-token")
+                                    .map(str::to_string)
+                            });
+                        match callback_token.as_deref() {
+                            Some(expected) => {
+                                let ok = presented.as_deref().is_some_and(|value| {
+                                    constant_time_eq(value.as_bytes(), expected.as_bytes())
+                                });
+                                if !ok {
+                                    return (403, "bad token".to_string());
+                                }
+                            }
+                            None => {
+                                return (403, "dingtalk_robot inbound is not configured".to_string())
+                            }
+                        }
                         let Ok(text) = request.body_text() else {
                             return (400, "body is not utf-8".to_string());
                         };
-                        let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
-                            return (400, "body is not json".to_string());
-                        };
-                        // Feishu's subscription handshake is a challenge, not an event.
-                        if value.get("type").and_then(|t| t.as_str()) == Some("url_verification") {
-                            let challenge = value
-                                .get("challenge")
-                                .and_then(|c| c.as_str())
-                                .unwrap_or_default()
-                                .to_string();
-                            return (200, challenge);
-                        }
-                        if !adapter.verify_webhook(&value) {
-                            return (403, "verification token mismatch".to_string());
-                        }
                         match adapter.parse_webhook(text) {
                             Ok(events) => {
                                 for event in events {
@@ -1120,17 +1227,86 @@ pub async fn run(config: Config) -> Result<(), String> {
             );
             platforms.push(platform);
             webhook_routes += 1;
-        } else {
-            skipped.push("feishu webhook (FEISHU_APP_ID, FEISHU_APP_SECRET)".into());
+        }
+        _ => skipped.push(
+            "dingtalk_robot webhook (DINGTALK_ACCESS_TOKEN; optional DINGTALK_ROBOT_SECRET, DINGTALK_API_BASE, DINGTALK_CALLBACK_TOKEN)"
+                .into(),
+        ),
+    }
+
+    let webhook_bind = env("GATEWAY_WEBHOOK_BIND");
+
+    if webhook_bind.is_some() {
+        match (
+            platform_gate(&registry, &activation, "feishu"),
+            env("FEISHU_APP_ID"),
+            env("FEISHU_APP_SECRET"),
+        ) {
+            (PlatformGate::Disabled, _, _) => disabled.push("feishu"),
+            (PlatformGate::Active, Some(app_id), Some(app_secret)) => {
+                let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
+                let mut adapter = FeishuAdapter::new(transport.into_shared(), app_id, app_secret);
+                if let Some(token) = env("FEISHU_VERIFICATION_TOKEN") {
+                    adapter = adapter.with_verification_token(token);
+                }
+                if let Some(base) = env("FEISHU_API_BASE") {
+                    adapter = adapter.with_api_base(base);
+                }
+                let adapter = Arc::new(adapter);
+                let platform = WebhookPlatform::new("feishu", adapter.clone());
+                let sender = platform.sender();
+                let route_adapter = Arc::clone(&adapter);
+                webhook_hub = webhook_hub.route(
+                    "/feishu",
+                    event_route(move |request| {
+                        let adapter = Arc::clone(&route_adapter);
+                        let sender = sender.clone();
+                        Box::pin(async move {
+                            let Ok(text) = request.body_text() else {
+                                return (400, "body is not utf-8".to_string());
+                            };
+                            let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+                                return (400, "body is not json".to_string());
+                            };
+                            // Feishu's subscription handshake is a challenge, not an event.
+                            if value.get("type").and_then(|t| t.as_str())
+                                == Some("url_verification")
+                            {
+                                let challenge = value
+                                    .get("challenge")
+                                    .and_then(|c| c.as_str())
+                                    .unwrap_or_default()
+                                    .to_string();
+                                return (200, challenge);
+                            }
+                            if !adapter.verify_webhook(&value) {
+                                return (403, "verification token mismatch".to_string());
+                            }
+                            match adapter.parse_webhook(text) {
+                                Ok(events) => {
+                                    for event in events {
+                                        let _ = sender.send(event).await;
+                                    }
+                                    (200, "ok".to_string())
+                                }
+                                Err(err) => (400, err),
+                            }
+                        })
+                    }),
+                );
+                platforms.push(platform);
+                webhook_routes += 1;
+            }
+            _ => skipped.push("feishu webhook (FEISHU_APP_ID, FEISHU_APP_SECRET)".into()),
         }
 
         match (
-            toggles.is_disabled("line"),
+            platform_gate(&registry, &activation, "line"),
             env("LINE_CHANNEL_ACCESS_TOKEN"),
             env("LINE_CHANNEL_SECRET"),
         ) {
-            (true, _, _) => disabled.push("line"),
-            (false, Some(token), Some(secret)) => {
+            (PlatformGate::Disabled, _, _) => disabled.push("line"),
+            (PlatformGate::Active, Some(token), Some(secret)) => {
                 let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
                 let adapter = Arc::new(LineAdapter::new(transport.into_shared(), token, secret));
                 let platform = WebhookPlatform::new("line", adapter.clone());
@@ -1173,12 +1349,12 @@ pub async fn run(config: Config) -> Result<(), String> {
         }
 
         match (
-            toggles.is_disabled("slack"),
+            platform_gate(&registry, &activation, "slack"),
             env("SLACK_BOT_TOKEN"),
             env("SLACK_SIGNING_SECRET"),
         ) {
-            (true, _, _) => disabled.push("slack"),
-            (false, Some(bot_token), Some(secret)) => {
+            (PlatformGate::Disabled, _, _) => disabled.push("slack"),
+            (PlatformGate::Active, Some(bot_token), Some(secret)) => {
                 let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
                 let mut adapter = SlackAdapter::new(transport.into_shared(), bot_token)
                     .with_signing_secret(secret);
@@ -1233,12 +1409,12 @@ pub async fn run(config: Config) -> Result<(), String> {
 
         // QQ Bot signs webhook POSTs with Ed25519 over `timestamp ++ body`.
         match (
-            toggles.is_disabled("qqbot"),
+            platform_gate(&registry, &activation, "qqbot"),
             env("QQ_BOT_APP_ID"),
             env("QQ_BOT_SECRET"),
         ) {
-            (true, _, _) => disabled.push("qqbot"),
-            (false, Some(app_id), Some(secret)) => {
+            (PlatformGate::Disabled, _, _) => disabled.push("qqbot"),
+            (PlatformGate::Active, Some(app_id), Some(secret)) => {
                 let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
                 let adapter = Arc::new(QqBotAdapter::new(transport.into_shared(), app_id, secret));
                 if !adapter.has_webhook_secret() {
@@ -1292,9 +1468,12 @@ pub async fn run(config: Config) -> Result<(), String> {
         // Raft is a wake-only local bridge: it answers HTTP and hands the host a content-free hint.
         // Opt in with a bridge token — the routes are served on the same bind as every other
         // webhook, so enabling it must be explicit.
-        match (toggles.is_disabled("raft"), env("RAFT_BRIDGE_TOKEN")) {
-            (true, _) => disabled.push("raft"),
-            (false, Some(token)) => {
+        match (
+            platform_gate(&registry, &activation, "raft"),
+            env("RAFT_BRIDGE_TOKEN"),
+        ) {
+            (PlatformGate::Disabled, _) => disabled.push("raft"),
+            (PlatformGate::Active, Some(token)) => {
                 let mut raft = RaftAdapter::new(RaftConfig {
                     host: env("RAFT_HOST").unwrap_or_else(|| "127.0.0.1".into()),
                     port: env("RAFT_PORT")
@@ -1337,12 +1516,12 @@ pub async fn run(config: Config) -> Result<(), String> {
 
         // Google Chat signs its webhook POSTs with a Google JWT.
         match (
-            toggles.is_disabled("google_chat"),
+            platform_gate(&registry, &activation, "google_chat"),
             env("GOOGLE_CHAT_WEBHOOK_URL"),
             env("GOOGLE_CHAT_PROJECT_NUMBER"),
         ) {
-            (true, _, _) => disabled.push("google_chat"),
-            (false, Some(webhook_url), Some(project)) => {
+            (PlatformGate::Disabled, _, _) => disabled.push("google_chat"),
+            (PlatformGate::Active, Some(webhook_url), Some(project)) => {
                 let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
                 let adapter = Arc::new(
                     GoogleChatAdapter::new(transport.into_shared(), webhook_url)
@@ -1389,13 +1568,13 @@ pub async fn run(config: Config) -> Result<(), String> {
 
         // Teams posts Bot Framework activities signed with a Microsoft JWT.
         match (
-            toggles.is_disabled("teams"),
+            platform_gate(&registry, &activation, "teams"),
             env("TEAMS_TENANT_ID"),
             env("TEAMS_CLIENT_ID"),
             env("TEAMS_CLIENT_SECRET"),
         ) {
-            (true, _, _, _) => disabled.push("teams"),
-            (false, Some(tenant), Some(client_id), Some(client_secret)) => {
+            (PlatformGate::Disabled, _, _, _) => disabled.push("teams"),
+            (PlatformGate::Active, Some(tenant), Some(client_id), Some(client_secret)) => {
                 let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
                 let adapter = Arc::new(TeamsAdapter::new(
                     transport.into_shared(),
@@ -1446,89 +1625,174 @@ pub async fn run(config: Config) -> Result<(), String> {
         // submit turns to the runtime, so the route requires `A2A_TOKEN` as a bearer credential —
         // the same shared-secret shape the other webhook routes verify. Without it configured the
         // route refuses rather than running open.
-        if toggles.is_disabled("a2a") {
-            disabled.push("a2a");
-        } else {
-            let a2a_token = env("A2A_TOKEN");
-            let engine = Arc::new(vikram_gateway::platforms::a2a::A2aEngine::new());
-            let a2a = vikram_gateway::host::A2aPlatform::new(Arc::clone(&engine));
-            let sender = a2a.sender();
-            let route_engine = Arc::clone(&engine);
-            let route_platform = Arc::clone(&a2a);
-            webhook_hub = webhook_hub.route(
-                "/a2a",
-                event_route(move |request| {
-                    let engine = Arc::clone(&route_engine);
-                    let platform = Arc::clone(&route_platform);
-                    let sender = sender.clone();
-                    let a2a_token = a2a_token.clone();
-                    Box::pin(async move {
-                        if request.method != "POST" {
-                            return (405, "method not allowed".to_string());
-                        }
-                        match a2a_token.as_deref() {
-                            Some(expected) => {
-                                let authorization =
-                                    request.header("Authorization").unwrap_or_default();
-                                let presented =
-                                    authorization.strip_prefix("Bearer ").unwrap_or_default();
-                                if !constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
+        match platform_gate(&registry, &activation, "a2a") {
+            PlatformGate::Disabled => disabled.push("a2a"),
+            _ => {
+                let a2a_token = env("A2A_TOKEN");
+                let engine = Arc::new(vikram_gateway::platforms::a2a::A2aEngine::new());
+                let a2a = vikram_gateway::host::A2aPlatform::new(Arc::clone(&engine));
+                let sender = a2a.sender();
+                let route_engine = Arc::clone(&engine);
+                let route_platform = Arc::clone(&a2a);
+                webhook_hub = webhook_hub.route(
+                    "/a2a",
+                    event_route(move |request| {
+                        let engine = Arc::clone(&route_engine);
+                        let platform = Arc::clone(&route_platform);
+                        let sender = sender.clone();
+                        let a2a_token = a2a_token.clone();
+                        Box::pin(async move {
+                            if request.method != "POST" {
+                                return (405, "method not allowed".to_string());
+                            }
+                            match a2a_token.as_deref() {
+                                Some(expected) => {
+                                    let authorization =
+                                        request.header("Authorization").unwrap_or_default();
+                                    let presented =
+                                        authorization.strip_prefix("Bearer ").unwrap_or_default();
+                                    if !constant_time_eq(presented.as_bytes(), expected.as_bytes())
+                                    {
+                                        return (401, "bad token".to_string());
+                                    }
+                                }
+                                None => return (403, "a2a is not configured".to_string()),
+                            }
+                            let Ok(text) = request.body_text() else {
+                                return (400, "body is not utf-8".to_string());
+                            };
+                            let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+                                return (400, "body is not json".to_string());
+                            };
+                            let response = engine.handle_jsonrpc(&value);
+                            if value.get("method").and_then(|m| m.as_str()) == Some("message/send")
+                                && let Some(task) = response.get("result")
+                            {
+                                let task_id = task.get("id").and_then(|v| v.as_str());
+                                let context_id = task.get("contextId").and_then(|v| v.as_str());
+                                if let (Some(task_id), Some(context_id)) = (task_id, context_id) {
+                                    platform.remember(context_id, task_id);
+                                    let prompt = a2a_text(&value);
+                                    if !prompt.is_empty() {
+                                        let platform_name =
+                                            vikram_gateway::event::Platform::new("a2a")
+                                                .expect("valid platform");
+                                        let mut source = vikram_gateway::event::SessionSource::new(
+                                            platform_name,
+                                            context_id,
+                                        );
+                                        source.chat_type = "dm".to_string();
+                                        let mut event = vikram_gateway::event::MessageEvent::new(
+                                            prompt, source,
+                                        );
+                                        event.metadata.insert(
+                                            "a2a_task".to_string(),
+                                            serde_json::json!(task_id),
+                                        );
+                                        let _ = sender.send(event).await;
+                                    }
+                                }
+                            }
+                            (200, response.to_string())
+                        })
+                    }),
+                );
+                let card_engine = Arc::clone(&engine);
+                webhook_hub = webhook_hub.route(
+                    "/.well-known/agent.json",
+                    event_route(move |request| {
+                        let engine = Arc::clone(&card_engine);
+                        Box::pin(async move {
+                            if request.method != "GET" {
+                                return (405, "method not allowed".to_string());
+                            }
+                            (200, engine.agent_card().to_string())
+                        })
+                    }),
+                );
+                platforms.push(a2a);
+                webhook_routes += 1;
+            }
+        }
+    }
+
+    // User/project webhook platforms: `platform.json` manifests discovered under
+    // `$VIKRAM_HOME/platforms/` and `./.vikram/platforms/`. Activation went through
+    // the same registry gate as built-ins; `connect` runs the deferred loader,
+    // which builds the bridge adapter from the manifest. The ingress route is
+    // registered from the same config the adapter parsed, so send and receive
+    // can never disagree about the mapping.
+    for up in &user_platforms {
+        let name = up.config.name.clone();
+        match platform_gate(&registry, &activation, &name) {
+            PlatformGate::Disabled => {
+                eprintln!("[gateway] {name} disabled (vikram gateway enable {name} re-enables)");
+            }
+            PlatformGate::Unconfigured => {
+                let missing: Vec<&str> = up
+                    .config
+                    .required_env
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|var| env(var).is_none())
+                    .collect();
+                skipped.push(format!(
+                    "{name} ({})",
+                    if missing.is_empty() {
+                        "manifest present but not activated".to_string()
+                    } else {
+                        format!("missing {}", missing.join(", "))
+                    }
+                ));
+            }
+            PlatformGate::Active => match registry.connect(&name, &activation) {
+                Ok(adapter) => {
+                    let platform = WebhookPlatform::new(name.clone(), adapter);
+                    let sender = platform.sender();
+                    let config = up.config.clone();
+                    webhook_hub = webhook_hub.route(
+                        config.webhook_path.clone(),
+                        event_route(move |request| {
+                            let config = config.clone();
+                            let sender = sender.clone();
+                            Box::pin(async move {
+                                // Token presentation: `?token=` query, `x-webhook-token`
+                                // header, or `Authorization: Bearer <token>` — whichever
+                                // the platform's backend can send.
+                                let query = parse_query(&request.path);
+                                let presented = query_value(&query, "token")
+                                    .map(str::to_string)
+                                    .or_else(|| {
+                                        request.header("x-webhook-token").map(str::to_string)
+                                    })
+                                    .or_else(|| {
+                                        request.header("authorization").and_then(|value| {
+                                            value.strip_prefix("Bearer ").map(str::to_string)
+                                        })
+                                    });
+                                if !config.verify_token(presented.as_deref()) {
                                     return (401, "bad token".to_string());
                                 }
-                            }
-                            None => return (403, "a2a is not configured".to_string()),
-                        }
-                        let Ok(text) = request.body_text() else {
-                            return (400, "body is not utf-8".to_string());
-                        };
-                        let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
-                            return (400, "body is not json".to_string());
-                        };
-                        let response = engine.handle_jsonrpc(&value);
-                        if value.get("method").and_then(|m| m.as_str()) == Some("message/send")
-                            && let Some(task) = response.get("result")
-                        {
-                            let task_id = task.get("id").and_then(|v| v.as_str());
-                            let context_id = task.get("contextId").and_then(|v| v.as_str());
-                            if let (Some(task_id), Some(context_id)) = (task_id, context_id) {
-                                platform.remember(context_id, task_id);
-                                let prompt = a2a_text(&value);
-                                if !prompt.is_empty() {
-                                    let platform_name = vikram_gateway::event::Platform::new("a2a")
-                                        .expect("valid platform");
-                                    let mut source = vikram_gateway::event::SessionSource::new(
-                                        platform_name,
-                                        context_id,
-                                    );
-                                    source.chat_type = "dm".to_string();
-                                    let mut event =
-                                        vikram_gateway::event::MessageEvent::new(prompt, source);
-                                    event
-                                        .metadata
-                                        .insert("a2a_task".to_string(), serde_json::json!(task_id));
-                                    let _ = sender.send(event).await;
+                                let Ok(text) = request.body_text() else {
+                                    return (400, "body is not utf-8".to_string());
+                                };
+                                match config.parse_events(text) {
+                                    Ok(events) => {
+                                        for event in events {
+                                            let _ = sender.send(event).await;
+                                        }
+                                        (200, "ok".to_string())
+                                    }
+                                    Err(err) => (400, err),
                                 }
-                            }
-                        }
-                        (200, response.to_string())
-                    })
-                }),
-            );
-            let card_engine = Arc::clone(&engine);
-            webhook_hub = webhook_hub.route(
-                "/.well-known/agent.json",
-                event_route(move |request| {
-                    let engine = Arc::clone(&card_engine);
-                    Box::pin(async move {
-                        if request.method != "GET" {
-                            return (405, "method not allowed".to_string());
-                        }
-                        (200, engine.agent_card().to_string())
-                    })
-                }),
-            );
-            platforms.push(a2a);
-            webhook_routes += 1;
+                            })
+                        }),
+                    );
+                    platforms.push(platform);
+                    webhook_routes += 1;
+                }
+                Err(err) => eprintln!("[gateway] {name}: {err}"),
+            },
         }
     }
 
@@ -2275,6 +2539,20 @@ struct Outbound {
     ledger: Option<Arc<DeliveryLedger>>,
 }
 
+/// `DISCORD_ALLOWED_ROLES` — comma-separated role ids whose holders the central authorizer
+/// treats as adapter-verified (access step 5). Empty/unset means roles never grant access.
+fn discord_allowed_roles() -> Vec<String> {
+    env("DISCORD_ALLOWED_ROLES")
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|role| !role.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// One inbound event → one runtime turn → the turn's text.
 ///
 /// Authorization runs first: `access::authorize_source` decides whether this sender may talk to
@@ -2303,7 +2581,7 @@ fn turn(
                 .pairing
                 .as_deref()
                 .map(|store| store as &dyn PairingVerdict);
-            if !authorize_source(&input, &auth.env, pairing, None) {
+            if !authorize_source(&input, &auth.env, pairing) {
                 eprintln!(
                     "[gateway:{}] dropped message from unauthorized sender (chat {}, user {:?})",
                     event.source.platform, event.source.chat_id, event.source.user_id
@@ -2405,13 +2683,16 @@ fn turn(
                 }
                 Ok(RuntimeEvent::TurnFinished {
                     session: sid,
-                    state,
+                    outcome,
                     ..
                 }) if sid == session => {
+                    // The verdict, not the activity: a failed turn has nothing to say, and a turn
+                    // whose effect nobody could establish must not be spoken for either.
                     if matches!(
-                        state,
-                        vikram_runtime::types::TurnState::Failed
-                            | vikram_runtime::types::TurnState::Cancelled
+                        outcome,
+                        vikram_runtime::types::TurnOutcome::Failed
+                            | vikram_runtime::types::TurnOutcome::Cancelled
+                            | vikram_runtime::types::TurnOutcome::Indeterminate
                     ) {
                         return None;
                     }
@@ -2559,6 +2840,57 @@ mod tests {
     fn configuration_names_are_read_from_the_environment() {
         // The helper trims and rejects empty values; exercising it avoids depending on process env.
         assert_eq!(env("VIKRAM_GATEWAY_TEST_UNSET_VARIABLE"), None);
+    }
+
+    /// The production authorization path: `auth_spec` derives the env names and
+    /// `authorize_source` decides against an injected environment view (no process env).
+    #[test]
+    fn auth_spec_drives_authorize_source() {
+        use vikram_gateway::event::{Platform, SessionSource};
+
+        let spec = auth_spec("telegram");
+        let mut source =
+            SessionSource::new(Platform::new("telegram").expect("valid platform"), "123");
+        source.user_id = Some("u1".to_string());
+
+        let allowlist: HashMap<String, String> =
+            [("TELEGRAM_ALLOWED_USERS".to_string(), "u1".to_string())]
+                .into_iter()
+                .collect();
+        let input = AuthzInput {
+            source: &source,
+            role_authorized: false,
+            is_bot: false,
+            spec: &spec,
+            allow_adapter_delegation: true,
+        };
+        assert!(authorize_source(&input, &allowlist, None));
+
+        let denied: HashMap<String, String> =
+            [("TELEGRAM_ALLOWED_USERS".to_string(), "u9".to_string())]
+                .into_iter()
+                .collect();
+        assert!(!authorize_source(&input, &denied, None));
+
+        // A platform with no allowlist configured falls through to the global allow-all.
+        let discord_spec = auth_spec("discord");
+        let mut discord_source =
+            SessionSource::new(Platform::new("discord").expect("valid platform"), "c1");
+        discord_source.user_id = Some("u1".to_string());
+        let discord_input = AuthzInput {
+            source: &discord_source,
+            role_authorized: false,
+            is_bot: false,
+            spec: &discord_spec,
+            allow_adapter_delegation: true,
+        };
+        let empty: HashMap<String, String> = HashMap::new();
+        assert!(!authorize_source(&discord_input, &empty, None));
+        let open: HashMap<String, String> =
+            [("GATEWAY_ALLOW_ALL_USERS".to_string(), "true".to_string())]
+                .into_iter()
+                .collect();
+        assert!(authorize_source(&discord_input, &open, None));
     }
 
     #[test]

@@ -393,7 +393,9 @@ fn follow_notice(width: u16, theme: &Theme) -> Line<'static> {
     Line::from(spans)
 }
 
-pub fn conversation_lines(
+/// The transcript without hit marks, for tests. The draw keeps them via the `_with_hits` form.
+#[cfg(test)]
+fn conversation_lines(
     app: &App,
     session: &SessionView,
     width: usize,
@@ -402,8 +404,7 @@ pub fn conversation_lines(
     conversation_lines_with_hits(app, session, width, theme).0
 }
 
-/// The transcript and every folding header's line index and label width. The public wrapper drops
-/// the marks; the draw keeps them.
+/// The transcript and every folding header's line index and label width.
 #[allow(clippy::type_complexity)]
 fn conversation_lines_with_hits(
     app: &App,
@@ -2563,23 +2564,6 @@ pub fn extract_file_path(text: &str) -> Option<String> {
     }
 }
 
-// Aliases for callers / tests that use a different helper name.
-pub fn extract_path(text: &str) -> Option<String> {
-    extract_file_path(text)
-}
-pub fn extract_activity_path(text: &str) -> Option<String> {
-    extract_file_path(text)
-}
-pub fn file_path_from_activity(text: &str) -> Option<String> {
-    extract_file_path(text)
-}
-pub fn extract_file_path_from_activity(text: &str) -> Option<String> {
-    extract_file_path(text)
-}
-pub fn extract_fs_path(text: &str) -> Option<String> {
-    extract_file_path(text)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2597,6 +2581,7 @@ mod tests {
             model: None,
             messages: Vec::new(),
             turn: TurnState::Idle,
+            outcome: None,
             tokens: Default::default(),
             created_ms: 0,
             updated_ms: 0,

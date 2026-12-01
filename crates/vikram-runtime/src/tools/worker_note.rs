@@ -131,6 +131,18 @@ impl Tool for WorkerNotes {
                 ok: false,
             });
         };
+        let Some(record) = runtime.workers.by_id(&worker) else {
+            return Ok(ToolOutput {
+                content: format!("no worker named `{worker}`"),
+                ok: false,
+            });
+        };
+        if !caller_may_touch(ctx.session.as_ref(), &record) {
+            return Ok(ToolOutput {
+                content: format!("worker `{worker}` is not on this session's board"),
+                ok: false,
+            });
+        }
         let notes = match runtime.workers.take_notes(&worker) {
             Ok(notes) => notes,
             Err(err) => {
@@ -157,7 +169,7 @@ impl Tool for WorkerNotes {
             .collect::<Vec<_>>()
             .join("\n");
         Ok(ToolOutput {
-            content: truncated(content),
+            content: carried(content, ctx),
             ok: true,
         })
     }
@@ -231,6 +243,12 @@ impl Tool for WorkerResume {
                 ok: false,
             });
         };
+        if !caller_may_touch(ctx.session.as_ref(), &record) {
+            return Ok(ToolOutput {
+                content: format!("worker `{worker}` is not on this session's board"),
+                ok: false,
+            });
+        }
         if record.status != WorkerStatus::Partial {
             return Ok(ToolOutput {
                 content: format!(
@@ -306,6 +324,18 @@ impl Tool for WorkerCancel {
                 ok: false,
             });
         };
+        let Some(record) = runtime.workers.by_id(&worker) else {
+            return Ok(ToolOutput {
+                content: format!("no worker named `{worker}`"),
+                ok: false,
+            });
+        };
+        if !caller_may_touch(ctx.session.as_ref(), &record) {
+            return Ok(ToolOutput {
+                content: format!("worker `{worker}` is not on this session's board"),
+                ok: false,
+            });
+        }
         let handle = crate::runtime::RuntimeHandle {
             inner: Arc::clone(runtime),
         };
@@ -372,6 +402,8 @@ mod tests {
                 boundary: "never edit a file".into(),
                 model: None,
                 effort: None,
+                acceptance_criteria: None,
+                verify_command: None,
             },
             scope: CapabilityScope::default(),
             session: SessionId::new(session),
@@ -383,6 +415,7 @@ mod tests {
             artifact: None,
             notes: Vec::new(),
             heartbeat_ms: crate::types::now_ms(),
+            verify_retried: false,
         }
     }
 
@@ -487,7 +520,12 @@ mod tests {
             self_note.content
         );
 
-        let mailbox = handle.inner.workers.by_id(&WorkerId::new("wrk-b")).unwrap().notes;
+        let mailbox = handle
+            .inner
+            .workers
+            .by_id(&WorkerId::new("wrk-b"))
+            .unwrap()
+            .notes;
         assert_eq!(mailbox.len(), 1, "one note landed: {mailbox:?}");
         assert_eq!(mailbox[0].from_worker, WorkerId::new("wrk-a"));
     }
@@ -505,13 +543,24 @@ mod tests {
             )
             .unwrap();
         assert!(!refused.ok, "{}", refused.content);
-        assert!(refused.content.contains("is not a spawned worker"), "{}", refused.content);
+        assert!(
+            refused.content.contains("is not a spawned worker"),
+            "{}",
+            refused.content
+        );
 
         let anonymous = WorkerNote
-            .run(&json!({"to": "wrk-b", "text": "let me in"}), &ctx(&handle, None))
+            .run(
+                &json!({"to": "wrk-b", "text": "let me in"}),
+                &ctx(&handle, None),
+            )
             .unwrap();
         assert!(!anonymous.ok, "{}", anonymous.content);
-        assert!(anonymous.content.contains("needs a session"), "{}", anonymous.content);
+        assert!(
+            anonymous.content.contains("needs a session"),
+            "{}",
+            anonymous.content
+        );
     }
 
     #[tokio::test]
@@ -561,7 +610,11 @@ mod tests {
             .run(&json!({"worker": "wrk-done"}), &ctx(&handle, None))
             .unwrap();
         assert!(!refused.ok, "{}", refused.content);
-        assert!(refused.content.contains("`wrk-done` is done"), "{}", refused.content);
+        assert!(
+            refused.content.contains("`wrk-done` is done"),
+            "{}",
+            refused.content
+        );
         assert_eq!(
             handle
                 .inner
@@ -655,6 +708,43 @@ mod tests {
             !refused.content.contains("`wrk-busy`"),
             "a running worker is not offered as resumable: {}",
             refused.content
+        );
+    }
+
+    #[tokio::test]
+    async fn another_sessions_worker_cannot_be_drained_resumed_or_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let handle = runtime_with_workers(dir.path(), &[("wrk-theirs", "ses-theirs")]).await;
+        let foreign = ctx(&handle, Some("ses-intruder"));
+
+        for out in [
+            WorkerNotes
+                .run(&json!({"worker": "wrk-theirs"}), &foreign)
+                .unwrap(),
+            WorkerResume
+                .run(&json!({"worker": "wrk-theirs"}), &foreign)
+                .unwrap(),
+            WorkerCancel
+                .run(&json!({"worker": "wrk-theirs"}), &foreign)
+                .unwrap(),
+        ] {
+            assert!(!out.ok, "{}", out.content);
+            assert!(
+                out.content.contains("not on this session's board"),
+                "{}",
+                out.content
+            );
+        }
+        assert_eq!(
+            handle
+                .inner
+                .workers
+                .by_id(&WorkerId::new("wrk-theirs"))
+                .unwrap()
+                .status,
+            WorkerStatus::Running,
+            "a foreign cancel touched nothing"
         );
     }
 

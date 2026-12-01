@@ -14,7 +14,7 @@ use crate::config::Config;
 use crate::error::Result;
 use crate::provider::{
     CompletionRequest, Provider, ProviderEvent, ProviderStream, ThinkingConfig, ThinkingSupport,
-    anthropic_thinking_support,
+    Usage, UsageSlot, anthropic_thinking_support, record_when_finished,
 };
 
 pub struct AnthropicProvider {
@@ -25,6 +25,9 @@ pub struct AnthropicProvider {
     context_window: Option<u64>,
     /// Whether this endpoint may be asked to think, and how much.
     thinking: ThinkingConfig,
+    /// What the last completed response reported, cache reads and writes included. Read by the
+    /// runtime through [`Provider::last_usage`]; the stream fills it the moment it emits `Finished`.
+    usage: UsageSlot,
 }
 
 impl std::fmt::Debug for AnthropicProvider {
@@ -87,6 +90,7 @@ impl AnthropicProvider {
             api_key: api_key.into(),
             context_window,
             thinking: ThinkingConfig::disabled(),
+            usage: crate::provider::usage_slot(),
         }
     }
 
@@ -115,6 +119,10 @@ impl Provider for AnthropicProvider {
         self.context_window
     }
 
+    fn last_usage(&self) -> Option<Usage> {
+        crate::provider::read_usage(&self.usage)
+    }
+
     fn stream(&self, request: CompletionRequest) -> ProviderStream {
         let (tx, rx) =
             tokio::sync::mpsc::channel::<std::result::Result<ProviderEvent, VikramError>>(64);
@@ -122,6 +130,7 @@ impl Provider for AnthropicProvider {
         let endpoint = self.endpoint();
         let api_key = self.api_key.clone();
         let body = build_request_body(&request, self.thinking);
+        let usage = std::sync::Arc::clone(&self.usage);
 
         tokio::spawn(async move {
             // The same retry policy `OpenAiProvider` runs: a transient status or a broken
@@ -261,6 +270,7 @@ impl Provider for AnthropicProvider {
                             let _ = tx.send(Err(VikramError::ProviderRejected(text))).await;
                             return;
                         }
+                        record_when_finished(&usage, &events, || pending.usage());
                         if !crate::openai::deliver_events(&tx, events, &mut finished).await {
                             return;
                         }
@@ -282,6 +292,7 @@ impl Provider for AnthropicProvider {
                         let _ = tx.send(Err(VikramError::ProviderRejected(text))).await;
                         return;
                     }
+                    record_when_finished(&usage, &events, || pending.usage());
                     if !crate::openai::deliver_events(&tx, events, &mut finished).await {
                         return;
                     }
@@ -291,7 +302,9 @@ impl Provider for AnthropicProvider {
             if !finished {
                 // `finish_pending` already ends with `Finished`; a second one would be a
                 // duplicate terminal event for any consumer that keeps reading.
-                for event in finish_pending(&mut pending) {
+                let events = finish_pending(&mut pending);
+                record_when_finished(&usage, &events, || pending.usage());
+                for event in events {
                     if tx.send(Ok(event)).await.is_err() {
                         return;
                     }
@@ -320,8 +333,28 @@ struct StreamState {
     error: Option<String>,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
+    /// `usage.cache_read_input_tokens`: prefix tokens this request was served from the cache
+    /// instead of being charged at the input price.
+    cache_read_tokens: Option<u64>,
+    /// `usage.cache_creation_input_tokens`: prefix tokens this request wrote into the cache.
+    cache_creation_tokens: Option<u64>,
     /// `stop_reason` from `message_delta`: how the model says the answer ended.
     stop_reason: Option<String>,
+}
+
+impl StreamState {
+    /// Everything the stream knows about this completion's cost, in the provider-neutral shape
+    /// the runtime journals.
+    fn usage(&self) -> Usage {
+        Usage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            cache_creation_tokens: self.cache_creation_tokens,
+            // The Messages API has no `cached_tokens`: its reads are reported separately, above.
+            cached_prompt_tokens: None,
+        }
+    }
 }
 
 fn parse_sse_line(line: &str, pending: &mut StreamState) -> Option<Vec<ProviderEvent>> {
@@ -349,6 +382,13 @@ fn parse_sse_line(line: &str, pending: &mut StreamState) -> Option<Vec<ProviderE
         "message_start" => {
             if let Some(usage) = value.get("message").and_then(|m| m.get("usage")) {
                 pending.input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
+                // The first usage block is the one that prices the prompt, so the cache figures
+                // are read here rather than only at the end: a hit is decided by this request.
+                pending.cache_read_tokens =
+                    usage.get("cache_read_input_tokens").and_then(Value::as_u64);
+                pending.cache_creation_tokens = usage
+                    .get("cache_creation_input_tokens")
+                    .and_then(Value::as_u64);
             }
             Some(vec![])
         }
@@ -508,7 +548,21 @@ fn parse_sse_line(line: &str, pending: &mut StreamState) -> Option<Vec<ProviderE
                 pending.stop_reason = Some(reason.to_owned());
             }
             if let Some(usage) = value.get("usage") {
-                pending.output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
+                // A later usage update can repeat or refine the counters. A field that is absent
+                // here is not a report of zero, so a number already read is kept rather than
+                // overwritten with the absence of a repeat.
+                if let Some(output) = usage.get("output_tokens").and_then(Value::as_u64) {
+                    pending.output_tokens = Some(output);
+                }
+                if let Some(read) = usage.get("cache_read_input_tokens").and_then(Value::as_u64) {
+                    pending.cache_read_tokens = Some(read);
+                }
+                if let Some(created) = usage
+                    .get("cache_creation_input_tokens")
+                    .and_then(Value::as_u64)
+                {
+                    pending.cache_creation_tokens = Some(created);
+                }
             }
             Some(vec![])
         }
@@ -701,13 +755,19 @@ fn build_request_body(request: &CompletionRequest, thinking: ThinkingConfig) -> 
     let mut messages: Vec<Value> = Vec::new();
 
     // Merge consecutive same-role messages (Anthropic requires alternation).
-    for message in &request.messages {
+    for (message_index, message) in request.messages.iter().enumerate() {
         let role_str = match message.role {
             Role::System => {
                 for block in &message.blocks {
                     if let Block::Text { text, trust } = block {
                         system.push(json!({"type": "text", "text": text}));
-                        if *trust == Trust::Host {
+                        // Only the host-built prefix may move the cache boundary. A
+                        // `Role::System` message inside the transcript — a compaction
+                        // summary, a worker brief — is host-authored too, but it sits
+                        // after per-turn content; letting it extend `host_end` would
+                        // pull the volatile suffix into the cached prefix and lose the
+                        // system cache for the rest of the session.
+                        if *trust == Trust::Host && message_index < request.prefix_len {
                             host_end = Some(system.len() - 1);
                         }
                     }
@@ -1118,6 +1178,37 @@ mod tests {
         assert_eq!(
             breakpoints, 3,
             "three of the four allowed, never more: {breakpoints}"
+        );
+    }
+
+    /// A host-trusted system message inside the transcript — a compaction summary, a worker
+    /// brief — must not move the cache boundary. `prefix_len` says where the stable prefix ends;
+    /// a `Trust::Host` block past it would pull the volatile suffix into the cached prefix and
+    /// lose the system cache for the rest of the session.
+    #[test]
+    fn a_host_message_past_the_prefix_boundary_does_not_move_the_cache_breakpoint() {
+        let mut request = request(vec![
+            Message::system("stable prefix block"),
+            Message::user("hi"),
+            Message::text(Role::System, "compaction summary", Trust::Host),
+            Message::text(Role::System, "retrieved memory", Trust::External),
+        ]);
+        request.prefix_len = 1;
+
+        let body = plain_body(&request);
+        let system = body["system"].as_array().expect("system blocks");
+        let marked: Vec<usize> = system
+            .iter()
+            .enumerate()
+            .filter(|(_, block)| block.get("cache_control").is_some())
+            .map(|(index, _)| index)
+            .collect();
+
+        assert_eq!(
+            marked,
+            vec![0],
+            "only the stable prefix block is marked; the transcript's host message is not: \
+             {system:?}"
         );
     }
 
@@ -2524,5 +2615,141 @@ mod tests {
             None,
             "inventing a window would corrupt the context metric"
         );
+    }
+
+    // ---- cache accounting ----------------------------------------------------------------
+
+    fn provider() -> AnthropicProvider {
+        AnthropicProvider::new("https://api.anthropic.com", MODEL, "k", None)
+    }
+
+    /// The Messages API prices the prompt in the `message_start` block, so that is where a cache
+    /// hit or a cache write is decided. Without these two numbers the runtime can only claim
+    /// caching works, never show it.
+    #[test]
+    fn cache_reads_and_writes_from_the_message_start_reach_the_recorded_usage() {
+        let mut pending = StreamState::default();
+        let events = feed(
+            &mut pending,
+            &[
+                "event: message_start",
+                r#"data: {"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":40,"output_tokens":1,"cache_read_input_tokens":9000,"cache_creation_input_tokens":60}}}"#,
+                "event: message_delta",
+                r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}"#,
+                "event: message_stop",
+                r#"data: {"type":"message_stop"}"#,
+            ],
+        );
+        assert_eq!(
+            events.last(),
+            Some(&ProviderEvent::Finished {
+                input_tokens: Some(40),
+                output_tokens: Some(7),
+            }),
+            "the finished event keeps the counts it always carried: {events:?}"
+        );
+
+        let provider = provider();
+        record_when_finished(&provider.usage, &events, || pending.usage());
+        let usage = provider
+            .last_usage()
+            .expect("the endpoint reported a usage block");
+
+        assert_eq!(usage.cache_read_tokens, Some(9_000));
+        assert_eq!(usage.cache_creation_tokens, Some(60));
+        assert_eq!(
+            usage.cached_prompt_tokens, None,
+            "the Messages API has no `cached_tokens`; its reads are reported separately"
+        );
+        assert_eq!(
+            usage.cache_hit_rate(),
+            Some(9_000.0 / 9_100.0),
+            "9000 reads out of 9000 read + 40 plain + 60 written"
+        );
+    }
+
+    /// Some responses refine the counters after the first block. A later block that repeats them
+    /// must not be dropped, and one that omits them must not erase what was already read.
+    #[test]
+    fn a_later_usage_update_can_carry_the_cache_counters() {
+        let mut pending = StreamState::default();
+        feed(
+            &mut pending,
+            &[
+                r#"data: {"type":"message_start","message":{"usage":{"input_tokens":10}}}"#,
+                r#"data: {"type":"message_delta","delta":{},"usage":{"output_tokens":5,"cache_read_input_tokens":500}}"#,
+            ],
+        );
+
+        assert_eq!(pending.cache_read_tokens, Some(500));
+        assert_eq!(
+            pending.output_tokens,
+            Some(5),
+            "the output count from the same block is still read"
+        );
+        assert_eq!(
+            pending.cache_creation_tokens, None,
+            "a field the update omitted stays unknown rather than becoming zero"
+        );
+    }
+
+    #[test]
+    fn a_message_without_cache_fields_records_none_and_no_hit_rate() {
+        let mut pending = StreamState::default();
+        let events = feed(
+            &mut pending,
+            &[
+                r#"data: {"type":"message_start","message":{"usage":{"input_tokens":25,"output_tokens":1}}}"#,
+                r#"data: {"type":"message_stop"}"#,
+            ],
+        );
+
+        let provider = provider();
+        record_when_finished(&provider.usage, &events, || pending.usage());
+        let usage = provider.last_usage().expect("a usage block was reported");
+
+        assert_eq!(usage.cache_read_tokens, None);
+        assert_eq!(usage.cache_creation_tokens, None);
+        assert_eq!(usage.cached_prompt_tokens, None);
+        assert_eq!(
+            usage.cache_hit_rate(),
+            None,
+            "an endpoint that reported no cache figure did not report a 0% hit rate"
+        );
+        assert_eq!(usage.input_tokens, Some(25));
+    }
+
+    /// A stream that never sends `message_stop` is finished by the flush. That path is the one a
+    /// dropped connection takes, so it must record the same numbers as a clean finish.
+    #[test]
+    fn a_flushed_stream_records_its_cache_numbers() {
+        let mut pending = StreamState::default();
+        feed(
+            &mut pending,
+            &[
+                r#"data: {"type":"message_start","message":{"usage":{"input_tokens":100,"cache_read_input_tokens":300}}}"#,
+            ],
+        );
+
+        let provider = provider();
+        record_when_finished(
+            &provider.usage,
+            &[ProviderEvent::TextDelta("half an answer".into())],
+            || pending.usage(),
+        );
+        assert_eq!(
+            provider.last_usage(),
+            None,
+            "text alone is not a finished completion"
+        );
+
+        let flushed = finish_pending(&mut pending);
+        record_when_finished(&provider.usage, &flushed, || pending.usage());
+        let usage = provider
+            .last_usage()
+            .expect("the flush finished the completion");
+
+        assert_eq!(usage.cache_read_tokens, Some(300));
+        assert_eq!(usage.cache_hit_rate(), Some(0.75));
     }
 }

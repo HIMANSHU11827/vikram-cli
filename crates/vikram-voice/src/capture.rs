@@ -202,6 +202,11 @@ pub(crate) fn mix_to_mono(samples: &[i16], channels: usize) -> Vec<i16> {
         .collect()
 }
 
+/// The shortest take the iGPU resample is asked to handle. Below this the buffer is a few tens
+/// of kilobytes, the CPU loop finishes before a device round trip would, and every take pays the
+/// one-time adapter discovery `Gpu::open` caches either way.
+const GPU_RESAMPLE_MIN_SAMPLES: usize = 32 * 1024;
+
 /// Linear resample between integer rates. Passing equal rates returns the input unchanged.
 pub(crate) fn resample(pcm: &[i16], from_rate: u32, to_rate: u32) -> Vec<i16> {
     if from_rate == to_rate || pcm.is_empty() {
@@ -219,6 +224,35 @@ pub(crate) fn resample(pcm: &[i16], from_rate: u32, to_rate: u32) -> Vec<i16> {
             (i32::from(pcm[left]) as f64 + f64::from(delta) * frac).round() as i16
         })
         .collect()
+}
+
+/// The take-level resample: the iGPU when a device opens and the take is long enough to earn the
+/// round trip, [`resample`] otherwise.
+///
+/// This runs once per recording over the whole buffer, unlike the per-chunk resample in the
+/// capture loop, which stays on the CPU: a 50 ms chunk is smaller than the transfer it would
+/// need. The GPU path converts i16 to the f32 `resample_pcm` takes and back; any failure — no
+/// adapter, a driver error, a size the device refuses — falls back to [`resample`], so a machine
+/// without a GPU hears exactly what it heard before.
+fn resample_take(pcm: &[i16], from_rate: u32, to_rate: u32) -> Vec<i16> {
+    if from_rate == to_rate || pcm.len() < GPU_RESAMPLE_MIN_SAMPLES {
+        return resample(pcm, from_rate, to_rate);
+    }
+    gpu_resample(pcm, from_rate, to_rate).unwrap_or_else(|| resample(pcm, from_rate, to_rate))
+}
+
+/// One GPU resample attempt, `None` on any refusal. i16 samples go up normalized to `[-1, 1]`
+/// and come back rounded and clamped into range; the output length may differ from the CPU
+/// path's by one sample, the same rounding the engine applies to durations.
+fn gpu_resample(pcm: &[i16], from_rate: u32, to_rate: u32) -> Option<Vec<i16>> {
+    let mut gpu = vikram_gpu::Gpu::open().ok()?;
+    let floats: Vec<f32> = pcm.iter().map(|s| f32::from(*s) / 32768.0).collect();
+    let out = gpu.resample_pcm(&floats, from_rate, to_rate).ok()?;
+    Some(
+        out.iter()
+            .map(|s| (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16)
+            .collect(),
+    )
 }
 
 fn f32_to_i16(samples: &[f32]) -> Vec<i16> {
@@ -431,7 +465,7 @@ fn stream_capture(
     };
     drop(stream);
     outcome?;
-    let take = resample(&pcm, rate, u32::from(config_rate));
+    let take = resample_take(&pcm, rate, u32::from(config_rate));
     match dead_take(&take, stripped, u32::from(config_rate)) {
         Some(why) => Err(VoiceError::NoDevice(why.to_owned())),
         None => Ok(take),
@@ -559,7 +593,7 @@ impl AudioSource for CpalSource {
             }
         }
         drop(stream);
-        let take = resample(&pcm, rate, u32::from(self.sample_rate));
+        let take = resample_take(&pcm, rate, u32::from(self.sample_rate));
         match dead_take(&take, stripped, u32::from(self.sample_rate)) {
             Some(why) => Err(VoiceError::NoDevice(why.to_owned())),
             None => Ok(take),

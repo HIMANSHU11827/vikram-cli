@@ -1,8 +1,8 @@
 use crate::{StageStatus, SttProvider, TtsProvider, VoiceConfig, VoiceError, VoiceStatus};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The install hint a missing voice helper gets. No helper is installed by us.
@@ -110,32 +110,31 @@ pub fn probe(config: &VoiceConfig) -> VoiceStatus {
     }
 }
 
-/// The vikram voice, probed: piper with a voice model when both are there, espeak-ng when the
-/// voice model is missing, and a line naming what to install when neither is.
+/// The vikram voice, probed: piper with a voice model when both are there. No silent
+/// substitution: when no voice model is present the probe reports what to install instead of a
+/// robotic fallback, unless `tts_fallback` explicitly names a fallback tool on PATH.
 pub(crate) fn probe_local_tts(config: &VoiceConfig) -> StageStatus {
     let voice = crate::session::pick_voice(config.tts_voice.as_deref());
     let piper = which(&config.tts_helper).is_some();
-    let espeak = which(&config.tts_fallback).is_some();
+    let explicit_fallback =
+        !config.tts_fallback.trim().is_empty() && which(&config.tts_fallback).is_some();
     match (piper, voice) {
         (true, Some(voice)) => {
             StageStatus::Ready(format!("{} with {}", config.tts_helper, voice.display()))
         }
         (false, Some(_)) => StageStatus::Missing(missing_tool_message(&config.tts_helper)),
-        (true, None) if espeak => StageStatus::Degraded(format!(
-            "no {} voice model; robotic {} fallback",
+        (_, None) if explicit_fallback => StageStatus::Degraded(format!(
+            "no {} voice model; explicit {} fallback",
             config.tts_helper, config.tts_fallback
         )),
-        (true, None) => StageStatus::Missing(format!(
-            "no {} voice model; {} not found",
-            config.tts_helper, config.tts_fallback
-        )),
-        (false, None) if espeak => StageStatus::Degraded(format!(
-            "{} and no voice model; robotic {} fallback",
-            config.tts_helper, config.tts_fallback
-        )),
-        (false, None) => StageStatus::Missing(format!(
-            "{} with a voice model, or {}, not found",
-            config.tts_helper, config.tts_fallback
+        (_, None) => StageStatus::Missing(format!(
+            "no {} voice model; download a Piper voice or set tts_voice{}",
+            config.tts_helper,
+            if piper {
+                String::new()
+            } else {
+                format!(", and {}", missing_tool_message(&config.tts_helper))
+            }
         )),
     }
 }
@@ -170,13 +169,7 @@ fn run_with(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                VoiceError::MissingHelper(missing_tool_message(program))
-            } else {
-                VoiceError::Helper(format!("cannot run `{program}`: {err}"))
-            }
-        })?;
+        .map_err(|err| spawn_failure(program, err))?;
 
     if let Some(data) = input
         && let Some(mut stdin) = child.stdin.take()
@@ -223,6 +216,219 @@ fn run_with(
             Err(err) => return Err(VoiceError::Helper(format!("`{program}`: {err}"))),
         }
     }
+}
+
+/// A spawned helper that is killed and reaped on drop, so no path out of [`stream_piped`] can
+/// leave a child running.
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn spawn_failure(program: &str, err: std::io::Error) -> VoiceError {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        VoiceError::MissingHelper(missing_tool_message(program))
+    } else {
+        VoiceError::Helper(format!("cannot run `{program}`: {err}"))
+    }
+}
+
+/// A streaming pipe that failed. `player_failed` is true when the consumer itself did not run
+/// (no audio server, a flag it rejects), which means nothing was heard and the caller can safely
+/// speak again through the file path. `bytes` is how much reached the player's stdin.
+pub(crate) struct PipeFailure {
+    pub error: VoiceError,
+    pub bytes: u64,
+    pub player_failed: bool,
+}
+
+/// Pipe `producer`'s stdout straight into `consumer`'s stdin, so the player starts on the first
+/// samples the producer emits instead of waiting for a finished file. `text` is written to the
+/// producer's stdin. Both children are killed on cancel, on timeout and on every early return;
+/// the reader and writer run on their own threads so a wedged process can never block the
+/// cancel poll.
+pub(crate) fn stream_piped(
+    producer: (&str, &[String]),
+    consumer: (&str, &[String]),
+    text: &str,
+    timeout_secs: u64,
+    cancel: &crate::CancelToken,
+) -> Result<(), PipeFailure> {
+    const POLL: Duration = Duration::from_millis(50);
+    const CHUNK: usize = 8 * 1024;
+    // Two buffers in flight: enough to keep the player fed across a slow write without holding a
+    // whole reply in memory.
+    const PENDING: usize = 8;
+
+    let (producer_program, producer_args) = producer;
+    let (consumer_program, consumer_args) = consumer;
+    let fail = |error: VoiceError, bytes: u64, player_failed: bool| PipeFailure {
+        error,
+        bytes,
+        player_failed,
+    };
+
+    let producer_child = Command::new(producer_program)
+        .args(producer_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| fail(spawn_failure(producer_program, err), 0, false))?;
+    let mut producer_child = ChildGuard(producer_child);
+    let consumer_child = Command::new(consumer_program)
+        .args(consumer_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| fail(spawn_failure(consumer_program, err), 0, true))?;
+    let mut consumer_child = ChildGuard(consumer_child);
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    // The reader owns the producer's stdout; the writer owns the consumer's stdin and closes it
+    // on exit, which is the EOF the player waits for.
+    let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(PENDING);
+    let (play_tx, play_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(PENDING);
+
+    std::thread::scope(|scope| -> Result<(), PipeFailure> {
+        // Both stderr pipes are drained: a helper that writes a screenful of warnings must not
+        // block on a full pipe and wedge the stream.
+        let producer_err = producer_child.0.stderr.take().map(|mut err| {
+            scope.spawn(move || {
+                let mut text = String::new();
+                let _ = err.read_to_string(&mut text);
+                text
+            })
+        });
+        let consumer_err = consumer_child.0.stderr.take().map(|mut err| {
+            scope.spawn(move || {
+                let mut text = String::new();
+                let _ = err.read_to_string(&mut text);
+                text
+            })
+        });
+
+        if let Some(mut out) = producer_child.0.stdout.take() {
+            scope.spawn(move || {
+                let mut buffer = vec![0u8; CHUNK];
+                loop {
+                    match out.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => {
+                            if audio_tx.send(buffer[..read].to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        if let Some(mut sink) = consumer_child.0.stdin.take() {
+            scope.spawn(move || {
+                while let Ok(chunk) = play_rx.recv() {
+                    if sink.write_all(&chunk).is_err() {
+                        return;
+                    }
+                }
+                let _ = sink.flush();
+            });
+        }
+        if let Some(mut input) = producer_child.0.stdin.take() {
+            let bytes = text.as_bytes().to_vec();
+            scope.spawn(move || {
+                let _ = input.write_all(&bytes);
+            });
+        }
+
+        let mut piped = 0u64;
+        // The main thread only moves buffers and polls: every blocking call is on a child thread,
+        // so a cancel lands within one poll interval.
+        let mut stop = |error: VoiceError, player_failed: bool, piped: u64| {
+            let _ = producer_child.0.kill();
+            let _ = consumer_child.0.kill();
+            fail(error, piped, player_failed)
+        };
+        loop {
+            if cancel.is_cancelled() {
+                return Err(stop(VoiceError::Cancelled, false, piped));
+            }
+            if Instant::now() >= deadline {
+                return Err(stop(VoiceError::Timeout(timeout_secs), false, piped));
+            }
+            let chunk = match audio_rx.recv_timeout(POLL) {
+                Ok(chunk) => chunk,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                // The producer reached EOF and dropped its sender.
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            piped += chunk.len() as u64;
+            let mut chunk = chunk;
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(stop(VoiceError::Cancelled, false, piped));
+                }
+                if Instant::now() >= deadline {
+                    return Err(stop(VoiceError::Timeout(timeout_secs), false, piped));
+                }
+                match play_tx.try_send(chunk) {
+                    Ok(()) => break,
+                    Err(std::sync::mpsc::TrySendError::Full(back)) => {
+                        chunk = back;
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    // The writer is gone, so the player stopped reading.
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
+                }
+            }
+        }
+        drop(play_tx);
+        // `stop` holds the children; it has to go before they can be waited on.
+        drop(stop);
+        // Waiting is ordered: the player only exits once its stdin is closed by the writer, and
+        // the producer only exits once its own stdin is closed by the text thread.
+        drop(audio_rx);
+        let producer_status = producer_child.0.wait();
+        let consumer_status = consumer_child.0.wait();
+        let producer_stderr = producer_err.map(|handle| handle.join().unwrap_or_default());
+        let consumer_stderr = consumer_err.map(|handle| handle.join().unwrap_or_default());
+
+        if let Ok(status) = &consumer_status
+            && !status.success()
+        {
+            let detail = consumer_stderr.unwrap_or_default();
+            let detail = detail.trim();
+            return Err(fail(
+                VoiceError::Helper(if detail.is_empty() {
+                    format!("`{consumer_program}` exited {status}")
+                } else {
+                    format!("`{consumer_program}` exited {status}: {detail}")
+                }),
+                piped,
+                true,
+            ));
+        }
+        if let Ok(status) = &producer_status
+            && !status.success()
+        {
+            let detail = producer_stderr.unwrap_or_default();
+            let detail = detail.trim();
+            return Err(fail(
+                VoiceError::Helper(if detail.is_empty() {
+                    format!("`{producer_program}` exited {status}")
+                } else {
+                    format!("`{producer_program}` exited {status}: {detail}")
+                }),
+                piped,
+                false,
+            ));
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn pcm_from_bytes(bytes: &[u8]) -> Result<Vec<i16>, VoiceError> {
@@ -336,5 +542,60 @@ mod tests {
         let text = missing_tool_message("piper");
         assert!(text.contains("piper"));
         assert!(text.contains("install"));
+    }
+
+    #[test]
+    fn a_pipe_delivers_the_producers_output_to_the_consumer() {
+        let cancel = crate::CancelToken::new();
+        let producer = ("cat", &[][..]);
+        let consumer = ("cat", &[][..]);
+        stream_piped(producer, consumer, "the reply goes here", 10, &cancel)
+            .unwrap_or_else(|failure| panic!("pipe failed: {}", failure.error));
+    }
+
+    #[test]
+    fn a_consumer_that_never_ran_is_blamed_on_the_consumer() {
+        let cancel = crate::CancelToken::new();
+        let producer = ("cat", &[][..]);
+        let consumer = ("false", &[][..]);
+        let failure = stream_piped(producer, consumer, "text", 10, &cancel)
+            .expect_err("a player that exits non-zero is a failure");
+        assert!(
+            failure.player_failed,
+            "the player failed, so the caller may safely fall back to the WAV path"
+        );
+        assert!(matches!(failure.error, VoiceError::Helper(_)));
+    }
+
+    #[test]
+    fn a_producer_that_fails_is_not_blamed_on_the_player() {
+        let cancel = crate::CancelToken::new();
+        let producer = ("false", &[][..]);
+        let consumer = ("cat", &[][..]);
+        let failure = stream_piped(producer, consumer, "text", 10, &cancel)
+            .expect_err("a producer that exits non-zero is a failure");
+        assert!(!failure.player_failed);
+        assert!(matches!(failure.error, VoiceError::Helper(_)));
+    }
+
+    #[test]
+    fn a_cancel_ends_the_pipe_and_kills_both_children() {
+        let cancel = crate::CancelToken::new();
+        let trigger = cancel.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            trigger.cancel();
+        });
+        let producer = ("yes", &[][..]);
+        let consumer = ("cat", &[][..]);
+        let started = Instant::now();
+        let failure = stream_piped(producer, consumer, "text", 10, &cancel)
+            .expect_err("an endless producer only ends through the cancel");
+        canceller.join().unwrap();
+        assert!(matches!(failure.error, VoiceError::Cancelled));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a cancel must land promptly, not wait the producer out"
+        );
     }
 }

@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use vikram_contracts::{
@@ -85,7 +85,6 @@ impl ToolContext {
                 settings.profile,
                 settings.allow_network,
                 settings.read_only_paths.clone(),
-                crate::sandbox::ResourceLimits::default(),
             )
         } else {
             crate::sandbox::Sandbox::disabled("disabled in config")
@@ -239,171 +238,24 @@ impl ToolSurface {
     }
 }
 
-/// The gate for one tool, keyed by the name the model calls. `None` for a family this table does
+/// The gate for one tool, keyed by the name the model calls. `None` for a name the catalogue does
 /// not know — MCP servers, the daemon's scheduler — which `gate_of` keeps visible everywhere.
 ///
-/// The classification follows each tool's own `permission`: a tool that can report
+/// The table lives in `families::CATALOGUE`, beside the family, so one row classifies a tool for
+/// both questions. The classification follows each tool's own `permission`: a tool that can report
 /// `ActionKind::Write` is a write tool even when one subcommand only reads, because the schema is a
-/// promise about what the tool can do. `update_plan` is the one exception: its permission is
-/// `Write` with no side effect (it writes session state, not the world), and a read-only posture
-/// still needs it to report progress.
-fn gate_for(name: &str) -> Option<ToolGate> {
-    Some(match name {
-        // Reads and searches: every posture, including plan.
-        "fs.read"
-        | "fs.list"
-        | "fs.glob"
-        | "doc.read"
-        | "search.text"
-        | "session.search"
-        | "output.read"
-        | "tools.search"
-        | "git"
-        | "git.status"
-        | "git.diff"
-        | "git.log"
-        | "git_status"
-        | "git_diff"
-        | "git_log"
-        | "lsp.hover"
-        | "lsp.definition"
-        | "lsp.references"
-        | "lsp.symbols"
-        | "lsp.diagnostics"
-        | "code_search"
-        | "code.review"
-        | "skill.list"
-        | "skill.load"
-        | "skill.search"
-        | "skill.read"
-        | "memory.search"
-        | "memory.list"
-        | "hive.list"
-        | "hive.show"
-        | "bot.list"
-        | "bot.show"
-        | "agent.list"
-        | "agent.show"
-        | "plugin.list"
-        | "plugin.validate"
-        | "plugin.inspect"
-        | "plugin.deps"
-        | "worker.collect"
-        | "worker.list"
-        | "worker.status"
-        | "permission.check"
-        | "browser.text"
-        | "browser.sessions"
-        | "media.status"
-        | "computer.windows"
-        | "computer.status"
-        | "computer.ocr"
-        | "computer.read_screen"
-        | "computer.look"
-        | "computer.clipboard_read"
-        | "system.status"
-        | "system.threats"
-        | "verify.status"
-        | "kanban.list"
-        | "kanban.show" => gate(ActionKind::Read, false, false),
-
-        // The plan is how a read-only posture says what it intends to do, so it stays everywhere.
-        "update_plan" => gate(ActionKind::Read, false, false),
-
-        // Needs a human at the keyboard: an unattended run cannot answer, so the schema is dead.
-        "ask_user" | "message.poll" | "message.card" | "message.draft" | "message.react" => {
-            gate(ActionKind::Read, false, true)
-        }
-
-        // Network reads: allowed wherever the posture is not read-only.
-        "web.search" | "browser.fetch" | "browser.dom" | "browser.links" | "browser.open"
-        | "browser.screenshot" | "research" | "cross_check" => {
-            gate(ActionKind::Network, false, false)
-        }
-
-        // Writes inside the workspace or the runtime's own state.
-        "fs.write"
-        | "fs.edit"
-        | "fs.move"
-        | "fs.copy"
-        | "fs.append"
-        | "db.backup"
-        | "memory.save"
-        | "memory.note"
-        | "memory.consolidate"
-        | "hive.create"
-        | "bot.create"
-        | "plugin.enable"
-        | "plugin.disable"
-        | "codeindex"
-        | "task"
-        | "computer.screenshot"
-        | "computer.clipboard_write"
-        | "kanban.create"
-        | "kanban.claim"
-        | "kanban.update" => gate(ActionKind::Write, false, false),
-
-        // Runs something: a command, a build, a browser page, a virtual keyboard.
-        "shell.run"
-        | "terminal"
-        | "terminal.exec"
-        | "deploy.run"
-        | "build.run"
-        | "test.run"
-        | "verify"
-        | "process"
-        | "diagnostics.collect"
-        | "git_commit"
-        | "git_branch"
-        | "git_stash"
-        | "git.commit"
-        | "git.branch"
-        | "git.stash"
-        | "build_check"
-        | "test_run"
-        | "plugin.execute"
-        | "browser.eval"
-        | "browser.click"
-        | "browser.type"
-        | "browser.scroll"
-        | "browser.close"
-        | "computer.click"
-        | "computer.type"
-        | "computer.key"
-        | "computer.scroll"
-        | "computer.notify"
-        | "media.play"
-        | "media.stop" => gate(ActionKind::Execute, false, false),
-
-        "hive.delegate" | "spawn_worker" | "worker.note" | "worker.notes" | "worker.resume"
-        | "worker.cancel" | "worker.stop" => gate(ActionKind::Delegate, false, false),
-
-        // Irreversible: only where the policy can already let it run.
-        "fs.delete" | "memory.delete" | "hive.delete" | "relation" | "plugin.install"
-        | "plugin.uninstall" => gate(ActionKind::Write, true, false),
-
-        // A callable a plugin declared for itself. Every one of them runs the plugin's entry, so it
-        // gates like `plugin.execute`. The read-only plugin verbs keep the Read gate they get from
-        // the default arm, which is why they are named here as exceptions.
-        name if name.starts_with("plugin.")
-            && !matches!(
-                name,
-                "plugin.list"
-                    | "plugin.validate"
-                    | "plugin.inspect"
-                    | "plugin.deps"
-                    | "plugin.execute"
-                    | "plugin.enable"
-                    | "plugin.disable"
-                    | "plugin.install"
-                    | "plugin.uninstall"
-            ) =>
-        {
-            gate(ActionKind::Execute, false, false)
-        }
-
-        _ => return None,
-    })
+/// promise about what the tool can do.
+pub(crate) fn gate_for(name: &str) -> Option<ToolGate> {
+    if let Some(gate) = crate::tools::families::gate_of_registered(name) {
+        return Some(gate);
+    }
+    // A callable a plugin declared for itself. Every one of them runs the plugin's entry, so it
+    // gates like `plugin.execute`; the read-only lifecycle verbs are catalogue rows and were
+    // answered above, which is why this arm cannot swallow them.
+    if name.starts_with("plugin.") {
+        return Some(gate(ActionKind::Execute, false, false));
+    }
+    None
 }
 
 /// The gate for a tool, including families this table does not know. An unknown family stays
@@ -455,6 +307,10 @@ pub struct ToolRegistry {
     /// Sticky for the process lifetime: a tool that was callable a moment ago must not vanish from
     /// the list and leave the model believing it hallucinated the capability.
     sticky: Arc<std::sync::Mutex<BTreeSet<String>>>,
+    /// Workspace files each session has already seen — read, or written by the session itself —
+    /// keyed by session so one session's reads never excuse another's blind edit. Process-local
+    /// like `sticky`: a restart starts the memory over, which only ever costs one extra `fs.read`.
+    seen: Arc<std::sync::Mutex<HashMap<vikram_contracts::SessionId, HashSet<PathBuf>>>>,
     facts: SessionFacts,
 }
 
@@ -475,6 +331,7 @@ impl ToolRegistry {
             tools: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             disabled: Arc::new(std::sync::Mutex::new(disabled)),
             sticky: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
+            seen: Arc::new(std::sync::Mutex::new(HashMap::new())),
             facts,
         }
     }
@@ -503,6 +360,11 @@ impl ToolRegistry {
         for (plugin, tool) in declared {
             let name = format!("plugin.{}", tool.name);
             if registry.contains(&name) {
+                eprintln!(
+                    "vikram: plugin `{plugin}` declares tool `{}`, but `{name}` is already \
+                     registered; the plugin callable was skipped",
+                    tool.name
+                );
                 continue;
             }
             registry.register(Box::new(crate::tools::plugins::PluginToolCall::new(
@@ -530,6 +392,7 @@ impl ToolRegistry {
         registry.register(Box::new(DeployRun));
         registry.register(Box::new(WriteFile));
         registry.register(Box::new(EditFile));
+        registry.register(Box::new(PatchFiles));
         registry.register(Box::new(DeleteFile));
         registry.register(Box::new(GlobFiles));
         registry.register(Box::new(MoveEntry));
@@ -565,6 +428,7 @@ impl ToolRegistry {
         registry.register(Box::new(MemoryConsolidate));
         registry.register(Box::new(Relation));
         registry.register(Box::new(SessionSearch));
+        registry.register(Box::new(SessionRead));
         registry.register(Box::new(WebSearch));
         registry.register(Box::new(Research));
         registry.register(Box::new(CrossCheck));
@@ -572,6 +436,8 @@ impl ToolRegistry {
         registry.register(Box::new(HiveList));
         registry.register(Box::new(HiveShow));
         registry.register(Box::new(HiveDelegate));
+        registry.register(Box::new(HiveAddMember));
+        registry.register(Box::new(HiveRemoveMember));
         registry.register(Box::new(HiveDelete));
         registry.register(Box::new(crate::orchestrator::SpawnWorker));
         registry.register(Box::new(crate::orchestrator::WorkerCollect));
@@ -585,8 +451,7 @@ impl ToolRegistry {
         registry.register(Box::new(BotList));
         registry.register(Box::new(BotShow));
         registry.register(Box::new(BotCreate));
-        registry.register(Box::new(AgentList));
-        registry.register(Box::new(AgentShow));
+        registry.register(Box::new(BotRun));
         registry.register(Box::new(SkillList));
         registry.register(Box::new(SkillLoad));
         registry.register(Box::new(SkillSearch));
@@ -608,6 +473,7 @@ impl ToolRegistry {
         registry.register(Box::new(BrowserLinks));
         registry.register(Box::new(BrowserScreenshot));
         registry.register(Box::new(BrowserOpen));
+        registry.register(Box::new(BrowserNavigate));
         registry.register(Box::new(BrowserEval));
         registry.register(Box::new(BrowserClick));
         registry.register(Box::new(BrowserType));
@@ -615,6 +481,15 @@ impl ToolRegistry {
         registry.register(Box::new(BrowserText));
         registry.register(Box::new(BrowserClose));
         registry.register(Box::new(BrowserSessions));
+        registry.register(Box::new(BrowserTabs));
+        registry.register(Box::new(BrowserTabOpen));
+        registry.register(Box::new(BrowserTabClose));
+        registry.register(Box::new(BrowserTabSwitch));
+        registry.register(Box::new(BrowserFind));
+        registry.register(Box::new(BrowserA11y));
+        registry.register(Box::new(BrowserSelect));
+        registry.register(Box::new(BrowserSubmit));
+        registry.register(Box::new(BrowserUpload));
         registry.register(Box::new(MediaPlay));
         registry.register(Box::new(MediaStop));
         registry.register(Box::new(MediaStatus));
@@ -631,6 +506,14 @@ impl ToolRegistry {
         registry.register(Box::new(KanbanClaim));
         registry.register(Box::new(KanbanUpdate));
         registry.register(Box::new(KanbanShow));
+        registry.register(Box::new(TicketCreate));
+        registry.register(Box::new(TicketList));
+        registry.register(Box::new(TicketShow));
+        registry.register(Box::new(TicketMessage));
+        registry.register(Box::new(TicketAddParticipant));
+        registry.register(Box::new(TicketRemoveParticipant));
+        registry.register(Box::new(TicketAssign));
+        registry.register(Box::new(TicketAssignments));
         registry.register(Box::new(PluginExecute));
         registry.register(Box::new(PluginList));
         registry.register(Box::new(PluginInstall));
@@ -656,7 +539,7 @@ impl ToolRegistry {
             .insert(tool.spec().name, Arc::from(tool));
     }
 
-    fn contains(&self, name: &str) -> bool {
+    pub(crate) fn contains(&self, name: &str) -> bool {
         self.tools.lock().expect("tools lock").contains_key(name)
     }
 
@@ -728,6 +611,27 @@ impl ToolRegistry {
         crate::tools::families::admit(specs, self.facts, &sticky)
     }
 
+    /// Record that `session` has seen `path` — read it, or written it — so a later `fs.edit` or
+    /// overwrite is not blind. Canonical paths only: every caller resolves through
+    /// `canonical_resource` first, so `./a.txt` and `a.txt` land on the same entry.
+    pub(crate) fn note_file_seen(&self, session: &vikram_contracts::SessionId, path: &Path) {
+        self.seen
+            .lock()
+            .expect("seen lock")
+            .entry(session.clone())
+            .or_default()
+            .insert(path.to_path_buf());
+    }
+
+    /// Whether `session` has seen `path` since this registry was built.
+    pub(crate) fn file_seen(&self, session: &vikram_contracts::SessionId, path: &Path) -> bool {
+        self.seen
+            .lock()
+            .expect("seen lock")
+            .get(session)
+            .is_some_and(|seen| seen.contains(path))
+    }
+
     pub fn names(&self) -> Vec<String> {
         self.tools
             .lock()
@@ -787,25 +691,75 @@ impl Default for ToolRegistry {
 /// The last resort for a result that nothing can hold: the head, the tail, and a marker where the
 /// middle was.
 ///
-/// A tool running inside a session must not call this first. The host persists what it is handed
-/// (`crate::spill`) and *then* digests it, so cutting here only guarantees that the persisted copy
-/// is missing the middle while the pointer names it as the place to find it — which is how a model
-/// came to be told it had a build log whose error had already been removed. Hand the result up
-/// whole and let the host spill; call this only where no spool exists, and read the marker as the
-/// truth it now states: the span it names is gone.
+/// A tool running inside a session must not call this first: it goes through `carried`, which
+/// stores the original before cutting. `truncated` is that funnel's fallback, for the runs where
+/// there is no spool to store to (a direct CLI call, or a failed write). Cutting first is only safe
+/// when nothing else could have held the body — which is how a model came to be told it had a build
+/// log whose error had already been removed. The marker it writes is now literal: the span it names
+/// is gone.
 pub(crate) fn truncated(text: String) -> String {
     if text.len() <= MAX_TOOL_OUTPUT {
         return text;
     }
-    let head_cut = floor_boundary(&text, TRUNCATION_HEAD);
-    let tail_start = ceil_boundary(&text, text.len() - TRUNCATION_TAIL);
+    let (head_cut, tail_start) = cut_span(&text);
     let dropped = tail_start - head_cut;
-    let mut out = String::with_capacity(head_cut + (text.len() - tail_start) + 96);
+    head_and_tail(
+        &text,
+        head_cut,
+        tail_start,
+        &format!(
+            "\n… [{dropped} {} — this result was reduced to its head and tail before it reached any spool; the span named here is gone, not recoverable]\n",
+            crate::spill::ELIDED_MARKER
+        ),
+    )
+}
+
+/// The funnel every oversized tool result goes through: store the original, then cut the preview.
+///
+/// The order is the whole point. `truncated` cuts first, so a result spooled afterwards is a cut
+/// result and the handle it advertises cannot return the middle. Here the original is written
+/// before anything is dropped, so the head and tail the transcript carries are a preview of a body
+/// that still exists on disk, and the block says so. When there is no spool — or the write fails —
+/// the honest cut is what remains: it names the span as gone rather than pointing at a file.
+pub(crate) fn carried(text: String, ctx: &ToolContext) -> String {
+    if text.len() <= MAX_TOOL_OUTPUT {
+        return text;
+    }
+    let Some(handle) = ctx.spill.store(&text) else {
+        return truncated(text);
+    };
+    let (head_cut, tail_start) = cut_span(&text);
+    let omitted = tail_start - head_cut;
+    let mut preview = head_and_tail(
+        &text,
+        head_cut,
+        tail_start,
+        &crate::spill::carried_seam(&handle, omitted),
+    );
+    // The block sits after the first line, not before it: a tool's first line is the one other code
+    // reads (the verify verdict, the message markers), and it stays first. It is also inside the
+    // head, which is the half a later digest keeps, so the handle is not the first thing dropped.
+    let block = crate::spill::carried_pointer(&handle, text.len(), omitted);
+    match preview.find('\n') {
+        Some(at) => preview.insert_str(at + 1, &block),
+        None => preview.insert_str(0, &block),
+    }
+    preview
+}
+
+/// The byte span of the head and the tail, cut on character boundaries so the preview never splits
+/// a character in half.
+fn cut_span(text: &str) -> (usize, usize) {
+    (
+        floor_boundary(text, TRUNCATION_HEAD),
+        ceil_boundary(text, text.len() - TRUNCATION_TAIL),
+    )
+}
+
+fn head_and_tail(text: &str, head_cut: usize, tail_start: usize, seam: &str) -> String {
+    let mut out = String::with_capacity(head_cut + (text.len() - tail_start) + seam.len());
     out.push_str(&text[..head_cut]);
-    out.push_str(&format!(
-        "\n… [{dropped} {} — this result was reduced to its head and tail before it reached any spool; the span named here is gone, not recoverable]\n",
-        crate::spill::ELIDED_MARKER
-    ));
+    out.push_str(seam);
     out.push_str(&text[tail_start..]);
     out
 }
@@ -1006,6 +960,7 @@ mod gate_tests {
         for hidden in [
             "fs.write",
             "fs.edit",
+            "fs.patch",
             "fs.delete",
             "shell.run",
             "terminal",
@@ -1032,11 +987,12 @@ mod gate_tests {
         for kept in [
             "fs.write",
             "fs.edit",
+            "fs.patch",
             "shell.run",
             "test.run",
             "update_plan",
         ] {
-            assert!(has(&names, kept), "edit-ok must advertise `{kept}`");
+            assert!(has(&names, kept), "accept edit must advertise `{kept}`");
         }
     }
 
@@ -1115,13 +1071,13 @@ mod gate_tests {
         assert_eq!(
             counts,
             vec![
-                ("ask", 133),
-                ("edit-ok", 133),
-                ("allow-list", 133),
-                ("smart", 133),
-                ("unattended", 122),
-                ("yolo", 133),
-                ("plan", 62),
+                ("ask", 150),
+                ("accept edit", 150),
+                ("allow list", 150),
+                ("auto", 150),
+                ("unattended", 139),
+                ("bypass", 150),
+                ("plan", 66),
             ]
         );
     }
@@ -1136,7 +1092,7 @@ mod gate_tests {
         assert!(unknown.is_empty(), "unclassified tools: {unknown:?}");
         assert_eq!(
             names.len(),
-            133,
+            150,
             "the builtin tool surface changed; classify the new tool in `gate_for` and update this \
              number only when the change is deliberate"
         );
@@ -1187,6 +1143,7 @@ mod surface_tests {
             "fs.read",
             "fs.write",
             "fs.edit",
+            "fs.patch",
             "fs.list",
             "search.text",
             "shell.run",
@@ -1252,6 +1209,7 @@ mod surface_tests {
             plugins: true,
             gateway: true,
             media: true,
+            browser: true,
         });
         let specs = registry.specs_for_mode(PermissionMode::Ask);
         let tokens = schema_tokens(&specs);
@@ -1464,5 +1422,113 @@ mod argument_tests {
         assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
         assert!(err.to_string().contains("`steps`"), "{err}");
         assert!(err.to_string().contains("string"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod carried_tests {
+    use super::*;
+
+    /// A body of just over a megabyte with a marker buried in the middle: the span every pre-spool
+    /// cut destroyed, and the only proof that the handle returns what the preview omitted.
+    const BURIED: &str = "MIDDLE-SENTINEL-7f2a: the failure the log exists to show";
+
+    fn oversized() -> String {
+        format!(
+            "verify: FAIL step=build kind=compile_error\n{}{BURIED}\n{}\nTAIL",
+            "a".repeat(500_000),
+            "b".repeat(500_000)
+        )
+    }
+
+    fn ctx_with(home: &std::path::Path) -> ToolContext {
+        ToolContext {
+            spill: crate::spill::Spill::for_session(home, &vikram_contracts::SessionId::generate()),
+            ..ToolContext::default()
+        }
+    }
+
+    fn handle_in(preview: &str) -> String {
+        let start = preview.find("id=\"").expect("the preview names a handle") + 4;
+        preview[start..]
+            .split('"')
+            .next()
+            .expect("the handle is closed")
+            .to_owned()
+    }
+
+    #[test]
+    fn a_carried_body_is_stored_whole_and_its_middle_reads_back() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = ctx_with(home.path());
+        let original = oversized();
+
+        let preview = carried(original.clone(), &ctx);
+
+        assert!(
+            !preview.contains(BURIED),
+            "the middle is not carried inline: {}",
+            preview.len()
+        );
+        assert_eq!(
+            preview.lines().next(),
+            Some("verify: FAIL step=build kind=compile_error"),
+            "the first line, which other code reads, stays first: {preview}"
+        );
+        assert!(
+            preview.contains("on disk, not lost"),
+            "the preview says the middle survived on disk: {preview}"
+        );
+        let handle = handle_in(&preview);
+        assert!(
+            preview.contains(&format!("output.read(id=\"{handle}\"")),
+            "the preview names the exact paging call: {preview}"
+        );
+        assert!(
+            preview.len() <= MAX_TOOL_OUTPUT + 400,
+            "a preview must not become a second copy: {} bytes",
+            preview.len()
+        );
+
+        let at = original.find(BURIED).unwrap();
+        let read = ctx.spill.read(&handle, at.saturating_sub(20), 200).unwrap();
+        assert!(
+            read.contains(BURIED),
+            "the bytes the preview dropped are recoverable from the spool: {read}"
+        );
+        assert!(
+            !read.contains("already cut"),
+            "the stored copy is the original, so it is not flagged as cut: {read}"
+        );
+    }
+
+    #[test]
+    fn a_carried_body_without_a_spool_is_named_gone_not_pointed_at() {
+        let ctx = ToolContext::default();
+        assert!(!ctx.spill.enabled());
+
+        let preview = carried(oversized(), &ctx);
+
+        assert!(
+            preview.contains(crate::spill::ELIDED_MARKER),
+            "the cut still names what was dropped: {preview}"
+        );
+        assert!(
+            preview.contains("gone, not recoverable"),
+            "with nothing stored the marker must not promise a handle: {preview}"
+        );
+        assert!(
+            !preview.contains("output.read(id="),
+            "a preview that points at a spool it never wrote is a lie: {preview}"
+        );
+    }
+
+    #[test]
+    fn a_body_inside_the_budget_is_returned_untouched() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = ctx_with(home.path());
+        let small = "a normal result".to_string();
+        assert_eq!(carried(small.clone(), &ctx), small);
+        assert_eq!(carried(small.clone(), &ToolContext::default()), small);
     }
 }

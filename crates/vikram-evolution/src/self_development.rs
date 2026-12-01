@@ -133,6 +133,14 @@ impl SelfDevelopmentEngine {
         &self.store
     }
 
+    /// All recorded projects, rehydrated from the store on first call. The
+    /// read-only counterpart to the mutating entry points: without it a
+    /// fresh engine reports an empty list even when projects persist.
+    pub fn list_projects(&mut self) -> Result<&[DevelopmentProject]> {
+        self.hydrate()?;
+        Ok(&self.projects)
+    }
+
     /// Load persisted projects into memory once. Mutating entry points call
     /// this first so post-restart callers see the durable history; a
     /// corrupt payload is an error, not a silently-empty list.

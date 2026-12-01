@@ -123,9 +123,6 @@ pub struct Policy {
     pub interval_ms: Millis,
     /// How long the same issue stays quiet after it has been reported.
     pub cooldown_ms: Millis,
-    /// Hours of the local day during which nothing is delivered, as `(start, end)` in 24h form.
-    /// A window that starts later than it ends wraps past midnight.
-    pub quiet: Option<(u32, u32)>,
     /// A run that has held its slot for longer than this is treated as stuck.
     pub stuck_after_ms: Millis,
     /// A job whose next slot is this far in the past is late, not merely due.
@@ -137,50 +134,8 @@ impl Default for Policy {
         Self {
             interval_ms: 60_000,
             cooldown_ms: 30 * 60_000,
-            quiet: None,
             stuck_after_ms: 60 * 60_000,
             late_after_ms: 15 * 60_000,
-        }
-    }
-}
-
-impl Policy {
-    pub fn every(interval_ms: Millis) -> Self {
-        Self {
-            interval_ms: interval_ms.max(1_000),
-            ..Self::default()
-        }
-    }
-
-    pub fn with_cooldown(mut self, cooldown_ms: Millis) -> Self {
-        self.cooldown_ms = cooldown_ms;
-        self
-    }
-
-    pub fn with_quiet_hours(mut self, quiet: Option<(u32, u32)>) -> Self {
-        self.quiet = quiet;
-        self
-    }
-
-    pub fn with_stuck_after(mut self, stuck_after_ms: Millis) -> Self {
-        self.stuck_after_ms = stuck_after_ms;
-        self
-    }
-
-    /// Whether the local clock is inside the quiet window. Quiet hours stop delivery, never the
-    /// checks: a stuck job at 03:00 is still recorded as stuck.
-    pub fn is_quiet(&self, now: Millis) -> bool {
-        let Some((start, end)) = self.quiet else {
-            return false;
-        };
-        if start == end {
-            return false;
-        }
-        let hour = time::civil_in(Zone::Local, now).hour;
-        if start < end {
-            hour >= start && hour < end
-        } else {
-            hour >= start || hour < end
         }
     }
 }
@@ -243,10 +198,6 @@ impl<'a> Heartbeat<'a> {
         &self.policy
     }
 
-    pub fn set_policy(&mut self, policy: Policy) {
-        self.policy = policy;
-    }
-
     /// Whether the operator has paused the heartbeat. Paused means no beats run; it does not mean
     /// the ticks are quietly skipped and then reported as healthy.
     pub fn paused(&self) -> bool {
@@ -279,9 +230,23 @@ impl<'a> Heartbeat<'a> {
             .unwrap_or(self.policy.interval_ms)
     }
 
-    pub fn set_interval_ms(&self, interval_ms: Millis) -> Result<(), StoreError> {
-        self.store
-            .set_state_ms("heartbeat.interval_ms", interval_ms.max(1_000))
+    /// The shortest interval an operator may set: below this a beat is a busy loop, not a
+    /// heartbeat.
+    pub const MIN_INTERVAL_MS: Millis = 1_000;
+    /// The longest: a day between beats is a disabled heartbeat wearing a schedule.
+    pub const MAX_INTERVAL_MS: Millis = 24 * 60 * 60_000;
+
+    /// Persist the operator's interval. `interval_ms` reads this key back, so the running
+    /// daemon picks the change up on its next tick.
+    pub fn set_interval_ms(&self, ms: Millis) -> Result<(), StoreError> {
+        if !(Self::MIN_INTERVAL_MS..=Self::MAX_INTERVAL_MS).contains(&ms) {
+            return Err(StoreError::Invalid(format!(
+                "heartbeat interval must be between {} and {} ms",
+                Self::MIN_INTERVAL_MS,
+                Self::MAX_INTERVAL_MS
+            )));
+        }
+        self.store.set_state_ms("heartbeat.interval_ms", ms)
     }
 
     /// When the next beat is due, or `None` when the heartbeat is off.
@@ -543,6 +508,25 @@ mod tests {
     }
 
     #[test]
+    fn an_operator_interval_is_bounded_and_persisted() {
+        let (store, _) = fixture();
+        let beats = Heartbeat::new(&store, Policy::default());
+        assert_eq!(beats.interval_ms(), 60_000, "the policy default");
+
+        beats.set_interval_ms(5_000).unwrap();
+        assert_eq!(beats.interval_ms(), 5_000);
+
+        for bad in [0, 999, Heartbeat::MAX_INTERVAL_MS + 1] {
+            assert!(beats.set_interval_ms(bad).is_err(), "{bad} must be refused");
+        }
+        assert_eq!(
+            beats.interval_ms(),
+            5_000,
+            "a refused write changes nothing"
+        );
+    }
+
+    #[test]
     fn a_late_job_is_named_once_and_then_held_quiet() {
         let (store, manager) = fixture();
         let now = minute(0);
@@ -573,7 +557,13 @@ mod tests {
             .unwrap();
         job.next_run_ms = Some(now - 40 * 60_000);
         store.update_job(&job).unwrap();
-        let beat = Heartbeat::new(&store, Policy::default().with_cooldown(5 * 60_000));
+        let beat = Heartbeat::new(
+            &store,
+            Policy {
+                cooldown_ms: 5 * 60_000,
+                ..Policy::default()
+            },
+        );
         assert_eq!(beat.beat(BeatKind::Runtime, now).unwrap().notify.len(), 1);
         assert!(
             beat.beat(BeatKind::Runtime, now + 6 * 60_000)
@@ -582,24 +572,6 @@ mod tests {
                 .len()
                 == 1
         );
-    }
-
-    #[test]
-    fn quiet_hours_stop_delivery_but_never_the_check() {
-        let policy = Policy::default().with_quiet_hours(Some((22, 7)));
-        let evening = time::instant_of(Zone::Local, time::Civil::new(2026, 11, 4, 23, 0, 0));
-        let noon = time::instant_of(Zone::Local, time::Civil::new(2026, 11, 4, 12, 0, 0));
-        assert!(policy.is_quiet(evening));
-        assert!(!policy.is_quiet(noon));
-    }
-
-    #[test]
-    fn a_window_that_wraps_past_midnight_still_ends() {
-        let policy = Policy::default().with_quiet_hours(Some((23, 1)));
-        let midnight = time::instant_of(Zone::Local, time::Civil::new(2026, 11, 4, 0, 30, 0));
-        let morning = time::instant_of(Zone::Local, time::Civil::new(2026, 11, 4, 2, 0, 0));
-        assert!(policy.is_quiet(midnight));
-        assert!(!policy.is_quiet(morning));
     }
 
     #[test]
@@ -612,7 +584,13 @@ mod tests {
             .create(NewJob::new("long job", "every 10m"), now)
             .unwrap();
         store.begin_run(&job, now, None).unwrap();
-        let beat = Heartbeat::new(&store, Policy::default().with_stuck_after(60_000));
+        let beat = Heartbeat::new(
+            &store,
+            Policy {
+                stuck_after_ms: 60_000,
+                ..Policy::default()
+            },
+        );
         let worker = beat.workers(now + 90 * 60_000).unwrap();
         assert_eq!(worker.state, Health::Degraded);
         assert!(worker.issues[0].message.contains("occupied a worker"));
@@ -628,12 +606,16 @@ mod tests {
         for attempt in 0..3 {
             let run = store.begin_run(&job, now - attempt * 60_000, None).unwrap();
             store
-                .finish_run(
+                .settle_run(
                     &run.id,
                     RunStatus::Failed,
                     "",
                     "it broke",
                     crate::store::Delivery::Failed,
+                    &job.id,
+                    None,
+                    None,
+                    now,
                 )
                 .unwrap();
         }
@@ -659,24 +641,6 @@ mod tests {
         assert_eq!(beat.next_due(minute(5)), None);
         beat.set_paused(false).unwrap();
         assert_eq!(beat.next_due(minute(5)), Some(minute(5)));
-    }
-
-    #[test]
-    fn the_interval_is_the_one_the_operator_set() {
-        let (store, _) = fixture();
-        let beat = Heartbeat::new(&store, Policy::default());
-        beat.set_interval_ms(5 * 60_000).unwrap();
-        beat.stamp(BeatKind::Runtime, minute(0)).unwrap();
-        assert_eq!(beat.next_due(minute(0)), Some(minute(5)));
-        assert_eq!(beat.interval_ms(), 5 * 60_000);
-    }
-
-    #[test]
-    fn an_interval_can_never_be_zero() {
-        let (store, _) = fixture();
-        let beat = Heartbeat::new(&store, Policy::default());
-        beat.set_interval_ms(0).unwrap();
-        assert_eq!(beat.interval_ms(), 1_000);
     }
 
     #[test]

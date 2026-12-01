@@ -512,27 +512,10 @@ fn apply_terminal_event(app: &mut App, event: Event) {
                         }
                     }
                 }
-                // A press inside a pane hands it the keyboard — checked last so chips, rows,
-                // tabs and fold headers keep winning. The bots pane's documented keys and the
-                // transcript's pane keys were unreachable because nothing ever set those focuses.
-                // Neither returns: a drag starting here still selects text as before.
-                if app.overlay.is_none() {
-                    if let Some((bx, by, bw, bh)) = app.bots_rect
-                        && mouse.row >= by
-                        && mouse.row < by + bh
-                        && x >= bx
-                        && x < bx + bw
-                    {
-                        app.focus = vikram_tui::app::Focus::Bots;
-                    } else if let Some((cx, cy, cw, ch)) = app.conversation_rect
-                        && mouse.row >= cy
-                        && mouse.row < cy + ch
-                        && x >= cx
-                        && x < cx + cw
-                    {
-                        app.focus = vikram_tui::app::Focus::Conversation;
-                    }
-                }
+                // A press never moves keyboard focus: the panes take the keys only through their
+                // chords (Ctrl+E transcript, Alt+B bots), so a click anywhere still leaves typing
+                // in the draft. Pane keys that would eat printable characters (the bots pane's
+                // chip letters) must not be reachable by accident.
                 // Nothing else claimed the press, so it starts a drag — but only inside the
                 // transcript. A drag begun on the input box, the tab strip or the status bar
                 // would copy chrome the operator never meant to take. A press that never moves
@@ -673,7 +656,7 @@ fn vdebug(message: &str) {
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open("/tmp/vikram-voice-debug.log")
+        .open(std::env::temp_dir().join("vikram-voice-debug.log"))
     {
         let _ = writeln!(file, "{message}");
     }
@@ -747,7 +730,7 @@ fn voice_worker(jobs: Receiver<VoiceJob>, events: Sender<VoiceEvent>) {
                     }
                     vdebug(&format!("worker: speaking {} bytes", text.len()));
                     stop.reset();
-                    let spoken = session.speak(&text);
+                    let spoken = session.speak_streaming(&text);
                     vdebug(&format!("worker: spoke {spoken:?}"));
                     hushed = matches!(spoken, Err(vikram_voice::VoiceError::Cancelled));
                 }
@@ -988,10 +971,25 @@ fn start_dictation(app: &mut App, tx: &Sender<Dictation>, busy: &Arc<AtomicBool>
     let tx = tx.clone();
     let busy = Arc::clone(busy);
     std::thread::spawn(move || {
+        // Dictation must run on the operator's saved settings: a fresh `Default::default()` here
+        // dropped `asr_language`, `asr_keywords`, devices and the engine gate, which is why
+        // `/voice`-style dictation mistranscribed while `vikram voice transcribe` (which loads the
+        // file) was correct.
+        let config = match VoiceConfig::load() {
+            Ok(config) => config,
+            Err(err) => {
+                vdebug(&format!("dictation: {err}; ran on defaults"));
+                VoiceConfig::default()
+            }
+        };
         let config = VoiceConfig {
             enabled: true,
-            ..Default::default()
+            ..config
         };
+        vdebug(&format!(
+            "dictation: engine={:?} language={:?} keywords={:?} rate={}",
+            config.asr_engine, config.asr_language, config.asr_keywords, config.rate
+        ));
         let outcome = match VoiceSession::start(config) {
             Err(err) => Dictation::Failed(err.to_string()),
             Ok(mut session) => match session.listen_once() {
@@ -1271,7 +1269,6 @@ fn execute(handle: &RuntimeHandle, app: &mut App, command: UiCommand) {
             command,
             args,
         } => open_command(handle, app, &session, &command, &args),
-        UiCommand::RefreshModels => handle.refresh_models(),
         UiCommand::SetEndpoint { base_url } => {
             // A custom endpoint keeps the key variable and dialect already configured: the operator
             // typed where the server lives, not which variable holds its token.
@@ -1371,15 +1368,6 @@ fn execute(handle: &RuntimeHandle, app: &mut App, command: UiCommand) {
             }
         }
         UiCommand::DismissQuestion { request_id } => handle.dismiss_question(&request_id),
-        UiCommand::SpawnAgent {
-            profile,
-            task,
-            session,
-        } => {
-            if let Err(err) = handle.spawn_agent(profile, task, session) {
-                report(app, err);
-            }
-        }
         UiCommand::BotControl { bot, action } => {
             let control = match action {
                 BotAction::Pause => BotControl::Pause,
@@ -1393,9 +1381,6 @@ fn execute(handle: &RuntimeHandle, app: &mut App, command: UiCommand) {
         // Never reaches here: the event loop intercepts it, because showing or stopping the
         // companion is a process the host owns.
         UiCommand::ToggleCompanion => {}
-        UiCommand::RefreshMetrics => {
-            app.sync_snapshot(handle.snapshot());
-        }
         // Never reaches here: the event loop intercepts it, because the microphone is a host
         // resource and capture blocks for the length of an utterance.
         UiCommand::VoiceDictate => {}
@@ -1518,8 +1503,9 @@ fn open_command(
         return;
     };
 
-    // An inline argument is an instruction that needs no panel: `/mode plan` sets the posture,
-    // `/model gpt-5.2` switches. The panel exists for when the operator has not decided yet.
+    // An inline argument is an instruction that needs no panel: `/permissions plan` sets the
+    // permission method, `/model gpt-5.2` switches. The panel exists for when the operator has not
+    // decided yet.
     if !args.trim().is_empty() {
         // `/rename <name>` is the rename panel with the answer already typed; before this the
         // argument was dropped and the panel opened on the old title instead.
@@ -1570,7 +1556,7 @@ fn open_command(
                     }
                     None => app.push_notice(
                         NoticeLevel::Warn,
-                        format!("`{}` is not an approval posture", args.trim()),
+                        format!("`{}` is not a permission method", args.trim()),
                     ),
                 }
                 return;
@@ -1642,6 +1628,14 @@ fn open_command(
         return;
     }
 
+    if command.name == "feedback" {
+        match handle.record_feedback(session, args) {
+            Ok(text) => app.push_notice(NoticeLevel::Info, text),
+            Err(err) => app.push_notice(NoticeLevel::Warn, err.to_string()),
+        }
+        return;
+    }
+
     match command.outcome {
         Outcome::Picker(kind) => {
             open_panel(handle, app, kind);
@@ -1662,14 +1656,6 @@ fn open_command(
                     );
                 }
             }
-        }
-        Outcome::Info => {
-            // No command in the table uses this outcome: a read-only answer is a picker too, so the
-            // text reaches the screen. Kept so the match stays exhaustive.
-            app.push_notice(
-                NoticeLevel::Warn,
-                format!("`/{}` has no panel", command.name),
-            );
         }
         Outcome::Action => {
             // These commands do one thing; an argument has nowhere to go, so say it was
@@ -1731,9 +1717,9 @@ fn open_panel(handle: &RuntimeHandle, app: &mut App, kind: PickerKind) {
                     }
                 })
                 .collect();
-            let picker = Picker::new(kind, "Approval posture", items);
+            let picker = Picker::new(kind, "Permission method", items);
             app.open_picker(if has_no_rows(&picker) {
-                picker.with_note("this build permits no posture")
+                picker.with_note("this build permits no permission method")
             } else {
                 picker
             });
@@ -2062,7 +2048,11 @@ fn open_panel(handle: &RuntimeHandle, app: &mut App, kind: PickerKind) {
         PickerKind::Permissions => {
             let rules = handle.allow_list();
             let mut items = vec![
-                PickerItem::new("mode", handle.mode().as_str().to_owned(), "mode".to_owned()),
+                PickerItem::new(
+                    "permission method",
+                    handle.mode().as_str().to_owned(),
+                    "permission".to_owned(),
+                ),
                 PickerItem::new(
                     "policy",
                     "deny-first, with a floor no setting can widen".to_owned(),
@@ -2089,7 +2079,7 @@ fn open_panel(handle: &RuntimeHandle, app: &mut App, kind: PickerKind) {
                 ));
             }
             items.push(PickerItem::new(
-                "! enter changes the posture · ctrl+a saves a rule".to_owned(),
+                "! enter changes the permission method · ctrl+a saves a rule".to_owned(),
                 String::new(),
                 "hint".to_owned(),
             ));
@@ -2230,7 +2220,11 @@ fn open_panel(handle: &RuntimeHandle, app: &mut App, kind: PickerKind) {
                     snapshot.status.label().to_owned(),
                     "runtime".to_owned(),
                 ),
-                PickerItem::new("mode", handle.mode().as_str().to_owned(), "mode".to_owned()),
+                PickerItem::new(
+                    "permission method",
+                    handle.mode().as_str().to_owned(),
+                    "permission".to_owned(),
+                ),
                 PickerItem::new(
                     "model",
                     metrics
@@ -2522,85 +2516,6 @@ fn open_panel(handle: &RuntimeHandle, app: &mut App, kind: PickerKind) {
             ];
             app.open_picker(Picker::new(kind, "Key bindings", items));
         }
-        PickerKind::Diff => {
-            let items = vec![PickerItem::new(
-                "git diff",
-                "show workspace changes",
-                "git_diff".to_owned(),
-            )];
-            app.open_picker(Picker::new(kind, "Run git diff", items));
-        }
-        PickerKind::Test => {
-            let items = vec![PickerItem::new(
-                "cargo test",
-                "run the test suite",
-                "cargo_test".to_owned(),
-            )];
-            app.open_picker(Picker::new(kind, "Run tests", items));
-        }
-        PickerKind::Build => {
-            let items = vec![PickerItem::new(
-                "cargo build",
-                "build the workspace",
-                "cargo_build".to_owned(),
-            )];
-            app.open_picker(Picker::new(kind, "Build workspace", items));
-        }
-        PickerKind::Clear => {
-            let items = vec![PickerItem::new(
-                "Clear this conversation",
-                "the transcript in this view goes away",
-                "clear".to_owned(),
-            )];
-            app.open_picker(Picker::new(kind, "Clear conversation", items));
-        }
-        PickerKind::NewSession => {
-            let items = vec![PickerItem::new(
-                "Start a new session",
-                "creates a fresh conversation",
-                "new".to_owned(),
-            )];
-            app.open_picker(Picker::new(kind, "New session", items));
-        }
-        PickerKind::Exit => {
-            let items = vec![PickerItem::new(
-                "Quit VIKRAM",
-                "exit the application",
-                "exit".to_owned(),
-            )];
-            app.open_picker(Picker::new(kind, "Quit", items));
-        }
-        PickerKind::RenameSession => {
-            let title = app
-                .display_session()
-                .map(|view| view.title.clone())
-                .unwrap_or_else(|| "no session".to_owned());
-            let items = vec![PickerItem::new(
-                format!("Rename: {}", title),
-                "type a new name for this conversation",
-                "rename".to_owned(),
-            )];
-            app.open_picker(Picker::new(kind, "Rename session", items));
-        }
-        PickerKind::CloseSession => {
-            let title = app
-                .display_session()
-                .map(|view| view.title.clone())
-                .unwrap_or_else(|| "no session".to_owned());
-            if app.sessions.len() <= 1 {
-                app.push_notice(
-                    NoticeLevel::Warn,
-                    "this is the only conversation; close it and there is nowhere to type",
-                );
-                return;
-            }
-            let items = vec![PickerItem::new(
-                format!("Close: {}", title),
-                "the transcript stays in the store; only this view is closed",
-                "close".to_owned(),
-            )];
-            app.open_picker(Picker::new(kind, "Close session", items));
-        }
     }
 }
 
@@ -2814,7 +2729,10 @@ fn apply_act(
                     report(app, err);
                 }
             }
-            None => app.push_notice(NoticeLevel::Warn, format!("`{value}` is not a posture")),
+            None => app.push_notice(
+                NoticeLevel::Warn,
+                format!("`{value}` is not a permission method"),
+            ),
         },
         (PickerKind::Allow, Verb::Remove) => {
             let index: usize = match value.trim().parse() {
@@ -2971,14 +2889,15 @@ fn apply_act(
         (PickerKind::Permissions, Verb::Choose) => match value.as_str() {
             // Only the mode row is a choice; the policy/count/hint rows are labels, and Enter
             // on them must not switch panels.
-            "mode" => open_panel(handle, app, PickerKind::Mode),
+            "permission" => open_panel(handle, app, PickerKind::Mode),
             "policy" => app.open_info(
                 "Permissions policy",
                 vec![
                     "deny-first: every tool call is checked against the policy before it runs"
                         .to_owned(),
-                    "the mandatory floor cannot be widened by any setting or mode".to_owned(),
-                    format!("posture: {}", handle.mode().as_str()),
+                    "the mandatory floor cannot be widened by any setting or permission method"
+                        .to_owned(),
+                    format!("permission method: {}", handle.mode().as_str()),
                 ],
             ),
             _ => {}
@@ -3301,16 +3220,6 @@ fn apply_act(
             );
         }
         (PickerKind::Keys, _) => run_action(app, session, "keys"),
-        // These kinds no longer have a panel of their own: the command that used to open one acts
-        // directly now. Routed through `run_action` so there is still exactly one implementation.
-        (PickerKind::Diff, _) => run_action(app, session, "diff"),
-        (PickerKind::Test, _) => run_action(app, session, "test"),
-        (PickerKind::Build, _) => run_action(app, session, "build"),
-        (PickerKind::Clear, _) => run_action(app, session, "clear"),
-        (PickerKind::NewSession, _) => run_action(app, session, "new"),
-        (PickerKind::Exit, _) => run_action(app, session, "exit"),
-        (PickerKind::RenameSession, _) => run_action(app, session, "rename"),
-        (PickerKind::CloseSession, _) => run_action(app, session, "close"),
         (PickerKind::Approvals, _) => app.overlay = Some(Overlay::Approvals { scroll: 0 }),
         (PickerKind::Task, _) => {
             app.open_confirm(
@@ -3537,7 +3446,6 @@ fn run_action(app: &mut App, session: &SessionId, name: &str) {
         "copy" => {
             app.copy_last_assistant_message();
         }
-        "approvals" => app.overlay = Some(Overlay::Approvals { scroll: 0 }),
         "exit" => {
             app.commands.push(UiCommand::Quit);
             app.should_quit = true;
@@ -3681,6 +3589,7 @@ mod tests {
                     ],
                 }],
                 turn: TurnState::Idle,
+                outcome: None,
                 tokens: Default::default(),
                 created_ms: 0,
                 updated_ms: 0,
@@ -3820,6 +3729,7 @@ mod tests {
             model: None,
             messages: stored,
             turn: TurnState::Idle,
+            outcome: None,
             tokens: Default::default(),
             created_ms: 0,
             updated_ms: 0,
@@ -3957,6 +3867,52 @@ mod tests {
         assert!(
             !session.thought_expanded((0, 0)),
             "a tab click is not a fold"
+        );
+    }
+
+    #[test]
+    fn a_click_inside_a_pane_never_takes_the_keyboard() {
+        use vikram_contracts::BotId;
+        use vikram_runtime::types::{BotProfile, BotSnapshot, BotState};
+
+        let mut app = app_with_one_thought();
+        app.bots.push(BotSnapshot {
+            profile: BotProfile {
+                id: BotId::generate(),
+                name: "bot-one".into(),
+                role: "tag-one".into(),
+                description: String::new(),
+                icon: None,
+                created_ms: 0,
+                soul: String::new(),
+            },
+            state: BotState::Idle,
+            current_task: None,
+            progress: None,
+            session: None,
+            unread: 0,
+        });
+        app.show_bots = true;
+        // The bots pane only lays out at 88+ columns, so this frame is wider than the others.
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).expect("test terminal");
+        terminal
+            .draw(|frame| ui::draw(frame, &mut app))
+            .expect("the frame draws");
+
+        let (cx, cy, cw, ch) = app.conversation_rect.expect("the transcript was drawn");
+        click(&mut app, cx + cw / 2, cy + ch / 2);
+        assert_eq!(
+            app.focus,
+            vikram_tui::app::Focus::Input,
+            "a click in the transcript must leave typing in the draft"
+        );
+
+        let (bx, by, bw, bh) = app.bots_rect.expect("the bots pane was drawn");
+        click(&mut app, bx + bw / 2, by + bh / 2);
+        assert_eq!(
+            app.focus,
+            vikram_tui::app::Focus::Input,
+            "a click in the bots pane must leave typing in the draft"
         );
     }
 

@@ -7,9 +7,13 @@ pub trait PluginArgs {
 impl PluginArgs for &str {
     fn to_args(&self) -> Vec<String> {
         if self.trim().is_empty() {
-            Vec::new()
-        } else {
-            self.split_whitespace().map(str::to_owned).collect()
+            return Vec::new();
+        }
+        // Shell-style tokenizing: quotes group words containing spaces instead of
+        // `split_whitespace` cutting `"two words"` into two broken argv entries.
+        match shlex::split(self) {
+            Some(args) => args,
+            None => self.split_whitespace().map(str::to_owned).collect(),
         }
     }
 }

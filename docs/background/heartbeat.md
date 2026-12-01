@@ -18,6 +18,7 @@ it does not restart the schedule.
 vikram heartbeat status
 vikram heartbeat run
 vikram heartbeat pause / resume / disable / enable
+vikram heartbeat interval <ms>   # 1000–86400000; persisted in daemon_state
 ```
 
 Each beat reports `healthy`, `warning`, `degraded` or `failed`. The worst finding
@@ -37,7 +38,7 @@ and the notice is simply not sent.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| interval | 60s | how often a beat is due |
+| interval | 60s | how often a beat is due (`vikram heartbeat interval` overrides it) |
 | cooldown | 30m | how long the same issue stays quiet |
 | stuck_after | 1h | a run this old is stuck |
 | late_after | 15m | a job this late is late |

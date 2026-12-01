@@ -409,40 +409,6 @@ impl JobManager {
     pub fn history(&self, job_id: &str, limit: usize) -> Result<Vec<Run>, ManagerError> {
         Ok(self.store.runs_for(job_id, limit)?)
     }
-
-    /// An overdue slot is still run once when it is barely late, and skipped when the machine was
-    /// asleep for a long time. Returning the skipped jobs lets the daemon explain the gap instead of
-    /// running a week of morning reports at once.
-    pub fn coalesce_overdue(&self, now: Millis) -> Result<Vec<Job>, ManagerError> {
-        let mut skipped = Vec::new();
-        for mut job in self.store.list_jobs()? {
-            let Some(due) = job.next_run_ms else { continue };
-            if !job.enabled || due > now {
-                continue;
-            }
-            let grace = self.grace_ms(&job, due);
-            if now - due <= grace {
-                continue;
-            }
-            let next = self.next_slot(&job, now);
-            self.store.skip_slot(&job.id, next, now)?;
-            job.next_run_ms = next;
-            job.last_status = RunStatus::Skipped.as_str().to_string();
-            skipped.push(job);
-        }
-        Ok(skipped)
-    }
-
-    /// Half the period, clamped between two minutes and two hours: long enough that a restart does
-    /// not throw away work that was nearly due, short enough that a laptop closed overnight does not
-    /// replay the night.
-    fn grace_ms(&self, job: &Job, due: Millis) -> Millis {
-        let period = self
-            .next_slot(job, due)
-            .map(|next| next - due)
-            .unwrap_or(3_600_000);
-        (period / 2).clamp(120_000, 7_200_000)
-    }
 }
 
 /// Delivery is only ever claimed as delivered by the code that delivered it; a job that has nowhere
@@ -595,29 +561,6 @@ mod tests {
             .unwrap();
         assert!(settled.disabled);
         assert!(!jobs.find("remind").unwrap().enabled);
-    }
-
-    #[test]
-    fn an_overdue_job_is_coalesced_instead_of_replayed() {
-        let jobs = manager();
-        let job = jobs
-            .create(NewJob::new("poll", "every 10m").payload("ping"), at(8, 0))
-            .unwrap();
-        // Three hours of sleep: nine slots were missed.
-        let skipped = jobs.coalesce_overdue(at(11, 0)).unwrap();
-        assert_eq!(skipped.len(), 1);
-        assert_eq!(skipped[0].id, job.id);
-        let after = jobs.find("poll").unwrap();
-        assert_eq!(after.next_run_ms, Some(at(11, 10)));
-    }
-
-    #[test]
-    fn a_job_that_is_barely_late_still_runs() {
-        let jobs = manager();
-        jobs.create(NewJob::new("poll", "every 10m").payload("ping"), at(8, 0))
-            .unwrap();
-        let skipped = jobs.coalesce_overdue(at(8, 2)).unwrap();
-        assert!(skipped.is_empty(), "a two-minute lag is not a missed run");
     }
 
     #[test]

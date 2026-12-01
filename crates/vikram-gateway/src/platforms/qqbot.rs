@@ -3027,4 +3027,72 @@ mod tests {
             1
         );
     }
+
+    // -- arbitrary-input tests: hex/mention helpers must never panic ---------------------------
+
+    /// Deterministic xorshift for the arbitrary-input tests.
+    struct FuzzRng(u64);
+
+    impl FuzzRng {
+        fn next(&mut self) -> u64 {
+            let mut state = self.0;
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            self.0 = state;
+            state
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            if bound == 0 {
+                0
+            } else {
+                (self.next() % bound as u64) as usize
+            }
+        }
+    }
+
+    /// `decode_hex_bytes`, `hex_byte` and `strip_leading_mention` on arbitrary input.
+    #[test]
+    fn hex_and_mention_helpers_never_panic() {
+        let mut rng = FuzzRng(0x0C0F_FEE0_0D15_EA5E);
+        const HEXISH: &[u8] = b"0123456789abcdefABCDEFxyz!@#$ \t\n\r-_.<>@";
+        for _ in 0..2500 {
+            let len = rng.below(96);
+            let text: String = (0..len)
+                .map(|_| HEXISH[rng.below(HEXISH.len())] as char)
+                .collect();
+            let decoded = decode_hex_bytes(&text);
+            if let Some(bytes) = decoded {
+                // A successful decode is exactly half the input length and re-encodes.
+                assert_eq!(bytes.len() * 2, text.len());
+            }
+            let _ = strip_leading_mention(&text);
+        }
+        for byte in 0u8..=255 {
+            let _ = hex_byte(byte);
+        }
+        for text in [
+            "",
+            "0",
+            "00",
+            "0g",
+            "  ab  ",
+            "<@!123> hello",
+            "<@123>hi",
+            "<@!> x",
+            "<> <> <@1>",
+            "\u{0}\u{fffd}<@999999999999999999999>",
+        ] {
+            let _ = decode_hex_bytes(text);
+            let _ = strip_leading_mention(text);
+        }
+        // A long valid hex string and an odd-length tail.
+        let long_hex = "ab".repeat(400) + "c";
+        assert!(decode_hex_bytes(&long_hex).is_none());
+        assert_eq!(
+            decode_hex_bytes(&"ab".repeat(400)).map(|v| v.len()),
+            Some(400)
+        );
+    }
 }

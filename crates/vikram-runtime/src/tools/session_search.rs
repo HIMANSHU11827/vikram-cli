@@ -14,7 +14,12 @@ impl Tool for SessionSearch {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "session.search".into(),
-            description: "Search past session messages via FTS5.".into(),
+            description: "Full-text search past session transcripts (FTS5) for what was said \
+                          before — reach for it when the user refers to an earlier conversation \
+                          or a decision made in one; `session.read` then pulls that session's \
+                          whole transcript by id. `memory.search` covers facts deliberately \
+                          saved instead."
+                .into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -129,6 +134,79 @@ impl Tool for SessionSearch {
             .collect();
         Ok(ToolOutput {
             content: out.join("\n"),
+            ok: true,
+        })
+    }
+}
+
+pub(crate) struct SessionRead;
+
+impl Tool for SessionRead {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "session.read".into(),
+            description: "Read one past session's transcript end to end — the markdown export \
+                          of its journal. `session.search` finds which session said what; this \
+                          pulls the whole conversation once you have its id. Long transcripts \
+                          arrive tail-first through the usual truncation."
+                .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "session": {"type": "string", "description": "session id from `session.search`"}
+                },
+                "required": ["session"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let id = arg_str(args, "session")?;
+        Ok(PermissionRequest::new(
+            ActionKind::Read,
+            "session.read",
+            id,
+            SideEffect::None,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let id = vikram_contracts::SessionId::new(arg_str(args, "session")?);
+        let store =
+            Store::open(&database_path()).map_err(|e| VikramError::Storage(e.to_string()))?;
+        let row = store
+            .get_session(&id)
+            .map_err(|e| VikramError::Storage(e.to_string()))?
+            .ok_or_else(|| VikramError::ToolInput(format!("no session `{id}`")))?;
+        // Same confinement as `session.search`: a bot reads only its own transcripts, and a
+        // session stamped with another user or profile is out of reach.
+        if let Some(bot) = caller_bot(&store, ctx) {
+            if row.bot.as_ref() != Some(&bot) {
+                return Ok(ToolOutput {
+                    content: format!("session `{id}` belongs to another agent"),
+                    ok: false,
+                });
+            }
+        }
+        let identity = store.get_active_identity().unwrap_or_default();
+        if !owned_by_caller(
+            &store,
+            &id,
+            identity.user.as_ref(),
+            identity.profile.as_ref(),
+        ) {
+            return Ok(ToolOutput {
+                content: format!("session `{id}` is outside the active identity's scope"),
+                ok: false,
+            });
+        }
+        let text = store
+            .export_session_text(&id, vikram_store::ExportFormat::Markdown, crate::types::now_ms())
+            .map_err(|e| VikramError::Storage(e.to_string()))?
+            .unwrap_or_default();
+        Ok(ToolOutput {
+            content: carried(text, ctx),
             ok: true,
         })
     }
@@ -275,6 +353,29 @@ mod tests {
         assert!(out.ok, "{}", out.content);
         assert!(out.content.contains(mine.as_str()), "{}", out.content);
         assert!(!out.content.contains(other.as_str()), "{}", out.content);
+    }
+
+    #[test]
+    fn session_read_is_scoped_like_session_search() {
+        let home = tempfile::tempdir().unwrap();
+        let (_guard, mut ctx) = isolated_ctx(home.path());
+        let db = crate::config::database_path();
+        let store = Store::open(&db).unwrap();
+        let bot_a = BotId::new("bot-a");
+        let bot_b = BotId::new("bot-b");
+        let mine = seed_session(&store, Some(&bot_a), "readneedle mine");
+        let theirs = seed_session(&store, Some(&bot_b), "readneedle theirs");
+
+        ctx.bot = Some("bot-a".to_owned());
+        let out = SessionRead
+            .run(&json!({"session": mine.as_str()}), &ctx)
+            .unwrap();
+        assert!(out.ok, "{}", out.content);
+        let out = SessionRead
+            .run(&json!({"session": theirs.as_str()}), &ctx)
+            .unwrap();
+        assert!(!out.ok, "a bot must not read another bot's transcript");
+        assert!(out.content.contains("another agent"), "{}", out.content);
     }
 
     #[test]

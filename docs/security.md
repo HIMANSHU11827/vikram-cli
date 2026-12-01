@@ -11,7 +11,7 @@ network access, browser security, database access, untrusted model outputs, supp
 ## Mitigations
 
 - Deny-first policy + non-widenable mandatory floor (`crates/vikram-policy/src/lib.rs`).
-- Posture modes (incl. `unattended` and `allow-list`), with the floor applied underneath all of
+- Posture modes (incl. `unattended` and `allow list`), with the floor applied underneath all of
   them.
 - Workspace root confinement + host-declared `extra_write_roots` (VIKRAM's own session workspaces).
 - Untrusted-content verb floor (`grant.`/`policy.`/`self.`) and a delegation depth cap of 3.
@@ -27,7 +27,10 @@ network access, browser security, database access, untrusted model outputs, supp
 - OS-level sandbox for spawned commands (`vikram-sandbox`): bubblewrap on Linux, Seatbelt on
   macOS. Profiles are `Off`, `Build` (the runtime default) and `Strict`; Windows has only a
   Job-Objects stub, so it degrades to an honest pass-through with the reason reported. Landlock is
-  detected and reported but **not applied** by this crate.
+  detected and reported but **not applied** by this crate. A denied command can be retried once
+  with one named grant (`shell.run` `escalate`: `network`, `read:<path>`, `write:<path>`); the
+  grant always prompts — saved allow rules cover the command, never the grant — and applies to
+  that command only.
 - Plugin ids are validated and canonicalized under the plugin root, so `plugin.uninstall` cannot
   escape it.
 - ACP server handlers are confined to a workspace root; `terminal/*` PTYs are `cwd`-confined and

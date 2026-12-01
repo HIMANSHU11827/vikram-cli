@@ -30,21 +30,23 @@ pub(crate) fn save(store: &Store, record: &WorkerRecord) -> Result<()> {
     Ok(())
 }
 
-/// Every durable worker, in spawn order.
+/// Every durable worker, in spawn order, plus one warning per row whose record could not be
+/// decoded. A single corrupt row must not cost every other worker its restore: the bad row is
+/// skipped and named, the rest come back.
 #[allow(
     dead_code,
     reason = "reachable from RuntimeInner::load_workers, wired to boot in runtime.rs"
 )]
-pub(crate) fn load(store: &Store) -> Result<Vec<WorkerRecord>> {
-    store
-        .list_workers()?
-        .into_iter()
-        .map(|row| {
-            serde_json::from_str(&row.record).map_err(|err| {
-                RuntimeError::Store(format!("worker record `{}` is unreadable: {err}", row.id))
-            })
-        })
-        .collect()
+pub(crate) fn load(store: &Store) -> Result<(Vec<WorkerRecord>, Vec<String>)> {
+    let mut records = Vec::new();
+    let mut skipped = Vec::new();
+    for row in store.list_workers()? {
+        match serde_json::from_str(&row.record) {
+            Ok(record) => records.push(record),
+            Err(err) => skipped.push(format!("worker record `{}` is unreadable: {err}", row.id)),
+        }
+    }
+    Ok((records, skipped))
 }
 
 /// `CapabilityScope` lives in `vikram-policy`, which has no serde impl of its own; a worker record

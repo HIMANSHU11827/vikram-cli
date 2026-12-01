@@ -28,22 +28,8 @@ use vikram_policy::CapabilityScope;
 /// absent because a Makefile target is arbitrary, and `python`/`node`/shells are absent because a
 /// bare interpreter is an inline-code host rather than a check.
 const TOOLCHAIN_VERBS: &[&str] = &[
-    "cargo",
-    "rustc",
-    "go",
-    "pytest",
-    "tsc",
-    "eslint",
-    "prettier",
-    "dotnet",
-    "mvn",
-    "gradle",
-    "mix",
-    "npm",
-    "pnpm",
-    "yarn",
-    "bun",
-    "npx",
+    "cargo", "rustc", "go", "pytest", "tsc", "eslint", "prettier", "dotnet", "mvn", "gradle",
+    "mix", "npm", "pnpm", "yarn", "bun", "npx",
 ];
 
 /// Words that run another program, so the verb is the word after them rather than the word itself.

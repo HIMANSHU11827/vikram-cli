@@ -304,7 +304,7 @@ impl Rule {
 /// costs a prompt — an allow rule that does not match is a rule that asks. Redirection,
 /// substitution, and grouping operators split too: `cargo test > /etc/x` is two effects, not one
 /// approved word, and `cargo test $(id)` is not the command that was saved.
-pub fn command_segments(command: &str) -> Vec<&str> {
+fn command_segments(command: &str) -> Vec<&str> {
     let bytes = command.as_bytes();
     let mut segments = Vec::new();
     let mut start = 0;
@@ -1295,32 +1295,10 @@ impl Policy {
         self
     }
 
-    pub fn conventions(&self) -> &Conventions {
-        &self.conventions
-    }
-
     /// Attach per-tool permission overrides to this policy.
     pub fn with_tool_permissions(mut self, overrides: HashMap<String, String>) -> Self {
         self.tool_permissions = overrides;
         self
-    }
-
-    /// Alias for [`Self::with_tool_permissions`].
-    pub fn with_overrides(self, overrides: HashMap<String, String>) -> Self {
-        self.with_tool_permissions(overrides)
-    }
-
-    /// Alias for [`Self::with_tool_permissions`].
-    pub fn with_permissions(self, overrides: HashMap<String, String>) -> Self {
-        self.with_tool_permissions(overrides)
-    }
-
-    pub fn rules(&self) -> &[Rule] {
-        &self.rules
-    }
-
-    pub fn defaults(&self) -> &[Rule] {
-        &self.defaults
     }
 
     /// How deep delegation may nest. Callers that spawn a session check this before the gate does.
@@ -1336,6 +1314,43 @@ impl Policy {
         self.evaluate_scoped(req, &CapabilityScope::unrestricted(), depth)
     }
 
+    /// Evaluate a request under one session's capability envelope, and name the tier that
+    /// produced the answer. The labels are stable strings an operator surface can print:
+    /// `session scope`, `mandatory floor`, `tool override`, `operator rule`, `command denylist`,
+    /// `convention`, `built-in default`, `no rule`.
+    pub fn evaluate_scoped_tiered(
+        &self,
+        req: &PermissionRequest,
+        scope: &CapabilityScope,
+        depth: u32,
+    ) -> (Decision, &'static str) {
+        if !scope.allows_verb(&req.verb) {
+            return (
+                Decision::Deny {
+                    reason: format!("`{}` is outside this session's tool allowlist", req.verb),
+                },
+                "session scope",
+            );
+        }
+        if matches!(req.action, ActionKind::Read | ActionKind::Write)
+            && !scope.contains_path(&req.resource)
+        {
+            return (
+                Decision::Deny {
+                    reason: format!("`{}` is outside this session's file scope", req.resource),
+                },
+                "session scope",
+            );
+        }
+        self.evaluate_at_depth_unscoped_tiered(req, depth)
+    }
+
+    /// [`Self::evaluate`] plus the tier that produced the answer — the dry-run view
+    /// `vikram approvals test` prints so a decision is never a bare yes/no.
+    pub fn evaluate_tiered(&self, req: &PermissionRequest) -> (Decision, &'static str) {
+        self.evaluate_scoped_tiered(req, &CapabilityScope::unrestricted(), 0)
+    }
+
     /// Evaluate a request under one session's capability envelope. Scope denials come before the
     /// rule tiers, so neither an operator allow rule nor a posture can widen what a worker was
     /// granted; the floor and the tiers then rule exactly as they would for the operator's own
@@ -1346,42 +1361,40 @@ impl Policy {
         scope: &CapabilityScope,
         depth: u32,
     ) -> Decision {
-        if !scope.allows_verb(&req.verb) {
-            return Decision::Deny {
-                reason: format!("`{}` is outside this session's tool allowlist", req.verb),
-            };
-        }
-        if matches!(req.action, ActionKind::Read | ActionKind::Write)
-            && !scope.contains_path(&req.resource)
-        {
-            return Decision::Deny {
-                reason: format!("`{}` is outside this session's file scope", req.resource),
-            };
-        }
-        self.evaluate_at_depth_unscoped(req, depth)
+        self.evaluate_scoped_tiered(req, scope, depth).0
     }
 
-    fn evaluate_at_depth_unscoped(&self, req: &PermissionRequest, depth: u32) -> Decision {
+    fn evaluate_at_depth_unscoped_tiered(
+        &self,
+        req: &PermissionRequest,
+        depth: u32,
+    ) -> (Decision, &'static str) {
         // Normalise a workspace-relative resource against the floor's root so callers that report a
         // relative path are evaluated against the same scope as absolute ones.
         let req = self.normalize_request(req);
         if let Some(reason) = self.floor.veto(&req, depth) {
-            return Decision::Deny { reason };
+            return (Decision::Deny { reason }, "mandatory floor");
         }
 
         // Deny is final across every source: a saved rule, a built-in default, or a config
         // override. An allow from any of them cannot outvote a refusal.
         if self.tool_override(&req.verb).is_some_and(|v| v == "deny") {
-            return Decision::Deny {
-                reason: format!("tool `{}` is denied by config override", req.verb),
-            };
+            return (
+                Decision::Deny {
+                    reason: format!("tool `{}` is denied by config override", req.verb),
+                },
+                "tool override",
+            );
         }
 
         let rules_decision = Self::scan(&self.rules, &req);
         let defaults_decision = Self::scan(&self.defaults, &req);
-        for decision in rules_decision.iter().chain(defaults_decision.iter()) {
-            if matches!(decision, Decision::Deny { .. }) {
-                return decision.clone();
+        for (decision, tier) in [
+            (rules_decision.as_ref(), "operator rule"),
+            (defaults_decision.as_ref(), "built-in default"),
+        ] {
+            if let Some(Decision::Deny { .. }) = decision {
+                return (decision.expect("checked").clone(), tier);
             }
         }
 
@@ -1396,24 +1409,47 @@ impl Policy {
                 self.conventions.allow_push,
             )
         {
-            return Decision::RequireApproval {
-                reason: format!(
-                    "`{}` matches the {} denylist; {}",
-                    req.resource, hazard.rule, hazard.remedy
-                ),
-                amendment: None,
-            };
+            return (
+                Decision::RequireApproval {
+                    reason: format!(
+                        "`{}` matches the {} denylist; {}",
+                        req.resource, hazard.rule, hazard.remedy
+                    ),
+                    amendment: None,
+                },
+                "command denylist",
+            );
+        }
+
+        // A sandbox grant widens OS-level isolation, so it is never covered by a saved allow rule
+        // or a tool override: the command was allowed, the grant was not. Denies above still win,
+        // the command denylist still names hazards first, and the amendment stays empty so an
+        // approval cannot be saved as a rule that would cover every future escalation.
+        if let Some(grant) = &req.sandbox_grant {
+            return (
+                Decision::RequireApproval {
+                    reason: format!("`{}` asks to widen the sandbox: {grant}", req.resource),
+                    amendment: None,
+                },
+                "sandbox escalation",
+            );
         }
 
         // Overrides still outrank prompts and quiet allows, but never a deny.
         if let Some(override_value) = self.tool_override(&req.verb) {
             match override_value.as_str() {
-                "allow" => return Decision::Allow,
+                "allow" => return (Decision::Allow, "tool override"),
                 "ask" => {
-                    return Decision::RequireApproval {
-                        reason: format!("tool `{}` requires approval by config override", req.verb),
-                        amendment: Some(vikram_contracts::amendment_for(&req)),
-                    };
+                    return (
+                        Decision::RequireApproval {
+                            reason: format!(
+                                "tool `{}` requires approval by config override",
+                                req.verb
+                            ),
+                            amendment: Some(vikram_contracts::amendment_for(&req)),
+                        },
+                        "tool override",
+                    );
                 }
                 _ => {}
             }
@@ -1422,17 +1458,23 @@ impl Policy {
         // Operator rules decide before the defaults they were written against — an operator allow
         // must be able to end a default's prompt. Denies were already settled above, in both tiers.
         if let Some(decision) = rules_decision {
-            return decision;
+            return (decision, "operator rule");
         }
         // A convention is what the runtime decides when no rule did; it never outvotes a rule. It
         // sits above the defaults because a built-in `ask network` must not swallow the read-only
         // network allowance.
         if let Some(decision) = self.conventions.decide(&req) {
-            return decision;
+            return (decision, "convention");
         }
-        defaults_decision.unwrap_or_else(|| Decision::Deny {
-            reason: format!("no rule permits `{}` on `{}`", req.verb, req.resource),
-        })
+        match defaults_decision {
+            Some(decision) => (decision, "built-in default"),
+            None => (
+                Decision::Deny {
+                    reason: format!("no rule permits `{}` on `{}`", req.verb, req.resource),
+                },
+                "no rule",
+            ),
+        }
     }
 
     /// One tier: deny returns immediately, an `ask` outranks an `allow`, and matching nothing is not
@@ -1506,7 +1548,7 @@ impl Policy {
         })
     }
 
-    /// Whether a rule the operator wrote permits this request. `allow-list` mode asks exactly this:
+    /// Whether a rule the operator wrote permits this request. `allow list` mode asks exactly this:
     /// a default that allows is not enough, the human has to have saved the shape.
     pub fn has_allow(&self, req: &PermissionRequest) -> bool {
         let req = self.normalize_request(req);
@@ -3054,5 +3096,40 @@ mod tests {
                 "`{command}` must not change meaning under an unrestricted scope"
             );
         }
+    }
+
+    #[test]
+    fn a_sandbox_grant_asks_even_when_a_rule_would_allow_the_command() {
+        // `allowlist_policy` allows `cargo test *` outright; the grant must still reach a human.
+        let policy = allowlist_policy();
+        let escalated = shell("cargo test -p x").with_sandbox_grant("outbound network");
+        match policy.evaluate(&escalated) {
+            Decision::RequireApproval { reason, amendment } => {
+                assert!(reason.contains("widen the sandbox"), "{reason}");
+                assert!(reason.contains("outbound network"), "{reason}");
+                assert!(
+                    amendment.is_none(),
+                    "an escalation must never be saveable as a rule"
+                );
+            }
+            other => panic!("a grant must require approval, got {other:?}"),
+        }
+        // The same command without the grant keeps its quiet allow.
+        assert!(policy.evaluate(&shell("cargo test -p x")).is_allowed());
+    }
+
+    #[test]
+    fn a_deny_still_beats_a_sandbox_grant() {
+        let policy = Policy::with_defaults(
+            vec![Rule::deny(
+                ActionKind::Execute,
+                ResourcePattern::Any,
+                "no commands",
+            )],
+            Vec::new(),
+            MandatoryFloor::default(),
+        );
+        let escalated = shell("cargo test").with_sandbox_grant("outbound network");
+        assert!(matches!(policy.evaluate(&escalated), Decision::Deny { .. }));
     }
 }

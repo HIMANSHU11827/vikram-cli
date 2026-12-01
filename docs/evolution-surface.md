@@ -84,11 +84,11 @@ documents exactly what is real vs. recorded intent.
 
 | Subsystem | Persisted (namespace) | What is real today | Honest gap |
 |---|---|---|---|
-| `self_awareness` | `SelfModel` (`self_awareness.*`) | `inspect_runtime` persists a real model: store-derived aggregates (experience/proposal/reflection tallies, live memory counts per layer, recorded skill versions, config-shaped signals producers wrote) plus compiled-surface declarations (crates/modules/subsystems this workspace contains) | dormant — nothing calls it; provider status is `Unknown`, not probed; config signals are recorded intent, not verified live config |
+| `self_awareness` | `SelfModel` (`self_awareness.*`) | `inspect_runtime` persists a real model: store-derived aggregates (experience/proposal/reflection tallies, live memory counts per layer, recorded skill versions, config-shaped signals producers wrote) plus compiled-surface declarations (crates/modules/subsystems this workspace contains) | partially wired — the opt-in scheduled cycle (`evolution.auto_cycle`) refreshes the persisted model each run (`self_model_version` in the cycle record); nothing *acts* on the model yet, provider status is `Unknown`, not probed, and config signals are recorded intent, not verified live config |
 | `self_config` | every `ConfigChange` (`self_config.change`) | durable change history across restart | `applied` becomes `true` only when a host attaches a `ConfigSurface` and the write succeeds. The runtime attaches one that accepts exactly `context:memory_budget_tokens`, `runtime:learning_memory_policy`, `runtime:learning_skill_policy` — so the pipeline can change how it learns, never what the assistant is allowed to do. The daemon and the CLI attach nothing, so there every apply stays honest intent. `rollback_change` restores the value read before the write and flips the record back to `applied=false` |
-| `self_adaptation` | `AdaptationResult` history (`self_adaptation.result`) | detection reads real store metrics (`recent_performance`); exactly one action is real — `ConsolidateMemory` runs `LayeredMemory::consolidate` over the store; every other action errors with a reason and becomes a persisted `record_issue` proposal | dormant — no caller; `applied` is `true` only for actions actually carried out |
-| `self_development` | projects, plans, comparisons (`self_development.project|plan|comparison`) | per-stage honesty over the store: `Research`/`Inspection` report recorded tallies, `Planning` persists a plan artifact, `Implementation` writes real `SkillVersion` rows for skill targets, test stages review recorded experience evidence (no test execution — the crate runs no build tooling), `Comparison` snapshots before/after, `Integration`/`IndependentReview`/`Recording`/`RollbackPath` document the durable record. **Skill projects can reach `Completed`** when recorded evidence supports every gate | dormant — no caller; change types with no store representation (and non-skill `Implementation`) still record `success:false`; executor ceiling = store evidence, not real builds |
-| `self_recovery` | snapshots + state fingerprints (`self_recovery.snapshot`) | drift detection live via `vikram evolution recover`; boot recovery drain runs in `Runtime::start` | rollback ops still record intent; in-session op queue stays process-local; real restore (skills/memory/config) is future work gated on snapshot coverage |
+| `self_adaptation` | `AdaptationResult` history (`self_adaptation.result`) | detection reads real store metrics (`recent_performance`); exactly one action is real — `ConsolidateMemory` runs `LayeredMemory::consolidate` over the store; every other action errors with a reason and becomes a persisted `record_issue` proposal | wired into the opt-in scheduled cycle (`evolution.auto_cycle`): each cycle detects triggers, selects a strategy within `RiskLevel::Medium`, applies it (max 3 triggers/cycle), and counts applied strategies + review proposals in the cycle record. `applied` is `true` only for actions actually carried out |
+| `self_development` | projects, plans, comparisons (`self_development.project|plan|comparison`) | per-stage honesty over the store: `Research`/`Inspection` report recorded tallies, `Planning` persists a plan artifact, `Implementation` writes real `SkillVersion` rows for skill targets, test stages review recorded experience evidence (no test execution — the crate runs no build tooling), `Comparison` snapshots before/after, `Integration`/`IndependentReview`/`Recording`/`RollbackPath` document the durable record. **Skill projects can reach `Completed`** when recorded evidence supports every gate | operator-driven lifecycle wired — `vikram evolution develop-skill`/`develop-advance`/`develop-run`/`develop-review`/`develop-rollback`/`develop` create, advance (one stage or all remaining), review, roll back and list projects; test stages fail honestly without recorded evidence (a fresh project ends `Failed`, as designed); change types with no store representation (and non-skill `Implementation`) still record `success:false`; executor ceiling = store evidence, not real builds |
+| `self_recovery` | snapshots + state fingerprints + live memory rows + captured config values + git HEAD (`self_recovery.snapshot`) | drift detection live via `vikram evolution recover`; boot recovery drain runs in `Runtime::start`; `rollback_skill_version` does a real store-level restore — target content is written as a new head `SkillVersion` (append-only) and the operation records `Completed`; `restore_memory_state` really rewrites the live memory set a snapshot recorded (post-snapshot live entries deleted, recorded entries written back in one transaction, `Completed`) — snapshots predating the memory capture record `Pending` saying so; `vikram evolution skill-rollback` remains the surface that also materializes `SKILL.md`; with a `ConfigSurface` attached, `rollback_change` delegates to the config engine's own rollback and `restore_configuration` writes the snapshot's captured `config_values` back through the surface (`Completed`, or `Failed` naming refused keys); snapshots also capture `git rev-parse HEAD` when a workspace root is attached | `restore_source` still records `Pending` intent — even a recorded SHA is not restored, because checkout/revert would mutate the user's repository, which this engine is not permitted to do; unattached (daemon) config operations stay `Pending` naming the missing surface; operator surface: `vikram evolution snapshot`/`snapshots`/`restore-memory`/`restore-source` |
 
 `conversational` sits between the tables: handlers answer from the real
 store, structured commands map to the 14 named patterns, and any other
@@ -105,10 +105,34 @@ guards nothing real.
 - **Conversational depth**: free-form `Ask` answers from the store, but
   coverage is still keyword/phrase matching over recorded data — it is not
   a general question-answerer.
-- **Self-* activation**: the engines are durable and partially real but
-  dormant; giving them callers (e.g. routing `self_adaptation` results into
-  proposals, or `self_development` into a supervised pipeline) is the next
-  honest step.
-- **Self-recovery actions**: drift detection works; actual rollback still
-  records intent — wiring real restore is future work gated on snapshot
-  coverage.
+- **Self-* activation**: `self_adaptation` runs inside the opt-in scheduled
+  cycle, `self_awareness` refreshes its persisted model there, and
+  `self_development`/`optimization` have operator surfaces (`vikram evolution
+  develop*`/`candidates`, trials feed candidates); nothing yet *acts* on the
+  self-model or initiates development autonomously. The
+  `self_recovery` rollbacks are real at the store level:
+  `rollback_skill_version` writes the target content as a new head
+  `SkillVersion` (`SKILL.md` materialization stays with
+  `vikram evolution skill-rollback`) and `restore_memory_state` rewrites
+  the live memory set a snapshot recorded. Config recovery is real where a
+  `ConfigSurface` is attached — the runtime and the CLI both attach one to
+  `self_recovery` (the same surface `self_config` gets), so snapshots
+  capture live config values and `rollback_change`/`restore_configuration`
+  perform the same bounded writes the config engine may; the daemon
+  attaches nothing and those operations stay `Pending` saying so. Source
+  recovery captures the real `git rev-parse HEAD` against the attached
+  workspace root, but `restore_source` remains intent — checkout/revert
+  would mutate the user's repository.
+- **Self-recovery actions**: drift detection works; skill rollback is real
+  twice over — `rollback_skill_version` restores content in the version
+  table and records `Completed`, while `vikram evolution skill-rollback`
+  additionally materializes `SKILL.md` (append-only new version) — and
+  `restore_memory_state` genuinely restores the snapshot's live memory set.
+  Snapshots are operator-captured (`vikram evolution snapshot`, listed by
+  `snapshots`, restored by `restore-memory`/`restore-source`) and now also
+  record the live values of every key the attached `ConfigSurface`
+  enumerates plus the workspace's git HEAD when run inside a repository.
+  Config restores run for real through that same surface where one is
+  attached; `restore_source` still records intent with the recorded SHA
+  and the precise reason it cannot run — a source checkout/revert is a
+  repository mutation this engine is not permitted to perform.

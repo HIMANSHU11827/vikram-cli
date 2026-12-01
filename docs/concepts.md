@@ -49,7 +49,7 @@ coordinate. Supports parallel and sequential execution.
 ## Team (roster)
 
 A reusable roster of member entity ids (JSON at `~/.vikram/hive-roster.json`, managed by
-`HiveRosterManager`; the store also mirrors it in `hive_rosters` / `hive_roster_members`). A Hive
+`HiveRosterManager`). A Hive
 may reference a roster; rosters are saved and reused.
 
 ## Ticket
@@ -71,9 +71,9 @@ descriptive metadata, never permissions.
 
 ## Permission / Posture
 
-Deny-first policy with a non-widenable mandatory floor. Postures (ask, edit-ok, plan, smart,
-unattended, yolo, allow-list) decide what to do with a prompt; the floor is never overridden. In the
-default `ask` posture, reads, in-workspace writes, and ordinary in-workspace commands run without a
+Deny-first policy with a non-widenable mandatory floor. Postures (ask, accept edit, plan, auto,
+unattended, bypass, allow list) decide what to do with a prompt; the floor is never overridden. In the
+default `accept edit` posture, reads, in-workspace writes, and ordinary in-workspace commands run without a
 prompt; the command denylist and network writes still ask (and are denied in `unattended`).
 
 ## Memory

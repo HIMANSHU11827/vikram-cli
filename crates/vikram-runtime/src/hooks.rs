@@ -59,12 +59,19 @@ pub enum HookPoint {
     TurnStart,
     /// The system prefix has been assembled, before the transcript is fitted to the budget.
     ContextBuild,
+    /// The transcript is over budget and a fold is about to run, before the summarizer is asked.
+    PreCompact,
+    /// The transcript was folded and the shortened version is live, before the request proceeds.
+    PostCompact,
     /// Long-term memory is being read into the context for this step.
     MemoryRecall,
     /// The completion request is built, immediately before it is sent.
     ModelRequest,
     /// A model tool call is about to be judged by policy and run.
     ToolCall,
+    /// Policy judged a tool call as needing operator approval, before the prompt is shown. A
+    /// `deny` effect refuses the call without ever asking.
+    ApprovalRequest,
     /// A `memory.*` tool call is about to be judged by policy and run.
     MemoryWrite,
     /// A tool returned, before its output is committed to the conversation.
@@ -83,14 +90,17 @@ pub enum HookPoint {
 
 impl HookPoint {
     /// Every point, in the order a session or turn reaches them.
-    pub const ALL: [HookPoint; 14] = [
+    pub const ALL: [HookPoint; 17] = [
         HookPoint::SessionStart,
         HookPoint::UserInput,
         HookPoint::TurnStart,
         HookPoint::ContextBuild,
+        HookPoint::PreCompact,
+        HookPoint::PostCompact,
         HookPoint::MemoryRecall,
         HookPoint::ModelRequest,
         HookPoint::ToolCall,
+        HookPoint::ApprovalRequest,
         HookPoint::MemoryWrite,
         HookPoint::ToolResult,
         HookPoint::ResponseDelivery,
@@ -106,9 +116,12 @@ impl HookPoint {
             HookPoint::UserInput => "user_input",
             HookPoint::TurnStart => "turn_start",
             HookPoint::ContextBuild => "context_build",
+            HookPoint::PreCompact => "pre_compact",
+            HookPoint::PostCompact => "post_compact",
             HookPoint::MemoryRecall => "memory_recall",
             HookPoint::ModelRequest => "model_request",
             HookPoint::ToolCall => "tool_call",
+            HookPoint::ApprovalRequest => "approval_request",
             HookPoint::MemoryWrite => "memory_write",
             HookPoint::ToolResult => "tool_result",
             HookPoint::ResponseDelivery => "response_delivery",
@@ -127,9 +140,12 @@ impl HookPoint {
             "user_input" | "input" => Some(HookPoint::UserInput),
             "turn_start" => Some(HookPoint::TurnStart),
             "context_build" | "context" => Some(HookPoint::ContextBuild),
+            "pre_compact" | "precompact" => Some(HookPoint::PreCompact),
+            "post_compact" | "postcompact" => Some(HookPoint::PostCompact),
             "memory_recall" | "memory_read" => Some(HookPoint::MemoryRecall),
             "model_request" | "model" => Some(HookPoint::ModelRequest),
             "tool_call" => Some(HookPoint::ToolCall),
+            "approval_request" | "approval" => Some(HookPoint::ApprovalRequest),
             "memory_write" => Some(HookPoint::MemoryWrite),
             "tool_result" => Some(HookPoint::ToolResult),
             "response_delivery" | "response" => Some(HookPoint::ResponseDelivery),
@@ -150,6 +166,7 @@ impl HookPoint {
         matches!(
             self,
             HookPoint::ToolCall
+                | HookPoint::ApprovalRequest
                 | HookPoint::ToolResult
                 | HookPoint::MemoryRecall
                 | HookPoint::MemoryWrite
@@ -835,6 +852,13 @@ pub(crate) struct PluginReply {
 /// before spawn so a plugin cannot be used to push unbounded data through the stdin pipe.
 const MAX_PLUGIN_PAYLOAD: usize = 256 * 1024;
 
+/// The most stdout a plugin may answer with — the same bound as the request, so a hook cannot
+/// flood the context with megabytes of "context" per turn.
+const MAX_PLUGIN_REPLY: usize = MAX_PLUGIN_PAYLOAD;
+
+/// stderr is drained only so the child never blocks on a full pipe; a small cap is plenty.
+const MAX_PLUGIN_STDERR: usize = 64 * 1024;
+
 /// Spawn `command` with `point` as `argv[1]`, feed `payload` on stdin and collect stdout.
 ///
 /// Shared by process hooks and process stage handlers. A non-zero exit is reported through
@@ -868,20 +892,25 @@ pub(crate) fn run_plugin_process(
             let _ = stdin.write_all(payload.as_bytes());
         });
     }
-    let mut stdout = child
+    let stdout = child
         .stdout
         .take()
         .ok_or_else(|| "plugin has no stdout".to_owned())?;
     let reader = std::thread::spawn(move || {
         let mut buffer = Vec::new();
-        let _ = stdout.read_to_end(&mut buffer);
+        let _ = stdout
+            .take(MAX_PLUGIN_REPLY as u64 + 1)
+            .read_to_end(&mut buffer);
+        buffer.truncate(MAX_PLUGIN_REPLY);
         buffer
     });
-    if let Some(mut stderr) = child.stderr.take() {
+    if let Some(stderr) = child.stderr.take() {
         // Drain stderr too: a plugin that fills it must not block on the write either.
         std::thread::spawn(move || {
             let mut buffer = Vec::new();
-            let _ = stderr.read_to_end(&mut buffer);
+            let _ = stderr
+                .take(MAX_PLUGIN_STDERR as u64)
+                .read_to_end(&mut buffer);
         });
     }
     let deadline = Instant::now() + HOOK_TIMEOUT;

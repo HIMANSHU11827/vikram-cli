@@ -15,7 +15,7 @@ use vikram_contracts::{
 use vikram_runtime::types::{
     ApprovalPrompt, BackgroundTask, BotSnapshot, BotState, ContextMeter, HiveRosterSnapshot,
     Metrics, NoticeLevel, PlanView, RuntimeEvent, RuntimeStatus, SessionSnapshot, StateSnapshot,
-    TaskState, TurnState, WorkerSnapshot, now_ms,
+    TaskState, TurnOutcome, TurnState, WorkerSnapshot, now_ms,
 };
 
 #[derive(Clone, Debug)]
@@ -279,18 +279,6 @@ pub enum Overlay {
         selected: usize,
         scroll: usize,
     },
-    /// Alias of [`Overlay::HistorySearch`] kept for callers that name it after the keystroke.
-    ReverseSearch {
-        query: String,
-        selected: usize,
-        scroll: usize,
-    },
-    /// Alias used by callers that spell out the full feature name.
-    ReverseHistorySearch {
-        query: String,
-        selected: usize,
-        scroll: usize,
-    },
 }
 
 impl Overlay {
@@ -303,9 +291,7 @@ impl Overlay {
             | Overlay::Skills { scroll }
             | Overlay::Info { scroll, .. }
             | Overlay::Confirm { scroll, .. }
-            | Overlay::HistorySearch { scroll, .. }
-            | Overlay::ReverseSearch { scroll, .. }
-            | Overlay::ReverseHistorySearch { scroll, .. } => Some(*scroll),
+            | Overlay::HistorySearch { scroll, .. } => Some(*scroll),
             Overlay::Inspector { scroll, .. } => Some(*scroll),
             _ => None,
         }
@@ -320,9 +306,7 @@ impl Overlay {
             | Overlay::Skills { scroll }
             | Overlay::Info { scroll, .. }
             | Overlay::Confirm { scroll, .. }
-            | Overlay::HistorySearch { scroll, .. }
-            | Overlay::ReverseSearch { scroll, .. }
-            | Overlay::ReverseHistorySearch { scroll, .. } => Some(scroll),
+            | Overlay::HistorySearch { scroll, .. } => Some(scroll),
             Overlay::Inspector { scroll, .. } => Some(scroll),
             _ => None,
         }
@@ -526,11 +510,6 @@ pub enum UiCommand {
     DismissQuestion {
         request_id: String,
     },
-    SpawnAgent {
-        profile: BotId,
-        task: String,
-        session: SessionId,
-    },
     BotControl {
         bot: BotId,
         action: BotAction,
@@ -544,13 +523,11 @@ pub enum UiCommand {
         value: String,
         session: SessionId,
     },
-    /// Read the configured endpoint's own model list.
     /// Open one of the runtime-backed choosers. The panel is built where the runtime handle is,
     /// so a click can ask for it without carrying that handle through the view layer.
     OpenPicker {
         kind: crate::widgets::PickerKind,
     },
-    RefreshModels,
     /// Forget one saved allow-list rule, by its index in the list the operator was shown.
     Unallow {
         index: usize,
@@ -599,7 +576,6 @@ pub enum UiCommand {
     VoiceToggle,
     /// Show the desktop companion, or take the one on screen away. The host owns the process.
     ToggleCompanion,
-    RefreshMetrics,
     /// Repaint the terminal from scratch. The interface cannot clear a screen it does not own, so
     /// it asks the host; the transcript itself is untouched, only the pixels are redrawn.
     Redraw,
@@ -689,7 +665,10 @@ pub struct SessionView {
     pub messages: Vec<Message>,
     pub streaming: Option<Streaming>,
     pub streaming_thought: Option<String>,
+    /// What the session is doing right now. Never how its last turn went — see `outcome`.
     pub turn: TurnState,
+    /// How the session's last turn ended, from the runtime. `None` until one has finished.
+    pub outcome: Option<TurnOutcome>,
     pub tokens: TokenMeter,
     pub created_ms: u64,
     pub updated_ms: u64,
@@ -746,6 +725,7 @@ impl SessionView {
             streaming: None,
             streaming_thought: None,
             turn: snapshot.turn,
+            outcome: snapshot.outcome,
             tokens: snapshot.tokens,
             created_ms: snapshot.created_ms,
             updated_ms: snapshot.updated_ms,
@@ -1305,16 +1285,6 @@ impl App {
         true
     }
 
-    /// Alias kept for callers that name the action after its subject.
-    pub fn copy_last_assistant(&mut self) -> bool {
-        self.copy_last_assistant_message()
-    }
-
-    /// Alias kept for callers that name the action after the reply.
-    pub fn copy_last_response(&mut self) -> bool {
-        self.copy_last_assistant_message()
-    }
-
     /// Read the system clipboard and fold its text into the view, mirroring `handle_paste`. Returns
     /// `true` when clipboard text was available.
     pub fn paste_from_clipboard(&mut self) -> bool {
@@ -1324,18 +1294,8 @@ impl App {
         crate::input::handle_paste(self, &text)
     }
 
-    /// Alias kept for callers that name the action after its subject.
-    pub fn paste_clipboard(&mut self) -> bool {
-        self.paste_from_clipboard()
-    }
-
     pub fn take_clipboard(&mut self) -> Option<String> {
         self.clipboard.take()
-    }
-
-    /// The folding header a click landed on, if it landed on one.
-    pub fn thought_at(&self, x: u16, y: u16) -> Option<ThoughtKey> {
-        self.fold_at(x, y).map(|(key, _)| key)
     }
 
     /// The same hit, saying whether it belongs to a tool row or a thinking block.
@@ -1380,53 +1340,6 @@ impl App {
     /// two menus competing for the same keys is how an interface loses an instruction.
     pub fn open_picker(&mut self, picker: crate::widgets::Picker) {
         self.overlay = Some(Overlay::Picker(picker));
-    }
-
-    /// Put a chooser's cursor on a row the operator pressed. Only the cursor moves; what choosing
-    /// it means is still the key handler's business, so a press and a keystroke stay one path.
-    pub fn select_picker_position(&mut self, position: usize) -> bool {
-        match self.overlay.as_mut() {
-            Some(Overlay::Picker(picker)) => picker.select_position(position),
-            _ => false,
-        }
-    }
-
-    /// Put the spawn list on the row a press named.
-    pub fn select_add_bot(&mut self, index: usize) -> bool {
-        let len = self.bots.len();
-        match self.overlay.as_mut() {
-            Some(Overlay::AddBot { selected }) if index < len => {
-                *selected = index;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// Put the approval panel's cursor on the answer button a press named.
-    pub fn select_approval_action(&mut self, index: usize) -> bool {
-        if index < crate::widgets::APPROVAL_ACTIONS.len()
-            && matches!(self.overlay, Some(Overlay::Approvals { .. }))
-        {
-            self.approval_action = index;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// The chord the panel's footer button stands for, so the host can run the same code path a
-    /// keystroke runs. `None` when the panel is gone or no longer declares that verb.
-    pub fn picker_verb_key(&self, verb: crate::widgets::Verb) -> Option<char> {
-        match &self.overlay {
-            Some(Overlay::Picker(picker)) => picker
-                .kind
-                .verbs()
-                .iter()
-                .find(|(declared, _, _)| *declared == verb)
-                .map(|(_, key, _)| *key),
-            _ => None,
-        }
     }
 
     /// Whether a press outside the open panel should dismiss it. Read-only panels close on an
@@ -1837,10 +1750,11 @@ impl App {
                 session,
                 turn: _,
                 state,
-                outcome: _,
+                outcome,
             } => {
                 if let Some(view) = self.session_by_id(&session) {
                     view.turn = state;
+                    view.outcome = Some(outcome);
                     view.streaming = None;
                     view.streaming_thought = None;
                     view.follow = true;
@@ -1999,7 +1913,10 @@ impl App {
             RuntimeEvent::Notice { level, text } => self.push_notice(level, text),
             RuntimeEvent::ModeChanged { mode, .. } => {
                 self.mode = mode;
-                self.push_notice(NoticeLevel::Info, format!("mode: {}", mode.as_str()))
+                self.push_notice(
+                    NoticeLevel::Info,
+                    format!("permission method: {}", mode.label()),
+                )
             }
             RuntimeEvent::Error { text } => {
                 self.push_notice(NoticeLevel::Error, text.clone());
@@ -2421,6 +2338,7 @@ mod tests {
                 model: model.map(str::to_owned),
                 messages: Vec::new(),
                 turn: TurnState::Idle,
+                outcome: None,
                 tokens: Default::default(),
                 created_ms: 0,
                 updated_ms: 0,
@@ -2622,19 +2540,13 @@ mod selection_and_folds {
                 tool: true,
             },
         ];
-        assert_eq!(app.thought_at(3, 4), Some((0, 0)));
-        assert_eq!(
-            app.thought_at(3, 7),
-            None,
-            "the row beyond the label is text"
-        );
-        assert_eq!(app.thought_at(3, 9), Some((2, 1)));
+        assert_eq!(app.fold_at(3, 4), Some(((0, 0), false)));
+        assert_eq!(app.fold_at(3, 7), None, "the row beyond the label is text");
         assert_eq!(
             app.fold_at(3, 9),
             Some(((2, 1), true)),
             "a tool row knows it is a tool"
         );
-        assert_eq!(app.fold_at(3, 4), Some(((0, 0), false)));
 
         let mut session = SessionView::from_snapshot(SessionSnapshot {
             id: SessionId::generate(),
@@ -2643,6 +2555,7 @@ mod selection_and_folds {
             model: None,
             messages: Vec::new(),
             turn: TurnState::Idle,
+            outcome: None,
             tokens: Default::default(),
             created_ms: 0,
             updated_ms: 0,
@@ -2673,6 +2586,7 @@ mod selection_and_folds {
             model: None,
             messages,
             turn: TurnState::Idle,
+            outcome: None,
             tokens: Default::default(),
             created_ms: 0,
             updated_ms: 0,

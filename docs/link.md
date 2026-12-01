@@ -13,11 +13,11 @@ recorded, and a token that is not presented is a 401.
 ## What works end to end
 
 Verified in `crates/vikram-link/src/server.rs` (route table at `server.rs:317`) and
-`crates/vikram-link/tests/server.rs` (14 tests over real sockets):
+`crates/vikram-link/tests/server.rs` (16 tests over real sockets):
 
-- Tail: `/health` open; `/sessions`, `/sessions/{id}/submit`, `/events` (WebSocket), `/link/tokens`
-  GET/POST, `/link/tokens/{name}` DELETE, `/link/audit`, `/link/approvals` GET/POST — eight routes,
-  one gate (`guarded`), one audit line per action.
+- Tail: `/health` open; `/sessions`, `/sessions/{id}/submit`, `/triggers`, `/triggers/{name}` POST,
+  `/events` (WebSocket), `/link/tokens` GET/POST, `/link/tokens/{name}` DELETE, `/link/audit`,
+  `/link/approvals` GET/POST — ten routes, one gate (`guarded`), one audit line per action.
 - Tiers `admin`, `main`, `bots`, `bot:<name>`, `team`, `team:<name>`, `read`, with the four old
   spellings (`full`, `vikram`, `hive`, `observe`) still accepted on input and never written back
   (`tier.rs:96-100`).
@@ -122,6 +122,16 @@ neither).
 | GET | `/link/audit?limit=N` | `admin` | the append-only log, oldest first |
 | GET | `/link/approvals` | `admin`, `main` | pending approvals |
 | POST | `/link/approvals/{id}` | `admin`, `main` | `{"allow":bool,"persist":bool}`; `persist` is owner-only |
+| GET | `/triggers` | `admin`, `main` | `{"hooks":[…]}` — the hook names jobs subscribe to with `on webhook:<name>` |
+| POST | `/triggers/{name}` | `admin`, `main` | fires a webhook hook; the JSON body (or empty) becomes the event detail; 202 accepted |
+
+`POST /triggers/{name}` is the inbound automation edge: it writes a `webhook` event into the
+daemon's `daemon_events` table — the same row `vikram cron signal webhook --subject <name>`
+writes — so jobs scheduled `on webhook:<name>` (or bare `on webhook`) wake on the daemon's next
+tick. The 60-second `(kind, subject)` dedup applies, and the daemon's `auto_approve` gate still
+decides whether the fire may start a model turn. Hook names are letters, digits and `-._~`, at
+most 128 characters. Without a wired trigger backend the routes answer 503; `vikram link serve`
+wires the daemon's store, other embedders may not.
 
 Authentication: `Authorization: Bearer <secret>`, or `?token=<secret>` on `/events` (a browser
 WebSocket cannot set a header). The comparison is constant-time over the stored hash.

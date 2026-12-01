@@ -32,8 +32,8 @@ pub mod wire;
 
 pub use audit::{Audit, AuditEntry};
 pub use policy::{Action, Denial, Target, authorize};
-pub use server::{Server, ServerConfig, Shutdown};
-pub use tier::{SessionOwner, TIER_LIST, TIERS, Tier, TierError};
+pub use server::{Server, ServerConfig, Shutdown, TriggerSink};
+pub use tier::{SessionOwner, TIER_LIST, Tier, TierError};
 pub use token::{
     AddRequest, Lifetime, Minted, TokenStore, TokenSummary, Verdict, Verified, max_temp_ms,
     new_secret,

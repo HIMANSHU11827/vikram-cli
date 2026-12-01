@@ -40,6 +40,10 @@ pub enum TriggerKind {
     JobSettled,
     /// A notification was delivered (or attempted) for a finished run.
     Notify,
+    /// An external system fired a hook through the link API (`POST /triggers/<name>`). The
+    /// subject is the hook name: `on webhook:deploy` wakes only for that hook, `on webhook`
+    /// for any of them.
+    Webhook,
 }
 
 impl TriggerKind {
@@ -49,6 +53,7 @@ impl TriggerKind {
             Self::FileChanged => "file.changed",
             Self::JobSettled => "job.settled",
             Self::Notify => "notify",
+            Self::Webhook => "webhook",
         }
     }
 
@@ -60,6 +65,7 @@ impl TriggerKind {
             "file.changed" => Ok(Self::FileChanged),
             "job.settled" => Ok(Self::JobSettled),
             "notify" => Ok(Self::Notify),
+            "webhook" => Ok(Self::Webhook),
             other => Err(TriggerError::UnknownTrigger(other.to_string())),
         }
     }
@@ -112,7 +118,7 @@ impl Trigger {
 #[derive(Debug, thiserror::Error)]
 pub enum TriggerError {
     #[error(
-        "unknown trigger `{0}`: use `on postbox`, `on file.changed`, `on job.settled` or `on notify`"
+        "unknown trigger `{0}`: use `on postbox`, `on file.changed`, `on job.settled`, `on notify` or `on webhook:<name>`"
     )]
     UnknownTrigger(String),
     #[error("trigger `{0}` names a kind but no subject; write `kind:subject` or just `kind`")]
@@ -289,6 +295,11 @@ fn minute_of_day(now: Millis) -> u32 {
     civil.hour * 60 + civil.minute
 }
 
+/// The webhook hook-name rule lives in `vikram_contracts::hook` because the link API's HTTP edge
+/// and this crate's event store must agree on it exactly; re-exported here so daemon callers keep
+/// one import path.
+pub use vikram_contracts::hook::{HOOK_NAME_MAX, hook_name_ok};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,6 +419,31 @@ mod tests {
             "a path is not a name: case is part of it"
         );
         assert_eq!(trigger.describe(), "file.changed:/tmp/Notes.TXT");
+    }
+
+    #[test]
+    fn a_webhook_trigger_names_a_hook_and_fires_like_any_other() {
+        let one = Trigger::parse("webhook:deploy").unwrap();
+        assert_eq!(one.kind, TriggerKind::Webhook);
+        assert_eq!(one.subject.as_deref(), Some("deploy"));
+        assert!(one.matches(TriggerKind::Webhook, "deploy"));
+        assert!(!one.matches(TriggerKind::Webhook, "rollback"));
+        assert_eq!(one.describe(), "webhook:deploy");
+
+        // A bare `on webhook` subscribes to every hook.
+        let all = Trigger::parse("webhook").unwrap();
+        assert!(all.matches(TriggerKind::Webhook, "anything"));
+
+        let store = store();
+        let bus = EventBus::without_wake(store.clone());
+        let fired = bus
+            .emit("webhook", "deploy", r#"{"ref":"main"}"#, at(10, 0))
+            .unwrap();
+        assert!(matches!(fired, EmitOutcome::Recorded(_)));
+        let row = store.events_after(0).unwrap().remove(0);
+        assert_eq!(row.kind, "webhook");
+        assert_eq!(row.subject, "deploy");
+        assert_eq!(row.detail, r#"{"ref":"main"}"#);
     }
 
     #[test]

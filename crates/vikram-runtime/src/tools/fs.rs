@@ -141,6 +141,33 @@ fn refused(content: String) -> ToolOutput {
     ToolOutput { content, ok: false }
 }
 
+/// Whether `session` has seen `path` this process lifetime. A call with no session — a direct
+/// tool invocation outside a turn — has no ledger to check, so the read-before-edit guard does
+/// not apply to it.
+fn file_seen(ctx: &ToolContext, path: &Path) -> bool {
+    match (ctx.runtime.as_ref(), ctx.session.as_ref()) {
+        (Some(runtime), Some(session)) => runtime.tools.file_seen(session, path),
+        _ => true,
+    }
+}
+
+/// Record `path` as seen by this call's session: a successful `fs.read`, or a write the session
+/// just made itself — the model cannot unknow what it wrote, so its own writes count as seeing.
+fn note_file_seen(ctx: &ToolContext, path: &Path) {
+    if let (Some(runtime), Some(session)) = (ctx.runtime.as_ref(), ctx.session.as_ref()) {
+        runtime.tools.note_file_seen(session, path);
+    }
+}
+
+/// The refusal an edit or an overwrite of an unseen file gets: name the file, name the read that
+/// fixes it, and say why the guard exists so the model does not route around it.
+fn unread_refusal(raw: &str) -> ToolOutput {
+    refused(format!(
+        "`{raw}` exists but this session has not read it; call fs.read on it first (a bounded \
+         region is enough) so the change is not made against content you have not seen"
+    ))
+}
+
 /// One output line: a right-aligned 1-based number, `|`, then the line's text.
 fn numbered_line(number: usize, text: &str) -> String {
     format!("{number:>width$}| {text}", width = READ_NUMBER_WIDTH)
@@ -249,10 +276,13 @@ impl Tool for ReadFile {
         let limit = arg_count(args, "limit")?.unwrap_or(READ_DEFAULT_LINES);
         let (path, _) = canonical_resource(&ctx.workspace_root, &raw)?;
         match std::fs::read_to_string(&path) {
-            Ok(text) => Ok(ToolOutput {
-                content: read_window(&text, offset, limit),
-                ok: true,
-            }),
+            Ok(text) => {
+                note_file_seen(ctx, &path);
+                Ok(ToolOutput {
+                    content: read_window(&text, offset, limit),
+                    ok: true,
+                })
+            }
             Err(e) => Ok(ToolOutput {
                 content: format!("cannot read `{}`: {e}", path.display()),
                 ok: false,
@@ -318,7 +348,7 @@ impl Tool for ListDir {
         }
         entries.sort();
         Ok(ToolOutput {
-            content: truncated(entries.join("\n")),
+            content: carried(entries.join("\n"), ctx),
             ok: true,
         })
     }
@@ -396,6 +426,12 @@ impl Tool for WriteFile {
             });
         }
         let (path, _) = canonical_resource(&ctx.workspace_root, &raw)?;
+        // Creating a file needs no read; overwriting one this session has never seen does,
+        // because whatever the write omits is deleted sight unseen.
+        let existed = path.is_file();
+        if existed && !file_seen(ctx, &path) {
+            return Ok(unread_refusal(&raw));
+        }
         if let Some(parent) = path.parent()
             && let Err(e) = std::fs::create_dir_all(parent)
         {
@@ -404,7 +440,6 @@ impl Tool for WriteFile {
                 ok: false,
             });
         }
-        let existed = path.is_file();
         let before = if existed {
             std::fs::read(&path).ok()
         } else {
@@ -413,6 +448,7 @@ impl Tool for WriteFile {
         let bytes = content.len();
         match std::fs::write(&path, content) {
             Ok(()) => {
+                note_file_seen(ctx, &path);
                 checkpoint(
                     ctx,
                     &path,
@@ -581,6 +617,11 @@ impl Tool for EditFile {
         let old_string = arg_str(args, "old_string")?;
         let new_string = arg_str(args, "new_string")?;
         let (path, _) = canonical_resource(&ctx.workspace_root, &raw)?;
+        // An edit changes part of a file, so the file must have been seen this session:
+        // `old_string` matched against stale context is how the wrong hunk gets replaced.
+        if path.is_file() && !file_seen(ctx, &path) {
+            return Ok(unread_refusal(&raw));
+        }
         let content = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(e) => {
@@ -658,14 +699,18 @@ impl Tool for EditFile {
         }
         match std::fs::write(&path, &new_content) {
             Ok(()) => {
+                note_file_seen(ctx, &path);
                 checkpoint(ctx, &path, "modify", Some(content.as_bytes()));
                 Ok(ToolOutput {
-                    content: truncated(format!(
-                        "edited {raw}: {} -> {} lines{note}\n{}",
-                        old_string.lines().count(),
-                        new_string.lines().count(),
-                        changed_lines(&old_string, &new_string, RESULT_CHANGED_LINES)
-                    )),
+                    content: carried(
+                        format!(
+                            "edited {raw}: {} -> {} lines{note}\n{}",
+                            old_string.lines().count(),
+                            new_string.lines().count(),
+                            changed_lines(&old_string, &new_string, RESULT_CHANGED_LINES)
+                        ),
+                        ctx,
+                    ),
                     ok: true,
                 })
             }
@@ -753,10 +798,10 @@ impl Tool for DeleteFile {
                 checkpoint(ctx, &path, "delete", Some(&bytes));
                 let content = String::from_utf8_lossy(&bytes);
                 Ok(ToolOutput {
-                    content: truncated(format!(
-                        "deleted {}\n--- deleted content ---\n{}",
-                        raw, content
-                    )),
+                    content: carried(
+                        format!("deleted {}\n--- deleted content ---\n{}", raw, content),
+                        ctx,
+                    ),
                     ok: true,
                 })
             }
@@ -1032,7 +1077,7 @@ impl Tool for GlobFiles {
             ));
         }
         Ok(ToolOutput {
-            content: truncated(lines.join("\n")),
+            content: carried(lines.join("\n"), ctx),
             ok: true,
         })
     }
@@ -2165,5 +2210,150 @@ mod tests {
             dir.path().join("a.txt").exists(),
             "a denied call touched nothing"
         );
+    }
+
+    /// `VIKRAM_HOME` is process-global, so a test that points the home at a temporary directory
+    /// holds the shared guard for its whole body.
+    fn isolated_home(dir: &std::path::Path) -> std::sync::MutexGuard<'static, ()> {
+        let guard = crate::config::lock_security_env();
+        unsafe { std::env::set_var("VIKRAM_HOME", dir.join("home")) };
+        guard
+    }
+
+    /// A context that carries a live session, so the read-before-edit ledger has somewhere to
+    /// keep its memory: `runtime` for the registry, `session` for the key.
+    async fn session_ctx(
+        dir: &tempfile::TempDir,
+    ) -> (
+        crate::runtime::RuntimeHandle,
+        ToolContext,
+        vikram_contracts::SessionId,
+    ) {
+        let config = crate::config::Config {
+            model: "test-model".into(),
+            workspace_root: Some(dir.path().to_path_buf()),
+            ..crate::config::Config::default()
+        };
+        let runtime = crate::runtime::Runtime::start(config)
+            .await
+            .expect("a runtime with no provider still boots");
+        let handle = runtime.handle();
+        let session = handle.snapshot().sessions[0].id.clone();
+        let ctx = ToolContext {
+            workspace_root: dir.path().to_path_buf(),
+            runtime: Some(std::sync::Arc::clone(&handle.inner)),
+            session: Some(session.clone()),
+            ..ToolContext::default()
+        };
+        (handle, ctx, session)
+    }
+
+    #[tokio::test]
+    // The home guard must outlive the boot, same as the runtime's own session tests.
+    #[allow(clippy::await_holding_lock)]
+    async fn an_edit_of_a_file_the_session_never_read_is_refused_until_it_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let (_handle, ctx, _session) = session_ctx(&dir).await;
+        std::fs::write(dir.path().join("f.txt"), "alpha\nbeta\n").unwrap();
+
+        let refused = EditFile
+            .run(
+                &json!({"path": "f.txt", "old_string": "beta", "new_string": "BETA"}),
+                &ctx,
+            )
+            .unwrap();
+        assert!(!refused.ok, "{}", refused.content);
+        assert!(
+            refused.content.contains("fs.read"),
+            "the refusal names the read that fixes it: {}",
+            refused.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("f.txt")).unwrap(),
+            "alpha\nbeta\n",
+            "a refused edit touches nothing"
+        );
+
+        ReadFile.run(&json!({"path": "f.txt"}), &ctx).unwrap();
+        let edited = EditFile
+            .run(
+                &json!({"path": "f.txt", "old_string": "beta", "new_string": "BETA"}),
+                &ctx,
+            )
+            .unwrap();
+        assert!(edited.ok, "{}", edited.content);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("f.txt")).unwrap(),
+            "alpha\nBETA\n"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn write_creates_freely_but_overwriting_an_unseen_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let (_handle, ctx, _session) = session_ctx(&dir).await;
+        std::fs::write(dir.path().join("old.txt"), "old\n").unwrap();
+
+        let refused = WriteFile
+            .run(&json!({"path": "old.txt", "content": "new\n"}), &ctx)
+            .unwrap();
+        assert!(!refused.ok, "{}", refused.content);
+        assert!(refused.content.contains("fs.read"), "{}", refused.content);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("old.txt")).unwrap(),
+            "old\n"
+        );
+
+        // A file that does not exist yet is a create, not an overwrite: no read is owed.
+        let created = WriteFile
+            .run(&json!({"path": "new.txt", "content": "one\n"}), &ctx)
+            .unwrap();
+        assert!(created.ok, "{}", created.content);
+
+        // The session wrote this file itself, so it cannot unknow what it holds: the
+        // overwrite is not blind and needs no read.
+        let rewritten = WriteFile
+            .run(&json!({"path": "new.txt", "content": "two\n"}), &ctx)
+            .unwrap();
+        assert!(rewritten.ok, "{}", rewritten.content);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("new.txt")).unwrap(),
+            "two\n"
+        );
+
+        // Once read, the pre-existing file overwrites cleanly too.
+        ReadFile.run(&json!({"path": "old.txt"}), &ctx).unwrap();
+        let overwritten = WriteFile
+            .run(&json!({"path": "old.txt", "content": "new\n"}), &ctx)
+            .unwrap();
+        assert!(overwritten.ok, "{}", overwritten.content);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn one_sessions_reads_do_not_excuse_another_sessions_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let (_handle, ctx, _session) = session_ctx(&dir).await;
+        std::fs::write(dir.path().join("f.txt"), "alpha\n").unwrap();
+
+        ReadFile.run(&json!({"path": "f.txt"}), &ctx).unwrap();
+
+        // Same runtime, same file, a different session id: the ledger is keyed by session,
+        // so the second caller still owes its own read.
+        let stranger = ToolContext {
+            session: Some(vikram_contracts::SessionId::generate()),
+            ..ctx.clone()
+        };
+        let refused = EditFile
+            .run(
+                &json!({"path": "f.txt", "old_string": "alpha", "new_string": "omega"}),
+                &stranger,
+            )
+            .unwrap();
+        assert!(!refused.ok, "{}", refused.content);
     }
 }

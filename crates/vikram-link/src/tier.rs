@@ -10,18 +10,6 @@ use serde::de::{self, Deserializer};
 use serde::ser::{Serialize, Serializer};
 use std::fmt;
 
-/// The canonical spellings, in the order the documentation lists them. `bot:<name>` and
-/// `team:<name>` are the scoped forms: the `:` introduces the one entity the token reaches.
-pub const TIERS: [&str; 7] = [
-    "admin",
-    "main",
-    "bots",
-    "bot:<name>",
-    "team",
-    "team:<name>",
-    "read",
-];
-
 /// The list every tier error quotes, so a typo is answered with the whole menu.
 pub const TIER_LIST: &str = "admin, main, bots, bot:<name>, team, team:<name>, read";
 
@@ -124,14 +112,6 @@ impl Tier {
             Tier::Team => "team",
             Tier::TeamOf(_) => "team",
             Tier::Read => "read",
-        }
-    }
-
-    /// The name of the one entity a scoped tier reaches, if it is scoped.
-    pub fn scope(&self) -> Option<&str> {
-        match self {
-            Tier::Bot(name) | Tier::TeamOf(name) => Some(name),
-            _ => None,
         }
     }
 
@@ -250,7 +230,7 @@ mod tests {
     #[test]
     fn an_unknown_tier_names_all_seven() {
         let err = Tier::parse("superuser").unwrap_err().to_string();
-        for tier in TIERS {
+        for tier in TIER_LIST.split(", ") {
             assert!(err.contains(tier), "`{err}` is missing `{tier}`");
         }
         assert!(err.contains("superuser"));

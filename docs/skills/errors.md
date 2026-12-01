@@ -50,7 +50,7 @@ the request is the problem. Discovery keeps content-broken skills in the catalog
 | `AlreadyExists` | `Manager::reject_existing`, `Installer::place` |
 | `MissingDependency` | `BundleIndex::resolve_in` only — never from a skill's `requires` |
 | `CircularDependency` | **never constructed**; declared for a dependency resolver that does not exist |
-| `UntrustedScript` | `Loader::read_resource` (any script), `Loader::read_script` (level without `allows_scripts`) |
+| `UntrustedScript` | `Loader::read_resource` on a script |
 | `TooLarge` | `from_frontmatter`, `Manager::create`, `Loader::read_text` |
 | `MissingResource` | `Loader::read_text` (absent file, or any resource on a builtin) |
 | `UpdateConflict` | `History::rollback` |
@@ -75,8 +75,8 @@ Constructed crate-internally (`Diagnostic::new` is `pub(crate)`).
 
 ## `DiagnosticLevel`
 
-`Info < Warning < Error`. `Catalog::diagnostics_at(level)` returns findings **at or above**
-the level, so `diagnostics_at(Warning)` includes errors.
+`Info < Warning < Error`. `Catalog::diagnostics` is the full audit trail; filter it by `level`
+for findings **at or above** a level, so a `Warning` filter includes errors.
 
 | Level | Typical message |
 | - | - |

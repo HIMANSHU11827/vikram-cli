@@ -117,7 +117,7 @@ impl Tool for DocRead {
             }
             return Ok(match xlsx_named_range(&path, name, ctx) {
                 Ok(text) => ToolOutput {
-                    content: truncated(format!("xlsx `{display}`\n\n{text}")),
+                    content: carried(format!("xlsx `{display}`\n\n{text}"), ctx),
                     ok: true,
                 },
                 Err(message) => refused(format!("xlsx `{display}`: {message}")),
@@ -143,7 +143,7 @@ impl Tool for DocRead {
                 })
             }
             Ok(text) => Ok(ToolOutput {
-                content: truncated(format!("{} `{display}`\n\n{text}", kind.label())),
+                content: carried(format!("{} `{display}`\n\n{text}", kind.label()), ctx),
                 ok: true,
             }),
             Err(error) => Ok(refused(format!("{} `{display}`: {error}", kind.label()))),

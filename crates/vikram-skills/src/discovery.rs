@@ -305,37 +305,19 @@ impl Catalog {
     }
 
     /// Build a catalog for `workspace_root` with an optional persona tier ahead of the shared
-    /// roots. With `persona: None` the result is the same set `SkillRegistry::for_workspace`
-    /// scans: user roots, then project roots, no builtins.
+    /// roots: the persona's own folder, then project roots, user roots and the compiled-in
+    /// builtins — the same set the runtime prompt advertises.
     pub fn for_workspace_and_persona(
         workspace: &Path,
         home: &Path,
         persona: Option<(&str, PersonaKind)>,
     ) -> Catalog {
-        let mut opts = DiscoveryOptions {
-            include_user: true,
-            ..DiscoveryOptions::roots_only()
-        }
-        .with_home(home.to_path_buf())
-        .with_workspace(workspace.to_path_buf());
-        if let Some((slug, kind)) = persona {
-            opts = opts.with_persona(PersonaSource::new(home, kind, slug));
-        }
-        Catalog::discover(&opts)
+        Catalog::discover(&workspace_and_persona_options(workspace, home, persona))
     }
 
     /// The precedence winner for a name.
     pub fn resolve(&self, name: &str) -> Option<&SkillSummary> {
         self.entries.get(name).and_then(|list| list.first())
-    }
-
-    /// Every name offered by more than one source, with all its candidates.
-    pub fn conflicts(&self) -> Vec<(&SkillId, &[SkillSummary])> {
-        self.entries
-            .iter()
-            .filter(|(_, list)| list.len() > 1)
-            .map(|(name, list)| (name, list.as_slice()))
-            .collect()
     }
 
     /// The resolved winner for every name, sorted by name.
@@ -372,45 +354,189 @@ impl Catalog {
             .collect()
     }
 
-    /// Names whose resolved candidate is disabled, plus any name recorded as disabled in the
-    /// state file that is not installed right now.
-    pub fn disabled(&self) -> BTreeSet<SkillId> {
-        let mut set = self.disabled_names.clone();
-        for (name, list) in &self.entries {
-            if list.first().map(|s| !s.enabled).unwrap_or(false) {
-                set.insert(name.clone());
-            }
-        }
-        set
-    }
-
-    pub fn refresh(&mut self, opts: &DiscoveryOptions) {
-        *self = Catalog::discover(opts);
-    }
-
     /// The activation policy that belongs to the resolved candidate. Skills the catalog never
     /// saw default to `Suggested`.
-    pub(crate) fn activation_policy(&self, name: &SkillId) -> ActivationPolicy {
+    pub fn activation_policy(&self, name: &SkillId) -> ActivationPolicy {
         self.policies
             .get(name)
             .copied()
             .unwrap_or(ActivationPolicy::Suggested)
     }
+}
 
-    pub fn len(&self) -> usize {
-        self.entries.len()
+/// The options [`Catalog::for_workspace_and_persona`] discovers with, factored out so
+/// [`fingerprint_for_workspace`] walks exactly the roots a real scan reads.
+fn workspace_and_persona_options(
+    workspace: &Path,
+    home: &Path,
+    persona: Option<(&str, PersonaKind)>,
+) -> DiscoveryOptions {
+    let mut opts = DiscoveryOptions {
+        include_user: true,
+        include_builtin: true,
+        ..DiscoveryOptions::roots_only()
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+    .with_home(home.to_path_buf())
+    .with_workspace(workspace.to_path_buf());
+    if let Some((slug, kind)) = persona {
+        opts = opts.with_persona(PersonaSource::new(home, kind, slug));
     }
+    opts
+}
 
-    /// Diagnostics at or above `level`.
-    pub fn diagnostics_at(&self, level: DiagnosticLevel) -> Vec<&Diagnostic> {
-        self.diagnostics
-            .iter()
-            .filter(|d| d.level >= level)
-            .collect()
+/// A metadata-only change detector for the catalogue
+/// [`Catalog::for_workspace_and_persona`] builds: hashes every directory entry's name, kind
+/// and modification time under each source root, plus the disabled list and trust file that
+/// change results without touching a skill directory. No file contents are read, so it is
+/// cheap enough to run before every provider step; equal fingerprints mean equal catalog
+/// inputs.
+pub fn fingerprint_for_workspace(
+    workspace: &Path,
+    home: &Path,
+    persona: Option<(&str, PersonaKind)>,
+) -> u64 {
+    fingerprint(&workspace_and_persona_options(workspace, home, persona))
+}
+
+/// [`fingerprint_for_workspace`] over explicit options, for callers that scan custom roots.
+pub fn fingerprint(opts: &DiscoveryOptions) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let state = opts
+        .state_dir
+        .clone()
+        .or_else(|| opts.home.as_deref().map(paths::state_dir_at))
+        .unwrap_or_else(paths::state_dir);
+    hash_meta(&mut hasher, &state.join("disabled.json"));
+    hash_meta(&mut hasher, &state.join("trust.json"));
+    for SourceRoot {
+        scope,
+        compat,
+        root,
+        ..
+    } in collect_sources(opts)
+    {
+        scope.hash(&mut hasher);
+        compat.hash(&mut hasher);
+        if !root.is_dir() {
+            root.hash(&mut hasher);
+            continue;
+        }
+        let mut exclude = opts.exclude.clone();
+        if scope == Scope::User
+            && compat == Compat::Native
+            && same_path(&root, &user_skills_root(opts))
+        {
+            exclude.extend(paths::compat_subdirs());
+        }
+        let canonical_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+        let mut visited = BTreeSet::new();
+        fingerprint_walk(
+            &root,
+            &canonical_root,
+            1,
+            opts,
+            &exclude,
+            &mut visited,
+            &mut hasher,
+        );
+    }
+    hasher.finish()
+}
+
+fn hash_meta(hasher: &mut impl std::hash::Hasher, path: &Path) {
+    use std::hash::Hash;
+    path.hash(hasher);
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            meta.len().hash(hasher);
+            meta.is_dir().hash(hasher);
+            meta.is_file().hash(hasher);
+            meta.is_symlink().hash(hasher);
+            meta.modified().ok().hash(hasher);
+        }
+        Err(_) => 0u8.hash(hasher),
+    }
+}
+
+/// The fingerprint's walk mirrors [`walk`]'s descent rule — a directory holding a skill file
+/// is recorded, never descended into — but stats metadata only and reads nothing.
+#[allow(clippy::too_many_arguments)]
+fn fingerprint_walk(
+    dir: &Path,
+    canonical_root: &Path,
+    depth: usize,
+    opts: &DiscoveryOptions,
+    exclude: &[String],
+    visited: &mut BTreeSet<PathBuf>,
+    hasher: &mut impl std::hash::Hasher,
+) {
+    if opts.follow_symlinks {
+        let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        if !visited.insert(canonical) {
+            return;
+        }
+    }
+    let entries = match paths::sorted_entries(dir) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    for path in entries {
+        let name = match path.file_name() {
+            Some(name) => name.to_string_lossy().into_owned(),
+            None => continue,
+        };
+        if exclude.iter().any(|excluded| excluded == &name) {
+            continue;
+        }
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+        let mut is_dir = meta.is_dir();
+        if meta.file_type().is_symlink() {
+            if !opts.follow_symlinks {
+                continue;
+            }
+            match path.canonicalize() {
+                Ok(target) => {
+                    if !target.starts_with(canonical_root) {
+                        continue;
+                    }
+                    is_dir = target.is_dir();
+                }
+                Err(_) => continue,
+            }
+        }
+        if !is_dir {
+            continue;
+        }
+        hash_meta(hasher, &path);
+        match find_skill_file(&path) {
+            Some(file) => {
+                if !opts.follow_symlinks
+                    && let Ok(file_meta) = fs::symlink_metadata(&file)
+                    && file_meta.file_type().is_symlink()
+                {
+                    continue;
+                }
+                hash_meta(hasher, &file);
+            }
+            None => {
+                let below_limit = opts.max_depth == 0 || depth < opts.max_depth;
+                if below_limit {
+                    fingerprint_walk(
+                        &path,
+                        canonical_root,
+                        depth + 1,
+                        opts,
+                        exclude,
+                        visited,
+                        hasher,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -803,7 +929,7 @@ mod tests {
         let root = tmp.path().join("skills");
         write_skill(&root, "alpha", &skill_doc("alpha", "Does alpha"));
         let catalog = Catalog::discover(&opts(&root, tmp.path(), Scope::User));
-        assert_eq!(catalog.len(), 1);
+        assert_eq!(catalog.entries.len(), 1);
         let summary = catalog.resolve("alpha").expect("found");
         assert_eq!(summary.description, "Does alpha");
         assert!(summary.valid);
@@ -829,7 +955,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("temp");
         let root = tmp.path().join("does-not-exist");
         let catalog = Catalog::discover(&opts(&root, tmp.path(), Scope::User));
-        assert!(catalog.is_empty());
+        assert!(catalog.entries.is_empty());
         assert_eq!(catalog.stats.sources, 0);
         assert!(catalog.diagnostics.is_empty());
     }
@@ -844,7 +970,7 @@ mod tests {
 
         let mut shallow = opts(&root, tmp.path(), Scope::User);
         shallow.max_depth = 1;
-        assert!(Catalog::discover(&shallow).is_empty());
+        assert!(Catalog::discover(&shallow).entries.is_empty());
 
         let mut deep = opts(&root, tmp.path(), Scope::User);
         deep.max_depth = 3;
@@ -871,8 +997,9 @@ mod tests {
         assert_eq!(catalog.stats.invalid, 1);
         assert!(
             catalog
-                .diagnostics_at(DiagnosticLevel::Error)
+                .diagnostics
                 .iter()
+                .filter(|d| d.level >= DiagnosticLevel::Error)
                 .any(|d| d.message.contains("description"))
         );
     }
@@ -899,11 +1026,12 @@ mod tests {
         let root = tmp.path().join("skills");
         write_skill(&root, "Bad_Name", &skill_doc("bad-name", "d"));
         let catalog = Catalog::discover(&opts(&root, tmp.path(), Scope::User));
-        assert!(catalog.is_empty());
+        assert!(catalog.entries.is_empty());
         assert!(
             catalog
-                .diagnostics_at(DiagnosticLevel::Error)
+                .diagnostics
                 .iter()
+                .filter(|d| d.level >= DiagnosticLevel::Error)
                 .any(|d| d.message.contains("invalid skill name"))
         );
     }
@@ -930,7 +1058,7 @@ mod tests {
         assert_eq!(catalog.entries["alpha"].len(), 2);
         assert_eq!(catalog.entries["alpha"][1].scope, Scope::Project);
         assert_eq!(catalog.stats.duplicates, 1);
-        assert_eq!(catalog.conflicts().len(), 1);
+        assert!(catalog.entries.values().any(|list| list.len() > 1));
     }
 
     #[test]
@@ -947,10 +1075,9 @@ mod tests {
         assert!(!catalog.resolve("alpha").expect("alpha").enabled);
         assert!(catalog.resolve("beta").expect("beta").enabled);
         assert_eq!(catalog.stats.disabled, 1);
-        assert_eq!(catalog.disabled().len(), 1);
         assert!(
             catalog
-                .disabled()
+                .disabled_names
                 .contains(&SkillId::new("alpha").expect("id"))
         );
         assert!(!catalog.resolve("alpha").expect("alpha").enabled);
@@ -970,11 +1097,11 @@ mod tests {
         assert!(!summary.enabled);
         assert!(
             catalog
-                .diagnostics_at(DiagnosticLevel::Error)
+                .diagnostics
                 .iter()
+                .filter(|d| d.level >= DiagnosticLevel::Error)
                 .any(|d| d.message.contains("disabled list"))
         );
-        assert!(catalog.disabled().contains(&summary.name));
     }
 
     #[cfg(unix)]
@@ -1061,7 +1188,7 @@ mod tests {
         // point at the same SKILL.md.
         assert!(catalog.resolve("alpha").is_some());
         assert!(catalog.resolve("real-alpha").is_some());
-        assert_eq!(catalog.len(), 2);
+        assert_eq!(catalog.entries.len(), 2);
     }
 
     #[test]
@@ -1103,16 +1230,16 @@ mod tests {
     }
 
     #[test]
-    fn refresh_rebuilds_the_catalog() {
+    fn rediscovery_rebuilds_the_catalog() {
         let tmp = tempfile::tempdir().expect("temp");
         let root = tmp.path().join("skills");
         write_skill(&root, "alpha", &skill_doc("alpha", "d"));
         let options = opts(&root, tmp.path(), Scope::User);
-        let mut catalog = Catalog::discover(&options);
-        assert_eq!(catalog.len(), 1);
+        let catalog = Catalog::discover(&options);
+        assert_eq!(catalog.entries.len(), 1);
         write_skill(&root, "beta", &skill_doc("beta", "d"));
-        catalog.refresh(&options);
-        assert_eq!(catalog.len(), 2);
+        let catalog = Catalog::discover(&options);
+        assert_eq!(catalog.entries.len(), 2);
         assert!(catalog.resolve("beta").is_some());
     }
 
@@ -1295,9 +1422,12 @@ mod tests {
             &skill_doc("gamma", "persona-only"),
         );
 
-        let mut legacy = DiscoveryOptions::roots_only()
-            .with_state_dir(home.join("skills/.vikram"))
-            .with_trust(TrustPolicy::default());
+        let mut legacy = DiscoveryOptions {
+            include_builtin: true,
+            ..DiscoveryOptions::roots_only()
+        }
+        .with_state_dir(home.join("skills/.vikram"))
+        .with_trust(TrustPolicy::default());
         for (scope, compat, root) in paths::user_skill_dirs_at(&home) {
             legacy = legacy.with_root(scope, compat, root);
         }
@@ -1311,8 +1441,12 @@ mod tests {
             snapshot(&without_persona),
             snapshot(&Catalog::discover(&legacy))
         );
+        let on_disk: Vec<(String, PathBuf, Scope)> = snapshot(&without_persona)
+            .into_iter()
+            .filter(|(_, _, scope)| *scope != Scope::Builtin)
+            .collect();
         assert_eq!(
-            snapshot(&without_persona),
+            on_disk,
             vec![
                 (
                     "alpha".to_string(),
@@ -1349,7 +1483,12 @@ mod tests {
             Some(("absent", PersonaKind::Bot)),
         );
 
-        assert!(catalog.diagnostics_at(DiagnosticLevel::Error).is_empty());
+        assert!(
+            catalog
+                .diagnostics
+                .iter()
+                .all(|d| d.level < DiagnosticLevel::Error)
+        );
         assert_eq!(
             catalog.resolve("shared").expect("shared").scope,
             Scope::User
@@ -1360,7 +1499,67 @@ mod tests {
                 .iter()
                 .all(|summary| summary.source.persona().is_none())
         );
-        assert_eq!(catalog.stats.sources, 1);
+        // One source is the builtin tier; the only on-disk root that exists is the user one.
+        assert_eq!(catalog.stats.sources, 2);
         assert!(catalog.resolve("missing").is_none());
+    }
+
+    #[test]
+    fn the_workspace_catalog_carries_the_builtins() {
+        let tmp = tempfile::tempdir().expect("temp");
+        let workspace = tmp.path().join("ws");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&workspace).expect("workspace");
+
+        let catalog = Catalog::for_workspace_and_persona(&workspace, &home, None);
+
+        for name in ["skill-author", "skill-audit"] {
+            let summary = catalog.resolve(name).expect("builtin resolves");
+            assert_eq!(summary.scope, Scope::Builtin);
+            assert!(summary.enabled);
+        }
+        let loaded = Loader::new(Budget::default())
+            .load(catalog.resolve("skill-author").expect("winner"))
+            .expect("builtin body loads");
+        assert!(!loaded.instructions.trim().is_empty());
+    }
+
+    #[test]
+    fn the_fingerprint_tracks_skill_roots_and_the_disabled_list() {
+        let tmp = tempfile::tempdir().expect("temp");
+        let workspace = tmp.path().join("ws");
+        let home = tmp.path().join("home");
+        let fingerprint = || fingerprint_for_workspace(&workspace, &home, None);
+
+        let before = fingerprint();
+        assert_eq!(
+            before,
+            fingerprint(),
+            "unchanged roots, unchanged fingerprint"
+        );
+
+        write_skill(
+            &workspace.join("skills"),
+            "alpha",
+            &skill_doc("alpha", "from the project"),
+        );
+        let with_skill = fingerprint();
+        assert_ne!(before, with_skill);
+        assert_eq!(with_skill, fingerprint());
+
+        // Editing the skill body moves the fingerprint: the cached catalog must rediscover.
+        write_skill(
+            &workspace.join("skills"),
+            "alpha",
+            &skill_doc("alpha", "a different description"),
+        );
+        let edited = fingerprint();
+        assert_ne!(with_skill, edited);
+
+        // Toggling the disabled list moves it too, without touching any skill directory.
+        let state = home.join("skills/.vikram");
+        fs::create_dir_all(&state).expect("state dir");
+        fs::write(state.join("disabled.json"), "[\"alpha\"]").expect("disabled list");
+        assert_ne!(edited, fingerprint());
     }
 }

@@ -37,9 +37,11 @@ use crate::notify::{self, Destination, Notice};
 use crate::postbox::Postbox;
 use crate::presence::Presence;
 use crate::runner::{self, AgentRequest, RunOutcome};
-use crate::store::{Delivery, Job, JobMode, Run, RunStatus, ScheduleStore, StoreError};
+use crate::store::{Delivery, Job, JobMode, RunStatus, ScheduleStore, StoreError};
 use crate::time::{self, Millis};
-use crate::triggers::{EventBus, QuietHours, TriggerKind, URGENT_PRIORITY};
+#[cfg(test)]
+use crate::triggers::EventBus;
+use crate::triggers::{QuietHours, TriggerKind, URGENT_PRIORITY};
 use crate::worker::{Finished, Limits, TaskClass, WorkerPool};
 
 /// How often the supervisor looks for work when the caller does not say.
@@ -283,20 +285,8 @@ pub struct TickReport {
     pub kanban_reclaimed: Vec<String>,
     /// Failed cards the sweep returned to `ready` for another attempt this pass.
     pub kanban_requeued: Vec<String>,
-}
-
-impl TickReport {
-    pub fn is_quiet(&self) -> bool {
-        self.dispatched.is_empty()
-            && self.finished.is_empty()
-            && self.beats.is_empty()
-            && self.refused.is_empty()
-            && self.triggered.is_empty()
-            && self.suppressed.is_empty()
-            && self.kanban_dispatched.is_empty()
-            && self.kanban_reclaimed.is_empty()
-            && self.kanban_requeued.is_empty()
-    }
+    /// `todo` cards whose dependencies finished, promoted to `ready` this pass.
+    pub kanban_promoted: Vec<String>,
 }
 
 /// The supervisor. It owns no business logic: it asks the schedule what is due, hands execution to
@@ -314,6 +304,7 @@ pub struct Daemon {
     postbox: Postbox,
     /// Woken by [`EventBus::emit`] so a signal does not wait out the tick interval.
     wake: Arc<Notify>,
+    #[cfg(test)]
     bus: EventBus,
     /// The kanban board on the same `vikram.db`, opened lazily: a home that has never run the
     /// runtime has no file to open, and the sweep stays out of its way until one exists.
@@ -328,6 +319,7 @@ impl Daemon {
         let pool = WorkerPool::new(Limits::default());
         let results = pool.take_results().expect("a fresh pool owns its results");
         let wake = Arc::new(Notify::new());
+        #[cfg(test)]
         let bus = EventBus::new(store.clone(), wake.clone());
         Self {
             postbox: Postbox::new(store.clone()),
@@ -341,6 +333,7 @@ impl Daemon {
             running: Vec::new(),
             results,
             wake,
+            #[cfg(test)]
             bus,
             board: None,
             kanban_running: Vec::new(),
@@ -370,32 +363,14 @@ impl Daemon {
         self
     }
 
-    pub fn jobs(&self) -> &JobManager {
-        &self.jobs
-    }
-
-    pub fn pool(&self) -> &WorkerPool {
-        &self.pool
-    }
-
-    pub fn store(&self) -> &ScheduleStore {
-        &self.store
-    }
-
-    pub fn home(&self) -> &Path {
-        &self.home
-    }
-
     /// The bus internal emitters and external signals share. Emitting through it validates the
     /// trigger kind (deny-first) and wakes the run loop when it is waiting between ticks.
+    #[cfg(test)]
     pub fn bus(&self) -> EventBus {
         self.bus.clone()
     }
 
-    pub fn tick_ms(&self) -> u64 {
-        self.tick_ms
-    }
-
+    #[cfg(test)]
     pub fn in_flight(&self) -> usize {
         self.running.len()
     }
@@ -571,14 +546,20 @@ impl Daemon {
     /// What this does *not* do is invent a second executor: the work is `runner::run_agent`,
     /// the ceiling is the pool's `Agent` class shared with scheduled turns, and the card's own
     /// `kanban.*` tools are how the worker reports. A card the turn leaves `running` is
-    /// settled here; `todo` cards have no dependency model to promote on, and `review` cards
-    /// wait for a human by design.
+    /// settled here; `review` cards wait for a human by design. `todo` cards promote to
+    /// `ready` once every dependency has finished — one bounded pass per sweep, so a chain
+    /// advances one link per tick and a cycle simply never promotes.
     fn kanban_sweep(&mut self, now: Millis, report: &mut TickReport) -> Result<(), StoreError> {
         let Some(board) = self.board()? else {
             return Ok(());
         };
         let stale_before = now.saturating_sub(KANBAN_STALE_MS).max(0) as u64;
         let now_u64 = now.max(0) as u64;
+        for card in board.promote_ready_kanban_cards(now_u64)? {
+            self.store
+                .audit("kanban.promote", card.id.as_str(), "ready", now)?;
+            report.kanban_promoted.push(card.id.as_str().to_owned());
+        }
         for card in board.reclaim_stale_kanban_cards(stale_before, KANBAN_MAX_ATTEMPTS, now_u64)? {
             self.store
                 .audit("kanban.reclaim", card.id.as_str(), &card.status, now)?;
@@ -844,8 +825,7 @@ impl Daemon {
                         session: None,
                         at: now,
                     };
-                    let delivered =
-                        notify::deliver(&Destination::Local, &notice, &self.home, None).await;
+                    let delivered = notify::deliver(&Destination::Local, &notice, &self.home).await;
                     report.delivered.push((subject, delivered.delivered));
                 }
                 report.triggered.extend(armed);
@@ -1123,7 +1103,7 @@ impl Daemon {
                             },
                         }
                     }
-                    _ => notify::deliver(&destination, &notice, &self.home, None).await,
+                    _ => notify::deliver(&destination, &notice, &self.home).await,
                 };
                 // `none` is a job that was never meant to report anywhere: recording that as
                 // delivered would claim a delivery that by definition never happened.
@@ -1186,8 +1166,7 @@ impl Daemon {
                                 at: beat.at,
                             };
                             let delivered =
-                                notify::deliver(&Destination::Local, &notice, &self.home, None)
-                                    .await;
+                                notify::deliver(&Destination::Local, &notice, &self.home).await;
                             report
                                 .delivered
                                 .push((subject.clone(), delivered.delivered));
@@ -1381,18 +1360,12 @@ fn file_stamp(meta: &std::fs::Metadata) -> String {
     format!("{modified}:{}", meta.len())
 }
 
-/// A job and its run, for callers that want to show both without a second lookup.
-pub fn pair(store: &ScheduleStore, job_id: &str) -> Option<(Job, Vec<Run>)> {
-    let job = store.get_job(job_id).ok().flatten()?;
-    let runs = store.runs_for(job_id, 5).unwrap_or_default();
-    Some((job, runs))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::jobs::NewJob;
     use crate::presence::Liveness;
+    use vikram_store::{KANBAN_DONE, KANBAN_TODO};
 
     fn store() -> ScheduleStore {
         let store = ScheduleStore::open_in_memory().unwrap();
@@ -2452,6 +2425,45 @@ mod tests {
         assert_eq!(card.status, KANBAN_READY);
         assert_eq!(card.assignee.as_deref(), Some("worker-a"));
         assert!(card.notes.contains("reclaimed"), "{}", card.notes);
+    }
+
+    #[tokio::test]
+    async fn a_todo_card_whose_dependencies_finished_is_promoted() {
+        let store = store();
+        let dir = home();
+        let board = board(dir.path());
+        let mut dep = kanban_row("kanban-dep", KANBAN_DONE);
+        dep.depends_on = String::new();
+        board.create_kanban_card(&dep).unwrap();
+        let mut waiting = kanban_row("kanban-waiting", KANBAN_TODO);
+        waiting.depends_on = "kanban-dep".to_string();
+        // Assigned away from the dispatcher so the same sweep promotes it but does not claim it.
+        waiting.assignee = Some("bot-x".to_string());
+        board.create_kanban_card(&waiting).unwrap();
+        let mut stuck = kanban_row("kanban-stuck", KANBAN_TODO);
+        stuck.depends_on = "kanban-missing".to_string();
+        board.create_kanban_card(&stuck).unwrap();
+
+        let mut daemon = Daemon::new(store, dir.path()).with_tick_ms(50);
+        let report = daemon.tick(time::now_ms()).await.unwrap();
+        assert_eq!(report.kanban_promoted, vec!["kanban-waiting".to_string()]);
+        assert_eq!(
+            board
+                .get_kanban_card(&KanbanCardId::new("kanban-waiting"))
+                .unwrap()
+                .unwrap()
+                .status,
+            KANBAN_READY
+        );
+        assert_eq!(
+            board
+                .get_kanban_card(&KanbanCardId::new("kanban-stuck"))
+                .unwrap()
+                .unwrap()
+                .status,
+            KANBAN_TODO,
+            "an unfinished dependency keeps the card todo"
+        );
     }
 
     #[tokio::test]

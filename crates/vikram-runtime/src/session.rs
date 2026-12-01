@@ -4,7 +4,7 @@
 //! interface and the turn task, which is why switching a view can never destroy it: dropping a
 //! snapshot does not drop the session.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -14,7 +14,7 @@ use vikram_store::{SessionRow, TITLE_MANUAL};
 
 use crate::context_engine::{ContextAnchor, TokenEstimator};
 
-use crate::types::{ActivityEvent, SessionSnapshot, TurnState};
+use crate::types::{ActivityEvent, SessionSnapshot, TurnOutcome, TurnState};
 
 /// How long a gated prompt — an approval request or an `ask_user` question — may sit unanswered
 /// before the turn gives up on it. A prompt with no human at it used to hold the session's single
@@ -55,6 +55,10 @@ pub struct SessionRuntime {
     pub model: Mutex<Option<String>>,
     pub messages: Mutex<Vec<Message>>,
     pub turn: Mutex<TurnState>,
+    /// How the last turn ended, cleared when the next one starts. `turn` says whether the session
+    /// is busy; this says what the last turn amounted to, and it is the only place an interface can
+    /// learn that a session's recent answer was cut off, refused or failed.
+    pub last_outcome: Mutex<Option<TurnOutcome>>,
     pub tokens: Mutex<TokenMeter>,
     /// Token accounting and compaction state for this conversation only.
     pub context: Mutex<ContextState>,
@@ -116,6 +120,10 @@ pub struct SessionRuntime {
     /// How long a gated prompt may wait before it counts as expired. See
     /// [`DEFAULT_PROMPT_TIMEOUT_MS`].
     prompt_timeout_ms: AtomicU64,
+    /// Names of the context artifacts (memories, skills) injected into this session's
+    /// in-flight turn, accumulated across provider rounds and drained by the learning
+    /// pipeline at turn end so an experience records what the model actually saw.
+    context_artifacts: Mutex<BTreeSet<String>>,
 }
 
 impl SessionRuntime {
@@ -131,6 +139,7 @@ impl SessionRuntime {
             model: Mutex::new(row.model),
             messages: Mutex::new(Vec::new()),
             turn: Mutex::new(TurnState::Idle),
+            last_outcome: Mutex::new(None),
             tokens: Mutex::new(TokenMeter::default()),
             context: Mutex::new(ContextState::default()),
             cancel: Mutex::new(CancellationToken::new()),
@@ -158,7 +167,34 @@ impl SessionRuntime {
             turn_claimed: AtomicBool::new(false),
             prompt_timeout: AtomicBool::new(false),
             prompt_timeout_ms: AtomicU64::new(DEFAULT_PROMPT_TIMEOUT_MS),
+            context_artifacts: Mutex::new(BTreeSet::new()),
         }
+    }
+
+    /// Record context artifacts injected this turn (`memory:<scope>:<key>`, `skill:<name>`).
+    /// Bounded: attribution is a signal, not an inventory.
+    pub fn note_context_artifacts(&self, artifacts: impl IntoIterator<Item = String>) {
+        let mut guard = self.context_artifacts.lock().unwrap_or_else(|e| {
+            eprintln!("vikram: session context artifacts lock mutex poisoned; recovering");
+            e.into_inner()
+        });
+        for artifact in artifacts {
+            if guard.len() >= 64 {
+                break;
+            }
+            guard.insert(artifact);
+        }
+    }
+
+    /// Take the artifacts recorded since the last drain — once per turn, by the learning
+    /// pipeline, which turns them into experience metadata.
+    pub fn drain_context_artifacts(&self) -> Vec<String> {
+        std::mem::take(&mut *self.context_artifacts.lock().unwrap_or_else(|e| {
+            eprintln!("vikram: session context artifacts lock mutex poisoned; recovering");
+            e.into_inner()
+        }))
+        .into_iter()
+        .collect()
     }
 
     pub fn title_source(&self) -> String {
@@ -455,6 +491,15 @@ impl SessionRuntime {
             eprintln!("vikram: session turn lock mutex poisoned; recovering");
             e.into_inner()
         }) = state;
+    }
+
+    /// How the last turn ended, or `None` while one is running (and for a session that has not had
+    /// one yet). This is the verdict; [`Self::turn`] is only the activity.
+    pub fn last_outcome(&self) -> Option<TurnOutcome> {
+        *self.last_outcome.lock().unwrap_or_else(|e| {
+            eprintln!("vikram: session outcome lock mutex poisoned; recovering");
+            e.into_inner()
+        })
     }
 
     pub fn is_busy(&self) -> bool {
@@ -888,15 +933,29 @@ impl SessionRuntime {
         // Cleared in place, not replaced: the turn snapshots this token before calling
         // `begin_turn`, and a fresh token would leave that clone cancelled for the whole turn.
         cancel.reset();
+        // An expiration belongs to the turn whose prompt timed out. A turn that exits through a
+        // break the `take_prompt_timeout` check never reached would otherwise hand the next turn
+        // a stale flag and end it `PromptTimeout` for a prompt nobody was waiting on.
+        self.prompt_timeout.store(false, Ordering::SeqCst);
         *self.turn_started_ms.lock().unwrap_or_else(|e| {
             eprintln!("vikram: session started lock mutex poisoned; recovering");
             e.into_inner()
         }) = Some(now_ms);
+        *self.last_outcome.lock().unwrap_or_else(|e| {
+            eprintln!("vikram: session outcome lock mutex poisoned; recovering");
+            e.into_inner()
+        }) = None;
         self.set_turn(TurnState::Streaming);
     }
 
-    pub fn finish_turn(&self, state: TurnState, now_ms: u64) {
-        self.set_turn(state);
+    /// Close the turn. `outcome` is the verdict and is kept; the activity state returns to `Idle`,
+    /// because a finished, a refused and a truncated turn are all "not running" in the same way.
+    pub fn finish_turn(&self, outcome: TurnOutcome, now_ms: u64) {
+        self.set_turn(TurnState::Idle);
+        *self.last_outcome.lock().unwrap_or_else(|e| {
+            eprintln!("vikram: session outcome lock mutex poisoned; recovering");
+            e.into_inner()
+        }) = Some(outcome);
         let started = self
             .turn_started_ms
             .lock()
@@ -942,6 +1001,7 @@ impl SessionRuntime {
             model: self.model(),
             messages: self.messages(),
             turn: self.turn(),
+            outcome: self.last_outcome(),
             tokens: self.token_snapshot(),
             created_ms: self.created_ms,
             updated_ms: self.updated_ms.load(Ordering::Relaxed),
@@ -991,13 +1051,39 @@ mod tests {
         })
     }
 
+    /// `TurnState` says what the runtime is doing, so a session that has finished a turn is simply
+    /// idle — whatever the verdict was. The verdict is recorded beside it, once, so no caller has to
+    /// read the answer text to find out whether the answer can be trusted.
+    #[test]
+    fn finishing_a_turn_records_the_verdict_and_leaves_the_session_idle() {
+        for verdict in [
+            TurnOutcome::Completed,
+            TurnOutcome::Cancelled,
+            TurnOutcome::Truncated,
+            TurnOutcome::Refused,
+            TurnOutcome::BudgetExhausted,
+            TurnOutcome::PromptTimeout,
+            TurnOutcome::Failed,
+            TurnOutcome::Indeterminate,
+        ] {
+            let s = session();
+            assert_eq!(s.last_outcome(), None, "a session starts with no verdict");
+            s.begin_turn(1);
+            assert_eq!(s.turn(), TurnState::Streaming);
+            assert_eq!(s.last_outcome(), None, "a running turn has no verdict yet");
+            s.finish_turn(verdict, 2);
+            assert_eq!(s.turn(), TurnState::Idle, "{verdict:?}");
+            assert_eq!(s.last_outcome(), Some(verdict));
+        }
+    }
+
     #[test]
     fn busy_only_covers_states_that_hold_a_turn_open() {
         let s = session();
         assert!(!s.is_busy());
         s.set_turn(TurnState::Streaming);
         assert!(s.is_busy());
-        s.set_turn(TurnState::Failed);
+        s.set_turn(TurnState::Idle);
         assert!(!s.is_busy());
     }
 
@@ -1059,6 +1145,26 @@ mod tests {
         s.steer("still steering".into());
         s.steer_to_queue();
         assert_eq!(s.pending_steer().as_deref(), Some("still steering"));
+    }
+
+    /// A turn that ends through a break the `take_prompt_timeout` check never reached — a worker
+    /// budget, a cancel, max steps — leaves the flag set. The next turn must not inherit it:
+    /// `begin_turn` is the boundary the expiration cannot cross.
+    #[test]
+    fn begin_turn_clears_a_prompt_timeout_the_last_turn_never_spent() {
+        let s = session();
+        s.begin_turn(1);
+        s.note_prompt_timeout();
+        s.finish_turn(TurnOutcome::BudgetExhausted, 2);
+        // The flag is still there: nothing in this turn read it.
+        assert!(s.take_prompt_timeout());
+
+        s.note_prompt_timeout();
+        s.begin_turn(3);
+        assert!(
+            !s.take_prompt_timeout(),
+            "a stale expiration must not end a turn that never waited on a prompt"
+        );
     }
 
     #[test]

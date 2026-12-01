@@ -51,6 +51,17 @@ fn opt_text(args: &Value, key: &str) -> Result<Option<String>, VikramError> {
     }
 }
 
+/// Whether `caller` may see or act on `record`: the session that spawned the worker, the
+/// worker's own session, or no session at all (an operator-driven call). Worker ids are
+/// sequential, so "knows the id" is not authorization — without this check any session could
+/// read, drain, resume or stop another team's workers.
+pub(crate) fn caller_may_touch(caller: Option<&SessionId>, record: &WorkerRecord) -> bool {
+    match caller {
+        None => true,
+        Some(session) => *session == record.parent || *session == record.session,
+    }
+}
+
 /// The workers this call can see: the ones the calling session spawned, plus the caller itself when
 /// it is a worker (so a worker can look at its own record). No session means no parent to filter
 /// by — an operator-driven call sees the whole registry.
@@ -265,7 +276,7 @@ impl Tool for WorkerList {
         let mut out = vec![header];
         out.extend(lines.iter().map(|record| line(runtime, record)));
         Ok(ToolOutput {
-            content: truncated(out.join("\n")),
+            content: carried(out.join("\n"), ctx),
             ok: true,
         })
     }
@@ -327,6 +338,12 @@ impl Tool for WorkerInspect {
                 ok: false,
             });
         };
+        if !caller_may_touch(ctx.session.as_ref(), &record) {
+            return Ok(ToolOutput {
+                content: format!("worker `{worker}` is not on this session's board"),
+                ok: false,
+            });
+        }
         let mut out = vec![
             format!("worker {}", record.id),
             format!(
@@ -378,7 +395,7 @@ impl Tool for WorkerInspect {
             },
         });
         Ok(ToolOutput {
-            content: truncated(out.join("\n")),
+            content: carried(out.join("\n"), ctx),
             ok: true,
         })
     }
@@ -444,6 +461,14 @@ impl Tool for WorkerStop {
                 ok: false,
             });
         };
+        if !caller_may_touch(ctx.session.as_ref(), &record) {
+            return Ok(ToolOutput {
+                content: format!(
+                    "worker `{worker}` is not on this session's board; nothing was stopped"
+                ),
+                ok: false,
+            });
+        }
         if record.status != WorkerStatus::Running {
             let content = match (&record.status, &record.artifact) {
                 (WorkerStatus::Done, Some(artifact)) => format!(
@@ -541,6 +566,8 @@ mod tests {
                 boundary: "never edit a file".into(),
                 model: None,
                 effort: None,
+                acceptance_criteria: None,
+                verify_command: None,
             },
             scope: CapabilityScope::default(),
             session: SessionId::new(session),
@@ -553,6 +580,7 @@ mod tests {
             notes: Vec::new(),
             // Two minutes old, so every line has an age to report rather than "just now".
             heartbeat_ms: crate::types::now_ms().saturating_sub(120_000),
+            verify_retried: false,
         }
     }
 
@@ -969,6 +997,54 @@ mod tests {
         ] {
             assert!(matches!(err, VikramError::ToolInput(_)), "{err:?}");
             assert!(err.to_string().contains("worker"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn another_sessions_worker_is_not_reachable_by_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let handle = runtime(dir.path()).await;
+        handle.inner.workers.insert(worker(
+            "wrk-live",
+            "ses-live",
+            "ses-parent",
+            WorkerStatus::Running,
+        ));
+        let foreign = ctx(&handle, Some("ses-intruder"));
+
+        for out in [
+            WorkerInspect
+                .run(&json!({"worker": "wrk-live"}), &foreign)
+                .unwrap(),
+            WorkerStop
+                .run(&json!({"worker": "wrk-live"}), &foreign)
+                .unwrap(),
+        ] {
+            assert!(!out.ok, "{}", out.content);
+            assert!(
+                out.content.contains("not on this session's board"),
+                "{}",
+                out.content
+            );
+        }
+        assert_eq!(
+            handle
+                .inner
+                .workers
+                .by_id(&WorkerId::new("wrk-live"))
+                .unwrap()
+                .status,
+            WorkerStatus::Running,
+            "a foreign stop touched nothing"
+        );
+
+        // The parent and the worker itself are still on the board.
+        for session in ["ses-parent", "ses-live"] {
+            let out = WorkerInspect
+                .run(&json!({"worker": "wrk-live"}), &ctx(&handle, Some(session)))
+                .unwrap();
+            assert!(out.ok, "{session}: {}", out.content);
         }
     }
 

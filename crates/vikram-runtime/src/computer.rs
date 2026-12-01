@@ -55,6 +55,22 @@ pub const OCR_TIMEOUT_SECS: u64 = 30;
 /// of the eight threads, leaving two for the interface.
 const LOOK_THREADS: usize = 6;
 
+/// The longest edge a frame keeps after the GPU pre-shrink: a 4K capture is folded to 1080p on
+/// the iGPU before the CPU engine sees it. A frame already inside this bound goes to Mirage
+/// unchanged — the box filter costs more than the model saves below it.
+const GPU_DESCRIBE_MAX_EDGE: u32 = 1920;
+
+/// Below a full HD frame's worth of pixels the GPU round trip is not worth it even when the long
+/// edge is large (a panoramic strip, for instance).
+const GPU_DESCRIBE_MIN_PIXELS: u64 = 1920 * 1080;
+
+/// The largest integer downscale factor tried: past this a frame is shrunk beyond what Mirage's
+/// coarse regions can use, and a dimension that shares no factor with it is left alone.
+const GPU_DESCRIBE_MAX_SCALE: u32 = 8;
+
+/// The smallest side a shrunk frame may keep: under this the model reads noise, not a screen.
+const GPU_DESCRIBE_MIN_SIDE: u32 = 320;
+
 /// Longer than this and `xdotool type` is measured in minutes rather than seconds.
 const MAX_TYPED_CHARS: usize = 10_000;
 /// Clipboard payloads are bounded too: `wl-copy`/`xclip` read all of stdin, and an unbounded paste
@@ -829,9 +845,75 @@ fn describe_frame(weights: &Path, frame: &RgbFrame) -> Result<String, String> {
         ),
         other => format!("Cactus Mirage cannot open {}: {other}", weights.display()),
     })?;
+    // Mirage is CPU-only and its cost grows with the pixel count, so a capture larger than a
+    // desktop frame is shrunk on the iGPU first when one is available; `None` means "describe
+    // the original", which is also every answer on a machine without a GPU.
+    let shrunk = gpu_preshrunk(frame);
+    let frame = shrunk.as_ref().unwrap_or(frame);
     engine
         .describe(&frame.rgb, frame.width, frame.height)
         .map_err(describe_failure)
+}
+
+/// The integer factor [`gpu_preshrunk`] would downscale by, or `None` when the frame is already
+/// small enough or no factor divides both sides while fitting the edge cap.
+fn preshrink_scale(width: u32, height: u32) -> Option<u32> {
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels <= GPU_DESCRIBE_MIN_PIXELS
+        || width.max(height) <= GPU_DESCRIBE_MAX_EDGE
+        || width.min(height) < GPU_DESCRIBE_MIN_SIDE
+    {
+        return None;
+    }
+    (2..=GPU_DESCRIBE_MAX_SCALE).find(|scale| {
+        width.is_multiple_of(*scale)
+            && height.is_multiple_of(*scale)
+            && width / *scale <= GPU_DESCRIBE_MAX_EDGE
+            && height / *scale <= GPU_DESCRIBE_MAX_EDGE
+            && width / *scale >= GPU_DESCRIBE_MIN_SIDE
+            && height / *scale >= GPU_DESCRIBE_MIN_SIDE
+    })
+}
+
+/// Pack 8-bit RGB triples into RGBA with a fully opaque alpha, the layout `vikram-gpu` works in.
+fn rgb_to_rgba(rgb: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rgb.len() / 3 * 4);
+    for pixel in rgb.as_chunks::<3>().0 {
+        out.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+    }
+    out
+}
+
+/// The inverse of [`rgb_to_rgba`]; `None` on a buffer that is not whole RGBA pixels.
+fn rgba_to_rgb(rgba: &[u8]) -> Option<Vec<u8>> {
+    if !rgba.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(rgba.len() / 4 * 3);
+    for pixel in rgba.as_chunks::<4>().0 {
+        out.extend_from_slice(&pixel[..3]);
+    }
+    Some(out)
+}
+
+/// A downscaled copy of `frame` produced on the iGPU, or `None` when the GPU path cannot run.
+///
+/// Every failure — no adapter, an awkward size, a driver error — is `None`, and the caller then
+/// describes the original frame exactly as before, so the CPU path stays the default everywhere
+/// the GPU is absent or refuses the work.
+fn gpu_preshrunk(frame: &RgbFrame) -> Option<RgbFrame> {
+    let scale = preshrink_scale(frame.width, frame.height)?;
+    let mut gpu = vikram_gpu::Gpu::open().ok()?;
+    let rgba = rgb_to_rgba(&frame.rgb);
+    let scaled = gpu
+        .downscale(&rgba, frame.width, frame.height, scale)
+        .ok()?;
+    let rgb = rgba_to_rgb(&scaled.rgba)?;
+    Some(RgbFrame {
+        width: scaled.width,
+        height: scaled.height,
+        rgb,
+    })
 }
 
 /// Tell the engine's "needs more room" answer apart from a real failure.
@@ -2870,5 +2952,33 @@ mod tests {
             json.trim_start().starts_with('{'),
             "not a JSON record: {json}"
         );
+    }
+
+    #[test]
+    fn preshrink_scale_folds_only_frames_beyond_desktop_size() {
+        // A desktop frame and anything smaller is described as captured.
+        assert_eq!(preshrink_scale(1920, 1080), None);
+        assert_eq!(preshrink_scale(1280, 720), None);
+        // A 4K capture halves to exactly 1080p.
+        assert_eq!(preshrink_scale(3840, 2160), Some(2));
+        // 1440p and ultrawide captures shrink under the edge cap too.
+        assert_eq!(preshrink_scale(2560, 1440), Some(2));
+        assert_eq!(preshrink_scale(3440, 1440), Some(2));
+        // A size no tried factor divides is left for the CPU path, not approximated.
+        assert_eq!(preshrink_scale(3841, 2160), None);
+        // A panoramic strip has few pixels despite its long edge.
+        assert_eq!(preshrink_scale(4000, 400), None);
+        // A frame that would shrink below the usable side is refused.
+        assert_eq!(preshrink_scale(3840, 300), None);
+    }
+
+    #[test]
+    fn rgb_rgba_round_trip_preserves_every_channel() {
+        let rgb = vec![1u8, 2, 3, 250, 128, 0, 7, 9, 11];
+        let rgba = rgb_to_rgba(&rgb);
+        assert_eq!(rgba.len(), 12);
+        assert_eq!(&rgba[3..4], &[255]);
+        assert_eq!(rgba_to_rgb(&rgba).expect("whole pixels"), rgb);
+        assert!(rgba_to_rgb(&rgba[..5]).is_none(), "not whole pixels");
     }
 }

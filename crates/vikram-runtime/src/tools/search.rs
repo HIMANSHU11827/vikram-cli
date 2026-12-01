@@ -76,7 +76,7 @@ impl Tool for SearchText {
             gather(&root, &ctx.workspace_root, &pattern, overrides, max_results);
         let content = render(&files, overflow, &query, context_lines);
         Ok(ToolOutput {
-            content: truncated(content),
+            content: carried(content, ctx),
             ok: true,
         })
     }

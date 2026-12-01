@@ -107,11 +107,9 @@ impl MemoryProvider for BuiltInMemoryProvider {
     }
 
     fn prefetch(&self, query: &str, session_id: &str) -> String {
-        let terms: Vec<String> = query
-            .split_whitespace()
-            .map(|s| s.to_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
+        // Same term hygiene as production recall: stopwords, sub-4-letter tokens and
+        // duplicates would otherwise turn "the" or "a" into a match-everything sweep.
+        let terms = crate::runtime::RuntimeInner::retrieval_terms(query);
         let mut lines = Vec::new();
         if !terms.is_empty() {
             let scopes = vec!["global".to_owned(), session_id.to_owned()];
@@ -170,6 +168,305 @@ impl MemoryProvider for BuiltInMemoryProvider {
     }
 }
 
+/// mem0 Platform REST backend (<https://docs.mem0.ai/api-reference>). Selected with
+/// `memory_provider = "mem0"`; credentials come from `MEM0_API_KEY` and the base URL from
+/// `MEM0_API_URL` (default `https://api.mem0.ai`) so secrets never sit in the config file.
+/// All calls are best-effort: a mem0 outage degrades recall to empty, never fails a turn.
+///
+/// The provider is `Clone`-cheap: warm-up threads share the client, cache cell and endpoint
+/// through one `Arc`, so a spawned search can feed the next `prefetch` without the manager
+/// holding a second provider slot.
+pub struct Mem0Provider {
+    inner: std::sync::Arc<Mem0Inner>,
+}
+
+struct Mem0Inner {
+    client: reqwest::blocking::Client,
+    base_url: String,
+    api_key: String,
+    session_id: Mutex<Option<String>>,
+    prefetched: Mutex<Option<(String, String, String)>>,
+}
+
+impl Clone for Mem0Provider {
+    fn clone(&self) -> Self {
+        Self {
+            inner: std::sync::Arc::clone(&self.inner),
+        }
+    }
+}
+
+/// mem0 `user_id` scopes every call to the live session so one install does not leak
+/// memories across sessions. Only word characters survive — session ids carry `:` and `/`.
+fn mem0_scope(session_id: &str) -> String {
+    let scope: String = session_id
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    scope.trim_matches('-').to_owned()
+}
+
+fn mem0_memory_text(item: &Value) -> Option<String> {
+    for key in ["memory", "text", "content", "fact"] {
+        if let Some(text) = item.get(key).and_then(Value::as_str) {
+            let text = text.trim();
+            if !text.is_empty() {
+                return Some(text.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn mem0_format_results(results: &[Value]) -> String {
+    results
+        .iter()
+        .filter_map(mem0_memory_text)
+        .map(|text| format!("- [mem0] {text}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+impl Mem0Provider {
+    pub fn new(base_url: &str, api_key: &str) -> crate::Result<Self> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .use_preconfigured_tls(crate::tls_config())
+            .build()
+            .map_err(|e| crate::RuntimeError::Config {
+                path: crate::config::config_path(),
+                reason: format!("mem0 http client: {e}"),
+            })?;
+        Ok(Self {
+            inner: std::sync::Arc::new(Mem0Inner {
+                client,
+                base_url: base_url.trim().trim_end_matches('/').to_owned(),
+                api_key: api_key.to_owned(),
+                session_id: Mutex::new(None),
+                prefetched: Mutex::new(None),
+            }),
+        })
+    }
+
+    /// Credentials from the environment: `MEM0_API_KEY` is required, `MEM0_API_URL` defaults
+    /// to the hosted Platform. Returns `None` when no key is configured.
+    pub fn from_env() -> Option<Self> {
+        let api_key = std::env::var("MEM0_API_KEY").ok()?;
+        if api_key.trim().is_empty() {
+            return None;
+        }
+        let base_url = std::env::var("MEM0_API_URL")
+            .ok()
+            .filter(|url| !url.trim().is_empty())
+            .unwrap_or_else(|| "https://api.mem0.ai".to_owned());
+        Self::new(&base_url, &api_key).ok()
+    }
+
+    fn post(inner: &Mem0Inner, path: &str, body: &Value) -> Result<Value, String> {
+        let url = format!("{}{path}", inner.base_url);
+        let response = inner
+            .client
+            .post(&url)
+            .header("Authorization", format!("Token {}", inner.api_key))
+            .header("Accept", "application/json")
+            .json(body)
+            .send()
+            .map_err(|e| format!("mem0 request failed: {e}"))?;
+        let status = response.status();
+        let text = response
+            .text()
+            .map_err(|e| format!("mem0 response read failed: {e}"))?;
+        if !status.is_success() {
+            let snippet: String = text.chars().take(200).collect();
+            return Err(format!("mem0 {path} returned {status}: {snippet}"));
+        }
+        serde_json::from_str(&text).map_err(|e| format!("mem0 {path} returned non-JSON: {e}"))
+    }
+
+    /// `POST /v3/memories/search/` — hybrid retrieval scoped to `user_id`. Returns the raw
+    /// `results` array; callers format it.
+    fn search(&self, query: &str, session_id: &str) -> Result<Vec<Value>, String> {
+        if query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let body = serde_json::json!({
+            "query": query,
+            "filters": {"user_id": mem0_scope(session_id)},
+            "top_k": 8,
+        });
+        let response = Self::post(&self.inner, "/v3/memories/search/", &body)?;
+        Ok(response
+            .get("results")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// `POST /v3/memories/add/` with `infer: false` stores the text verbatim — the right
+    /// shape for an explicit "remember this" rather than letting mem0 re-extract facts.
+    fn add_verbatim(&self, content: &str, session_id: &str) -> Result<(), String> {
+        let body = serde_json::json!({
+            "user_id": mem0_scope(session_id),
+            "messages": [{"role": "user", "content": content}],
+            "infer": false,
+        });
+        Self::post(&self.inner, "/v3/memories/add/", &body).map(|_| ())
+    }
+
+    /// `POST /v3/memories/add/` letting mem0 extract facts from a full turn. Asynchronous
+    /// server-side; the response event id is not polled.
+    fn add_turn(&self, user_content: &str, assistant_content: &str, session_id: &str) {
+        let body = serde_json::json!({
+            "user_id": mem0_scope(session_id),
+            "messages": [
+                {"role": "user", "content": user_content},
+                {"role": "assistant", "content": assistant_content},
+            ],
+        });
+        let _ = Self::post(&self.inner, "/v3/memories/add/", &body);
+    }
+}
+
+impl MemoryProvider for Mem0Provider {
+    fn name(&self) -> &str {
+        "mem0"
+    }
+
+    fn is_available(&self) -> bool {
+        !self.inner.api_key.is_empty() && !self.inner.base_url.is_empty()
+    }
+
+    fn initialize(&self, session_id: &str) {
+        if let Ok(mut guard) = self.inner.session_id.lock() {
+            *guard = Some(session_id.to_owned());
+        }
+    }
+
+    fn prefetch(&self, query: &str, session_id: &str) -> String {
+        let cached = self
+            .inner
+            .prefetched
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+            .filter(|(q, s, _)| q == query && s == session_id)
+            .map(|(_, _, result)| result);
+        if let Some(result) = cached {
+            return result;
+        }
+        match self.search(query, session_id) {
+            Ok(results) => mem0_format_results(&results),
+            Err(_) => String::new(),
+        }
+    }
+
+    fn queue_prefetch(&self, query: &str, session_id: &str) {
+        if query.trim().is_empty() {
+            return;
+        }
+        let query = query.to_owned();
+        let session_id = session_id.to_owned();
+        // The provider is Sync but the HTTP call is blocking: warm the cache off-thread so
+        // turn start never stalls on mem0 latency. `prefetch` falls back to a direct call.
+        let warmed = self.clone();
+        std::thread::spawn(move || {
+            if let Ok(results) = warmed.search(&query, &session_id) {
+                let result = mem0_format_results(&results);
+                if let Ok(mut guard) = warmed.inner.prefetched.lock() {
+                    *guard = Some((query, session_id, result));
+                }
+            }
+        });
+    }
+
+    fn sync_turn(&self, user_content: &str, assistant_content: &str, session_id: &str) {
+        if user_content.trim().is_empty() && assistant_content.trim().is_empty() {
+            return;
+        }
+        let user = user_content.to_owned();
+        let assistant = assistant_content.to_owned();
+        let session = session_id.to_owned();
+        let provider = self.clone();
+        std::thread::spawn(move || provider.add_turn(&user, &assistant, &session));
+    }
+
+    fn get_tool_schemas(&self) -> Vec<Value> {
+        vec![
+            serde_json::json!({
+                "name": "mem0_search",
+                "description": "Search the mem0 memory store for relevant facts, preferences, and context.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "What to look for in memory."}
+                    },
+                    "required": ["query"],
+                    "additionalProperties": false
+                }
+            }),
+            serde_json::json!({
+                "name": "mem0_remember",
+                "description": "Store a fact verbatim in the mem0 memory store.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "content": {"type": "string", "description": "The fact to remember."}
+                    },
+                    "required": ["content"],
+                    "additionalProperties": false
+                }
+            }),
+        ]
+    }
+
+    fn handle_tool_call(&self, tool_name: &str, args: &Value) -> String {
+        let session_id = self
+            .inner
+            .session_id
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .unwrap_or_else(|| "vikram".to_owned());
+        match tool_name {
+            "mem0_search" => {
+                let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+                match self.search(query, &session_id) {
+                    Ok(results) => serde_json::json!({
+                        "results": results.iter().filter_map(|item| {
+                            mem0_memory_text(item).map(|text| serde_json::json!({"memory": text}))
+                        }).collect::<Vec<_>>()
+                    })
+                    .to_string(),
+                    Err(e) => serde_json::json!({"error": e}).to_string(),
+                }
+            }
+            "mem0_remember" => {
+                let content = args.get("content").and_then(Value::as_str).unwrap_or("");
+                match self.add_verbatim(content, &session_id) {
+                    Ok(()) => serde_json::json!({"stored": true}).to_string(),
+                    Err(e) => serde_json::json!({"error": e}).to_string(),
+                }
+            }
+            other => {
+                serde_json::json!({"error": format!("unknown mem0 tool `{other}`")}).to_string()
+            }
+        }
+    }
+}
+
+/// `is_available` is provider code like everything else on this trait: a panic must not take
+/// the whole fan-out down, and a provider that cannot say it is up is treated as down.
+fn provider_available(p: &dyn MemoryProvider) -> bool {
+    catch_unwind(AssertUnwindSafe(|| p.is_available())).unwrap_or(false)
+}
+
 #[derive(Default)]
 pub struct MemoryProviderManager {
     providers: Vec<Box<dyn MemoryProvider>>,
@@ -182,16 +479,29 @@ impl MemoryProviderManager {
         Self::default()
     }
 
-    /// Build the memory backend `config.memory_provider` names. Only `builtin` ships in this
-    /// build; any other name is an error, not a silent fall back to no memory.
+    /// Build the memory backend `config.memory_provider` names. `builtin` is always
+    /// available; `mem0` builds the REST provider from `MEM0_API_KEY`/`MEM0_API_URL` and
+    /// fails boot when the key is missing. Any other name is an error, not a silent fall
+    /// back to no memory.
     pub fn from_config(config: &crate::config::Config, store: MemoryStore) -> crate::Result<Self> {
         let mut manager = Self::new();
         match config.memory_provider.trim() {
             "builtin" => manager.add_provider(Box::new(BuiltInMemoryProvider::new(store))),
+            "mem0" => {
+                let provider =
+                    Mem0Provider::from_env().ok_or_else(|| crate::RuntimeError::Config {
+                        path: crate::config::config_path(),
+                        reason: "memory_provider `mem0` requires MEM0_API_KEY in the environment"
+                            .into(),
+                    })?;
+                manager.add_provider(Box::new(provider));
+            }
             other => {
                 return Err(crate::RuntimeError::Config {
                     path: crate::config::config_path(),
-                    reason: format!("unknown memory provider `{other}`; expected `builtin`"),
+                    reason: format!(
+                        "unknown memory provider `{other}`; expected `builtin` or `mem0`"
+                    ),
                 });
             }
         }
@@ -250,6 +560,11 @@ impl MemoryProviderManager {
         &self.providers
     }
 
+    /// The provider that claimed `tool_name` when its schemas were collected, if any.
+    pub fn provider_for_tool(&self, tool_name: &str) -> Option<String> {
+        self.tool_providers.get(tool_name).cloned()
+    }
+
     pub fn get_provider(&self, name: &str) -> Option<&dyn MemoryProvider> {
         self.providers
             .iter()
@@ -285,10 +600,27 @@ impl MemoryProviderManager {
         self.prefetch(query, session_id)
     }
 
+    /// The recall half of the extension point for EXTERNAL providers only. The builtin
+    /// provider's prefetch duplicates what `hybrid_recall` already retrieves, so the recall
+    /// stage asks for the rest under its own label rather than counting memory twice.
+    pub fn prefetch_external(&self, query: &str, session_id: &str) -> String {
+        self.prefetch_filtered(query, session_id, true)
+    }
+
     pub fn prefetch(&self, query: &str, session_id: &str) -> String {
+        self.prefetch_filtered(query, session_id, false)
+    }
+
+    fn prefetch_filtered(&self, query: &str, session_id: &str, external_only: bool) -> String {
         let mut parts = Vec::new();
         for p in &self.providers {
             let p = p.as_ref();
+            if external_only && p.name() == "builtin" {
+                continue;
+            }
+            if !provider_available(p) {
+                continue;
+            }
             if let Ok(result) = catch_unwind(AssertUnwindSafe(|| p.prefetch(query, session_id)))
                 && !result.trim().is_empty()
             {
@@ -305,6 +637,9 @@ impl MemoryProviderManager {
     pub fn queue_prefetch(&self, query: &str, session_id: &str) {
         for p in &self.providers {
             let p = p.as_ref();
+            if !provider_available(p) {
+                continue;
+            }
             let _ = catch_unwind(AssertUnwindSafe(|| p.queue_prefetch(query, session_id)));
         }
     }
@@ -327,6 +662,9 @@ impl MemoryProviderManager {
         let mut seen = std::collections::HashSet::new();
         for p in &self.providers {
             let p = p.as_ref();
+            if !provider_available(p) {
+                continue;
+            }
             if let Ok(raw_schemas) = catch_unwind(AssertUnwindSafe(|| p.get_tool_schemas())) {
                 for raw in raw_schemas {
                     let schema = if raw.get("type").and_then(Value::as_str) == Some("function")
@@ -359,6 +697,10 @@ impl MemoryProviderManager {
         for p in &self.providers {
             if p.name() == provider_name {
                 let p = p.as_ref();
+                if !provider_available(p) {
+                    return serde_json::json!({"error": format!("memory provider `{provider_name}` is not available")})
+                        .to_string();
+                }
                 return catch_unwind(AssertUnwindSafe(|| p.handle_tool_call(tool_name, args)))
                     .unwrap_or_else(|_| {
                         serde_json::json!({"error": "memory tool failed"}).to_string()
@@ -425,6 +767,7 @@ mod tests {
         available: bool,
         sp_calls: Arc<AtomicUsize>,
         prefetch_calls: Arc<AtomicUsize>,
+        queue_calls: Arc<AtomicUsize>,
         sync_calls: Arc<AtomicUsize>,
         turn_calls: Arc<AtomicUsize>,
         session_calls: Arc<AtomicUsize>,
@@ -440,6 +783,7 @@ mod tests {
                 available: true,
                 sp_calls: Arc::new(AtomicUsize::new(0)),
                 prefetch_calls: Arc::new(AtomicUsize::new(0)),
+                queue_calls: Arc::new(AtomicUsize::new(0)),
                 sync_calls: Arc::new(AtomicUsize::new(0)),
                 turn_calls: Arc::new(AtomicUsize::new(0)),
                 session_calls: Arc::new(AtomicUsize::new(0)),
@@ -469,7 +813,9 @@ mod tests {
             self.prefetch_calls.fetch_add(1, Ordering::SeqCst);
             format!("prefetch:{}", self.name)
         }
-        fn queue_prefetch(&self, _query: &str, _session_id: &str) {}
+        fn queue_prefetch(&self, _query: &str, _session_id: &str) {
+            self.queue_calls.fetch_add(1, Ordering::SeqCst);
+        }
         fn sync_turn(&self, _u: &str, _a: &str, _s: &str) {
             self.sync_calls.fetch_add(1, Ordering::SeqCst);
         }
@@ -605,12 +951,94 @@ mod tests {
     }
 
     #[test]
+    fn builtin_prefetch_ignores_filler_words_and_short_tokens() {
+        use tempfile::tempdir;
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let mut mf = memory_file(home);
+        let mut uf = user_file(home);
+        mf.add("deploy checklist for releases").unwrap();
+        uf.add("prefers concise answers").unwrap();
+        let store = MemoryStore::open_in_memory().unwrap();
+        store
+            .save("deploy", "the deployment runbook", "global")
+            .unwrap();
+        let p = BuiltInMemoryProvider::with_files(store, mf, uf);
+
+        // "the", "a", "to" carry no topic: nothing may match on them.
+        assert!(p.prefetch("the a to", "s1").is_empty());
+        let out = p.prefetch("how do I deploy the service?", "s1");
+        assert!(out.contains("deployment runbook"), "{out}");
+        assert!(out.contains("deploy checklist"), "{out}");
+        assert!(
+            !out.contains("concise answers"),
+            "an unrelated USER.md entry must not match on filler: {out}"
+        );
+    }
+
+    #[test]
     fn manager_prefetch() {
         let mut mgr = MemoryProviderManager::new();
         let ext = MockProvider::new("ext");
         mgr.add_provider(Box::new(ext));
         let out = mgr.prefetch_all("hello", "s");
         assert!(out.contains("prefetch:ext"));
+    }
+
+    #[test]
+    fn prefetch_external_skips_the_builtin_provider() {
+        use tempfile::tempdir;
+        let dir = tempdir().unwrap();
+        let store = MemoryStore::open_in_memory().unwrap();
+        store
+            .save("deploy", "the deployment runbook", "global")
+            .unwrap();
+        let builtin = BuiltInMemoryProvider::with_files(
+            store,
+            memory_file(dir.path()),
+            user_file(dir.path()),
+        );
+        let mut mgr = MemoryProviderManager::new();
+        mgr.add_provider(Box::new(builtin));
+        // The builtin's own recall flows through hybrid_recall, so the external-only fan-out
+        // must not repeat it; the unfiltered one still carries it.
+        assert!(mgr.prefetch_external("how do I deploy", "s").is_empty());
+        assert!(
+            mgr.prefetch_all("how do I deploy", "s")
+                .contains("deployment runbook")
+        );
+        let ext = MockProvider::new("ext");
+        mgr.add_provider(Box::new(ext));
+        assert_eq!(mgr.prefetch_external("hello", "s"), "prefetch:ext");
+    }
+
+    #[test]
+    fn unavailable_providers_are_skipped_in_prefetch_queue_and_tool_dispatch() {
+        let mut mgr = MemoryProviderManager::new();
+        let mut ext = MockProvider::new("ext");
+        ext.available = false;
+        let prefetch_calls = ext.prefetch_calls.clone();
+        let queue_calls = ext.queue_calls.clone();
+        mgr.add_provider(Box::new(ext));
+
+        assert!(mgr.prefetch_all("hello", "s").is_empty());
+        assert!(mgr.prefetch_external("hello", "s").is_empty());
+        mgr.queue_prefetch_all("hello", "s");
+        assert_eq!(prefetch_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(queue_calls.load(Ordering::SeqCst), 0);
+        assert!(mgr.get_all_tool_schemas().is_empty());
+        let res = mgr.handle_tool_call("ext_tool", &serde_json::json!({}));
+        assert!(res.contains("not available"), "{res}");
+    }
+
+    #[test]
+    fn queue_prefetch_fans_out_to_available_providers() {
+        let mut mgr = MemoryProviderManager::new();
+        let ext = MockProvider::new("ext");
+        let queued = ext.queue_calls.clone();
+        mgr.add_provider(Box::new(ext));
+        mgr.queue_prefetch_all("hello", "s");
+        assert_eq!(queued.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -641,5 +1069,147 @@ mod tests {
             .err()
             .expect("an unknown memory provider must fail loudly");
         assert!(err.to_string().contains("not-a-provider"));
+        assert!(err.to_string().contains("mem0"));
+    }
+
+    /// One-shot HTTP/1.1 server: accepts `responses.len()` connections in order, records each
+    /// raw request on the returned channel, and replies with the canned status+body. Enough
+    /// for reqwest's blocking client without pulling in a test framework.
+    fn serve_mem0(responses: Vec<(u16, String)>) -> (String, std::sync::mpsc::Receiver<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for (status, body) in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                use std::io::{Read, Write};
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 8192];
+                loop {
+                    let Ok(n) = stream.read(&mut chunk) else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let headers = String::from_utf8_lossy(&buf[..pos]).to_string();
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= pos + 4 + content_length {
+                        break;
+                    }
+                }
+                let _ = tx.send(String::from_utf8_lossy(&buf).to_string());
+                let reason = if status == 200 { "OK" } else { "ERR" };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (format!("http://{addr}"), rx)
+    }
+
+    #[test]
+    fn mem0_scope_strips_characters_mem0_rejects() {
+        assert_eq!(mem0_scope("sess:abc/def ghi"), "sess-abc-def-ghi");
+        assert_eq!(mem0_scope("plain_session-1"), "plain_session-1");
+        assert_eq!(mem0_scope(""), "");
+    }
+
+    #[test]
+    fn mem0_search_returns_formatted_memories() {
+        let (base, _rx) = serve_mem0(vec![(
+            200,
+            r#"{"results":[{"id":"m1","memory":"prefers dark mode"},{"id":"m2"}]}"#.into(),
+        )]);
+        let provider = Mem0Provider::new(&base, "test-key").unwrap();
+        provider.initialize("sess-1");
+        let out = provider.prefetch("ui preference", "sess-1");
+        assert_eq!(out, "- [mem0] prefers dark mode");
+    }
+
+    #[test]
+    fn mem0_search_sends_scoped_query_with_token_auth() {
+        let (base, rx) = serve_mem0(vec![(200, r#"{"results":[]}"#.into())]);
+        let provider = Mem0Provider::new(&base, "secret-key").unwrap();
+        provider.initialize("sess:with/slash");
+        let _ = provider.handle_tool_call("mem0_search", &serde_json::json!({"query": "deploy"}));
+        let request = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(request.starts_with("POST /v3/memories/search/"));
+        assert!(
+            request.contains("authorization: Token secret-key")
+                || request.contains("Authorization: Token secret-key")
+        );
+        let body = request.split("\r\n\r\n").nth(1).unwrap();
+        let parsed: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(parsed["filters"]["user_id"], "sess-with-slash");
+        assert_eq!(parsed["query"], "deploy");
+        assert_eq!(parsed["top_k"], 8);
+    }
+
+    #[test]
+    fn mem0_remember_stores_verbatim() {
+        let (base, rx) = serve_mem0(vec![(200, r#"{"results":[]}"#.into())]);
+        let provider = Mem0Provider::new(&base, "k").unwrap();
+        provider.initialize("s1");
+        let out = provider.handle_tool_call(
+            "mem0_remember",
+            &serde_json::json!({"content": "the deploy runbook lives in ops/"}),
+        );
+        assert!(out.contains("\"stored\":true"));
+        let request = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(request.starts_with("POST /v3/memories/add/"));
+        let body = request.split("\r\n\r\n").nth(1).unwrap();
+        let parsed: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(parsed["infer"], false);
+        assert_eq!(
+            parsed["messages"][0]["content"],
+            "the deploy runbook lives in ops/"
+        );
+    }
+
+    #[test]
+    fn mem0_http_error_surfaces_in_tool_output() {
+        let (base, _rx) = serve_mem0(vec![(401, r#"{"detail":"bad key"}"#.into())]);
+        let provider = Mem0Provider::new(&base, "bad").unwrap();
+        provider.initialize("s1");
+        let out = provider.handle_tool_call("mem0_search", &serde_json::json!({"query": "x"}));
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert!(parsed["error"].as_str().unwrap().contains("401"));
+        // And prefetch degrades to empty rather than erroring into the prompt.
+        let (base2, _rx2) = serve_mem0(vec![(500, "boom".into())]);
+        let provider2 = Mem0Provider::new(&base2, "k").unwrap();
+        assert!(provider2.prefetch("q", "s").is_empty());
+    }
+
+    #[test]
+    fn mem0_queue_prefetch_warms_the_cache_for_prefetch() {
+        let (base, rx) = serve_mem0(vec![(
+            200,
+            r#"{"results":[{"memory":"warmed fact"}]}"#.into(),
+        )]);
+        let provider = Mem0Provider::new(&base, "k").unwrap();
+        provider.queue_prefetch("warm query", "s-warm");
+        // Wait for the warm thread's request to complete before prefetch reads the cache.
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(
+            provider.prefetch("warm query", "s-warm"),
+            "- [mem0] warmed fact"
+        );
     }
 }

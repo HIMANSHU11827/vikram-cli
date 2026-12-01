@@ -68,6 +68,7 @@ impl Tool for VerifyRun {
             parsed.strict,
             &repairs.borrow(),
             stack,
+            ctx,
         ))
     }
 }
@@ -173,7 +174,7 @@ impl Tool for VerifyStatus {
             )
         };
         Ok(ToolOutput {
-            content: truncated(format!("{verdict}\n{payload}")),
+            content: carried(format!("{verdict}\n{payload}"), ctx),
             ok: true,
         })
     }
@@ -409,6 +410,7 @@ fn render_outcome(
     strict: bool,
     repairs: &[RepairInstruction],
     stack: &str,
+    ctx: &ToolContext,
 ) -> ToolOutput {
     let steps = outcome
         .steps
@@ -442,7 +444,7 @@ fn render_outcome(
             .iter()
             .rev()
             .find(|s| !s.ok)
-            .map(|s| truncated(s.output.clone())),
+            .map(|s| carried(s.output.clone(), ctx)),
         "repairs": repairs
             .iter()
             .map(|repair| {
@@ -488,7 +490,7 @@ fn render_outcome(
         None => verdict,
     };
     ToolOutput {
-        content: truncated(format!("{verdict}\n{payload}")),
+        content: carried(format!("{verdict}\n{payload}"), ctx),
         ok: outcome.ok,
     }
 }
@@ -538,7 +540,7 @@ macro_rules! cmd_check_tool {
                 // The resource is what the approval prompt and the journal show. Recording only
                 // the first word (`test_run cargo`) hid the rest of an arbitrary `sh -c` string —
                 // the operator approved a description narrower than the command that ran. Like
-                // `shell.run`, an arbitrary command is never a routine local mutation: `Smart`
+                // `shell.run`, an arbitrary command is never a routine local mutation: `Auto`
                 // must not auto-allow it.
                 let side_effect = if looks_destructive(command) {
                     SideEffect::Destructive
@@ -609,7 +611,7 @@ macro_rules! cmd_check_tool {
                 body.push_str(&format!("\n[exit {}]", output.status.code().unwrap_or(-1)));
                 append_sandbox_note(&mut body, &sandbox_note);
                 Ok(ToolOutput {
-                    content: truncated(body),
+                    content: carried(body, ctx),
                     ok: output.status.success() && !timed_out,
                 })
             }
@@ -625,85 +627,7 @@ cmd_check_tool!(
     "Run a test command."
 );
 cmd_check_tool!(
-    TestRunner,
-    "test_run",
-    "cargo test",
-    "test_run",
-    "Run a test command."
-);
-cmd_check_tool!(
-    TestRunCommand,
-    "test_run",
-    "cargo test",
-    "test_run",
-    "Run a test command."
-);
-cmd_check_tool!(
-    TestCommand,
-    "test_run",
-    "cargo test",
-    "test_run",
-    "Run a test command."
-);
-cmd_check_tool!(
-    RunTests,
-    "test_run",
-    "cargo test",
-    "test_run",
-    "Run a test command."
-);
-cmd_check_tool!(
-    RunTest,
-    "test_run",
-    "cargo test",
-    "test_run",
-    "Run a test command."
-);
-
-cmd_check_tool!(
     BuildCheck,
-    "build_check",
-    "cargo build",
-    "build_check",
-    "Run a build command."
-);
-cmd_check_tool!(
-    BuildCheckTool,
-    "build_check",
-    "cargo build",
-    "build_check",
-    "Run a build command."
-);
-cmd_check_tool!(
-    BuildChecker,
-    "build_check",
-    "cargo build",
-    "build_check",
-    "Run a build command."
-);
-cmd_check_tool!(
-    BuildValidation,
-    "build_check",
-    "cargo build",
-    "build_check",
-    "Run a build command."
-);
-cmd_check_tool!(
-    BuildValidate,
-    "build_check",
-    "cargo build",
-    "build_check",
-    "Run a build command."
-);
-cmd_check_tool!(
-    CheckBuild,
-    "build_check",
-    "cargo build",
-    "build_check",
-    "Run a build command."
-);
-cmd_check_tool!(
-    BuildCommand,
     "build_check",
     "cargo build",
     "build_check",
@@ -839,7 +763,7 @@ mod cmd_check_tests {
                 "strict verification requires an expectation and none was declared".to_owned(),
             ),
         };
-        let out = render_outcome(&outcome, true, &[], "cargo");
+        let out = render_outcome(&outcome, true, &[], "cargo", &ToolContext::default());
         assert!(!out.ok);
         assert!(
             out.content
@@ -865,7 +789,7 @@ mod cmd_check_tests {
             changes: crate::verification::ChangeReport::default(),
             expectation_failure: None,
         };
-        let out = render_outcome(&outcome, true, &[], "cargo");
+        let out = render_outcome(&outcome, true, &[], "cargo", &ToolContext::default());
         assert!(out.ok);
         assert!(out.content.starts_with("verify: PASS"), "{}", out.content);
         assert!(!out.content.contains("expectation_missing"));
@@ -923,7 +847,7 @@ mod cmd_check_tests {
         assert_eq!(repairs.len(), 1, "the failed attempt is reported once");
         assert_eq!(repairs[0].files, vec![PathBuf::from("src/main.rs")]);
         assert_eq!(repairs[0].kind, FailureKind::CompileError);
-        let out = render_outcome(&outcome, false, &repairs, "cargo");
+        let out = render_outcome(&outcome, false, &repairs, "cargo", &ToolContext::default());
         assert!(out.ok, "{}", out.content);
         assert!(out.content.contains("\"repairs\""), "{}", out.content);
         assert!(out.content.contains("src/main.rs"), "{}", out.content);
@@ -1048,7 +972,7 @@ mod cmd_check_tests {
         )
         .unwrap();
         assert!(!outcome.ok, "{outcome:?}");
-        let out = render_outcome(&outcome, false, &[], "make");
+        let out = render_outcome(&outcome, false, &[], "make", &ToolContext::default());
         assert!(
             out.content.contains("\"command\":\"exit 3\""),
             "{}",

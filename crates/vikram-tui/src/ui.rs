@@ -400,6 +400,7 @@ mod tests {
             model: None,
             messages: vec![Message::user(message)],
             turn: TurnState::Idle,
+            outcome: None,
             tokens: Default::default(),
             created_ms: 0,
             updated_ms: 0,

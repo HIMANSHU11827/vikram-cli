@@ -4,18 +4,15 @@
 //! - The MCP client ([`client::McpRegistry`]): spawns and speaks JSON-RPC to third-party servers.
 //!   The runtime owns configuration; this crate owns the wire.
 //! - MCP Server (JSON-RPC 2.0 over STDIO) exposing approved VIKRAM tools
-//! - Discovery (catalog of available MCP servers)
 //! - Visibility management (Private/Public per-server toggle)
 
 pub mod client;
-pub mod discovery;
 pub mod server;
 pub mod visibility;
 
 pub use client::{
     McpRegistry, PromptInfo, ResourceInfo, ServerSpec, ServerState, ToolInfo, parse_tools_response,
 };
-pub use discovery::{DiscoveryCatalog, ServerEntry};
 pub use server::{McpServer, McpServerConfig as ServerConfig};
 pub use visibility::{Visibility, VisibilityManager};
 

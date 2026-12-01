@@ -230,7 +230,7 @@ impl Tool for TerminalExec {
         })
     }
 
-    fn run(&self, args: &Value, _ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         let target = match target_from(args) {
             Ok(target) => target,
             Err(error) => {
@@ -257,11 +257,11 @@ impl Tool for TerminalExec {
         let result = execute(&target, &command, timeout_ms);
         Ok(match result {
             Ok(result) => ToolOutput {
-                content: truncated(render(&result)),
+                content: carried(render(&result), ctx),
                 ok: result.exit_code == Some(0),
             },
             Err(error) => ToolOutput {
-                content: truncated(error),
+                content: carried(error, ctx),
                 ok: false,
             },
         })

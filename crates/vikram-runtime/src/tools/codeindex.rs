@@ -119,6 +119,51 @@ fn grep_walk(dir: &Path, query: &str, hits: &mut Vec<String>, depth: usize, scan
     }
 }
 
+/// Manifests that mark a workspace as a code project worth indexing.
+const MANIFESTS: &[&str] = &[
+    "Cargo.toml",
+    "package.json",
+    "pyproject.toml",
+    "go.mod",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "composer.json",
+    "Gemfile",
+    "deno.json",
+];
+
+/// Kick a background index build once per workspace: only when a project manifest
+/// exists, no index is present, and no earlier attempt left a marker. The turn
+/// never waits on the build — the next turn picks the index up.
+pub fn maybe_build_index(root: &Path) {
+    let vikram_dir = root.join(".vikram");
+    if vikram_dir.join("codeindex.db").is_file()
+        || vikram_dir.join("codeindex.failed").is_file()
+        || vikram_dir.join("codeindex.building").exists()
+        || !MANIFESTS.iter().any(|m| root.join(m).is_file())
+    {
+        return;
+    }
+    if std::fs::create_dir_all(&vikram_dir).is_err() {
+        return;
+    }
+    let building = vikram_dir.join("codeindex.building");
+    if std::fs::write(&building, "").is_err() {
+        return;
+    }
+    let root = root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let db_path = root.join(".vikram").join("codeindex.db");
+        let outcome =
+            CodeIndex::open(&root, &db_path).and_then(|mut idx| idx.index(&[]).map(|_| ()));
+        let _ = std::fs::remove_file(&building);
+        if outcome.is_err() {
+            let _ = std::fs::write(root.join(".vikram").join("codeindex.failed"), "");
+        }
+    });
+}
+
 /// Ranked context used by turn-loop injection: index results first, grep fallback
 /// when the index is absent. Public so `turn.rs` can call it directly.
 pub fn codeindex_context(root: &Path, query: &str) -> String {
@@ -142,7 +187,7 @@ impl Tool for CodeIndexTool {
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["index", "search", "repo_map", "symbols", "definitions", "references", "imports"]},
+                    "action": {"type": "string", "enum": ["index", "search", "repo_map", "symbols", "definitions", "references"]},
                     "query": {"type": "string"},
                     "path": {"type": "string"},
                     "budget_tokens": {"type": "integer"}
@@ -194,7 +239,7 @@ impl Tool for CodeIndexTool {
                     // No query: a ranked context dump is more useful than an empty list.
                     let ctx_text = codeindex_context(&ctx.workspace_root, "");
                     return Ok(ToolOutput {
-                        content: truncated(ctx_text),
+                        content: carried(ctx_text, ctx),
                         ok: true,
                     });
                 }
@@ -206,7 +251,7 @@ impl Tool for CodeIndexTool {
                         if syms.is_empty() {
                             let fb = grep_fallback(&ctx.workspace_root, q);
                             return Ok(ToolOutput {
-                                content: truncated(fb),
+                                content: carried(fb, ctx),
                                 ok: true,
                             });
                         }
@@ -223,21 +268,21 @@ impl Tool for CodeIndexTool {
                             })
                             .collect();
                         Ok(ToolOutput {
-                            content: truncated(out.join("\n")),
+                            content: carried(out.join("\n"), ctx),
                             ok: true,
                         })
                     }
                     None => Ok(ToolOutput {
-                        content: truncated(grep_fallback(&ctx.workspace_root, q)),
+                        content: carried(grep_fallback(&ctx.workspace_root, q), ctx),
                         ok: true,
                     }),
                 }
             }
-            "definitions" | "references" | "imports" => {
+            "definitions" | "references" => {
                 let q = args.get("query").and_then(Value::as_str).unwrap_or("");
                 if q.trim().is_empty() {
                     return Ok(ToolOutput {
-                        content: "codeindex definitions/references/imports need a `query`".into(),
+                        content: "codeindex definitions/references need a `query`".into(),
                         ok: false,
                     });
                 }
@@ -280,37 +325,15 @@ impl Tool for CodeIndexTool {
                                     refs.join("\n")
                                 }
                             }
-                            _ => {
-                                // imports: symbol definitions in other files + refs.
-                                let defs = idx.definitions_of(q).unwrap_or_default();
-                                let mut lines: Vec<String> = defs
-                                    .iter()
-                                    .map(|s| {
-                                        format!(
-                                            "imported from {} ({} {})",
-                                            s.file.display(),
-                                            kind_str(&s.kind),
-                                            s.name
-                                        )
-                                    })
-                                    .collect();
-                                for f in idx.references_of(q).unwrap_or_default() {
-                                    lines.push(format!("used in {f}"));
-                                }
-                                if lines.is_empty() {
-                                    format!("no indexed imports for `{q}`")
-                                } else {
-                                    lines.join("\n")
-                                }
-                            }
+                            _ => unreachable!("matched arm only admits definitions|references"),
                         };
                         Ok(ToolOutput {
-                            content: truncated(content),
+                            content: carried(content, ctx),
                             ok: true,
                         })
                     }
                     None => Ok(ToolOutput {
-                        content: truncated(grep_fallback(&ctx.workspace_root, q)),
+                        content: carried(grep_fallback(&ctx.workspace_root, q), ctx),
                         ok: true,
                     }),
                 }
@@ -370,7 +393,7 @@ impl Tool for CodeIndexTool {
                             .map(|s| format!("{} {} L{}", kind_str(&s.kind), s.name, s.start_line))
                             .collect();
                         Ok(ToolOutput {
-                            content: truncated(filtered.join("\n")),
+                            content: carried(filtered.join("\n"), ctx),
                             ok: true,
                         })
                     }
@@ -433,7 +456,7 @@ impl Tool for CodeSearch {
         match open_existing(&ctx.workspace_root) {
             Some(idx) => match idx.ranked_context(&query, limit) {
                 Ok(text) if !text.trim().is_empty() => Ok(ToolOutput {
-                    content: truncated(text),
+                    content: carried(text, ctx),
                     ok: true,
                 }),
                 Ok(_) => Ok(ToolOutput {

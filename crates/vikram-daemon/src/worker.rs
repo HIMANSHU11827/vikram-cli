@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
+#[cfg(test)]
 use std::time::Duration;
 
 use tokio::sync::Semaphore;
@@ -21,14 +22,10 @@ use crate::time::{self, Millis};
 /// compete for the same slot: one costs seconds, the other costs money.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TaskClass {
-    /// A cheap local check: reading a file, asking a socket whether it is up.
-    Light,
     /// An approved command with no model involved.
     Script,
     /// A full agent turn.
     Agent,
-    /// A long agent turn that is expected to take minutes.
-    Research,
     /// A multi-step workflow.
     Workflow,
 }
@@ -36,20 +33,16 @@ pub enum TaskClass {
 impl TaskClass {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Light => "light",
             Self::Script => "script",
             Self::Agent => "agent",
-            Self::Research => "research",
             Self::Workflow => "workflow",
         }
     }
 
     pub fn parse(text: &str) -> Option<Self> {
         match text.trim().to_ascii_lowercase().as_str() {
-            "light" | "check" | "probe" => Some(Self::Light),
             "script" | "shell" | "command" | "cmd" => Some(Self::Script),
             "agent" | "ai" | "prompt" => Some(Self::Agent),
-            "research" | "deep" => Some(Self::Research),
             "workflow" | "team" | "hive" => Some(Self::Workflow),
             _ => None,
         }
@@ -65,10 +58,8 @@ impl std::fmt::Display for TaskClass {
 /// How many tasks of each class may be in flight at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    pub light: usize,
     pub script: usize,
     pub agent: usize,
-    pub research: usize,
     pub workflow: usize,
 }
 
@@ -77,10 +68,8 @@ impl Default for Limits {
         // Deliberately small: this runs on an ordinary laptop next to the editor the operator is
         // using. Two agent turns at once is already a lot of API spend.
         Self {
-            light: 8,
             script: 4,
             agent: 2,
-            research: 1,
             workflow: 2,
         }
     }
@@ -89,10 +78,8 @@ impl Default for Limits {
 impl Limits {
     pub fn for_class(&self, class: TaskClass) -> usize {
         match class {
-            TaskClass::Light => self.light,
             TaskClass::Script => self.script,
             TaskClass::Agent => self.agent,
-            TaskClass::Research => self.research,
             TaskClass::Workflow => self.workflow,
         }
     }
@@ -101,10 +88,8 @@ impl Limits {
     /// looks exactly like a scheduler that is broken.
     fn normalized(self) -> Self {
         Self {
-            light: self.light.max(1),
             script: self.script.max(1),
             agent: self.agent.max(1),
-            research: self.research.max(1),
             workflow: self.workflow.max(1),
         }
     }
@@ -146,7 +131,6 @@ struct Running {
 /// queue that dies with the process.
 #[derive(Clone)]
 pub struct WorkerPool {
-    limits: Limits,
     slots: HashMap<TaskClass, Arc<Semaphore>>,
     running: Arc<Mutex<HashMap<String, Running>>>,
     results: UnboundedSender<Finished>,
@@ -157,18 +141,11 @@ impl WorkerPool {
     pub fn new(limits: Limits) -> Self {
         let limits = limits.normalized();
         let mut slots = HashMap::new();
-        for class in [
-            TaskClass::Light,
-            TaskClass::Script,
-            TaskClass::Agent,
-            TaskClass::Research,
-            TaskClass::Workflow,
-        ] {
+        for class in [TaskClass::Script, TaskClass::Agent, TaskClass::Workflow] {
             slots.insert(class, Arc::new(Semaphore::new(limits.for_class(class))));
         }
         let (results, receiver) = unbounded_channel();
         Self {
-            limits,
             slots,
             running: Arc::new(Mutex::new(HashMap::new())),
             results,
@@ -184,38 +161,12 @@ impl WorkerPool {
             .take()
     }
 
-    pub fn limits(&self) -> Limits {
-        self.limits
-    }
-
-    pub fn capacity(&self, class: TaskClass) -> usize {
-        self.limits.for_class(class)
-    }
-
+    #[cfg(test)]
     pub fn running_count(&self) -> usize {
         self.running
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .len()
-    }
-
-    pub fn running_ids(&self) -> Vec<String> {
-        let running = self
-            .running
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut ids: Vec<String> = running.keys().cloned().collect();
-        ids.sort();
-        ids
-    }
-
-    pub fn running_of(&self, class: TaskClass) -> usize {
-        self.running
-            .lock()
-            .expect("pool lock")
-            .values()
-            .filter(|task| task.class == class)
-            .count()
     }
 
     /// Whether the pool could take another task of this class right now.
@@ -331,8 +282,9 @@ impl WorkerPool {
         true
     }
 
-    /// Wait for one task to end, or for `wait` to pass. Used by the supervisor so it can notice a
+    /// Wait for one task to end, or for `wait` to pass. Used by tests so they can notice a
     /// task that never ends instead of blocking on it.
+    #[cfg(test)]
     pub async fn next_finished(
         receiver: &mut UnboundedReceiver<Finished>,
         wait: Duration,
@@ -355,7 +307,7 @@ mod tests {
     async fn a_task_runs_and_reports_what_it_produced() {
         let pool = WorkerPool::new(Limits::default());
         let mut results = pool.take_results().expect("receiver");
-        pool.dispatch("job-1", TaskClass::Light, async { done("all quiet") })
+        pool.dispatch("job-1", TaskClass::Script, async { done("all quiet") })
             .expect("dispatch");
         let finished = WorkerPool::next_finished(&mut results, Duration::from_secs(5))
             .await
@@ -489,16 +441,14 @@ mod tests {
         assert_eq!(TaskClass::parse("SHELL"), Some(TaskClass::Script));
         assert_eq!(TaskClass::parse("ai"), Some(TaskClass::Agent));
         assert_eq!(TaskClass::parse("nonsense"), None);
-        assert_eq!(TaskClass::Research.as_str(), "research");
+        assert_eq!(TaskClass::Workflow.as_str(), "workflow");
     }
 
     #[test]
     fn a_zero_ceiling_would_look_like_a_broken_scheduler_so_it_is_raised_to_one() {
         let limits = Limits {
-            light: 0,
             script: 0,
             agent: 0,
-            research: 0,
             workflow: 0,
         }
         .normalized();

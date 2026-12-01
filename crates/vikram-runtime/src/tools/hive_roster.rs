@@ -74,7 +74,7 @@ impl Tool for HiveList {
         ))
     }
 
-    fn run(&self, _args: &Value, _ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+    fn run(&self, _args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         let mgr = HiveRosterManager::load();
         let rosters = mgr.list();
         if rosters.is_empty() {
@@ -97,7 +97,7 @@ impl Tool for HiveList {
             .collect::<Vec<_>>()
             .join("\n");
         Ok(ToolOutput {
-            content: truncated(body),
+            content: carried(body, ctx),
             ok: true,
         })
     }
@@ -129,7 +129,7 @@ impl Tool for HiveShow {
         ))
     }
 
-    fn run(&self, args: &Value, _ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         let name = arg_str(args, "name")?;
         let mgr = HiveRosterManager::load();
         match mgr.get(&name) {
@@ -146,7 +146,7 @@ impl Tool for HiveShow {
                     roster.name, members, task, roster.created_ms
                 );
                 Ok(ToolOutput {
-                    content: truncated(content),
+                    content: carried(content, ctx),
                     ok: true,
                 })
             }
@@ -169,7 +169,11 @@ impl Tool for HiveDelegate {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "hive.delegate".into(),
-            description: "Delegate a task to a hive.".into(),
+            description: "Delegate a task to a hive's members — or to one bot via `agent` — each \
+                          in its own session. For independent parallel subtasks or a specialist \
+                          persona, not for sequential steps or work needing this conversation; the \
+                          task brief must stand alone."
+                .into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -213,7 +217,7 @@ impl Tool for HiveDelegate {
             });
         }
         // Recording the task on the roster is only half of delegating: each target member gets a
-        // real session through the same spawn path `agent.delegate` uses.
+        // real session through `RuntimeHandle::spawn_agent`, the same path a bot invocation uses.
         let targets = match agent {
             Some(agent) => vec![agent],
             None => handle
@@ -257,9 +261,136 @@ impl Tool for HiveDelegate {
             ));
         }
         Ok(ToolOutput {
-            content: truncated(lines.join("\n")),
+            content: carried(lines.join("\n"), ctx),
             ok: started > 0,
         })
+    }
+}
+
+/// Resolve a `bot` argument — id or name — to the stored profile's id, so roster membership always
+/// names a bot that exists.
+fn resolve_bot_id(arg: &str) -> Result<BotId, String> {
+    let store = Store::open(&database_path()).map_err(|e| e.to_string())?;
+    let rows = store.list_bots().map_err(|e| e.to_string())?;
+    rows.iter()
+        .find(|r| r.id.as_str() == arg || r.name == arg)
+        .map(|r| r.id.clone())
+        .ok_or_else(|| format!("bot not found: {arg} (use `bot.list` for ids and names)"))
+}
+
+pub(crate) struct HiveAddMember;
+
+impl Tool for HiveAddMember {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "hive.add_member".into(),
+            description: "Add a bot to a hive's roster — required before `hive.delegate agent=` \
+                          can reach it, since delegation only runs roster members. Take the bot \
+                          id or name from `bot.list`/`bot.show`."
+                .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "hive": {"type": "string"},
+                    "bot": {"type": "string", "description": "bot id or name"}
+                },
+                "required": ["hive", "bot"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let hive = arg_str(args, "hive")?;
+        Ok(PermissionRequest::new(
+            ActionKind::Write,
+            "hive.add_member",
+            hive,
+            SideEffect::LocalMutation,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, _ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let hive = arg_str(args, "hive")?;
+        let bot = arg_str(args, "bot")?;
+        let bot_id = match resolve_bot_id(&bot) {
+            Ok(id) => id,
+            Err(e) => {
+                return Ok(ToolOutput {
+                    content: e,
+                    ok: false,
+                });
+            }
+        };
+        let mgr = HiveRosterManager::load();
+        match mgr.add_member(&hive, bot_id.clone()) {
+            Ok(()) => Ok(ToolOutput {
+                content: format!("added bot `{bot_id}` to hive `{hive}`"),
+                ok: true,
+            }),
+            Err(e) => Ok(ToolOutput {
+                content: e,
+                ok: false,
+            }),
+        }
+    }
+}
+
+pub(crate) struct HiveRemoveMember;
+
+impl Tool for HiveRemoveMember {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "hive.remove_member".into(),
+            description: "Remove a bot from a hive's roster — it stops receiving that hive's \
+                          delegated tasks. The bot profile itself is untouched; `bot.list` still \
+                          shows it."
+                .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "hive": {"type": "string"},
+                    "bot": {"type": "string", "description": "bot id or name"}
+                },
+                "required": ["hive", "bot"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let hive = arg_str(args, "hive")?;
+        Ok(PermissionRequest::new(
+            ActionKind::Write,
+            "hive.remove_member",
+            hive,
+            SideEffect::LocalMutation,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, _ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let hive = arg_str(args, "hive")?;
+        let bot = arg_str(args, "bot")?;
+        let bot_id = match resolve_bot_id(&bot) {
+            Ok(id) => id,
+            Err(e) => {
+                return Ok(ToolOutput {
+                    content: e,
+                    ok: false,
+                });
+            }
+        };
+        let mgr = HiveRosterManager::load();
+        match mgr.remove_member(&hive, bot_id.clone()) {
+            Ok(()) => Ok(ToolOutput {
+                content: format!("removed bot `{bot_id}` from hive `{hive}`"),
+                ok: true,
+            }),
+            Err(e) => Ok(ToolOutput {
+                content: e,
+                ok: false,
+            }),
+        }
     }
 }
 
@@ -313,7 +444,9 @@ impl Tool for BotList {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "bot.list".into(),
-            description: "List saved bot profiles from the store.".into(),
+            description: "List saved bot profiles — persistent personas with a role, description \
+                          and optional soul — before showing or running one."
+                .into(),
             schema: json!({"type": "object", "properties": {}}),
         }
     }
@@ -328,7 +461,7 @@ impl Tool for BotList {
         ))
     }
 
-    fn run(&self, _args: &Value, _ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+    fn run(&self, _args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         let store =
             Store::open(&database_path()).map_err(|e| VikramError::Storage(e.to_string()))?;
         let rows = store
@@ -346,7 +479,7 @@ impl Tool for BotList {
             .collect::<Vec<_>>()
             .join("\n");
         Ok(ToolOutput {
-            content: truncated(body),
+            content: carried(body, ctx),
             ok: true,
         })
     }
@@ -358,7 +491,10 @@ impl Tool for BotShow {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "bot.show".into(),
-            description: "Show details of a saved bot profile.".into(),
+            description: "Show one saved bot profile in full — role, description, soul — before \
+                          handing it work; a bot is a standing persona that keeps its memory \
+                          across sessions, not a one-shot prompt."
+                .into(),
             schema: json!({
                 "type": "object",
                 "properties": {"name": {"type": "string"}},
@@ -378,7 +514,7 @@ impl Tool for BotShow {
         ))
     }
 
-    fn run(&self, args: &Value, _ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         let name = arg_str(args, "name")?;
         let store =
             Store::open(&database_path()).map_err(|e| VikramError::Storage(e.to_string()))?;
@@ -397,12 +533,85 @@ impl Tool for BotShow {
                     row.created_ms
                 );
                 Ok(ToolOutput {
-                    content: truncated(content),
+                    content: carried(content, ctx),
                     ok: true,
                 })
             }
             None => Ok(ToolOutput {
                 content: format!("bot not found: {name}"),
+                ok: false,
+            }),
+        }
+    }
+}
+
+pub(crate) struct BotRun;
+
+impl Tool for BotRun {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "bot.run".into(),
+            description: "Run a task as a saved bot persona in its own session — the bot's \
+                          soul and role apply every turn and it keeps its own memory. For one \
+                          specialist job; several bots at once or a standing group is \
+                          `hive.delegate`. The task brief must stand alone."
+                .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "bot": {"type": "string", "description": "bot id or name from `bot.list`"},
+                    "task": {"type": "string", "description": "the brief the bot session runs"}
+                },
+                "required": ["bot", "task"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let bot = arg_str(args, "bot")?;
+        Ok(PermissionRequest::new(
+            ActionKind::Delegate,
+            "bot.run",
+            bot,
+            SideEffect::LocalMutation,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let bot = arg_str(args, "bot")?;
+        let task = arg_str(args, "task")?;
+        let bot_id = match resolve_bot_id(&bot) {
+            Ok(id) => id,
+            Err(e) => {
+                return Ok(ToolOutput {
+                    content: e,
+                    ok: false,
+                });
+            }
+        };
+        let Some(runtime) = ctx.runtime.as_ref() else {
+            return Ok(ToolOutput {
+                content: "running a bot needs a live runtime".into(),
+                ok: false,
+            });
+        };
+        let Some(parent) = ctx.session.clone() else {
+            return Ok(ToolOutput {
+                content: "running a bot needs a session to delegate from".into(),
+                ok: false,
+            });
+        };
+        let handle = crate::runtime::RuntimeHandle {
+            inner: Arc::clone(runtime),
+        };
+        match handle.spawn_agent(bot_id.clone(), task, parent) {
+            Ok(()) => Ok(ToolOutput {
+                content: format!("started bot `{bot_id}` on the task"),
+                ok: true,
+            }),
+            Err(e) => Ok(ToolOutput {
+                content: e.to_string(),
                 ok: false,
             }),
         }
@@ -415,7 +624,11 @@ impl Tool for BotCreate {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "bot.create".into(),
-            description: "Create a new bot profile in the store.".into(),
+            description: "Save a bot profile (name, role, description, optional soul) that \
+                          sessions can run as. Create one when a specialist persona will recur \
+                          across delegations; a single task needs no profile — `spawn_worker` or \
+                          `hive.delegate` covers it."
+                .into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -472,110 +685,6 @@ impl Tool for BotCreate {
     }
 }
 
-// ---- Agent tools (saved agent profiles in the store) ----
-
-pub(crate) struct AgentList;
-
-impl Tool for AgentList {
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: "agent.list".into(),
-            description: "List agents from the store.".into(),
-            schema: json!({"type": "object", "properties": {}}),
-        }
-    }
-
-    fn permission(&self, _args: &Value) -> Result<PermissionRequest, VikramError> {
-        Ok(PermissionRequest::new(
-            ActionKind::Read,
-            "agent.list",
-            "agents",
-            SideEffect::None,
-            Trust::Model,
-        ))
-    }
-
-    fn run(&self, _args: &Value, _ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
-        let store =
-            Store::open(&database_path()).map_err(|e| VikramError::Storage(e.to_string()))?;
-        let rows = store
-            .list_bots()
-            .map_err(|e| VikramError::Storage(e.to_string()))?;
-        if rows.is_empty() {
-            return Ok(ToolOutput {
-                content: "no agents".into(),
-                ok: true,
-            });
-        }
-        let body = rows
-            .iter()
-            .map(|r| format!("{} ({}) - {}", r.name, r.role, r.description))
-            .collect::<Vec<_>>()
-            .join("\n");
-        Ok(ToolOutput {
-            content: truncated(body),
-            ok: true,
-        })
-    }
-}
-
-pub(crate) struct AgentShow;
-
-impl Tool for AgentShow {
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: "agent.show".into(),
-            description: "Show details of an agent from the store.".into(),
-            schema: json!({
-                "type": "object",
-                "properties": {"name": {"type": "string"}},
-                "required": ["name"]
-            }),
-        }
-    }
-
-    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
-        let name = arg_str(args, "name")?;
-        Ok(PermissionRequest::new(
-            ActionKind::Read,
-            "agent.show",
-            name,
-            SideEffect::None,
-            Trust::Model,
-        ))
-    }
-
-    fn run(&self, args: &Value, _ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
-        let name = arg_str(args, "name")?;
-        let store =
-            Store::open(&database_path()).map_err(|e| VikramError::Storage(e.to_string()))?;
-        let rows = store
-            .list_bots()
-            .map_err(|e| VikramError::Storage(e.to_string()))?;
-        match rows.into_iter().find(|r| r.name == name) {
-            Some(row) => {
-                let content = format!(
-                    "id: {}\nname: {}\nrole: {}\ndescription: {}\nicon: {}\ncreated_ms: {}",
-                    row.id.as_str(),
-                    row.name,
-                    row.role,
-                    row.description,
-                    row.icon.as_deref().unwrap_or("(none)"),
-                    row.created_ms
-                );
-                Ok(ToolOutput {
-                    content: truncated(content),
-                    ok: true,
-                })
-            }
-            None => Ok(ToolOutput {
-                content: format!("agent not found: {name}"),
-                ok: false,
-            }),
-        }
-    }
-}
-
 pub(crate) struct Diagnostics;
 
 impl Tool for Diagnostics {
@@ -617,9 +726,11 @@ impl Tool for Diagnostics {
         };
 
         let mut cmd = std::process::Command::new(program);
-        cmd.args(&args)
-            .current_dir(&ctx.workspace_root)
-            .stdout(std::process::Stdio::piped())
+        cmd.args(&args).current_dir(&ctx.workspace_root);
+        // Wrap before stdio is configured: the wrapper rebuilds the command and only carries
+        // program, argv and working directory across.
+        ctx.sandbox.wrap_command(&mut cmd, &ctx.workspace_root);
+        cmd.stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
 
         let mut child = match cmd.spawn() {
@@ -688,7 +799,7 @@ impl Tool for Diagnostics {
 
         let content = format!("errors: {}, warnings: {}\n{}", errors, warnings, body);
         Ok(ToolOutput {
-            content: truncated(content),
+            content: carried(content, ctx),
             ok: output.status.success(),
         })
     }

@@ -62,7 +62,8 @@ impl Tool for SystemThreats {
                         "type": "string",
                         "description": "Workspace-relative log file to read when source=file."
                     }
-                }
+                },
+                "additionalProperties": false
             }),
         }
     }
@@ -106,10 +107,10 @@ impl Tool for SystemThreats {
         };
         Ok(match reading {
             Reading::Read(log) => ToolOutput {
-                content: truncated(report(&log, &window)),
+                content: carried(report(&log, &window), ctx),
                 ok: true,
             },
-            Reading::Unavailable(reason) => no_claim(&reason),
+            Reading::Unavailable(reason) => no_claim(&reason, ctx),
         })
     }
 }
@@ -120,13 +121,16 @@ fn refused(content: String) -> ToolOutput {
 
 /// The honest answer when nothing could be read: a success that says so, so a caller never reads
 /// an empty report as "no threats".
-fn no_claim(reason: &str) -> ToolOutput {
+fn no_claim(reason: &str, ctx: &ToolContext) -> ToolOutput {
     ToolOutput {
-        content: truncated(format!(
-            "system.threats: no authentication log was readable; nothing is claimed\n\
+        content: carried(
+            format!(
+                "system.threats: no authentication log was readable; nothing is claimed\n\
              reason: {reason}\n\
              this is not a report of zero failed logins — the log was not read"
-        )),
+            ),
+            ctx,
+        ),
         ok: true,
     }
 }

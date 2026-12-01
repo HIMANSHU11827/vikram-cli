@@ -20,6 +20,13 @@ const PAGE: &str = r#"<!doctype html>
   <input id="field" />
   <div id="result">not clicked</div>
   <div id="typed"></div>
+  <select id="lang"><option value="en">English</option><option value="fr">Français</option></select>
+  <input id="agree" type="checkbox" />
+  <form id="form" onsubmit="event.preventDefault(); document.body.dataset.submitted='yes'">
+    <input id="q" name="q" />
+    <button id="send" type="submit">send</button>
+  </form>
+  <input id="file" type="file" />
   <script>
     document.getElementById('field').addEventListener('input', (event) => {
       document.getElementById('typed').textContent = event.target.value;
@@ -229,4 +236,84 @@ fn an_unreachable_page_fails_instead_of_hanging() {
             assert!(!err.is_empty(), "empty error");
         }
     }
+}
+
+/// The page tools the fake session can only imitate: tabs, a page search, the accessibility tree,
+/// a form control, an upload and a capture of the live page. One browser, one page load, so this
+/// costs the same as one of the tests above rather than one launch per capability.
+#[test]
+fn page_tools_drive_a_real_browser() {
+    let server = Server::start();
+    let Some(session) = open_or_skip(&server.url()) else {
+        return;
+    };
+    let id = session.id();
+
+    let found = cdp::find(id, "hello").expect("find text in the page");
+    assert!(found.contains("match(es)"), "{found}");
+    assert!(found.contains("hello from a real browser"), "{found}");
+
+    let tree = cdp::a11y(id).expect("read the accessibility tree");
+    assert!(tree.contains("button"), "{tree}");
+    assert!(tree.contains("checkbox"), "{tree}");
+
+    let selected = cdp::select(id, "#lang", Some("fr"), None).expect("choose an option");
+    assert!(selected.contains('f'), "{selected}");
+    assert_eq!(
+        cdp::eval(id, "document.getElementById('lang').value").expect("read the select"),
+        "fr"
+    );
+
+    let toggled = cdp::select(id, "#agree", None, Some(true)).expect("check the box");
+    assert!(toggled.contains("checked"), "{toggled}");
+    assert_eq!(
+        cdp::eval(id, "String(document.getElementById('agree').checked)")
+            .expect("read the checkbox"),
+        "true"
+    );
+
+    let submitted = cdp::submit(id, "#q").expect("submit the form");
+    assert!(submitted.contains("submitted"), "{submitted}");
+    assert_eq!(
+        cdp::eval(id, "document.body.dataset.submitted || ''").expect("read the form event"),
+        "yes"
+    );
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let upload = dir.path().join("payload.txt");
+    std::fs::write(&upload, b"hello upload").expect("write the upload");
+    let uploaded = cdp::upload(id, "#file", std::slice::from_ref(&upload)).expect("set the file");
+    assert!(uploaded.contains("1 file(s)"), "{uploaded}");
+    assert_eq!(
+        cdp::eval(id, "document.getElementById('file').files[0].name").expect("read the file name"),
+        "payload.txt"
+    );
+
+    let before = cdp::tabs(id).expect("list tabs");
+    assert!(before.contains("1 page(s)"), "{before}");
+    let opened = cdp::tab_open(id, "about:blank").expect("open a tab");
+    assert!(opened.contains("opened tab"), "{opened}");
+    let after = cdp::tabs(id).expect("list tabs after opening one");
+    assert!(after.contains("2 page(s)"), "{after}");
+    assert_eq!(
+        cdp::eval(id, "location.href").expect("read the active page"),
+        "about:blank",
+        "the new tab is the page later calls drive"
+    );
+
+    let live = dir.path().join("live.jpg");
+    let written =
+        cdp::screenshot_session(id, &live, "jpeg", true, 20_000).expect("capture the live page");
+    let bytes = std::fs::read(&written).expect("read the capture");
+    assert!(bytes.len() > 1_000, "{} bytes", bytes.len());
+    assert_eq!(&bytes[..2], &[0xFF, 0xD8], "a JPEG starts with FFD8");
+
+    let closed = cdp::tab_close(id, None).expect("close the active tab");
+    assert!(closed.contains("1 page(s) left"), "{closed}");
+    let heading = cdp::eval(id, "document.getElementById('heading').textContent")
+        .expect("read the surviving page");
+    assert!(
+        heading.contains("hello from a real browser"),
+        "the session re-attached to the surviving page: {heading}"
+    );
 }

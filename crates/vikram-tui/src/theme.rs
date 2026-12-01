@@ -183,13 +183,14 @@ impl Theme {
         }
     }
 
+    /// The style for what the session is doing. How the last turn *went* is not here: the state
+    /// cannot carry it, so a view that wants to colour a failed turn reads
+    /// `SessionView::outcome` (the typed verdict) beside this.
     pub fn turn_style(&self, turn: TurnState) -> Style {
         match turn {
             TurnState::Idle => Style::default().fg(self.dim),
             TurnState::Streaming | TurnState::Tooling => Style::default().fg(self.accent),
             TurnState::WaitingApproval => Style::default().fg(self.warn),
-            TurnState::Cancelled => Style::default().fg(self.warn),
-            TurnState::Failed => Style::default().fg(self.error),
         }
     }
 

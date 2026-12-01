@@ -1,6 +1,6 @@
 # Agents, Bots & Hive
 
-**Partial** — the delegation machinery (entities, bots, hive rosters, tickets, `spawn_agent`, hive messaging) is real and wired to the runtime; the "personal assistant, virtually present, like family" description is intent, not a shipped capability, and one documented method (`hive_run`) does not exist.
+**Partial** — the delegation machinery (entities, bots, hive rosters, tickets, `spawn_agent`, `hive_run`, hive messaging) is real and wired to the runtime; the "personal assistant, virtually present, like family" description is intent, not a shipped capability.
 > Verified against `101895d` on 2026-11-27.
 
 ## What exists
@@ -41,7 +41,7 @@ through `HiveManager` (`hive_sessions`, `hive_participants`, `hive_messages`).
 ### Team
 
 Reusable group configuration — a roster of member entity ids (`HiveRosterManager`, JSON at
-`~/.vikram/hive-roster.json`; the store also has `hive_rosters` tables).
+`~/.vikram/hive-roster.json`).
 
 ### Assignment
 
@@ -59,20 +59,26 @@ types through one engine.
   runs Hive.
 - Sub-agent: `RuntimeHandle::spawn_agent(parent_session, bot, task)` creates a dedicated
   session and runs a turn.
-- Hive: `RuntimeHandle::hive_create` + `hive_add_participant`, then a message into the hive
-  conversation with `hive_append_message` — that is what makes the members work. There is **no**
-  `hive_run` method; the earlier version of this file named one that does not exist. For a
-  roster-based fan-out use `hive_roster_delegate`.
+- Hive: `RuntimeHandle::hive_create` + `hive_add_participant`, then `RuntimeHandle::hive_run`
+  (`crates/vikram-runtime/src/runtime.rs:6245`) runs the roster — it is what `vikram hive run
+  <id> <message> [--parallel]` calls (`crates/vikram-cli/src/main.rs`). Each participant's system
+  context carries the hive's `HIVE.md` charter and `TEAM.md` roster notes
+  (`$VIKRAM_HOME/users/<owner>/hives/<hive-id>/TEAM.md`; see `docs/context.md`). For a roster-based
+  fan-out from a session use `hive_roster_delegate`.
 - Bot: invoked via entity; owns its own Tickets.
 
 ## What works end to end
 
 - `vikram entities`, `vikram bots`, `vikram hive`, `vikram tickets` all reach the same store.
-- `hive.delegate`, `bot.create`, `agent.list` and the rest are registered agent tools
+- `hive.delegate`, `hive.add_member`, `hive.remove_member`, `bot.create`, `bot.run`, `bot.list`,
+  `bot.show` and the rest are registered agent tools
   (`crates/vikram-runtime/src/tools/hive_roster.rs`) and call the same handle methods the CLI does;
-  `hive.delegate` really calls `spawn_agent`.
+  `hive.delegate` and `bot.run` really call `spawn_agent`. There is no `agent.*` tool family —
+  `agent` is a reserved prefix, not a surface.
 - Worker bookkeeping tools (`worker.note`, `worker.notes`, `worker.resume`) exist for spawned
   workers; `worker.resume` refuses a finished worker and lists the ones that can be resumed.
+- `ticket.create`/`ticket.list`/`ticket.show`/`ticket.message` give the model the ticket surface;
+  staffing participants and assignments remains CLI-side (`vikram tickets`).
 
 ## What is partial
 
@@ -91,7 +97,7 @@ types through one engine.
 - `crates/vikram-runtime/src/hive_chat.rs`
 - `crates/vikram-runtime/src/bots.rs`
 - `crates/vikram-runtime/src/tickets.rs`
-- `crates/vikram-store/src/lib.rs` (bots, hive_rosters, hives, tickets tables)
+- `crates/vikram-store/src/lib.rs` (bots, hives, tickets tables)
 
 ## Behaviour principles (every agent)
 

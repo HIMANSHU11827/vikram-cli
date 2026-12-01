@@ -38,6 +38,26 @@ Per-turn recall is deny-first: `retrieved_memory` calls `hybrid_recall` confined
 host-controlled scopes (`global` plus the current session id) and returns nothing when none are
 granted. See [MEMORY_INTEGRATION.md](MEMORY_INTEGRATION.md) for the budget and isolation detail.
 
+## Providers
+
+`config.memory_provider` selects the memory backend (`crates/vikram-runtime/src/memory_provider.rs`):
+
+- `builtin` (default) — the SQLite store above plus `memory.md`/`USER.md` snapshots.
+- `mem0` — the [mem0 Platform](https://docs.mem0.ai) REST API. Requires `MEM0_API_KEY` in the
+  environment (boot fails without it — an explicitly named backend never silently falls back);
+  `MEM0_API_URL` overrides the base (default `https://api.mem0.ai`). Every call is scoped to the
+  live session id as mem0's `user_id`. Per turn it warms a search at turn start
+  (`queue_prefetch`), injects hits into recall as `provider:external`, and syncs each completed
+  turn via `POST /v3/memories/add/`. It also advertises two tools: `mem0_search` (read) and
+  `mem0_remember` (verbatim store, `infer: false`). All calls are best-effort — a mem0 outage
+  degrades recall to empty and never fails a turn.
+
+External providers can also be registered programmatically with
+`MemoryProviderManager::add_external` (one external slot; `builtin` sorts ahead of externals
+when both are registered). Provider-declared tool schemas become callable through
+`MemoryProviderTool`, which guesses `Read` for lookup-shaped names and `Write`/`LocalMutation`
+otherwise.
+
 ## Learning
 
 `LearningManager` proposes memory/skill/policy changes from a conversation;

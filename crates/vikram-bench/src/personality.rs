@@ -280,11 +280,6 @@ pub fn similarity(a: &Fingerprint, b: &Fingerprint) -> f64 {
     0.45 * token_score + 0.35 * scalar_score + 0.20 * vocab_score
 }
 
-/// Similarity of an observed text to the baseline corpus fingerprint.
-pub fn score_text(text: &str) -> f64 {
-    similarity(&fingerprint(text), &baseline())
-}
-
 /// Aggregate fingerprint of the seeded baseline corpus.
 pub fn baseline() -> Fingerprint {
     merge(
@@ -543,7 +538,11 @@ mod tests {
     fn matching_fixture_scores_high() {
         // A turn in the persona's voice scores well above the drift threshold.
         let matching = "Hi! I found the issue in the retry loop — it was double-counting attempts. Fixed it and the flaky test now passes consistently. Let me know if you'd like me to look at the backoff curve too.";
-        let score = score_text(matching);
+        let report = score_all(
+            &[("matching".to_string(), matching.to_string())],
+            DEFAULT_THRESHOLD,
+        );
+        let score = report.turns[0].score;
         assert!(score > DEFAULT_THRESHOLD, "matching score {score}");
     }
 
@@ -551,12 +550,12 @@ mod tests {
     fn drifting_fixture_scores_low_and_warns() {
         // Corporate-legal boilerplate with none of the persona's markers.
         let drifting = "Pursuant to the aforementioned agreement, the undersigned party shall hereby acknowledge receipt of the deliverables. Consequently, further correspondence regarding this matter is discouraged.";
-        let score = score_text(drifting);
-        assert!(score < DEFAULT_THRESHOLD, "drifting score {score}");
         let report = score_all(
             &[("drift".to_string(), drifting.to_string())],
             DEFAULT_THRESHOLD,
         );
+        let score = report.turns[0].score;
+        assert!(score < DEFAULT_THRESHOLD, "drifting score {score}");
         assert_eq!(report.warnings, 1);
         assert!(report.turns[0].warned);
     }

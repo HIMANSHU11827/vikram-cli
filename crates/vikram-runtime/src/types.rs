@@ -2,6 +2,11 @@
 //!
 //! Nothing in here is a rendering concern: these are observations the runtime actually has. Fields
 //! that cannot be known are `Option`, so an unavailable metric is omitted instead of invented.
+//!
+//! A turn's *activity* and its *verdict* are two fields, not two versions of one: [`TurnState`] says
+//! what the runtime is doing (and is `Idle` for every kind of ending), [`TurnOutcome`] says how the
+//! turn went and is the only place a caller may learn that. The long note above [`TurnState`] says
+//! why, and what went wrong when both claimed it.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -210,20 +215,33 @@ pub struct BackgroundTask {
     pub started_ms: u64,
 }
 
+// A turn is described by two types, and only one of them may say how it went.
+//
+// `TurnState` is activity: what the runtime is doing with a session at this instant. It is what an
+// interface draws, it is true only while a turn is running, and every turn — finished, refused,
+// truncated, failed — leaves the same `Idle` behind. `TurnOutcome` is the verdict: what the turn
+// amounted to, written once where the turn really ends and read by every caller that has to know
+// whether the answer can be taken at face value.
+//
+// The split exists because the previous pair both claimed the verdict, and the coarser one won:
+// a truncated answer, a refusal and a worker that spent its budget all closed as `Idle`, so the only
+// way to tell them from a finished answer was to search the prose for a marker. `Cancelled` and
+// `Failed` are therefore absent from `TurnState` on purpose — adding a terminal variant back is how
+// the second vocabulary returned the first time.
+
+/// What the runtime is doing with a session right now. Never how the turn went: see the note above.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TurnState {
     Idle,
     Streaming,
     Tooling,
     WaitingApproval,
-    Cancelled,
-    Failed,
 }
 
-/// How a turn ended, at a resolution [`TurnState`] does not have. The state says what an interface
-/// draws; this says whether the answer can be taken at face value. A truncated answer, a refusal and
-/// a worker that spent its turn budget all used to close as `Idle`, so a caller could only tell them
-/// from a finished answer by searching the prose for a marker.
+/// How a turn ended, at a resolution [`TurnState`] deliberately does not have. This is the verdict:
+/// the state says what an interface draws, this says whether the answer can be taken at face value.
+/// A truncated answer, a refusal and a worker that spent its budget are all distinguishable here,
+/// where they used to collapse into the same `Idle`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnOutcome {
@@ -241,6 +259,11 @@ pub enum TurnOutcome {
     PromptTimeout,
     /// The turn failed: a dead stream, a refused stage, a plugin veto, no provider at all.
     Failed,
+    /// The turn ran, but what it actually did could not be established — a tool call whose result
+    /// was never journaled, so its side effect may or may not have happened. It is not a failure
+    /// (something may well have worked) and not a completion (nobody can read the evidence), so a
+    /// caller that reads "whole" as permission to proceed must refuse it.
+    Indeterminate,
 }
 
 impl TurnOutcome {
@@ -253,6 +276,7 @@ impl TurnOutcome {
             Self::BudgetExhausted => "budget_exhausted",
             Self::PromptTimeout => "prompt_timeout",
             Self::Failed => "failed",
+            Self::Indeterminate => "indeterminate",
         }
     }
 
@@ -272,6 +296,9 @@ impl TurnOutcome {
             Self::BudgetExhausted => Some("the worker ran out of budget before it finished"),
             Self::PromptTimeout => Some("a prompt went unanswered until the wait expired"),
             Self::Failed => Some("the turn failed"),
+            Self::Indeterminate => {
+                Some("the turn's effect could not be established: its journal is incomplete")
+            }
         }
     }
 }
@@ -283,7 +310,12 @@ pub struct SessionSnapshot {
     pub cwd: PathBuf,
     pub model: Option<String>,
     pub messages: Vec<Message>,
+    /// What the session is doing right now. Never how the last turn ended — this stays `Idle` for
+    /// a finished, a refused and a truncated turn alike; see [`Self::outcome`].
     pub turn: TurnState,
+    /// How the last turn ended, or `None` while one is running. The verdict, for an interface that
+    /// needs to say more than "not running" about an answer.
+    pub outcome: Option<TurnOutcome>,
     pub tokens: TokenMeter,
     pub created_ms: u64,
     pub updated_ms: u64,
@@ -650,4 +682,72 @@ pub fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every variant, spelled out. A new one cannot be added without these tests deciding what it
+    /// means: one spelling on the wire, one answer to "is this a whole answer", and one line for
+    /// the operator when it is not.
+    const EVERY_OUTCOME: [TurnOutcome; 8] = [
+        TurnOutcome::Completed,
+        TurnOutcome::Cancelled,
+        TurnOutcome::Truncated,
+        TurnOutcome::Refused,
+        TurnOutcome::BudgetExhausted,
+        TurnOutcome::PromptTimeout,
+        TurnOutcome::Failed,
+        TurnOutcome::Indeterminate,
+    ];
+
+    /// The spelling a script matches on and the spelling serde writes are the same table. They are
+    /// maintained in two places (this method and the serde rename), so a round trip is the only
+    /// thing that keeps them from drifting into two vocabularies again.
+    #[test]
+    fn every_outcome_round_trips_through_as_str() {
+        for outcome in EVERY_OUTCOME {
+            let wire = serde_json::to_value(outcome).expect("an outcome serialises");
+            assert_eq!(
+                wire,
+                serde_json::Value::String(outcome.as_str().to_owned()),
+                "{outcome:?} publishes one spelling"
+            );
+            let back: TurnOutcome = serde_json::from_value(wire).expect("and reads it back");
+            assert_eq!(back, outcome, "{outcome:?} survives a round trip");
+        }
+    }
+
+    /// Only a finished turn is whole. Everything else — including a turn whose effect could not be
+    /// established — must be refused by a caller that treats "whole" as permission to proceed, and
+    /// must carry a line explaining itself.
+    #[test]
+    fn only_a_completed_turn_is_whole() {
+        for outcome in EVERY_OUTCOME {
+            assert_eq!(
+                outcome.is_complete(),
+                outcome == TurnOutcome::Completed,
+                "{outcome:?}"
+            );
+            assert_eq!(
+                outcome.note().is_none(),
+                outcome.is_complete(),
+                "{outcome:?} is owed an explanation exactly when it is not whole"
+            );
+        }
+    }
+
+    #[test]
+    fn indeterminate_is_not_complete() {
+        assert!(
+            !TurnOutcome::Indeterminate.is_complete(),
+            "a turn whose effect could not be established is not a finished turn"
+        );
+        assert_eq!(TurnOutcome::Indeterminate.as_str(), "indeterminate");
+        assert!(
+            TurnOutcome::Indeterminate.note().is_some(),
+            "the operator is told the turn may have had an effect nobody can read"
+        );
+    }
 }

@@ -42,7 +42,7 @@ pub use frontmatter::{Frontmatter, Yaml};
 pub use history::{History, Manifest, hash_dir};
 pub use install::{InstallOutcome, InstallSource, Installer};
 pub use lint::{LintIssue, REFERENCE_SPRAWL, Severity, SkillLint, lint, lint_parts};
-pub use loader::{Budget, BudgetReport, LoadedSkill, Loader};
+pub use loader::{Budget, LoadedSkill, Loader};
 pub use manager::Manager;
 pub use metadata::{ActivationPolicy, DESCRIPTION_MAX, NAME_MAX, SkillMetadata, VikramExtension};
 pub use paths::{

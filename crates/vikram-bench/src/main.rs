@@ -277,7 +277,7 @@ const CONFIG_JSON: &str = r#"{
     "project_budget_tokens": 4000
   },
   "security": {
-    "disable_yolo": false,
+    "disable_bypass": false,
     "disable_auto_approve": false,
     "disable_always_allow": false,
     "sandbox": { "enabled": true, "allow_network": false }

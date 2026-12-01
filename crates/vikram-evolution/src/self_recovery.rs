@@ -16,16 +16,53 @@
 //! [`OPERATION_NAMESPACE`], and reloaded by
 //! [`SelfRecoveryEngine::hydrate`]. So
 //! [`SelfRecoveryEngine::recover_after_restart`] reports the operations
-//! recorded before a restart instead of an empty list. No rollback actually
-//! restores prior state (operations are recorded as `Pending` and never
-//! executed). Drift detection reports; it does not remediate.
+//! recorded before a restart instead of an empty list.
+//!
+//! Two rollbacks are real: [`SelfRecoveryEngine::rollback_skill_version`]
+//! reads the target [`SkillVersion`]'s recorded content back out of the
+//! store and writes it as a new head version — the same append-only restore
+//! `SkillEvolution::rollback` performs, scoped to what this engine can reach
+//! (the version table; `SKILL.md` materialization needs a skills root it does
+//! not hold). [`SelfRecoveryEngine::restore_memory_state`] rewrites the live
+//! layered-memory set a snapshot recorded: snapshots now persist the full
+//! live [`MemoryEntry`] rows under `memory_state.live_memory`, and the
+//! restore deletes post-snapshot live entries and writes the recorded ones
+//! back inside one transaction. Snapshots written before that capture hold
+//! tally counts only and record a `Pending` operation whose reason says so.
+//!
+//! Configuration restores go through the same [`crate::self_config::ConfigSurface`]
+//! the config engine uses: the engine holds a [`SelfConfigurationEngine`] over the
+//! shared store, so [`SelfRecoveryEngine::attach_surface`] gives it exactly the
+//! authority `self_config` has — never more. With a surface attached,
+//! [`SelfRecoveryEngine::create_snapshot`] records the live value of every key the
+//! surface enumerates under `configuration.config_values`,
+//! [`SelfRecoveryEngine::restore_configuration`] writes those recorded values back
+//! through the surface, and [`SelfRecoveryEngine::rollback_change`] delegates to
+//! the config engine's own rollback (which restores the value read before the
+//! write and only for changes a surface actually applied). Without a surface —
+//! the daemon — those operations stay `Pending` with a reason that names exactly
+//! what is missing.
+//!
+//! [`SystemSnapshot::git_commit`] is real when the engine is given a workspace
+//! root ([`SelfRecoveryEngine::attach_workspace_root`]): capture runs
+//! `git rev-parse HEAD` there. [`SelfRecoveryEngine::restore_source`] still
+//! records intent — even a recorded SHA is not restored, because the only honest
+//! source restore (a checkout or revert) mutates the user's repository, which
+//! this engine is not permitted to do. The captured SHA still improves drift
+//! honesty: a snapshot names the commit it was taken against.
 
 use crate::error::{EvolutionError, Result};
 use crate::metrics::{ProposalStats, ReflectionStats};
-use crate::store::{EvolutionStore, from_json_value, to_json_value};
-use crate::types::{gen_id, now_ms};
+use crate::self_config::{ConfigSurface, SelfConfigurationEngine};
+use crate::store::{
+    EvolutionStore, delete_memory_conn, find_memory_lifecycle_conn, from_json_value,
+    list_memory_lifecycle_conn, save_memory_conn, set_memory_lifecycle_conn, to_json_value,
+};
+use crate::types::{MemoryEntry, MemoryLifecycle, SkillVersion, gen_id, now_ms};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 /// `engine_records` namespace holding every persisted [`SystemSnapshot`].
 const SNAPSHOT_NAMESPACE: &str = "self_recovery.snapshot";
@@ -122,6 +159,14 @@ pub struct FailedChange {
 
 pub struct SelfRecoveryEngine {
     store: EvolutionStore,
+    /// The config engine this recovery delegates to: it owns the shared
+    /// `self_config.change` records and the attached [`ConfigSurface`], so a
+    /// config rollback here is the same write `self_config` would perform —
+    /// the recovery engine never holds authority the config engine lacks.
+    config: SelfConfigurationEngine,
+    /// Workspace root `git rev-parse HEAD` runs against at snapshot time.
+    /// `None` — the daemon — means `git_commit` stays `None`.
+    workspace_root: Option<PathBuf>,
     snapshots: Vec<SystemSnapshot>,
     recovery_operations: Vec<RecoveryOperation>,
     failed_changes: Vec<FailedChange>,
@@ -136,7 +181,9 @@ pub struct SelfRecoveryEngine {
 impl SelfRecoveryEngine {
     pub fn new(store: EvolutionStore) -> Self {
         Self {
+            config: SelfConfigurationEngine::new(store.clone()),
             store,
+            workspace_root: None,
             snapshots: Vec::new(),
             recovery_operations: Vec::new(),
             failed_changes: Vec::new(),
@@ -148,6 +195,30 @@ impl SelfRecoveryEngine {
     /// The shared store every subsystem reads and writes through.
     pub fn store(&self) -> &EvolutionStore {
         &self.store
+    }
+
+    /// Give the engine the same live configuration surface `self_config`
+    /// uses. Without one, config snapshots record tallies only and config
+    /// restores stay `Pending` — the honest state of the daemon and any host
+    /// that attaches nothing.
+    pub fn attach_surface(&mut self, surface: Arc<dyn ConfigSurface>) {
+        self.config.attach_surface(surface);
+    }
+
+    /// Whether a host attached a [`ConfigSurface`].
+    pub fn has_surface(&self) -> bool {
+        self.config.has_surface()
+    }
+
+    /// The live surface, if a host attached one.
+    pub fn surface(&self) -> Option<Arc<dyn ConfigSurface>> {
+        self.config.surface()
+    }
+
+    /// The workspace root snapshot capture resolves `git rev-parse HEAD`
+    /// against. Attaching nothing keeps `git_commit` `None`.
+    pub fn attach_workspace_root(&mut self, root: PathBuf) {
+        self.workspace_root = Some(root);
     }
 
     /// Load persisted snapshots, recovery operations, and failed changes into
@@ -204,6 +275,38 @@ impl SelfRecoveryEngine {
             .save_engine_record(FAILED_CHANGE_NAMESPACE, &change.id, &to_json_value(change)?)
     }
 
+    /// Append an operation to memory and persist it; a store failure rolls
+    /// the in-memory append back so the two never disagree.
+    fn push_operation(&mut self, operation: RecoveryOperation) -> Result<()> {
+        self.recovery_operations.push(operation.clone());
+        if let Err(e) = self.persist_operation(&operation) {
+            self.recovery_operations.pop();
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn pending_operation(
+        &mut self,
+        recovery_type: RecoveryType,
+        target: &str,
+        from_snapshot: &str,
+        reason: String,
+    ) -> Result<RecoveryOperation> {
+        let operation = RecoveryOperation {
+            id: gen_id("recovery"),
+            recovery_type,
+            target: target.to_string(),
+            from_snapshot: from_snapshot.to_string(),
+            reason,
+            status: RecoveryStatus::Pending,
+            started_ms: now_ms(),
+            completed_ms: None,
+        };
+        self.push_operation(operation.clone())?;
+        Ok(operation)
+    }
+
     /// Fingerprint the store as it stands right now.
     fn current_fingerprint(&self) -> Result<StateFingerprint> {
         let proposals = self.store.proposal_stats()?;
@@ -226,21 +329,43 @@ impl SelfRecoveryEngine {
     pub fn create_snapshot(&mut self) -> Result<SystemSnapshot> {
         self.hydrate()?;
         let fingerprint = self.current_fingerprint()?;
+        // The live memory rows themselves, not just the count: a memory
+        // restore needs the recorded content to write back (deleted rows
+        // cannot be rebuilt from an id). `live_entries` stays for readers of
+        // older payloads and matches `live_memory.len()`.
+        let live_memory = self.store.list_memory(None)?;
+        let mut configuration = serde_json::json!({
+            "experiences": fingerprint.experiences,
+            "learning_events": fingerprint.learning_events,
+            "self_check_events": fingerprint.self_check_events,
+            "proposals_pending": fingerprint.proposals.pending,
+            "proposals_applied": fingerprint.proposals.applied,
+            "reflection_backlog": fingerprint.reflection_jobs.backlog(),
+            "reflection_failed": fingerprint.reflection_jobs.failed,
+        });
+        // Real config state only exists behind a surface: capture the live
+        // value of every key the surface enumerates. No surface (or a surface
+        // that cannot enumerate) leaves `config_values` absent, which is what
+        // `restore_configuration` reads as "nothing recorded to restore".
+        if let Some(surface) = self.config.surface() {
+            let mut values = serde_json::Map::new();
+            for key in surface.keys() {
+                if let Some(value) = surface.read(&key) {
+                    values.insert(key, serde_json::Value::String(value));
+                }
+            }
+            configuration["config_values"] = serde_json::Value::Object(values);
+        }
         let snapshot = SystemSnapshot {
             id: gen_id("snapshot"),
             timestamp_ms: now_ms(),
-            configuration: serde_json::json!({
-                "experiences": fingerprint.experiences,
-                "learning_events": fingerprint.learning_events,
-                "self_check_events": fingerprint.self_check_events,
-                "proposals_pending": fingerprint.proposals.pending,
-                "proposals_applied": fingerprint.proposals.applied,
-                "reflection_backlog": fingerprint.reflection_jobs.backlog(),
-                "reflection_failed": fingerprint.reflection_jobs.failed,
-            }),
+            configuration,
             skills_version: fingerprint.skill_versions.clone().into_iter().collect(),
-            git_commit: self.get_current_git_commit()?,
-            memory_state: serde_json::json!({ "live_entries": fingerprint.live_memories }),
+            git_commit: self.get_current_git_commit(),
+            memory_state: serde_json::json!({
+                "live_entries": live_memory.len(),
+                "live_memory": live_memory,
+            }),
             state_fingerprint: Some(fingerprint),
         };
 
@@ -306,7 +431,17 @@ impl SelfRecoveryEngine {
         Ok(failed)
     }
 
-    /// Rollback a failed change.
+    /// Roll back a failed change — for real when `change_id` names an applied
+    /// `self_config.change` record and a [`ConfigSurface`] is attached.
+    ///
+    /// The delegation goes through [`SelfConfigurationEngine::rollback_change`],
+    /// so the write is exactly what the config engine would do: the surface
+    /// restores the value read before the write, and only changes a surface
+    /// actually applied qualify. Every refusal — no surface, an intent-only
+    /// record, no recorded previous value, a surface veto — lands here as a
+    /// `Pending` operation whose reason carries the config engine's own words;
+    /// an id no config change matches is `Pending` too, since the failed
+    /// change may refer to something this store never recorded.
     pub fn rollback_change(&mut self, change_id: &str) -> Result<RecoveryOperation> {
         self.hydrate()?;
         let snapshot = self
@@ -314,22 +449,37 @@ impl SelfRecoveryEngine {
             .last()
             .ok_or_else(|| EvolutionError::NotFound("No snapshot available".to_string()))?;
 
+        let snapshot_id = snapshot.id.clone();
+        let (status, reason) = match self.config.rollback_change(change_id) {
+            Ok(()) => (
+                RecoveryStatus::Completed,
+                format!(
+                    "configuration change {change_id} rolled back through the \
+                     attached ConfigSurface (pre-write value restored)"
+                ),
+            ),
+            Err(EvolutionError::NotFound(_)) => (
+                RecoveryStatus::Pending,
+                format!(
+                    "no configuration change {change_id} is on record — the \
+                     failed change does not name an applied self_config change, \
+                     so there is no recorded value to restore"
+                ),
+            ),
+            Err(e) => (RecoveryStatus::Pending, e.to_string()),
+        };
+        let completed = status == RecoveryStatus::Completed;
         let operation = RecoveryOperation {
             id: gen_id("recovery"),
             recovery_type: RecoveryType::ConfigurationRollback,
             target: change_id.to_string(),
-            from_snapshot: snapshot.id.clone(),
-            reason: "Failed change detected".to_string(),
-            status: RecoveryStatus::Pending,
+            from_snapshot: snapshot_id,
+            reason,
+            status,
             started_ms: now_ms(),
-            completed_ms: None,
+            completed_ms: completed.then(now_ms),
         };
-
-        self.recovery_operations.push(operation.clone());
-        if let Err(e) = self.persist_operation(&operation) {
-            self.recovery_operations.pop();
-            return Err(e);
-        }
+        self.push_operation(operation.clone())?;
         Ok(operation)
     }
 
@@ -338,10 +488,12 @@ impl SelfRecoveryEngine {
     /// Persisted snapshots, failed changes, and recovery operations are
     /// reloaded first; snapshots are diffed against the live store
     /// ([`SelfRecoveryEngine::last_drift_report`] exposes the result) and
-    /// every reloaded failed change marked auto-rollback-eligible gets a
-    /// `Pending` recovery operation — intent is recorded, nothing is
-    /// restored. Returns the persisted recovery history plus whatever this
-    /// pass queued; it is empty only when nothing was ever recorded.
+    /// every reloaded failed change marked auto-rollback-eligible goes through
+    /// [`SelfRecoveryEngine::rollback_change`] — a real config restore when the
+    /// change id names an applied `self_config` change and a surface is
+    /// attached, `Pending` intent otherwise. Returns the persisted recovery
+    /// history plus whatever this pass queued; it is empty only when nothing
+    /// was ever recorded.
     pub fn recover_after_restart(&mut self) -> Result<Vec<RecoveryOperation>> {
         self.last_drift = self.detect_state_drift()?;
 
@@ -392,53 +544,301 @@ impl SelfRecoveryEngine {
         }
     }
 
-    /// Restore configuration from snapshot.
-    pub fn restore_configuration(&mut self, snapshot_id: &str) -> Result<()> {
+    /// Restore configuration from a snapshot — for real when the snapshot
+    /// captured `configuration.config_values` and a [`ConfigSurface`] is
+    /// attached.
+    ///
+    /// Each recorded key/value is written back through the surface, so the
+    /// restore carries exactly the authority the config engine has: a key the
+    /// surface refuses stays refused and is named in the operation's reason.
+    /// Snapshots taken without a surface (or by a surface that enumerated no
+    /// keys) recorded no values and stay `Pending` saying so; an unknown
+    /// snapshot id is [`EvolutionError::NotFound`] and records nothing. Writes
+    /// are not transactional — when some keys are refused the operation is
+    /// `Failed` and its reason lists both what was written and what was not.
+    pub fn restore_configuration(&mut self, snapshot_id: &str) -> Result<RecoveryOperation> {
+        self.hydrate()?;
+        let snapshot = self
+            .snapshots
+            .iter()
+            .find(|s| s.id == snapshot_id)
+            .ok_or_else(|| EvolutionError::NotFound("Snapshot not found".to_string()))?
+            .clone();
+
+        let recorded = snapshot
+            .configuration
+            .get("config_values")
+            .and_then(|v| v.as_object())
+            .cloned();
+        let Some(values) = recorded.filter(|v| !v.is_empty()) else {
+            let reason = if snapshot.configuration.get("config_values").is_some() {
+                format!(
+                    "snapshot {} captured zero configuration values — the \
+                     attached surface enumerated no readable keys, so there is \
+                     nothing to restore",
+                    snapshot.id
+                )
+            } else {
+                format!(
+                    "snapshot {} recorded no configuration key/value state \
+                     (no ConfigSurface was attached at capture), so there is \
+                     nothing to restore",
+                    snapshot.id
+                )
+            };
+            return self.pending_operation(
+                RecoveryType::ConfigurationRollback,
+                "configuration",
+                snapshot_id,
+                reason,
+            );
+        };
+
+        let Some(surface) = self.config.surface() else {
+            return self.pending_operation(
+                RecoveryType::ConfigurationRollback,
+                "configuration",
+                snapshot_id,
+                format!(
+                    "snapshot {} recorded {} configuration value(s) but no \
+                     ConfigSurface is attached — the values cannot be written \
+                     back",
+                    snapshot.id,
+                    values.len()
+                ),
+            );
+        };
+
+        let mut restored = 0usize;
+        let mut refused: Vec<String> = Vec::new();
+        for (key, value) in &values {
+            let value = value.as_str().unwrap_or_default();
+            match surface.write(key, value) {
+                Ok(()) => restored += 1,
+                Err(e) => refused.push(format!("{key}: {e}")),
+            }
+        }
+
+        let (status, reason) = if refused.is_empty() {
+            (
+                RecoveryStatus::Completed,
+                format!(
+                    "configuration restore from snapshot {}: {restored} value(s) \
+                     written back through the attached ConfigSurface",
+                    snapshot.id
+                ),
+            )
+        } else {
+            (
+                RecoveryStatus::Failed,
+                format!(
+                    "configuration restore from snapshot {}: {restored} of {} \
+                     value(s) written back; refused — {}",
+                    snapshot.id,
+                    values.len(),
+                    refused.join("; ")
+                ),
+            )
+        };
+        let completed = status == RecoveryStatus::Completed;
+        let operation = RecoveryOperation {
+            id: gen_id("recovery"),
+            recovery_type: RecoveryType::ConfigurationRollback,
+            target: "configuration".to_string(),
+            from_snapshot: snapshot.id.clone(),
+            reason,
+            status,
+            started_ms: now_ms(),
+            completed_ms: completed.then(now_ms),
+        };
+        self.push_operation(operation.clone())?;
+        Ok(operation)
+    }
+
+    /// Restore the live layered-memory set a snapshot recorded — for real.
+    ///
+    /// Snapshots persist the full live [`MemoryEntry`] rows under
+    /// `memory_state.live_memory`, so the restore has the recorded content to
+    /// write back. Inside one transaction it deletes every live entry the
+    /// snapshot does not know (post-snapshot learning — the same row removal
+    /// `forget` performs) and writes each recorded entry back, which
+    /// resurrects rows superseded or archived since the snapshot and
+    /// re-inserts rows deleted outright. An archived row comes back
+    /// `active`; a `stale` row stays `stale` — both are live again. Entries
+    /// whose `expires_ms` has passed stay dead: expiry is a fact about time,
+    /// not state this engine can rewind, and the reason says how many.
+    ///
+    /// Snapshots written before the capture existed hold tally counts only;
+    /// those record a `Pending` operation whose reason names the missing
+    /// data instead of pretending a restore ran. An unknown snapshot id is
+    /// [`EvolutionError::NotFound`] and records nothing.
+    pub fn restore_memory_state(&mut self, snapshot_id: &str) -> Result<RecoveryOperation> {
         self.hydrate()?;
         let snapshot = self
             .snapshots
             .iter()
             .find(|s| s.id == snapshot_id)
             .ok_or_else(|| EvolutionError::NotFound("Snapshot not found".to_string()))?;
+        let Some(recorded) = snapshot.memory_state.get("live_memory").cloned() else {
+            return self.pending_operation(
+                RecoveryType::MemoryStateRestoration,
+                "memory",
+                snapshot_id,
+                format!(
+                    "snapshot {snapshot_id} predates memory-entry capture: \
+                     memory_state holds the live_entries tally only, not the \
+                     entries themselves — nothing to restore from"
+                ),
+            );
+        };
+        let entries: Vec<MemoryEntry> = from_json_value(recorded)?;
+        let snapshot_id = snapshot.id.clone();
+
+        let now = now_ms();
+        let target: HashMap<String, MemoryEntry> =
+            entries.into_iter().map(|e| (e.id.clone(), e)).collect();
+        let (restored, retired, still_expired) = self.store.transact(|conn| {
+            let mut retired = 0usize;
+            let mut still_expired = 0usize;
+            // Live right now uses the same predicate as the store's live
+            // listings: not superseded, not archived, not expired.
+            for row in list_memory_lifecycle_conn(conn, None)? {
+                let live = !row.superseded
+                    && row.lifecycle != MemoryLifecycle::Archived
+                    && row.expires_ms.is_none_or(|exp| exp > now);
+                if live && !target.contains_key(&row.id) {
+                    delete_memory_conn(conn, &row.id)?;
+                    retired += 1;
+                }
+            }
+            let mut restored = 0usize;
+            for entry in target.values() {
+                // The recorded row is the live shape (superseded_by is
+                // always None); clearing it again keeps a hand-edited
+                // payload from writing a dead pointer back.
+                let mut write_back = entry.clone();
+                write_back.superseded_by = None;
+                let was_archived = find_memory_lifecycle_conn(conn, &entry.id)?
+                    .is_some_and(|r| r.lifecycle == MemoryLifecycle::Archived);
+                save_memory_conn(conn, &write_back)?;
+                if was_archived {
+                    set_memory_lifecycle_conn(conn, &entry.id, MemoryLifecycle::Active)?;
+                }
+                if write_back.is_expired(now) {
+                    still_expired += 1;
+                }
+                restored += 1;
+            }
+            Ok((restored, retired, still_expired))
+        })?;
+
+        let mut reason = format!(
+            "memory restore from snapshot {snapshot_id}: {restored} recorded entries \
+             written back, {retired} post-snapshot live entries deleted"
+        );
+        if still_expired > 0 {
+            reason.push_str(&format!(
+                ", {still_expired} recorded entries are past expires_ms and remain dead"
+            ));
+        }
 
         let operation = RecoveryOperation {
             id: gen_id("recovery"),
-            recovery_type: RecoveryType::ConfigurationRollback,
-            target: "configuration".to_string(),
-            from_snapshot: snapshot.id.clone(),
-            reason: "Manual configuration restore".to_string(),
-            status: RecoveryStatus::Pending,
+            recovery_type: RecoveryType::MemoryStateRestoration,
+            target: "memory".to_string(),
+            from_snapshot: snapshot_id,
+            reason,
+            status: RecoveryStatus::Completed,
             started_ms: now_ms(),
-            completed_ms: None,
+            completed_ms: Some(now_ms()),
         };
-
-        self.recovery_operations.push(operation.clone());
-        if let Err(e) = self.persist_operation(&operation) {
-            self.recovery_operations.pop();
-            return Err(e);
-        }
-        Ok(())
+        self.push_operation(operation.clone())?;
+        Ok(operation)
     }
 
-    /// Rollback skill to specific version.
+    /// Record a source-code rollback request against a snapshot.
+    ///
+    /// Intent only, honestly labelled — and now with real data behind it.
+    /// [`SystemSnapshot::git_commit`] carries the `git rev-parse HEAD` output
+    /// captured against the attached workspace root, so the operation names
+    /// the commit it would restore to. What it cannot do is restore: the only
+    /// honest source restore (a checkout or a revert commit) mutates the
+    /// user's repository, and this engine holds no repository handle and is
+    /// not permitted one. The operation stays `Pending` with a reason naming
+    /// the recorded SHA and exactly what is missing.
+    pub fn restore_source(&mut self, snapshot_id: &str) -> Result<RecoveryOperation> {
+        self.hydrate()?;
+        let snapshot = self
+            .snapshots
+            .iter()
+            .find(|s| s.id == snapshot_id)
+            .ok_or_else(|| EvolutionError::NotFound("Snapshot not found".to_string()))?;
+        let git_commit = snapshot.git_commit.clone();
+        let sid = snapshot.id.clone();
+        let reason = match git_commit {
+            Some(sha) => format!(
+                "snapshot {sid} recorded git commit {sha}, but this engine holds \
+                 no repository handle and is not permitted to run a checkout or \
+                 revert — the SHA is recorded for drift/audit, not restored"
+            ),
+            None => format!(
+                "snapshot {sid} recorded no git commit (no workspace repository \
+                 was attached at capture), so there is no source state to \
+                 restore to"
+            ),
+        };
+        self.pending_operation(RecoveryType::SourceCodeRollback, "source", &sid, reason)
+    }
+
+    /// Roll back a skill to a recorded version — for real, at the store level.
+    ///
+    /// The target version's content is read back out of `skill_versions` and
+    /// written as a *new* head version (append-only, so the rollback itself is
+    /// reversible), the same convention `SkillEvolution::rollback` uses. What
+    /// this engine cannot do is materialize `SKILL.md`: that needs the skills
+    /// root, which lives one layer up — the recorded operation says so instead
+    /// of pretending the on-disk file moved. Requesting the current head
+    /// version records a `Completed` no-op rather than writing a duplicate.
     pub fn rollback_skill_version(&mut self, skill_name: &str, version: u32) -> Result<()> {
         self.hydrate()?;
+        let versions = self.store.list_skill_versions(skill_name)?;
+        let target = versions
+            .iter()
+            .find(|v| v.version == version)
+            .ok_or_else(|| {
+                EvolutionError::NotFound(format!("skill '{skill_name}' version {version}"))
+            })?;
+        let head = versions.iter().map(|v| v.version).max().unwrap_or(version);
+
+        let note = if head == version {
+            "already at the requested version".to_string()
+        } else {
+            let restored = SkillVersion {
+                skill_name: skill_name.to_string(),
+                version: head + 1,
+                content: target.content.clone(),
+                created_ms: now_ms(),
+                parent_version: Some(head),
+                change_description: format!("recovery rollback to v{version}"),
+            };
+            self.store.save_skill_version(&restored)?;
+            format!(
+                "restored as v{} in the version table; SKILL.md materialization is not wired in this engine",
+                restored.version
+            )
+        };
+
         let operation = RecoveryOperation {
             id: gen_id("recovery"),
             recovery_type: RecoveryType::SkillVersionRollback,
             target: format!("{}:{}", skill_name, version),
             from_snapshot: "skill_system".to_string(),
-            reason: "Skill rollback requested".to_string(),
-            status: RecoveryStatus::Pending,
+            reason: note,
+            status: RecoveryStatus::Completed,
             started_ms: now_ms(),
-            completed_ms: None,
+            completed_ms: Some(now_ms()),
         };
-
-        self.recovery_operations.push(operation.clone());
-        if let Err(e) = self.persist_operation(&operation) {
-            self.recovery_operations.pop();
-            return Err(e);
-        }
+        self.push_operation(operation)?;
         Ok(())
     }
 
@@ -454,6 +854,13 @@ impl SelfRecoveryEngine {
         &self.snapshots
     }
 
+    /// Snapshots with the store hydrated first — the read a fresh process
+    /// actually wants. `get_snapshots` stays the cheap in-memory view.
+    pub fn list_snapshots(&mut self) -> Result<&[SystemSnapshot]> {
+        self.hydrate()?;
+        Ok(&self.snapshots)
+    }
+
     /// Get recovery history.
     pub fn get_recovery_history(&self) -> &[RecoveryOperation] {
         &self.recovery_operations
@@ -464,8 +871,23 @@ impl SelfRecoveryEngine {
         &self.failed_changes
     }
 
-    fn get_current_git_commit(&self) -> Result<Option<String>> {
-        Ok(None)
+    /// `git rev-parse HEAD` against the attached workspace root. Any failure —
+    /// no root attached, no git binary, not a repository, an unborn HEAD —
+    /// yields `None`: a snapshot must not fail because the workspace is not a
+    /// repo, and `None` is the honest record of "no commit to name".
+    fn get_current_git_commit(&self) -> Option<String> {
+        let root = self.workspace_root.as_ref()?;
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let sha = String::from_utf8(output.stdout).ok()?.trim().to_string();
+        if sha.is_empty() { None } else { Some(sha) }
     }
 }
 
@@ -752,5 +1174,446 @@ mod tests {
         assert!(engine.get_failed_changes().is_empty());
         assert!(engine.recover_after_restart().unwrap().is_empty());
         assert!(engine.get_recovery_history().is_empty());
+    }
+
+    #[test]
+    fn skill_rollback_restores_content_as_a_new_head_version() {
+        let (mut engine, store) = engine();
+        for (version, body) in [(1u32, "v1 body"), (2, "v2 body")] {
+            store
+                .save_skill_version(&crate::types::SkillVersion {
+                    skill_name: "demo".to_string(),
+                    version,
+                    content: body.to_string(),
+                    created_ms: now_ms(),
+                    parent_version: version.checked_sub(1),
+                    change_description: format!("seed v{version}"),
+                })
+                .unwrap();
+        }
+
+        engine.rollback_skill_version("demo", 1).unwrap();
+
+        let versions = store.list_skill_versions("demo").unwrap();
+        assert_eq!(versions.len(), 3);
+        let head = versions.iter().max_by_key(|v| v.version).unwrap();
+        assert_eq!(head.version, 3);
+        assert_eq!(head.content, "v1 body");
+        assert_eq!(head.parent_version, Some(2));
+
+        let ops = engine.get_recovery_history();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].status, RecoveryStatus::Completed);
+        assert!(ops[0].reason.contains("restored as v3"));
+    }
+
+    #[test]
+    fn skill_rollback_to_head_is_a_completed_noop() {
+        let (mut engine, store) = engine();
+        store
+            .save_skill_version(&crate::types::SkillVersion {
+                skill_name: "demo".to_string(),
+                version: 1,
+                content: "only".to_string(),
+                created_ms: now_ms(),
+                parent_version: None,
+                change_description: "seed".to_string(),
+            })
+            .unwrap();
+
+        engine.rollback_skill_version("demo", 1).unwrap();
+        assert_eq!(store.list_skill_versions("demo").unwrap().len(), 1);
+        assert_eq!(
+            engine.get_recovery_history()[0].status,
+            RecoveryStatus::Completed
+        );
+    }
+
+    #[test]
+    fn skill_rollback_of_an_unrecorded_version_fails() {
+        let (mut engine, _) = engine();
+        assert!(engine.rollback_skill_version("demo", 1).is_err());
+        assert!(engine.get_recovery_history().is_empty());
+    }
+
+    #[test]
+    fn snapshot_records_the_live_memory_rows_themselves() {
+        let (mut engine, store) = engine();
+        seed_memory(&store, "mem-1");
+        seed_memory(&store, "mem-2");
+
+        let snapshot = engine.create_snapshot().unwrap();
+        let live = snapshot.memory_state["live_memory"]
+            .as_array()
+            .expect("live_memory is an array");
+        assert_eq!(live.len(), 2);
+        assert_eq!(snapshot.memory_state["live_entries"], 2);
+    }
+
+    #[test]
+    fn memory_restore_rewrites_the_live_set_to_the_snapshot() {
+        let (mut engine, store) = engine();
+        seed_memory(&store, "mem-a");
+        let snapshot = engine.create_snapshot().unwrap();
+        let snapshot_id = snapshot.id.clone();
+
+        // Post-snapshot drift: mem-a is forgotten outright and mem-b learned.
+        assert!(store.delete_memory("mem-a").unwrap());
+        seed_memory(&store, "mem-b");
+        assert_eq!(store.list_memory(None).unwrap().len(), 1);
+
+        let op = engine.restore_memory_state(&snapshot_id).unwrap();
+        assert_eq!(op.recovery_type, RecoveryType::MemoryStateRestoration);
+        assert_eq!(op.status, RecoveryStatus::Completed);
+        assert!(op.reason.contains("1 recorded entries"));
+        assert!(op.reason.contains("1 post-snapshot live entries deleted"));
+        assert!(engine.verify_recovery(&op.id).unwrap());
+
+        // mem-a is back from the recorded payload; mem-b is gone.
+        let live = store.list_memory(None).unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].id, "mem-a");
+        assert!(store.get_memory("mem-b").unwrap().is_none());
+    }
+
+    #[test]
+    fn memory_restore_resurrects_a_superseded_entry_and_retires_its_replacement() {
+        let (mut engine, store) = engine();
+        let memory = crate::memory::LayeredMemory::new(store.clone());
+        let first = memory
+            .remember(
+                MemoryLayer::Semantic,
+                "global",
+                "pref",
+                "v1",
+                KnowledgeStatus::Observed,
+                0.5,
+                None,
+                "test",
+            )
+            .unwrap();
+        let snapshot = engine.create_snapshot().unwrap();
+        let snapshot_id = snapshot.id.clone();
+
+        // A stronger re-assertion supersedes `first` with a new live row.
+        let second = memory
+            .remember(
+                MemoryLayer::Semantic,
+                "global",
+                "pref",
+                "v2",
+                KnowledgeStatus::Observed,
+                0.9,
+                None,
+                "test",
+            )
+            .unwrap();
+        assert_ne!(first.id, second.id);
+        assert!(
+            store
+                .get_memory(&first.id)
+                .unwrap()
+                .unwrap()
+                .is_superseded()
+        );
+
+        engine.restore_memory_state(&snapshot_id).unwrap();
+
+        let live = memory.list(None).unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].id, first.id);
+        assert_eq!(live[0].value, "v1");
+        assert!(store.get_memory(&second.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn memory_restore_twice_is_an_idempotent_completed_noop() {
+        let (mut engine, store) = engine();
+        seed_memory(&store, "mem-a");
+        let snapshot = engine.create_snapshot().unwrap();
+        let snapshot_id = snapshot.id.clone();
+
+        engine.restore_memory_state(&snapshot_id).unwrap();
+        let second = engine.restore_memory_state(&snapshot_id).unwrap();
+        assert_eq!(second.status, RecoveryStatus::Completed);
+        assert!(
+            second
+                .reason
+                .contains("0 post-snapshot live entries deleted")
+        );
+        assert_eq!(store.list_memory(None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn memory_restore_of_a_pre_capture_snapshot_records_precise_pending() {
+        let (mut engine, store) = engine();
+        seed_memory(&store, "mem-a");
+        // A snapshot payload shaped like the pre-capture ones: tally count
+        // only, no `live_memory` rows.
+        let legacy = SystemSnapshot {
+            id: "snapshot-legacy".to_string(),
+            timestamp_ms: now_ms(),
+            configuration: serde_json::json!({}),
+            skills_version: std::collections::HashMap::new(),
+            git_commit: None,
+            memory_state: serde_json::json!({ "live_entries": 1 }),
+            state_fingerprint: None,
+        };
+        store
+            .save_engine_record(
+                SNAPSHOT_NAMESPACE,
+                &legacy.id,
+                &to_json_value(&legacy).unwrap(),
+            )
+            .unwrap();
+
+        let op = engine.restore_memory_state("snapshot-legacy").unwrap();
+        assert_eq!(op.status, RecoveryStatus::Pending);
+        assert_eq!(op.recovery_type, RecoveryType::MemoryStateRestoration);
+        assert!(op.reason.contains("predates memory-entry capture"));
+        // Nothing was restored: the live set is untouched.
+        assert_eq!(store.list_memory(None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn memory_restore_of_an_unknown_snapshot_fails_and_records_nothing() {
+        let (mut engine, _) = engine();
+        assert!(engine.restore_memory_state("snapshot-nope").is_err());
+        assert!(engine.get_recovery_history().is_empty());
+    }
+
+    #[test]
+    fn source_restore_records_pending_with_the_missing_piece_named() {
+        let (mut engine, _) = engine();
+        let snapshot = engine.create_snapshot().unwrap();
+        assert!(snapshot.git_commit.is_none());
+
+        let op = engine.restore_source(&snapshot.id).unwrap();
+        assert_eq!(op.recovery_type, RecoveryType::SourceCodeRollback);
+        assert_eq!(op.status, RecoveryStatus::Pending);
+        assert!(op.reason.contains("no git commit"));
+        assert!(op.reason.contains("no workspace repository"));
+        assert!(!engine.verify_recovery(&op.id).unwrap());
+    }
+
+    #[test]
+    fn source_restore_of_an_unknown_snapshot_fails() {
+        let (mut engine, _) = engine();
+        assert!(engine.restore_source("snapshot-nope").is_err());
+        assert!(engine.get_recovery_history().is_empty());
+    }
+
+    /// A minimal host surface: a key→value map, one writable prefix, and an
+    /// enumerable key list — the shape `create_snapshot` needs to capture
+    /// real config state.
+    struct FakeSurface {
+        values: std::sync::Mutex<HashMap<String, String>>,
+        writable_prefix: &'static str,
+        keys: Vec<String>,
+    }
+
+    impl FakeSurface {
+        fn new(writable_prefix: &'static str, keys: &[&str]) -> Arc<Self> {
+            Arc::new(Self {
+                values: std::sync::Mutex::new(HashMap::new()),
+                writable_prefix,
+                keys: keys.iter().map(|k| k.to_string()).collect(),
+            })
+        }
+
+        fn with_value(self: &Arc<Self>, key: &str, value: &str) -> Arc<Self> {
+            self.values
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), value.to_string());
+            self.clone()
+        }
+
+        fn get(&self, key: &str) -> Option<String> {
+            self.values.lock().unwrap().get(key).cloned()
+        }
+    }
+
+    impl crate::self_config::ConfigSurface for FakeSurface {
+        fn read(&self, key: &str) -> Option<String> {
+            self.get(key)
+        }
+
+        fn write(&self, key: &str, value: &str) -> std::result::Result<(), String> {
+            if !self.writable(key) {
+                return Err(format!("`{key}` is not writable"));
+            }
+            self.values
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), value.to_string());
+            Ok(())
+        }
+
+        fn writable(&self, key: &str) -> bool {
+            key.starts_with(self.writable_prefix)
+        }
+
+        fn keys(&self) -> Vec<String> {
+            self.keys.clone()
+        }
+    }
+
+    #[test]
+    fn config_rollback_without_a_surface_or_record_records_an_honest_pending() {
+        let (mut engine, _) = engine();
+        engine.create_snapshot().unwrap();
+
+        let op = engine.rollback_change("change-x").unwrap();
+        assert_eq!(op.status, RecoveryStatus::Pending);
+        assert!(op.reason.contains("no configuration change change-x"));
+
+        let snapshot_id = engine.get_snapshots()[0].id.clone();
+        let manual = engine.restore_configuration(&snapshot_id).unwrap();
+        assert_eq!(manual.status, RecoveryStatus::Pending);
+        assert!(manual.reason.contains("no configuration key/value state"));
+    }
+
+    #[test]
+    fn snapshot_captures_live_config_values_and_restore_writes_them_back() {
+        let (mut engine, _) = engine();
+        let surface = FakeSurface::new("context:", &["context:memory_budget_tokens"])
+            .with_value("context:memory_budget_tokens", "2000");
+        engine.attach_surface(surface.clone());
+
+        let snapshot = engine.create_snapshot().unwrap();
+        assert_eq!(
+            snapshot.configuration["config_values"]["context:memory_budget_tokens"],
+            "2000"
+        );
+
+        // Drift: the live value moves after the snapshot.
+        surface
+            .write("context:memory_budget_tokens", "9000")
+            .unwrap();
+
+        let op = engine.restore_configuration(&snapshot.id).unwrap();
+        assert_eq!(op.status, RecoveryStatus::Completed);
+        assert_eq!(
+            surface.get("context:memory_budget_tokens").as_deref(),
+            Some("2000")
+        );
+    }
+
+    #[test]
+    fn restore_configuration_without_a_surface_stays_pending() {
+        let (mut engine, store) = engine();
+        // A snapshot that DID capture values, written by an engine that had
+        // a surface; the restore is attempted by one that does not.
+        let surface = FakeSurface::new("context:", &["context:memory_budget_tokens"])
+            .with_value("context:memory_budget_tokens", "2000");
+        let sid = {
+            let mut capturing = SelfRecoveryEngine::new(store.clone());
+            capturing.attach_surface(surface);
+            capturing.create_snapshot().unwrap().id
+        };
+
+        let op = engine.restore_configuration(&sid).unwrap();
+        assert_eq!(op.status, RecoveryStatus::Pending);
+        assert!(op.reason.contains("no ConfigSurface is attached"));
+    }
+
+    #[test]
+    fn rollback_change_restores_an_applied_config_change_for_real() {
+        let (mut engine, _) = engine();
+        let surface = FakeSurface::new("context:", &["context:memory_budget_tokens"])
+            .with_value("context:memory_budget_tokens", "2000");
+        engine.attach_surface(surface.clone());
+        engine.create_snapshot().unwrap();
+
+        let change = engine
+            .config
+            .record_target_change(
+                crate::self_config::ConfigTarget::Context("memory_budget_tokens".to_string()),
+                "9000",
+                "test drift",
+            )
+            .unwrap();
+        engine.config.apply_change(&change.id).unwrap();
+        assert_eq!(
+            surface.get("context:memory_budget_tokens").as_deref(),
+            Some("9000")
+        );
+
+        let op = engine.rollback_change(&change.id).unwrap();
+        assert_eq!(op.status, RecoveryStatus::Completed);
+        assert_eq!(
+            surface.get("context:memory_budget_tokens").as_deref(),
+            Some("2000")
+        );
+    }
+
+    #[test]
+    fn rollback_change_of_an_unapplied_intent_stays_pending() {
+        let (mut engine, _) = engine();
+        let surface = FakeSurface::new("context:", &["context:memory_budget_tokens"]);
+        engine.attach_surface(surface);
+        engine.create_snapshot().unwrap();
+
+        let change = engine
+            .config
+            .record_target_change(
+                crate::self_config::ConfigTarget::Context("memory_budget_tokens".to_string()),
+                "9000",
+                "never applied",
+            )
+            .unwrap();
+
+        let op = engine.rollback_change(&change.id).unwrap();
+        assert_eq!(op.status, RecoveryStatus::Pending);
+        assert!(op.reason.contains("never applied"));
+    }
+
+    /// `git init` + one commit in a tempdir; `None` when git is unavailable
+    /// so the capture assertions skip rather than fail.
+    fn git_repo() -> Option<tempfile::TempDir> {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+        };
+        run(&["init", "-q"])?;
+        run(&["config", "user.email", "test@example.com"])?;
+        run(&["config", "user.name", "test"])?;
+        std::fs::write(dir.path().join("file.txt"), "content").unwrap();
+        run(&["add", "file.txt"])?;
+        run(&["commit", "-qm", "init"])?;
+        Some(dir)
+    }
+
+    #[test]
+    fn snapshot_captures_the_git_head_when_a_workspace_root_is_attached() {
+        let Some(repo) = git_repo() else {
+            return; // git unavailable in this environment
+        };
+        let (mut engine, _) = engine();
+        engine.attach_workspace_root(repo.path().to_path_buf());
+
+        let snapshot = engine.create_snapshot().unwrap();
+        let sha = snapshot.git_commit.expect("HEAD captured");
+        assert_eq!(sha.len(), 40);
+
+        let op = engine.restore_source(&snapshot.id).unwrap();
+        assert_eq!(op.status, RecoveryStatus::Pending);
+        assert!(op.reason.contains(&sha), "{}", op.reason);
+        assert!(op.reason.contains("not permitted"));
+    }
+
+    #[test]
+    fn snapshot_git_commit_is_none_for_a_non_repo_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut engine, _) = engine();
+        engine.attach_workspace_root(tmp.path().to_path_buf());
+        let snapshot = engine.create_snapshot().unwrap();
+        assert!(snapshot.git_commit.is_none());
     }
 }

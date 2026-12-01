@@ -38,7 +38,9 @@
 //! - **Live via `vikram evolution ask`/`recover`**: `conversational`
 //!   handlers answer from the real store (unsupported commands return
 //!   `success:false` honestly); `self_recovery` persists state
-//!   fingerprints and reports drift on restart.
+//!   fingerprints, live memory rows, captured config values and the git
+//!   HEAD, reports drift on restart, and its skill/memory/config rollbacks
+//!   restore recorded state for real where a `ConfigSurface` is attached.
 //! - **Produced by the runtime, decided via CLI**: `autonomy` — staged skill
 //!   proposals from the learning pipeline create approval requests (visible
 //!   under `vikram evolution approvals`), and `approve`/`reject` persist the
@@ -55,7 +57,9 @@
 //!   `rollback_change` become real when a host attaches a [`self_config::ConfigSurface`];
 //!   the runtime attaches one that accepts `context:memory_budget_tokens`,
 //!   `runtime:learning_memory_policy` and `runtime:learning_skill_policy` and
-//!   refuses everything else.
+//!   refuses everything else. `self_recovery` shares that same surface, so
+//!   its config snapshot capture, `rollback_change` and
+//!   `restore_configuration` carry exactly the config engine's authority.
 //! - **Derived-and-rebuilt**, by design: `self_improvement`'s `opportunities`,
 //!   `autonomy`'s `action_history` (executed actions already emit
 //!   `action_executed` learning events), `conversational`'s command history,

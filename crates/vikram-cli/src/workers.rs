@@ -15,7 +15,6 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-
 pub fn run(action: WorkersAction, db: &Path) -> Result<(), String> {
     let store = open_existing(db)?;
     let lines = match action {
@@ -146,10 +145,7 @@ fn show(store: &Store, id: &str) -> Result<Vec<String>, String> {
     // A running worker has no artifact yet, so when it last did anything is the only progress
     // signal there is: `worker.collect` reports it in-session, this reports it to the operator.
     let heartbeat = value["heartbeat_ms"].as_u64().unwrap_or(row.updated_ms);
-    out.push(format!(
-        "last activity: {}",
-        ago(heartbeat, now_ms())
-    ));
+    out.push(format!("last activity: {}", ago(heartbeat, now_ms())));
     let notes = value["notes"].as_array().cloned().unwrap_or_default();
     if notes.is_empty() {
         out.push("notes waiting: none".to_string());

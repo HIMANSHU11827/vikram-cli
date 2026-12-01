@@ -2084,4 +2084,124 @@ mod tests {
         // 57 bytes are exactly one full line.
         assert_eq!(base64_lines(&[0u8; 57]), vec!["A".repeat(76)]);
     }
+
+    // -- arbitrary-input tests: SMTP/IMAP/MIME helpers must never panic ------------------------
+
+    /// Deterministic xorshift for the arbitrary-input tests.
+    struct FuzzRng(u64);
+
+    impl FuzzRng {
+        fn next(&mut self) -> u64 {
+            let mut state = self.0;
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            self.0 = state;
+            state
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            if bound == 0 {
+                0
+            } else {
+                (self.next() % bound as u64) as usize
+            }
+        }
+    }
+
+    /// A pseudo-random string over SMTP/IMAP/MIME-hostile characters.
+    fn fuzz_text(rng: &mut FuzzRng, max_len: usize) -> String {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.@:+ \t\"'<>\\|{}[]()\r\n\x00\x1f\x7f\xc3\xa9\xf0\x9f\x99\x82";
+        let len = rng.below(max_len + 1);
+        (0..len)
+            .map(|_| ALPHABET[rng.below(ALPHABET.len())] as char)
+            .collect()
+    }
+
+    /// `parse_reply_line`, header/literal helpers and `parse_imap_message` on arbitrary input:
+    /// `Err`/`None`/`Some`, never a panic.
+    #[test]
+    fn smtp_and_imap_parsers_never_panic() {
+        let mut rng = FuzzRng(0xE4A1_1CE5_0000_0001);
+        for _ in 0..2500 {
+            let line = fuzz_text(&mut rng, 96);
+            let _ = parse_reply_line(&line);
+            let (headers, body) = split_headers(&line);
+            let parsed = parse_headers(headers);
+            let _ = header(&parsed, "From");
+            let _ = header(&parsed, "Subject");
+            let _ = sender_address(&line);
+            let uid = rng.next() as u32;
+            let _ = parse_imap_message(uid, &format!("{headers}\n\n{body}"));
+            let _ = shortened(&line, 16);
+            let _ = thread_message_id(&line);
+        }
+        // Edge shapes.
+        let long_digits = "9".repeat(500);
+        for line in [
+            "",
+            "250",
+            "250-",
+            "250 Ok",
+            "5xx nope",
+            "\u{0}\u{fffd}",
+            long_digits.as_str(),
+        ] {
+            let _ = parse_reply_line(line);
+        }
+        // Header unfolding and continuation lines.
+        let literal = "From: a@b\r\n\tcontinued\r\nSubject: x\r\n\r\nbody\r\nmore";
+        let (h, _) = split_headers(literal);
+        let headers = parse_headers(h);
+        assert_eq!(header(&headers, "From"), Some("a@b continued"));
+        let _ = sender_address("Alice <alice@example.com>");
+        let _ = sender_address("\"quoted\" <q@x>");
+        let _ = sender_address("");
+        let _ = quote_string("a\"b\\c\nd");
+    }
+
+    /// The multipart builders on arbitrary input: `multipart_boundary`, `multipart_message_lines`
+    /// and `base64_lines` are total and always produce a frame.
+    #[test]
+    fn multipart_builders_never_panic() {
+        let mut rng = FuzzRng(0xB10B_5EED_C0DE_0001);
+        for _ in 0..2000 {
+            let text_body = fuzz_text(&mut rng, 200);
+            let data: Vec<u8> = (0..rng.below(512)).map(|_| rng.next() as u8).collect();
+            let filename = fuzz_text(&mut rng, 40);
+            let mime = fuzz_text(&mut rng, 30);
+            let reply_to = if rng.below(2) == 0 {
+                Some(fuzz_text(&mut rng, 60))
+            } else {
+                None
+            };
+            let boundary = multipart_boundary(&text_body, &data);
+            let headers = multipart_message_lines(
+                &boundary,
+                reply_to.as_deref(),
+                &text_body,
+                &filename,
+                &mime,
+                &data,
+            );
+            assert!(
+                headers
+                    .iter()
+                    .any(|line| line.contains(&format!("boundary=\"{boundary}\""))),
+                "no multipart Content-Type header"
+            );
+            assert!(
+                headers
+                    .iter()
+                    .any(|line| line == &format!("--{boundary}--"))
+            );
+            let _ = base64_lines(&data);
+        }
+        // Edge shapes: empty body/data, boundary colliding with the caption.
+        let boundary = multipart_boundary("", &[]);
+        let lines = multipart_message_lines(&boundary, None, "", "", "", &[]);
+        assert!(!lines.is_empty());
+        let tricky = format!("----VIKRAMMediaBoundary{}", "x".repeat(60));
+        let _ = multipart_boundary(&tricky, &[0u8; 8]);
+    }
 }

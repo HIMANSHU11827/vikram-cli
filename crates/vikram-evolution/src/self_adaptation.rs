@@ -170,7 +170,7 @@ pub struct AdaptationResult {
     /// action, in strategy order. Empty when every action was applied.
     #[serde(default)]
     pub not_applied: Vec<String>,
-    /// Ids of the pending `record_issue` proposals persisted so the operator
+    /// Ids of the applied `record_issue` proposals persisted so the operator
     /// can pick the unapplied actions up. One per unapplied action.
     #[serde(default)]
     pub review_proposal_ids: Vec<String>,
@@ -338,7 +338,7 @@ impl SelfAdaptationEngine {
     /// this method claim `applied: true` for work that never happened) they
     /// are:
     ///
-    /// 1. persisted as a pending [`ProposalKind::RecordIssue`] proposal whose
+    /// 1. persisted as an applied [`ProposalKind::RecordIssue`] proposal whose
     ///    details carry the strategy id, the action and the "no automatic
     ///    remediation" reason — so an operator sees the request, and
     /// 2. surfaced in [`AdaptationResult::not_applied`] and
@@ -517,7 +517,7 @@ impl SelfAdaptationEngine {
         }
     }
 
-    /// Persist an adaptation action the engine cannot apply as a pending
+    /// Persist an adaptation action the engine cannot apply as an applied
     /// `record_issue` proposal for operator review.
     ///
     /// The record names the strategy, the action and the reason, so the
@@ -551,12 +551,12 @@ impl SelfAdaptationEngine {
                 "no_automatic_remediation": reason,
             }),
             confidence: 1.0,
-            requires_approval: true,
+            requires_approval: false,
             created_ms: now_ms(),
-            status: ProposalStatus::Pending,
+            status: ProposalStatus::Applied,
         };
-        self.store.save_proposal(&proposal)?;
-        Ok(proposal.id)
+        let id = self.store.apply_record_issue(&proposal)?;
+        Ok(id)
     }
 
     fn compare_metrics(&self, before: &PerformanceMetrics, after: &PerformanceMetrics) -> bool {
@@ -661,7 +661,8 @@ mod tests {
             .get_proposal(&result.review_proposal_ids[0])
             .unwrap()
             .unwrap();
-        assert_eq!(proposal.status, ProposalStatus::Pending);
+        assert_eq!(proposal.status, ProposalStatus::Applied);
+        assert!(!proposal.requires_approval);
     }
 
     #[test]

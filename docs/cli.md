@@ -4,15 +4,17 @@
 
 `vikram` with no subcommand launches the TUI. Subcommands work on the same durable store
 (no second source of truth). Every command accepts the global flags `--ascii`, `--model`,
-`--base-url`, `--workspace` and `--mode` (all declared `global = true` in
-`crates/vikram-cli/src/main.rs`).
+`--base-url`, `--workspace` and `--permission` (`--mode` remains as a hidden alias; all declared
+`global = true` in `crates/vikram-cli/src/main.rs`). `--permission` takes a posture name —
+`ask`, `accept edit`, `plan`, `auto`, `unattended`, `bypass`, `allow list`; earlier spellings
+(`edit-ok`, `smart`, `yolo`, `allow-list`) still parse.
 
 ## Command groups
 
 | Group | Commands |
 |---|---|
 | surfaces | `tui`, `chat`, `steer`, `companion` |
-| conversation | `sessions`, `project`, `workspace`, `files` |
+| conversation | `sessions`, `usage`, `project`, `workspace`, `files` |
 | identity | `users`, `profiles`, `entities`, `bots`, `hive`, `tickets` |
 | runtime | `config`, `presets`, `doctor`, `allow`, `tools`, `init` |
 | extensibility | `mcp`, `skills`, `plugins`, `transforms`, `modules`, `registry`, `module` |
@@ -23,23 +25,28 @@
 
 ## Key commands
 
-- `vikram chat "..."` — headless single message. It takes the unattended posture unless `--mode`
+- `vikram chat "..."` — headless single message. It takes the unattended posture unless `--permission`
   names another one, so nothing waits on a prompt that cannot be answered. `--interactive`
-  keeps a prompt on the same session (`/new`, `/session`, `/mode`, `/exit`); `--fresh` always
+  keeps a prompt on the same session (`/new`, `/session`, `/permissions`, `/exit`); `--fresh` always
   starts a new one; `--image PATH` attaches a local image (repeatable).
 - `vikram steer <id> "..."` — steer a session that is already running.
 - `vikram sessions ...` — `list`, `new`, `show`, `rename`, `archive`, `duplicate`, `fork`,
   `export`, `recover`, `interrupted`, `rm`.
+- `vikram usage [--session <id>] [--limit N]` — token totals from the durable ledger:
+  grand totals plus a per-session breakdown, or one session's recent rows.
 - `vikram tickets ...` — unified ticket management (Hive, bots, sub-agents).
 - `vikram hive run <id> <message> [--parallel]` — run a Hive conversation.
 - `vikram workers list|show` — delegated workers, including the ones a crash left behind;
   `worker.resume` (tool) continues a partial one.
-- `vikram kanban ...` — the durable work board: `list`, `create`, `claim`, `update`, `show`.
+- `vikram kanban ...` — the durable work board: `list`, `new`, `show`, `claim`, `done`, `fail`,
+  `reclaim`, `dispatch-status`.
 - `vikram config set <key> <value>` — configure `$VIKRAM_HOME/config.json`. Keys are the
-  top-level fields plus the `context.*` and `search.*` groups and `companion`; `security.*` is
-  file-only and not settable this way.
-- `vikram daemon start|stop|restart|status|health|install|uninstall|enable|disable|reload|quiet|presence|sleep|wake`
-  — the background daemon and its liveness state. (`doze` is a TUI slash command, not a CLI verb.)
+  top-level fields plus the `context.*`, `search.*` and settable `security.*` groups
+  (`security.ask_for_every_command`, `security.allow_push`) and `companion`; the rest of
+  `security.*` stays file-only. An empty value or `null` clears an optional field.
+- `vikram daemon start|stop|restart|status|health|install|uninstall|enable|disable|reload|quiet|presence|sleep|wake|doze`
+  — the background daemon and its liveness state (`doze` keeps working but holds back
+  non-urgent reports).
 - `vikram cron list|add|show|edit|pause|resume|run|remove|history|signal` — scheduled jobs.
 - `vikram mcp list|status|serve|add|rename|remove|enable|disable` — MCP client and server.
 - `vikram link serve|token` — the link API for remote devices (`--bind`, optional TLS; tokens are
