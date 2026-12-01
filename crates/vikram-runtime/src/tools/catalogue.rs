@@ -411,6 +411,36 @@ const REFINEMENTS: &[Refinement] = &[
         params: &[],
     },
     Refinement {
+        name: "browser.console",
+        description: "Read the page's console output, warnings and page errors. Install the \
+                      recorder with one call before the interaction, then read it again after.",
+        params: &[],
+    },
+    Refinement {
+        name: "browser.network",
+        description: "Read the requests the page made — status, duration, failures — from hooked \
+                      fetch/XHR calls and the browser's own resource timing.",
+        params: &[],
+    },
+    Refinement {
+        name: "browser.perf",
+        description: "Read the page's performance counters and navigation timing, before and \
+                      after an interaction to see what it cost.",
+        params: &[],
+    },
+    Refinement {
+        name: "browser.heap",
+        description: "Read the page's JavaScript heap usage — used, total, embedder, backing \
+                      storage — not a full snapshot.",
+        params: &[],
+    },
+    Refinement {
+        name: "browser.lighthouse",
+        description: "Audit the page's URL with the `lighthouse` CLI: category scores and the \
+                      audits below 90.",
+        params: &[],
+    },
+    Refinement {
         name: "plugin.uninstall",
         description: "Remove an installed plugin's directory. Reversible by reinstalling; \
                       `plugin.list` shows what is installed first.",

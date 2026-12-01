@@ -127,6 +127,11 @@ fn every_builtin_declares_a_permission_shape() {
             "browser.fetch" => json!({"url": "https://example.com"}),
             "browser.dom" | "browser.links" => json!({"url": "https://example.com"}),
             "browser.screenshot" => json!({"url": "https://example.com", "path": "shot.png"}),
+            "browser.console"
+            | "browser.network"
+            | "browser.perf"
+            | "browser.heap"
+            | "browser.lighthouse" => json!({"session": "browser-1"}),
             "browser.open" => json!({"url": "https://example.com"}),
             "browser.navigate" => {
                 json!({"session": "browser-1", "url": "https://example.com"})

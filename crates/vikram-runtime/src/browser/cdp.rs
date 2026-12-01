@@ -2277,6 +2277,339 @@ fn describe_value(result: Option<&Value>) -> String {
     }
 }
 
+/// Console output and page errors, recorded inside the page.
+///
+/// A CDP `Log`/`Runtime` subscription hears events only while the socket is read continuously, and
+/// this session sends a request and reads its reply. So a recorder is installed into the page and
+/// read back on demand, and the trade is stated instead of hidden: entries logged before the
+/// recorder ran are not in the list. `clear` empties the list after reading it, so the next call
+/// reports only what happened since.
+pub fn console(session: &str, clear: bool) -> Result<String, String> {
+    console_for(DEFAULT_SCOPE, session, clear)
+}
+
+/// [`console`] resolving `session` only inside `owner`'s scope.
+pub fn console_for(owner: &str, session: &str, clear: bool) -> Result<String, String> {
+    with_session(owner, session, |s| {
+        let deadline = call_deadline();
+        s.evaluate(CONSOLE_RECORDER, deadline)?;
+        let value = s.evaluate(&js_console_read(clear), deadline)?;
+        Ok(describe_value(value.get("result")))
+    })
+}
+
+/// The console recorder, installed once per document.
+///
+/// Wrapping `console.*` keeps the original call, so the operator's own DevTools and the page see
+/// exactly what they saw before; only a copy is kept. `error` and `unhandledrejection` are hooked
+/// as well, because a page that fails silently is the case this tool exists for.
+const CONSOLE_RECORDER: &str = r#"(() => {
+  if (window.__vikramConsole) return 'already recording';
+  const rec = { entries: [], limit: 500 };
+  window.__vikramConsole = rec;
+  const push = (level, args) => {
+    try {
+      const text = args.map((a) => {
+        if (typeof a === 'string') return a;
+        try { return JSON.stringify(a); } catch (_) { return String(a); }
+      }).join(' ');
+      rec.entries.push({ level: level, at: Date.now(), text: text.slice(0, 2000) });
+      if (rec.entries.length > rec.limit) rec.entries.shift();
+    } catch (_) {}
+  };
+  ['log', 'info', 'warn', 'error', 'debug'].forEach((level) => {
+    const original = typeof console[level] === 'function' ? console[level].bind(console) : null;
+    console[level] = (...args) => { push(level, args); if (original) original(...args); };
+  });
+  window.addEventListener('error', (e) => push('uncaught', [e.message + ' @ ' + (e.filename || '?') + ':' + (e.lineno || 0)]));
+  window.addEventListener('unhandledrejection', (e) => push('unhandledrejection', [String(e.reason)]));
+  return 'recording';
+})()"#;
+
+/// The read half of the console recorder, as one expression.
+fn js_console_read(clear: bool) -> String {
+    format!(
+        "(() => {{ const r = window.__vikramConsole; const out = r ? r.entries.slice() : []; \
+         if (r && {clear}) r.entries.length = 0; return out; }})()"
+    )
+}
+
+/// Requests the page made, from two sources that answer different questions.
+///
+/// The recorder wraps `fetch` and `XMLHttpRequest`, which is the only way to see a request that
+/// failed or a status code the page handled. `performance`'s resource entries cover everything the
+/// document loaded by other means (images, stylesheets, scripts) and survive a reload the recorder
+/// does not, so both are reported and labelled by `kind`.
+pub fn network(session: &str, clear: bool) -> Result<String, String> {
+    network_for(DEFAULT_SCOPE, session, clear)
+}
+
+/// [`network`] resolving `session` only inside `owner`'s scope.
+pub fn network_for(owner: &str, session: &str, clear: bool) -> Result<String, String> {
+    with_session(owner, session, |s| {
+        let deadline = call_deadline();
+        s.evaluate(NETWORK_RECORDER, deadline)?;
+        let value = s.evaluate(&js_network_read(clear), deadline)?;
+        Ok(describe_value(value.get("result")))
+    })
+}
+
+/// The network recorder, installed once per document.
+const NETWORK_RECORDER: &str = r#"(() => {
+  if (window.__vikramNetwork) return 'already recording';
+  const rec = { entries: [], limit: 300 };
+  window.__vikramNetwork = rec;
+  const push = (entry) => { rec.entries.push(entry); if (rec.entries.length > rec.limit) rec.entries.shift(); };
+  if (typeof window.fetch === 'function') {
+    const original = window.fetch;
+    window.fetch = function (input, init) {
+      const started = Date.now();
+      const url = (typeof input === 'string') ? input : (input && input.url) || String(input);
+      const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+      return original.apply(this, arguments).then((response) => {
+        push({ kind: 'fetch', method: method, url: String(url), status: response.status, ok: response.ok, ms: Date.now() - started });
+        return response;
+      }, (error) => {
+        push({ kind: 'fetch', method: method, url: String(url), status: 0, ok: false, ms: Date.now() - started, error: String(error) });
+        throw error;
+      });
+    };
+  }
+  const open = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function (method, url) {
+    this.__vikramMethod = String(method || 'GET').toUpperCase();
+    this.__vikramUrl = String(url || '');
+    return open.apply(this, arguments);
+  };
+  const send = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.send = function () {
+    const started = Date.now();
+    const xhr = this;
+    xhr.addEventListener('loadend', () => push({
+      kind: 'xhr',
+      method: xhr.__vikramMethod || 'GET',
+      url: String(xhr.responseURL || xhr.__vikramUrl || ''),
+      status: xhr.status,
+      ok: xhr.status >= 200 && xhr.status < 400,
+      ms: Date.now() - started
+    }));
+    return send.apply(this, arguments);
+  };
+  return 'recording';
+})()"#;
+
+/// The read half of the network recorder, as one expression.
+fn js_network_read(clear: bool) -> String {
+    format!(
+        "(() => {{ const r = window.__vikramNetwork; const hooked = r ? r.entries.slice() : []; \
+         if (r && {clear}) r.entries.length = 0; \
+         const resources = performance.getEntriesByType('resource').map((e) => \
+           ({{ kind: 'resource', method: 'GET', url: e.name, status: 200, ok: true, \
+              ms: Math.round(e.duration), bytes: e.transferSize }})); \
+         return {{ hooked: hooked, resources: resources }}; }})()"
+    )
+}
+
+/// The page's own performance counters: the numbers `Performance.getMetrics` reports for the
+/// document the session is driving, plus the navigation timing that says where the load time went.
+pub fn perf(session: &str) -> Result<String, String> {
+    perf_for(DEFAULT_SCOPE, session)
+}
+
+/// [`perf`] resolving `session` only inside `owner`'s scope.
+pub fn perf_for(owner: &str, session: &str) -> Result<String, String> {
+    with_session(owner, session, |s| {
+        let deadline = call_deadline();
+        s.call_page("Performance.enable", json!({}), deadline)?;
+        let reply = s.call_page("Performance.getMetrics", json!({}), deadline)?;
+        let metrics = reply
+            .get("metrics")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut out = String::from("metric\tvalue\n");
+        for metric in &metrics {
+            let name = metric.get("name").and_then(Value::as_str).unwrap_or("?");
+            let value = metric.get("value").and_then(Value::as_f64).unwrap_or(0.0);
+            out.push_str(&format!("{name}\t{}\n", round_metric(value)));
+        }
+        let timing = s.evaluate(NAVIGATION_TIMING, deadline)?;
+        out.push('\n');
+        out.push_str(&describe_value(timing.get("result")));
+        Ok(out)
+    })
+}
+
+/// Whole numbers for counts and milliseconds, two decimals elsewhere: a counter printed as
+/// `1234.0000000000002` is how a report loses its reader.
+fn round_metric(value: f64) -> String {
+    if value.fract() == 0.0 && value.abs() < 1e15 {
+        format!("{value:.0}")
+    } else {
+        format!("{value:.2}")
+    }
+}
+
+/// Navigation timing, as one JSON object the model can read.
+const NAVIGATION_TIMING: &str = r#"(() => {
+  const nav = performance.getEntriesByType('navigation')[0];
+  if (!nav) return { note: 'no navigation timing on this document' };
+  const ms = (value) => Math.round(value);
+  return {
+    ttfb_ms: ms(nav.responseStart),
+    dom_content_loaded_ms: ms(nav.domContentLoadedEventEnd),
+    load_ms: ms(nav.loadEventEnd),
+    dns_ms: ms(nav.domainLookupEnd - nav.domainLookupStart),
+    connect_ms: ms(nav.connectEnd - nav.connectStart),
+    transfer_ms: ms(nav.responseEnd - nav.responseStart),
+    resources: performance.getEntriesByType('resource').length
+  };
+})()"#;
+
+/// Heap usage for the page's JavaScript, as reported by the browser.
+///
+/// A full heap snapshot is a stream of tens of megabytes meant for a profiler's UI, and a turn that
+/// asked for "memory" wants a number, so this reports the counters instead and says so.
+pub fn heap(session: &str) -> Result<String, String> {
+    heap_for(DEFAULT_SCOPE, session)
+}
+
+/// [`heap`] resolving `session` only inside `owner`'s scope.
+pub fn heap_for(owner: &str, session: &str) -> Result<String, String> {
+    with_session(owner, session, |s| {
+        let usage = s.call_page("Runtime.getHeapUsage", json!({}), call_deadline())?;
+        let field = |name: &str| usage.get(name).and_then(Value::as_f64).unwrap_or(0.0);
+        Ok(format!(
+            "js heap used\t{}\njs heap total\t{}\nembedder heap\t{}\nbacking storage\t{}\n\n\
+             a full heap snapshot is a stream the profiler reads, not a tool result",
+            mib(field("usedSize")),
+            mib(field("totalSize")),
+            mib(field("embedderHeapUsedSize")),
+            mib(field("backingStorageSize")),
+        ))
+    })
+}
+
+/// Bytes as mebibytes, the unit a heap figure is read in.
+fn mib(bytes: f64) -> String {
+    format!("{:.2} MiB ({:.0} bytes)", bytes / (1024.0 * 1024.0), bytes)
+}
+
+/// A Lighthouse audit of the page the session is driving, run by the `lighthouse` CLI.
+///
+/// Lighthouse is not a CDP command and nothing here reimplements it: the audit is the CLI's, run
+/// against the page's own URL in a browser of its own, so the numbers are the published ones and
+/// the page being inspected is not disturbed. A machine without the CLI is told so, with the
+/// command that installs it, rather than being handed a score from nowhere.
+pub fn lighthouse(session: &str, categories: Option<&str>) -> Result<String, String> {
+    lighthouse_for(DEFAULT_SCOPE, session, categories)
+}
+
+/// [`lighthouse`] resolving `session` only inside `owner`'s scope.
+pub fn lighthouse_for(
+    owner: &str,
+    session: &str,
+    categories: Option<&str>,
+) -> Result<String, String> {
+    with_session(owner, session, |s| {
+        refresh_url(s, call_deadline())?;
+        let url = s.url.clone();
+        run_lighthouse(&url, categories).map_err(Failure::Protocol)
+    })
+}
+
+/// How long an audit may run before it is killed. Lighthouse's own default budget is generous, and
+/// a home page on a slow link is not a hung audit.
+const LIGHTHOUSE_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Run the CLI against `url` and render its category scores.
+fn run_lighthouse(url: &str, categories: Option<&str>) -> Result<String, String> {
+    use std::process::{Command, Stdio};
+
+    validate_url(url)?;
+    let output_path = std::env::temp_dir().join(format!(
+        "vikram-lighthouse-{}-{}.json",
+        std::process::id(),
+        counter().fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut command = Command::new("lighthouse");
+    command
+        .arg(url)
+        .arg("--quiet")
+        .arg("--output=json")
+        .arg(format!("--output-path={}", output_path.display()))
+        .arg("--chrome-flags=--headless=new --no-sandbox")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    if let Some(categories) = categories.map(str::trim).filter(|c| !c.is_empty()) {
+        command.arg(format!("--only-categories={categories}"));
+    }
+    let mut child = command.spawn().map_err(|error| {
+        format!(
+            "cannot run `lighthouse` ({error}); install it with `npm i -g lighthouse`"
+        )
+    })?;
+    let deadline = Instant::now() + LIGHTHOUSE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    let _ = remove_profile(&output_path);
+                    return Err(format!("lighthouse exited with {status}"));
+                }
+                break;
+            }
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = remove_profile(&output_path);
+                return Err(format!(
+                    "lighthouse did not finish within {}s",
+                    LIGHTHOUSE_TIMEOUT.as_secs()
+                ));
+            }
+            Ok(None) => std::thread::sleep(POLL_INTERVAL),
+            Err(error) => {
+                let _ = remove_profile(&output_path);
+                return Err(format!("cannot wait for lighthouse: {error}"));
+            }
+        }
+    }
+    let text = std::fs::read_to_string(&output_path)
+        .map_err(|error| format!("lighthouse wrote no report: {error}"))?;
+    let _ = remove_profile(&output_path);
+    let report: Value =
+        serde_json::from_str(&text).map_err(|error| format!("lighthouse report: {error}"))?;
+    let mut out = String::from("category\tscore\n");
+    if let Some(categories) = report.get("categories").and_then(Value::as_object) {
+        for (name, category) in categories {
+            let score = category.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+            out.push_str(&format!("{name}\t{:.0}\n", score * 100.0));
+        }
+    }
+    let failing = report
+        .get("audits")
+        .and_then(Value::as_object)
+        .map(|audits| {
+            audits
+                .iter()
+                .filter(|(_, audit)| {
+                    let score = audit.get("score").and_then(Value::as_f64);
+                    matches!(score, Some(score) if score < 0.9)
+                })
+                .map(|(name, _)| name.clone())
+                .take(10)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if !failing.is_empty() {
+        out.push_str("\naudits below 90: ");
+        out.push_str(&failing.join(", "));
+    }
+    Ok(out)
+}
+
 /// `code: message` from a CDP `error` object.
 fn describe_cdp_error(error: &Value) -> String {
     let code = error.get("code").and_then(Value::as_i64);
@@ -3675,5 +4008,28 @@ mod tests {
     fn long_text_is_clipped_with_a_marker() {
         assert_eq!(clip("short", 10), "short");
         assert_eq!(clip("abcdef", 3), "abc…");
+    }
+
+    #[test]
+    fn the_console_recorder_hooks_errors_and_keeps_the_original_call() {
+        assert!(CONSOLE_RECORDER.contains("window.__vikramConsole"));
+        assert!(CONSOLE_RECORDER.contains("unhandledrejection"));
+        assert!(CONSOLE_RECORDER.contains("original(...args)"));
+        // A second install is a no-op rather than a second wrapper around the first.
+        assert!(CONSOLE_RECORDER.contains("if (window.__vikramConsole) return"));
+    }
+
+    #[test]
+    fn the_console_read_clears_only_when_asked() {
+        assert!(js_console_read(true).contains("r.entries.length = 0"));
+        assert!(js_console_read(false).contains("false) r.entries.length = 0"));
+    }
+
+    #[test]
+    fn the_network_recorder_covers_both_transports_and_the_resource_timing() {
+        assert!(NETWORK_RECORDER.contains("window.fetch"));
+        assert!(NETWORK_RECORDER.contains("XMLHttpRequest.prototype.send"));
+        assert!(NETWORK_RECORDER.contains("loadend"));
+        assert!(js_network_read(false).contains("getEntriesByType('resource')"));
     }
 }

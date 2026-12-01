@@ -680,8 +680,9 @@ fn player_raw_args(player: &str, sample_rate: u16) -> Option<Vec<String>> {
     }
 }
 
-/// The TTS half: a piper voice when one is configured or discoverable, espeak-ng otherwise.
-/// Playback is not its job — it returns WAV bytes for the player stage.
+/// The TTS half: a piper voice when one is configured or discoverable, or the tool `tts_fallback`
+/// explicitly names — never a silent substitution. Playback is not its job: it returns WAV bytes
+/// for the player stage.
 pub struct HelperSynth {
     helper: String,
     fallback: String,

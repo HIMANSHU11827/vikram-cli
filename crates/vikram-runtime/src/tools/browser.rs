@@ -1598,6 +1598,262 @@ impl Tool for CodeReview {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Inspection tools
+//
+// A page that looks wrong usually says why in three places: the console, the network panel and the
+// numbers behind the load. These read those three, plus the CLI's own Lighthouse audit, so a failed
+// browser interaction can be explained instead of guessed at. All are observations: no side effect
+// is declared except Lighthouse's own, and that one runs in a browser of its own.
+// ---------------------------------------------------------------------------------------------
+
+/// Console output and page errors, recorded in the page.
+pub struct BrowserConsole;
+
+impl Tool for BrowserConsole {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "browser.console".into(),
+            description: "Read the page's console output and its page errors: `console.log`, \
+                          warnings, uncaught exceptions and unhandled rejections. The recorder is \
+                          installed by the first call, so entries logged before it ran are not in \
+                          the list — call it once before the interaction and once after. Pass \
+                          `clear` to read and empty the list in one go."
+                .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "session": {"type": "string"},
+                    "clear": {"type": "boolean"}
+                },
+                "required": ["session"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let session = arg_str(args, "session")?;
+        Ok(PermissionRequest::new(
+            ActionKind::Read,
+            "browser.console",
+            session,
+            SideEffect::None,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let session = arg_str(args, "session")?;
+        let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
+        match crate::browser::console_for(&browser_owner(ctx), &session, clear) {
+            Ok(report) => Ok(ToolOutput {
+                content: carried(report, ctx),
+                ok: true,
+            }),
+            Err(e) => Ok(ToolOutput {
+                content: e,
+                ok: false,
+            }),
+        }
+    }
+}
+
+/// Requests the page made, hooked and measured.
+pub struct BrowserNetwork;
+
+impl Tool for BrowserNetwork {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "browser.network".into(),
+            description: "Read the requests the page made: hooked `fetch`/`XMLHttpRequest` calls \
+                          with status and duration (a failure is recorded, not lost), and the \
+                          browser's own resource timing for everything else the document loaded. \
+                          The recorder starts on the first call; `clear` reads and empties it."
+                .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "session": {"type": "string"},
+                    "clear": {"type": "boolean"}
+                },
+                "required": ["session"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let session = arg_str(args, "session")?;
+        Ok(PermissionRequest::new(
+            ActionKind::Read,
+            "browser.network",
+            session,
+            SideEffect::None,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let session = arg_str(args, "session")?;
+        let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
+        match crate::browser::network_for(&browser_owner(ctx), &session, clear) {
+            Ok(report) => Ok(ToolOutput {
+                content: carried(report, ctx),
+                ok: true,
+            }),
+            Err(e) => Ok(ToolOutput {
+                content: e,
+                ok: false,
+            }),
+        }
+    }
+}
+
+/// The page's performance counters and the shape of its load.
+pub struct BrowserPerf;
+
+impl Tool for BrowserPerf {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "browser.perf".into(),
+            description: "Read the page's performance counters — documents, nodes, listeners, JS \
+                          heap, layout and style recalcs — and its navigation timing (TTFB, DOM \
+                          ready, load, DNS, connect, transfer, resource count). Use it before and \
+                          after an interaction to see what that interaction cost."
+                .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "session": {"type": "string"}
+                },
+                "required": ["session"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let session = arg_str(args, "session")?;
+        Ok(PermissionRequest::new(
+            ActionKind::Read,
+            "browser.perf",
+            session,
+            SideEffect::None,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let session = arg_str(args, "session")?;
+        match crate::browser::perf_for(&browser_owner(ctx), &session) {
+            Ok(report) => Ok(ToolOutput {
+                content: carried(report, ctx),
+                ok: true,
+            }),
+            Err(e) => Ok(ToolOutput {
+                content: e,
+                ok: false,
+            }),
+        }
+    }
+}
+
+/// How much memory the page's JavaScript is holding.
+pub struct BrowserHeap;
+
+impl Tool for BrowserHeap {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "browser.heap".into(),
+            description: "Read the page's JavaScript heap usage — used, total, embedder heap and \
+                          backing storage. This is the counter, not a snapshot: a full heap \
+                          snapshot is a stream a profiler's UI reads, not a tool result."
+                .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "session": {"type": "string"}
+                },
+                "required": ["session"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let session = arg_str(args, "session")?;
+        Ok(PermissionRequest::new(
+            ActionKind::Read,
+            "browser.heap",
+            session,
+            SideEffect::None,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let session = arg_str(args, "session")?;
+        match crate::browser::heap_for(&browser_owner(ctx), &session) {
+            Ok(report) => Ok(ToolOutput {
+                content: carried(report, ctx),
+                ok: true,
+            }),
+            Err(e) => Ok(ToolOutput {
+                content: e,
+                ok: false,
+            }),
+        }
+    }
+}
+
+/// A Lighthouse audit of the page's URL, run by the CLI.
+pub struct BrowserLighthouse;
+
+impl Tool for BrowserLighthouse {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "browser.lighthouse".into(),
+            description: "Audit the page the session is driving with the `lighthouse` CLI: \
+                          category scores (performance, accessibility, best-practices, SEO) and \
+                          the audits scoring below 90. The audit runs in a browser of its own \
+                          against the page's URL; a machine without the CLI is told how to \
+                          install it rather than given a score."
+                .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "session": {"type": "string"},
+                    "categories": {"type": "string"}
+                },
+                "required": ["session"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let session = arg_str(args, "session")?;
+        Ok(PermissionRequest::new(
+            ActionKind::Network,
+            "browser.lighthouse",
+            session,
+            SideEffect::None,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let session = arg_str(args, "session")?;
+        let categories = args.get("categories").and_then(Value::as_str);
+        match crate::browser::lighthouse_for(&browser_owner(ctx), &session, categories) {
+            Ok(report) => Ok(ToolOutput {
+                content: carried(report, ctx),
+                ok: true,
+            }),
+            Err(e) => Ok(ToolOutput {
+                content: e,
+                ok: false,
+            }),
+        }
+    }
+}
+
 // Alias for compatibility with alternate naming.
 pub type CodeReviewTool = CodeReview;
 

@@ -271,6 +271,173 @@ pub fn direct(handle: &vikram_runtime::RuntimeHandle) -> Result<Receiver<WireEve
     Ok(receiver)
 }
 
+/// Every text block of a committed message, in the order they were written.
+///
+/// Only text is collected: a tool call has no sound, and a reasoning block is not the answer the
+/// operator asked to hear.
+#[cfg(target_os = "linux")]
+fn blocks_text(message: &vikram_contracts::message::Message) -> String {
+    use vikram_contracts::message::Block;
+    let mut out = String::new();
+    for block in &message.blocks {
+        if let Block::Text { text, .. } = block {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(text);
+        }
+    }
+    out
+}
+
+/// The companion's voice: every committed assistant reply on the bus is read out by the same local
+/// engine the terminal uses, so the sphere is something you talk to and not only a thing you watch.
+///
+/// The subscription is its own, not the overlay's feed: that one is bounded and drained once per
+/// Wayland frame, and a reply held behind a slow frame is a worse bug than a second receiver.
+///
+/// Speech is best-effort on purpose. A host with no piper voice keeps a silent sphere instead of
+/// refusing to open one, so a failure is reported once and ends this thread rather than the run.
+#[cfg(target_os = "linux")]
+pub fn speaker(
+    handle: &vikram_runtime::RuntimeHandle,
+) -> Result<std::thread::JoinHandle<()>, String> {
+    let mut bus = handle.events();
+    std::thread::Builder::new()
+        .name("vikram-companion-voice".to_owned())
+        .spawn(move || {
+            let config = match vikram_voice::VoiceConfig::load() {
+                Ok(config) => config,
+                Err(error) => {
+                    eprintln!("companion: voice settings unreadable ({error})");
+                    return;
+                }
+            };
+            // The sphere is a presence, not a terminal: being spoken to is what it is for.
+            let config = vikram_voice::VoiceConfig {
+                enabled: true,
+                ..config
+            };
+            let mut session = match vikram_voice::VoiceSession::start(config) {
+                Ok(session) => session,
+                Err(error) => {
+                    eprintln!("companion: voice off ({error})");
+                    return;
+                }
+            };
+            while let Ok(event) = bus.blocking_recv() {
+                let RuntimeEvent::MessageCommitted { message, .. } = event else {
+                    continue;
+                };
+                if message.role != vikram_contracts::message::Role::Assistant {
+                    continue;
+                }
+                let spoken = vikram_voice::spoken_text(&blocks_text(&message));
+                if spoken.trim().is_empty() {
+                    continue;
+                }
+                // A cancel from the previous reply must not silence this one.
+                session.cancel_token().reset();
+                if let Err(error) = session.speak(&spoken) {
+                    eprintln!("companion: speech skipped ({error})");
+                }
+            }
+        })
+        .map_err(|error| format!("cannot start the companion voice thread: {error}"))
+}
+
+/// The companion's ears: the sphere-only run listens, and what it hears becomes a turn on this
+/// runtime — the same `submit` the terminal uses, so a spoken sentence and a typed one are one
+/// path, with one policy and one journal.
+///
+/// Started only by [`standalone`]. In `--with-tui` the terminal owns the microphone (its own
+/// `/voice` mode), and two readers on one device would hear half a sentence each.
+///
+/// Best-effort like the voice: a host with no microphone or no capture helper keeps a sphere that
+/// answers what it is sent, and the reason is printed once instead of opening a window that
+/// cannot listen.
+#[cfg(target_os = "linux")]
+pub fn ears(handle: &vikram_runtime::RuntimeHandle) -> Result<std::thread::JoinHandle<()>, String> {
+    let mut bus = handle.events();
+    let handle = handle.clone();
+    std::thread::Builder::new()
+        .name("vikram-companion-ears".to_owned())
+        .spawn(move || {
+            let config = match vikram_voice::VoiceConfig::load() {
+                Ok(config) => config,
+                Err(error) => {
+                    eprintln!("companion: ears off ({error})");
+                    return;
+                }
+            };
+            let config = vikram_voice::VoiceConfig {
+                enabled: true,
+                ..config
+            };
+            let mut voice = match vikram_voice::VoiceSession::start(config) {
+                Ok(session) => session,
+                Err(error) => {
+                    eprintln!("companion: ears off ({error})");
+                    return;
+                }
+            };
+            let stop = voice.cancel_token();
+            // The session the overlay is already showing. Learned from the bus, and re-learned if
+            // a submit says it is gone (the operator started another one in the terminal).
+            let mut session = None;
+            loop {
+                if session.is_none() {
+                    session = latest_session(&mut bus);
+                    if session.is_none() {
+                        std::thread::sleep(Duration::from_millis(250));
+                        continue;
+                    }
+                }
+                // A cancel from the previous reply must not silence the next utterance.
+                stop.reset();
+                match voice.listen_live(|_| {}) {
+                    Ok(Some(heard)) if !heard.trim().is_empty() => {
+                        let Some(id) = session.clone() else { continue };
+                        if let Err(error) = handle.submit(&id, heard) {
+                            eprintln!("companion: heard, but could not send ({error})");
+                            session = None;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        eprintln!("companion: listening stopped ({error})");
+                        return;
+                    }
+                }
+            }
+        })
+        .map_err(|error| format!("cannot start the companion ears thread: {error}"))
+}
+
+/// The newest session the bus has announced, drained without blocking.
+///
+/// Draining is deliberate: the id of a session three events old is the id that is wanted, and a
+/// subscription that never advances would answer with the first session it ever saw. `None` means
+/// the runtime has not announced one yet, or the bus is gone.
+#[cfg(target_os = "linux")]
+fn latest_session(
+    bus: &mut tokio::sync::broadcast::Receiver<RuntimeEvent>,
+) -> Option<vikram_contracts::ids::SessionId> {
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    let mut newest = None;
+    loop {
+        match bus.try_recv() {
+            Ok(RuntimeEvent::SessionCreated(snapshot))
+            | Ok(RuntimeEvent::SessionUpdated(snapshot)) => newest = Some(snapshot.id),
+            Ok(_) => {}
+            Err(TryRecvError::Lagged(_)) => continue,
+            Err(TryRecvError::Empty) => return newest,
+            Err(TryRecvError::Closed) => return newest,
+        }
+    }
+}
+
 /// The one line `--with-tui` prints on its way in: one runtime, two surfaces. A constant so a test
 /// can check what this command says out loud.
 const ONE_RUNTIME: &str =
@@ -287,6 +454,11 @@ pub fn run(config: Config, args: CompanionArgs) -> Result<(), String> {
     // be honoured, must not leave a runtime or a window behind.
     let mode = placement(Some(&args.mode))?;
     check(&args)?;
+
+    // The companion is a presence you talk to, not a terminal you type at, so voice is part of
+    // being the sphere rather than a switch to remember. Saved voice settings (voice, language,
+    // rate) are kept; only the three switches are forced on.
+    force_voice_on();
 
     #[cfg(not(target_os = "linux"))]
     {
@@ -312,6 +484,33 @@ pub fn run(config: Config, args: CompanionArgs) -> Result<(), String> {
             return present(&args, mode, source);
         }
         standalone(config, args, mode)
+    }
+}
+
+/// The companion speaks, so voice mode is compulsory while it runs.
+///
+/// Returns whether anything had to change. The saved settings — voice, language, speaking rate —
+/// are kept exactly as the operator chose them; only the three switches are forced on.
+fn voice_on(voice: &mut vikram_voice::VoiceConfig) -> bool {
+    let changed = !(voice.enabled && voice.stt_enabled && voice.tts_enabled);
+    voice.enabled = true;
+    voice.stt_enabled = true;
+    voice.tts_enabled = true;
+    changed
+}
+
+/// Load the voice settings, force them on, and persist the change.
+///
+/// A companion that cannot read its voice settings still runs: the sphere is the product, the
+/// voice stack reports its own missing helpers.
+fn force_voice_on() {
+    let Ok(mut voice) = vikram_voice::VoiceConfig::load() else {
+        return;
+    };
+    if voice_on(&mut voice)
+        && let Err(error) = voice.save()
+    {
+        eprintln!("vikram companion: could not save voice mode: {error}");
     }
 }
 
@@ -405,6 +604,12 @@ fn standalone(config: Config, args: CompanionArgs, mode: CompanionMode) -> Resul
         .map_err(|error| error.to_string())?;
 
     let source = source_for(&Wiring::InProcess, Some(&runtime.handle()))?;
+    if let Err(error) = speaker(&runtime.handle()) {
+        eprintln!("companion: {error}");
+    }
+    if let Err(error) = ears(&runtime.handle()) {
+        eprintln!("companion: {error}");
+    }
     let outcome = present(&args, mode, source);
 
     drop(runtime);
@@ -437,6 +642,9 @@ fn shared(config: Config, args: CompanionArgs, mode: CompanionMode) -> Result<()
         mode,
         source_for(&Wiring::InProcess, Some(&runtime.handle()))?,
     );
+    if let Err(error) = speaker(&runtime.handle()) {
+        eprintln!("companion: {error}");
+    }
     let (report, reported) = std::sync::mpsc::channel();
     // Not joined: the overlay returns when its window closes or `--exit-after-secs` elapses, and
     // until then there is nothing to join without hanging the terminal's exit.
@@ -803,5 +1011,21 @@ mod tests {
     #[test]
     fn the_default_unit_is_the_renderers_own() {
         assert_eq!(DEFAULT_UNIT, vikram_companion_overlay::args::DEFAULT_UNIT);
+    }
+}
+
+#[cfg(test)]
+mod companion_voice_tests {
+    use super::*;
+
+    #[test]
+    fn the_companion_forces_voice_mode_on() {
+        let mut voice = vikram_voice::VoiceConfig::default();
+        voice.enabled = false;
+        voice.stt_enabled = false;
+        voice.tts_enabled = false;
+        assert!(voice_on(&mut voice), "all three off is a change");
+        assert!(voice.enabled && voice.stt_enabled && voice.tts_enabled);
+        assert!(!voice_on(&mut voice), "already on is not a change");
     }
 }

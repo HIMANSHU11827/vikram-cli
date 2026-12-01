@@ -490,6 +490,11 @@ impl ToolRegistry {
         registry.register(Box::new(BrowserSelect));
         registry.register(Box::new(BrowserSubmit));
         registry.register(Box::new(BrowserUpload));
+        registry.register(Box::new(BrowserConsole));
+        registry.register(Box::new(BrowserNetwork));
+        registry.register(Box::new(BrowserPerf));
+        registry.register(Box::new(BrowserHeap));
+        registry.register(Box::new(BrowserLighthouse));
         registry.register(Box::new(MediaPlay));
         registry.register(Box::new(MediaStop));
         registry.register(Box::new(MediaStatus));
@@ -1071,13 +1076,13 @@ mod gate_tests {
         assert_eq!(
             counts,
             vec![
-                ("ask", 154),
-                ("accept edit", 154),
-                ("allow list", 154),
-                ("auto", 154),
-                ("unattended", 143),
-                ("bypass", 154),
-                ("plan", 67),
+                ("ask", 159),
+                ("accept edit", 159),
+                ("allow list", 159),
+                ("auto", 159),
+                ("unattended", 148),
+                ("bypass", 159),
+                ("plan", 71),
             ]
         );
     }
@@ -1092,7 +1097,7 @@ mod gate_tests {
         assert!(unknown.is_empty(), "unclassified tools: {unknown:?}");
         assert_eq!(
             names.len(),
-            154,
+            159,
             "the builtin tool surface changed; classify the new tool in `gate_for` and update this \
              number only when the change is deliberate"
         );

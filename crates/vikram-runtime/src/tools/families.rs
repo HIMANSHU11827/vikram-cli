@@ -512,6 +512,10 @@ const CATALOGUE: &[Class] = &[
             "browser.tabs",
             "browser.find",
             "browser.a11y",
+            "browser.console",
+            "browser.network",
+            "browser.perf",
+            "browser.heap",
         ],
     ),
     class(
@@ -527,6 +531,7 @@ const CATALOGUE: &[Class] = &[
             "browser.open",
             "browser.screenshot",
             "browser.tab.open",
+            "browser.lighthouse",
         ],
     ),
     class(
