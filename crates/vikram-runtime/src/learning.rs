@@ -900,11 +900,16 @@ fn record_and_reflect(
             .map(|id| id.to_string())
             .unwrap_or_else(|| "main".to_owned()),
         project_id: session.project_id().map(|id| id.to_string()),
-        task_category: growth
-            .tools
-            .first()
-            .map(|tool| task_category(tool))
-            .unwrap_or_else(|| "conversation".to_owned()),
+        // A delegation that declared its category stamps it on the child session at spawn; that
+        // declaration is what `score_agents` routes by, so it wins over the post-hoc
+        // tool-derived label, which remains the fallback for undeclared work.
+        task_category: session.declared_category().unwrap_or_else(|| {
+            growth
+                .tools
+                .first()
+                .map(|tool| task_category(tool))
+                .unwrap_or_else(|| "conversation".to_owned())
+        }),
         user_request: request.chars().take(2_000).collect(),
         outcome: experience_outcome(outcome, growth),
         tools_used: growth.tools.clone(),
@@ -1156,6 +1161,9 @@ fn enrich_experience_metadata(
             "worker_id".to_owned(),
             serde_json::json!(worker.id.as_str()),
         );
+    }
+    if let Some(category) = session.declared_category() {
+        delegation.insert("category".to_owned(), serde_json::json!(category));
     }
     if !delegation.is_empty() {
         metadata["delegation"] = serde_json::Value::Object(delegation);
@@ -3354,6 +3362,65 @@ mod tests {
         assert!(
             engine_writes() > 0,
             "auto is the one policy that writes without asking"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_declared_delegation_category_becomes_the_recorded_task_category() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, _guard) = test_runtime(dir.path()).await;
+        let inner = runtime.handle().inner.clone();
+        let session = inner.session_list().into_iter().next().unwrap();
+        let mut growth = TurnGrowth::default();
+        growth.record_call("fs.read");
+
+        // Undeclared work keeps the post-hoc tool-derived category.
+        record_and_reflect(
+            &inner,
+            &session,
+            "read the config",
+            crate::types::TurnOutcome::Completed,
+            &growth,
+            &[],
+            &[],
+        );
+        // A declared category — what `hive.delegate`/`bot.run` stamp at spawn — wins over it.
+        session.set_declared_category(Some("coding".to_owned()));
+        record_and_reflect(
+            &inner,
+            &session,
+            "refactor the parser",
+            crate::types::TurnOutcome::Completed,
+            &growth,
+            &[],
+            &[],
+        );
+
+        let experiences = {
+            let engine = inner
+                .learning
+                .evolution
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            engine.experience.list(None, 10).unwrap()
+        };
+        let undeclared = experiences
+            .iter()
+            .find(|e| e.user_request.contains("read the config"))
+            .expect("the undeclared turn recorded an experience");
+        assert_eq!(undeclared.task_category, "fs");
+        let declared = experiences
+            .iter()
+            .find(|e| e.user_request.contains("refactor the parser"))
+            .expect("the declared turn recorded an experience");
+        assert_eq!(
+            declared.task_category, "coding",
+            "the declaration is what score_agents routes by"
+        );
+        assert_eq!(
+            declared.metadata["delegation"]["category"].as_str(),
+            Some("coding"),
+            "the delegation edge carries the declared category too"
         );
     }
 

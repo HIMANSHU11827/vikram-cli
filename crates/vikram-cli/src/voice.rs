@@ -11,6 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
+use vikram_contracts::SessionId;
 use vikram_runtime::config::Config;
 use vikram_voice::{
     AsrBackend, AsrEngineChoice, Hub, OPENAI_PATH, Quant, Recognizer, SttProvider, TtsProvider,
@@ -19,6 +20,7 @@ use vikram_voice::{
 };
 
 use crate::chat;
+use crate::presence::Presence;
 
 #[derive(Debug, Subcommand)]
 pub enum VoiceAction {
@@ -912,6 +914,20 @@ fn save_run_flags(overrides: &OverrideArgs) {
     }
 }
 
+/// The session a spoken turn continues: the presence session while `presence.enabled` holds,
+/// resolved through the same [`Presence`] interactive `vikram chat` uses — `--fresh` never
+/// consults it, and every failure is `None`, which leaves `run_capture` on its usual
+/// most-recent-or-fresh rule (docs/always-on.md §4.1). Voice never hard-fails on presence:
+/// resolution is best-effort, and [`Presence::stored_session`] only hands over an id whose row
+/// is still in the store because `run_capture` treats a named session as explicit.
+fn chat_session(config: &Config, fresh: bool) -> Option<SessionId> {
+    if fresh || !config.presence.enabled {
+        return None;
+    }
+    let model = (!config.model.trim().is_empty()).then(|| config.model.clone());
+    Presence::open(config.workspace_root(), model)?.stored_session()
+}
+
 /// A spoken turn: record one utterance, send its transcript through the same headless turn `vikram
 /// chat` runs, then speak the reply. Each stage is honest about failing — no speech stops the turn
 /// before it is sent, and a synthesizer that cannot run leaves the answer on screen instead of
@@ -962,7 +978,10 @@ pub async fn chat(runtime_config: Config, action: VoiceAction) -> Result<(), Str
     println!("you: {heard}");
     save_run_flags(&overrides);
 
-    let reply = chat::run_capture(runtime_config, heard, fresh, None).await?;
+    // Resolved before the config moves into the turn: a spoken turn is an interactive surface,
+    // so "talk to Vikram" lands in the presence session (docs/always-on.md §4.1).
+    let turn_session = chat_session(&runtime_config, fresh);
+    let reply = chat::run_capture(runtime_config, heard, fresh, turn_session).await?;
     let spoken = speakable(&reply);
     if spoken.is_empty() {
         return Ok(());
@@ -1830,5 +1849,30 @@ mod tests {
         let spoken = speakable(&reply);
         assert!(spoken.len() <= SPOKEN_MAX_BYTES);
         assert!(spoken.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn voice_chat_resolves_the_presence_session_unless_fresh_or_disabled() {
+        let (_dir, _guard) = temp_home();
+        let config = Config::default();
+        assert!(config.presence.enabled, "presence routing defaults on");
+
+        let first = chat_session(&config, false).expect("presence session resolves");
+        assert_eq!(
+            chat_session(&config, false),
+            Some(first),
+            "one presence conversation per identity scope"
+        );
+        assert!(
+            chat_session(&config, true).is_none(),
+            "--fresh starts a new session instead of continuing presence"
+        );
+
+        let mut disabled = config.clone();
+        disabled.presence.enabled = false;
+        assert!(
+            chat_session(&disabled, false).is_none(),
+            "presence.enabled = false restores most-recent-or-fresh"
+        );
     }
 }

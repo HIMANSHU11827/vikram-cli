@@ -448,6 +448,40 @@ impl TicketManager {
 
     // ---- assignments -----------------------------------------------------
 
+    /// Whether this assignment's chain is sequential: the assignment itself or its ticket
+    /// declares `strategy = "sequential"`, so a `parent_assignment` edge orders the work.
+    fn sequential_ordering(&self, row: &AssignmentRow) -> Result<bool, String> {
+        if row.strategy.as_deref() == Some("sequential") {
+            return Ok(true);
+        }
+        Ok(self
+            .store
+            .get_ticket(&row.ticket)
+            .map_err(|e| e.to_string())?
+            .and_then(|t| t.strategy)
+            .as_deref()
+            == Some("sequential"))
+    }
+
+    /// The parent assignment while it is not `completed`, or `None` when the edge does not
+    /// order this assignment (no parent, non-sequential, or parent already completed/missing).
+    fn sequential_blocker(&self, row: &AssignmentRow) -> Result<Option<AssignmentRow>, String> {
+        let Some(parent_id) = &row.parent_assignment else {
+            return Ok(None);
+        };
+        if !self.sequential_ordering(row)? {
+            return Ok(None);
+        }
+        match self
+            .store
+            .get_assignment(parent_id)
+            .map_err(|e| e.to_string())?
+        {
+            Some(parent) if parent.status != "completed" => Ok(Some(parent)),
+            _ => Ok(None),
+        }
+    }
+
     pub fn create_assignment(
         &self,
         ticket: &TicketId,
@@ -471,7 +505,7 @@ impl TicketManager {
         {
             return Err(format!("ticket {} not found", ticket.as_str()));
         }
-        let row = AssignmentRow {
+        let mut row = AssignmentRow {
             id: AssignmentId::generate(),
             ticket: ticket.clone(),
             parent_assignment,
@@ -488,12 +522,19 @@ impl TicketManager {
             updated_ms: now_ms,
             completed_ms: None,
         };
+        // Sequential ordering: a child assignment parks `pending` until its parent completes.
+        // `complete_assignment` promotes it; this is a gate, not a scheduler — nothing polls.
+        let blocker = self.sequential_blocker(&row)?;
+        if blocker.is_some() {
+            row.status = "pending".to_owned();
+        }
         let saved = self
             .store
             .create_assignment(&row)
             .map_err(|e| e.to_string())?;
-        // Update ticket status to in_progress if it was open.
-        if let Ok(Some(t)) = self.store.get_ticket(ticket)
+        // Update ticket status to in_progress if it was open and work is actually assigned.
+        if saved.status == "assigned"
+            && let Ok(Some(t)) = self.store.get_ticket(ticket)
             && (t.status == "open" || t.status == "reopened")
         {
             self.store
@@ -504,9 +545,22 @@ impl TicketManager {
             ticket,
             "assignment_created",
             Some(assignee_key),
-            serde_json::json!({"assignment": saved.id.as_str(), "assignee": assignee_key, "title": title}),
+            serde_json::json!({"assignment": saved.id.as_str(), "assignee": assignee_key, "title": title, "status": saved.status}),
             now_ms,
         );
+        if let Some(parent) = blocker {
+            let _ = self.record_event(
+                ticket,
+                "assignment_blocked",
+                Some(assignee_key),
+                serde_json::json!({
+                    "assignment": saved.id.as_str(),
+                    "parent": parent.id.as_str(),
+                    "parent_status": parent.status,
+                }),
+                now_ms,
+            );
+        }
         Ok(saved)
     }
 
@@ -533,6 +587,20 @@ impl TicketManager {
         actor: &str,
         now_ms: u64,
     ) -> Result<(), String> {
+        // Sequential ordering gates activation: a child may not become `assigned`/`in_progress`
+        // while its `parent_assignment` is incomplete. The refusal names the blocker so the
+        // caller knows what to finish first; demotions (`pending`, terminal states) are free.
+        if matches!(status, "assigned" | "in_progress")
+            && let Ok(Some(a)) = self.store.get_assignment(id)
+            && let Some(parent) = self.sequential_blocker(&a)?
+        {
+            return Err(format!(
+                "assignment {} is blocked by parent assignment {} (status: `{}`) under sequential ordering",
+                id.as_str(),
+                parent.id.as_str(),
+                parent.status
+            ));
+        }
         self.store
             .set_assignment_status(id, status, now_ms)
             .map_err(|e| e.to_string())?;
@@ -577,6 +645,34 @@ impl TicketManager {
                 serde_json::json!({"assignment": id.as_str(), "result": result}),
                 now_ms,
             );
+            // Sequential ordering: children parked `pending` on this parent become assignable.
+            // One pass over the assignments table — a check on the completion edge, not a scheduler.
+            if let Ok(children) = self.store.list_all_assignments() {
+                for child in children
+                    .into_iter()
+                    .filter(|c| c.parent_assignment.as_ref() == Some(id) && c.status == "pending")
+                {
+                    if !self.sequential_ordering(&child).unwrap_or(false) {
+                        continue;
+                    }
+                    if self
+                        .store
+                        .set_assignment_status(&child.id, "assigned", now_ms)
+                        .is_ok()
+                    {
+                        let _ = self.record_event(
+                            &child.ticket,
+                            "assignment_unblocked",
+                            Some(actor),
+                            serde_json::json!({
+                                "assignment": child.id.as_str(),
+                                "parent": id.as_str(),
+                            }),
+                            now_ms,
+                        );
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -923,5 +1019,122 @@ mod tests {
         );
         // Permission checks still apply to paged reads.
         assert!(m.messages_for_page(&ticket.id, "outsider", 2, 0).is_err());
+    }
+
+    fn ticket_with_strategy(m: &TicketManager, strategy: Option<&str>) -> TicketRow {
+        m.create(
+            "owner", "user", "general", "T", "req", "", strategy, None, None, None, 1,
+        )
+        .unwrap()
+    }
+
+    fn assign(
+        m: &TicketManager,
+        ticket: &TicketId,
+        parent: Option<AssignmentId>,
+        strategy: Option<&str>,
+        now: u64,
+    ) -> AssignmentRow {
+        m.create_assignment(
+            ticket, "worker", "agent", None, "piece", "", strategy, parent, now,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn sequential_child_parks_pending_until_parent_completes() {
+        let m = manager();
+        let ticket = ticket_with_strategy(&m, Some("sequential"));
+        let parent = assign(&m, &ticket.id, None, None, 2);
+        assert_eq!(parent.status, "assigned");
+
+        let child = assign(&m, &ticket.id, Some(parent.id.clone()), None, 3);
+        assert_eq!(child.status, "pending");
+        let events = m.events(&ticket.id).unwrap();
+        assert!(
+            events.iter().any(
+                |e| e.kind == "assignment_blocked" && e.payload["parent"] == parent.id.as_str()
+            )
+        );
+
+        // The gate refuses activation while the parent is incomplete and names the blocker.
+        let err = m
+            .update_assignment_status(&child.id, "in_progress", "owner", 4)
+            .unwrap_err();
+        assert!(err.contains(parent.id.as_str()), "{err}");
+        assert!(err.contains("assigned"), "{err}");
+        // Demotion is always allowed.
+        m.update_assignment_status(&child.id, "pending", "owner", 4)
+            .unwrap();
+
+        m.complete_assignment(&parent.id, "done", "worker", 5)
+            .unwrap();
+        let child = m.get_assignment(&child.id).unwrap().unwrap();
+        assert_eq!(child.status, "assigned");
+        let events = m.events(&ticket.id).unwrap();
+        assert!(
+            events.iter().any(|e| e.kind == "assignment_unblocked"
+                && e.payload["assignment"] == child.id.as_str())
+        );
+    }
+
+    #[test]
+    fn non_sequential_parent_does_not_gate_the_child() {
+        let m = manager();
+        let ticket = ticket_with_strategy(&m, Some("parallel"));
+        let parent = assign(&m, &ticket.id, None, None, 2);
+        let child = assign(&m, &ticket.id, Some(parent.id.clone()), None, 3);
+        assert_eq!(child.status, "assigned");
+        m.update_assignment_status(&child.id, "in_progress", "owner", 4)
+            .unwrap();
+    }
+
+    #[test]
+    fn assignment_level_sequential_strategy_gates_without_ticket_strategy() {
+        let m = manager();
+        let ticket = ticket_with_strategy(&m, None);
+        let parent = assign(&m, &ticket.id, None, None, 2);
+        let child = assign(
+            &m,
+            &ticket.id,
+            Some(parent.id.clone()),
+            Some("sequential"),
+            3,
+        );
+        assert_eq!(child.status, "pending");
+        assert!(
+            m.update_assignment_status(&child.id, "assigned", "owner", 4)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn failed_parent_keeps_child_pending_and_named() {
+        let m = manager();
+        let ticket = ticket_with_strategy(&m, Some("sequential"));
+        let parent = assign(&m, &ticket.id, None, None, 2);
+        let child = assign(&m, &ticket.id, Some(parent.id.clone()), None, 3);
+        m.fail_assignment(&parent.id, "boom", "owner", 4).unwrap();
+        // A failed parent is still not `completed`: the child stays parked and the refusal
+        // names the blocker with its terminal status, so an operator can cancel the chain.
+        let err = m
+            .update_assignment_status(&child.id, "in_progress", "owner", 5)
+            .unwrap_err();
+        assert!(err.contains("failed"), "{err}");
+        assert_eq!(
+            m.get_assignment(&child.id).unwrap().unwrap().status,
+            "pending"
+        );
+    }
+
+    #[test]
+    fn child_of_completed_parent_assigns_immediately() {
+        let m = manager();
+        let ticket = ticket_with_strategy(&m, Some("sequential"));
+        let parent = assign(&m, &ticket.id, None, None, 2);
+        m.complete_assignment(&parent.id, "done", "worker", 3)
+            .unwrap();
+        let child = assign(&m, &ticket.id, Some(parent.id.clone()), None, 4);
+        assert_eq!(child.status, "assigned");
     }
 }

@@ -890,6 +890,22 @@ fn hydrate_transcript(session: &SessionRuntime, records: Vec<vikram_contracts::J
     // Verification evidence rides the same journal: rebuild the bounded ledger before the
     // transcript projection consumes the records. `replay_transcript` ignores the kind.
     crate::turn::replay_verify_evidence(&session.id, &records);
+    // A declared delegation category is journaled as a status record at spawn; recover it here
+    // so a session restored after a restart still categorizes its experiences by declaration.
+    // The marker sits at the journal's head, so a bounded tail replay can miss it — that
+    // degrades to the tool-derived category, never to a wrong one.
+    if let Some(category) = records.iter().find_map(|record| {
+        if record.kind != RecordKind::Status {
+            return None;
+        }
+        record
+            .payload
+            .get("delegation_category")
+            .and_then(|value| value.as_str())
+            .map(str::to_owned)
+    }) {
+        session.set_declared_category(Some(category));
+    }
     if records.is_empty() {
         return;
     }
@@ -5591,6 +5607,20 @@ impl RuntimeHandle {
     }
 
     pub fn spawn_agent(&self, profile: BotId, task: String, session: SessionId) -> Result<()> {
+        self.spawn_agent_with_category(profile, task, session, None)
+    }
+
+    /// `spawn_agent` with the task category the delegating call declared. The declaration is
+    /// journaled on the child session so a restored session recovers it, and the turn's
+    /// recorded experience carries it as `task_category` — the label `score_agents` routes by —
+    /// instead of the post-hoc tool-derived one. `None` (or `"general"`) means undeclared.
+    pub fn spawn_agent_with_category(
+        &self,
+        profile: BotId,
+        task: String,
+        session: SessionId,
+        declared_category: Option<String>,
+    ) -> Result<()> {
         let Some(agent) = self.inner.bots.get(&profile) else {
             return Err(RuntimeError::AgentNotFound(profile.to_string()));
         };
@@ -5664,6 +5694,20 @@ impl RuntimeHandle {
         self.inner
             .store
             .set_session_lineage(&agent_session.id, Some(&parent.id), depth)?;
+        // The declared category has no sessions column, so it rides the journal as a status
+        // record — the same durable slot `hydrate_transcript` already scans for verify
+        // evidence. Written before the brief so replay order matches spawn order.
+        if let Some(category) = declared_category {
+            let category: String = category.trim().chars().take(64).collect();
+            if !category.is_empty() {
+                agent_session.set_declared_category(Some(category.clone()));
+                self.inner.journal(
+                    &agent_session.id,
+                    RecordKind::Status,
+                    serde_json::json!({"delegation_category": category}),
+                );
+            }
+        }
         // What crosses the boundary is a brief, not the parent's transcript: the live instruction
         // plus the decisions, files and open errors, inside the delegation budget.
         let brief = crate::compaction::delegation_brief(
@@ -9671,6 +9715,107 @@ mod tests {
         let store = vikram_store::Store::open(&database_path()).unwrap();
         let row = store.get_session(&child).unwrap().expect("row survives");
         assert_eq!(row.status, "closed", "closed, not deleted");
+    }
+
+    #[tokio::test]
+    async fn a_declared_delegation_category_reaches_the_child_session_and_its_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let (runtime, _provider) = named_runtime(dir.path(), "done").await;
+        let handle = runtime.handle();
+        let parent = handle.snapshot().sessions[0].id.clone();
+        let declared_bot = handle
+            .bot_create("Categorized", "auditor", "audits things")
+            .unwrap();
+        handle
+            .spawn_agent_with_category(
+                declared_bot.clone(),
+                "audit the code".into(),
+                parent.clone(),
+                Some("security".into()),
+            )
+            .unwrap();
+        let plain_bot = handle
+            .bot_create("Plain", "auditor", "audits things")
+            .unwrap();
+        handle
+            .spawn_agent(plain_bot.clone(), "audit the code".into(), parent)
+            .unwrap();
+
+        let child_of = |bot: &BotId| {
+            let agent = handle.inner.bots.get(bot).expect("bot is registered");
+            agent
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .expect("the delegated session is recorded")
+        };
+        let declared_child = child_of(&declared_bot);
+        let plain_child = child_of(&plain_bot);
+
+        assert_eq!(
+            handle
+                .inner
+                .session(&declared_child)
+                .and_then(|s| s.declared_category())
+                .as_deref(),
+            Some("security")
+        );
+        assert_eq!(
+            handle
+                .inner
+                .session(&plain_child)
+                .and_then(|s| s.declared_category()),
+            None,
+            "an undeclared spawn stamps nothing"
+        );
+
+        // The durable half: the marker is a status record the journal replay can recover.
+        let store = handle.inner.store.clone();
+        let records = store.replay_messages(&declared_child).unwrap();
+        assert!(records.iter().any(|record| {
+            record.kind == RecordKind::Status
+                && record
+                    .payload
+                    .get("delegation_category")
+                    .and_then(|value| value.as_str())
+                    == Some("security")
+        }));
+        let records = store.replay_messages(&plain_child).unwrap();
+        assert!(!records.iter().any(|record| {
+            record.kind == RecordKind::Status && record.payload.get("delegation_category").is_some()
+        }));
+    }
+
+    #[test]
+    fn hydrating_a_session_recovers_its_journaled_delegation_category() {
+        let session = SessionRuntime::from_row(vikram_store::SessionRow {
+            id: SessionId::generate(),
+            title: "child".to_owned(),
+            cwd: std::path::PathBuf::from("/tmp"),
+            model: None,
+            bot: None,
+            created_ms: 0,
+            updated_ms: 0,
+            status: "active".to_owned(),
+            project_id: None,
+            title_source: "generic".to_owned(),
+            title_status: "ready".to_owned(),
+            parent_session: None,
+            forked_from: None,
+        });
+        assert_eq!(session.declared_category(), None);
+        let records = vec![vikram_contracts::JournalRecord {
+            seq: 1,
+            session: session.id.clone(),
+            ts_ms: 0,
+            kind: RecordKind::Status,
+            effect: None,
+            payload: serde_json::json!({"delegation_category": "coding"}),
+        }];
+        hydrate_transcript(&session, records);
+        assert_eq!(session.declared_category().as_deref(), Some("coding"));
     }
 
     fn seeded_session(

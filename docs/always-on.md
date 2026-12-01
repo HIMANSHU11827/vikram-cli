@@ -66,16 +66,19 @@ Not "the TUI runs forever." An always-on session is:
   `--fresh` still win), inbound gateway *DMs* resolve to it (groups/channels/threads keep
   per-key sessions — the presence transcript is one shared conversation), and the TUI routes
   its first launch to it (`SwitchSession` on the first snapshot; any later explicit pick
-  wins). Still separate: CLI one-shots (by design — `run_prepared` never resolves presence),
-  voice turns, and ACP `session/new` (an editor explicitly opening a session counts as the
+  wins), and `vikram voice chat` resolves to it before the turn (`--fresh` still starts a
+  new session). Still separate: CLI one-shots (by design — `run_prepared` never resolves
+  presence) and ACP `session/new` (an editor explicitly opening a session counts as the
   operator choosing another).
 - **Proactive turns are routed into the presence session.** An event-driven agent job
   (`on <trigger>` schedule, agent mode) runs its turn *in* it — the daemon resolves it at
   dispatch (`Daemon::presence_session_for`) and `AgentRequest::in_session` submits there
   instead of opening a fresh session. Clock-scheduled agent jobs, delegates and workflows
   keep their own named sessions.
-- **No voice transport binding.** `vikram voice chat` opens the most recent session or a fresh one;
-  it does not resolve to a presence session.
+- **Voice transport binding is partial.** `vikram voice chat` now resolves "talk to Vikram"
+  to the presence session under `presence.enabled` (falling back to most-recent-or-fresh on
+  any failure); there is still no barge-in — one utterance per invocation, nothing spoken
+  over the user.
 
 ## 4. Design only
 
@@ -96,10 +99,12 @@ Status: **partially implemented.** The durable identity is built: `presence_sess
 first use, stamping it with the scope's user/profile like any other session, and rebinding when
 the recorded row was deleted. `vikram daemon presence` resolves and prints it. The
 `presence.enabled` config key exists (default on, settable via `vikram config set
-presence.enabled` and the settings panel). Four surfaces resolve through it: interactive
+presence.enabled` and the settings panel). Five surfaces resolve through it: interactive
 `vikram chat` and gateway DMs via `crates/vikram-cli/src/presence.rs`, the TUI at launch via
-`crates/vikram-tui/src/presence.rs`, and event-driven daemon agent jobs at dispatch. Voice
-binding and fork-inheritance coverage remain.
+`crates/vikram-tui/src/presence.rs`, `vikram voice chat` via the same CLI resolver
+(`Presence::stored_session`, so a named session that went missing degrades instead of
+failing the spoken turn), and event-driven daemon agent jobs at dispatch. Fork-inheritance
+coverage remains.
 
 ### 4.2 A liveness model tied to the process
 
@@ -189,8 +194,9 @@ Status: the trigger half is built; the "turn in the presence session" half is no
 ### Phase D — voice as a transport
 
 - `vikram-voice` session resolves to the presence session; barge-in and persona voice profiles.
-- **State:** `vikram voice` exists and speaks; it does not resolve to a presence session, and there
-  is no barge-in.
+- **State:** `vikram voice` exists and speaks, and `vikram voice chat` resolves to the presence
+  session (`presence.enabled`, default on; `--fresh` wins, resolution failures fall back to
+  most-recent-or-fresh). Barge-in and persona voice profiles remain open.
 
 ## 6. Honest limits
 

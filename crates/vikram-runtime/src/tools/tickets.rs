@@ -636,6 +636,60 @@ impl Tool for TicketRemoveParticipant {
     }
 }
 
+/// How far back agent routing scans recorded experiences — wider than the per-agent model scan
+/// because one call must see every eligible participant's record at once (same bar
+/// `hive.delegate` sets in `tools::hive_roster`).
+const AGENT_ROUTE_SCAN: usize = 200;
+
+/// Recorded experiences an eligible participant needs in the routing category before
+/// `ticket.assign` prefers them — the same evidence bar model routing uses. Below it the
+/// explicit `assignee` stays the only way to staff: routing is advisory, never a refusal of
+/// an honest call and never a guess.
+const AGENT_ROUTE_MIN_SAMPLES: usize = 5;
+
+/// The agent id a participant key claims in the experience table's spelling. Experiences record
+/// `agent_id` as the session's `BotId` (or `"main"`), while ticket keys are `bot:<id>`; stripping
+/// the prefix is the only translation the two key spaces share.
+fn participant_agent_id(key: &str) -> &str {
+    key.strip_prefix("bot:").unwrap_or(key)
+}
+
+/// The best-ranked score whose agent is an eligible participant with enough samples. Scores
+/// arrive best-first, so the first eligible match is the top scorer *among participants* — a
+/// better agent who is not on this ticket cannot win work it was never eligible for.
+fn pick_routed_assignee<'a>(
+    scores: &[vikram_evolution::routing::AgentScore],
+    participants: &'a [TicketParticipantRow],
+) -> Option<&'a TicketParticipantRow> {
+    scores
+        .iter()
+        .filter(|score| score.samples >= AGENT_ROUTE_MIN_SAMPLES)
+        .find_map(|score| {
+            participants.iter().find(|p| {
+                (p.can_write || p.can_admin)
+                    && participant_agent_id(&p.participant_key) == score.agent
+            })
+        })
+}
+
+/// The eligible participant recorded outcomes argue for `category`, or `None` when no
+/// participant clears the sample bar — `None` keeps the call an explicit-assignee matter.
+fn routed_assignee(
+    inner: &crate::runtime::RuntimeInner,
+    participants: &[TicketParticipantRow],
+    category: &str,
+) -> Option<TicketParticipantRow> {
+    let experiences = {
+        let engine = inner.learning.evolution.lock().unwrap_or_else(|e| {
+            eprintln!("vikram: runtime evolution lock mutex poisoned; recovering");
+            e.into_inner()
+        });
+        engine.experience.list(None, AGENT_ROUTE_SCAN).ok()?
+    };
+    let scores = vikram_evolution::routing::score_agents(&experiences, category);
+    pick_routed_assignee(&scores, participants).cloned()
+}
+
 pub(crate) struct TicketAssign;
 
 impl Tool for TicketAssign {
@@ -645,19 +699,23 @@ impl Tool for TicketAssign {
             description: "Assign work on a ticket to a participant — the unit of staffed work \
                 several agents divide a ticket into. Only the owner and admin participants may \
                 create assignments; the assignee should already be a participant (`ticket.\
-                add_participant`) or the assignment points at a key nobody can claim. Creating \
-                one moves an `open` ticket to `in_progress`."
+                add_participant`) or the assignment points at a key nobody can claim. When \
+                `assignee` is omitted, recorded outcomes pick the eligible participant with the \
+                best success rate for `category` (the ticket's `kind` unless `category` names one) \
+                — only when one has enough samples; otherwise pass `assignee` explicitly. \
+                Creating one moves an `open` ticket to `in_progress`."
                 .into(),
             schema: json!({
                 "type": "object",
                 "properties": {
                     "id": {"type": "string", "description": "the ticket id"},
-                    "assignee": {"type": "string", "description": "participant key the work is assigned to, in the ticket's key space"},
+                    "assignee": {"type": "string", "description": "participant key the work is assigned to, in the ticket's key space; omit to route by recorded outcomes"},
                     "title": {"type": "string", "description": "what this piece of work is"},
                     "description": {"type": "string", "description": "the brief the assignee reads"},
-                    "kind": {"type": "string", "description": "the assignee's participant kind: agent (default), bot, user, hive_member"}
+                    "kind": {"type": "string", "description": "the assignee's participant kind: agent (default), bot, user, hive_member; ignored when `assignee` is omitted — the routed participant's own kind is used"},
+                    "category": {"type": "string", "description": "routing category for recorded outcomes; the ticket's `kind` when omitted"}
                 },
-                "required": ["id", "assignee", "title"]
+                "required": ["id", "title"]
             }),
         }
     }
@@ -674,8 +732,12 @@ impl Tool for TicketAssign {
 
     fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         let id = TicketId::new(arg_str(args, "id")?);
-        let assignee = arg_str(args, "assignee")?;
         let title = arg_str(args, "title")?;
+        let explicit = args
+            .get("assignee")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|assignee| !assignee.is_empty());
         let Some((caller_key, _)) = caller(ctx) else {
             return Ok(ToolOutput {
                 content: "ticket.assign needs a bot, agent or session identity to act as".into(),
@@ -691,10 +753,72 @@ impl Tool for TicketAssign {
             return Ok(output);
         }
         let now = crate::types::now_ms();
+        // An explicit `assignee` is always honored — routing only fills the slot when the caller
+        // left it open, and only among participants who can actually take work (can_write or
+        // can_admin, the same bar `TicketManager::can_write` applies).
+        let (assignee, assignee_kind, routed_note) = match explicit {
+            Some(assignee) => (
+                assignee.to_owned(),
+                args.get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("agent")
+                    .to_owned(),
+                None,
+            ),
+            None => {
+                let category = args
+                    .get("category")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|category| !category.is_empty())
+                    .unwrap_or(ticket.kind.as_str());
+                let Some(runtime) = ctx.runtime.as_ref() else {
+                    return Ok(ToolOutput {
+                        content: "ticket.assign without `assignee` routes by recorded \
+                                  outcomes, which needs a live runtime — pass `assignee` \
+                                  explicitly"
+                            .into(),
+                        ok: false,
+                    });
+                };
+                let participants = match mgr.participants(&id) {
+                    Ok(participants) => participants,
+                    Err(err) => {
+                        return Ok(ToolOutput {
+                            content: err,
+                            ok: false,
+                        });
+                    }
+                };
+                match routed_assignee(runtime, &participants, category) {
+                    Some(participant) => {
+                        let note = format!(
+                            "routed to `{}`: best recorded `{category}` outcomes among eligible participants",
+                            participant.participant_key
+                        );
+                        (
+                            participant.participant_key.clone(),
+                            participant.participant_kind.clone(),
+                            Some(note),
+                        )
+                    }
+                    None => {
+                        return Ok(ToolOutput {
+                            content: format!(
+                                "no eligible participant has at least {AGENT_ROUTE_MIN_SAMPLES} \
+                                 recorded `{category}` outcomes to route by — pass `assignee` \
+                                 explicitly"
+                            ),
+                            ok: false,
+                        });
+                    }
+                }
+            }
+        };
         match mgr.create_assignment(
             &id,
             &assignee,
-            args.get("kind").and_then(Value::as_str).unwrap_or("agent"),
+            &assignee_kind,
             None,
             &title,
             args.get("description")
@@ -704,13 +828,17 @@ impl Tool for TicketAssign {
             None,
             now,
         ) {
-            Ok(assignment) => Ok(ToolOutput {
-                content: format!(
-                    "assignment `{}` created on `{id}` for `{assignee}`: {title} (status: assigned)",
-                    assignment.id.as_str()
-                ),
-                ok: true,
-            }),
+            Ok(assignment) => {
+                let mut content = format!(
+                    "assignment `{}` created on `{id}` for `{assignee}`: {title} (status: {})",
+                    assignment.id.as_str(),
+                    assignment.status
+                );
+                if let Some(note) = routed_note {
+                    content.push_str(&format!(" — {note}"));
+                }
+                Ok(ToolOutput { content, ok: true })
+            }
             Err(err) => Ok(ToolOutput {
                 content: err,
                 ok: false,
@@ -787,5 +915,81 @@ impl Tool for TicketAssignments {
                 ok: false,
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vikram_evolution::routing::AgentScore;
+
+    fn participant(key: &str, can_write: bool, can_admin: bool) -> TicketParticipantRow {
+        TicketParticipantRow {
+            ticket: TicketId::generate(),
+            participant_key: key.to_owned(),
+            participant_kind: "bot".to_owned(),
+            entity_id: None,
+            user_id: None,
+            role: "member".to_owned(),
+            can_read: true,
+            can_write,
+            can_admin,
+            joined_ms: 1,
+        }
+    }
+
+    fn score(agent: &str, samples: usize) -> AgentScore {
+        AgentScore {
+            agent: agent.to_owned(),
+            samples,
+            successes: samples,
+            rate: 1.0,
+            last_ms: 1,
+        }
+    }
+
+    #[test]
+    fn participant_agent_id_strips_the_bot_prefix() {
+        assert_eq!(participant_agent_id("bot:bot-a"), "bot-a");
+        assert_eq!(participant_agent_id("agent:x"), "agent:x");
+        assert_eq!(participant_agent_id("main"), "main");
+    }
+
+    #[test]
+    fn routed_assignee_picks_top_scorer_among_eligible_participants() {
+        let participants = vec![
+            participant("bot:bot-a", true, false),
+            participant("bot:bot-b", true, false),
+            participant("bot:bot-c", false, false),
+        ];
+        // Scores arrive best-first: bot-c outscores everyone but cannot take work, so the
+        // first *eligible* match wins.
+        let scores = vec![score("bot-c", 9), score("bot-b", 7), score("bot-a", 6)];
+        let picked = pick_routed_assignee(&scores, &participants).unwrap();
+        assert_eq!(picked.participant_key, "bot:bot-b");
+    }
+
+    #[test]
+    fn routed_assignee_needs_the_sample_bar() {
+        let participants = vec![participant("bot:bot-a", true, false)];
+        let scores = vec![score("bot-a", AGENT_ROUTE_MIN_SAMPLES - 1)];
+        assert!(pick_routed_assignee(&scores, &participants).is_none());
+        let scores = vec![score("bot-a", AGENT_ROUTE_MIN_SAMPLES)];
+        assert!(pick_routed_assignee(&scores, &participants).is_some());
+    }
+
+    #[test]
+    fn routed_assignee_skips_agents_not_on_the_ticket() {
+        let participants = vec![participant("bot:bot-a", true, false)];
+        let scores = vec![score("bot-elsewhere", 50), score("bot-a", 5)];
+        let picked = pick_routed_assignee(&scores, &participants).unwrap();
+        assert_eq!(picked.participant_key, "bot:bot-a");
+    }
+
+    #[test]
+    fn admin_without_write_still_counts_as_eligible() {
+        let participants = vec![participant("bot:bot-a", false, true)];
+        let scores = vec![score("bot-a", 5)];
+        assert!(pick_routed_assignee(&scores, &participants).is_some());
     }
 }

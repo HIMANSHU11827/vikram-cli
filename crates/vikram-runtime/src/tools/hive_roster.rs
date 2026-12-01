@@ -245,7 +245,7 @@ impl Tool for HiveDelegate {
                     "hive": {"type": "string"},
                     "task": {"type": "string"},
                     "agent": {"type": "string"},
-                    "category": {"type": "string", "description": "Declared task category. When `agent` is omitted, roster members with enough recorded outcomes in this category are preferred over the all-members fan-out; the declaration is also recorded on the roster's task entry. Defaults to \"general\"."}
+                    "category": {"type": "string", "description": "Declared task category. When `agent` is omitted, roster members with enough recorded outcomes in this category are preferred over the all-members fan-out; the declaration is recorded on the roster's task entry and carried into each child session's experience record. Defaults to \"general\"."}
                 },
                 "required": ["hive", "task"]
             }),
@@ -277,10 +277,9 @@ impl Tool for HiveDelegate {
         let handle = crate::runtime::RuntimeHandle {
             inner: Arc::clone(runtime),
         };
-        // The roster's task entry is the only durable slot a declared category can occupy
-        // today: experiences are categorized post-turn by first tool used, and the spawn path
-        // carries no category field. The tag keeps the record honest without touching the
-        // brief the members actually run.
+        // The roster's task entry keeps the declaration visible in the roster's own record;
+        // the spawn path carries it into the child session, where the recorded experience
+        // picks it up as `task_category`.
         let recorded_task = if category == "general" {
             task.clone()
         } else {
@@ -335,12 +334,19 @@ impl Tool for HiveDelegate {
         }
         let mut started = 0usize;
         let mut skipped = 0usize;
+        // `"general"` is the undeclared default, not a label worth stamping on every child.
+        let declared = (category != "general").then(|| category.clone());
         for (index, target) in targets.iter().enumerate() {
             if index >= MAX_DELEGATION_TARGETS {
                 skipped += 1;
                 continue;
             }
-            match handle.spawn_agent(target.clone(), task.clone(), parent.clone()) {
+            match handle.spawn_agent_with_category(
+                target.clone(),
+                task.clone(),
+                parent.clone(),
+                declared.clone(),
+            ) {
                 Ok(()) => {
                     started += 1;
                     lines.push(format!("- {target}: started"));
@@ -654,7 +660,7 @@ impl Tool for BotRun {
                 "properties": {
                     "bot": {"type": "string", "description": "bot id or name from `bot.list`"},
                     "task": {"type": "string", "description": "the brief the bot session runs"},
-                    "category": {"type": "string", "description": "Declared task category (advisory). Recorded experiences still categorize a run by the tools it uses; the declaration rides the call's result only. Defaults to \"general\"."}
+                    "category": {"type": "string", "description": "Declared task category. Carried into the spawned session so its recorded experience uses it as `task_category` — the label agent routing scores by — instead of the tool-derived one. Defaults to \"general\" (undeclared)."}
                 },
                 "required": ["bot", "task"]
             }),
@@ -675,10 +681,9 @@ impl Tool for BotRun {
     fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         let bot = arg_str(args, "bot")?;
         let task = arg_str(args, "task")?;
-        // Accepted for interface parity with `hive.delegate`, but honestly advisory: no path
-        // carries a declared category into the spawned session's experience record — that is
-        // written post-turn from the tools the run actually used. The declaration is echoed in
-        // the result so the call does not silently drop it.
+        // The declared category rides the spawn into the child session, where the turn's
+        // recorded experience uses it as `task_category` — the label `score_agents` routes by.
+        // `"general"` is the undeclared default, so it is passed as `None`.
         let category = declared_category(args)?;
         let bot_id = match resolve_bot_id(&bot) {
             Ok(id) => id,
@@ -704,7 +709,8 @@ impl Tool for BotRun {
         let handle = crate::runtime::RuntimeHandle {
             inner: Arc::clone(runtime),
         };
-        match handle.spawn_agent(bot_id.clone(), task, parent) {
+        let declared = (category != "general").then(|| category.clone());
+        match handle.spawn_agent_with_category(bot_id.clone(), task, parent, declared) {
             Ok(()) => {
                 let declared = if category == "general" {
                     String::new()

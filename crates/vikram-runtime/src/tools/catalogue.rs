@@ -362,18 +362,28 @@ const REFINEMENTS: &[Refinement] = &[
                       several agents divide a ticket into. Only the owner and admin participants \
                       may create assignments; the assignee should already be a participant \
                       (`ticket.add_participant`) or the assignment points at a key nobody can \
-                      claim. Creating one moves an `open` ticket to `in_progress`.",
+                      claim. `assignee` is optional: omit it and recorded outcomes pick the \
+                      eligible participant with the best success rate for `category` (the \
+                      ticket's `kind` by default) — only when one clears the sample bar, \
+                      otherwise pass `assignee` explicitly. Creating one moves an `open` ticket \
+                      to `in_progress`.",
         params: &[
             ("id", "the ticket id"),
             (
                 "assignee",
-                "participant key the work is assigned to, in the ticket's key space",
+                "participant key the work is assigned to, in the ticket's key space; omit to \
+                 route by recorded outcomes",
             ),
             ("title", "what this piece of work is"),
             ("description", "the brief the assignee reads"),
             (
                 "kind",
-                "the assignee's participant kind: agent (default), bot, user, hive_member",
+                "the assignee's participant kind: agent (default), bot, user, hive_member; \
+                 ignored when `assignee` is omitted",
+            ),
+            (
+                "category",
+                "routing category for recorded outcomes; the ticket's `kind` when omitted",
             ),
         ],
     },

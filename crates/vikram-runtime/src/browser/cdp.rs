@@ -2546,16 +2546,14 @@ fn run_lighthouse(url: &str, categories: Option<&str>) -> Result<String, String>
         command.arg(format!("--only-categories={categories}"));
     }
     let mut child = command.spawn().map_err(|error| {
-        format!(
-            "cannot run `lighthouse` ({error}); install it with `npm i -g lighthouse`"
-        )
+        format!("cannot run `lighthouse` ({error}); install it with `npm i -g lighthouse`")
     })?;
     let deadline = Instant::now() + LIGHTHOUSE_TIMEOUT;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
-                    let _ = remove_profile(&output_path);
+                    remove_profile(&output_path);
                     return Err(format!("lighthouse exited with {status}"));
                 }
                 break;
@@ -2563,7 +2561,7 @@ fn run_lighthouse(url: &str, categories: Option<&str>) -> Result<String, String>
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = remove_profile(&output_path);
+                remove_profile(&output_path);
                 return Err(format!(
                     "lighthouse did not finish within {}s",
                     LIGHTHOUSE_TIMEOUT.as_secs()
@@ -2571,14 +2569,14 @@ fn run_lighthouse(url: &str, categories: Option<&str>) -> Result<String, String>
             }
             Ok(None) => std::thread::sleep(POLL_INTERVAL),
             Err(error) => {
-                let _ = remove_profile(&output_path);
+                remove_profile(&output_path);
                 return Err(format!("cannot wait for lighthouse: {error}"));
             }
         }
     }
     let text = std::fs::read_to_string(&output_path)
         .map_err(|error| format!("lighthouse wrote no report: {error}"))?;
-    let _ = remove_profile(&output_path);
+    remove_profile(&output_path);
     let report: Value =
         serde_json::from_str(&text).map_err(|error| format!("lighthouse report: {error}"))?;
     let mut out = String::from("category\tscore\n");

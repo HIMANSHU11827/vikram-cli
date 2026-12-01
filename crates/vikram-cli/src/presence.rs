@@ -75,6 +75,15 @@ impl Presence {
             .ok()
             .map(|row| row.id)
     }
+
+    /// Like [`Presence::session`], but `None` unless the resolved row is still in the store.
+    /// Surfaces that hand the id to a path where a named session is *explicit* — a missing one
+    /// is an error there, not a fallback — resolve through this so a binding that outlived its
+    /// row degrades to the usual rule instead of failing the turn.
+    pub fn stored_session(&self) -> Option<SessionId> {
+        let id = self.session()?;
+        self.store.get_session(&id).ok().flatten().map(|_| id)
+    }
 }
 
 #[cfg(test)]

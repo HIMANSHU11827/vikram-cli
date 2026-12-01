@@ -90,6 +90,10 @@ pub struct SessionRuntime {
     /// The session this one was forked from, when it is a fork. Like `parent`, it is set from
     /// the stored row on rehydrate; unlike `parent`, a fork *does* share its source's transcript.
     pub forked_from: Mutex<Option<SessionId>>,
+    /// The task category the delegating call declared, when one was given. Written to the
+    /// journal as a status record at spawn so a restored session recovers it; `None` means the
+    /// category was never declared and recorded experiences fall back to the tool-derived one.
+    pub declared_category: Mutex<Option<String>>,
     /// How far from the operator's own session this one sits. Checked against
     /// `max_delegation_depth` before a child is allowed to spawn another child.
     pub depth: AtomicU32,
@@ -156,6 +160,7 @@ impl SessionRuntime {
             status: Mutex::new(row.status),
             parent: Mutex::new(None),
             forked_from: Mutex::new(forked_from),
+            declared_category: Mutex::new(None),
             depth: AtomicU32::new(0),
             capability_scope: Mutex::new(None),
             worker_max_turns: AtomicU64::new(0),
@@ -327,6 +332,24 @@ impl SessionRuntime {
             eprintln!("vikram: session forked_from lock mutex poisoned; recovering");
             e.into_inner()
         }) = forked_from;
+    }
+
+    /// The category the delegation that created this session declared, if any.
+    pub fn declared_category(&self) -> Option<String> {
+        self.declared_category
+            .lock()
+            .unwrap_or_else(|e| {
+                eprintln!("vikram: session declared_category lock mutex poisoned; recovering");
+                e.into_inner()
+            })
+            .clone()
+    }
+
+    pub fn set_declared_category(&self, category: Option<String>) {
+        *self.declared_category.lock().unwrap_or_else(|e| {
+            eprintln!("vikram: session declared_category lock mutex poisoned; recovering");
+            e.into_inner()
+        }) = category;
     }
 
     pub fn depth(&self) -> u32 {

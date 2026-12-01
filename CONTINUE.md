@@ -47,14 +47,17 @@ from the source tree, not from a test run, so treat pass/fail as unverified.
    prompt-like content. A declarative `prompts` component is only justified by a plugin needing
    static prompt fragments *without* an execution permission; no such consumer exists.
 3. **Presence session.** Built: durable per-identity binding, `presence.enabled` config,
-   routing on interactive chat / gateway DMs / TUI launch / event-driven daemon turns,
-   stale-heartbeat detection. Open: voice transport binding. See `docs/always-on.md` §4.1.
+   routing on interactive chat / gateway DMs / TUI launch / event-driven daemon turns /
+   `vikram voice chat`. Open: voice transport binding (barge-in). See `docs/always-on.md` §4.1.
 4. **Multi-agent orchestration depth.** Phase 1 built: `vikram graph` read-only projection
    (`delegation_graph.rs` — delegates_to/reports_to/depends_on/member_of from workers, session
-   lineage, tickets, assignments, hive participants) + `score_agents`/`best_agent` agent routing
-   consulted by `hive.delegate` on declared `category` (advisory). Design + phases 2–3:
-   `docs/delegation-graphs.md`. Open: graph-aware scheduling, declared depends-on edges,
-   category reaching the child experience record.
+   lineage, tickets, assignments, hive participants) + `score_agents`/`best_agent` agent routing.
+   Phase 2 built: declared `category` reaches the child session's experience record
+   (`spawn_agent_with_category` → journaled `delegation_category` → `Experience.task_category`);
+   `ticket.assign` routes by recorded outcomes when `assignee` is omitted; `strategy=sequential`
+   assignments gate on `parent_assignment` completion (park `pending`, auto-promote).
+   Design + phase 3: `docs/delegation-graphs.md`. Open: graph-aware scheduling,
+   declared depends-on edges on the tool surface, roster JSON.
 
 ### P1 — coverage
 

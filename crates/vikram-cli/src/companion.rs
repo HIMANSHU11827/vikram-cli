@@ -1020,10 +1020,12 @@ mod companion_voice_tests {
 
     #[test]
     fn the_companion_forces_voice_mode_on() {
-        let mut voice = vikram_voice::VoiceConfig::default();
-        voice.enabled = false;
-        voice.stt_enabled = false;
-        voice.tts_enabled = false;
+        let mut voice = vikram_voice::VoiceConfig {
+            enabled: false,
+            stt_enabled: false,
+            tts_enabled: false,
+            ..Default::default()
+        };
         assert!(voice_on(&mut voice), "all three off is a change");
         assert!(voice.enabled && voice.stt_enabled && voice.tts_enabled);
         assert!(!voice_on(&mut voice), "already on is not a change");
