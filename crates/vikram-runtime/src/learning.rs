@@ -913,7 +913,12 @@ fn record_and_reflect(
         feedback: None,
         reusable: experience_reusable(growth, outcome),
         sensitivity: vikram_evolution::Sensitivity::Private,
-        metadata: experience_metadata(&session.id, growth, request, corrections, artifacts),
+        metadata: {
+            let mut metadata =
+                experience_metadata(&session.id, growth, request, corrections, artifacts);
+            enrich_experience_metadata(inner, session, &mut metadata);
+            metadata
+        },
     };
     let (proposals, repeated_failure) = {
         let engine = inner.learning.evolution.lock().recover();
@@ -1119,6 +1124,79 @@ fn experience_metadata(
         metadata["config"] = serde_json::Value::Object(signals);
     }
     metadata
+}
+
+/// Turn-end signals the growth collector cannot see: wall time, tokens, and the delegation
+/// edge this session hangs off. Each is written only when a real producer exists — a field
+/// with no honest value stays absent rather than carrying a guess. Keys match the producer
+/// contract `vikram_evolution::metrics` reads (`duration_ms`, `tokens_used`).
+fn enrich_experience_metadata(
+    inner: &Arc<crate::runtime::RuntimeInner>,
+    session: &crate::session::SessionRuntime,
+    metadata: &mut serde_json::Value,
+) {
+    if let Some(duration) = turn_wall_ms(session) {
+        metadata[vikram_evolution::metrics::META_DURATION_MS] = serde_json::json!(duration);
+    }
+    if let Some(tokens) = turn_tokens_used(inner, session) {
+        metadata[vikram_evolution::metrics::META_TOKENS_USED] = serde_json::json!(tokens);
+    }
+    // The delegation edge: which session spawned this one and, for a worker, which worker
+    // record it answers to. A ticket edge has no producer — nothing links a session to a
+    // ticket today — so no `ticket_id` is written rather than an invented one.
+    let mut delegation = serde_json::Map::new();
+    if let Some(parent) = session.parent() {
+        delegation.insert(
+            "parent_session".to_owned(),
+            serde_json::json!(parent.as_str()),
+        );
+    }
+    if let Some(worker) = inner.workers.by_session(&session.id) {
+        delegation.insert(
+            "worker_id".to_owned(),
+            serde_json::json!(worker.id.as_str()),
+        );
+    }
+    if !delegation.is_empty() {
+        metadata["delegation"] = serde_json::Value::Object(delegation);
+    }
+}
+
+/// Wall time of the turn that just ended, read back the way `finish_turn` recorded it: keyed
+/// by the index of the assistant message the turn ended with. `None` when the turn left no
+/// assistant message — there is then no honest duration to report.
+fn turn_wall_ms(session: &crate::session::SessionRuntime) -> Option<u64> {
+    let messages = session.messages();
+    let index = messages.len().checked_sub(1)?;
+    if messages[index].role != vikram_contracts::Role::Assistant {
+        return None;
+    }
+    session
+        .turn_times
+        .lock()
+        .unwrap_or_else(|e| {
+            eprintln!("vikram: session turn times lock mutex poisoned; recovering");
+            e.into_inner()
+        })
+        .get(&index)
+        .copied()
+}
+
+/// Tokens the turn's own usage-ledger row accounts for, or `None` when the newest row cannot
+/// be attributed to this turn. The ledger is written once per turn near its end; a row counts
+/// as this turn's only when its timestamp falls inside the turn's measured wall time —
+/// without that bound the newest row could belong to an earlier turn. A turn whose end left
+/// no assistant message has no wall-time bound, so it records no tokens rather than guess.
+fn turn_tokens_used(
+    inner: &Arc<crate::runtime::RuntimeInner>,
+    session: &crate::session::SessionRuntime,
+) -> Option<u64> {
+    let duration = turn_wall_ms(session)?;
+    let now = now_ms();
+    let turn_start = now.saturating_sub(duration);
+    let rows = inner.store.list_usage(&session.id).ok()?;
+    let row = rows.last()?;
+    (row.ts_ms >= turn_start && row.ts_ms <= now).then_some(row.total_tokens)
 }
 
 /// Model-name prefixes a user instruction can point at. A token only counts when it also

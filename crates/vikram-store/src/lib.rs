@@ -832,6 +832,26 @@ impl Store {
         Ok(found)
     }
 
+    /// Every session carrying delegation lineage — `delegation_depth > 0` — paired with its
+    /// depth. Forks share the `parent_session` column but never this depth, so they stay out
+    /// of the delegation graph projection this feeds.
+    pub fn sessions_with_lineage(&self) -> Result<Vec<(SessionRow, u32)>> {
+        let conn = self.lock();
+        let sql = format!(
+            "SELECT {SESSION_COLS}, delegation_depth FROM sessions \
+             WHERE delegation_depth > 0 ORDER BY created_ms ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map([], |row| {
+                let session = map_session_row(row)?;
+                let depth = row.get::<_, i64>(13)?;
+                Ok((session, depth.max(0) as u32))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub fn list_sessions(&self) -> Result<Vec<SessionRow>> {
         self.list_sessions_page(None, 0)
     }
@@ -3314,21 +3334,20 @@ impl Store {
             "SELECT hive, entity, kind, role, joined_ms FROM hive_participants WHERE hive = ?1 ORDER BY joined_ms ASC",
         )?;
         let rows = stmt
-            .query_map(params![hive.as_str()], |row| {
-                Ok(HiveParticipantRow {
-                    hive: HiveId::new(row.get::<_, String>(0)?),
-                    entity: EntityId::new(row.get::<_, String>(1)?),
-                    kind: EntityKind::parse(&row.get::<_, String>(2)?).map_err(|e| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            2,
-                            rusqlite::types::Type::Text,
-                            Box::new(e),
-                        )
-                    })?,
-                    role: row.get(3)?,
-                    joined_ms: row.get::<_, i64>(4)? as u64,
-                })
-            })?
+            .query_map(params![hive.as_str()], parse_hive_participant_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Every participant row across all hives, oldest join first — the read path for graph
+    /// projections that need `member_of` edges without knowing the hive ids.
+    pub fn list_all_hive_participants(&self) -> Result<Vec<HiveParticipantRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT hive, entity, kind, role, joined_ms FROM hive_participants ORDER BY joined_ms ASC",
+        )?;
+        let rows = stmt
+            .query_map([], parse_hive_participant_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -3959,6 +3978,20 @@ impl Store {
                 ],
                 parse_assignment_row,
             )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Every assignment across all tickets, oldest first — the read path for graph
+    /// projections that need `parent_assignment` edges without knowing the ticket ids.
+    pub fn list_all_assignments(&self) -> Result<Vec<AssignmentRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, ticket, parent_assignment, assignee_key, assignee_kind, entity_id, title, description, status, strategy, result, error, created_ms, updated_ms, completed_ms
+             FROM assignments ORDER BY created_ms ASC",
+        )?;
+        let rows = stmt
+            .query_map([], parse_assignment_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -4750,6 +4783,18 @@ fn parse_hive_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HiveRow> {
         policy: row.get(7)?,
         created_ms: row.get::<_, i64>(8)? as u64,
         updated_ms: row.get::<_, i64>(9)? as u64,
+    })
+}
+
+fn parse_hive_participant_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HiveParticipantRow> {
+    Ok(HiveParticipantRow {
+        hive: HiveId::new(row.get::<_, String>(0)?),
+        entity: EntityId::new(row.get::<_, String>(1)?),
+        kind: EntityKind::parse(&row.get::<_, String>(2)?).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e))
+        })?,
+        role: row.get(3)?,
+        joined_ms: row.get::<_, i64>(4)? as u64,
     })
 }
 
@@ -8179,5 +8224,143 @@ mod tests {
             Some(second.id)
         );
         assert_eq!(store.presence_bindings().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sessions_with_lineage_lists_delegated_sessions_with_depth() {
+        let store = Store::open_in_memory().unwrap();
+        let parent = store
+            .create_session("parent", Path::new("/w"), None, 1)
+            .unwrap();
+        let child = store
+            .create_session("child", Path::new("/w"), None, 2)
+            .unwrap();
+        let grandchild = store
+            .create_session("grandchild", Path::new("/w"), None, 3)
+            .unwrap();
+        store
+            .create_session("plain", Path::new("/w"), None, 4)
+            .unwrap();
+        store
+            .set_session_lineage(&child.id, Some(&parent.id), 1)
+            .unwrap();
+        store
+            .set_session_lineage(&grandchild.id, Some(&child.id), 2)
+            .unwrap();
+        // A fork shares parent_session but carries no delegation depth.
+        store.fork_session(&parent.id, 5).unwrap();
+
+        let rows = store.sessions_with_lineage().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0.id, child.id);
+        assert_eq!(rows[0].1, 1);
+        assert_eq!(rows[0].0.parent_session, Some(parent.id.clone()));
+        assert_eq!(rows[1].0.id, grandchild.id);
+        assert_eq!(rows[1].1, 2);
+    }
+
+    #[test]
+    fn list_all_assignments_spans_tickets_oldest_first() {
+        let store = Store::open_in_memory().unwrap();
+        let ticket_a = TicketId::generate();
+        let ticket_b = TicketId::generate();
+        let assignment = |ticket: &TicketId, title: &str, created_ms: u64| AssignmentRow {
+            id: AssignmentId::generate(),
+            ticket: ticket.clone(),
+            parent_assignment: None,
+            assignee_key: "agent".into(),
+            assignee_kind: "agent".into(),
+            entity_id: None,
+            title: title.into(),
+            description: String::new(),
+            status: "assigned".into(),
+            strategy: None,
+            result: None,
+            error: None,
+            created_ms,
+            updated_ms: created_ms,
+            completed_ms: None,
+        };
+        store
+            .create_assignment(&assignment(&ticket_b, "b", 30))
+            .unwrap();
+        store
+            .create_assignment(&assignment(&ticket_a, "a1", 10))
+            .unwrap();
+        store
+            .create_assignment(&assignment(&ticket_a, "a2", 20))
+            .unwrap();
+
+        let rows = store.list_all_assignments().unwrap();
+        let titles: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(titles, ["a1", "a2", "b"]);
+        assert_eq!(rows[0].ticket, ticket_a);
+        assert_eq!(rows[2].ticket, ticket_b);
+    }
+
+    #[test]
+    fn list_all_hive_participants_spans_hives() {
+        let store = Store::open_in_memory().unwrap();
+        let user = store.create_user("U", 1).unwrap();
+        let hive = |name: &str| HiveRow {
+            id: HiveId::generate(),
+            owner_user: user.id.clone(),
+            profile_id: None,
+            name: name.into(),
+            objective: String::new(),
+            session_id: None,
+            state: "active".into(),
+            policy: "cooperative".into(),
+            created_ms: 1,
+            updated_ms: 1,
+        };
+        let hive_a = store.create_hive(&hive("a")).unwrap();
+        let hive_b = store.create_hive(&hive("b")).unwrap();
+        let entity = |slug: &str| EntityRow {
+            id: EntityId::generate(),
+            owner_user: None,
+            kind: EntityKind::Agent,
+            name: slug.into(),
+            slug: slug.into(),
+            title: String::new(),
+            role: "agent".into(),
+            specialization: String::new(),
+            description: String::new(),
+            icon: None,
+            model: None,
+            profile_id: None,
+            status: "active".into(),
+            created_ms: 1,
+            updated_ms: 1,
+        };
+        let ent_a = entity("alpha");
+        let ent_b = entity("beta");
+        store.save_entity(&ent_a).unwrap();
+        store.save_entity(&ent_b).unwrap();
+        store
+            .add_hive_participant(&HiveParticipantRow {
+                hive: hive_a.id.clone(),
+                entity: ent_a.id.clone(),
+                kind: EntityKind::Agent,
+                role: "member".into(),
+                joined_ms: 10,
+            })
+            .unwrap();
+        store
+            .add_hive_participant(&HiveParticipantRow {
+                hive: hive_b.id.clone(),
+                entity: ent_b.id.clone(),
+                kind: EntityKind::Agent,
+                role: "member".into(),
+                joined_ms: 20,
+            })
+            .unwrap();
+
+        let rows = store.list_all_hive_participants().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].hive, hive_a.id);
+        assert_eq!(rows[0].entity, ent_a.id);
+        assert_eq!(rows[1].hive, hive_b.id);
+        assert_eq!(store.list_hive_participants(&hive_a.id).unwrap().len(), 1);
     }
 }

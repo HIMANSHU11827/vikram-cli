@@ -87,7 +87,12 @@ types through one engine.
   recorded metadata on a ticket. The daemon can fan a workflow job out to a team
   (`--job-mode workflow`, capped at 8 members), but nothing inside the ticket engine decides who
   works next.
-- **Delegation graphs and performance-based routing** are not built (`CONTINUE.md` P0 item 3).
+- **Delegation graphs and performance-based routing** — Phase 1 built: `vikram graph` projects
+  delegates-to/reports-to/depends-on/member-of edges from workers, session lineage, tickets,
+  assignments and hive participants (`crates/vikram-runtime/src/delegation_graph.rs`); and
+  `score_agents`/`best_agent` in `vikram-evolution::routing` ranks agents per declared
+  `task_category`, which `hive.delegate` consults when `agent` is omitted (advisory — fan-out
+  remains the fallback). Design + phases 2–3: `docs/delegation-graphs.md`.
 - **Per-ticket retry state machine** does not exist beyond journal idempotency.
 
 ## Files

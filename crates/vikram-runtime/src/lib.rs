@@ -30,6 +30,7 @@ pub(crate) mod config_surface;
 pub mod consolidation;
 pub mod context;
 pub mod context_engine;
+pub mod delegation_graph;
 pub mod dialectic;
 pub mod embed;
 pub mod error;

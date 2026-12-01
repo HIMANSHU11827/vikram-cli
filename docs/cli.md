@@ -35,6 +35,9 @@
 - `vikram usage [--session <id>] [--limit N]` — token totals from the durable ledger:
   grand totals plus a per-session breakdown, or one session's recent rows.
 - `vikram tickets ...` — unified ticket management (Hive, bots, sub-agents).
+- `vikram graph [show]` — the delegation graph as a read-only projection: who delegated to
+  whom, ticket/assignment dependencies, and hive membership, derived from workers, session
+  lineage, tickets, assignments and hive participants.
 - `vikram hive run <id> <message> [--parallel]` — run a Hive conversation.
 - `vikram workers list|show` — delegated workers, including the ones a crash left behind;
   `worker.resume` (tool) continues a partial one.

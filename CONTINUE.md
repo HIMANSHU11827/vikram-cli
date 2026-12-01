@@ -46,12 +46,15 @@ from the source tree, not from a test run, so treat pass/fail as unverified.
    `context_build` hooks/stages inject arbitrary prompt text today, and `transforms` + skills ship
    prompt-like content. A declarative `prompts` component is only justified by a plugin needing
    static prompt fragments *without* an execution permission; no such consumer exists.
-3. **Presence session.** The liveness switch is durable; one designated conversation that every
-   surface resolves to does not exist, so no proactive turn lands in it. See
-   `docs/always-on.md` §4.1.
-4. **Multi-agent orchestration depth.** Hives work; delegation graphs and performance-driven
-   routing of agents are not built (model routing is per task category from recorded experiences,
-   not per agent).
+3. **Presence session.** Built: durable per-identity binding, `presence.enabled` config,
+   routing on interactive chat / gateway DMs / TUI launch / event-driven daemon turns,
+   stale-heartbeat detection. Open: voice transport binding. See `docs/always-on.md` §4.1.
+4. **Multi-agent orchestration depth.** Phase 1 built: `vikram graph` read-only projection
+   (`delegation_graph.rs` — delegates_to/reports_to/depends_on/member_of from workers, session
+   lineage, tickets, assignments, hive participants) + `score_agents`/`best_agent` agent routing
+   consulted by `hive.delegate` on declared `category` (advisory). Design + phases 2–3:
+   `docs/delegation-graphs.md`. Open: graph-aware scheduling, declared depends-on edges,
+   category reaching the child experience record.
 
 ### P1 — coverage
 

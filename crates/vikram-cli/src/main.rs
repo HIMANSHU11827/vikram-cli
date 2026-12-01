@@ -14,6 +14,7 @@ mod doctor;
 mod evolution;
 mod gateway;
 mod gateway_config;
+mod graph;
 mod kanban;
 mod link;
 mod memory_cmd;
@@ -269,6 +270,12 @@ enum Command {
         #[command(subcommand)]
         action: WorkersAction,
     },
+    /// Show the delegation graph: a read-only projection over workers, session
+    /// lineage, tickets, assignments and hive participants.
+    Graph {
+        #[command(subcommand)]
+        action: Option<GraphAction>,
+    },
     /// Manage the durable kanban board sessions and bots claim work from.
     Kanban {
         #[command(subcommand)]
@@ -509,6 +516,12 @@ enum WorkersAction {
         /// Worker id, as `vikram workers list` prints it.
         id: String,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum GraphAction {
+    /// Print every projected edge, grouped by kind.
+    Show,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1243,6 +1256,10 @@ fn main() -> std::process::ExitCode {
         Command::Evolution { action } => exit(evolution::run(action)),
         Command::Memory { action } => exit(memory_cmd::run(action, &database_path())),
         Command::Workers { action } => exit(workers::run(action, &database_path())),
+        Command::Graph { action } => exit(graph::run(
+            action.unwrap_or(GraphAction::Show),
+            &database_path(),
+        )),
         Command::Kanban { action } => exit(kanban::run(action, &database_path())),
         Command::Tickets { action } => tickets(action),
         Command::Daemon { action } => daemon(action.unwrap_or(DaemonAction::Status)),

@@ -163,6 +163,71 @@ impl Tool for HiveShow {
 /// members past the cap are reported as skipped rather than silently dropped.
 const MAX_DELEGATION_TARGETS: usize = 8;
 
+/// Longest declared category kept. Categories are short labels (`fs`, `coding`, a ticket
+/// `kind`); the cap keeps a roster's task record from becoming a paragraph.
+const MAX_CATEGORY_LEN: usize = 64;
+
+/// How far back agent routing scans recorded experiences across *all* agents — wider than the
+/// per-agent model scan (`turn::ROUTED_MODEL_SCAN`) because one call must see every roster
+/// member's record at once.
+const AGENT_ROUTE_SCAN: usize = 200;
+
+/// Recorded experiences a roster member needs in the declared category before routing prefers
+/// it — the same evidence bar `turn::ROUTED_MODEL_MIN_SAMPLES` sets for models. Below it the
+/// fan-out stays as it was: cold-start delegates to everyone, never to a guess.
+const AGENT_ROUTE_MIN_SAMPLES: usize = 5;
+
+/// The declared task category, or `"general"` when the caller did not name one. A non-string
+/// value is a malformed call, not an absent one.
+fn declared_category(args: &Value) -> Result<String, VikramError> {
+    match args.get("category") {
+        None | Some(Value::Null) => Ok("general".to_owned()),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Ok("general".to_owned());
+            }
+            Ok(trimmed.chars().take(MAX_CATEGORY_LEN).collect())
+        }
+        Some(_) => Err(VikramError::ToolInput(
+            "argument `category` must be a string".to_owned(),
+        )),
+    }
+}
+
+/// The best-ranked score whose agent is a roster member with enough samples. Scores arrive
+/// best-first, so the first member match is the top scorer *among members* — a better agent
+/// outside the roster cannot win a delegation it was never eligible for.
+fn pick_routed_member(
+    scores: &[vikram_evolution::routing::AgentScore],
+    members: &[BotId],
+) -> Option<BotId> {
+    scores
+        .iter()
+        .filter(|score| score.samples >= AGENT_ROUTE_MIN_SAMPLES)
+        .find_map(|score| members.iter().find(|m| m.as_str() == score.agent))
+        .cloned()
+}
+
+/// The roster member the recorded outcomes argue for `category`, or `None` when no member has
+/// enough evidence — `None` keeps the all-members fan-out. Advisory only: this picks who runs,
+/// it never refuses a delegation.
+fn routed_member(
+    inner: &crate::runtime::RuntimeInner,
+    members: &[BotId],
+    category: &str,
+) -> Option<BotId> {
+    let experiences = {
+        let engine = inner.learning.evolution.lock().unwrap_or_else(|e| {
+            eprintln!("vikram: runtime evolution lock mutex poisoned; recovering");
+            e.into_inner()
+        });
+        engine.experience.list(None, AGENT_ROUTE_SCAN).ok()?
+    };
+    let scores = vikram_evolution::routing::score_agents(&experiences, category);
+    pick_routed_member(&scores, members)
+}
+
 pub(crate) struct HiveDelegate;
 
 impl Tool for HiveDelegate {
@@ -179,7 +244,8 @@ impl Tool for HiveDelegate {
                 "properties": {
                     "hive": {"type": "string"},
                     "task": {"type": "string"},
-                    "agent": {"type": "string"}
+                    "agent": {"type": "string"},
+                    "category": {"type": "string", "description": "Declared task category. When `agent` is omitted, roster members with enough recorded outcomes in this category are preferred over the all-members fan-out; the declaration is also recorded on the roster's task entry. Defaults to \"general\"."}
                 },
                 "required": ["hive", "task"]
             }),
@@ -201,6 +267,7 @@ impl Tool for HiveDelegate {
         let hive = arg_str(args, "hive")?;
         let task = arg_str(args, "task")?;
         let agent = args.get("agent").and_then(Value::as_str).map(BotId::new);
+        let category = declared_category(args)?;
         let Some(runtime) = ctx.runtime.as_ref() else {
             return Ok(ToolOutput {
                 content: "delegation needs a live runtime".into(),
@@ -210,7 +277,16 @@ impl Tool for HiveDelegate {
         let handle = crate::runtime::RuntimeHandle {
             inner: Arc::clone(runtime),
         };
-        if let Err(e) = handle.hive_roster_delegate(hive.clone(), task.clone(), agent.clone()) {
+        // The roster's task entry is the only durable slot a declared category can occupy
+        // today: experiences are categorized post-turn by first tool used, and the spawn path
+        // carries no category field. The tag keeps the record honest without touching the
+        // brief the members actually run.
+        let recorded_task = if category == "general" {
+            task.clone()
+        } else {
+            format!("{task} [category: {category}]")
+        };
+        if let Err(e) = handle.hive_roster_delegate(hive.clone(), recorded_task, agent.clone()) {
             return Ok(ToolOutput {
                 content: e.to_string(),
                 ok: false,
@@ -218,12 +294,24 @@ impl Tool for HiveDelegate {
         }
         // Recording the task on the roster is only half of delegating: each target member gets a
         // real session through `RuntimeHandle::spawn_agent`, the same path a bot invocation uses.
+        // With `agent` omitted, recorded outcomes in the declared category pick the top member
+        // when one clears the sample bar; otherwise every member still gets the task.
+        let mut routed = None;
         let targets = match agent {
             Some(agent) => vec![agent],
-            None => handle
-                .hive_roster_get(&hive)
-                .map(|roster| roster.members)
-                .unwrap_or_default(),
+            None => {
+                let members = handle
+                    .hive_roster_get(&hive)
+                    .map(|roster| roster.members)
+                    .unwrap_or_default();
+                match routed_member(runtime, &members, &category) {
+                    Some(member) => {
+                        routed = Some(member.clone());
+                        vec![member]
+                    }
+                    None => members,
+                }
+            }
         };
         if targets.is_empty() {
             return Ok(ToolOutput {
@@ -240,6 +328,11 @@ impl Tool for HiveDelegate {
             });
         };
         let mut lines = vec![format!("delegated task to hive `{hive}`")];
+        if let Some(member) = &routed {
+            lines.push(format!(
+                "- routed to {member}: best recorded `{category}` outcomes among members"
+            ));
+        }
         let mut started = 0usize;
         let mut skipped = 0usize;
         for (index, target) in targets.iter().enumerate() {
@@ -560,7 +653,8 @@ impl Tool for BotRun {
                 "type": "object",
                 "properties": {
                     "bot": {"type": "string", "description": "bot id or name from `bot.list`"},
-                    "task": {"type": "string", "description": "the brief the bot session runs"}
+                    "task": {"type": "string", "description": "the brief the bot session runs"},
+                    "category": {"type": "string", "description": "Declared task category (advisory). Recorded experiences still categorize a run by the tools it uses; the declaration rides the call's result only. Defaults to \"general\"."}
                 },
                 "required": ["bot", "task"]
             }),
@@ -581,6 +675,11 @@ impl Tool for BotRun {
     fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         let bot = arg_str(args, "bot")?;
         let task = arg_str(args, "task")?;
+        // Accepted for interface parity with `hive.delegate`, but honestly advisory: no path
+        // carries a declared category into the spawned session's experience record — that is
+        // written post-turn from the tools the run actually used. The declaration is echoed in
+        // the result so the call does not silently drop it.
+        let category = declared_category(args)?;
         let bot_id = match resolve_bot_id(&bot) {
             Ok(id) => id,
             Err(e) => {
@@ -606,10 +705,17 @@ impl Tool for BotRun {
             inner: Arc::clone(runtime),
         };
         match handle.spawn_agent(bot_id.clone(), task, parent) {
-            Ok(()) => Ok(ToolOutput {
-                content: format!("started bot `{bot_id}` on the task"),
-                ok: true,
-            }),
+            Ok(()) => {
+                let declared = if category == "general" {
+                    String::new()
+                } else {
+                    format!(" (declared category: {category})")
+                };
+                Ok(ToolOutput {
+                    content: format!("started bot `{bot_id}` on the task{declared}"),
+                    ok: true,
+                })
+            }
             Err(e) => Ok(ToolOutput {
                 content: e.to_string(),
                 ok: false,
@@ -802,5 +908,76 @@ impl Tool for Diagnostics {
             content: carried(content, ctx),
             ok: output.status.success(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vikram_evolution::routing::AgentScore;
+
+    fn score(agent: &str, samples: usize, successes: usize, rate: f32, last_ms: u64) -> AgentScore {
+        AgentScore {
+            agent: agent.to_owned(),
+            samples,
+            successes,
+            rate,
+            last_ms,
+        }
+    }
+
+    #[test]
+    fn declared_category_defaults_to_general() {
+        assert_eq!(declared_category(&json!({})).unwrap(), "general");
+        assert_eq!(
+            declared_category(&json!({"category": null})).unwrap(),
+            "general"
+        );
+        assert_eq!(
+            declared_category(&json!({"category": "  "})).unwrap(),
+            "general"
+        );
+        assert_eq!(
+            declared_category(&json!({"category": " coding "})).unwrap(),
+            "coding"
+        );
+        assert!(declared_category(&json!({"category": 7})).is_err());
+    }
+
+    #[test]
+    fn declared_category_is_bounded() {
+        let long = "x".repeat(MAX_CATEGORY_LEN + 20);
+        let category = declared_category(&json!({"category": long})).unwrap();
+        assert_eq!(category.chars().count(), MAX_CATEGORY_LEN);
+    }
+
+    #[test]
+    fn routing_picks_the_top_scoring_member_with_enough_samples() {
+        let members = vec![
+            BotId::new("bot-a"),
+            BotId::new("bot-b"),
+            BotId::new("bot-c"),
+        ];
+        // Best overall is not a member; the best member with the sample bar wins.
+        let scores = vec![
+            score("bot-outsider", 9, 9, 1.0, 100),
+            score("bot-b", AGENT_ROUTE_MIN_SAMPLES, 5, 0.9, 90),
+            score("bot-a", 3, 3, 1.0, 80),
+        ];
+        assert_eq!(
+            pick_routed_member(&scores, &members),
+            Some(BotId::new("bot-b"))
+        );
+    }
+
+    #[test]
+    fn routing_falls_back_when_no_member_clears_the_sample_bar() {
+        let members = vec![BotId::new("bot-a"), BotId::new("bot-b")];
+        let scores = vec![
+            score("bot-a", AGENT_ROUTE_MIN_SAMPLES - 1, 4, 1.0, 100),
+            score("bot-b", 2, 2, 1.0, 90),
+        ];
+        assert_eq!(pick_routed_member(&scores, &members), None);
+        assert_eq!(pick_routed_member(&[], &members), None);
     }
 }
