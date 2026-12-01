@@ -42,7 +42,10 @@ from the source tree, not from a test run, so treat pass/fail as unverified.
    reply is not parsed into those expectations; a "tests pass, feature missing" answer still needs
    a human or a stricter caller.
 2. **WASM `prompts` component type.** Not present: plugin manifests declare `stages` and `hooks`
-   only. Needs a real consumer before it is added.
+   only. Deferred — a feasibility pass found the consumer already exists in other forms:
+   `context_build` hooks/stages inject arbitrary prompt text today, and `transforms` + skills ship
+   prompt-like content. A declarative `prompts` component is only justified by a plugin needing
+   static prompt fragments *without* an execution permission; no such consumer exists.
 3. **Presence session.** The liveness switch is durable; one designated conversation that every
    surface resolves to does not exist, so no proactive turn lands in it. See
    `docs/always-on.md` §4.1.
@@ -52,19 +55,33 @@ from the source tree, not from a test run, so treat pass/fail as unverified.
 
 ### P1 — coverage
 
-5. Card/Draft/Reaction per-adapter long tail (verbs refuse honestly today).
-6. `plugins update` for non-registry sources — the source is recorded at install so update can
-   find it, but the edge cases are covered by tests only in part.
-7. TUI: richer rendering beyond the markdown pass (diffs, reasoning collapse states).
-8. `session fork` media/artifact carry-over audit — fork copies the journal, not artifacts.
+5. Card/Draft/Reaction per-adapter long tail — **skip (triaged)**: typed refusals are the designed
+   answer; missing verbs mostly lack platform APIs (coverage table is generated and current).
+6. `plugins update` for non-registry sources — **done (triaged + fixed)**: `--from` now
+   re-records `plugin-sources.json`, and `install_with_sources` tracks dependency installs so
+   bare `plugins update` can find them.
+7. TUI: richer rendering — **mostly shipped (triaged)**: markdown pass, reasoning collapse and
+   fs.edit diffs exist; residual polish = links/images/task-lists only.
+8. `session fork` media/artifact carry-over — **done (triaged + fixed)**: carry-over is correct
+   by design; the leak was deleted sessions orphaning `~/.vikram/sessions/<id>/` dirs. Fixed:
+   `Store::session_workspace_paths` + `WorkspaceManager::remove_session_dir` guard (forks inherit
+   the source's `workspace_path`, so a still-referenced dir is kept), wired into `sessions rm`,
+   `users rm`, `profiles rm` cascades, and `RuntimeHandle::delete_session`.
 
 ### P2 — long tail
 
-9. Journal: compaction-state GC for deleted sessions' artifacts.
-10. Provider-specific features (prompt caching, structured outputs) — neither is sent today.
-11. Relations: temporal decay and inference from conversations (dialectic insights decay; the
-    `relations` table has closeness but no decay).
-12. Distribution: plugin marketplace signing chain beyond the manifest signature.
+9. Journal: compaction-state GC for deleted sessions' artifacts — **done (triaged + fixed)**:
+   `delete_user`/`delete_profile`/`RuntimeHandle::delete_session`/`sessions rm` now reclaim
+   `~/.vikram/sessions/<id>/` via the fork-safe `remove_session_dir` guard.
+10. Provider-specific features — **done (triaged + fixed)**: Anthropic ephemeral prompt caching
+    shipped earlier; OpenAI `prompt_cache_key` now sent per-session (`CompletionRequest.cache_key`,
+    strict endpoints that 400 it self-heal via the optional-field downgrade). Structured outputs
+    remain deferred — no consumer exists.
+11. Relations: temporal decay — **done (triaged + fixed)**: 30-day half-life on read in both the
+    `relation` tool and `Store::relation_context` (confidence discounted, never zeroed).
+12. Distribution: plugin marketplace signing chain — **defer (triaged)**: dist bundles already
+    sign (HMAC+Ed25519); plugin `plugin.sig` is presence-only and no marketplace exists — L,
+    unjustified until one does.
 
 ### Companion-class track (docs/companion-class.md, docs/voice-plan.md, docs/always-on.md)
 - [x] docs/voice-plan.md — phased voice plan, honest limits
@@ -72,9 +89,15 @@ from the source tree, not from a test run, so treat pass/fail as unverified.
 - [x] Event-driven daemon triggers (`on <trigger>` schedules, EventBus, `daemon_events` dedup,
       quiet hours, `daemon_audit` trail)
 - [x] Personality-consistency harness (`vikram bench personality`, deterministic local scoring)
-- [ ] Phase A: durable presence session identity
-- [x] Phase B: liveness states (awake/dozing/asleep) + `/sleep` `/wake` `/doze`
-- [ ] Phase C: proactive turns via triggers into presence session (trigger half built, turn half not)
+- [x] Phase A: durable presence session identity (`presence_sessions` binding +
+      `Store::presence_session` resolver + `vikram daemon presence` shows it)
+- [x] Phase B: liveness states (awake/dozing/asleep) + `/sleep` `/wake` `/doze` + boot-time
+      stale-heartbeat detection (`settle_stale_lock` — dead previous lock owner → `asleep`)
+- [x] Phase C: proactive turns via triggers into presence session — event-driven `agent` jobs
+      (`on <trigger>` schedules) resolve the presence session at dispatch (`AgentRequest::in_session`);
+      interactive `vikram chat`, gateway DMs and TUI launch also resolve to it (`presence.enabled`,
+      default on; explicit `--session`/`--fresh`/session picks always win). Open: voice transport
+      binding (Phase D)
 - [x] Phase D: voice transport — `vikram voice status|listen|say|transcribe|chat`, energy-gate VAD,
       helper discovery, cloud backends
 - [x] Desktop companion — `vikram companion`, cursor/docked modes, click-through layer-shell

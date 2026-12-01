@@ -962,7 +962,7 @@ pub async fn chat(runtime_config: Config, action: VoiceAction) -> Result<(), Str
     println!("you: {heard}");
     save_run_flags(&overrides);
 
-    let reply = chat::run_capture(runtime_config, heard, fresh).await?;
+    let reply = chat::run_capture(runtime_config, heard, fresh, None).await?;
     let spoken = speakable(&reply);
     if spoken.is_empty() {
         return Ok(());

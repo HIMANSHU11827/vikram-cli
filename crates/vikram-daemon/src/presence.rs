@@ -4,6 +4,10 @@
 //! with `vikram daemon sleep`, `doze` or `wake`, and the state lives in `daemon_state`, so a running
 //! daemon changes what it starts and what it says on its next tick without a reload.
 
+use std::path::Path;
+
+use vikram_store::{ActiveIdentity, SessionRow, Store};
+
 use crate::store::{ScheduleStore, StoreError};
 use crate::time::{Millis, Zone, format_ms};
 use crate::triggers::URGENT_PRIORITY;
@@ -57,6 +61,9 @@ const PRESENCE_REASON: &str = "presence.reason";
 
 /// The reason recorded when the maintenance pass dozes the daemon over a full disk.
 pub const DISK_REASON: &str = "disk";
+/// The reason recorded when a restarted daemon finds the previous lock owner dead: process-down
+/// is a state the lock file proves, and asleep is the honest presence for it.
+pub const STALE_REASON: &str = "stale-heartbeat";
 
 impl Presence {
     /// The stored state, or awake when nothing was ever written. A value that does not parse is
@@ -148,6 +155,26 @@ impl Presence {
             )
         }
     }
+}
+
+/// Resolve the presence session for `identity` — the one designated conversation every surface
+/// (TUI, CLI, gateway, voice, and later proactive turns) addresses as "talk to Vikram"
+/// (docs/always-on.md §4.1).
+///
+/// The binding is durable in the store's `presence_sessions` table, keyed by the identity's
+/// user+profile scope, so the first resolution creates the session and every later one — in this
+/// process or after a restart — returns the same `SessionId`. `cwd` and `model` only matter on
+/// the creating call; a recorded session is returned exactly as stored. Phase C's proactive turns
+/// resolve through here too, which is why this lives beside the liveness state rather than in the
+/// postbox: delivery and initiative share one conversation.
+pub fn session(
+    store: &Store,
+    identity: &ActiveIdentity,
+    cwd: &Path,
+    model: Option<&str>,
+    now: Millis,
+) -> Result<SessionRow, vikram_store::StoreError> {
+    store.presence_session(identity, cwd, model, now.max(0) as u64)
 }
 
 #[cfg(test)]

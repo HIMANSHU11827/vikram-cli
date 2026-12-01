@@ -73,7 +73,18 @@ fn fact_args(args: &Value) -> Result<(String, String, String), VikramError> {
     Ok((key, value, source))
 }
 
-fn render_facts(facts: &[vikram_store::RelationFactRow]) -> String {
+/// Facts are written once and nothing ever lowers their stored confidence; on read, age does.
+/// Each 30 days without a rewrite halves the effective confidence — the same staleness idea
+/// `dialectic::effective_confidence` applies to insights, on wall-clock instead of turn count.
+/// The value is never zeroed: `relation` has no delete-fact verb, so a stale fact stays visible
+/// but discounted rather than silently losing its only copy.
+fn effective_fact_confidence(fact: &vikram_store::RelationFactRow, now_ms: u64) -> f64 {
+    const HALF_LIFE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+    let halvings = now_ms.saturating_sub(fact.updated_ms) / HALF_LIFE_MS;
+    fact.confidence * 0.5f64.powi(halvings.min(20) as i32)
+}
+
+fn render_facts(facts: &[vikram_store::RelationFactRow], now_ms: u64) -> String {
     facts
         .iter()
         .map(|fact| {
@@ -82,7 +93,13 @@ fn render_facts(facts: &[vikram_store::RelationFactRow]) -> String {
             } else {
                 ""
             };
-            format!("  - {}: {}{}", fact.key, fact.value, inferred)
+            let effective = effective_fact_confidence(fact, now_ms);
+            let stale = if effective < fact.confidence {
+                format!(" (confidence {effective:.2})")
+            } else {
+                String::new()
+            };
+            format!("  - {}: {}{}{}", fact.key, fact.value, inferred, stale)
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -187,7 +204,7 @@ impl Tool for Relation {
                         );
                         if !facts.is_empty() {
                             content.push_str("\nfacts:\n");
-                            content.push_str(&render_facts(&facts));
+                            content.push_str(&render_facts(&facts, now));
                         }
                         Ok(ToolOutput { content, ok: true })
                     }
@@ -256,7 +273,11 @@ impl Tool for Relation {
                             });
                         }
                         Ok(ToolOutput {
-                            content: format!("{}\nfacts:\n{}", render(&row), render_facts(&facts)),
+                            content: format!(
+                                "{}\nfacts:\n{}",
+                                render(&row),
+                                render_facts(&facts, now)
+                            ),
                             ok: true,
                         })
                     }
@@ -297,5 +318,63 @@ impl Tool for Relation {
                 "unknown relation action `{other}`"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vikram_contracts::RelationId;
+
+    const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+    fn fact(key: &str, updated_ms: u64, confidence: f64) -> vikram_store::RelationFactRow {
+        vikram_store::RelationFactRow {
+            relation: RelationId::new("rel-1"),
+            key: key.into(),
+            value: "started at Acme".into(),
+            confidence,
+            source: "told".into(),
+            created_ms: updated_ms,
+            updated_ms,
+        }
+    }
+
+    #[test]
+    fn a_fresh_fact_keeps_its_confidence() {
+        let now = 1_000_000 * DAY_MS;
+        assert_eq!(effective_fact_confidence(&fact("k", now, 1.0), now), 1.0);
+        // Under one half-life there is no decay at all.
+        assert_eq!(
+            effective_fact_confidence(&fact("k", now - 29 * DAY_MS, 1.0), now),
+            1.0
+        );
+    }
+
+    #[test]
+    fn each_half_life_without_a_rewrite_halves_confidence() {
+        let now = 10 * 365 * DAY_MS;
+        assert_eq!(
+            effective_fact_confidence(&fact("k", now - 30 * DAY_MS, 1.0), now),
+            0.5
+        );
+        assert_eq!(
+            effective_fact_confidence(&fact("k", now - 60 * DAY_MS, 0.8), now),
+            0.2
+        );
+    }
+
+    #[test]
+    fn render_marks_only_the_facts_that_have_decayed() {
+        let now = 10 * 365 * DAY_MS;
+        let fresh = fact("fresh", now, 1.0);
+        let stale = fact("stale", now - 120 * DAY_MS, 1.0);
+        let rendered = render_facts(&[fresh, stale], now);
+        assert!(
+            rendered.contains("  - fresh: started at Acme\n"),
+            "a fact inside its first half-life carries no marker: {rendered}"
+        );
+        // 120 days is four half-lives: 1.0 * 0.5^4 = 0.0625, printed as 0.06.
+        assert!(rendered.contains("(confidence 0.06)"), "{rendered}");
     }
 }

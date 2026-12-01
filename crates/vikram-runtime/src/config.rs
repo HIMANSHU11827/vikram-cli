@@ -132,6 +132,11 @@ pub struct Config {
     /// a sphere is on screen — the interface asks the process, not the file.
     #[serde(default)]
     pub companion: CompanionMode,
+    /// The presence session: the one designated "talk to Vikram" conversation interactive
+    /// surfaces resolve to unless the operator opened another (docs/always-on.md §4.1).
+    /// CLI one-shots are unaffected either way.
+    #[serde(default)]
+    pub presence: PresenceConfig,
 }
 
 /// One entry in [`Config::fallback_endpoints`]: a complete endpoint specification.
@@ -660,6 +665,20 @@ impl Default for EvolutionConfig {
     }
 }
 
+/// Presence-session routing. `enabled` defaults to true: interactive surfaces resolve "talk to
+/// Vikram" to the recorded presence session; `false` restores per-surface sessions everywhere.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PresenceConfig {
+    pub enabled: bool,
+}
+
+impl Default for PresenceConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
 /// The two colours an operator is most likely to have an opinion about. The rest of the palette
 /// either derives from these or stays fixed, so the section stays short enough to edit by hand.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -713,6 +732,7 @@ impl Default for Config {
             skill_proposal_gate: true,
             evolution: EvolutionConfig::default(),
             companion: CompanionMode::Off,
+            presence: PresenceConfig::default(),
         }
     }
 }

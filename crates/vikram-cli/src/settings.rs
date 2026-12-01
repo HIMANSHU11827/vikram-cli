@@ -70,6 +70,7 @@ pub(crate) const SETTING_KEYS: &[&str] = &[
     "search.brave_endpoint",
     "search.bing_endpoint",
     "companion",
+    "presence.enabled",
 ];
 
 /// Whether `value` clears an optional field: an empty value or `null` writes `None`, the same
@@ -322,6 +323,10 @@ pub fn apply_setting(config: &mut Config, key: &str, value: &str) -> Result<(), 
             .parse::<bool>()
             .map(|v| config.security.allow_push = v)
             .map_err(|_| "expected true or false".to_owned()),
+        "presence.enabled" => value
+            .parse::<bool>()
+            .map(|v| config.presence.enabled = v)
+            .map_err(|_| "expected true or false".to_owned()),
         "companion" => match CompanionMode::parse(value) {
             Some(mode) => {
                 config.companion = mode;
@@ -481,6 +486,12 @@ pub fn rows(config: &Config, voice: &VoiceConfig, live: &Live) -> Vec<SettingRow
             id: "memory-retrieval",
         },
         SettingRow {
+            section: Section::Runtime,
+            label: "presence",
+            detail: switch(config.presence.enabled),
+            id: "presence",
+        },
+        SettingRow {
             section: Section::Companion,
             label: "companion",
             // The process, not the file: a saved `docked` with nothing on screen reads `off`,
@@ -585,6 +596,11 @@ pub fn flip(id: &str, config: &Config, voice: &VoiceConfig, live: &Live) -> Resu
             label: "memory retrieval",
             key: "context.memory_retrieval",
             value: (!config.context.memory_retrieval).to_string(),
+        }),
+        "presence" => Ok(Change::Config {
+            label: "presence",
+            key: "presence.enabled",
+            value: (!config.presence.enabled).to_string(),
         }),
         "companion" => Ok(Change::Companion(state().next())),
         other => Err(format!("no setting `{other}`")),
@@ -1064,6 +1080,7 @@ mod tests {
                 Section::Runtime,
                 Section::Runtime,
                 Section::Runtime,
+                Section::Runtime,
                 Section::Companion,
             ],
             "four groups, in the order the note names them: {sections:?}"
@@ -1134,7 +1151,7 @@ mod tests {
     fn every_config_row_the_panel_offers_is_a_key_the_command_accepts() {
         let config = base_config();
         let voice = VoiceConfig::default();
-        for id in ["thinking", "auto-compact", "memory-retrieval"] {
+        for id in ["thinking", "auto-compact", "memory-retrieval", "presence"] {
             let Ok(Change::Config { key, value, .. }) = flip(id, &config, &voice, &live()) else {
                 panic!("`{id}` is a config row");
             };

@@ -1030,6 +1030,14 @@ pub struct App {
     /// The assistant's standing state (`awake`, `dozing`, `asleep`) when the daemon reports one.
     /// The host owns it — the interface never infers it, because only the daemon knows.
     pub presence: Option<String>,
+    /// The presence session this launch resolved to (docs/always-on.md §4.1), when presence
+    /// routing is on and the store resolved one. `None` means "no routing": the launch keeps
+    /// its ordinary sessions. Resolved once in [`App::new`]; see [`crate::presence`].
+    pub presence_session: Option<SessionId>,
+    /// Presence routing fires once, on the first snapshot: the runtime's boot sessions are
+    /// known by then and no operator pick can have happened yet, so anything chosen later —
+    /// `/sessions`, a bot chat, a new tab — is a later command and wins by construction.
+    presence_routed: bool,
     /// Hit regions for session tabs and their close buttons, recomputed each draw.
     pub tab_hits: Vec<TabHit>,
     /// X range (start, end) of the "+ New" control, if rendered.
@@ -1130,6 +1138,8 @@ impl App {
             should_quit: false,
             voice_mode: false,
             presence: None,
+            presence_session: crate::presence::for_launch(),
+            presence_routed: false,
             tab_hits: Vec::new(),
             new_session_x: None,
             suggestions: None,
@@ -1558,6 +1568,36 @@ impl App {
         self.sessions
             .retain(|s| live.contains(&s.id) || s.is_busy());
         self.active = self.active.min(self.sessions.len().saturating_sub(1));
+        self.route_presence();
+    }
+
+    /// Land "talk to Vikram" on the presence session the first time sessions sync after
+    /// launch. A `None` resolution — presence off, no store, any error — leaves this a no-op,
+    /// so a store problem degrades to the ordinary fresh-session behaviour rather than an
+    /// error the operator has to read past.
+    fn route_presence(&mut self) {
+        if self.presence_routed {
+            return;
+        }
+        self.presence_routed = true;
+        let Some(id) = self.presence_session.clone() else {
+            return;
+        };
+        // Already the conversation on screen — nothing to move.
+        if self.display_session().is_some_and(|view| view.id == id) {
+            return;
+        }
+        match self.session_index(&id) {
+            Some(index) => {
+                self.active = index;
+                if let Some(view) = self.sessions.get_mut(index) {
+                    view.unread = 0;
+                }
+            }
+            // Not live yet: the same instruction `/sessions` issues, so the host opens the
+            // recorded row and selects it exactly like an operator pick.
+            None => self.commands.push(UiCommand::SwitchSession { session: id }),
+        }
     }
 
     pub fn upsert_session(&mut self, snapshot: SessionSnapshot) {
@@ -2760,5 +2800,92 @@ mod selection_and_folds {
         assert!(session.turn_times.is_empty());
         assert!(session.follow);
         assert_eq!(session.id, id, "clearing a view is not closing the session");
+    }
+
+    fn state_snapshot(sessions: Vec<SessionSnapshot>) -> StateSnapshot {
+        StateSnapshot {
+            status: RuntimeStatus::Initializing,
+            metrics: Metrics::default(),
+            sessions,
+            bots: Vec::new(),
+            rosters: Vec::new(),
+            tasks: Vec::new(),
+            workers: Vec::new(),
+            approvals: Vec::new(),
+            skills: Vec::new(),
+            workspace_root: PathBuf::from("."),
+            mode: PermissionMode::default(),
+        }
+    }
+
+    #[test]
+    fn the_presence_session_is_the_tab_a_fresh_launch_lands_on() {
+        let mut app = App::new(false);
+        let mut other = snapshot(vec![user("one")]);
+        let mut presence = snapshot(vec![user("two")]);
+        presence.title = "Presence".to_owned();
+        let presence_id = presence.id.clone();
+        other.id = SessionId::generate();
+        app.presence_session = Some(presence_id.clone());
+
+        app.sync_snapshot(state_snapshot(vec![other, presence]));
+
+        assert_eq!(app.active_session().map(|s| &s.id), Some(&presence_id));
+        assert!(
+            app.take_commands().is_empty(),
+            "a live session needs no open"
+        );
+    }
+
+    #[test]
+    fn a_presence_session_that_is_not_live_is_opened_like_a_pick() {
+        let mut app = App::new(false);
+        let presence_id = SessionId::generate();
+        app.presence_session = Some(presence_id.clone());
+        app.sync_snapshot(state_snapshot(vec![snapshot(vec![user("one")])]));
+
+        assert_eq!(
+            app.take_commands(),
+            vec![UiCommand::SwitchSession {
+                session: presence_id.clone()
+            }],
+            "the host loads the recorded row and selects it, same as /sessions"
+        );
+
+        // Routing fired once: a later resync must not re-issue the open.
+        app.sync_snapshot(state_snapshot(Vec::new()));
+        assert!(app.take_commands().is_empty());
+    }
+
+    #[test]
+    fn an_explicit_pick_after_routing_is_never_overridden() {
+        let mut app = App::new(false);
+        let first = snapshot(vec![user("one")]);
+        let mut second = snapshot(vec![user("two")]);
+        let presence_id = first.id.clone();
+        app.presence_session = Some(presence_id.clone());
+        app.sync_snapshot(state_snapshot(vec![first.clone(), second.clone()]));
+        assert_eq!(app.active_session().map(|s| &s.id), Some(&presence_id));
+
+        // What the host's `select` does for /sessions, a bot chat or Ctrl+N.
+        second.id = SessionId::generate();
+        app.active = 1;
+        app.sync_snapshot(state_snapshot(vec![first, second]));
+
+        assert_eq!(
+            app.active, 1,
+            "the operator's pick survives later snapshots"
+        );
+        assert!(app.take_commands().is_empty());
+    }
+
+    #[test]
+    fn no_presence_resolution_leaves_the_launch_alone() {
+        let mut app = App::new(false);
+        app.presence_session = None;
+        app.sync_snapshot(state_snapshot(vec![snapshot(vec![user("one")])]));
+
+        assert_eq!(app.active, 0);
+        assert!(app.take_commands().is_empty());
     }
 }

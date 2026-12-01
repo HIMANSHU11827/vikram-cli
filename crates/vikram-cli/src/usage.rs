@@ -52,7 +52,7 @@ fn overview_lines(store: &Store) -> Result<Vec<String>, String> {
             rows.push((row.title.clone(), totals));
         }
     }
-    rows.sort_by(|a, b| b.1.total_tokens.cmp(&a.1.total_tokens));
+    rows.sort_by_key(|a| std::cmp::Reverse(a.1.total_tokens));
     let shown = rows.len().min(SESSION_ROWS);
     rows.truncate(SESSION_ROWS);
     if shown == 0 {

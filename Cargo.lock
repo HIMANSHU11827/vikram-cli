@@ -4792,6 +4792,7 @@ dependencies = [
  "unicode-width",
  "vikram-contracts",
  "vikram-runtime",
+ "vikram-store",
 ]
 
 [[package]]

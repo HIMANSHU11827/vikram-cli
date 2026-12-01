@@ -694,9 +694,7 @@ impl Tool for TicketAssign {
         match mgr.create_assignment(
             &id,
             &assignee,
-            args.get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("agent"),
+            args.get("kind").and_then(Value::as_str).unwrap_or("agent"),
             None,
             &title,
             args.get("description")

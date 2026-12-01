@@ -331,7 +331,10 @@ const REFINEMENTS: &[Refinement] = &[
                 "kind",
                 "participant kind: agent (default), bot, user, hive_member",
             ),
-            ("role", "label for the role, e.g. member or reviewer; `member` when omitted"),
+            (
+                "role",
+                "label for the role, e.g. member or reviewer; `member` when omitted",
+            ),
             ("can_read", "may read the journal (default true)"),
             (
                 "can_write",

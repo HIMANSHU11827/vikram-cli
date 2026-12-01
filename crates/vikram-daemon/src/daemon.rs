@@ -35,7 +35,7 @@ use crate::heartbeat::{Beat, BeatKind, Heartbeat, Policy};
 use crate::jobs::{Claimed, JobManager};
 use crate::notify::{self, Destination, Notice};
 use crate::postbox::Postbox;
-use crate::presence::Presence;
+use crate::presence::{Liveness, Presence, STALE_REASON};
 use crate::runner::{self, AgentRequest, RunOutcome};
 use crate::store::{Delivery, Job, JobMode, RunStatus, ScheduleStore, StoreError};
 use crate::time::{self, Millis};
@@ -941,6 +941,22 @@ impl Daemon {
         Ok(true)
     }
 
+    /// The presence session an event-driven agent job's turn runs in (Phase C, docs/always-on.md
+    /// §4.3): a trigger reaching out is Vikram acting on its own initiative, so its turn belongs
+    /// in the one conversation the operator reads. Clock-scheduled jobs keep their own named
+    /// sessions — a "nightly report" is a report, not a presence utterance. `None` on any
+    /// resolution failure simply leaves the job on its own session rather than failing it.
+    fn presence_session_for(&self, job: &Job) -> Option<SessionId> {
+        if job.mode != JobMode::Agent || !self.jobs.event_driven(job) {
+            return None;
+        }
+        let store = vikram_store::Store::open(&self.home.join("vikram.db")).ok()?;
+        let identity = store.get_active_identity().unwrap_or_default();
+        crate::presence::session(&store, &identity, &self.home, None, time::now_ms())
+            .ok()
+            .map(|row| row.id)
+    }
+
     fn dispatch(
         &mut self,
         claimed: Claimed,
@@ -950,7 +966,8 @@ impl Daemon {
         let Claimed { job, run, slot } = claimed;
         let timeout = job.timeout_ms.unwrap_or(DEFAULT_JOB_TIMEOUT_MS).max(1_000);
         let stop = Some(member_probe(self.store.clone(), &run.id));
-        let work = work_for(&job, timeout, stop);
+        let presence = self.presence_session_for(&job);
+        let work = work_for(&job, timeout, stop, presence);
         let id = run.id.clone();
         match self.pool.dispatch(id, class_of(job.mode), work) {
             Ok(()) => {
@@ -1185,6 +1202,34 @@ impl Daemon {
         Ok(())
     }
 
+    /// The stale-heartbeat check (docs/always-on.md §4.2). Process-down used to be undetectable:
+    /// nothing wrote a state on the next boot, so a crashed daemon left its presence claiming
+    /// awake or dozing. The lock file is the heartbeat — `previous` is the owner observed *before*
+    /// this process took the lock, because `Lock::acquire` overwrites it. Only a lock that names a
+    /// dead process proves staleness: a live pid, no lock, or an unreadable file is a no-op, and a
+    /// presence already asleep needs no second transition.
+    pub fn settle_stale_lock(
+        &self,
+        previous: Option<Owner>,
+        now: Millis,
+    ) -> Result<bool, StoreError> {
+        let Some(owner) = previous else {
+            return Ok(false);
+        };
+        if owner.alive {
+            return Ok(false);
+        }
+        let presence = Presence::load(&self.store)?;
+        if presence.state == Liveness::Asleep {
+            return Ok(false);
+        }
+        presence
+            .moved(Liveness::Asleep, now)
+            .apply(&self.store, now)?;
+        Presence::record_reason(&self.store, STALE_REASON)?;
+        Ok(true)
+    }
+
     /// Run until `stop` is notified. Each pass is bounded, because a tick that hangs looks exactly
     /// like a daemon that is dead, which is the failure the heartbeat exists to notice.
     pub async fn run(mut self, stop: Arc<Notify>) -> Result<(), StoreError> {
@@ -1221,7 +1266,12 @@ fn member_probe(store: ScheduleStore, run: &str) -> runner::StopProbe {
     })
 }
 
-fn work_for(job: &Job, timeout: Millis, stop: Option<runner::StopProbe>) -> Work {
+fn work_for(
+    job: &Job,
+    timeout: Millis,
+    stop: Option<runner::StopProbe>,
+    presence: Option<SessionId>,
+) -> Work {
     let job = job.clone();
     Box::pin(async move {
         let limit = Duration::from_millis(timeout as u64);
@@ -1242,6 +1292,10 @@ fn work_for(job: &Job, timeout: Millis, stop: Option<runner::StopProbe>) -> Work
                     AgentRequest::new(job.payload.clone()).title(runner::title_from(&job.payload));
                 let request = match job.target.strip_prefix("model:") {
                     Some(model) => request.model(model.to_string()),
+                    None => request,
+                };
+                let request = match presence {
+                    Some(session) => request.in_session(session),
                     None => request,
                 };
                 runner::run_agent(config, request, limit).await
@@ -1407,6 +1461,93 @@ mod tests {
             Lock::acquire(dir.path()).is_ok(),
             "a crashed daemon must not need a manual file delete before the next start"
         );
+    }
+
+    #[tokio::test]
+    async fn a_dead_previous_owner_sleeps_an_awake_presence() {
+        let store = store();
+        let dir = home();
+        let now = time::now_ms();
+        let daemon = Daemon::new(store.clone(), dir.path());
+        let dead = Owner {
+            pid: 4_294_967,
+            started_ms: 1,
+            alive: false,
+        };
+        assert!(daemon.settle_stale_lock(Some(dead), now).unwrap());
+        let presence = Presence::load(&store).unwrap();
+        assert_eq!(presence.state, Liveness::Asleep);
+        assert_eq!(presence.since, now);
+        assert_eq!(
+            Presence::reason(&store).unwrap().as_deref(),
+            Some(STALE_REASON)
+        );
+        let trail = store.audit_trail(10).unwrap();
+        assert!(
+            trail.iter().any(|row| row.kind == "presence.set"),
+            "{trail:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lock_file_naming_a_dead_pid_is_the_stale_heartbeat() {
+        let dir = home();
+        std::fs::create_dir_all(dir.path().join("daemon")).unwrap();
+        std::fs::write(
+            dir.path().join("daemon").join("daemon.lock"),
+            r#"{"pid":4294967,"started_ms":1,"host":""}"#,
+        )
+        .unwrap();
+        let store = store();
+        let at = time::now_ms();
+        Presence::default()
+            .moved(Liveness::Dozing, at)
+            .apply(&store, at)
+            .unwrap();
+        let daemon = Daemon::new(store.clone(), dir.path());
+        let previous = owner(dir.path()).unwrap();
+        assert_eq!(previous.as_ref().map(|owner| owner.alive), Some(false));
+        assert!(daemon.settle_stale_lock(previous, at + 1).unwrap());
+        assert_eq!(Presence::load(&store).unwrap().state, Liveness::Asleep);
+    }
+
+    #[tokio::test]
+    async fn a_live_previous_owner_or_no_lock_changes_nothing() {
+        let store = store();
+        let dir = home();
+        let daemon = Daemon::new(store.clone(), dir.path());
+        assert!(
+            !daemon.settle_stale_lock(None, time::now_ms()).unwrap(),
+            "no lock file is not proof of anything"
+        );
+        // A lock this very process holds reads back alive, so the check must refuse it.
+        let lock = Lock::acquire(dir.path()).unwrap();
+        let previous = owner(dir.path()).unwrap();
+        assert!(previous.as_ref().unwrap().alive);
+        assert!(!daemon.settle_stale_lock(previous, time::now_ms()).unwrap());
+        assert_eq!(Presence::load(&store).unwrap().state, Liveness::Awake);
+        drop(lock);
+    }
+
+    #[tokio::test]
+    async fn an_asleep_presence_is_not_rewritten_by_the_stale_check() {
+        let store = store();
+        let dir = home();
+        let now = time::now_ms();
+        Presence::default()
+            .moved(Liveness::Asleep, now - 1_000)
+            .apply(&store, now - 1_000)
+            .unwrap();
+        let audits = store.audit_trail(50).unwrap().len();
+        let daemon = Daemon::new(store.clone(), dir.path());
+        let dead = Owner {
+            pid: 1,
+            started_ms: 0,
+            alive: false,
+        };
+        assert!(!daemon.settle_stale_lock(Some(dead), now).unwrap());
+        assert_eq!(store.audit_trail(50).unwrap().len(), audits);
+        assert_eq!(Presence::load(&store).unwrap().since, now - 1_000);
     }
 
     #[tokio::test]
@@ -1642,7 +1783,7 @@ mod tests {
                 time::now_ms(),
             )
             .unwrap();
-        let outcome = work_for(&job, 1_000, None).await;
+        let outcome = work_for(&job, 1_000, None, None).await;
         assert!(!outcome.ok);
         assert!(
             outcome.error.unwrap_or_default().contains("--bot"),
@@ -1662,7 +1803,7 @@ mod tests {
                 time::now_ms(),
             )
             .unwrap();
-        let outcome = work_for(&job, 1_000, None).await;
+        let outcome = work_for(&job, 1_000, None, None).await;
         assert!(!outcome.ok);
         assert!(outcome.error.unwrap_or_default().contains("--agent"));
     }
@@ -2573,5 +2714,49 @@ mod tests {
             bot_card.status, KANBAN_READY,
             "a bot's card waits for the bot"
         );
+    }
+
+    #[tokio::test]
+    async fn an_event_driven_agent_job_runs_in_the_presence_session() {
+        let store = store();
+        let manager = JobManager::new(store.clone());
+        let now = time::now_ms();
+        let cron = manager
+            .create(
+                NewJob::new("report", "every 1h")
+                    .mode(JobMode::Agent)
+                    .payload("summarize the day"),
+                now,
+            )
+            .unwrap();
+        let triggered = manager
+            .create(
+                NewJob::new("on mail", "on postbox")
+                    .mode(JobMode::Agent)
+                    .payload("answer the post"),
+                now,
+            )
+            .unwrap();
+        let dir = home();
+        let daemon = Daemon::new(store.clone(), dir.path());
+        // A clock-scheduled agent job is a report: it keeps its own named session.
+        assert!(daemon.presence_session_for(&cron).is_none());
+        // A trigger-fired agent job is Vikram reaching out: its turn lands in the presence
+        // session, resolved lazily and stable across calls.
+        let first = daemon
+            .presence_session_for(&triggered)
+            .expect("an event-driven agent job resolves the presence session");
+        assert_eq!(daemon.presence_session_for(&triggered), Some(first));
+        // Delegates and workflows are somebody else's work, not presence utterances.
+        let delegate = manager
+            .create(
+                NewJob::new("on mail bot", "on postbox")
+                    .mode(JobMode::Delegate)
+                    .bot("bot-a")
+                    .payload("answer the post"),
+                now,
+            )
+            .unwrap();
+        assert!(daemon.presence_session_for(&delegate).is_none());
     }
 }

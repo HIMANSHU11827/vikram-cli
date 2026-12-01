@@ -59,6 +59,18 @@ impl AttemptId {
     }
 }
 
+/// What a `verify` run declared it would prove and how that declaration came out, persisted
+/// with the claim so a later reader can tell "passed against held expectations" from "green
+/// build, nothing declared" — the exit code alone cannot make that distinction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ExpectationSummary {
+    /// Declarations verify evaluated: the `expected_changes` paths it compared against git
+    /// status plus the bounded `expect` patterns it checked in the changed files.
+    pub declared: u64,
+    /// Declarations that did not hold or could not be checked (`ChangeReport::unmet`).
+    pub unmet: u64,
+}
+
 /// One recorded proof: what ran, what it exited with, and the tail of what it printed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Claim {
@@ -70,6 +82,10 @@ pub(crate) struct Claim {
     pub stdout_tail: String,
     /// FNV-1a over `(command, exit_code, stdout_tail)` in that order.
     pub evidence_hash: String,
+    /// The declared-vs-unmet tally the `verify` run reported, when the attempt was one. `None`
+    /// for checks that declare no expectations and for records journaled before summaries
+    /// existed — replay treats both as "the evidence does not say", never as "held".
+    pub expectations: Option<ExpectationSummary>,
 }
 
 impl Claim {
@@ -89,6 +105,7 @@ impl Claim {
             exit_code,
             stdout_tail,
             evidence_hash,
+            expectations: None,
         }
     }
 
@@ -104,14 +121,19 @@ impl Claim {
     }
 
     pub(crate) fn to_journal(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut payload = serde_json::json!({
             "artifact_id": self.artifact_id.as_str(),
             "attempt_seq": self.attempt_id.seq(),
             "command": self.command.as_str(),
             "exit_code": self.exit_code,
             "stdout_tail": self.stdout_tail.as_str(),
             "evidence_hash": self.evidence_hash.as_str(),
-        })
+        });
+        if let Some(summary) = self.expectations {
+            payload["expectations"] =
+                serde_json::json!({"declared": summary.declared, "unmet": summary.unmet});
+        }
+        payload
     }
 
     pub(crate) fn from_journal(payload: &serde_json::Value) -> Option<Self> {
@@ -122,19 +144,30 @@ impl Claim {
             exit_code: i32::try_from(payload.get("exit_code")?.as_i64()?).ok()?,
             stdout_tail: payload.get("stdout_tail")?.as_str()?.to_owned(),
             evidence_hash: payload.get("evidence_hash")?.as_str()?.to_owned(),
+            expectations: payload.get("expectations").and_then(|raw| {
+                Some(ExpectationSummary {
+                    declared: raw.get("declared")?.as_u64()?,
+                    unmet: raw.get("unmet")?.as_u64()?,
+                })
+            }),
         })
     }
 }
 
-/// The two facts a turn reports about verification, kept separate on purpose: a passing run and a
-/// claim that a recorded run supports are different questions, and collapsing them is how a claim
-/// starts standing on evidence that does not describe it.
+/// The facts a turn reports about verification, kept separate on purpose: a passing run, a claim
+/// that a recorded run supports, and how strongly that run was declared are different questions,
+/// and collapsing them is how a claim starts standing on evidence that does not describe it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct VerificationReport {
     /// Did the last recorded verification attempt succeed?
     pub tests_pass: bool,
     /// Does the model's claim match a recorded attempt that supports the current artefact?
     pub claim_matches_evidence: bool,
+    /// The expectation tally the matching claim's `verify` run carried: `declared`/`unmet`
+    /// say whether the pass was proven against held expectations or was a green build that
+    /// declared nothing (`declared: 0`). `None` when no claim matched, or when the supporting
+    /// check never reported a tally.
+    pub expectations: Option<ExpectationSummary>,
 }
 
 /// FNV-1a plus the input length, matching `spill::content_id`'s approach: the length is in the id,
@@ -254,16 +287,43 @@ mod tests {
         assert!(Claim::from_journal(&serde_json::json!({"attempt": 4})).is_none());
     }
 
+    /// The expectation tally is part of the evidence: it round-trips the journal, and a payload
+    /// written before summaries existed reads back as "the evidence does not say" rather than as
+    /// a held declaration.
+    #[test]
+    fn an_expectation_summary_round_trips_and_defaults_to_unreported() {
+        let mut held = claim(4, 0);
+        held.expectations = Some(ExpectationSummary {
+            declared: 3,
+            unmet: 1,
+        });
+        let payload = held.to_journal();
+        assert_eq!(
+            payload["expectations"],
+            serde_json::json!({"declared": 3, "unmet": 1})
+        );
+        assert_eq!(Claim::from_journal(&payload), Some(held));
+
+        let mut silent = claim(4, 0);
+        silent.expectations = None;
+        let payload = silent.to_journal();
+        assert!(payload.get("expectations").is_none());
+        assert_eq!(silent.expectations, None);
+        assert_eq!(Claim::from_journal(&payload), Some(silent));
+    }
+
     /// The two report columns are independent: either can be true without the other.
     #[test]
     fn the_report_columns_are_separate_values() {
         let passing_but_unbound = VerificationReport {
             tests_pass: true,
             claim_matches_evidence: false,
+            expectations: None,
         };
         let failing_but_reported = VerificationReport {
             tests_pass: false,
             claim_matches_evidence: true,
+            expectations: None,
         };
         assert_ne!(passing_but_unbound, failing_but_reported);
         assert!(passing_but_unbound.tests_pass);

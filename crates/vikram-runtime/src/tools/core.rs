@@ -1071,13 +1071,13 @@ mod gate_tests {
         assert_eq!(
             counts,
             vec![
-                ("ask", 150),
-                ("accept edit", 150),
-                ("allow list", 150),
-                ("auto", 150),
-                ("unattended", 139),
-                ("bypass", 150),
-                ("plan", 66),
+                ("ask", 154),
+                ("accept edit", 154),
+                ("allow list", 154),
+                ("auto", 154),
+                ("unattended", 143),
+                ("bypass", 154),
+                ("plan", 67),
             ]
         );
     }
@@ -1092,7 +1092,7 @@ mod gate_tests {
         assert!(unknown.is_empty(), "unclassified tools: {unknown:?}");
         assert_eq!(
             names.len(),
-            150,
+            154,
             "the builtin tool surface changed; classify the new tool in `gate_for` and update this \
              number only when the change is deliberate"
         );

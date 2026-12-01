@@ -187,6 +187,15 @@ pub struct PresetSecurity {
     pub allow_push: Option<bool>,
 }
 
+/// The `presence.*` block of a preset.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PresetPresence {
+    /// Route interactive surfaces to the presence session. On by default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
 /// The `search.*` block of a preset.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -263,6 +272,8 @@ pub struct PresetConfig {
     pub context: Option<PresetContext>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search: Option<PresetSearch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presence: Option<PresetPresence>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -426,6 +437,9 @@ fn capture(config: &Config) -> PresetConfig {
             brave_endpoint: Some(config.search.brave_endpoint.clone()),
             bing_endpoint: Some(config.search.bing_endpoint.clone()),
         }),
+        presence: Some(PresetPresence {
+            enabled: Some(config.presence.enabled),
+        }),
     }
 }
 
@@ -563,6 +577,11 @@ fn apply_to(config: &mut Config, preset: &PresetConfig) {
             s.bing_endpoint = v.clone();
         }
     }
+    if let Some(presence) = &preset.presence
+        && let Some(v) = presence.enabled
+    {
+        config.presence.enabled = v;
+    }
 }
 
 /// Dotted-key -> JSON-value view of the fields a preset manages. `Some(None)`
@@ -667,6 +686,10 @@ fn search_of(pc: &mut PresetConfig) -> &mut PresetSearch {
     pc.search.get_or_insert_with(PresetSearch::default)
 }
 
+fn presence_of(pc: &mut PresetConfig) -> &mut PresetPresence {
+    pc.presence.get_or_insert_with(PresetPresence::default)
+}
+
 /// Set one `key=value` pair on a preset under construction. Only allowlisted
 /// keys are accepted; `api_key` is not a key anywhere in this file.
 fn set_field(pc: &mut PresetConfig, key: &str, raw: &str) -> Result<(), String> {
@@ -722,6 +745,7 @@ fn set_field(pc: &mut PresetConfig, key: &str, raw: &str) -> Result<(), String> 
                 )
             })?);
         }
+        "presence.enabled" => presence_of(pc).enabled = Some(parse_bool(raw)?),
         "security.ask_for_every_command" => {
             security_of(pc).ask_for_every_command = Some(parse_bool(raw)?);
         }

@@ -195,6 +195,15 @@ fn platform_gate(
 }
 
 pub async fn run(config: Config) -> Result<(), String> {
+    // Captured before the config moves into the runtime: inbound DMs resolve "talk to Vikram"
+    // to the presence session while `presence.enabled` holds (docs/always-on.md §4.1). `cwd` and
+    // `model` only matter on the creating call.
+    let presence = if config.presence.enabled {
+        let model = (!config.model.trim().is_empty()).then(|| config.model.clone());
+        crate::presence::Presence::open(config.workspace_root(), model)
+    } else {
+        None
+    };
     let runtime = Runtime::start(config)
         .await
         .map_err(|err| format!("could not start runtime: {err}"))?;
@@ -313,11 +322,9 @@ pub async fn run(config: Config) -> Result<(), String> {
                                 }
                                 let socket = WsSocket::connect(&gateway_url)
                                     .map_err(|err| err.to_string())?;
-                                let gateway = DiscordGateway::new(
-                                    socket.into_shared(),
-                                    token.clone(),
-                                )
-                                .with_allowed_roles(discord_allowed_roles());
+                                let gateway =
+                                    DiscordGateway::new(socket.into_shared(), token.clone())
+                                        .with_allowed_roles(discord_allowed_roles());
                                 gateway
                                     .identify()
                                     .await
@@ -1843,8 +1850,10 @@ pub async fn run(config: Config) -> Result<(), String> {
     // and — for group chats under the default per-user isolation — the sender, so authorized
     // members of one group no longer share a transcript. Two platforms can still hand out the
     // same chat id, and the platform segment keeps their keys distinct.
-    let sessions: Arc<Mutex<HashMap<String, vikram_contracts::SessionId>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let routes = SessionRoutes {
+        sessions: Arc::new(Mutex::new(HashMap::new())),
+        presence: presence.map(Arc::new),
+    };
 
     // Inbound authorization (access::authorize_source) runs on every event before a turn exists.
     // The pairing store holds the operator-approved senders; if it cannot be opened the gateway
@@ -1896,7 +1905,7 @@ pub async fn run(config: Config) -> Result<(), String> {
     };
     for platform in platforms {
         let handle = handle.clone();
-        let sessions = Arc::clone(&sessions);
+        let routes = routes.clone();
         let media = Arc::clone(&media_transport);
         let auth = Arc::clone(&auth);
         let ledger = ledger.clone();
@@ -1908,7 +1917,7 @@ pub async fn run(config: Config) -> Result<(), String> {
         let handler: vikram_gateway::host::ReplyHandler = Arc::new(move |event| {
             turn(
                 handle.clone(),
-                Arc::clone(&sessions),
+                routes.clone(),
                 media.clone(),
                 Arc::clone(&auth),
                 spec.clone(),
@@ -2553,6 +2562,14 @@ fn discord_allowed_roles() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// What every inbound event shares: the per-key session map plus the optional presence
+/// resolver DMs route "talk to Vikram" through (docs/always-on.md §4.1).
+#[derive(Clone)]
+struct SessionRoutes {
+    sessions: Arc<Mutex<HashMap<String, vikram_contracts::SessionId>>>,
+    presence: Option<Arc<crate::presence::Presence>>,
+}
+
 /// One inbound event → one runtime turn → the turn's text.
 ///
 /// Authorization runs first: `access::authorize_source` decides whether this sender may talk to
@@ -2561,7 +2578,7 @@ fn discord_allowed_roles() -> Vec<String> {
 /// produced inside this process, not by a chat peer.
 fn turn(
     handle: RuntimeHandle,
-    sessions: Arc<Mutex<HashMap<String, vikram_contracts::SessionId>>>,
+    routes: SessionRoutes,
     media_transport: SharedTransport,
     auth: Arc<IngressAuth>,
     spec: PlatformAuthSpec,
@@ -2595,16 +2612,42 @@ fn turn(
             &SessionKeyOptions::default(),
             event.source.profile.as_deref(),
         );
-        let existing = sessions
+        let existing = routes
+            .sessions
             .lock()
             .ok()
             .and_then(|map| map.get(&session_key).cloned());
         let session = match existing {
             Some(session) => session,
             None => {
-                let title = format!("{} · {}", event.source.platform, chat);
-                let session = handle.create_session(Some(title)).ok()?;
-                if let Ok(mut map) = sessions.lock() {
+                // A DM is the one shape where a single person addresses Vikram directly — "talk
+                // to Vikram" — so it resolves to the presence session when `presence.enabled`
+                // (docs/always-on.md §4.1), unless the source carries a detached route naming a
+                // conversation its chat moved to. Groups, channels and threads keep their
+                // per-key sessions: the presence transcript is one shared conversation, and
+                // merging a multi-party chat into it would collapse the per-participant
+                // isolation `build_session_key` exists for. Several people DMing the same bot
+                // therefore do share the presence conversation — that is what one presence
+                // means; `presence.enabled: false` restores per-chat sessions. A resolution or
+                // open failure degrades to the per-key session rather than dropping the message.
+                let presence_session =
+                    if event.source.chat_type == "dm" && event.source.detached_route.is_none() {
+                        routes
+                            .presence
+                            .as_deref()
+                            .and_then(|presence| presence.session())
+                            .and_then(|id| handle.open_session(&id).ok())
+                    } else {
+                        None
+                    };
+                let session = match presence_session {
+                    Some(session) => session,
+                    None => {
+                        let title = format!("{} · {}", event.source.platform, chat);
+                        handle.create_session(Some(title)).ok()?
+                    }
+                };
+                if let Ok(mut map) = routes.sessions.lock() {
                     map.insert(session_key, session.clone());
                 }
                 session

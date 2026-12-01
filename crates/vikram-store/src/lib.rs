@@ -112,6 +112,15 @@ impl ExportFormat {
     }
 }
 
+/// One `presence_sessions` row: which identity scope a presence session belongs to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceBinding {
+    pub user: Option<UserId>,
+    pub profile: Option<ProfileId>,
+    pub session: SessionId,
+    pub created_ms: u64,
+}
+
 /// What a crash left behind: a session whose journal ends in the middle of something.
 /// `pending_calls` are tool calls the journal recorded but never answered — the call was
 /// issued and its result never arrived, which is exactly what a crash between the two
@@ -1606,11 +1615,12 @@ impl Store {
             "SELECT user_id, profile_id, session_id, created_ms FROM presence_sessions \
              ORDER BY created_ms ASC",
         )?;
+        let opt = |value: String| (!value.is_empty()).then_some(value);
         let rows = stmt
             .query_map([], |row| {
                 Ok(PresenceBinding {
-                    user: non_empty(row.get::<_, String>(0)?).map(UserId::new),
-                    profile: non_empty(row.get::<_, String>(1)?).map(ProfileId::new),
+                    user: opt(row.get::<_, String>(0)?).map(UserId::new),
+                    profile: opt(row.get::<_, String>(1)?).map(ProfileId::new),
                     session: SessionId::new(row.get::<_, String>(2)?),
                     created_ms: row.get::<_, i64>(3)?.max(0) as u64,
                 })
@@ -1720,6 +1730,12 @@ impl Store {
         )?;
         tx.execute(
             "DELETE FROM session_workspaces WHERE session = ?1",
+            params![id.as_str()],
+        )?;
+        // A deleted presence session leaves its scope unbound; the next resolution creates a
+        // fresh one rather than reviving a pointer to a row that is gone.
+        tx.execute(
+            "DELETE FROM presence_sessions WHERE session_id = ?1",
             params![id.as_str()],
         )?;
         tx.execute(
@@ -2138,7 +2154,20 @@ impl Store {
                 } else {
                     ""
                 };
-                out.push_str(&format!("\n  - {}: {}{}", fact.key, fact.value, inferred));
+                // Same 30-day half-life the `relation` tool applies on read: stored confidence
+                // is never rewritten, so age discounts it here rather than losing the fact.
+                const HALF_LIFE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+                let halvings = now_ms.saturating_sub(fact.updated_ms) / HALF_LIFE_MS;
+                let effective = fact.confidence * 0.5f64.powi(halvings.min(20) as i32);
+                let stale = if effective < fact.confidence {
+                    format!(" (confidence {effective:.2})")
+                } else {
+                    String::new()
+                };
+                out.push_str(&format!(
+                    "\n  - {}: {}{}{}",
+                    fact.key, fact.value, inferred, stale
+                ));
             }
         }
         if out.is_empty() {
@@ -2203,6 +2232,25 @@ impl Store {
         )
         .optional()
         .map_err(Into::into)
+    }
+
+    /// Every live session→workspace binding as `(session, path)`. A fork inherits the source's
+    /// `workspace_path` verbatim, so deleting a session's managed directory is only safe once no
+    /// surviving binding still resolves inside it — this is how callers ask that question.
+    pub fn session_workspace_paths(&self) -> Result<Vec<(SessionId, PathBuf)>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT session, workspace_path FROM session_workspaces WHERE workspace_path IS NOT NULL",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    SessionId::new(r.get::<_, String>(0)?),
+                    PathBuf::from(r.get::<_, String>(1)?),
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     // ---- artifacts ------------------------------------------------------
@@ -2781,6 +2829,12 @@ impl Store {
             "UPDATE active_identity SET user_id = NULL, profile_id = NULL, main_agent = NULL WHERE user_id = ?1",
             params![id.as_str()],
         )?;
+        // A presence binding follows its session: drop any left pointing at a row this cascade
+        // removed, so the scope's next resolution creates a fresh conversation.
+        tx.execute(
+            "DELETE FROM presence_sessions WHERE session_id NOT IN (SELECT id FROM sessions)",
+            [],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -2944,6 +2998,12 @@ impl Store {
         if deleted == 0 {
             return Err(StoreError::NotFound(format!("profile {}", id.as_str())));
         }
+        // Same dangling-binding sweep as `delete_user`: a presence session whose row is gone
+        // must not keep its scope bound to a dead id.
+        tx.execute(
+            "DELETE FROM presence_sessions WHERE session_id NOT IN (SELECT id FROM sessions)",
+            [],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -7978,5 +8038,146 @@ mod tests {
         let promoted = store.promote_ready_kanban_cards(20).unwrap();
         assert_eq!(promoted.len(), 1);
         assert_eq!(promoted[0].id.as_str(), "kanban-new");
+    }
+
+    // ---- presence session -------------------------------------------------
+
+    fn presence_identity(user: &str, profile: &str) -> ActiveIdentity {
+        ActiveIdentity {
+            user: Some(UserId::new(user)),
+            profile: Some(ProfileId::new(profile)),
+            main_agent: None,
+        }
+    }
+
+    #[test]
+    fn the_presence_session_is_created_once_and_resolves_to_the_same_id() {
+        let store = Store::open_in_memory().unwrap();
+        let identity = presence_identity("user-a", "prof-1");
+        let cwd = Path::new("/work");
+
+        // Lookup alone never creates: the binding is lazy.
+        assert_eq!(store.presence_session_id(&identity).unwrap(), None);
+
+        let first = store.presence_session(&identity, cwd, None, 1_000).unwrap();
+        assert_eq!(first.title, PRESENCE_SESSION_TITLE);
+        assert_eq!(first.title_source, TITLE_MANUAL);
+        assert_eq!(first.title_status, TITLE_READY);
+        assert_eq!(first.cwd, cwd);
+
+        let second = store
+            .presence_session(&identity, cwd, Some("model-x"), 2_000)
+            .unwrap();
+        assert_eq!(
+            second.id, first.id,
+            "resolution returns the recorded session"
+        );
+        assert_eq!(
+            store.presence_session_id(&identity).unwrap(),
+            Some(first.id.clone())
+        );
+        assert!(store.is_presence_session(&first.id).unwrap());
+        assert!(!store.is_presence_session(&SessionId::generate()).unwrap());
+    }
+
+    #[test]
+    fn the_presence_session_is_stamped_with_its_identity_scope() {
+        let store = Store::open_in_memory().unwrap();
+        let identity = presence_identity("user-a", "prof-1");
+        let row = store
+            .presence_session(&identity, Path::new("/work"), None, 1_000)
+            .unwrap();
+        let (user, profile) = store.session_ownership(&row.id).unwrap();
+        assert_eq!(user, Some(UserId::new("user-a")));
+        assert_eq!(profile, Some(ProfileId::new("prof-1")));
+
+        let bindings = store.presence_bindings().unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].session, row.id);
+        assert_eq!(bindings[0].user, Some(UserId::new("user-a")));
+        assert_eq!(bindings[0].profile, Some(ProfileId::new("prof-1")));
+    }
+
+    #[test]
+    fn each_identity_scope_gets_its_own_presence_session() {
+        let store = Store::open_in_memory().unwrap();
+        let cwd = Path::new("/work");
+        let a = store
+            .presence_session(&presence_identity("user-a", "prof-1"), cwd, None, 1_000)
+            .unwrap();
+        let b = store
+            .presence_session(&presence_identity("user-a", "prof-2"), cwd, None, 1_000)
+            .unwrap();
+        let c = store
+            .presence_session(&presence_identity("user-b", "prof-1"), cwd, None, 1_000)
+            .unwrap();
+        let unscoped = store
+            .presence_session(&ActiveIdentity::default(), cwd, None, 1_000)
+            .unwrap();
+        let ids = [a.id, b.id, c.id, unscoped.id];
+        for (i, id) in ids.iter().enumerate() {
+            assert!(!ids[..i].contains(id), "scope {i} must not share a session");
+        }
+        assert_eq!(store.presence_bindings().unwrap().len(), 4);
+        // A profile-only scope is distinct from the same profile under another user.
+        let profile_only = store
+            .presence_session(
+                &ActiveIdentity {
+                    user: None,
+                    profile: Some(ProfileId::new("prof-1")),
+                    main_agent: None,
+                },
+                cwd,
+                None,
+                1_000,
+            )
+            .unwrap();
+        assert!(!ids.contains(&profile_only.id));
+    }
+
+    #[test]
+    fn the_presence_session_survives_reopening_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vikram.db");
+        let identity = presence_identity("user-a", "prof-1");
+        let id = {
+            let store = Store::open(&path).unwrap();
+            store
+                .presence_session(&identity, Path::new("/work"), None, 1_000)
+                .unwrap()
+                .id
+        };
+        // A fresh Store on the same file — the restart path — resolves the same session.
+        let store = Store::open(&path).unwrap();
+        let again = store
+            .presence_session(&identity, Path::new("/elsewhere"), None, 9_999)
+            .unwrap();
+        assert_eq!(again.id, id);
+        assert_eq!(
+            again.cwd,
+            Path::new("/work"),
+            "the recorded row is returned as-is"
+        );
+        assert_eq!(store.presence_bindings().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_deleted_presence_session_is_rebound_on_the_next_resolution() {
+        let store = Store::open_in_memory().unwrap();
+        let identity = presence_identity("user-a", "prof-1");
+        let first = store
+            .presence_session(&identity, Path::new("/work"), None, 1_000)
+            .unwrap();
+        store.delete_session(&first.id).unwrap();
+        assert_eq!(store.presence_session_id(&identity).unwrap(), None);
+        let second = store
+            .presence_session(&identity, Path::new("/work"), None, 2_000)
+            .unwrap();
+        assert_ne!(second.id, first.id);
+        assert_eq!(
+            store.presence_session_id(&identity).unwrap(),
+            Some(second.id)
+        );
+        assert_eq!(store.presence_bindings().unwrap().len(), 1);
     }
 }

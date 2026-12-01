@@ -641,6 +641,11 @@ pub fn family_of(name: &str) -> Option<ToolFamily> {
         name if name.starts_with("lsp.") => ToolFamily::CodeIntelligence,
         name if name.starts_with("memory.") => ToolFamily::Memory,
         name if name.starts_with("worker.") => ToolFamily::Agents,
+        // `agent.` is a reserved prefix with no builtin tools: `bot.*`, `worker.*` and `hive.*`
+        // are the shipped surface, and `agent.list`/`agent.show` were removed as exact
+        // duplicates of `bot.list`/`bot.show` (see `tools::tests`). The prefix stays so a
+        // plugin callable or extension that claims it still classifies into Agents instead of
+        // falling through unclassified.
         name if name.starts_with("hive.")
             || name.starts_with("bot.")
             || name.starts_with("agent.")

@@ -2257,6 +2257,7 @@ impl RuntimeInner {
                         max_output_tokens: Some(
                             u32::try_from(request.max_tokens).unwrap_or(u32::MAX),
                         ),
+                        cache_key: None,
                     };
                     collect_completion(&provider, completion, SUMMARY_TIMEOUT).await
                 }
@@ -2391,6 +2392,7 @@ impl RuntimeInner {
                             max_output_tokens: Some(
                                 u32::try_from(request.max_tokens).unwrap_or(u32::MAX),
                             ),
+                            cache_key: None,
                         };
                         collect_completion(&provider, completion, SUMMARY_TIMEOUT).await
                     }
@@ -3387,6 +3389,7 @@ impl RuntimeInner {
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
                     .max_output_tokens,
+                cache_key: None,
             };
             use futures_util::StreamExt;
             let mut stream = provider.stream(request);
@@ -3529,6 +3532,7 @@ impl RuntimeInner {
                         tools: Vec::new(),
                         // A title is a few words. The cap is what keeps this a cheap call.
                         max_output_tokens: Some(24),
+                        cache_key: None,
                     };
                     let raw = inner.collect_title(&provider, request).await;
                     // Whatever the model said is checked, and if it was unusable the session is
@@ -5334,6 +5338,9 @@ impl RuntimeHandle {
             .store
             .delete_session(session)
             .map_err(|e| RuntimeError::Store(e.to_string()))?;
+        // The row is gone; reclaim the managed directory unless a surviving session (a fork
+        // inherits the source's workspace_path) still resolves inside it.
+        self.inner.workspace.remove_session_dir(session);
         self.inner
             .sessions
             .lock()
@@ -6640,6 +6647,7 @@ impl RuntimeHandle {
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
                     .max_output_tokens,
+                cache_key: None,
             };
             let mut stream = provider.stream(request);
             let mut collected = String::new();

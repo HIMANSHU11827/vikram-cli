@@ -183,6 +183,10 @@ pub struct CompletionRequest {
     /// too, but it sits after per-turn content, so letting it move the breakpoint would pull the
     /// volatile blocks into the cached prefix and lose the cache every step.
     pub prefix_len: usize,
+    /// A stable per-conversation routing hint for prompt caching. The OpenAI-compatible
+    /// provider sends it as `prompt_cache_key`; providers without an equivalent ignore it.
+    /// `None` for one-shot calls (compaction, titling) that share no prefix worth routing.
+    pub cache_key: Option<String>,
 }
 
 impl CompletionRequest {
@@ -193,6 +197,7 @@ impl CompletionRequest {
             messages,
             tools,
             max_output_tokens: None,
+            cache_key: None,
         }
     }
 }

@@ -105,12 +105,15 @@ pub enum EvolutionAction {
         #[arg(long)]
         yes: bool,
     },
-    /// Record a source-restore request against a snapshot.
+    /// Restore source to a snapshot's recorded commit — non-destructively.
     ///
-    /// Snapshots capture the git HEAD of the workspace they ran in, but this
-    /// engine is not permitted to check out or revert the user's repository —
-    /// so this records the request with the recorded SHA and the precise
-    /// reason it cannot run. It is an audit entry, not a restore.
+    /// Snapshots capture the git HEAD (and repository root) of the workspace
+    /// they ran in. This runs `git worktree add --detach` at that commit into
+    /// a fresh temp directory: the live working tree, index, and branch are
+    /// never touched. The operation's reason names the worktree path — inspect,
+    /// merge, or cherry-pick from it yourself, then remove it with
+    /// `git worktree remove`. Snapshots with no recorded commit record
+    /// `Pending`; a repo that can no longer be found records `Failed`.
     RestoreSource {
         /// Snapshot id (see `vikram evolution snapshots`).
         id: String,
@@ -1378,7 +1381,11 @@ fn restore_source_lines(
 ) -> Result<Vec<String>, String> {
     confirm_or_abort(
         yes,
-        &format!("record a source-restore request against snapshot {id}?"),
+        &format!(
+            "restore source from snapshot {id}? This creates a detached git \
+             worktree at the snapshot's recorded commit under the temp dir; \
+             the live working tree is not touched"
+        ),
     )?;
     let op = engine
         .self_recovery

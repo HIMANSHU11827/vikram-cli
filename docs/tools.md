@@ -71,9 +71,9 @@ bounded read-only set.
   `memory.note`, `memory.consolidate`, `relation`
 - Sessions: `session.search`, `session.read`
 - Work board: `kanban.create`, `kanban.list`, `kanban.claim`, `kanban.update`, `kanban.show`
-- Tickets: `ticket.create`, `ticket.list`, `ticket.show`, `ticket.message` — the shared
-  multi-agent work record; staffing participants and assignments stays on the `vikram tickets`
-  CLI
+- Tickets: `ticket.create`, `ticket.list`, `ticket.show`, `ticket.message`,
+  `ticket.add_participant`, `ticket.remove_participant`, `ticket.assign`, `ticket.assignments` —
+  the shared multi-agent work record; staffing verbs are admin-gated
 - Interactivity: `ask_user`, `permission.check`, `update_plan`,
   `message.poll`, `message.card`, `message.draft`, `message.react`
 - Delegation and Hive: `spawn_worker`, `worker.collect`, `worker.note`, `worker.notes`,

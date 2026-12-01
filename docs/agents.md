@@ -77,8 +77,9 @@ types through one engine.
   `agent` is a reserved prefix, not a surface.
 - Worker bookkeeping tools (`worker.note`, `worker.notes`, `worker.resume`) exist for spawned
   workers; `worker.resume` refuses a finished worker and lists the ones that can be resumed.
-- `ticket.create`/`ticket.list`/`ticket.show`/`ticket.message` give the model the ticket surface;
-  staffing participants and assignments remains CLI-side (`vikram tickets`).
+- `ticket.create`/`ticket.list`/`ticket.show`/`ticket.message` plus admin-gated staffing
+  (`ticket.add_participant`, `ticket.remove_participant`, `ticket.assign`, `ticket.assignments`)
+  give the model the ticket surface.
 
 ## What is partial
 

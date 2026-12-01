@@ -342,6 +342,24 @@ impl WorkspaceManager {
         fs::create_dir_all(&dir)?;
         Ok(dir)
     }
+
+    /// Remove a deleted session's managed directory — call after the store row is gone. A fork
+    /// inherits the source's `workspace_path` verbatim, so the directory can still be a live
+    /// session's workspace; it is only removed once no surviving binding resolves inside it.
+    pub fn remove_session_dir(&self, session: &SessionId) {
+        let dir = self.session_root(session);
+        if !dir.is_dir() {
+            return;
+        }
+        let referenced = self
+            .store
+            .session_workspace_paths()
+            .map(|rows| rows.iter().any(|(_, path)| path.starts_with(&dir)))
+            .unwrap_or(false);
+        if !referenced {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
 }
 
 fn canonicalize_or_parent(path: &Path) -> PathBuf {
@@ -562,6 +580,56 @@ mod tests {
         assert!(
             mgr.restore_file(&session.id, Path::new("nope.txt"))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn remove_session_dir_reclaims_an_unreferenced_workspace() {
+        let tmp = tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let mgr = WorkspaceManager::new(store.clone(), tmp.path().to_path_buf());
+        let now = now_ms();
+        let session = store.create_session("s", tmp.path(), None, now).unwrap();
+        let ws = mgr.ensure_session_workspace(&session.id).unwrap();
+        assert!(ws.is_dir());
+        store.delete_session(&session.id).unwrap();
+        mgr.remove_session_dir(&session.id);
+        assert!(
+            !tmp.path()
+                .join("sessions")
+                .join(session.id.as_str())
+                .exists()
+        );
+    }
+
+    #[test]
+    fn remove_session_dir_keeps_a_forks_shared_workspace() {
+        let tmp = tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let mgr = WorkspaceManager::new(store.clone(), tmp.path().to_path_buf());
+        let now = now_ms();
+        let source = store.create_session("s", tmp.path(), None, now).unwrap();
+        mgr.ensure_session_workspace(&source.id).unwrap();
+        // A fork copies the session_workspaces row verbatim, so its binding still resolves
+        // inside the source's directory after the source row is deleted.
+        let fork = store.fork_session(&source.id, now).unwrap().expect("fork");
+        store.delete_session(&source.id).unwrap();
+        mgr.remove_session_dir(&source.id);
+        assert!(
+            tmp.path()
+                .join("sessions")
+                .join(source.id.as_str())
+                .is_dir(),
+            "the fork's workspace must survive its source's deletion"
+        );
+        // Once the fork is gone too, nothing references the directory and it is reclaimable.
+        store.delete_session(&fork.id).unwrap();
+        mgr.remove_session_dir(&source.id);
+        assert!(
+            !tmp.path()
+                .join("sessions")
+                .join(source.id.as_str())
+                .exists()
         );
     }
 }

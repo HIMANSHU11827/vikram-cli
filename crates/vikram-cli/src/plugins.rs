@@ -334,8 +334,22 @@ fn install_dir(
             shown.display()
         ))?;
     }
-    let installed = registry.install(path)?;
-    record_source(id, shown)?;
+    // `install_with_sources` reports the directory every installed plugin was copied from,
+    // so dependencies pulled in along the way get a recorded source too — otherwise a later
+    // bare `plugins update` cannot find them. The plugin itself records `shown` (the path
+    // the user typed, which may be the `.tar.gz` rather than the extracted directory).
+    let records = registry.install_with_sources(path)?;
+    let installed = records
+        .last()
+        .map(|(id, _)| id.clone())
+        .unwrap_or_else(|| id.to_owned());
+    for (recorded_id, source) in &records {
+        if recorded_id == &installed {
+            record_source(recorded_id, shown)?;
+        } else {
+            record_source(recorded_id, source)?;
+        }
+    }
     println!("installed {installed}");
     Ok(())
 }
@@ -343,7 +357,8 @@ fn install_dir(
 /// Reinstall plugins from a local source. `plugins install` records where each plugin came
 /// from in `plugin-sources.json`, so without `--from` the recorded source is tried first and
 /// the local registry at `~/.vikram/plugin-registry/<id>` second; a plugin with neither is
-/// reported and skipped rather than silently treated as up to date.
+/// reported and skipped rather than silently treated as up to date. A successful `--from`
+/// update re-records that source, so it becomes the new baseline for later bare updates.
 fn update(
     registry: &PluginRegistry,
     id: Option<&str>,
@@ -449,6 +464,12 @@ fn update(
         let before = registry.installed_version(id).unwrap_or_default();
         match registry.update(source, id) {
             Ok(updated) => {
+                // An explicit `--from` becomes the plugin's recorded source, so the next
+                // bare `plugins update` keeps reinstalling from it instead of the stale
+                // entry `plugins install` left behind.
+                if from.is_some() {
+                    record_source(id, source)?;
+                }
                 let after = PluginManifest::from_dir(source)
                     .map(|manifest| manifest.version)
                     .unwrap_or_default();

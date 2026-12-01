@@ -5,10 +5,17 @@ use std::rc::Rc;
 use serde_json::{Value, json};
 use vikram_contracts::{ActionKind, PermissionRequest, SideEffect, Trust, VikramError};
 
+use crate::claims::ExpectationSummary;
 use crate::tools::*;
 use crate::verification::{FailureKind, VerificationPlan};
 
 mod stack;
+
+/// The trailer line `verify` ends its result with, carrying the declared-vs-unmet expectation
+/// tally as JSON. It is the last line so the head/tail elision every oversized tool result goes
+/// through always keeps it, and it is how the turn loop learns what the run proved without
+/// re-reading the report's prose.
+pub(crate) const EXPECTATIONS_LINE_PREFIX: &str = "verify.expectations ";
 
 pub(crate) struct VerifyRun;
 
@@ -55,19 +62,29 @@ impl Tool for VerifyRun {
         let stack = detected.stack.label();
         let plan = detected.plan;
         let repairs = Rc::new(RefCell::new(Vec::new()));
+        let expectations = parsed.expectations();
         let outcome = crate::verification::verify(
             &ctx.workspace_root,
             &plan,
             &parsed.budget(),
             &ctx.sandbox,
-            &parsed.expectations(),
+            &expectations,
             repair_hook(&plan, Rc::clone(&repairs)),
         )?;
+        // What the run declared versus what held: the tally the claim ledger journals, so a
+        // later "tests pass" can be read as proven-against-expectations or as a green build
+        // that declared nothing.
+        let summary = ExpectationSummary {
+            declared: (expectations.expected_changes.len() + outcome.changes.expectations.len())
+                as u64,
+            unmet: outcome.changes.unmet.len() as u64,
+        };
         Ok(render_outcome(
             &outcome,
             parsed.strict,
             &repairs.borrow(),
             stack,
+            summary,
             ctx,
         ))
     }
@@ -143,7 +160,7 @@ impl Tool for VerifyStatus {
                 ok: false,
             });
         };
-        let attempts = crate::turn::verify_attempts(session);
+        let attempts = crate::turn::verify_attempt_summaries(session);
         let unverified = crate::turn::session_tree_unverified(session);
         let payload = json!({
             "unverified": unverified,
@@ -152,7 +169,7 @@ impl Tool for VerifyStatus {
             "persisted": true,
             "attempts": attempts
                 .iter()
-                .map(|attempt| {
+                .map(|(attempt, expectations)| {
                     json!({
                         "turn": attempt.turn.as_str(),
                         "tool": attempt.tool,
@@ -160,6 +177,9 @@ impl Tool for VerifyStatus {
                         "ok": attempt.ok,
                         "ts_ms": attempt.ts_ms,
                         "when": ago(attempt.ts_ms),
+                        // The declared-vs-unmet tally the run reported, when it was a `verify`
+                        // call that evaluated expectations; null for checks that declare none.
+                        "expectations": expectations,
                     })
                 })
                 .collect::<Vec<_>>(),
@@ -410,6 +430,7 @@ fn render_outcome(
     strict: bool,
     repairs: &[RepairInstruction],
     stack: &str,
+    expectations: ExpectationSummary,
     ctx: &ToolContext,
 ) -> ToolOutput {
     let steps = outcome
@@ -462,6 +483,9 @@ fn render_outcome(
             "files": outcome.changes.files,
             "note": outcome.changes.note,
             "warnings": outcome.changes.warnings,
+            // Bounded like the expectations they accompany: the exact count is in the
+            // `expectations` tally on the trailer line, which the turn loop journals.
+            "unmet": outcome.changes.unmet.iter().take(MAX_UNMET_LINES).cloned().collect::<Vec<_>>(),
             "expectations": outcome
                 .changes
                 .expectations
@@ -489,8 +513,14 @@ fn render_outcome(
         Some(reason) => format!("{verdict} — {reason}"),
         None => verdict,
     };
+    // The tally line the turn loop reads back: declared versus unmet, as the run itself
+    // reported them. Last, so elision keeps it; one line, so it cannot sprawl.
+    let tally = format!(
+        "{EXPECTATIONS_LINE_PREFIX}{}",
+        serde_json::json!({"declared": expectations.declared, "unmet": expectations.unmet})
+    );
     ToolOutput {
-        content: carried(format!("{verdict}\n{payload}"), ctx),
+        content: carried(format!("{verdict}\n{payload}\n{tally}"), ctx),
         ok: outcome.ok,
     }
 }
@@ -500,6 +530,10 @@ use std::time::Duration;
 /// How much of a failing step's output the JSON report keeps per step. The tail carries the
 /// error; `failure_output` already holds the fuller (head-truncated) capture.
 const MAX_STEP_DETAIL: usize = 500;
+
+/// How many unmet declarations the JSON report lists. The tally on the trailer line carries the
+/// exact count; the list is for the model to read, not for the ledger to count.
+const MAX_UNMET_LINES: usize = 32;
 
 /// The last `max` chars of `text`, trimmed.
 fn output_tail(text: &str, max: usize) -> String {
@@ -763,7 +797,14 @@ mod cmd_check_tests {
                 "strict verification requires an expectation and none was declared".to_owned(),
             ),
         };
-        let out = render_outcome(&outcome, true, &[], "cargo", &ToolContext::default());
+        let out = render_outcome(
+            &outcome,
+            true,
+            &[],
+            "cargo",
+            ExpectationSummary::default(),
+            &ToolContext::default(),
+        );
         assert!(!out.ok);
         assert!(
             out.content
@@ -789,7 +830,14 @@ mod cmd_check_tests {
             changes: crate::verification::ChangeReport::default(),
             expectation_failure: None,
         };
-        let out = render_outcome(&outcome, true, &[], "cargo", &ToolContext::default());
+        let out = render_outcome(
+            &outcome,
+            true,
+            &[],
+            "cargo",
+            ExpectationSummary::default(),
+            &ToolContext::default(),
+        );
         assert!(out.ok);
         assert!(out.content.starts_with("verify: PASS"), "{}", out.content);
         assert!(!out.content.contains("expectation_missing"));
@@ -847,7 +895,14 @@ mod cmd_check_tests {
         assert_eq!(repairs.len(), 1, "the failed attempt is reported once");
         assert_eq!(repairs[0].files, vec![PathBuf::from("src/main.rs")]);
         assert_eq!(repairs[0].kind, FailureKind::CompileError);
-        let out = render_outcome(&outcome, false, &repairs, "cargo", &ToolContext::default());
+        let out = render_outcome(
+            &outcome,
+            false,
+            &repairs,
+            "cargo",
+            ExpectationSummary::default(),
+            &ToolContext::default(),
+        );
         assert!(out.ok, "{}", out.content);
         assert!(out.content.contains("\"repairs\""), "{}", out.content);
         assert!(out.content.contains("src/main.rs"), "{}", out.content);
@@ -972,7 +1027,14 @@ mod cmd_check_tests {
         )
         .unwrap();
         assert!(!outcome.ok, "{outcome:?}");
-        let out = render_outcome(&outcome, false, &[], "make", &ToolContext::default());
+        let out = render_outcome(
+            &outcome,
+            false,
+            &[],
+            "make",
+            ExpectationSummary::default(),
+            &ToolContext::default(),
+        );
         assert!(
             out.content.contains("\"command\":\"exit 3\""),
             "{}",

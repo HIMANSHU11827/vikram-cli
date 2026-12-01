@@ -10,6 +10,7 @@ pub mod commands;
 pub mod editor;
 pub mod input;
 pub mod layout;
+pub mod presence;
 pub mod theme;
 pub mod ui;
 pub mod widgets;

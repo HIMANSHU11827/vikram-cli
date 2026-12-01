@@ -3,6 +3,7 @@
 //! Deliberately the same runtime and the same turn loop as the terminal interface, so the headless
 //! path cannot silently diverge from the interactive one.
 
+use crate::presence::{self, Presence, SessionChoice};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -43,8 +44,13 @@ impl Outcome {
     }
 }
 
-pub async fn run(config: Config, message: String, fresh: bool) -> Result<Outcome, String> {
-    run_with_images(config, message, fresh, Vec::new()).await
+pub async fn run(
+    config: Config,
+    message: String,
+    fresh: bool,
+    session: Option<SessionId>,
+) -> Result<Outcome, String> {
+    run_with_images(config, message, fresh, Vec::new(), session).await
 }
 
 /// The same headless turn, with images read from the local filesystem and attached to it.
@@ -53,6 +59,7 @@ pub async fn run_with_images(
     message: String,
     fresh: bool,
     images: Vec<PathBuf>,
+    session: Option<SessionId>,
 ) -> Result<Outcome, String> {
     // Read the attachments before the runtime is built: a path that cannot be read is the
     // operator's mistake, and it should cost no session and no turn.
@@ -64,6 +71,7 @@ pub async fn run_with_images(
         config,
         message,
         fresh,
+        session,
         sources,
         Sink::Plain,
         &mut String::new(),
@@ -73,9 +81,23 @@ pub async fn run_with_images(
 
 /// One headless turn whose visible reply is returned instead of only printed. Voice needs the
 /// text to speak it; a caller with no voice behaves exactly like [`run`].
-pub async fn run_capture(config: Config, message: String, fresh: bool) -> Result<String, String> {
+pub async fn run_capture(
+    config: Config,
+    message: String,
+    fresh: bool,
+    session: Option<SessionId>,
+) -> Result<String, String> {
     let mut reply = String::new();
-    let outcome = run_prepared(config, message, fresh, Vec::new(), Sink::Plain, &mut reply).await?;
+    let outcome = run_prepared(
+        config,
+        message,
+        fresh,
+        session,
+        Vec::new(),
+        Sink::Plain,
+        &mut reply,
+    )
+    .await?;
     if outcome.exit_code() == 1 {
         Err("turn did not complete".into())
     } else {
@@ -93,6 +115,7 @@ pub async fn run_json(
     message: String,
     fresh: bool,
     images: Vec<PathBuf>,
+    session: Option<SessionId>,
 ) -> Outcome {
     let sources = match images
         .iter()
@@ -109,6 +132,7 @@ pub async fn run_json(
         config,
         message,
         fresh,
+        session,
         sources,
         Sink::Json,
         &mut String::new(),
@@ -136,6 +160,7 @@ async fn run_prepared(
     config: Config,
     message: String,
     fresh: bool,
+    session: Option<SessionId>,
     sources: Vec<ImageSource>,
     sink: Sink,
     capture: &mut String,
@@ -145,7 +170,9 @@ async fn run_prepared(
         .await
         .map_err(|err| format!("could not start runtime: {err}"))?;
     let handle = runtime.handle();
-    let session = open_session(&handle, &message, fresh)?;
+    // One-shots never resolve presence: `presence` stays `None` here on purpose, so a headless
+    // turn lands in the most-recent-or-fresh session exactly as before (docs/always-on.md §4.1).
+    let session = open_session(&handle, &message, fresh, session, None)?;
     let mut events = handle.events();
     // Read once, before the turn, and only when a surface needs it: the model does not change
     // inside one turn, and a snapshot clones the transcript.
@@ -257,15 +284,25 @@ pub async fn run_interactive(
     config: Config,
     first: Option<String>,
     fresh: bool,
+    session: Option<SessionId>,
 ) -> Result<(), String> {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
+    // Resolved before the config moves into the runtime: presence routing is an interactive
+    // surface behaviour, so `--fresh` and an explicit `--session` never consult it
+    // (docs/always-on.md §4.1 — one-shots stay one-shots either way).
+    let presence = if config.presence.enabled && !fresh && session.is_none() {
+        let model = (!config.model.trim().is_empty()).then(|| config.model.clone());
+        Presence::open(config.workspace_root(), model)
+    } else {
+        None
+    };
     let runtime = Runtime::start(config)
         .await
         .map_err(|err| format!("could not start runtime: {err}"))?;
     let handle = runtime.handle();
     let title = first.as_deref().unwrap_or("Interactive");
-    let mut session = open_session(&handle, title, fresh)?;
+    let mut session = open_session(&handle, title, fresh, session, presence.as_ref())?;
     let mut events = handle.events();
     let mut surface = PlainSurface::stdio();
 
@@ -360,24 +397,49 @@ pub async fn run_interactive(
 }
 
 /// The one place the headless paths choose a session, so `--fresh` means the same thing in both.
-fn open_session(handle: &RuntimeHandle, message: &str, fresh: bool) -> Result<SessionId, String> {
+/// `presence` is the resolver an interactive surface built — `None` for one-shots and whenever
+/// `presence.enabled` is false, which is what keeps one-shots one-shots (docs/always-on.md §4.1).
+fn open_session(
+    handle: &RuntimeHandle,
+    message: &str,
+    fresh: bool,
+    explicit: Option<SessionId>,
+    presence: Option<&Presence>,
+) -> Result<SessionId, String> {
     let snapshot = handle.snapshot();
     if let vikram_runtime::types::RuntimeStatus::Error(reason) = &snapshot.status {
         return Err(format!(
             "{reason}; run `vikram config set model <id>` and export the key"
         ));
     }
-    if fresh {
-        handle
-            .create_session(Some(session_title(message)))
-            .map_err(|err| err.to_string())
-    } else {
-        snapshot
-            .sessions
-            .iter()
-            .max_by_key(|s| s.updated_ms)
-            .map(|s| s.id.clone())
-            .ok_or_else(|| "no session available; pass --fresh to start one".to_owned())
+    // Resolved after the status check: a runtime that cannot start should not leave a freshly
+    // created presence row behind as the only trace of the attempt.
+    let resolved = presence.and_then(|presence| presence.session());
+    let usual = || {
+        if fresh {
+            handle
+                .create_session(Some(session_title(message)))
+                .map_err(|err| err.to_string())
+        } else {
+            snapshot
+                .sessions
+                .iter()
+                .max_by_key(|s| s.updated_ms)
+                .map(|s| s.id.clone())
+                .ok_or_else(|| "no session available; pass --fresh to start one".to_owned())
+        }
+    };
+    match presence::choose(explicit, resolved) {
+        // An operator-named session is the choice itself: a missing one is an error, not a
+        // silent step into some other conversation.
+        SessionChoice::Explicit(id) => handle.open_session(&id).map_err(|err| err.to_string()),
+        // The presence binding can outlive its runtime entry (or fail to open): either way the
+        // prompt falls back to the usual rule rather than refusing to start.
+        SessionChoice::Presence(id) => match handle.open_session(&id) {
+            Ok(id) => Ok(id),
+            Err(_) => usual(),
+        },
+        SessionChoice::Usual => usual(),
     }
 }
 

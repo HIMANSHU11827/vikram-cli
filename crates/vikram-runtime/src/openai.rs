@@ -301,21 +301,31 @@ fn quota_window_exhausted(body: &str) -> bool {
         || (body.contains("x-ratelimit-remaining") && body.contains("\"0\""))
 }
 
-/// Whether a 400 is the endpoint refusing `stream_options`/`include_usage` specifically. Strict
-/// proxies and newer models reject the field by name; usage reporting is a nicety, so one resend
-/// without it fixes the request where a resend of the same body would fail identically.
-fn rejects_stream_options(status: reqwest::StatusCode, body: &str) -> bool {
+/// Whether a 400 is the endpoint refusing one of the optional fields we send —
+/// `stream_options`/`include_usage` or `prompt_cache_key`. Strict proxies and newer models reject
+/// an unknown field by name; usage reporting and cache routing are niceties, so one resend
+/// without the named field fixes the request where a resend of the same body would fail
+/// identically. Returns the body key to strip.
+fn rejected_optional_field(status: reqwest::StatusCode, body: &str) -> Option<&'static str> {
     if status != reqwest::StatusCode::BAD_REQUEST {
-        return false;
+        return None;
     }
     let body = body.to_lowercase();
-    let names_option = body.contains("stream_options") || body.contains("include_usage");
     let refuses = body.contains("unrecognized")
         || body.contains("unsupported")
         || body.contains("unknown")
         || body.contains("not supported")
         || body.contains("invalid");
-    names_option && refuses
+    if !refuses {
+        return None;
+    }
+    if body.contains("stream_options") || body.contains("include_usage") {
+        return Some("stream_options");
+    }
+    if body.contains("prompt_cache_key") || body.contains("cache_key") {
+        return Some("prompt_cache_key");
+    }
+    None
 }
 
 /// What a refusal deserves: another attempt after a wait, or an answer.
@@ -562,7 +572,8 @@ impl Provider for OpenAiProvider {
         let endpoint = self.endpoint();
         let api_key = self.api_key.clone();
         let mut body = build_request_body(&request, self.thinking);
-        let mut stream_options_stripped = false;
+        let mut stripped_fields: std::collections::BTreeSet<&'static str> =
+            std::collections::BTreeSet::new();
         let usage = std::sync::Arc::clone(&self.usage);
 
         tokio::spawn(async move {
@@ -591,11 +602,11 @@ impl Provider for OpenAiProvider {
                         );
                         let reply = response.text().await.unwrap_or_default();
                         let reset = reset.or_else(|| rate_limit_reset(None, &reply));
-                        if !stream_options_stripped && rejects_stream_options(status, &reply) {
-                            stream_options_stripped = true;
-                            if let Some(object) = body.as_object_mut() {
-                                object.remove("stream_options");
-                            }
+                        if let Some(field) = rejected_optional_field(status, &reply)
+                            && stripped_fields.insert(field)
+                            && let Some(object) = body.as_object_mut()
+                        {
+                            object.remove(field);
                             continue;
                         }
                         let billing = status.as_u16() == 402 || credit_exhausted(&reply);
@@ -894,6 +905,9 @@ fn build_request_body(request: &CompletionRequest, thinking: ThinkingConfig) -> 
     }
     if let Some(effort) = reasoning_effort(thinking, &request.model) {
         body["reasoning_effort"] = json!(effort);
+    }
+    if let Some(key) = &request.cache_key {
+        body["prompt_cache_key"] = json!(key);
     }
     if !request.tools.is_empty() {
         let tools: Vec<Value> = request
@@ -2106,26 +2120,51 @@ mod tests {
     }
 
     #[test]
-    fn a_400_naming_stream_options_is_the_only_shape_the_downgrade_applies_to() {
+    fn a_400_naming_an_optional_field_is_the_only_shape_the_downgrade_applies_to() {
         let strict =
             r#"{"error":{"message":"Unrecognized request argument supplied: stream_options"}}"#;
-        assert!(rejects_stream_options(
-            reqwest::StatusCode::BAD_REQUEST,
-            strict
-        ));
-        assert!(rejects_stream_options(
-            reqwest::StatusCode::BAD_REQUEST,
-            r#"{"error":{"message":"unsupported parameter: include_usage"}}"#
-        ));
+        assert_eq!(
+            rejected_optional_field(reqwest::StatusCode::BAD_REQUEST, strict),
+            Some("stream_options")
+        );
+        assert_eq!(
+            rejected_optional_field(
+                reqwest::StatusCode::BAD_REQUEST,
+                r#"{"error":{"message":"unsupported parameter: include_usage"}}"#
+            ),
+            Some("stream_options")
+        );
+        assert_eq!(
+            rejected_optional_field(
+                reqwest::StatusCode::BAD_REQUEST,
+                r#"{"error":{"message":"Unrecognized request argument supplied: prompt_cache_key"}}"#
+            ),
+            Some("prompt_cache_key")
+        );
         // A 400 about anything else, or the same words on another status, is not this retry.
-        assert!(!rejects_stream_options(
-            reqwest::StatusCode::BAD_REQUEST,
-            r#"{"error":{"message":"messages is required"}}"#
-        ));
-        assert!(!rejects_stream_options(
-            reqwest::StatusCode::UNPROCESSABLE_ENTITY,
-            strict
-        ));
+        assert_eq!(
+            rejected_optional_field(
+                reqwest::StatusCode::BAD_REQUEST,
+                r#"{"error":{"message":"messages is required"}}"#
+            ),
+            None
+        );
+        assert_eq!(
+            rejected_optional_field(reqwest::StatusCode::UNPROCESSABLE_ENTITY, strict),
+            None
+        );
+    }
+
+    #[test]
+    fn a_cache_key_rides_the_body_as_prompt_cache_key() {
+        let mut request = CompletionRequest::new("m", vec![Message::user("hi")], Vec::new());
+        request.cache_key = Some("ses-1".to_owned());
+        let body = plain_body(&request);
+        assert_eq!(body["prompt_cache_key"], json!("ses-1"));
+
+        let request = CompletionRequest::new("m", vec![Message::user("hi")], Vec::new());
+        let body = plain_body(&request);
+        assert!(body.get("prompt_cache_key").is_none());
     }
 
     // ---- a real socket, on loopback only --------------------------------------------------

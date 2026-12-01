@@ -2905,7 +2905,10 @@ mod gateway_tests {
             .with_allowed_roles(vec!["r-staff".to_string()]);
 
         let staff = gateway.next_event().await.unwrap().expect("staff");
-        assert!(staff.source.role_authorized, "member.roles hit the allowlist");
+        assert!(
+            staff.source.role_authorized,
+            "member.roles hit the allowlist"
+        );
         let pleb = gateway.next_event().await.unwrap().expect("pleb");
         assert!(!pleb.source.role_authorized, "no role overlap, no grant");
         let dm = gateway.next_event().await.unwrap().expect("dm");

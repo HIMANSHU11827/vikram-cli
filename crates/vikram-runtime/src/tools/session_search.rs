@@ -181,13 +181,13 @@ impl Tool for SessionRead {
             .ok_or_else(|| VikramError::ToolInput(format!("no session `{id}`")))?;
         // Same confinement as `session.search`: a bot reads only its own transcripts, and a
         // session stamped with another user or profile is out of reach.
-        if let Some(bot) = caller_bot(&store, ctx) {
-            if row.bot.as_ref() != Some(&bot) {
-                return Ok(ToolOutput {
-                    content: format!("session `{id}` belongs to another agent"),
-                    ok: false,
-                });
-            }
+        if let Some(bot) = caller_bot(&store, ctx)
+            && row.bot.as_ref() != Some(&bot)
+        {
+            return Ok(ToolOutput {
+                content: format!("session `{id}` belongs to another agent"),
+                ok: false,
+            });
         }
         let identity = store.get_active_identity().unwrap_or_default();
         if !owned_by_caller(
@@ -202,7 +202,11 @@ impl Tool for SessionRead {
             });
         }
         let text = store
-            .export_session_text(&id, vikram_store::ExportFormat::Markdown, crate::types::now_ms())
+            .export_session_text(
+                &id,
+                vikram_store::ExportFormat::Markdown,
+                crate::types::now_ms(),
+            )
             .map_err(|e| VikramError::Storage(e.to_string()))?
             .unwrap_or_default();
         Ok(ToolOutput {

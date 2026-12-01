@@ -37,7 +37,7 @@ what is still missing.
   WhatsApp bridge + Cloud API, email, IRC, Matrix, Mattermost, Signal and more) behind
   per-sender authorization. A daemon runs cron- and event-triggered agent jobs with retries,
   delivery targets, and heartbeats.
-- **A tool surface that admits what it costs** — 125 built-in tools are registered, but a request
+- **A tool surface that admits what it costs** — 154 built-in tools are registered, but a request
   carries **13** by default (`fs.read/write/edit/list`, `search.text`, `shell.run`, `update_plan`,
   `ask_user`, `verify`, `git`, `tools.search`, `output.read`, `skill.load`). Optional families are
   admitted by detected facts (a code index, a display, installed plugins, an enabled gateway, a
@@ -337,6 +337,7 @@ Project conventions for agents: [`AGENTS.md`](AGENTS.md) · refinement log:
 | [`docs/runtime.md`](docs/runtime.md) | Turn loop and runtime host |
 | [`docs/store.md`](docs/store.md) | SQLite schema and durability |
 | [`docs/tools.md`](docs/tools.md) | Tool surface |
+| [`docs/extension-surfaces.md`](docs/extension-surfaces.md) | Tools vs skills vs plugins vs MCP; bot vs hive vs worker vs ticket vs kanban |
 | [`docs/plugins.md`](docs/plugins.md) · [`docs/skills/`](docs/skills/) | Extension systems |
 | [`docs/memory.md`](docs/memory.md) · [`docs/context.md`](docs/context.md) | Memory and context management |
 | [`docs/evolution.md`](docs/evolution.md) | Learning pipeline |

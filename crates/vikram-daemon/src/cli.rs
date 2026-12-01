@@ -144,12 +144,21 @@ pub fn health() -> Result<String, String> {
 /// rather than quietly competing for the same jobs.
 pub async fn run(foreground: bool) -> Result<(), String> {
     let home = home();
+    // Read the lock before taking it: `acquire` overwrites the file with this process, so the
+    // previous owner — the heartbeat that proves whether the last daemon died — is only visible
+    // here. An unreadable lock reads as no owner, which the stale check treats as a no-op.
+    let previous = owner(&home).ok().flatten();
     let lock = Lock::acquire(&home).map_err(|err| match err {
         LockError::Held { pid } => format!("a daemon is already running (pid {pid})"),
         LockError::Io(err) => format!("could not take the lock: {err}"),
     })?;
     let store = store()?;
     let daemon = Daemon::new(store, home.clone());
+    // Process-down is a state the next boot can prove from the lock it just replaced. A failure
+    // here must not stop the daemon: the first tick reports the same store error if it is real.
+    if let Err(err) = daemon.settle_stale_lock(previous, now_ms()) {
+        eprintln!("[vikram] could not settle stale presence: {err}");
+    }
     if foreground {
         eprintln!(
             "[vikram] daemon running in the foreground (pid {}) — Ctrl+C to stop",
@@ -534,7 +543,18 @@ pub fn cron_add(name: &str, schedule: &str, draft: &Draft) -> Result<String, Str
             job.mode.as_str()
         ),
     );
-    Ok(format!("added {} ({})\nnext: {next}", job.id, job.schedule))
+    let mut text = format!("added {} ({})\nnext: {next}", job.id, job.schedule);
+    // The job is durable either way, but a silent queue reads as "it will run" — say when it
+    // cannot fire until a daemon comes up.
+    let daemon_down = match owner(&home()) {
+        Ok(Some(Owner { alive, .. })) => !alive,
+        Ok(None) => true,
+        Err(_) => false,
+    };
+    if daemon_down {
+        text.push_str("\nnote: no daemon is running — this fires on the next daemon start");
+    }
+    Ok(text)
 }
 
 pub fn cron_show(needle: &str) -> Result<String, String> {
@@ -878,14 +898,35 @@ pub fn quiet_off() -> Result<String, String> {
 // presence
 // ---------------------------------------------------------------------------
 
-/// What the assistant is doing right now, and what each state holds back.
+/// What the assistant is doing right now, which conversation it lives in, and what each state
+/// holds back. Asking for presence *is* a use of it, so this resolves the presence session —
+/// created lazily on first call — rather than only reporting whether one exists.
 pub fn presence_status() -> Result<String, String> {
     let store = store()?;
     let presence = Presence::load(&store).map_err(|err| err.to_string())?;
     Ok(format!(
-        "presence: {}\nawake   starts work and speaks\ndozing  keeps working, holds back reports below priority {URGENT_PRIORITY}\nasleep  starts no new work and holds back reports below priority {URGENT_PRIORITY}\nmove it with `vikram daemon sleep`, `doze` or `wake`",
-        presence.describe()
+        "presence: {}\n{}\nawake   starts work and speaks\ndozing  keeps working, holds back reports below priority {URGENT_PRIORITY}\nasleep  starts no new work and holds back reports below priority {URGENT_PRIORITY}\nmove it with `vikram daemon sleep`, `doze` or `wake`",
+        presence.describe(),
+        presence_session_line()
     ))
+}
+
+/// The presence session the active identity resolves to, created on first use. A failure here
+/// degrades to a line saying so rather than failing the whole status read: the liveness state
+/// is still true even when the session store cannot be opened.
+fn presence_session_line() -> String {
+    let path = database();
+    let store = match vikram_store::Store::open(&path) {
+        Ok(store) => store,
+        Err(err) => {
+            return format!("presence session: could not open {}: {err}", path.display());
+        }
+    };
+    let identity = store.get_active_identity().unwrap_or_default();
+    match crate::presence::session(&store, &identity, &home(), None, now_ms()) {
+        Ok(row) => format!("presence session: {} ({})", row.id, row.title),
+        Err(err) => format!("presence session: could not resolve: {err}"),
+    }
 }
 
 fn set_presence(state: Liveness) -> Result<String, String> {
@@ -1194,6 +1235,35 @@ mod tests {
         for expected in ["presence asleep", "presence dozing", "presence awake"] {
             assert!(log.contains(expected), "{log}");
         }
+    }
+
+    #[test]
+    fn presence_status_resolves_and_shows_the_presence_session() {
+        let _guard = crate::HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = TempDir::new().unwrap();
+        unsafe { std::env::set_var("VIKRAM_HOME", dir.path()) };
+
+        let shown = presence_status().unwrap();
+        let line = shown
+            .lines()
+            .find_map(|line| line.strip_prefix("presence session: "))
+            .expect("the status names the session it resolves to");
+        let session_id = line.split_whitespace().next().unwrap();
+        assert!(session_id.starts_with("ses-"), "{shown}");
+        assert!(line.contains("(Presence)"), "{shown}");
+
+        // Asking again resolves the same conversation, and the binding is durable in the store.
+        let again = presence_status().unwrap();
+        assert!(again.contains(session_id), "{again}");
+        let store = vikram_store::Store::open(&dir.path().join("vikram.db")).unwrap();
+        let bindings = store.presence_bindings().unwrap();
+        assert_eq!(bindings.len(), 1, "{bindings:?}");
+        assert_eq!(bindings[0].session.as_str(), session_id);
+        let row = store.get_session(&bindings[0].session).unwrap().unwrap();
+        assert_eq!(row.title, vikram_store::PRESENCE_SESSION_TITLE);
+        assert!(store.is_presence_session(&row.id).unwrap());
     }
 
     #[test]

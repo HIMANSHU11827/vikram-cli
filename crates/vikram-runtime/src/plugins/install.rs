@@ -37,10 +37,35 @@ impl PluginRegistry {
     /// caller can [`Self::uninstall`].
     pub fn install_with_dependencies(&self, source: &Path) -> Result<Vec<String>, String> {
         let mut chain: Vec<String> = Vec::new();
-        self.install_tree(source, &mut chain)
+        let installed = self.install_tree(source, &mut chain)?;
+        Ok(installed.into_iter().map(|(id, _)| id).collect())
     }
 
-    fn install_tree(&self, source: &Path, chain: &mut Vec<String>) -> Result<Vec<String>, String> {
+    /// [`Self::install`] that also reports the local directory each installed plugin was
+    /// copied from.
+    ///
+    /// Returns `(id, source)` pairs in install order — dependencies first, the plugin itself
+    /// last. `source` is the on-disk directory the copy came from: a sibling of the installed
+    /// plugin's source or a folder in the source registry, exactly what
+    /// [`Self::install_dependencies_of`] searched. A dependency already installed at a
+    /// satisfying version is left alone and has no entry. Callers that track plugin
+    /// provenance (like `plugins update`'s recorded sources) can persist these paths;
+    /// plugins installed by [`Self::update`] are not covered — it reports no sources.
+    pub fn install_with_sources(&self, source: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+        match PluginManifest::from_dir(source) {
+            Ok(manifest) if !manifest.dependencies.is_empty() => {
+                let mut chain: Vec<String> = Vec::new();
+                self.install_tree(source, &mut chain)
+            }
+            _ => Ok(vec![(self.install_one(source)?, source.to_path_buf())]),
+        }
+    }
+
+    fn install_tree(
+        &self,
+        source: &Path,
+        chain: &mut Vec<String>,
+    ) -> Result<Vec<(String, PathBuf)>, String> {
         let manifest = self.candidate_manifest(source)?;
         let id = manifest.id().trim().to_owned();
         if let Some(position) = chain.iter().position(|seen| *seen == id) {
@@ -53,19 +78,20 @@ impl PluginRegistry {
         chain.pop();
         let mut order = resolved?;
         // The plugin itself goes in only once everything it needs is on disk.
-        order.push(self.install_one(source)?);
+        order.push((self.install_one(source)?, source.to_path_buf()));
         Ok(order)
     }
 
-    /// Install the dependencies one manifest declares, returning their ids in install order.
+    /// Install the dependencies one manifest declares, returning their ids and source
+    /// directories in install order.
     fn install_dependencies_of(
         &self,
         source: &Path,
         manifest: &PluginManifest,
         id: &str,
         chain: &mut Vec<String>,
-    ) -> Result<Vec<String>, String> {
-        let mut order: Vec<String> = Vec::new();
+    ) -> Result<Vec<(String, PathBuf)>, String> {
+        let mut order: Vec<(String, PathBuf)> = Vec::new();
         for dependency in &manifest.dependencies {
             let name = dependency.name.trim();
             if name.is_empty() {

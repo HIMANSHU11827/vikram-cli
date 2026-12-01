@@ -1349,11 +1349,17 @@ struct SharedIo {
     out: Box<dyn Write + Send>,
 }
 
-/// A handle the dispatch handler uses to ask the host a question
-/// (`session/request_permission` today) and wait for the answer. The reader
-/// thread keeps reading stdin the whole time, so a `request` blocked inside a
-/// `session/prompt` dispatch never starves the channel that would answer it —
-/// including the `session/cancel` notification tap.
+/// A handle the dispatch handler uses to ask the host an agent→client question
+/// and wait for the answer. The typed helpers cover the whole request set —
+/// `session/request_permission`, `fs/read_text_file`, `fs/write_text_file`, and
+/// `terminal/create|output|release|wait_for_exit|kill` — though `acp serve`
+/// only ever sends `session/request_permission` today: Vikram's own tools
+/// already read, write, and exec inside the workspace, so asking the *client*
+/// to do it would bypass the runtime's confinement and permission policy for
+/// no gain. The reader thread keeps reading stdin the whole time, so a
+/// `request` blocked inside a `session/prompt` dispatch never starves the
+/// channel that would answer it — including the `session/cancel` notification
+/// tap.
 #[derive(Clone)]
 pub struct ClientLink {
     shared: Arc<Mutex<SharedIo>>,
@@ -1415,6 +1421,113 @@ impl ClientLink {
             // removing the pending entry, which only this function does.
             Err(RecvTimeoutError::Disconnected) => Err(ClientLinkError::Poisoned),
         }
+    }
+
+    /// `request` with serde on both ends: `params` is serialized into the
+    /// request and the host's `result` is deserialized into `T`. A malformed
+    /// result is a [`ClientLinkError::Json`], distinct from a host refusal.
+    fn request_as<T>(
+        &self,
+        method: &str,
+        params: impl Serialize,
+        timeout: Duration,
+    ) -> std::result::Result<T, ClientLinkError>
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        let value = self.request(method, Some(serde_json::to_value(params)?), timeout)?;
+        serde_json::from_value(value).map_err(ClientLinkError::Json)
+    }
+
+    /// `request` for the agent→client methods whose result carries no data
+    /// (`fs/write_text_file`, `terminal/release`, `terminal/kill`): the host's
+    /// `result` is `null` per spec and is not interpreted.
+    fn request_unit(
+        &self,
+        method: &str,
+        params: impl Serialize,
+        timeout: Duration,
+    ) -> std::result::Result<(), ClientLinkError> {
+        self.request(method, Some(serde_json::to_value(params)?), timeout)
+            .map(|_| ())
+    }
+
+    /// `session/request_permission`: ask the host to approve a tool call and
+    /// wait for the chosen option (or `cancelled`).
+    pub fn request_permission(
+        &self,
+        params: RequestPermissionParams,
+        timeout: Duration,
+    ) -> std::result::Result<RequestPermissionResult, ClientLinkError> {
+        self.request_as("session/request_permission", params, timeout)
+    }
+
+    /// `fs/read_text_file`: ask the host to read a file on the client's
+    /// behalf. Whether the host honours it is the client's policy, not ours.
+    pub fn read_text_file(
+        &self,
+        params: ReadTextFileParams,
+        timeout: Duration,
+    ) -> std::result::Result<ReadTextFileResult, ClientLinkError> {
+        self.request_as("fs/read_text_file", params, timeout)
+    }
+
+    /// `fs/write_text_file`: ask the host to write a file on the client's
+    /// behalf.
+    pub fn write_text_file(
+        &self,
+        params: WriteTextFileParams,
+        timeout: Duration,
+    ) -> std::result::Result<(), ClientLinkError> {
+        self.request_unit("fs/write_text_file", params, timeout)
+    }
+
+    /// `terminal/create`: ask the host to spawn a command in a client-side
+    /// terminal and return its `terminalId`.
+    pub fn terminal_create(
+        &self,
+        params: TerminalCreateParams,
+        timeout: Duration,
+    ) -> std::result::Result<TerminalCreateResult, ClientLinkError> {
+        self.request_as("terminal/create", params, timeout)
+    }
+
+    /// `terminal/output`: drain the next chunk of a client-side terminal's
+    /// output.
+    pub fn terminal_output(
+        &self,
+        params: TerminalIdParams,
+        timeout: Duration,
+    ) -> std::result::Result<TerminalOutputResult, ClientLinkError> {
+        self.request_as("terminal/output", params, timeout)
+    }
+
+    /// `terminal/release`: destroy a client-side terminal.
+    pub fn terminal_release(
+        &self,
+        params: TerminalIdParams,
+        timeout: Duration,
+    ) -> std::result::Result<(), ClientLinkError> {
+        self.request_unit("terminal/release", params, timeout)
+    }
+
+    /// `terminal/wait_for_exit`: block until a client-side terminal exits and
+    /// return its exit status.
+    pub fn terminal_wait_for_exit(
+        &self,
+        params: TerminalIdParams,
+        timeout: Duration,
+    ) -> std::result::Result<TerminalExitStatus, ClientLinkError> {
+        self.request_as("terminal/wait_for_exit", params, timeout)
+    }
+
+    /// `terminal/kill`: kill a client-side terminal's process.
+    pub fn terminal_kill(
+        &self,
+        params: TerminalIdParams,
+        timeout: Duration,
+    ) -> std::result::Result<(), ClientLinkError> {
+        self.request_unit("terminal/kill", params, timeout)
     }
 }
 
@@ -2719,6 +2832,255 @@ mod tests {
             assert!(Instant::now() < deadline, "second dispatch never answered");
             std::thread::sleep(Duration::from_millis(10));
         }
+        drop(in_tx);
+        server.join().unwrap().unwrap();
+    }
+
+    /// Wait until the agent's request for `method` reaches the wire and return
+    /// the parsed request line (its `id` is what the host must answer).
+    fn await_agent_request(out: &SharedOut, method: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            for line in out.text().lines() {
+                if line.contains(&format!("\"method\":\"{method}\"")) {
+                    let req: Value = serde_json::from_str(line).unwrap();
+                    assert!(req["id"].is_string(), "agent request id: {line}");
+                    return req;
+                }
+            }
+            assert!(Instant::now() < deadline, "agent never sent `{method}`");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn host_answer(in_tx: &Sender<String>, request: &Value, response: &str) {
+        let id = request["id"].as_str().unwrap();
+        in_tx
+            .send(format!(r#"{{"jsonrpc":"2.0","id":"{id}",{response}}}"#))
+            .unwrap();
+    }
+
+    /// The typed `ClientLink` helpers for `session/request_permission`,
+    /// `fs/read_text_file`, and `fs/write_text_file`: params go out typed,
+    /// results come back typed, and a host error surfaces as
+    /// [`ClientLinkError::Host`] rather than a silent success.
+    #[test]
+    fn client_link_typed_fs_and_permission_requests_round_trip() {
+        let out = SharedOut::default();
+        let link = ClientLink::new(Box::new(out.clone()));
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<String>();
+        let server = std::thread::spawn(move || {
+            AcpServer::run_inner(
+                ChanReader::new(in_rx),
+                link,
+                |method, _params, link| {
+                    if method != "go" {
+                        return (Some(serde_json::json!({"echo": method})), None);
+                    }
+                    let timeout = Duration::from_secs(10);
+                    let perm = link
+                        .request_permission(
+                            RequestPermissionParams {
+                                session_id: "s".into(),
+                                tool_call: serde_json::json!({"title": "rm -rf"}),
+                                options: vec![PermissionOption {
+                                    option_id: "allow_once".into(),
+                                    name: "Allow once".into(),
+                                    kind: Some("allow_once".into()),
+                                }],
+                            },
+                            timeout,
+                        )
+                        .unwrap();
+                    let read = link
+                        .read_text_file(
+                            ReadTextFileParams {
+                                session_id: "s".into(),
+                                path: "a.txt".into(),
+                                line: Some(2),
+                                limit: Some(1),
+                            },
+                            timeout,
+                        )
+                        .unwrap();
+                    let write = link.write_text_file(
+                        WriteTextFileParams {
+                            session_id: "s".into(),
+                            path: "b.txt".into(),
+                            content: "data".into(),
+                        },
+                        timeout,
+                    );
+                    let result = serde_json::json!({
+                        "perm": serde_json::to_value(&perm).unwrap(),
+                        "read": serde_json::to_value(&read).unwrap(),
+                        "write": match &write {
+                            Ok(()) => serde_json::json!("ok"),
+                            Err(err) => serde_json::json!(format!("{err}")),
+                        },
+                    });
+                    (Some(result), None)
+                },
+                |_, _| {},
+            )
+        });
+
+        in_tx
+            .send(r#"{"jsonrpc":"2.0","id":1,"method":"go"}"#.into())
+            .unwrap();
+
+        let req = await_agent_request(&out, "session/request_permission");
+        assert_eq!(req["params"]["sessionId"], "s");
+        assert_eq!(req["params"]["options"][0]["optionId"], "allow_once");
+        host_answer(
+            &in_tx,
+            &req,
+            r#""result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}"#,
+        );
+
+        let req = await_agent_request(&out, "fs/read_text_file");
+        assert_eq!(req["params"]["path"], "a.txt");
+        assert_eq!(req["params"]["line"], 2);
+        assert_eq!(req["params"]["limit"], 1);
+        host_answer(&in_tx, &req, r#""result":{"content":"hi"}"#);
+
+        let req = await_agent_request(&out, "fs/write_text_file");
+        assert_eq!(req["params"]["path"], "b.txt");
+        assert_eq!(req["params"]["content"], "data");
+        host_answer(
+            &in_tx,
+            &req,
+            r#""error":{"code":-32001,"message":"denied"}"#,
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = out.text();
+            if let Some(line) = text.lines().find(|l| l.contains(r#""id":1"#)) {
+                let resp: Value = serde_json::from_str(line).unwrap();
+                assert_eq!(
+                    resp["result"]["perm"]["outcome"]["optionId"], "allow_once",
+                    "the typed permission result decoded"
+                );
+                assert_eq!(resp["result"]["read"]["content"], "hi");
+                assert_eq!(
+                    resp["result"]["write"], "host error -32001: denied",
+                    "a host refusal surfaced as ClientLinkError::Host"
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "dispatch response never written");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        drop(in_tx);
+        server.join().unwrap().unwrap();
+    }
+
+    /// The typed `terminal/*` helpers: create/output/wait_for_exit carry
+    /// results, release/kill carry none, and every request goes out under its
+    /// spec method name.
+    #[test]
+    fn client_link_typed_terminal_requests_round_trip() {
+        let out = SharedOut::default();
+        let link = ClientLink::new(Box::new(out.clone()));
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<String>();
+        let server = std::thread::spawn(move || {
+            AcpServer::run_inner(
+                ChanReader::new(in_rx),
+                link,
+                |_method, _params, link| {
+                    let timeout = Duration::from_secs(10);
+                    let id_params = |terminal_id: &str| TerminalIdParams {
+                        session_id: "s".into(),
+                        terminal_id: terminal_id.into(),
+                    };
+                    let created = link
+                        .terminal_create(
+                            TerminalCreateParams {
+                                session_id: "s".into(),
+                                command: "echo hi".into(),
+                                cwd: Some(".".into()),
+                                env: None,
+                                output_byte_limit: None,
+                            },
+                            timeout,
+                        )
+                        .unwrap();
+                    let terminal_id = created.terminal_id.clone();
+                    let output = link
+                        .terminal_output(id_params(&terminal_id), timeout)
+                        .unwrap();
+                    let exit = link
+                        .terminal_wait_for_exit(id_params(&terminal_id), timeout)
+                        .unwrap();
+                    link.terminal_kill(id_params(&terminal_id), timeout)
+                        .unwrap();
+                    let released = link
+                        .terminal_release(id_params("term-gone"), timeout)
+                        .unwrap_err();
+                    let result = serde_json::json!({
+                        "terminal_id": terminal_id,
+                        "output": serde_json::to_value(&output).unwrap(),
+                        "exit": serde_json::to_value(&exit).unwrap(),
+                        "released_err": format!("{released}"),
+                    });
+                    (Some(result), None)
+                },
+                |_, _| {},
+            )
+        });
+
+        in_tx
+            .send(r#"{"jsonrpc":"2.0","id":1,"method":"go"}"#.into())
+            .unwrap();
+
+        let req = await_agent_request(&out, "terminal/create");
+        assert_eq!(req["params"]["command"], "echo hi");
+        assert_eq!(req["params"]["cwd"], ".");
+        host_answer(&in_tx, &req, r#""result":{"terminalId":"term-1"}"#);
+
+        let req = await_agent_request(&out, "terminal/output");
+        assert_eq!(req["params"]["terminalId"], "term-1");
+        host_answer(
+            &in_tx,
+            &req,
+            r#""result":{"output":"hi\n","truncated":false,"exitStatus":{"exitCode":0}}"#,
+        );
+
+        let req = await_agent_request(&out, "terminal/wait_for_exit");
+        host_answer(&in_tx, &req, r#""result":{"exitCode":0,"signal":null}"#);
+
+        let req = await_agent_request(&out, "terminal/kill");
+        host_answer(&in_tx, &req, r#""result":null"#);
+
+        let req = await_agent_request(&out, "terminal/release");
+        assert_eq!(req["params"]["terminalId"], "term-gone");
+        host_answer(
+            &in_tx,
+            &req,
+            r#""error":{"code":-32602,"message":"unknown terminal"}"#,
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = out.text();
+            if let Some(line) = text.lines().find(|l| l.contains(r#""id":1"#)) {
+                let resp: Value = serde_json::from_str(line).unwrap();
+                assert_eq!(resp["result"]["terminal_id"], "term-1");
+                assert_eq!(resp["result"]["output"]["output"], "hi\n");
+                assert_eq!(resp["result"]["output"]["exitStatus"]["exitCode"], 0);
+                assert_eq!(resp["result"]["exit"]["exitCode"], 0);
+                assert_eq!(
+                    resp["result"]["released_err"], "host error -32602: unknown terminal",
+                    "a host error on a unit-result method still surfaces"
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "dispatch response never written");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
         drop(in_tx);
         server.join().unwrap().unwrap();
     }

@@ -17,7 +17,7 @@ use vikram_contracts::{
 };
 
 use crate::bots::ManagedBot;
-use crate::claims::{ArtifactId, AttemptId, Claim, VerificationReport};
+use crate::claims::{ArtifactId, AttemptId, Claim, ExpectationSummary, VerificationReport};
 use crate::learning::TurnGrowth;
 use crate::pipeline::{
     ContextBuildPayload, MemoryRecallPayload, ProviderRequestPayload, ResponseCommitPayload,
@@ -875,6 +875,22 @@ pub(crate) fn replay_verify_evidence(
 /// failed attempt's output.
 const VERIFICATION_UNAVAILABLE_PHRASE: &str = "no verification command detected";
 
+/// The declared-vs-unmet tally a `verify` result ends with, read back so the claim ledger records
+/// what the run proved rather than what its prose claimed. The line is the tool's own machine
+/// report — not the model's reply — and it is the last line, which is why elision cannot lose it.
+pub(crate) fn verify_expectation_summary(content: &str) -> Option<ExpectationSummary> {
+    let line = content
+        .lines()
+        .rev()
+        .find(|line| line.starts_with(crate::tools::verify::EXPECTATIONS_LINE_PREFIX))?;
+    let raw = line.trim_start_matches(crate::tools::verify::EXPECTATIONS_LINE_PREFIX);
+    let parsed: serde_json::Value = serde_json::from_str(raw).ok()?;
+    Some(ExpectationSummary {
+        declared: parsed.get("declared")?.as_u64()?,
+        unmet: parsed.get("unmet")?.as_u64()?,
+    })
+}
+
 /// Whether a passing check has run since the session's last edit. The tree mark is set by an edit
 /// and this flag by a later passing verification call, so together they are the evidence the stop
 /// gate checks before letting a text-only answer end the turn.
@@ -913,16 +929,20 @@ pub(crate) fn verification_report(session: &SessionId, reply: &str) -> Verificat
         return VerificationReport::default();
     };
     let tests_pass = evidence.ledger.last_attempt_ok().unwrap_or(false);
-    let claim_matches_evidence = match claimed_outcome(reply) {
-        Some(pass) => evidence
+    let (claim_matches_evidence, expectations) = match claimed_outcome(reply) {
+        Some(pass) => match evidence
             .ledger
             .supporting_claim(evidence.tree.last_edit_seq, pass)
-            .is_some(),
-        None => false,
+        {
+            Some(claim) => (true, claim.expectations),
+            None => (false, None),
+        },
+        None => (false, None),
     };
     VerificationReport {
         tests_pass,
         claim_matches_evidence,
+        expectations,
     }
 }
 
@@ -1021,6 +1041,21 @@ impl VerifyLedger {
         self.attempts
             .iter()
             .map(|held| held.attempt.clone())
+            .collect()
+    }
+
+    /// Every attempt paired with the expectation tally its claim carried, oldest first. `None`
+    /// where the attempt was not a `verify` run or declared nothing — the same "the evidence does
+    /// not say" reading replay gives journaled records without summaries.
+    pub(crate) fn attempt_summaries(&self) -> Vec<(VerifyAttempt, Option<ExpectationSummary>)> {
+        self.attempts
+            .iter()
+            .map(|held| {
+                (
+                    held.attempt.clone(),
+                    held.claim.as_ref().and_then(|claim| claim.expectations),
+                )
+            })
             .collect()
     }
 
@@ -1217,10 +1252,8 @@ fn record_tree_work(
         };
         let entries: Vec<EvidenceEntry> = observed
             .iter()
-            .map(|(attempt, exit_code, stdout)| EvidenceEntry {
-                seq,
-                attempt: attempt.clone(),
-                claim: Some(Claim::new(
+            .map(|(attempt, exit_code, stdout)| {
+                let mut claim = Claim::new(
                     evidence
                         .tree
                         .last_artifact
@@ -1230,7 +1263,15 @@ fn record_tree_work(
                     &attempt.command,
                     *exit_code,
                     stdout,
-                )),
+                );
+                // A `verify` result ends with its own expectation tally; anything else leaves
+                // the field unset, which the report reads as "the evidence does not say".
+                claim.expectations = verify_expectation_summary(stdout);
+                EvidenceEntry {
+                    seq,
+                    attempt: attempt.clone(),
+                    claim: Some(claim),
+                }
             })
             .collect();
         for entry in &entries {
@@ -1334,6 +1375,19 @@ pub(crate) fn verify_attempts(session: &SessionId) -> Vec<VerifyAttempt> {
         .unwrap_or_else(|e| e.into_inner())
         .get(session)
         .map(|evidence| evidence.ledger.attempts())
+        .unwrap_or_default()
+}
+
+/// `verify_attempts` with each attempt's declared-vs-unmet expectation tally, for readers like
+/// `verify.status` that report what a run proved rather than only that it exited zero.
+pub(crate) fn verify_attempt_summaries(
+    session: &SessionId,
+) -> Vec<(VerifyAttempt, Option<ExpectationSummary>)> {
+    tree_checks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(session)
+        .map(|evidence| evidence.ledger.attempt_summaries())
         .unwrap_or_default()
 }
 
@@ -1646,17 +1700,19 @@ When to reach for what:
    removals.
 8. `relation` tracks the people, projects and pets the user mentions — `save` on first
    mention, `fact`/`facts` for details, `touch` when they are seen again.
-9. `kanban.*` is the durable claimable queue, with dependencies; hive tickets carry shared
-   work between workers. Neither is for a single-step task.
-10. `schedule.*` — reachable through `tools.search` when the daemon runs — for recurring or
-    timed work, `spawn_worker` for a detached one-shot; immediate work stays inline.
-11. External or current facts: `web.search`, `research`, the browser. This codebase:
-    `codeindex`, `code_search`, `fs`, `lsp`, `search.text`. Past conversations:
-    `session.search`. Answer from memory only when confident and timeless.
+9. `kanban.*` is the durable claimable queue, with dependencies; `ticket.*` is the shared
+   multi-agent work record — create, message, staff. Neither is for a single-step task.
+10. `schedule.*`, `daemon.*`, `jobs.*` — through `tools.search` — for recurring or timed work,
+    `spawn_worker` for a detached one-shot; immediate work stays inline.
+11. External or current facts: `web.search`, `research`, `cross_check` for a second opinion,
+    the browser. This codebase: `codeindex`, `code_search`, `fs`, `lsp`, `search.text`. Past
+    conversations: `session.search`, then `session.read` for the whole transcript. Answer from
+    memory only when confident and timeless.
 12. MCP servers publish their own tools as `mcp.*` names — find them through `tools.search`,
     and inspect servers, resources and prompts with `mcp.access`.
-13. `bot.*` keeps persistent named personas; `hive.delegate` runs a delegated session or a
-    roster on one task; `spawn_worker` detaches background work.
+13. `bot.*` keeps persistent named personas (`bot.run` starts one); `hive.delegate` runs a
+    delegated session or a roster on one task; `spawn_worker` detaches background work and
+    `worker.*` collects, notes and resumes it.
 14. Changes to VIKRAM itself — skills, config, self-assessment — are proposed to the
     operator, never applied unprompted."#;
 
@@ -4348,6 +4404,7 @@ fn finish(
             "duration_ms": elapsed_ms,
             "tests_pass": verification.tests_pass,
             "claim_matches_evidence": verification.claim_matches_evidence,
+            "expectations": verification.expectations,
             "hook_error": hook_error,
         }),
     );
@@ -5715,6 +5772,9 @@ async fn build_completion_request(
             // hard-capping every turn at its 4096 default. Unknown models send no cap —
             // the assumed floor is a budgeting guess, not a provider limit.
             .or_else(|| crate::context_engine::ModelLimits::declared_output_cap(&model)),
+        // One stable key per session: every turn of a conversation shares its stable prefix,
+        // so the provider's cache router can keep them on the same shard.
+        cache_key: Some(session.id.to_string()),
     })
 }
 

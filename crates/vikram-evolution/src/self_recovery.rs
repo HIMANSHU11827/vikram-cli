@@ -45,11 +45,15 @@
 //!
 //! [`SystemSnapshot::git_commit`] is real when the engine is given a workspace
 //! root ([`SelfRecoveryEngine::attach_workspace_root`]): capture runs
-//! `git rev-parse HEAD` there. [`SelfRecoveryEngine::restore_source`] still
-//! records intent — even a recorded SHA is not restored, because the only honest
-//! source restore (a checkout or revert) mutates the user's repository, which
-//! this engine is not permitted to do. The captured SHA still improves drift
-//! honesty: a snapshot names the commit it was taken against.
+//! `git rev-parse HEAD` there and records the repository toplevel under
+//! [`SystemSnapshot::git_repo_root`]. [`SelfRecoveryEngine::restore_source`]
+//! honours the non-destructive constraint: it never checks out or reverts into
+//! the user's repository. Instead it runs `git worktree add --detach` at the
+//! recorded commit into a fresh directory under the temp dir, so the operator
+//! gets a real, inspectable copy of the snapshot-time source and merges or
+//! cherry-picks from it themselves. The live working tree is untouched; a
+//! snapshot with no recorded commit, or one whose repository can no longer be
+//! found, records `Pending`/`Failed` saying exactly why.
 
 use crate::error::{EvolutionError, Result};
 use crate::metrics::{ProposalStats, ReflectionStats};
@@ -107,6 +111,13 @@ pub struct SystemSnapshot {
     pub configuration: serde_json::Value,
     pub skills_version: HashMap<String, u32>,
     pub git_commit: Option<String>,
+    /// `git rev-parse --show-toplevel` output captured alongside
+    /// [`SystemSnapshot::git_commit`]: the absolute repository root the SHA
+    /// belongs to, so a later restore can find the repo even when the
+    /// operator's cwd has moved. `#[serde(default)]` keeps payloads written
+    /// before this field existed readable — they carry `None`.
+    #[serde(default)]
+    pub git_repo_root: Option<String>,
     pub memory_state: serde_json::Value,
     /// The store-state fingerprint captured alongside the snapshot fields.
     /// `#[serde(default)]` keeps payloads written before this field existed
@@ -362,6 +373,7 @@ impl SelfRecoveryEngine {
             configuration,
             skills_version: fingerprint.skill_versions.clone().into_iter().collect(),
             git_commit: self.get_current_git_commit(),
+            git_repo_root: self.get_git_repo_root(),
             memory_state: serde_json::json!({
                 "live_entries": live_memory.len(),
                 "live_memory": live_memory,
@@ -756,38 +768,115 @@ impl SelfRecoveryEngine {
         Ok(operation)
     }
 
-    /// Record a source-code rollback request against a snapshot.
+    /// Restore source to a snapshot's recorded commit — non-destructively.
     ///
-    /// Intent only, honestly labelled — and now with real data behind it.
-    /// [`SystemSnapshot::git_commit`] carries the `git rev-parse HEAD` output
-    /// captured against the attached workspace root, so the operation names
-    /// the commit it would restore to. What it cannot do is restore: the only
-    /// honest source restore (a checkout or a revert commit) mutates the
-    /// user's repository, and this engine holds no repository handle and is
-    /// not permitted one. The operation stays `Pending` with a reason naming
-    /// the recorded SHA and exactly what is missing.
+    /// The only honest source restore this engine may run is one that never
+    /// touches the user's repository: `git worktree add --detach` materializes
+    /// the recorded [`SystemSnapshot::git_commit`] into a fresh directory
+    /// under the temp dir, leaving the live working tree, index, and branch
+    /// exactly as they were. The operation records `Completed` with the
+    /// worktree path in its reason; merging or cherry-picking from it is the
+    /// operator's call, and `git -C <repo> worktree remove --force <path>`
+    /// cleans up.
+    ///
+    /// The repository is located by [`SystemSnapshot::git_repo_root`] first —
+    /// captured at snapshot time — and falls back to the attached workspace
+    /// root's toplevel for snapshots written before repo-root capture. A
+    /// snapshot with no recorded commit stays `Pending` saying so; a recorded
+    /// commit whose repository cannot be found or whose worktree add fails
+    /// records `Failed` with git's own error. An unknown snapshot id is
+    /// [`EvolutionError::NotFound`] and records nothing.
     pub fn restore_source(&mut self, snapshot_id: &str) -> Result<RecoveryOperation> {
         self.hydrate()?;
         let snapshot = self
             .snapshots
             .iter()
             .find(|s| s.id == snapshot_id)
-            .ok_or_else(|| EvolutionError::NotFound("Snapshot not found".to_string()))?;
-        let git_commit = snapshot.git_commit.clone();
+            .ok_or_else(|| EvolutionError::NotFound("Snapshot not found".to_string()))?
+            .clone();
+
         let sid = snapshot.id.clone();
-        let reason = match git_commit {
-            Some(sha) => format!(
-                "snapshot {sid} recorded git commit {sha}, but this engine holds \
-                 no repository handle and is not permitted to run a checkout or \
-                 revert — the SHA is recorded for drift/audit, not restored"
+        let Some(sha) = snapshot.git_commit.clone() else {
+            return self.pending_operation(
+                RecoveryType::SourceCodeRollback,
+                "source",
+                &sid,
+                format!(
+                    "snapshot {sid} recorded no git commit (no workspace repository \
+                     was attached at capture), so there is no source state to \
+                     restore to"
+                ),
+            );
+        };
+
+        let repo_root = snapshot
+            .git_repo_root
+            .clone()
+            .or_else(|| self.get_git_repo_root())
+            .map(PathBuf::from);
+        let Some(repo_root) = repo_root else {
+            return self.pending_operation(
+                RecoveryType::SourceCodeRollback,
+                "source",
+                &sid,
+                format!(
+                    "snapshot {sid} recorded git commit {sha} but no repository \
+                     root is known — the snapshot predates repo-root capture and \
+                     no workspace root is attached now to resolve one"
+                ),
+            );
+        };
+
+        let operation_id = gen_id("recovery");
+        let worktree = std::env::temp_dir().join(format!("vikram-source-restore-{operation_id}"));
+        let add = git_output(
+            &repo_root,
+            [
+                std::ffi::OsString::from("worktree"),
+                std::ffi::OsString::from("add"),
+                std::ffi::OsString::from("--detach"),
+                worktree.clone().into_os_string(),
+                std::ffi::OsString::from(&sha),
+            ],
+        );
+
+        let (status, reason) = match add {
+            Ok(_) => (
+                RecoveryStatus::Completed,
+                format!(
+                    "source restore from snapshot {sid}: detached worktree at {} \
+                     checked out {sha}; the live working tree was not touched — \
+                     inspect, merge, or cherry-pick from the worktree, then \
+                     remove it with `git -C {} worktree remove --force {}`",
+                    worktree.display(),
+                    repo_root.display(),
+                    worktree.display()
+                ),
             ),
-            None => format!(
-                "snapshot {sid} recorded no git commit (no workspace repository \
-                 was attached at capture), so there is no source state to \
-                 restore to"
+            Err(err) => (
+                RecoveryStatus::Failed,
+                format!(
+                    "source restore from snapshot {sid} failed: `git -C {} \
+                     worktree add --detach {} {sha}` — {err}; the live working \
+                     tree was not touched",
+                    repo_root.display(),
+                    worktree.display()
+                ),
             ),
         };
-        self.pending_operation(RecoveryType::SourceCodeRollback, "source", &sid, reason)
+        let completed = status == RecoveryStatus::Completed;
+        let operation = RecoveryOperation {
+            id: operation_id,
+            recovery_type: RecoveryType::SourceCodeRollback,
+            target: "source".to_string(),
+            from_snapshot: sid,
+            reason,
+            status,
+            started_ms: now_ms(),
+            completed_ms: completed.then(now_ms),
+        };
+        self.push_operation(operation.clone())?;
+        Ok(operation)
     }
 
     /// Roll back a skill to a recorded version — for real, at the store level.
@@ -877,17 +966,46 @@ impl SelfRecoveryEngine {
     /// repo, and `None` is the honest record of "no commit to name".
     fn get_current_git_commit(&self) -> Option<String> {
         let root = self.workspace_root.as_ref()?;
-        let output = std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let sha = String::from_utf8(output.stdout).ok()?.trim().to_string();
+        let sha = git_output(root, ["rev-parse", "HEAD"]).ok()?;
         if sha.is_empty() { None } else { Some(sha) }
+    }
+
+    /// `git rev-parse --show-toplevel` against the attached workspace root —
+    /// the repository root [`SystemSnapshot::git_repo_root`] records so a later
+    /// [`SelfRecoveryEngine::restore_source`] can find the repo from any cwd.
+    /// Same failure posture as [`SelfRecoveryEngine::get_current_git_commit`].
+    fn get_git_repo_root(&self) -> Option<String> {
+        let root = self.workspace_root.as_ref()?;
+        git_output(root, ["rev-parse", "--show-toplevel"])
+            .ok()
+            .filter(|root| !root.is_empty())
+    }
+}
+
+/// `git -C <dir> <args>` returning trimmed stdout, or the trimmed stderr (or
+/// spawn error) as `Err`. Used only for read-only plumbing and the detached
+/// `worktree add` in [`SelfRecoveryEngine::restore_source`] — never for
+/// checkout, reset, or revert.
+fn git_output<I, S>(dir: &std::path::Path, args: I) -> std::result::Result<String, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .map_err(|e| format!("could not run git: {e}"))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Err(if stderr.is_empty() {
+            format!("git exited with {}", output.status)
+        } else {
+            stderr
+        })
     }
 }
 
@@ -1356,6 +1474,7 @@ mod tests {
             configuration: serde_json::json!({}),
             skills_version: std::collections::HashMap::new(),
             git_commit: None,
+            git_repo_root: None,
             memory_state: serde_json::json!({ "live_entries": 1 }),
             state_fingerprint: None,
         };
@@ -1591,7 +1710,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_captures_the_git_head_when_a_workspace_root_is_attached() {
+    fn snapshot_captures_git_head_and_repo_root_when_a_workspace_root_is_attached() {
         let Some(repo) = git_repo() else {
             return; // git unavailable in this environment
         };
@@ -1601,11 +1720,142 @@ mod tests {
         let snapshot = engine.create_snapshot().unwrap();
         let sha = snapshot.git_commit.expect("HEAD captured");
         assert_eq!(sha.len(), 40);
+        assert_eq!(
+            snapshot.git_repo_root.as_deref(),
+            Some(repo.path().canonicalize().unwrap().to_str().unwrap())
+        );
+    }
+
+    #[test]
+    fn source_restore_creates_a_detached_worktree_without_touching_the_live_tree() {
+        let Some(repo) = git_repo() else {
+            return; // git unavailable in this environment
+        };
+        let repo_path = repo.path().to_path_buf();
+        let (mut engine, _) = engine();
+        engine.attach_workspace_root(repo_path.clone());
+
+        let snapshot = engine.create_snapshot().unwrap();
+        let sha = snapshot.git_commit.clone().unwrap();
+
+        // Move HEAD forward: the live tree now differs from the snapshot.
+        std::fs::write(repo_path.join("file.txt"), "v2 content").unwrap();
+        let commit_v2 = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo_path)
+                .output()
+                .unwrap()
+        };
+        assert!(commit_v2(&["add", "file.txt"]).status.success());
+        assert!(commit_v2(&["commit", "-qm", "v2"]).status.success());
+        assert_eq!(
+            std::fs::read_to_string(repo_path.join("file.txt")).unwrap(),
+            "v2 content"
+        );
 
         let op = engine.restore_source(&snapshot.id).unwrap();
-        assert_eq!(op.status, RecoveryStatus::Pending);
+        assert_eq!(op.recovery_type, RecoveryType::SourceCodeRollback);
+        assert_eq!(op.status, RecoveryStatus::Completed, "{}", op.reason);
         assert!(op.reason.contains(&sha), "{}", op.reason);
-        assert!(op.reason.contains("not permitted"));
+        assert!(engine.verify_recovery(&op.id).unwrap());
+
+        // The worktree path is deterministic from the operation id.
+        let worktree = std::env::temp_dir().join(format!("vikram-source-restore-{}", op.id));
+        assert!(op.reason.contains(&worktree.display().to_string()));
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("file.txt")).unwrap(),
+            "content"
+        );
+        let head = std::process::Command::new("git")
+            .args(["-C"])
+            .arg(&worktree)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(head.stdout).unwrap().trim(), sha);
+
+        // The live tree still has the newer commit's content.
+        assert_eq!(
+            std::fs::read_to_string(repo_path.join("file.txt")).unwrap(),
+            "v2 content"
+        );
+
+        // Cleanup: detach the worktree registration, then drop the temp repo.
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo_path)
+            .args(["worktree", "remove", "--force"])
+            .arg(&worktree)
+            .output();
+        let _ = std::fs::remove_dir_all(&worktree);
+    }
+
+    #[test]
+    fn source_restore_of_a_legacy_snapshot_without_repo_root_stays_pending() {
+        let Some(repo) = git_repo() else {
+            return; // git unavailable in this environment
+        };
+        let (mut engine, store) = engine();
+        // A snapshot shaped like the pre-repo-root ones: a real SHA but no
+        // recorded toplevel, and no workspace root attached to fall back to.
+        let legacy = SystemSnapshot {
+            id: "snapshot-legacy-src".to_string(),
+            timestamp_ms: now_ms(),
+            configuration: serde_json::json!({}),
+            skills_version: std::collections::HashMap::new(),
+            git_commit: Some("a".repeat(40)),
+            git_repo_root: None,
+            memory_state: serde_json::json!({}),
+            state_fingerprint: None,
+        };
+        store
+            .save_engine_record(
+                SNAPSHOT_NAMESPACE,
+                &legacy.id,
+                &to_json_value(&legacy).unwrap(),
+            )
+            .unwrap();
+        let _ = repo; // repo exists only to keep the fixture honest
+
+        let op = engine.restore_source("snapshot-legacy-src").unwrap();
+        assert_eq!(op.status, RecoveryStatus::Pending);
+        assert!(op.reason.contains("no repository root"), "{}", op.reason);
+    }
+
+    #[test]
+    fn source_restore_with_an_unresolvable_commit_records_failed() {
+        let Some(repo) = git_repo() else {
+            return; // git unavailable in this environment
+        };
+        let (mut engine, store) = engine();
+        // A recorded SHA that does not exist in the repo: worktree add must
+        // fail honestly rather than pretend.
+        let bogus = SystemSnapshot {
+            id: "snapshot-bogus".to_string(),
+            timestamp_ms: now_ms(),
+            configuration: serde_json::json!({}),
+            skills_version: std::collections::HashMap::new(),
+            git_commit: Some("0".repeat(40)),
+            git_repo_root: Some(repo.path().to_string_lossy().to_string()),
+            memory_state: serde_json::json!({}),
+            state_fingerprint: None,
+        };
+        store
+            .save_engine_record(
+                SNAPSHOT_NAMESPACE,
+                &bogus.id,
+                &to_json_value(&bogus).unwrap(),
+            )
+            .unwrap();
+
+        let op = engine.restore_source("snapshot-bogus").unwrap();
+        assert_eq!(op.status, RecoveryStatus::Failed, "{}", op.reason);
+        assert!(op.reason.contains("worktree add"), "{}", op.reason);
+        assert!(op.reason.contains("live working tree was not touched"));
+        // Nothing was left behind for git to trip over next time.
+        let worktree = std::env::temp_dir().join(format!("vikram-source-restore-{}", op.id));
+        assert!(!worktree.exists());
     }
 
     #[test]

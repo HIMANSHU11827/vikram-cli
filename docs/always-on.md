@@ -1,6 +1,6 @@
 # Always-on session — design
 
-**Partial** — the liveness switch (awake/dozing/asleep) is real, durable and audited; the "presence session" — one durable conversation every surface resolves to — does not exist, and no proactive turn lands in one.
+**Partial** — the liveness switch (awake/dozing/asleep) is real, durable and audited; the presence session now has a durable per-identity binding and a resolver (`Store::presence_session`, `vikram daemon presence` shows it), but chat surfaces do not yet resolve their turns into it.
 > Verified against `101895d` on 2026-11-27.
 
 Scope: how Vikram maintains a persistent, always-available presence without violating session
@@ -55,16 +55,25 @@ Not "the TUI runs forever." An always-on session is:
 
 ## 3. What is partial, and where it stops
 
-- **Process-down is not a state.** `Asleep` is an operator-set switch, not "the daemon died". There
-  is no heartbeat-staleness detector that writes a state on the next boot; `vikram daemon health`
-  reports `stale · pid N is gone` from the lock file instead.
-- **No presence session.** See §4.1. Nothing resolves "talk to Vikram" to a designated session, so
-  a TUI turn, a CLI one-shot, a gateway message and a voice turn are separate conversations that
-  share memory but not transcript.
-- **No proactive turn into a conversation.** Triggers fire and jobs run; a finished run is delivered
-  as a message into a session that may not exist (the daemon falls back to **Background reports**,
-  `postbox.rs`). That is delivery, not a turn taken on the assistant's own initiative in a shared
-  presence.
+- **Process-down is now detected once, at boot.** `Asleep` is still primarily an operator-set
+  switch, but on startup the daemon reads the previous lock owner *before* `Lock::acquire`
+  overwrites it (`Daemon::settle_stale_lock`): a lock naming a dead pid transitions presence to
+  `asleep` with a `presence.set` audit row and a recorded `stale-heartbeat` reason. A live pid,
+  a missing lock, or an unreadable file changes nothing — staleness is only acted on when it is
+  provable. `vikram daemon health` still reports `stale · pid N is gone` from the lock file.
+- **Presence session routing is mostly built.** Interactive `vikram chat` resolves a fresh
+  start to the recorded session (`presence.enabled`, default on; `--session <id>` and
+  `--fresh` still win), inbound gateway *DMs* resolve to it (groups/channels/threads keep
+  per-key sessions — the presence transcript is one shared conversation), and the TUI routes
+  its first launch to it (`SwitchSession` on the first snapshot; any later explicit pick
+  wins). Still separate: CLI one-shots (by design — `run_prepared` never resolves presence),
+  voice turns, and ACP `session/new` (an editor explicitly opening a session counts as the
+  operator choosing another).
+- **Proactive turns are routed into the presence session.** An event-driven agent job
+  (`on <trigger>` schedule, agent mode) runs its turn *in* it — the daemon resolves it at
+  dispatch (`Daemon::presence_session_for`) and `AgentRequest::in_session` submits there
+  instead of opening a fresh session. Clock-scheduled agent jobs, delegates and workflows
+  keep their own named sessions.
 - **No voice transport binding.** `vikram voice chat` opens the most recent session or a fresh one;
   it does not resolve to a presence session.
 
@@ -81,8 +90,16 @@ A designated `presence` session per user profile (config key, default on):
   lineage — memory scope bindings (`user:`, `project:`) are inherited, matching
   the fork-scope fix already landed.
 
-Status: **not implemented.** There is no `presence` config key; `Config` has no such field and no
-surface resolves a session.
+Status: **partially implemented.** The durable identity is built: `presence_sessions` binds one
+`SessionId` per (user, profile) scope — absent dimensions folded to the empty string — and
+`Store::presence_session(identity, cwd, model, now)` resolves it, creating the session lazily on
+first use, stamping it with the scope's user/profile like any other session, and rebinding when
+the recorded row was deleted. `vikram daemon presence` resolves and prints it. The
+`presence.enabled` config key exists (default on, settable via `vikram config set
+presence.enabled` and the settings panel). Four surfaces resolve through it: interactive
+`vikram chat` and gateway DMs via `crates/vikram-cli/src/presence.rs`, the TUI at launch via
+`crates/vikram-tui/src/presence.rs`, and event-driven daemon agent jobs at dispatch. Voice
+binding and fork-inheritance coverage remain.
 
 ### 4.2 A liveness model tied to the process
 
@@ -96,8 +113,9 @@ ambient three-state model driven by the process itself is still a target:
 | `dozing` | Runtime up, triggers suppressed (idle timeout) | policy |
 | `asleep` | Process down | exit/crash — detected on next boot via heartbeat staleness |
 
-Only the middle column's *delivery and work-start* half exists today, and it is set by the operator
-rather than observed. Transitions are audited (`presence.set`), which is the part that is built.
+The liveness half is operator-set; the *detection* half now exists: boot-time stale-lock
+settlement writes `asleep` when the previous owner is provably dead. Transitions are audited
+(`presence.set`), which is the part that was already built.
 
 ### 4.3 Proactive surface
 
@@ -142,7 +160,12 @@ Status: the trigger half is built; the "turn in the presence session" half is no
 - **Accept:** restart Vikram, send a message via CLI and via TUI — both land
   in the same session; `vikram sessions` shows one presence session per
   profile; tests cover lazy-create, resolution and fork inheritance.
-- **State:** not started.
+- **State:** in progress. The durable binding (`presence_sessions` table), the lazy resolver
+  (`Store::presence_session` / `vikram_daemon::presence::session`) and the inspect surface
+  (`vikram daemon presence` prints `presence session: <id> (Presence)`) are done and tested —
+  create-once, per-scope isolation, identity stamping, restart durability, rebind-after-delete.
+  Remaining: routing TUI and voice "talk to Vikram" turns into the resolved session (CLI
+  interactive and gateway DMs already do), plus fork-inheritance coverage.
 
 ### Phase B — liveness states + audit
 
@@ -151,16 +174,17 @@ Status: the trigger half is built; the "turn in the presence session" half is no
 - **Accept:** `vikram daemon presence` reports correct state across daemon
   start/stop; every transition writes an audit row; tests cover each
   transition and the stale-heartbeat path.
-- **State:** the states, commands, status line and audit are done; the
-  stale-heartbeat **detection** is not. (`CONTINUE.md` still lists this phase as
-  unchecked — that line is stale as of `101895d`.)
+- **State:** done — states, commands, status line, audit, and boot-time stale-heartbeat
+  detection (`settle_stale_lock`) are all implemented and tested.
 
 ### Phase C — proactive turns via triggers
 
 - Daemon triggers run bounded turns in the presence session under quiet-hours + permission
   policy.
-- **State:** triggers run, but they deliver a report into a conversation, not a turn in a presence
-  session.
+- **State:** built for the surfaces that should share it. Event-driven `agent` jobs resolve the
+  presence session at dispatch (`AgentRequest::session`); interactive `vikram chat`, gateway
+  DMs and the TUI launch resolve to it (`presence.enabled`, default on). Voice transport
+  binding remains open (Phase D).
 
 ### Phase D — voice as a transport
 

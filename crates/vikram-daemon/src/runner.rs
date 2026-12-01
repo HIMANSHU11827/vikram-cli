@@ -86,6 +86,12 @@ pub struct AgentRequest {
     /// Refuse, rather than wait for, anything that wants approval. A scheduled job has nobody to
     /// approve it, and silently granting it would be the runtime authorising itself.
     pub unattended: bool,
+    /// Run the turn in this existing session instead of opening a fresh one. Phase C routes
+    /// event-driven agent jobs here — the presence session — so a trigger's turn lands in the
+    /// one conversation the operator reads, while clock-scheduled jobs keep their own named
+    /// sessions. The session must already exist in the store; `submit` fails honestly if the
+    /// runtime did not load it.
+    pub session: Option<SessionId>,
 }
 
 impl AgentRequest {
@@ -95,7 +101,15 @@ impl AgentRequest {
             title: None,
             model: None,
             unattended: true,
+            session: None,
         }
+    }
+
+    /// Run the turn inside `session` rather than a job-owned one (the presence session for
+    /// event-driven work).
+    pub fn in_session(mut self, session: SessionId) -> Self {
+        self.session = Some(session);
+        self
     }
 
     pub fn title(mut self, title: impl Into<String>) -> Self {
@@ -142,9 +156,15 @@ async fn turn(config: Config, request: AgentRequest, title: String) -> RunOutcom
         ));
     }
 
-    let session = match handle.create_session(Some(title)) {
-        Ok(session) => session,
-        Err(err) => return RunOutcome::failed(format!("could not open a session: {err}")),
+    // A request that names a session (the presence session for event-driven work) continues
+    // that conversation; everything else opens a fresh one so scheduled work never lands
+    // inside a conversation somebody is having.
+    let session = match request.session.clone() {
+        Some(session) => session,
+        None => match handle.create_session(Some(title)) {
+            Ok(session) => session,
+            Err(err) => return RunOutcome::failed(format!("could not open a session: {err}")),
+        },
     };
     if let Some(model) = &request.model
         && let Err(err) = handle.set_model(&session, model.clone())

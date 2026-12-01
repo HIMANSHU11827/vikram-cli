@@ -20,6 +20,7 @@ mod memory_cmd;
 mod module_sdk;
 mod modules;
 mod plugins;
+mod presence;
 mod presets;
 mod registry;
 mod settings;
@@ -88,8 +89,13 @@ enum Command {
         /// Message text. If omitted, reads stdin.
         message: Vec<String>,
         /// Do not create or continue a session; always start a fresh one.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "session")]
         fresh: bool,
+        /// Continue this session instead of the usual pick: the presence session for an
+        /// interactive start with `presence.enabled`, the most recent one otherwise. An
+        /// explicit id always wins over presence routing.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
         /// Stay in the prompt: each line is one turn on the same session. `/help` lists the
         /// commands the prompt understands (`/new`, `/session <id>`, `/permissions <name>`, `/exit`).
         #[arg(long, short = 'i')]
@@ -1112,6 +1118,7 @@ fn main() -> std::process::ExitCode {
         Command::Chat {
             message,
             fresh,
+            session,
             interactive,
             image,
             json,
@@ -1134,7 +1141,8 @@ fn main() -> std::process::ExitCode {
                 } else {
                     Some(message.join(" "))
                 };
-                return run_async(chat::run_interactive(config, first, fresh));
+                let session = session.map(vikram_contracts::SessionId::new);
+                return run_async(chat::run_interactive(config, first, fresh, session));
             }
             let text = if message.is_empty() {
                 use std::io::{IsTerminal, Read};
@@ -1156,18 +1164,19 @@ fn main() -> std::process::ExitCode {
             } else {
                 message.join(" ")
             };
+            let session = session.map(vikram_contracts::SessionId::new);
             if json {
                 return std::process::ExitCode::from(
                     runtime()
-                        .block_on(chat::run_json(config, text, fresh, image))
+                        .block_on(chat::run_json(config, text, fresh, image, session))
                         .exit_code(),
                 );
             }
             let turn = async move {
                 if image.is_empty() {
-                    chat::run(config, text, fresh).await
+                    chat::run(config, text, fresh, session).await
                 } else {
-                    chat::run_with_images(config, text, fresh, image).await
+                    chat::run_with_images(config, text, fresh, image, session).await
                 }
             };
             exit_turn(runtime().block_on(turn))
@@ -1294,6 +1303,60 @@ fn run_tui(config: Config) -> std::process::ExitCode {
 
 fn open_store() -> Result<Store, String> {
     Store::open(&database_path()).map_err(|err| err.to_string())
+}
+
+/// Remove a deleted session's managed `sessions/<id>` directory — unless a surviving session's
+/// workspace binding still resolves inside it. A fork inherits the source's `workspace_path`
+/// verbatim, so the directory can outlive its creator while the fork still needs the files.
+fn remove_session_dir(store: &Store, session: &vikram_contracts::SessionId) {
+    let dir = vikram_runtime::config::vikram_home()
+        .join("sessions")
+        .join(session.as_str());
+    if !dir.is_dir() {
+        return;
+    }
+    let referenced = store
+        .session_workspace_paths()
+        .map(|rows| rows.iter().any(|(_, path)| path.starts_with(&dir)))
+        .unwrap_or(false);
+    if !referenced {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The sessions a user or profile deletion cascades away, so their managed directories can be
+/// reclaimed once the rows are gone. Must run before the delete: afterwards the ownership rows
+/// the answer was computed from no longer exist.
+fn doomed_session_ids(
+    store: &Store,
+    user: Option<&vikram_contracts::UserId>,
+    profile: Option<&vikram_contracts::ProfileId>,
+) -> Vec<vikram_contracts::SessionId> {
+    let profile_ids: Vec<vikram_contracts::ProfileId> = match user {
+        Some(user) => store
+            .list_profiles_by_user(user)
+            .map(|rows| rows.into_iter().map(|row| row.id).collect())
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    store
+        .list_all_sessions()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| {
+            store
+                .session_ownership(&row.id)
+                .map(|(owner, owner_profile)| {
+                    user.is_some_and(|u| owner.as_ref() == Some(u))
+                        || profile.is_some_and(|p| owner_profile.as_ref() == Some(p))
+                        || owner_profile
+                            .as_ref()
+                            .is_some_and(|p| profile_ids.contains(p))
+                })
+                .unwrap_or(false)
+        })
+        .map(|row| row.id)
+        .collect()
 }
 
 /// The durable allow-list: permissions a human approved once and chose to keep.
@@ -1515,12 +1578,10 @@ fn sessions(action: SessionsAction) -> std::process::ExitCode {
                     return Err(format!("session {id} not found"));
                 }
                 store.delete_session(&id).map_err(|e| e.to_string())?;
-                // Remove VIKRAM's own managed folder for the session. Project files are never
-                // touched: they live outside the sessions root and are only referenced by id.
-                let managed = vikram_home().join("sessions").join(id.as_str());
-                if managed.is_dir() {
-                    let _ = std::fs::remove_dir_all(&managed);
-                }
+                // Remove VIKRAM's own managed folder for the session — unless a surviving
+                // session (a fork inherits the source's workspace_path) still uses it.
+                // Project files are never touched: they live outside the sessions root.
+                remove_session_dir(&store, &id);
                 println!("removed {id}");
             }
         }
@@ -1819,7 +1880,13 @@ fn users(action: UsersAction) -> std::process::ExitCode {
                 if store.get_user(&id).map_err(|e| e.to_string())?.is_none() {
                     return Err(format!("user {id} not found"));
                 }
+                let doomed = doomed_session_ids(&store, Some(&id), None);
                 store.delete_user(&id).map_err(|e| e.to_string())?;
+                // The cascade dropped the session rows; reclaim each managed directory the same
+                // way `sessions rm` does, forks' shared workspaces included.
+                for session in doomed {
+                    remove_session_dir(&store, &session);
+                }
                 println!("removed {id}");
             }
         }
@@ -1878,7 +1945,11 @@ fn profiles(action: ProfilesAction) -> std::process::ExitCode {
                 if store.get_profile(&id).map_err(|e| e.to_string())?.is_none() {
                     return Err(format!("profile {id} not found"));
                 }
+                let doomed = doomed_session_ids(&store, None, Some(&id));
                 store.delete_profile(&id).map_err(|e| e.to_string())?;
+                for session in doomed {
+                    remove_session_dir(&store, &session);
+                }
                 println!("removed {id}");
             }
         }
