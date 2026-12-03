@@ -7,6 +7,8 @@
 
 use futures_util::StreamExt;
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use tokio::sync::oneshot;
@@ -2142,7 +2144,13 @@ pub(crate) async fn run_turn(
     // Watches the run of failures so the model can be handed a different plan. It never blocks a
     // call: a ✗ is information, and a turn that runs out of permitted attempts answers in promises.
     let mut guard = RepeatGuard::new();
-    let mut repair = AutoRepair::new();
+    let mut repair = AutoRepair::new(
+        inner
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .verify_repair_limit,
+    );
     let mut step_notice_sent = false;
     let mut live_metrics = Instant::now();
     let mut written: Vec<std::path::PathBuf> = Vec::new();
@@ -3746,7 +3754,7 @@ pub(crate) async fn run_turn(
                     note_verification_failure(&inner, &content);
                 }
                 if repair_verdict.is_nothing() {
-                    repair_verdict = repair.observe(ok, &content);
+                    repair_verdict = repair.observe(ok, &content, edits_this_turn);
                 }
             } else if !ok {
                 growth.record_failure(&call.name, &content);
@@ -3879,11 +3887,13 @@ pub(crate) async fn run_turn(
             break;
         }
 
-        // One failed verification, one chance to fix it. The verifier already names the step, the
-        // command, the failure kind, the files and a bounded excerpt, and the model has just read
-        // that result; handing the instruction back as a host message is the difference between
-        // advice and a fix attempt. The turn may still have provider rounds, or the nudge would be
-        // a message nobody answers.
+        // A failed verification buys a bounded number of chances to fix it. The verifier already
+        // names the step, the command, the failure kind, the files and a bounded excerpt, and the
+        // model has just read that result; handing the instruction back as a host message is the
+        // difference between advice and a fix attempt. Each hand-back must carry new information:
+        // an identical failure with no edit earns one stronger instruction instead of a credit,
+        // and identical failures that keep repeating stop the loop. The turn may still have
+        // provider rounds, or the nudge would be a message nobody answers.
         match repair_verdict {
             RepairVerdict::Retry {
                 instruction,
@@ -3893,9 +3903,11 @@ pub(crate) async fn run_turn(
                 inner.emit(RuntimeEvent::Notice {
                     level: NoticeLevel::Info,
                     text: format!(
-                        "verify failed ({kind}): the repair instruction naming {} was handed back \
-                         to the model once",
-                        files.join(", ")
+                        "verify failed ({kind}): the repair instruction naming {} was handed \
+                         back to the model (repair {} of {})",
+                        files.join(", "),
+                        repair.used + 1,
+                        repair.limit
                     ),
                 });
                 let msg = Message::text(Role::User, repair_prompt(&instruction), Trust::Host);
@@ -3911,12 +3923,52 @@ pub(crate) async fn run_turn(
                 });
                 repair.hand_back();
             }
+            RepairVerdict::Repeat { kind } if steps_used < max_steps => {
+                inner.emit(RuntimeEvent::Notice {
+                    level: NoticeLevel::Info,
+                    text: format!(
+                        "verify failed again ({kind}) with no file edited since — handed back a \
+                         stronger instruction without spending a repair"
+                    ),
+                });
+                let msg = Message::text(Role::User, repeat_prompt(&kind), Trust::Host);
+                session.push_message(msg.clone(), now_ms());
+                inner.journal(
+                    &session.id,
+                    RecordKind::Message,
+                    serde_json::json!({"message": msg}),
+                );
+                inner.emit(RuntimeEvent::MessageCommitted {
+                    session: session.id.clone(),
+                    message: msg,
+                });
+                repair.hand_back_repeat();
+            }
+            RepairVerdict::Stalled { kind } => {
+                inner.journal(
+                    &session.id,
+                    RecordKind::Status,
+                    serde_json::json!({
+                        "turn": turn.as_str(),
+                        "turn_verify": "stalled",
+                        "kind": kind,
+                    }),
+                );
+                inner.emit(RuntimeEvent::Notice {
+                    level: NoticeLevel::Warn,
+                    text: format!(
+                        "verify has failed {MAX_IDENTICAL_FAILURES} times in a row with the \
+                         identical failure ({kind}) — auto-repair stopped; the failure is \
+                         reported as it stands"
+                    ),
+                });
+            }
             RepairVerdict::StillFailing { kind } => {
                 inner.emit(RuntimeEvent::Notice {
                     level: NoticeLevel::Warn,
                     text: format!(
-                        "verify failed again ({kind}) after the repair instruction was handed back \
-                         once — not retried again; the failure is reported as it stands"
+                        "verify failed again ({kind}) after the repair instruction was handed \
+                         back — not retried again; the failure is reported as it stands"
                     ),
                 });
             }
@@ -4155,6 +4207,16 @@ enum RepairVerdict {
         kind: String,
         files: Vec<String>,
     },
+    /// The identical failure came back with no edit in between: the repair budget is not spent
+    /// again, but the model is told once to change approach rather than re-run the same check.
+    Repeat {
+        kind: String,
+    },
+    /// Identical failures hit the loop cap: no more repairs are handed back; the failure is
+    /// reported as it stands and the operator is warned.
+    Stalled {
+        kind: String,
+    },
     StillFailing {
         kind: String,
     },
@@ -4197,53 +4259,137 @@ fn verify_repair(content: &str) -> Option<VerifyRepair> {
     })
 }
 
-/// The turn's one automatic repair. State is local to the turn: no flag survives it, so a later
-/// turn starts clean, and one failed `verify` buys exactly one handed-back instruction.
+/// The identity of a failure: kind, the files it names, and a hash of the first error line in
+/// the bounded output the instruction carries. Two runs that fail the same way hash the same;
+/// a failure that moved hashes differently, which is what makes a retry worth a credit.
+fn verify_signature(repair: &VerifyRepair) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    repair.kind.hash(&mut hasher);
+    repair.files.hash(&mut hasher);
+    let excerpt = repair
+        .instruction
+        .split_once('\n')
+        .map(|(_, tail)| tail)
+        .unwrap_or_default();
+    excerpt
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    hasher.finish()
+}
+
+/// How many consecutive `verify` failures with an identical signature stop the repair loop.
+/// Identical means same kind, same files, same first error line: the failure the last
+/// instruction named is the failure the next run produced, so another identical report is a
+/// loop, not progress.
+const MAX_IDENTICAL_FAILURES: u32 = 3;
+
+/// The turn's bounded verify-repair loop. State is local to the turn: no flag survives it, so a
+/// later turn starts clean. Up to `limit` repairs may be handed back; a repeated identical
+/// failure with no intervening edit buys one stronger instruction instead of a credit, and
+/// [`MAX_IDENTICAL_FAILURES`] identical failures in a row stop the loop outright.
 struct AutoRepair {
-    retried: bool,
+    limit: u32,
+    used: u32,
     awaiting: bool,
+    last_sig: Option<u64>,
+    last_edits: u64,
+    repeats: u32,
+    repeat_warned: bool,
+    stalled: bool,
 }
 
 impl AutoRepair {
-    fn new() -> Self {
+    fn new(limit: u32) -> Self {
         Self {
-            retried: false,
+            limit,
+            used: 0,
             awaiting: false,
+            last_sig: None,
+            last_edits: 0,
+            repeats: 0,
+            repeat_warned: false,
+            stalled: false,
         }
     }
 
-    /// Classifies one `verify` result. Only the first failed call of the turn is a retry candidate;
-    /// after that, the next failure is reported and a later one is ignored, because the turn already
-    /// spent its one chance to fix what the verifier named.
-    fn observe(&mut self, ok: bool, content: &str) -> RepairVerdict {
+    /// Classifies one `verify` result. A failure whose signature differs from the last one — or
+    /// that follows an edit — is new information and may buy a repair while the budget lasts.
+    /// The same signature with no edit in between is the same information again: it earns the
+    /// one stronger instruction, then the failure is reported. `edits` is the turn's count of
+    /// successful tree edits, so "no intervening edit" is measured, not assumed.
+    fn observe(&mut self, ok: bool, content: &str, edits: u64) -> RepairVerdict {
         if ok {
             self.awaiting = false;
+            self.repeats = 0;
+            self.last_sig = None;
+            self.last_edits = edits;
+            self.repeat_warned = false;
+            self.stalled = false;
             return RepairVerdict::Nothing;
         }
-        if self.retried {
-            if !self.awaiting {
-                return RepairVerdict::Nothing;
-            }
-            self.awaiting = false;
-            let kind = verification_failure(content)
-                .map(|(kind, _)| kind)
-                .unwrap_or_else(|| "unknown".to_owned());
-            return RepairVerdict::StillFailing { kind };
+        let was_awaiting = self.awaiting;
+        self.awaiting = false;
+        let repair = verify_repair(content);
+        let sig = repair.as_ref().map(verify_signature);
+        let same_failure = matches!((sig, self.last_sig), (Some(a), Some(b)) if a == b);
+        if same_failure {
+            self.repeats += 1;
+        } else {
+            self.repeats = u32::from(sig.is_some());
+            self.repeat_warned = false;
+            self.stalled = false;
         }
-        match verify_repair(content) {
-            Some(repair) => RepairVerdict::Retry {
+        // The tree did not move between the two failures, so the identical report is the same
+        // evidence rerun — not a new attempt that deserves a fresh instruction.
+        let no_progress = same_failure && edits == self.last_edits;
+        self.last_sig = sig;
+        self.last_edits = edits;
+        let kind = || {
+            verification_failure(content)
+                .map(|(kind, _)| kind)
+                .unwrap_or_else(|| "unknown".to_owned())
+        };
+        if self.stalled {
+            return RepairVerdict::Nothing;
+        }
+        if self.repeats >= MAX_IDENTICAL_FAILURES {
+            self.stalled = true;
+            return RepairVerdict::Stalled { kind: kind() };
+        }
+        if no_progress {
+            if self.repeat_warned {
+                return RepairVerdict::StillFailing { kind: kind() };
+            }
+            self.repeat_warned = true;
+            return RepairVerdict::Repeat { kind: kind() };
+        }
+        if self.used < self.limit
+            && let Some(repair) = repair
+        {
+            return RepairVerdict::Retry {
                 instruction: repair.instruction,
                 kind: repair.kind,
                 files: repair.files,
-            },
-            None => RepairVerdict::Nothing,
+            };
         }
+        if was_awaiting {
+            return RepairVerdict::StillFailing { kind: kind() };
+        }
+        RepairVerdict::Nothing
     }
 
-    /// Records that the instruction was actually pushed into the transcript, which is what makes it
-    /// the one retry this turn gets.
+    /// Records that the instruction was actually pushed into the transcript, which is what makes
+    /// it one of the repairs this turn spends.
     fn hand_back(&mut self) {
-        self.retried = true;
+        self.used += 1;
+        self.awaiting = true;
+    }
+
+    /// The repeated-failure instruction spends no repair credit, but it is still a hand-back:
+    /// the next `verify` result is the verdict on it.
+    fn hand_back_repeat(&mut self) {
         self.awaiting = true;
     }
 }
@@ -4256,6 +4402,17 @@ fn repair_prompt(instruction: &str) -> String {
         "verify failed. {instruction}\n\
          Fix the cause it names in the files above, then run `verify` again. Do not only describe \
          the fix."
+    )
+}
+
+/// The host message the model reads when the *same* failure comes back with no edit in between.
+/// The first instruction already named the fix, so repeating it buys nothing; this one names the
+/// change of approach instead.
+fn repeat_prompt(kind: &str) -> String {
+    format!(
+        "verify failed again with the identical failure ({kind}) and no file was edited since. \
+         The same instruction will not fix it. Read the failing code, try a different fix, or \
+         report plainly what is blocking you."
     )
 }
 
@@ -12510,11 +12667,17 @@ mod tests {
     /// JSON carrying the repair instruction the turn reads back. Each call pops the next report, so
     /// one turn can be driven through two distinct failures.
     struct RepairVerifyStub {
-        reports: Mutex<VecDeque<String>>,
+        reports: Mutex<VecDeque<(String, bool)>>,
     }
 
     impl RepairVerifyStub {
         fn new(reports: Vec<String>) -> Self {
+            Self {
+                reports: Mutex::new(reports.into_iter().map(|report| (report, false)).collect()),
+            }
+        }
+
+        fn with_outcomes(reports: Vec<(String, bool)>) -> Self {
             Self {
                 reports: Mutex::new(reports.into()),
             }
@@ -12545,13 +12708,13 @@ mod tests {
             _args: &serde_json::Value,
             _ctx: &ToolContext,
         ) -> Result<ToolOutput, VikramError> {
-            let content = self
+            let (content, ok) = self
                 .reports
                 .lock()
                 .expect("reports lock")
                 .pop_front()
-                .unwrap_or_else(|| "verify: FAIL step=build kind=unknown".to_owned());
-            Ok(ToolOutput { content, ok: false })
+                .unwrap_or_else(|| ("verify: FAIL step=build kind=unknown".to_owned(), false));
+            Ok(ToolOutput { content, ok })
         }
     }
 
@@ -12603,7 +12766,7 @@ mod tests {
     /// whose JSON never arrived, are both reported by the tool and not handed back.
     #[test]
     fn a_repair_with_no_named_file_is_not_handed_back() {
-        let mut repair = AutoRepair::new();
+        let mut repair = AutoRepair::new(3);
         let report = format!(
             "verify: FAIL step=build kind=compile_error\n{}",
             serde_json::json!({
@@ -12618,17 +12781,117 @@ mod tests {
             })
         );
         assert!(
-            matches!(repair.observe(false, &report), RepairVerdict::Nothing),
+            matches!(repair.observe(false, &report, 0), RepairVerdict::Nothing),
             "a repair that names no file buys no round"
         );
         assert!(
             matches!(
-                repair.observe(false, "verify: FAIL step=build kind=compile_error"),
+                repair.observe(false, "verify: FAIL step=build kind=compile_error", 0),
                 RepairVerdict::Nothing
             ),
             "a report without a parseable payload buys no round"
         );
-        assert!(!repair.retried, "nothing was handed back");
+        assert_eq!(repair.used, 0, "nothing was handed back");
+    }
+
+    /// The budget is the bound: each *distinct* failure buys a repair while credits last, and
+    /// the failure after the budget is spent is only reported.
+    #[test]
+    fn the_repair_budget_bounds_distinct_failures() {
+        let mut repair = AutoRepair::new(2);
+        let first = failed_verify_report("build", "compile_error", "src/main.rs");
+        let second = failed_verify_report("test", "test_failure", "crates/app/tests/it.rs");
+        let third = failed_verify_report("lint", "lint_error", "src/lib.rs");
+        assert!(matches!(
+            repair.observe(false, &first, 0),
+            RepairVerdict::Retry { .. }
+        ));
+        repair.hand_back();
+        assert!(matches!(
+            repair.observe(false, &second, 1),
+            RepairVerdict::Retry { .. }
+        ));
+        repair.hand_back();
+        assert!(matches!(
+            repair.observe(false, &third, 2),
+            RepairVerdict::StillFailing { .. }
+        ));
+        assert_eq!(repair.used, 2, "the budget was spent exactly");
+    }
+
+    /// The same failure with no edit in between is the same information rerun: it earns the one
+    /// stronger instruction, then the identical-failure cap stops the loop — none of it spends
+    /// a repair credit.
+    #[test]
+    fn an_identical_failure_without_an_edit_spends_no_credit() {
+        let mut repair = AutoRepair::new(3);
+        let report = failed_verify_report("build", "compile_error", "src/main.rs");
+        assert!(matches!(
+            repair.observe(false, &report, 0),
+            RepairVerdict::Retry { .. }
+        ));
+        repair.hand_back();
+        assert!(matches!(
+            repair.observe(false, &report, 0),
+            RepairVerdict::Repeat { .. }
+        ));
+        repair.hand_back_repeat();
+        assert!(matches!(
+            repair.observe(false, &report, 0),
+            RepairVerdict::Stalled { .. }
+        ));
+        assert_eq!(repair.used, 1, "the repeat and the stall spent no credit");
+        // Once stalled, further identical failures are only reported.
+        assert!(matches!(
+            repair.observe(false, &report, 0),
+            RepairVerdict::Nothing
+        ));
+    }
+
+    /// An edit between two identical failures is new information: the signature matches but the
+    /// tree moved, so the retry is earned — until the identical-failure cap stops the loop.
+    #[test]
+    fn an_identical_failure_after_an_edit_is_new_information() {
+        let mut repair = AutoRepair::new(3);
+        let report = failed_verify_report("build", "compile_error", "src/main.rs");
+        assert!(matches!(
+            repair.observe(false, &report, 0),
+            RepairVerdict::Retry { .. }
+        ));
+        repair.hand_back();
+        assert!(matches!(
+            repair.observe(false, &report, 1),
+            RepairVerdict::Retry { .. }
+        ));
+        repair.hand_back();
+        assert!(matches!(
+            repair.observe(false, &report, 2),
+            RepairVerdict::Stalled { .. }
+        ));
+        assert_eq!(repair.used, 2);
+    }
+
+    /// A pass clears the streak: the next failure is judged on its own signature, and a spent
+    /// budget still reports rather than repairs.
+    #[test]
+    fn a_passing_verify_resets_the_repair_loop() {
+        let mut repair = AutoRepair::new(1);
+        let report = failed_verify_report("build", "compile_error", "src/main.rs");
+        assert!(matches!(
+            repair.observe(false, &report, 0),
+            RepairVerdict::Retry { .. }
+        ));
+        repair.hand_back();
+        assert!(matches!(
+            repair.observe(true, "verify: PASS\n{\"ok\":true}", 0),
+            RepairVerdict::Nothing
+        ));
+        let other = failed_verify_report("test", "test_failure", "crates/app/tests/it.rs");
+        assert!(matches!(
+            repair.observe(false, &other, 0),
+            RepairVerdict::Nothing
+        ));
+        assert_eq!(repair.used, 1);
     }
 
     /// The verifier names the file, the turn hands that instruction back inside the same turn, and
@@ -12702,7 +12965,7 @@ mod tests {
         assert_eq!(
             notices
                 .iter()
-                .filter(|notice| notice.contains("handed back to the model once"))
+                .filter(|notice| notice.contains("handed back to the model"))
                 .count(),
             1,
             "{notices:?}"
@@ -12715,12 +12978,14 @@ mod tests {
         );
     }
 
-    /// The one retry is the whole budget: a second failing `verify` in the same turn reports, it
-    /// does not buy another round.
+    /// A spent repair budget is the whole bound: with `verify_repair_limit` at one, a second
+    /// failing `verify` in the same turn reports, it does not buy another round.
     #[tokio::test]
     async fn a_second_failing_verify_in_the_same_turn_is_not_retried() {
         let dir = tempfile::tempdir().expect("temp dir");
         let _home = isolated_home(dir.path());
+        let mut config = config_for(dir.path());
+        config.verify_repair_limit = 1;
         let verify = || ToolCall::new("verify", serde_json::json!({"expect": ["fn handle_poll"]}));
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![ProviderEvent::ToolCall(verify()), finished()],
@@ -12731,7 +12996,7 @@ mod tests {
             ],
         ]));
         let model: Arc<dyn Provider> = provider.clone();
-        let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
+        let runtime = Runtime::start_with_provider(config, model)
             .await
             .expect("runtime starts");
         let handle = runtime.handle();
@@ -12779,7 +13044,7 @@ mod tests {
         assert_eq!(
             notices
                 .iter()
-                .filter(|notice| notice.contains("handed back to the model once"))
+                .filter(|notice| notice.contains("handed back to the model"))
                 .count(),
             1,
             "{notices:?}"
@@ -12841,7 +13106,223 @@ mod tests {
         assert!(
             !notices
                 .iter()
-                .any(|notice| notice.contains("handed back to the model once")),
+                .any(|notice| notice.contains("handed back to the model")),
+            "{notices:?}"
+        );
+    }
+
+    /// Each distinct failure buys its own repair while the budget lasts: three different
+    /// failures in one turn are handed back three times, once apiece.
+    #[tokio::test]
+    async fn distinct_verify_failures_each_buy_a_repair() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let verify = || ToolCall::new("verify", serde_json::json!({"expect": ["fn handle_poll"]}));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ProviderEvent::ToolCall(verify()), finished()],
+            vec![ProviderEvent::ToolCall(verify()), finished()],
+            vec![ProviderEvent::ToolCall(verify()), finished()],
+            vec![
+                ProviderEvent::TextDelta("still does not compile".into()),
+                finished(),
+            ],
+        ]));
+        let model: Arc<dyn Provider> = provider.clone();
+        let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
+            .await
+            .expect("runtime starts");
+        let handle = runtime.handle();
+        handle
+            .inner
+            .tools
+            .register(Box::new(RepairVerifyStub::new(vec![
+                failed_verify_report("build", "compile_error", "src/main.rs"),
+                failed_verify_report("test", "test_failure", "crates/app/tests/it.rs"),
+                failed_verify_report("lint", "lint_error", "src/lib.rs"),
+            ])));
+        let mut events = handle.events();
+        let session = named_session(&handle);
+        handle
+            .submit(&session, "prove the change".into())
+            .expect("the turn is accepted");
+        let notices = drain_turn_notices(&mut events).await;
+
+        let requests = provider.taken();
+        assert_eq!(
+            requests.len(),
+            4,
+            "three verify rounds plus the answer: {requests:?}"
+        );
+        for (index, expected) in [(1, 1), (2, 2), (3, 3)] {
+            assert_eq!(
+                repair_prompts(&requests[index]).len(),
+                expected,
+                "request {index} carries {expected} repair instruction(s): {:?}",
+                requests[index]
+                    .iter()
+                    .map(Message::text_body)
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|notice| notice.contains("handed back to the model"))
+                .count(),
+            3,
+            "{notices:?}"
+        );
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.contains("repair 3 of 3")),
+            "the last hand-back names the budget it spent: {notices:?}"
+        );
+    }
+
+    /// The same failure with no edit earns one stronger instruction — it does not spend a
+    /// repair — and the third identical failure stops the loop with a warning instead of
+    /// another round.
+    #[tokio::test]
+    async fn an_identical_verify_failure_does_not_loop_forever() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let verify = || ToolCall::new("verify", serde_json::json!({"expect": ["fn handle_poll"]}));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ProviderEvent::ToolCall(verify()), finished()],
+            vec![ProviderEvent::ToolCall(verify()), finished()],
+            vec![ProviderEvent::ToolCall(verify()), finished()],
+            vec![
+                ProviderEvent::TextDelta("cannot make it pass".into()),
+                finished(),
+            ],
+        ]));
+        let model: Arc<dyn Provider> = provider.clone();
+        let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
+            .await
+            .expect("runtime starts");
+        let handle = runtime.handle();
+        let report = failed_verify_report("build", "compile_error", "src/main.rs");
+        handle
+            .inner
+            .tools
+            .register(Box::new(RepairVerifyStub::new(vec![
+                report.clone(),
+                report.clone(),
+                report,
+            ])));
+        let mut events = handle.events();
+        let session = named_session(&handle);
+        handle
+            .submit(&session, "prove the change".into())
+            .expect("the turn is accepted");
+        let notices = drain_turn_notices(&mut events).await;
+
+        let requests = provider.taken();
+        assert_eq!(
+            requests.len(),
+            4,
+            "three verify rounds plus the answer: {requests:?}"
+        );
+        assert_eq!(
+            repair_prompts(&requests[1]).len(),
+            1,
+            "the first failure is handed back"
+        );
+        // The stronger instruction rides every request after it is sent; it must appear exactly
+        // once per transcript, never twice.
+        for request in &requests[2..] {
+            let stronger = request
+                .iter()
+                .filter(|message| message.role == Role::User)
+                .filter(|message| {
+                    message
+                        .text_body()
+                        .starts_with("verify failed again with the identical failure")
+                })
+                .count();
+            assert_eq!(stronger, 1, "the stronger instruction is sent once");
+        }
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|notice| notice.contains("stronger instruction"))
+                .count(),
+            1,
+            "{notices:?}"
+        );
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|notice| notice.contains("auto-repair stopped"))
+                .count(),
+            1,
+            "{notices:?}"
+        );
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|notice| notice.contains("handed back to the model"))
+                .count(),
+            1,
+            "only the first failure spent a repair: {notices:?}"
+        );
+    }
+
+    /// A verify that passes after a repair is the turn's verification: the closing claim is not
+    /// second-guessed as unproved.
+    #[tokio::test]
+    async fn a_verify_that_passes_after_repair_marks_the_turn_verified() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let verify = || ToolCall::new("verify", serde_json::json!({"expect": ["fn handle_poll"]}));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ProviderEvent::ToolCall(verify()), finished()],
+            vec![ProviderEvent::ToolCall(verify()), finished()],
+            vec![
+                ProviderEvent::TextDelta("the build passes now".into()),
+                finished(),
+            ],
+        ]));
+        let model: Arc<dyn Provider> = provider.clone();
+        let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
+            .await
+            .expect("runtime starts");
+        let handle = runtime.handle();
+        handle
+            .inner
+            .tools
+            .register(Box::new(RepairVerifyStub::with_outcomes(vec![
+                (
+                    failed_verify_report("build", "compile_error", "src/main.rs"),
+                    false,
+                ),
+                ("verify: PASS\n{\"ok\":true}".to_owned(), true),
+            ])));
+        let mut events = handle.events();
+        let session = named_session(&handle);
+        handle
+            .submit(&session, "prove the change".into())
+            .expect("the turn is accepted");
+        let notices = drain_turn_notices(&mut events).await;
+
+        let requests = provider.taken();
+        assert_eq!(requests.len(), 3, "verify, verify, answer: {requests:?}");
+        assert_eq!(
+            repair_prompts(&requests[1]).len(),
+            1,
+            "the failure was handed back once"
+        );
+        assert!(
+            !notices
+                .iter()
+                .any(|notice| notice.contains("claims the work was verified")),
+            "a passed verify is the evidence the claim stands on: {notices:?}"
+        );
+        assert!(
+            !notices
+                .iter()
+                .any(|notice| notice.contains("verify failed again")),
             "{notices:?}"
         );
     }

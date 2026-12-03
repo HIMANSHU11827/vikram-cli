@@ -6,7 +6,7 @@
 (no second source of truth). Every command accepts the global flags `--ascii`, `--model`,
 `--base-url`, `--workspace` and `--permission` (`--mode` remains as a hidden alias; all declared
 `global = true` in `crates/vikram-cli/src/main.rs`). `--permission` takes a posture name —
-`ask`, `accept edit`, `plan`, `auto`, `unattended`, `bypass`, `allow list`; earlier spellings
+`ask`, `accept edit`, `plan`, `auto`, `auto safe`, `unattended`, `bypass`, `allow list`; earlier spellings
 (`edit-ok`, `smart`, `yolo`, `allow-list`) still parse.
 
 ## Command groups
@@ -15,7 +15,7 @@
 |---|---|
 | surfaces | `tui`, `web`, `chat`, `steer`, `companion` |
 | conversation | `sessions`, `usage`, `project`, `workspace`, `checkpoints`, `files` |
-| identity | `users`, `profiles`, `entities`, `bots`, `hive`, `tickets` |
+| identity | `users`, `login`, `logout`, `whoami`, `profiles`, `entities`, `bots`, `hive`, `tickets` |
 | runtime | `config`, `presets`, `doctor`, `allow`, `tools`, `init` |
 | extensibility | `mcp`, `skills`, `plugins`, `transforms`, `modules`, `registry`, `module` |
 | learning | `learning`, `evolution`, `memory` |
@@ -30,6 +30,10 @@
   keeps a prompt on the same session (`/new`, `/session`, `/permissions`, `/exit`); `--fresh` always
   starts a new one; `--image PATH` attaches a local image (repeatable).
 - `vikram steer <id> "..."` — steer a session that is already running.
+- `vikram users new <name> --role owner|user` — create an account (prompts for the web/CLI
+  password); `users passwd` resets it, `users role` changes the role, `users list` shows both.
+- `vikram login --user <name>` / `whoami` / `logout` — sign the CLI in as the same account the
+  browser uses. Sign-in sets the active identity, so new sessions are stamped with that user.
 - `vikram web [--port N] [--listen ADDR]` — serve the same TUI to a browser tab: a PTY child, a
   WebSocket, and xterm.js. Loopback and token-authenticated by default; a non-loopback bind needs
   `--public` plus direct TLS or `--trust-proxy`. See [`web.md`](web.md).

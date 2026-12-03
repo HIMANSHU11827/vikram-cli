@@ -23,7 +23,7 @@ pub use message::{Block, ImageSource, Message, Role, ToolCall};
 pub use meter::{CancellationToken, TokenMeter};
 pub use policy::{
     ActionKind, Decision, PermissionMode, PermissionPolicy, PermissionRequest, Posture,
-    RuleOutcome, SideEffect, amendment_for,
+    RuleOutcome, SideEffect, amendment_for, is_command_verb,
 };
 pub use trust::Trust;
 pub use version::{

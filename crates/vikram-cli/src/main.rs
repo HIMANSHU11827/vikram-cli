@@ -21,6 +21,7 @@ mod link;
 mod memory_cmd;
 mod module_sdk;
 mod modules;
+mod password;
 mod plugins;
 mod presence;
 mod presets;
@@ -37,6 +38,7 @@ mod web;
 mod workers;
 
 use clap::{Parser, Subcommand};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use vikram_runtime::config::{Config, database_path, vikram_home};
@@ -67,8 +69,8 @@ struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     workspace: Option<PathBuf>,
 
-    /// Permission method for this process: ask, accept edit, plan, auto, unattended, bypass,
-    /// allow list. A method refused by a layer above this runtime is an error, never a fallback.
+    /// Permission method for this process: ask, accept edit, plan, auto, auto safe, unattended,
+    /// bypass, allow list. A method refused by a layer above this runtime is an error, never a fallback.
     ///
     /// `--mode` stays as a hidden alias so existing invocations keep working; it is no longer
     /// shown, because the permission methods are the only "modes" this product had.
@@ -103,9 +105,12 @@ enum Command {
         /// Address to bind. Loopback unless you also pass --public.
         #[arg(long, default_value = "127.0.0.1")]
         listen: String,
-        /// Environment variable holding the access token.
-        #[arg(long, default_value = "VIKRAM_WEB_TOKEN")]
-        token_env: String,
+        /// Starting posture for `user` accounts; owners keep the configured posture.
+        #[arg(long, default_value = "ask")]
+        user_permission: String,
+        /// Do not open the page in this machine's browser.
+        #[arg(long)]
+        no_open: bool,
         /// Allow binding a non-loopback address. Requires TLS or --trust-proxy.
         #[arg(long)]
         public: bool,
@@ -337,6 +342,19 @@ enum Command {
         #[command(subcommand)]
         action: UsersAction,
     },
+    /// Sign in to the CLI as a Vikram user (the same accounts as `vikram web`).
+    Login {
+        /// Account name. Asked for when stdin is a terminal.
+        #[arg(long, value_name = "NAME")]
+        user: Option<String>,
+        /// Read the password from stdin instead of prompting.
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Show the account this CLI is acting as.
+    Whoami,
+    /// Forget the local CLI sign-in. The account and its data stay.
+    Logout,
     /// Manage user profiles.
     Profiles {
         #[command(subcommand)]
@@ -493,10 +511,34 @@ enum BotsAction {
 
 #[derive(Debug, Subcommand)]
 enum UsersAction {
-    /// List users.
+    /// List users, their role, and whether they can sign in.
     List,
-    /// Create a user.
-    New { name: String },
+    /// Create a user. Prompts for a web password unless told otherwise.
+    New {
+        name: String,
+        /// `owner` (the server's posture) or `user` (the --user-permission posture).
+        #[arg(long, default_value = "user")]
+        role: String,
+        /// Read the password from stdin instead of prompting.
+        #[arg(long)]
+        password_stdin: bool,
+        /// Create the user without a web password.
+        #[arg(long)]
+        no_password: bool,
+    },
+    /// Set or reset a user's web password (prompts twice).
+    Passwd {
+        /// User id or exact name.
+        user: String,
+        /// Also set the role: owner or user.
+        #[arg(long)]
+        role: Option<String>,
+        /// Read the password from stdin instead of prompting.
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Change a user's role without touching the password.
+    Role { user: String, role: String },
     /// Rename a user.
     Rename { id: String, name: String },
     /// Delete a user and their data.
@@ -1353,7 +1395,8 @@ fn main() -> std::process::ExitCode {
         Command::Web {
             port,
             listen,
-            token_env,
+            user_permission,
+            no_open,
             public,
             trust_proxy,
             tls_cert,
@@ -1363,14 +1406,14 @@ fn main() -> std::process::ExitCode {
         } => run_async(web::run(web::Options {
             listen,
             port,
-            token_env,
             public,
             trust_proxy,
             tls_cert,
             tls_key,
             allow_host,
             command,
-            token: None,
+            user_permission,
+            open_browser: !no_open,
         })),
         Command::Chat {
             message,
@@ -1564,6 +1607,12 @@ fn main() -> std::process::ExitCode {
         }
         Command::Module { action } => exit(module_sdk::run(action)),
         Command::Users { action } => users(action),
+        Command::Login {
+            user,
+            password_stdin,
+        } => exit(sign_in(user, password_stdin)),
+        Command::Whoami => exit(whoami()),
+        Command::Logout => exit(sign_out()),
         Command::Profiles { action } => profiles(action),
         Command::Entities { action } => entities(action),
         Command::Hive { action } => run_async(hive(action)),
@@ -2426,6 +2475,179 @@ fn bots(action: BotsAction) -> std::process::ExitCode {
     exit(result)
 }
 
+/// The same account and password the browser uses, applied to the local CLI: the active identity
+/// is what stamps new sessions, entities and memory to a user.
+fn sign_in(user: Option<String>, password_stdin: bool) -> Result<(), String> {
+    use std::io::Write;
+
+    let store = open_store()?;
+    let name = match user {
+        Some(name) => name,
+        None if std::io::stdin().is_terminal() => {
+            print!("Username: ");
+            std::io::stdout().flush().map_err(|e| e.to_string())?;
+            let mut line = String::new();
+            std::io::stdin()
+                .read_line(&mut line)
+                .map_err(|e| format!("cannot read the username: {e}"))?;
+            line.trim().to_owned()
+        }
+        None => return Err("pass --user <name> when stdin is not a terminal".to_owned()),
+    };
+    if name.trim().is_empty() {
+        return Err("username is empty".to_owned());
+    }
+    let credential = store
+        .find_user_credential(name.trim())
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| {
+            format!(
+                "no account `{}` can sign in; create one with `vikram users new {} --role owner`",
+                name.trim(),
+                name.trim()
+            )
+        })?;
+    let entered = if password_stdin {
+        password::read_stdin_line()?
+    } else {
+        password::prompt("Password: ")?
+    };
+    if !password::verify(
+        &entered,
+        &credential.password_salt,
+        &credential.password_hash,
+        credential.password_iters,
+    ) {
+        return Err("username or password is not correct".to_owned());
+    }
+
+    let profile = match store
+        .list_profiles_by_user(&credential.user.id)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .next()
+    {
+        Some(profile) => profile.id,
+        None => {
+            store
+                .create_profile(
+                    &credential.user.id,
+                    "default",
+                    vikram_runtime::types::now_ms(),
+                )
+                .map_err(|e| e.to_string())?
+                .id
+        }
+    };
+    let previous = store.get_active_identity().unwrap_or_default();
+    store
+        .set_active_identity(&vikram_store::ActiveIdentity {
+            user: Some(credential.user.id.clone()),
+            profile: Some(profile),
+            main_agent: previous.main_agent,
+        })
+        .map_err(|e| e.to_string())?;
+    println!(
+        "signed in as {} ({})",
+        credential.user.name, credential.user.role
+    );
+    Ok(())
+}
+
+fn whoami() -> Result<(), String> {
+    let store = open_store()?;
+    let identity = store.get_active_identity().map_err(|e| e.to_string())?;
+    let Some(user) = identity.user else {
+        println!("not signed in (run `vikram login`)");
+        return Ok(());
+    };
+    match store.get_user(&user).map_err(|e| e.to_string())? {
+        Some(row) => println!("{} ({})", row.name, row.role),
+        None => println!("signed in as a user that no longer exists"),
+    }
+    Ok(())
+}
+
+fn sign_out() -> Result<(), String> {
+    let store = open_store()?;
+    store
+        .set_active_identity(&vikram_store::ActiveIdentity::default())
+        .map_err(|e| e.to_string())?;
+    println!("signed out");
+    Ok(())
+}
+
+fn parse_role(role: &str) -> Result<&'static str, String> {
+    match role {
+        "owner" => Ok("owner"),
+        "user" => Ok("user"),
+        other => Err(format!("unknown role `{other}`; use owner or user")),
+    }
+}
+
+fn resolve_user(store: &Store, needle: &str) -> Result<vikram_store::UserRow, String> {
+    let id = vikram_contracts::UserId::new(needle);
+    if let Some(row) = store.get_user(&id).map_err(|e| e.to_string())? {
+        return Ok(row);
+    }
+    store
+        .find_user_by_name(needle)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("user `{needle}` not found; pass the id or the exact name"))
+}
+
+/// A password chosen at the terminal, from stdin, or deliberately skipped. Never echoes.
+fn chosen_password(from_stdin: bool, skip: bool) -> Result<Option<String>, String> {
+    if skip {
+        return Ok(None);
+    }
+    if from_stdin {
+        let password = password::read_stdin_line()?;
+        if password.is_empty() {
+            return Err("stdin was empty".to_owned());
+        }
+        return Ok(Some(password));
+    }
+    if !std::io::stdin().is_terminal() {
+        println!("no password set: stdin is not a terminal (use --password-stdin)");
+        return Ok(None);
+    }
+    let first = password::prompt("Password: ")?;
+    let second = password::prompt("Repeat password: ")?;
+    if first != second {
+        return Err("passwords do not match".to_owned());
+    }
+    Ok(Some(first))
+}
+
+fn store_password(
+    store: &Store,
+    user: &vikram_store::UserRow,
+    password: &str,
+    role: Option<&str>,
+) -> Result<(), String> {
+    if store
+        .name_taken_by_another_account(&user.name, &user.id)
+        .map_err(|e| e.to_string())?
+    {
+        return Err(format!(
+            "another account already signs in as `{}`; rename one of them first",
+            user.name
+        ));
+    }
+    let verifier = password::hash_password(password)?;
+    store
+        .set_user_password(
+            &user.id,
+            &verifier.salt,
+            &verifier.hash,
+            verifier.iterations,
+            role,
+            vikram_runtime::types::now_ms(),
+        )
+        .map_err(|e| e.to_string())
+}
+
 fn users(action: UsersAction) -> std::process::ExitCode {
     let result = (|| -> Result<(), String> {
         let store = open_store()?;
@@ -2436,13 +2658,58 @@ fn users(action: UsersAction) -> std::process::ExitCode {
                     println!("no users");
                 }
                 for row in rows {
-                    println!("{:<24} {}", row.id, row.name);
+                    println!(
+                        "{:<24} {:<6} {:<9} {}",
+                        row.id,
+                        row.role,
+                        if row.has_password { "password" } else { "-" },
+                        row.name
+                    );
                 }
             }
-            UsersAction::New { name } => {
+            UsersAction::New {
+                name,
+                role,
+                password_stdin,
+                no_password,
+            } => {
+                let role = parse_role(&role)?;
                 let now = vikram_runtime::types::now_ms();
-                let row = store.create_user(&name, now).map_err(|e| e.to_string())?;
+                let row = store
+                    .create_user_with_role(&name, role, now)
+                    .map_err(|e| e.to_string())?;
                 println!("{}", row.id);
+                match chosen_password(password_stdin, no_password)? {
+                    Some(password) => {
+                        store_password(&store, &row, &password, None)?;
+                        println!("{} ({role}) can sign in as `{}`", row.id, row.name);
+                    }
+                    None => println!(
+                        "no web password set; run `vikram users passwd {}` before using `vikram web`",
+                        row.id
+                    ),
+                }
+            }
+            UsersAction::Passwd {
+                user,
+                role,
+                password_stdin,
+            } => {
+                let row = resolve_user(&store, &user)?;
+                let role = role.as_deref().map(parse_role).transpose()?;
+                let password = chosen_password(password_stdin, false)?
+                    .ok_or_else(|| "a password is required".to_owned())?;
+                store_password(&store, &row, &password, role)?;
+                println!("password updated for {} ({})", row.id, row.name);
+            }
+            UsersAction::Role { user, role } => {
+                let row = resolve_user(&store, &user)?;
+                let role = parse_role(&role)?;
+                let now = vikram_runtime::types::now_ms();
+                store
+                    .set_user_role(&row.id, role, now)
+                    .map_err(|e| e.to_string())?;
+                println!("{} is now {role}", row.name);
             }
             UsersAction::Rename { id, name } => {
                 let id = vikram_contracts::UserId::new(id);
@@ -2461,7 +2728,11 @@ fn users(action: UsersAction) -> std::process::ExitCode {
                     return Err(format!("user {id} not found"));
                 }
                 let doomed = doomed_session_ids(&store, Some(&id), None);
+                let identity = store.get_active_identity().unwrap_or_default();
                 store.delete_user(&id).map_err(|e| e.to_string())?;
+                if identity.user.as_ref() == Some(&id) {
+                    let _ = store.set_active_identity(&vikram_store::ActiveIdentity::default());
+                }
                 // The cascade dropped the session rows; reclaim each managed directory the same
                 // way `sessions rm` does, forks' shared workspaces included.
                 for session in doomed {

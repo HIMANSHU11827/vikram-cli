@@ -4,20 +4,24 @@
 //! PTY child of this process. There is no second UI and no reimplementation of the layout: bytes
 //! from the TUI go up the WebSocket, keystrokes come back down, and a resize becomes `TIOCSWINSZ`.
 //!
-//! Security posture: loopback by default, a bearer token (environment, `web.token`, or both),
-//! `HttpOnly`/`SameSite=Strict` cookie for the page, and a Host/Origin allow-list. A non-loopback
-//! bind needs `--public` *and* TLS either directly (`--tls-cert`/`--tls-key`) or terminated by a
-//! reverse proxy (`--trust-proxy`). Whoever holds the token can drive an agent with this user's
-//! rights, so the token is the password, not a link.
+//! Security posture: loopback by default, a real account from Vikram's user store (username +
+//! PBKDF2 password), an `HttpOnly`/`SameSite=Strict` session cookie, and a Host/Origin allow-list.
+//! A non-loopback bind needs `--public` *and* TLS either directly (`--tls-cert`/`--tls-key`) or
+//! terminated by a reverse proxy (`--trust-proxy`).
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{TryRecvError, sync_channel};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+
+use vikram_store::Store;
+
+use crate::password;
 
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use tungstenite::protocol::{Role, WebSocket, WebSocketConfig};
@@ -38,15 +42,16 @@ const WS_POLL: Duration = Duration::from_millis(15);
 pub struct Options {
     pub listen: String,
     pub port: u16,
-    pub token_env: String,
     pub public: bool,
     pub trust_proxy: bool,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub allow_host: Vec<String>,
     pub command: Option<String>,
-    /// A token supplied directly. The CLI leaves this `None`; tests use it.
-    pub token: Option<String>,
+    /// The starting posture for `user` accounts. Owners keep the server's configured posture.
+    pub user_permission: String,
+    /// Open the page in this machine's browser once the listener is up.
+    pub open_browser: bool,
 }
 
 impl Default for Options {
@@ -54,37 +59,41 @@ impl Default for Options {
         Self {
             listen: "127.0.0.1".to_owned(),
             port: 7777,
-            token_env: "VIKRAM_WEB_TOKEN".to_owned(),
             public: false,
             trust_proxy: false,
             tls_cert: None,
             tls_key: None,
             allow_host: Vec::new(),
             command: None,
-            token: None,
+            user_permission: "ask".to_owned(),
+            open_browser: false,
         }
     }
 }
 
-#[derive(Debug, Clone)]
-enum TokenSource {
-    File(PathBuf),
-    Env(String),
-    Explicit,
+/// How long a browser sign-in lasts. Long enough to be useful, short enough that a forgotten tab
+/// does not stay a way in forever.
+const SESSION_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+#[derive(Clone, Debug)]
+struct Session {
+    user: String,
+    name: String,
+    role: String,
+    expires_ms: u64,
 }
 
 struct State {
-    token: String,
     options: Options,
     tls: Option<Arc<rustls::ServerConfig>>,
     stop: Arc<AtomicBool>,
+    store: Store,
+    sessions: Mutex<HashMap<String, Session>>,
 }
 
 /// A running server. Dropping it stops the accept loop.
 pub struct Running {
     addr: SocketAddr,
-    token: String,
-    source: TokenSource,
     state: Arc<State>,
     accept: Option<thread::JoinHandle<()>>,
 }
@@ -131,22 +140,23 @@ impl Drop for Running {
 
 /// Start the server and wait for Ctrl+C.
 pub async fn run(options: Options) -> Result<(), String> {
+    let open = options.open_browser;
     let running = start(options)?;
     println!("vikram web: {}", running.url());
-    match &running.source {
-        TokenSource::Env(name) => println!("token: from ${name}"),
-        TokenSource::File(path) => {
-            println!("token: {} (stored in {})", running.token, path.display());
-        }
-        TokenSource::Explicit => println!("token: configured"),
-    }
+    println!("sign in with a user created here: `vikram users list`");
     if running.state.options.public {
         println!(
-            "warning: listening on a non-loopback address. Anyone with the token can run the \
+            "warning: listening on a non-loopback address. Anyone with an account can run the \
              agent with your user's rights."
         );
     }
-    println!("Open the URL, paste the token, and the interface appears. Ctrl+C stops it.");
+    if open && running.addr.ip().is_loopback() {
+        open_browser(&running.url());
+        println!("Opening the page in your browser (--no-open disables this).");
+    } else {
+        println!("Open the URL and sign in with the username and password you set locally.");
+    }
+    println!("Ctrl+C stops it.");
     tokio::signal::ctrl_c()
         .await
         .map_err(|error| format!("cannot wait for Ctrl+C: {error}"))?;
@@ -154,10 +164,23 @@ pub async fn run(options: Options) -> Result<(), String> {
     Ok(())
 }
 
-/// Bind, resolve the token, and start accepting. Returns once the listener is live.
+/// Bind, check that an account exists, and start accepting. Returns once the listener is live.
 pub fn start(options: Options) -> Result<Running, String> {
+    let store = Store::open(&vikram_runtime::config::database_path())
+        .map_err(|error| format!("cannot open the store: {error}"))?;
+    start_with_store(options, store)
+}
+
+pub fn start_with_store(options: Options, store: Store) -> Result<Running, String> {
     validate(&options)?;
-    let (token, source) = resolve_token(&options)?;
+    if !store
+        .has_web_accounts()
+        .map_err(|error| format!("cannot read the user store: {error}"))?
+    {
+        return Err("no account can sign in yet. Create one locally:\n  \
+             vikram users new alice --role owner\nThen run `vikram web` again."
+            .to_owned());
+    }
     let tls = match (&options.tls_cert, &options.tls_key) {
         (Some(cert), Some(key)) => Some(Arc::new(build_tls(cert, key)?)),
         _ => None,
@@ -173,10 +196,11 @@ pub fn start(options: Options) -> Result<Running, String> {
         .map_err(|error| format!("cannot configure the listener: {error}"))?;
 
     let state = Arc::new(State {
-        token: token.clone(),
         options,
         tls,
         stop: Arc::new(AtomicBool::new(false)),
+        store,
+        sessions: Mutex::new(HashMap::new()),
     });
     let accept_state = state.clone();
     let accept = thread::spawn(move || {
@@ -196,8 +220,6 @@ pub fn start(options: Options) -> Result<Running, String> {
     });
     Ok(Running {
         addr,
-        token,
-        source,
         state,
         accept: Some(accept),
     })
@@ -228,6 +250,13 @@ fn validate(options: &Options) -> Result<(), String> {
     if !options.listen.is_empty() && options.listen.chars().any(char::is_whitespace) {
         return Err("--listen cannot contain whitespace".to_owned());
     }
+    if vikram_contracts::PermissionMode::parse(&options.user_permission).is_none() {
+        return Err(format!(
+            "unknown --user-permission `{}`; use a permission method such as ask, plan, \
+             accept-edit, auto, auto-safe, unattended, bypass or allow",
+            options.user_permission
+        ));
+    }
     Ok(())
 }
 
@@ -248,66 +277,6 @@ fn bind_address(options: &Options) -> Result<SocketAddr, String> {
     resolved
         .next()
         .ok_or_else(|| format!("`{}` resolved to no address", options.listen))
-}
-
-fn resolve_token(options: &Options) -> Result<(String, TokenSource), String> {
-    if let Some(token) = options.token.as_ref()
-        && !token.trim().is_empty()
-    {
-        return Ok((token.trim().to_owned(), TokenSource::Explicit));
-    }
-    if let Ok(value) = std::env::var(&options.token_env)
-        && !value.trim().is_empty()
-    {
-        return Ok((
-            value.trim().to_owned(),
-            TokenSource::Env(options.token_env.clone()),
-        ));
-    }
-    let path = vikram_runtime::config::vikram_home().join("web.token");
-    let token = load_or_create_token(&path)?;
-    Ok((token, TokenSource::File(path)))
-}
-
-/// Read `path`, or create it with a fresh 32-byte token and `0600` permissions.
-fn load_or_create_token(path: &Path) -> Result<String, String> {
-    if let Ok(text) = std::fs::read_to_string(path) {
-        let token = text.trim();
-        if !token.is_empty() {
-            return Ok(token.to_owned());
-        }
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
-    }
-    let token = random_hex(32);
-    let mut open = std::fs::OpenOptions::new();
-    open.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open.mode(0o600);
-    }
-    match open.open(path) {
-        Ok(mut file) => {
-            file.write_all(token.as_bytes())
-                .and_then(|()| file.write_all(b"\n"))
-                .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
-            Ok(token)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            // Another process won the race; its token is as good as ours.
-            let text = std::fs::read_to_string(path)
-                .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-            let token = text.trim();
-            if token.is_empty() {
-                return Err(format!("{} exists but is empty", path.display()));
-            }
-            Ok(token.to_owned())
-        }
-        Err(error) => Err(format!("cannot create {}: {error}", path.display())),
-    }
 }
 
 fn random_hex(bytes: usize) -> String {
@@ -657,7 +626,7 @@ fn handle<S: WebStream>(mut stream: S, state: Arc<State>) -> Result<(), String> 
             b"ok\n",
         ),
         ("GET", "/") => {
-            if authenticated(&request, &state) {
+            if session_for(&request, &state).is_some() {
                 write_response(
                     &mut stream,
                     200,
@@ -670,38 +639,7 @@ fn handle<S: WebStream>(mut stream: S, state: Arc<State>) -> Result<(), String> 
                 write_login(&mut stream, None)
             }
         }
-        ("POST", "/auth") => {
-            let submitted = request
-                .form("token")
-                .or_else(|| bearer(&request).map(str::to_owned));
-            match submitted {
-                Some(token) if constant_time_eq(token.trim(), &state.token) => {
-                    let secure = state.tls.is_some() || state.options.trust_proxy;
-                    let cookie = format!(
-                        "{COOKIE}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800{}",
-                        state.token,
-                        if secure { "; Secure" } else { "" }
-                    );
-                    write_response(
-                        &mut stream,
-                        303,
-                        "See Other",
-                        "text/plain; charset=utf-8",
-                        &[
-                            ("Location", "/".to_owned()),
-                            ("Set-Cookie", cookie),
-                            ("Cache-Control", "no-store".to_owned()),
-                        ],
-                        b"",
-                    )
-                }
-                Some(_) => write_login(&mut stream, Some("That token is not correct.")),
-                None => write_login(
-                    &mut stream,
-                    Some("Enter the token printed by `vikram web`."),
-                ),
-            }
-        }
+        ("POST", "/auth") => login(&mut stream, &request, &state),
         ("GET", path) if path.starts_with("/assets/") => {
             let asset = match path {
                 "/assets/xterm.js" => Some(("text/javascript; charset=utf-8", XTERM_JS)),
@@ -730,16 +668,16 @@ fn handle<S: WebStream>(mut stream: S, state: Arc<State>) -> Result<(), String> 
             }
         }
         ("GET", "/ws") => {
-            if !authenticated(&request, &state) {
+            let Some(session) = session_for(&request, &state) else {
                 return write_response(
                     &mut stream,
                     401,
                     "Unauthorized",
                     "text/plain; charset=utf-8",
-                    &[("WWW-Authenticate", "Bearer".to_owned())],
-                    b"unauthorized\n",
+                    &[("Cache-Control", "no-store".to_owned())],
+                    b"sign in first\n",
                 );
-            }
+            };
             if !origin_allowed(&request, &state) {
                 return write_response(
                     &mut stream,
@@ -750,7 +688,7 @@ fn handle<S: WebStream>(mut stream: S, state: Arc<State>) -> Result<(), String> 
                     b"origin not allowed\n",
                 );
             }
-            upgrade(stream, leftover, request, state)
+            upgrade(stream, leftover, request, state, session)
         }
         _ => write_response(
             &mut stream,
@@ -779,7 +717,8 @@ fn page_headers() -> Vec<(&'static str, String)> {
 }
 
 fn write_login<S: Write>(stream: &mut S, message: Option<&str>) -> Result<(), String> {
-    let message = message.unwrap_or("Paste the token printed by `vikram web`.");
+    let message =
+        message.unwrap_or("Sign in with the username and password printed by `vikram web`.");
     let page = format!(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -793,6 +732,7 @@ fn write_login<S: Write>(stream: &mut S, message: Option<&str>) -> Result<(), St
   p{{margin:0 0 14px;font-size:13px;line-height:1.5;color:#b9b9b9}}
   input{{width:100%;box-sizing:border-box;padding:9px 10px;border-radius:6px;border:1px solid #4a4a4a;
     background:#141414;color:#e6e6e6;font:inherit;font-family:ui-monospace,monospace}}
+  input + input{{margin-top:9px}}
   button{{margin-top:12px;width:100%;padding:9px 10px;border-radius:6px;border:1px solid #5a5a5a;
     background:#2a2a2a;color:#e6e6e6;font:inherit;cursor:pointer}}
   button:hover{{background:#333}}
@@ -800,8 +740,9 @@ fn write_login<S: Write>(stream: &mut S, message: Option<&str>) -> Result<(), St
 <body><form method="post" action="/auth">
   <h1>vikram web</h1>
   <p>{message}</p>
-  <input type="password" name="token" autocomplete="current-password" autofocus required>
-  <button type="submit">Connect</button>
+  <input type="text" name="username" autocomplete="username" placeholder="username" autofocus required>
+  <input type="password" name="password" autocomplete="current-password" placeholder="password" required>
+  <button type="submit">Sign in</button>
 </form></body></html>
 "#
     );
@@ -815,31 +756,105 @@ fn write_login<S: Write>(stream: &mut S, message: Option<&str>) -> Result<(), St
     )
 }
 
-fn bearer(request: &Request) -> Option<&str> {
-    request
-        .header("authorization")
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .map(str::trim)
+/// A deliberately valid-looking verifier for an unknown username, so a failed login costs the
+/// same PBKDF2 work whether the account exists or not.
+const DUMMY_SALT: &str = "00000000000000000000000000000000";
+const DUMMY_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+fn login<S: Write>(stream: &mut S, request: &Request, state: &State) -> Result<(), String> {
+    let username = request.form("username").unwrap_or_default();
+    let password = request.form("password").unwrap_or_default();
+    let credential = state
+        .store
+        .find_user_credential(username.trim())
+        .map_err(|error| format!("cannot read the user store: {error}"))?;
+    let (salt, hash, iterations) = match &credential {
+        Some(credential) => (
+            credential.password_salt.as_str(),
+            credential.password_hash.as_str(),
+            credential.password_iters,
+        ),
+        None => (DUMMY_SALT, DUMMY_HASH, password::ITERATIONS),
+    };
+    let password_ok = password::verify(&password, salt, hash, iterations);
+    let username_ok = credential
+        .as_ref()
+        .map(|credential| constant_time_eq(username.trim(), &credential.user.name))
+        .unwrap_or(false);
+
+    match credential {
+        Some(credential) if password_ok && username_ok => {
+            let now = vikram_runtime::types::now_ms();
+            let sid = random_hex(32);
+            {
+                let mut sessions = state
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                sessions.retain(|_, session| session.expires_ms > now);
+                sessions.insert(
+                    sid.clone(),
+                    Session {
+                        user: credential.user.id.as_str().to_owned(),
+                        name: credential.user.name.clone(),
+                        role: credential.user.role.clone(),
+                        expires_ms: now + SESSION_TTL_MS,
+                    },
+                );
+            }
+            let secure = state.tls.is_some() || state.options.trust_proxy;
+            let cookie = format!(
+                "{COOKIE}={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800{}",
+                if secure { "; Secure" } else { "" }
+            );
+            write_response(
+                stream,
+                303,
+                "See Other",
+                "text/plain; charset=utf-8",
+                &[
+                    ("Location", "/".to_owned()),
+                    ("Set-Cookie", cookie),
+                    ("Cache-Control", "no-store".to_owned()),
+                ],
+                b"",
+            )
+        }
+        _ => {
+            // A short, fixed delay makes an online guessing loop cost something without turning a
+            // correct login into a waiting game.
+            thread::sleep(Duration::from_millis(250));
+            write_login(stream, Some("That username or password is not correct."))
+        }
+    }
 }
 
-fn authenticated(request: &Request, state: &State) -> bool {
-    if let Some(token) = bearer(request)
-        && constant_time_eq(token, &state.token)
-    {
-        return true;
+fn cookie_value<'a>(header: &'a str, name: &str) -> Option<&'a str> {
+    header.split(';').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        if key.trim() == name {
+            Some(value.trim())
+        } else {
+            None
+        }
+    })
+}
+
+fn session_for(request: &Request, state: &State) -> Option<Session> {
+    let sid = cookie_value(request.header("cookie")?, COOKIE)?;
+    let now = vikram_runtime::types::now_ms();
+    let mut sessions = state
+        .sessions
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    match sessions.get(sid) {
+        Some(session) if session.expires_ms > now => Some(session.clone()),
+        Some(_) => {
+            sessions.remove(sid);
+            None
+        }
+        None => None,
     }
-    request
-        .header("cookie")
-        .map(|header| {
-            header.split(';').any(|pair| {
-                pair.split_once('=')
-                    .map(|(key, value)| {
-                        key.trim() == COOKIE && constant_time_eq(value.trim(), &state.token)
-                    })
-                    .unwrap_or(false)
-            })
-        })
-        .unwrap_or(false)
 }
 
 fn constant_time_eq(left: &str, right: &str) -> bool {
@@ -972,6 +987,7 @@ fn upgrade<S: WebStream>(
     leftover: Vec<u8>,
     request: Request,
     state: Arc<State>,
+    session: Session,
 ) -> Result<(), String> {
     if !request
         .header("upgrade")
@@ -1030,36 +1046,88 @@ fn upgrade<S: WebStream>(
     let _ = conn.read_timeout(Some(WS_POLL));
     let _ = conn.write_timeout(Some(Duration::from_secs(10)));
     let socket = WebSocket::from_raw_socket(conn, Role::Server, Some(WebSocketConfig::default()));
-    bridge(socket, state, cols, rows)
+    bridge(socket, state, cols, rows, session)
+}
+
+/// Open the page on this machine. Best effort: a headless host has no opener, and that is not an
+/// error worth failing a server over.
+fn open_browser(url: &str) {
+    #[cfg(target_os = "linux")]
+    let (program, args) = ("xdg-open", vec![url.to_owned()]);
+    #[cfg(target_os = "macos")]
+    let (program, args) = ("open", vec![url.to_owned()]);
+    #[cfg(target_os = "android")]
+    let (program, args) = ("termux-open-url", vec![url.to_owned()]);
+    #[cfg(windows)]
+    let (program, args) = (
+        "cmd",
+        vec![
+            "/C".to_owned(),
+            "start".to_owned(),
+            String::new(),
+            url.to_owned(),
+        ],
+    );
+    let _ = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+/// The flags a web account's TUI gets. Owners keep the server's configured posture; users start
+/// at `--user-permission` (default `ask`). This is a posture, not an OS sandbox: every account runs
+/// as the same host user.
+fn child_args(options: &Options, session: &Session) -> Vec<String> {
+    if session.role == "owner" {
+        Vec::new()
+    } else {
+        vec!["--permission".to_owned(), options.user_permission.clone()]
+    }
 }
 
 #[cfg(unix)]
-fn child_command(spec: Option<&str>) -> Result<CommandBuilder, String> {
-    match spec {
+fn child_command(options: &Options, session: &Session) -> Result<CommandBuilder, String> {
+    match options.command.as_deref() {
         Some(command) => {
             let mut builder = CommandBuilder::new("/bin/sh");
             builder.arg("-c");
             builder.arg(command);
             Ok(builder)
         }
-        None => Ok(CommandBuilder::new(
-            std::env::current_exe().map_err(|error| format!("cannot find this binary: {error}"))?,
-        )),
+        None => {
+            let mut builder = CommandBuilder::new(
+                std::env::current_exe()
+                    .map_err(|error| format!("cannot find this binary: {error}"))?,
+            );
+            for argument in child_args(options, session) {
+                builder.arg(argument);
+            }
+            Ok(builder)
+        }
     }
 }
 
 #[cfg(windows)]
-fn child_command(spec: Option<&str>) -> Result<CommandBuilder, String> {
-    match spec {
+fn child_command(options: &Options, session: &Session) -> Result<CommandBuilder, String> {
+    match options.command.as_deref() {
         Some(command) => {
             let mut builder = CommandBuilder::new("cmd.exe");
             builder.arg("/C");
             builder.arg(command);
             Ok(builder)
         }
-        None => Ok(CommandBuilder::new(
-            std::env::current_exe().map_err(|error| format!("cannot find this binary: {error}"))?,
-        )),
+        None => {
+            let mut builder = CommandBuilder::new(
+                std::env::current_exe()
+                    .map_err(|error| format!("cannot find this binary: {error}"))?,
+            );
+            for argument in child_args(options, session) {
+                builder.arg(argument);
+            }
+            Ok(builder)
+        }
     }
 }
 
@@ -1068,6 +1136,7 @@ fn bridge<S: WebStream>(
     state: Arc<State>,
     cols: u16,
     rows: u16,
+    session: Session,
 ) -> Result<(), String> {
     let pair = native_pty_system()
         .openpty(PtySize {
@@ -1077,10 +1146,13 @@ fn bridge<S: WebStream>(
             pixel_height: 0,
         })
         .map_err(|error| format!("cannot open a PTY: {error}"))?;
-    let mut command = child_command(state.options.command.as_deref())?;
+    let mut command = child_command(&state.options, &session)?;
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
     command.env("VIKRAM_WEB", "1");
+    command.env("VIKRAM_WEB_USER_ID", &session.user);
+    command.env("VIKRAM_WEB_USER", &session.name);
+    command.env("VIKRAM_WEB_ROLE", &session.role);
     let mut child = pair
         .slave
         .spawn_command(command)
@@ -1191,21 +1263,52 @@ fn bridge<S: WebStream>(
 #[cfg(test)]
 mod web_tests {
     use super::*;
+    use vikram_store::Store;
+
+    struct Fixture {
+        running: Running,
+        store: Store,
+        _dir: tempfile::TempDir,
+    }
 
     fn options(command: &str) -> Options {
         Options {
             listen: "127.0.0.1".to_owned(),
             port: 0,
-            token: Some("test-token".to_owned()),
             command: Some(command.to_owned()),
             ..Options::default()
+        }
+    }
+
+    fn fixture(command: &str) -> Fixture {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(&directory.path().join("vikram.sqlite")).expect("store");
+        let user = store
+            .create_user_with_role("vikram", "owner", 1)
+            .expect("user");
+        let verifier = crate::password::hash_with("test-password", 2_000).expect("hash");
+        store
+            .set_user_password(
+                &user.id,
+                &verifier.salt,
+                &verifier.hash,
+                verifier.iterations,
+                Some("owner"),
+                1,
+            )
+            .expect("password");
+        let running = start_with_store(options(command), store.clone()).expect("start");
+        Fixture {
+            running,
+            store,
+            _dir: directory,
         }
     }
 
     fn raw(addr: SocketAddr, request: &str) -> String {
         let mut stream = TcpStream::connect(addr).expect("connect");
         stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(Duration::from_secs(30)))
             .expect("read timeout");
         stream.write_all(request.as_bytes()).expect("write request");
         let mut response = String::new();
@@ -1225,35 +1328,72 @@ mod web_tests {
         )
     }
 
-    fn post_token(addr: SocketAddr, token: &str) -> String {
+    fn login(addr: SocketAddr, user: &str, password: &str) -> String {
+        let body = format!("username={user}&password={password}");
         raw(
             addr,
             &format!(
                 "POST /auth HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: \
-                 application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\ntoken={token}",
-                6 + token.len()
+                 application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: \
+                 close\r\n\r\n{body}",
+                body.len()
             ),
         )
     }
 
-    #[test]
-    fn token_file_is_private_and_stable() {
-        let directory = tempfile::tempdir().expect("tempdir");
-        let path = directory.path().join("web.token");
-        let first = load_or_create_token(&path).expect("create");
-        let second = load_or_create_token(&path).expect("read");
-        assert_eq!(first, second);
-        assert_eq!(first.len(), 64);
-        assert!(first.chars().all(|character| character.is_ascii_hexdigit()));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path)
-                .expect("metadata")
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o777, 0o600);
+    fn cookie_from(response: &str) -> String {
+        response
+            .lines()
+            .find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                if !key.eq_ignore_ascii_case("set-cookie") {
+                    return None;
+                }
+                value
+                    .trim()
+                    .strip_prefix("vikram_web=")
+                    .map(|rest| rest.split(';').next().unwrap_or(rest).to_owned())
+            })
+            .unwrap_or_else(|| panic!("no session cookie in {response}"))
+    }
+
+    fn signed_in(addr: SocketAddr) -> String {
+        let response = login(addr, "vikram", "test-password");
+        assert!(response.starts_with("HTTP/1.1 303"), "{response}");
+        cookie_from(&response)
+    }
+
+    fn websocket(addr: SocketAddr, cookie: &str, origin: Option<&str>) -> TcpStream {
+        let origin = origin
+            .map(|origin| format!("Origin: {origin}\r\n"))
+            .unwrap_or_default();
+        let mut stream = TcpStream::connect(addr).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .expect("timeout");
+        stream
+            .write_all(
+                format!(
+                    "GET /ws?cols=80&rows=24 HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                     Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                     Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{origin}\
+                     Cookie: {COOKIE}={cookie}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .expect("handshake");
+        stream
+    }
+
+    fn read_head(stream: &mut TcpStream) -> String {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            let read = stream.read(&mut byte).expect("read handshake");
+            assert_eq!(read, 1, "connection closed during the handshake");
+            head.push(byte[0]);
         }
+        String::from_utf8_lossy(&head).into_owned()
     }
 
     #[test]
@@ -1303,88 +1443,134 @@ mod web_tests {
     }
 
     #[test]
-    fn login_page_has_no_terminal() {
-        let mut running = start(options("cat")).expect("start");
-        let page = get(running.addr(), "/", None);
-        assert!(page.starts_with("HTTP/1.1 200"), "{page}");
-        assert!(page.contains("action=\"/auth\""), "{page}");
-        assert!(!page.contains("xterm.js"), "login must not leak the app");
-        running.stop();
+    fn unknown_user_permission_is_refused() {
+        let options = Options {
+            user_permission: "not-a-method".to_owned(),
+            ..Options::default()
+        };
+        assert!(validate(&options).is_err());
     }
 
     #[test]
-    fn token_grants_the_page() {
-        let mut running = start(options("cat")).expect("start");
-        let denied = post_token(running.addr(), "wrong");
-        assert!(
-            denied.starts_with("HTTP/1.1 200"),
-            "wrong token shows the form: {denied}"
-        );
-        assert!(denied.contains("not correct"));
-        assert!(!denied.contains("Set-Cookie"));
+    fn a_server_without_accounts_refuses_to_start() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(&directory.path().join("vikram.sqlite")).expect("store");
+        let error = match start_with_store(options("cat"), store) {
+            Ok(_) => panic!("a server with no account must refuse to start"),
+            Err(error) => error,
+        };
+        assert!(error.contains("no account"), "{error}");
+    }
 
-        let granted = post_token(running.addr(), "test-token");
-        assert!(granted.starts_with("HTTP/1.1 303"), "{granted}");
-        assert!(
-            granted.contains("Set-Cookie: vikram_web=test-token"),
-            "{granted}"
-        );
+    #[test]
+    fn login_page_has_no_terminal() {
+        let fixture = fixture("cat");
+        let page = get(fixture.running.addr(), "/", None);
+        assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+        assert!(page.contains("action=\"/auth\""), "{page}");
+        assert!(page.contains("name=\"username\""), "{page}");
+        assert!(page.contains("name=\"password\""), "{page}");
+        assert!(!page.contains("xterm.js"), "login must not leak the app");
+    }
 
-        let page = get(running.addr(), "/", Some("test-token"));
+    #[test]
+    fn login_grants_the_page() {
+        let fixture = fixture("cat");
+
+        let wrong_password = login(fixture.running.addr(), "vikram", "wrong-password");
+        assert!(
+            wrong_password.starts_with("HTTP/1.1 200"),
+            "wrong password shows the form: {wrong_password}"
+        );
+        assert!(wrong_password.contains("not correct"));
+        assert!(!wrong_password.contains("Set-Cookie"));
+
+        let wrong_user = login(fixture.running.addr(), "nobody", "test-password");
+        assert!(wrong_user.starts_with("HTTP/1.1 200"), "{wrong_user}");
+        assert!(wrong_user.contains("not correct"));
+        assert!(!wrong_user.contains("Set-Cookie"));
+
+        let session = signed_in(fixture.running.addr());
+        assert_eq!(session.len(), 64, "a 32-byte session id");
+
+        let page = get(fixture.running.addr(), "/", Some(&session));
         assert!(page.starts_with("HTTP/1.1 200"), "{page}");
         assert!(page.contains("/assets/xterm.js"), "{page}");
-        running.stop();
+    }
+
+    #[test]
+    fn the_store_keeps_a_verifier_not_the_password() {
+        let fixture = fixture("cat");
+        let credential = fixture
+            .store
+            .find_user_credential("vikram")
+            .expect("read")
+            .expect("account");
+        assert_eq!(credential.user.role, "owner");
+        assert_ne!(credential.password_hash, "test-password");
+        assert!(crate::password::verify(
+            "test-password",
+            &credential.password_salt,
+            &credential.password_hash,
+            credential.password_iters
+        ));
+        assert!(fixture.store.has_web_accounts().expect("exists"));
     }
 
     #[test]
     fn foreign_host_is_refused() {
-        let mut running = start(options("cat")).expect("start");
+        let fixture = fixture("cat");
         let response = raw(
-            running.addr(),
+            fixture.running.addr(),
             "GET / HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
         );
         assert!(response.starts_with("HTTP/1.1 403"), "{response}");
-        running.stop();
     }
 
     #[test]
     fn assets_are_served_from_the_binary() {
-        let mut running = start(options("cat")).expect("start");
-        let response = get(running.addr(), "/assets/app.js", None);
+        let fixture = fixture("cat");
+        let response = get(fixture.running.addr(), "/assets/app.js", None);
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert!(response.contains("new WebSocket"), "{response}");
         assert!(response.contains("text/javascript"));
-        running.stop();
+    }
+
+    #[test]
+    fn roles_pick_the_child_posture() {
+        let options = Options::default();
+        let owner = Session {
+            user: "u".to_owned(),
+            name: "owner".to_owned(),
+            role: "owner".to_owned(),
+            expires_ms: u64::MAX,
+        };
+        assert!(child_args(&options, &owner).is_empty());
+        let user = Session {
+            role: "user".to_owned(),
+            ..owner
+        };
+        assert_eq!(
+            child_args(&options, &user),
+            vec!["--permission".to_owned(), "ask".to_owned()]
+        );
+        let plan = Options {
+            user_permission: "plan".to_owned(),
+            ..Options::default()
+        };
+        assert_eq!(
+            child_args(&plan, &user),
+            vec!["--permission".to_owned(), "plan".to_owned()]
+        );
     }
 
     #[cfg(unix)]
     #[test]
     fn websocket_carries_bytes_to_the_pty() {
-        let mut running = start(options("cat")).expect("start");
-        let mut stream = TcpStream::connect(running.addr()).expect("connect");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("timeout");
-        stream
-            .write_all(
-                format!(
-                    "GET /ws?cols=80&rows=24 HTTP/1.1\r\nHost: 127.0.0.1\r\n\
-                     Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
-                     Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-                     Origin: http://127.0.0.1\r\nCookie: {COOKIE}=test-token\r\n\r\n"
-                )
-                .as_bytes(),
-            )
-            .expect("handshake");
-
-        let mut head = Vec::new();
-        let mut byte = [0u8; 1];
-        while !head.ends_with(b"\r\n\r\n") {
-            let read = stream.read(&mut byte).expect("read handshake");
-            assert_eq!(read, 1, "connection closed during the handshake");
-            head.push(byte[0]);
-        }
-        let head = String::from_utf8_lossy(&head);
+        let fixture = fixture("cat");
+        let cookie = signed_in(fixture.running.addr());
+        let mut stream = websocket(fixture.running.addr(), &cookie, Some("http://127.0.0.1"));
+        let head = read_head(&mut stream);
         assert!(head.starts_with("HTTP/1.1 101"), "{head}");
 
         let mut socket = WebSocket::from_raw_socket(stream, Role::Client, None);
@@ -1419,45 +1605,28 @@ mod web_tests {
             "PTY output was {seen:?}"
         );
         let _ = socket.close(None);
-        running.stop();
     }
 
     #[cfg(unix)]
     #[test]
     fn websocket_rejects_a_foreign_origin() {
-        let mut running = start(options("cat")).expect("start");
-        let mut stream = TcpStream::connect(running.addr()).expect("connect");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("timeout");
-        stream
-            .write_all(
-                format!(
-                    "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\n\
-                     Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
-                     Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-                     Origin: http://evil.example\r\nCookie: {COOKIE}=test-token\r\n\r\n"
-                )
-                .as_bytes(),
-            )
-            .expect("handshake");
+        let fixture = fixture("cat");
+        let cookie = signed_in(fixture.running.addr());
+        let mut stream = websocket(fixture.running.addr(), &cookie, Some("http://evil.example"));
         let mut response = String::new();
         let _ = stream.read_to_string(&mut response);
         assert!(response.starts_with("HTTP/1.1 403"), "{response}");
-        running.stop();
     }
 
-    #[cfg(unix)]
     #[test]
-    fn websocket_needs_a_token() {
-        let mut running = start(options("cat")).expect("start");
+    fn websocket_needs_a_session() {
+        let fixture = fixture("cat");
         let response = raw(
-            running.addr(),
+            fixture.running.addr(),
             "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\n\
              Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
         );
         assert!(response.starts_with("HTTP/1.1 401"), "{response}");
-        running.stop();
     }
 }

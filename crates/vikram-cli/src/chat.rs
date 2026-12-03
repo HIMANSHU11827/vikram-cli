@@ -702,7 +702,10 @@ async fn stream_turn_with(
     if !surface.can_answer_approvals()
         && matches!(
             handle.mode(),
-            PermissionMode::Ask | PermissionMode::AcceptEdits | PermissionMode::Auto
+            PermissionMode::Ask
+                | PermissionMode::AcceptEdits
+                | PermissionMode::Auto
+                | PermissionMode::AutoSafe
         )
     {
         handle

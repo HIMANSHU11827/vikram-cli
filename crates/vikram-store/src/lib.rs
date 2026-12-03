@@ -346,8 +346,22 @@ pub struct BotRow {
 pub struct UserRow {
     pub id: UserId,
     pub name: String,
+    /// `owner` or `user`. The web login uses it to pick the account's starting permission posture.
+    pub role: String,
+    /// Whether a web password is set. The hash itself never leaves the store.
+    pub has_password: bool,
     pub created_ms: u64,
     pub updated_ms: u64,
+}
+
+/// A user plus the verifier the web login needs. Kept apart from [`UserRow`] so listing users never
+/// loads a hash and every caller that touches one is obvious.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserCredential {
+    pub user: UserRow,
+    pub password_salt: String,
+    pub password_hash: String,
+    pub password_iters: u32,
 }
 
 /// One working context of a user. Profiles of the same user are separate on purpose: preferences,
@@ -2815,17 +2829,26 @@ impl Store {
     // ---- users ----------------------------------------------------------
 
     pub fn create_user(&self, name: &str, now_ms: u64) -> Result<UserRow> {
+        self.create_user_with_role(name, "user", now_ms)
+    }
+
+    /// Create a user with the role the web login should honour. Existing callers keep the plain
+    /// [`create_user`](Self::create_user), which is a `user`.
+    pub fn create_user_with_role(&self, name: &str, role: &str, now_ms: u64) -> Result<UserRow> {
         let row = UserRow {
             id: UserId::generate(),
             name: name.to_owned(),
+            role: role.to_owned(),
+            has_password: false,
             created_ms: now_ms,
             updated_ms: now_ms,
         };
         self.lock().execute(
-            "INSERT INTO users (id, name, created_ms, updated_ms) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO users (id, name, role, created_ms, updated_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 row.id.as_str(),
                 row.name,
+                row.role,
                 row.created_ms as i64,
                 row.updated_ms as i64
             ],
@@ -2833,18 +2856,139 @@ impl Store {
         Ok(row)
     }
 
+    /// The user named `name` and the verifier to check a password against, if that user can log in.
+    /// Duplicate names are refused when a password is set, so the oldest row is the account.
+    pub fn find_user_credential(&self, name: &str) -> Result<Option<UserCredential>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, role, created_ms, updated_ms, password_salt, password_hash, \
+             password_iters FROM users WHERE name = ?1 AND password_hash IS NOT NULL \
+             ORDER BY created_ms ASC LIMIT 1",
+        )?;
+        let mut rows = stmt.query(params![name])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let salt: Option<String> = row.get(5)?;
+        let hash: Option<String> = row.get(6)?;
+        let iterations: Option<i64> = row.get(7)?;
+        let (Some(password_salt), Some(password_hash), Some(password_iters)) =
+            (salt, hash, iterations)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(UserCredential {
+            user: UserRow {
+                id: UserId::new(row.get::<_, String>(0)?),
+                name: row.get(1)?,
+                role: row.get(2)?,
+                has_password: true,
+                created_ms: row.get::<_, i64>(3)? as u64,
+                updated_ms: row.get::<_, i64>(4)? as u64,
+            },
+            password_salt,
+            password_hash,
+            password_iters: password_iters.max(1) as u32,
+        }))
+    }
+
+    /// The oldest user with this name, password or not. Used to resolve "id or name" on the CLI.
+    pub fn find_user_by_name(&self, name: &str) -> Result<Option<UserRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, role, password_hash IS NOT NULL, created_ms, updated_ms \
+             FROM users WHERE name = ?1 ORDER BY created_ms ASC LIMIT 1",
+        )?;
+        let mut rows = stmt.query(params![name])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        Ok(Some(UserRow {
+            id: UserId::new(row.get::<_, String>(0)?),
+            name: row.get(1)?,
+            role: row.get(2)?,
+            has_password: row.get::<_, i64>(3)? != 0,
+            created_ms: row.get::<_, i64>(4)? as u64,
+            updated_ms: row.get::<_, i64>(5)? as u64,
+        }))
+    }
+
+    pub fn set_user_role(&self, id: &UserId, role: &str, now_ms: u64) -> Result<()> {
+        let changed = self.lock().execute(
+            "UPDATE users SET role = ?2, updated_ms = ?3 WHERE id = ?1",
+            params![id.as_str(), role, now_ms as i64],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!("user {}", id.as_str())));
+        }
+        Ok(())
+    }
+
+    /// Store a password verifier. `role` is changed only when given, so a password reset does not
+    /// silently demote an owner.
+    pub fn set_user_password(
+        &self,
+        id: &UserId,
+        salt: &str,
+        hash: &str,
+        iterations: u32,
+        role: Option<&str>,
+        now_ms: u64,
+    ) -> Result<()> {
+        let changed = self.lock().execute(
+            "UPDATE users SET password_salt = ?2, password_hash = ?3, password_iters = ?4, \
+             role = COALESCE(?5, role), updated_ms = ?6 WHERE id = ?1",
+            params![
+                id.as_str(),
+                salt,
+                hash,
+                iterations as i64,
+                role,
+                now_ms as i64
+            ],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!("user {}", id.as_str())));
+        }
+        Ok(())
+    }
+
+    /// Whether another account already logs in under `name`. Two users may share a display name,
+    /// but two *accounts* cannot: the login form has nothing else to disambiguate them.
+    pub fn name_taken_by_another_account(&self, name: &str, id: &UserId) -> Result<bool> {
+        let taken: i64 = self.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE name = ?1 AND id <> ?2 \
+             AND password_hash IS NOT NULL)",
+            params![name, id.as_str()],
+            |row| row.get(0),
+        )?;
+        Ok(taken != 0)
+    }
+
+    pub fn has_web_accounts(&self) -> Result<bool> {
+        let exists: i64 = self.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE password_hash IS NOT NULL)",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
     pub fn list_users(&self) -> Result<Vec<UserRow>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, name, created_ms, updated_ms FROM users ORDER BY created_ms ASC",
+            "SELECT id, name, role, password_hash IS NOT NULL, created_ms, updated_ms \
+             FROM users ORDER BY created_ms ASC",
         )?;
         let rows = stmt
             .query_map([], |row| {
                 Ok(UserRow {
                     id: UserId::new(row.get::<_, String>(0)?),
                     name: row.get(1)?,
-                    created_ms: row.get::<_, i64>(2)? as u64,
-                    updated_ms: row.get::<_, i64>(3)? as u64,
+                    role: row.get(2)?,
+                    has_password: row.get::<_, i64>(3)? != 0,
+                    created_ms: row.get::<_, i64>(4)? as u64,
+                    updated_ms: row.get::<_, i64>(5)? as u64,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2853,15 +2997,19 @@ impl Store {
 
     pub fn get_user(&self, id: &UserId) -> Result<Option<UserRow>> {
         let conn = self.lock();
-        let mut stmt =
-            conn.prepare("SELECT id, name, created_ms, updated_ms FROM users WHERE id = ?1")?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, role, password_hash IS NOT NULL, created_ms, updated_ms \
+                 FROM users WHERE id = ?1",
+        )?;
         let mut rows = stmt.query(params![id.as_str()])?;
         if let Some(row) = rows.next()? {
             Ok(Some(UserRow {
                 id: UserId::new(row.get::<_, String>(0)?),
                 name: row.get(1)?,
-                created_ms: row.get::<_, i64>(2)? as u64,
-                updated_ms: row.get::<_, i64>(3)? as u64,
+                role: row.get(2)?,
+                has_password: row.get::<_, i64>(3)? != 0,
+                created_ms: row.get::<_, i64>(4)? as u64,
+                updated_ms: row.get::<_, i64>(5)? as u64,
             }))
         } else {
             Ok(None)
@@ -5283,10 +5431,14 @@ fn migrate(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS usage_by_session ON usage(session, ts_ms);
 
         CREATE TABLE IF NOT EXISTS users (
-            id          TEXT PRIMARY KEY,
-            name        TEXT NOT NULL,
-            created_ms  INTEGER NOT NULL,
-            updated_ms  INTEGER NOT NULL
+            id             TEXT PRIMARY KEY,
+            name           TEXT NOT NULL,
+            role           TEXT NOT NULL DEFAULT 'user',
+            password_hash  TEXT,
+            password_salt  TEXT,
+            password_iters INTEGER,
+            created_ms     INTEGER NOT NULL,
+            updated_ms     INTEGER NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS profiles (
@@ -5618,6 +5770,10 @@ fn migrate(conn: &Connection) -> Result<()> {
     // The words a bot was given. `soul.md` is what the operator calls it; the row keeps the text so
     // the bot is still itself after a restart and the panel can hand it back for editing.
     ensure_column(conn, "bots", "soul", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(conn, "users", "role", "TEXT NOT NULL DEFAULT 'user'")?;
+    ensure_column(conn, "users", "password_hash", "TEXT")?;
+    ensure_column(conn, "users", "password_salt", "TEXT")?;
+    ensure_column(conn, "users", "password_iters", "INTEGER")?;
     // Bots used to be spawned with a task nobody wrote, and the session took its title from that
     // task. Those sessions are not conversations anyone had, so they are archived instead of being
     // reopened every time the operator clicks the bot. Idempotent, and only touches bot sessions.

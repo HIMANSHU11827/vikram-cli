@@ -1238,6 +1238,7 @@ mod gate_tests {
                 ("accept edit", 179),
                 ("allow list", 179),
                 ("auto", 179),
+                ("auto safe", 179),
                 ("unattended", 166),
                 ("bypass", 179),
                 ("plan", 76),

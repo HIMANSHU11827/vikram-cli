@@ -42,6 +42,9 @@ tungstenite = "0.28"
 rustls.workspace = true
 rand = "0.9"
 base64 = "0.23"
+hmac = "0.13"
+sha2 = "0.11"
+subtle = "2.6"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

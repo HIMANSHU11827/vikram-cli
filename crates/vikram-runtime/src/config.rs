@@ -73,6 +73,13 @@ pub struct Config {
     /// is legal and simply delivers the first text-only answer. Defaults to 3.
     #[serde(default = "default_verification_nudge_limit")]
     pub verification_nudge_limit: u32,
+    /// How many times a failed `verify` result may be handed back to the model for another fix
+    /// attempt in one turn. Each hand-back must carry new information: an identical failure
+    /// repeated with no edit in between buys one stronger instruction instead of a credit, and
+    /// identical failures that keep repeating stop the loop before the budget is spent. `0`
+    /// hands nothing back and reports every failure as it stands. Defaults to 3.
+    #[serde(default = "default_verify_repair_limit")]
+    pub verify_repair_limit: u32,
     /// Wall-clock budget for one turn, separate from `max_steps`: a step count cannot bound a turn
     /// whose steps each take minutes. On expiry the turn stops where it stands, commits the answer
     /// it was holding, and records `budget_exhausted`. Defaults to four hours — long enough for a
@@ -345,6 +352,10 @@ fn default_verification_nudge_limit() -> u32 {
     3
 }
 
+fn default_verify_repair_limit() -> u32 {
+    3
+}
+
 fn default_hard_step_limit() -> u32 {
     120
 }
@@ -505,6 +516,7 @@ impl ModeAvailability {
             PermissionMode::Unattended,
             PermissionMode::AcceptEdits,
             PermissionMode::Auto,
+            PermissionMode::AutoSafe,
             PermissionMode::Bypass,
         ];
         order
@@ -863,6 +875,7 @@ impl Default for Config {
             learning_review_every: 0,
             memory_nudge_interval: 10,
             verification_nudge_limit: 3,
+            verify_repair_limit: 3,
             turn_deadline_secs: default_turn_deadline_secs(),
             title_model: String::new(),
             ascii_fallback: false,
