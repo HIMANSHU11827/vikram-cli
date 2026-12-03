@@ -140,10 +140,10 @@ pub fn test() -> Result<(), String> {
 
 /// Resolve a secret from the environment, then `$VIKRAM_HOME/.env` (KEY=VALUE lines).
 pub fn token(name: &str) -> Option<String> {
-    if let Ok(value) = std::env::var(name) {
-        if !value.trim().is_empty() {
-            return Some(value);
-        }
+    if let Ok(value) = std::env::var(name)
+        && !value.trim().is_empty()
+    {
+        return Some(value);
     }
     let text = std::fs::read_to_string(vikram_home().join(".env")).ok()?;
     text.lines().find_map(|line| {
@@ -235,45 +235,6 @@ fn http_request(
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or_else(|| "malformed HTTP response".to_string())?;
     Ok((status, response))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn http_urls_parse_and_https_is_refused() {
-        assert_eq!(
-            parse_http_url("http://127.0.0.1:7717").unwrap(),
-            ("127.0.0.1".into(), 7717, String::new())
-        );
-        assert_eq!(
-            parse_http_url("http://example.test/api/").unwrap(),
-            ("example.test".into(), 80, "/api".into())
-        );
-        assert!(parse_http_url("https://example.test").is_err());
-    }
-
-    #[test]
-    fn a_real_local_health_probe_works() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0u8; 512];
-                let _ = stream.read(&mut buf);
-                let body = "{\"status\":\"ok\"}";
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
-            }
-        });
-        let (status, _) =
-            http_get("127.0.0.1", port, "/health", None, Duration::from_secs(2)).expect("probe");
-        assert_eq!(status, 200);
-    }
 }
 
 /// Save a connection mode. Validation is structural; reachability is `vikram connection --test`.
@@ -380,4 +341,43 @@ pub fn remote_submit(session: &str, text: &str) -> Result<(), String> {
     }
     println!("{response}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_urls_parse_and_https_is_refused() {
+        assert_eq!(
+            parse_http_url("http://127.0.0.1:7717").unwrap(),
+            ("127.0.0.1".into(), 7717, String::new())
+        );
+        assert_eq!(
+            parse_http_url("http://example.test/api/").unwrap(),
+            ("example.test".into(), 80, "/api".into())
+        );
+        assert!(parse_http_url("https://example.test").is_err());
+    }
+
+    #[test]
+    fn a_real_local_health_probe_works() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let body = "{\"status\":\"ok\"}";
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let (status, _) =
+            http_get("127.0.0.1", port, "/health", None, Duration::from_secs(2)).expect("probe");
+        assert_eq!(status, 200);
+    }
 }

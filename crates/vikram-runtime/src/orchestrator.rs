@@ -614,6 +614,20 @@ impl WorkerRegistry {
     }
 }
 
+/// `worker.collect` names the worker `id` in its schema but the rest of the `worker.*` family
+/// spells it `worker`; both are accepted so a call written either way lands.
+fn worker_id_arg(args: &Value) -> std::result::Result<String, VikramError> {
+    if args.get("id").is_some() {
+        return arg_str(args, "id");
+    }
+    if args.get("worker").is_some() {
+        return arg_str(args, "worker");
+    }
+    Err(VikramError::ToolInput(
+        "missing required argument `id` (or `worker`)".into(),
+    ))
+}
+
 /// `worker.collect` — how an orchestrator consumes a worker's result. It holds a reference from
 /// the moment the worker finished; this reads the artifact the reference names, so the child's
 /// transcript is never the delivery vehicle.
@@ -627,7 +641,8 @@ impl Tool for WorkerCollect {
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "id": {"type": "string", "description": "the worker id returned by spawn_worker"}
+                    "id": {"type": "string", "description": "the worker id returned by spawn_worker"},
+                    "worker": {"type": "string", "description": "same worker id, spelled like the other worker.* tools; `id` wins when both are given"}
                 },
                 "required": ["id"]
             }),
@@ -635,7 +650,7 @@ impl Tool for WorkerCollect {
     }
 
     fn permission(&self, args: &Value) -> std::result::Result<PermissionRequest, VikramError> {
-        let id = arg_str(args, "id")?;
+        let id = worker_id_arg(args)?;
         Ok(PermissionRequest::new(
             ActionKind::Read,
             "worker.collect",
@@ -646,7 +661,7 @@ impl Tool for WorkerCollect {
     }
 
     fn run(&self, args: &Value, ctx: &ToolContext) -> std::result::Result<ToolOutput, VikramError> {
-        let id = arg_str(args, "id")?;
+        let id = worker_id_arg(args)?;
         let Some(runtime) = ctx.runtime.as_ref() else {
             return Ok(ToolOutput {
                 content: "worker.collect needs a live runtime".into(),
@@ -670,7 +685,7 @@ impl Tool for WorkerCollect {
             let content = match record.status {
                 WorkerStatus::Running => format!(
                     "worker {id} has no stored result yet (status running); {activity}; if it is \
-                     stuck, stop it with worker.cancel {{\"worker\": \"{id}\"}}"
+                     stuck, stop it with worker.stop {{\"worker\": \"{id}\"}}"
                 ),
                 WorkerStatus::Partial => format!(
                     "worker {id} has no stored result yet (status partial); {activity}; it stopped \
@@ -3465,7 +3480,7 @@ mod tests {
             "the age of the heartbeat is the parent's progress signal: {}",
             out.content
         );
-        assert!(out.content.contains("worker.cancel"), "{}", out.content);
+        assert!(out.content.contains("worker.stop"), "{}", out.content);
     }
 
     #[tokio::test]

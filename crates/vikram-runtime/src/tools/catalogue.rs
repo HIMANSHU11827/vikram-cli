@@ -3,7 +3,8 @@
 //! A tool's `spec()` says what it is; this module says how to use it. The refinement table is
 //! central because the shipped catalogue is assembled by many files and the one thing a caller
 //! gets wrong is a property of the *set*, not of any single tool: `fs.edit` when `fs.write` was
-//! meant, a rewrite that forgot the rest of the file, a shell command with no stdin. The table only
+//! meant, a rewrite that forgot the rest of the file, a foreground `shell.run` where a detached
+//! process or a stdin prompt was meant. The table only
 //! rewrites prose — names, types, enums and required lists pass through untouched, because those
 //! are the wire contract.
 //!
@@ -31,22 +32,29 @@ const REFINEMENTS: &[Refinement] = &[
     Refinement {
         name: "fs.read",
         description: "Read a text file in the workspace, one numbered line per line; page with \
-                      `offset`/`limit`, because the default stops at 2000 lines. Use `fs.glob` \
-                      when you know only a name's shape; a binary is refused, not decoded.",
+                      `offset`/`limit`, because the default stops at 2000 lines, or set `tail` \
+                      for the last `limit` lines (`tail` and `offset` are mutually exclusive). \
+                      Use `fs.glob` when you know only a name's shape; a binary is refused, not \
+                      decoded.",
         params: &[
             ("path", "file to read, relative to the workspace root"),
             (
                 "offset",
-                "1-based line to start from; numbers stay absolute",
+                "1-based line to start from; numbers stay absolute; not with `tail`",
             ),
             ("limit", "maximum lines to return (default 2000)"),
+            (
+                "tail",
+                "read the last `limit` lines instead of a window from `offset`",
+            ),
         ],
     },
     Refinement {
         name: "fs.write",
         description: "Create or overwrite a whole text file, creating parent directories. Use \
                       `fs.edit` to change part of an existing file: here, whatever you omit is \
-                      deleted.",
+                      deleted. To append rather than replace, find `fs.append` via \
+                      `tools.search`.",
         params: &[
             ("path", "file to write, relative to the workspace root"),
             (
@@ -58,17 +66,37 @@ const REFINEMENTS: &[Refinement] = &[
     Refinement {
         name: "fs.edit",
         description: "Replace an exact substring in a file and change nothing else. `old_string` \
-                      must occur exactly once, so include context to make it unique, or the call \
-                      is refused and the file is untouched.",
+                      must occur exactly once — include context to make it unique — unless \
+                      `replace_all` is set; a non-unique match is refused and the file is \
+                      untouched. An exact match that is not found is retried ignoring \
+                      leading/trailing whitespace and CRLF.",
         params: &[
             ("path", "file to edit, relative to the workspace root"),
             (
                 "old_string",
-                "exact text to replace; it must appear exactly once",
+                "exact text to replace; it must appear exactly once unless `replace_all`",
             ),
             (
                 "new_string",
                 "text to put in its place; empty deletes the match",
+            ),
+            (
+                "replace_all",
+                "replace every occurrence instead of requiring a unique match",
+            ),
+        ],
+    },
+    Refinement {
+        name: "fs.patch",
+        description: "Apply a unified diff across one or more files atomically: every hunk must \
+                      match and no file is written unless all of them do. `dry_run` previews the \
+                      result without writing. For a single exact replacement use `fs.edit`; for a \
+                      whole file use `fs.write`.",
+        params: &[
+            ("patch", "the unified diff to apply"),
+            (
+                "dry_run",
+                "check every hunk and report without writing anything",
             ),
         ],
     },
@@ -109,12 +137,32 @@ const REFINEMENTS: &[Refinement] = &[
     },
     Refinement {
         name: "shell.run",
-        description: "Run one shell command in the workspace and return stdout and stderr. Use \
-                      `verify` for build+test and a specific tool wherever one exists: an imitation \
-                      loses the structured result. There is no stdin, so a prompt hangs.",
+        description: "Run one shell command in the workspace and return stdout and stderr; \
+                      foreground by default with a bounded `timeout_ms`. `background=true` \
+                      returns the pid and a log path for a detached ad hoc command — poll the \
+                      log instead of waiting. `stdin` feeds a one-shot prompt. `escalate` is a \
+                      per-call sandbox grant the operator approves. Use `verify` for build+test \
+                      proof, `process.start` when the job needs lifecycle control \
+                      (signal/restart), `terminal` for an interactive PTY, and `terminal.exec` \
+                      for docker/ssh.",
         params: &[
             ("command", "the command line; it runs in the workspace root"),
-            ("timeout_ms", "kill it after this many milliseconds"),
+            (
+                "timeout_ms",
+                "kill a foreground command after this many milliseconds",
+            ),
+            (
+                "stdin",
+                "text fed to the command's standard input; closed when absent",
+            ),
+            (
+                "background",
+                "start detached and return the pid and log path instead of waiting",
+            ),
+            (
+                "escalate",
+                "one sandbox grant for this command only: `network`, `read:<path>`, or `write:<path>`",
+            ),
         ],
     },
     Refinement {
@@ -164,7 +212,9 @@ const REFINEMENTS: &[Refinement] = &[
         name: "spawn_worker",
         description: "Start a background worker on a typed brief and return its id; read the \
                       result with `worker.collect`. It cannot see this session, so the brief must \
-                      stand alone. Use it for work that is separable, not for what needs this talk.",
+                      stand alone. Use it for work that is separable, not for what needs this talk. \
+                      `worker.status`/`worker.list` watch it, `worker.resume` continues a partial \
+                      one, `worker.stop` ends a stuck one.",
         params: &[
             (
                 "objective",
@@ -182,14 +232,24 @@ const REFINEMENTS: &[Refinement] = &[
             ("boundary", "what it must never do"),
             ("model", "model it runs on; omit to inherit"),
             ("effort", "reasoning effort; omit to inherit"),
+            (
+                "acceptance_criteria",
+                "what done means beyond the objective; rendered into its brief",
+            ),
+            (
+                "verify_command",
+                "shell check the runtime runs after it reports done; non-zero resumes it once with the output, then degrades",
+            ),
             ("max_turns", "turn budget before it is marked partial"),
         ],
     },
     Refinement {
         name: "git",
         description: "Run one read-only git subcommand (`status`, `diff`, `log`, `branch`, `show`) \
-                      to see what changed before editing or find the commit behind a line. Use \
-                      `shell.run` for writes: this cannot add or push.",
+                      to see what changed before editing or find the commit behind a line. For \
+                      writes, prefer the matching `git.*` tool via `tools.search` — those carry \
+                      the correct permission and hook semantics, and `git.push` is network-gated. \
+                      Use `shell.run` only for git operations no dedicated tool covers.",
         params: &[
             ("subcommand", "the read-only subcommand to run"),
             (
@@ -416,8 +476,10 @@ const REFINEMENTS: &[Refinement] = &[
     },
     Refinement {
         name: "browser.fetch",
-        description: "Fetch a URL and return its content as text. For a rendered page use \
-                      `browser.open`; for pixels `browser.screenshot`.",
+        description: "Fetch a URL and return its content as text — the one-shot read of a page \
+                      you already have the address for. For a rendered page use `browser.dom`; \
+                      `browser.open` only when the page needs interaction or session state; for \
+                      pixels `browser.screenshot`.",
         params: &[],
     },
     Refinement {
@@ -459,7 +521,9 @@ const REFINEMENTS: &[Refinement] = &[
     Refinement {
         name: "bot.create",
         description: "Save a bot profile (name, role, description, optional soul) that sessions \
-                      can run as; `bot.list` and `bot.show` read the store.",
+                      can run as; `bot.list` and `bot.show` read the store. Create one when a \
+                      specialist persona will recur across delegations — a single task needs no \
+                      profile: `spawn_worker` or `hive.delegate` covers it.",
         params: &[],
     },
     Refinement {
@@ -483,7 +547,10 @@ const REFINEMENTS: &[Refinement] = &[
     Refinement {
         name: "bot.run",
         description: "Run a task as a saved bot persona in its own session — soul and role \
-                      apply, memory persists. One specialist job; a group is `hive.delegate`.",
+                      apply, memory persists. One specialist job; a group is `hive.delegate`. \
+                      The answer arrives asynchronously as `[VIKRAM delegation result]` — keep \
+                      synthesis and final verification yourself. A single task that needs no \
+                      persona is `spawn_worker` or `hive.delegate` instead.",
         params: &[],
     },
     Refinement {
@@ -494,8 +561,12 @@ const REFINEMENTS: &[Refinement] = &[
     },
     Refinement {
         name: "hive.delegate",
-        description: "Delegate a task to a hive's members and collect their bounded answers; \
-                      the brief must stand alone.",
+        description: "Delegate a task to a staffed hive — staff it first with `hive.create` and \
+                      `hive.add_member`. Without `agent` the roster fans out (up to 8 members, or \
+                      the best-recorded member for the declared `category`); `agent=` routes to \
+                      one roster member. Answers arrive asynchronously as `[VIKRAM delegation \
+                      result]` — keep synthesis and final verification yourself. The brief must \
+                      stand alone.",
         params: &[],
     },
     Refinement {
@@ -566,6 +637,27 @@ const REFINEMENTS: &[Refinement] = &[
         name: "build_check",
         description: "Run `cargo build` (or `command`) and report the result. Prefer `build.run`, \
                       which detects the project's real build system.",
+        params: &[],
+    },
+    // The canonical spellings the aliases above point at need their own entries: dedup hides the
+    // alias, so the canonical name is the one a request actually carries.
+    Refinement {
+        name: "test.run",
+        description: "Detect the project's test framework and run the suite — narrow, test-only \
+                      proof. For build+test+expectations in one verdict use `verify`.",
+        params: &[],
+    },
+    Refinement {
+        name: "build.run",
+        description: "Detect the project's build system and run a build — build-only, not proof \
+                      the change works. For build+test+expectations in one verdict use `verify`.",
+        params: &[],
+    },
+    Refinement {
+        name: "diagnostics.collect",
+        description: "Collect compiler/lint diagnostics quickly (`cargo check` or an available \
+                      linter). Fast triage, not proof: it does not run tests and does not prove \
+                      the change works — `verify` does.",
         params: &[],
     },
     Refinement {

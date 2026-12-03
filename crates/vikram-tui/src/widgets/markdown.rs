@@ -855,13 +855,11 @@ fn list_item(row: &str, theme: &Theme) -> Option<Vec<Piece>> {
 fn task_item(content: &str) -> Option<(bool, &str)> {
     let (checked, rest) = if let Some(rest) = content.strip_prefix("[ ]") {
         (false, rest)
-    } else if let Some(rest) = content
-        .strip_prefix("[x]")
-        .or_else(|| content.strip_prefix("[X]"))
-    {
-        (true, rest)
     } else {
-        return None;
+        let rest = content
+            .strip_prefix("[x]")
+            .or_else(|| content.strip_prefix("[X]"))?;
+        (true, rest)
     };
     if rest.is_empty() {
         return Some((checked, rest));

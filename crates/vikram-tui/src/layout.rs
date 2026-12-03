@@ -61,8 +61,10 @@ impl LayoutPrefs {
         &["classic", "focus", "left", "minimal", "zen", "compact"];
 
     pub fn for_preset(name: &str) -> Option<Self> {
-        let mut prefs = Self::default();
-        prefs.preset = name.to_owned();
+        let mut prefs = Self {
+            preset: name.to_owned(),
+            ..Self::default()
+        };
         match name {
             "classic" => {}
             "focus" => prefs.panels = "hidden".into(),

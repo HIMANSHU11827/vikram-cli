@@ -35,6 +35,13 @@ serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 ed25519-dalek = "3"
+# `vikram web`: the PTY child and the WebSocket carrying its bytes. Both are already in the
+# workspace dependency graph (runtime/ACP and the link server), so this adds no new downloads.
+portable-pty = "0.9"
+tungstenite = "0.28"
+rustls.workspace = true
+rand = "0.9"
+base64 = "0.23"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

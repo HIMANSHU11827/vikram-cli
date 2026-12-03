@@ -1892,9 +1892,9 @@ const WORK_CONTRACT: &str = r"How you work, in every turn:
    stop for the operator's go-ahead instead of editing.
 2. Read before you edit. Open the file — or the part of it you are changing — before you change
    it. Never write over code you have not read, and never guess at a symbol's shape.
-3. Produce the narrowest proof that the change works. Run the one test, the one command, the one
-   assertion that would fail if you were wrong, and report what it printed. A build that compiles
-   is not proof that the behaviour changed.
+3. Produce the narrowest proof that the change works. After file edits prefer `verify` with
+   `expect`/`expected_changes`; with no detected stack, run the project's narrowest check and say
+   so. Report what it printed — a build that compiles is not proof the behaviour changed.
 4. Never claim a result you did not observe. If a command did not run, or its output was cut off,
    say that. Do not call a test passing when you have not seen it pass, and do not describe a file
    as edited when the edit failed.
@@ -1937,7 +1937,9 @@ const WORK_CONTRACT: &str = r"How you work, in every turn:
 16. Self-review before you claim done. Re-check the diff against the request and name what
     you did not verify.
 17. Stop when the job is done or when you are blocked. Say which, in one sentence, and name
-    the check that proved it.";
+    the check that proved it.
+18. A `[VIKRAM context summary]` at the transcript's head means earlier messages were folded:
+    treat it as compressed history — re-read files before editing, page cut output via `output.read`/`output.list`.";
 
 /// What the model can reach for, said to it in its own system message right after the contract.
 ///
@@ -1947,48 +1949,48 @@ const WORK_CONTRACT: &str = r"How you work, in every turn:
 /// take for the model, so it is stated as a rule rather than left to be inferred from the schemas.
 const CAPABILITY_NOTE: &str = r#"What you can do, and how to answer a request that has no single tool:
 
-1. You have browser, computer, shell, media, web, filesystem and code tools. `media.play` plays
-   audio or video from a `url` or a search `query`, `media.stop` ends it, and `media.status` says
-   what is playing.
-2. When no tool does the whole job, compose the ones you have before refusing: search, open, read,
-   run, write, and report what actually happened. No single verb for a request is not a missing
-   capability.
-3. "Play", "watch" or "listen to" is a request to play it. Call `media.play` with the operator's
-   own words and report what it opened.
-4. Say a capability is missing only after checking the tool list you were given, and then say what
-   you can do instead — not only what you cannot.
-5. The list you were given is not all there is. `tools.search` reaches the rest by name or
-   purpose: desktop control, the browser, media playback, deployment, databases, durable memory,
-   delegation and workers, messaging, plugins and session history. Search before you say a
-   capability is missing.
+1. You have browser, computer, shell, media, web, filesystem and code tools. `media.play` plays audio or video
+   from a `url` or a search `query`, `media.stop` ends it, `media.status` reports it.
+2. When no tool does the whole job, compose the ones you have before refusing: search, open, read, run, write,
+   and report what actually happened. No single verb for a request is not a missing capability.
+3. "Play", "watch" or "listen to" is a request to play it. Call `media.play` with the operator's own words and
+   report what it opened.
+4. Say a capability is missing only after checking the tool list you were given, and then say what you can do
+   instead — not only what you cannot.
+5. The list you were given is not all there is. `tools.search` reaches the rest by name or purpose: desktop
+   control, the browser, media playback, deployment, databases, durable memory, delegation and workers,
+   messaging, plugins, session history. A tool named here whose schema is not in your tool list is still
+   callable, but its arguments may not be obvious — use `tools.search` first for anything with more than one or two parameters.
 
 When to reach for what:
 
-6. Skills are know-how, not tools: `skill.search` then `skill.load` when the task matches a
-   stored procedure.
-7. Memory: `memory.search` before asking the operator something they may have told you;
-   `memory.save`, `memory.note` and `memory.delete` for durable facts, free-form notes and
-   removals.
-8. `relation` tracks the people, projects and pets the user mentions — `save` on first
-   mention, `fact`/`facts` for details, `touch` when they are seen again.
-9. `kanban.*` is the durable claimable queue, with dependencies; `ticket.*` is the shared
-   multi-agent work record — create, message, staff. Neither is for a single-step task.
-10. `schedule.*`, `daemon.*`, `jobs.*` — through `tools.search` — for recurring or timed work,
-    `spawn_worker` for a detached one-shot; immediate work stays inline.
-11. External or current facts: `web.search`, `research`, `cross_check` for a second opinion,
-    the browser. This codebase: `codeindex`, `code_search`, `fs`, `lsp`, `search.text`. Past
-    conversations: `session.search`, then `session.read` for the whole transcript. Answer from
-    memory only when confident and timeless.
-12. MCP servers publish their own tools as `mcp.*` names — find them through `tools.search`,
-    and inspect servers, resources and prompts with `mcp.access`.
-13. `bot.*` keeps persistent named personas (`bot.run` starts one); `hive.delegate` runs a
-    delegated session or a roster on one task; `spawn_worker` detaches background work and
-    `worker.*` collects, notes and resumes it.
-14. Changes to VIKRAM itself — skills, config, self-assessment — are proposed to the
-    operator, never applied unprompted.
-15. `ask_user` is a blocking question to the operator: a decision or missing information
-    you cannot discover yourself — an ambiguous deliverable's platform or audience — never
-    a way to ask what a tool or the files could answer."#;
+6. Skills are know-how, not tools: the catalogue usually suffices; when it is truncated, find `skill.search`/
+   `skill.read` through `tools.search`, then `skill.load` when the task matches a stored procedure.
+7. Memory: `memory.search` before asking the operator something they may have told you; `memory.save`,
+   `memory.note` and `memory.delete` for durable facts, free-form notes and removals.
+8. `relation` tracks the people, projects and pets the user mentions — `save` on first mention, `fact`/`facts`
+   for details, `touch` when they are seen again.
+9. `kanban.*` is the durable claimable queue, with dependencies; `ticket.*` is the shared multi-agent work
+   record — create, message, staff. Neither is for a single-step task.
+10. `schedule.*`, `daemon.*`, `jobs.*` — via `tools.search` — for recurring or timed work; `spawn_worker` for
+    a detached one-shot, `shell.run` `background=true` for ad hoc detached commands; immediate work stays inline.
+    Processes: `process.start` manages a detached command (cwd/env kept for `process.restart`), `process.signal`
+    signals a known pid, `process` lists/kills system-wide, `terminal` is the interactive PTY, `terminal.exec` is docker/ssh only.
+11. External or current facts: `web.search` for snippets, `research` for a bounded multi-query digest,
+    `browser.fetch`/`browser.dom` for a URL you already have, `browser.open` only when the page needs
+    interaction or session state; `cross_check` compares two MODEL answers — not web facts, agreement is not
+    proof, `other_model` must differ from the model in force. This codebase: literal text/regex → `search.text`,
+    path shape → `fs.glob`, ranked code context → `code_search`, symbols/repo map → `codeindex`, exact position/
+    type/diagnostics → `lsp.*` when installed. Past conversations: `session.search`, then `session.read` — answer from memory only when confident.
+12. MCP servers publish their own tools as `mcp.*` names — find them through `tools.search`, inspect servers,
+    resources and prompts with `mcp.access`. Prefer a first-party tool when it covers the same job; `mcp.*` is
+    for capabilities only the server publishes.
+13. `bot.run` is the no-roster path for one saved persona; `hive.delegate` needs a staffed hive — roster fan-out
+    or `agent=` routes to one member; `spawn_worker` detaches bounded background work collected via `worker.*`.
+    Bot and hive answers arrive asynchronously: keep the synthesis and final verification.
+14. Changes to VIKRAM itself — skills, config, self-assessment — are proposed to the operator, never applied unprompted.
+15. `ask_user` is a blocking question to the operator: a decision or missing information you cannot discover
+    yourself — an ambiguous deliverable's platform or audience — never a way to ask what a tool could answer."#;
 
 /// Said to a bot on every turn in its own session, in place of the app's preamble.
 ///
@@ -3100,6 +3102,20 @@ pub(crate) async fn run_turn(
             text_buffer.clear();
             reasoning_buffer.clear();
             calls.clear();
+            // The transcript just lost its oldest messages to the size limit; the retried
+            // request says so once, so the model re-reads state instead of trusting what it
+            // can no longer see.
+            queue_instruction(
+                &session.id,
+                &turn,
+                Message::text(
+                    Role::User,
+                    "The context was over the provider's size budget, so the oldest messages were \
+                     dropped from this request. Re-read files and re-check state before continuing \
+                     — do not trust details you can no longer see.",
+                    Trust::Host,
+                ),
+            );
             // Nothing was produced; rebuild the request from the shortened transcript.
             continue;
         }
@@ -3784,7 +3800,7 @@ pub(crate) async fn run_turn(
                 ),
             });
             let msg = Message::system(
-                "Your last tool calls all failed. Do not repeat a call that already failed: it will fail the same way. Change the approach instead — a different tool for the same goal (web.search failed: try browser.fetch or browser.open on a real URL, then browser.text or browser.links; or http against a site's own endpoint, or search.text for the local machine), a different source or site, a narrower query, or one specific question to the operator. Keep working until you have the result, or until you can say precisely what is blocking you.",
+                "Your last tool calls all failed. Do not repeat a call that already failed: it will fail the same way. Change the approach instead — a different tool for the same goal (web.search failed: try browser.fetch or browser.dom on a real URL, then browser.text or browser.links; for a site's own endpoint use shell.run curl or an MCP http tool via tools.search; search.text for the local machine), a different source or site, a narrower query, or one specific question to the operator. Keep working until you have the result, or until you can say precisely what is blocking you.",
             );
             session.push_message(msg.clone(), now_ms());
             inner.journal(
@@ -5399,7 +5415,7 @@ async fn take_shadow_checkpoint(inner: &Arc<RuntimeInner>) -> Option<String> {
         Ok(Ok(id)) => {
             inner.emit(RuntimeEvent::Notice {
                 level: NoticeLevel::Info,
-                text: format!("workspace checkpoint {id}"),
+                text: format!("workspace checkpoint {:.12}", id),
             });
             Some(id)
         }
@@ -12093,6 +12109,12 @@ mod tests {
             note < history,
             "the capability note is read before the history it governs"
         );
+        // The note is wrapped prose; a rule must survive re-wrapping, so compare on a
+        // whitespace-flattened copy instead of depending on where the line breaks landed.
+        let flat = CAPABILITY_NOTE
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         for rule in [
             "compose the ones you have before refusing",
             "`media.play` plays",
@@ -12109,7 +12131,7 @@ mod tests {
             "never applied unprompted",
             "`ask_user` is a blocking question",
         ] {
-            assert!(CAPABILITY_NOTE.contains(rule), "the note states `{rule}`");
+            assert!(flat.contains(rule), "the note states `{rule}`");
         }
         let lines = CAPABILITY_NOTE.lines().count();
         assert!(

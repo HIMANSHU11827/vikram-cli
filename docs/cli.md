@@ -13,8 +13,8 @@
 
 | Group | Commands |
 |---|---|
-| surfaces | `tui`, `chat`, `steer`, `companion` |
-| conversation | `sessions`, `usage`, `project`, `workspace`, `files` |
+| surfaces | `tui`, `web`, `chat`, `steer`, `companion` |
+| conversation | `sessions`, `usage`, `project`, `workspace`, `checkpoints`, `files` |
 | identity | `users`, `profiles`, `entities`, `bots`, `hive`, `tickets` |
 | runtime | `config`, `presets`, `doctor`, `allow`, `tools`, `init` |
 | extensibility | `mcp`, `skills`, `plugins`, `transforms`, `modules`, `registry`, `module` |
@@ -30,8 +30,14 @@
   keeps a prompt on the same session (`/new`, `/session`, `/permissions`, `/exit`); `--fresh` always
   starts a new one; `--image PATH` attaches a local image (repeatable).
 - `vikram steer <id> "..."` — steer a session that is already running.
+- `vikram web [--port N] [--listen ADDR]` — serve the same TUI to a browser tab: a PTY child, a
+  WebSocket, and xterm.js. Loopback and token-authenticated by default; a non-loopback bind needs
+  `--public` plus direct TLS or `--trust-proxy`. See [`web.md`](web.md).
 - `vikram sessions ...` — `list`, `new`, `show`, `rename`, `archive`, `duplicate`, `fork`,
   `export`, `recover`, `interrupted`, `rm`.
+- `vikram checkpoints list|snapshot|restore <id> [--yes]` — whole-workspace shadow snapshots
+  (`$VIKRAM_HOME/checkpoints/<project>/`), taken once per turn before the first mutating tool
+  call. `restore` rolls the entire worktree back to a point in time and asks for confirmation.
 - `vikram usage [--session <id>] [--limit N]` — token totals from the durable ledger:
   grand totals plus a per-session breakdown, or one session's recent rows.
 - `vikram tickets ...` — unified ticket management (Hive, bots, sub-agents).

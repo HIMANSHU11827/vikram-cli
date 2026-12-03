@@ -807,6 +807,16 @@ const FAMILY_PRIORITY: [ToolFamily; 12] = [
     ToolFamily::Browser,
 ];
 
+/// The tool a family must advertise for its fact to mean anything. The rest of the family is
+/// optional when the schema budget is tight; this one is not. `tools.search` still reaches the
+/// rest by name, so a partial family is a smaller surface, not a lost capability.
+fn entry_points(family: ToolFamily) -> &'static [&'static str] {
+    match family {
+        ToolFamily::CodeIntelligence => &["code_search"],
+        _ => &[],
+    }
+}
+
 /// The only tools the ceiling cannot remove. Everything else — an optional family, a sticky tool,
 /// an MCP server's tool, a name this build cannot classify — competes for the room that is left.
 fn is_core(spec: &ToolSpec) -> bool {
@@ -868,6 +878,7 @@ const ALIASES: &[(&str, &str)] = &[
     ("git.remote", "git_remote"),
     ("test.run", "test_run"),
     ("build.run", "build_check"),
+    ("worker.stop", "worker.cancel"),
 ];
 
 /// The canonical spelling of an alias, if `name` is one.
@@ -903,6 +914,22 @@ pub fn admit(
         let found = indices(&specs, |spec| &spec.name == name);
         if fits(&specs, &taken, found.iter().copied()) {
             taken.extend(found);
+        }
+    }
+
+    // A fact must buy something even when the ceiling is tight. Each family names the one tool
+    // that makes it useful; that entry point is admitted first, and the rest of the family rides
+    // only if the budget still has room. Without this, growing the core surface silently turns a
+    // true fact (a code index exists) into a family that is never advertised.
+    for family in FAMILY_PRIORITY {
+        if !families.contains(&family) {
+            continue;
+        }
+        for name in entry_points(family) {
+            let found = indices(&specs, |spec| spec.name == *name);
+            if fits(&specs, &taken, found.iter().copied()) {
+                taken.extend(found);
+            }
         }
     }
 

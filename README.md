@@ -96,6 +96,7 @@ and the companion reacts to the same runtime's event feed.
 | Surface | Start it with | What it is |
 |---|---|---|
 | **TUI** | `vikram` | the full terminal interface: tabs, transcript, panels, approvals |
+| **Browser** | `vikram web` | the same TUI in a tab — a PTY in, a WebSocket out, no second UI |
 | **CLI** | `vikram chat "…"` + `vikram <verb> …` | one-shot turns and the operator commands (sessions, bots, cron, gateway, link, evolution) |
 | **Companion** | `vikram companion` | the sphere on a desktop overlay — a presence over your work, not a separate assistant |
 
@@ -152,6 +153,22 @@ border title always says which is armed).
   player and not the agent that launched it.
 
 Key map and hit-region contract: [`docs/tui.md`](docs/tui.md)
+
+### The same interface in a browser
+
+`vikram web` puts the TUI in a browser tab without a second UI: the interface runs unchanged in a
+PTY child, xterm.js renders it, and a WebSocket carries keystrokes and resizes. Loopback by
+default, token-authenticated, with direct TLS (`--tls-cert`/`--tls-key`) or a TLS reverse proxy
+(`--trust-proxy`).
+
+```sh
+vikram web                                  # http://127.0.0.1:7777
+vikram web --public --listen 0.0.0.0 --tls-cert cert.pem --tls-key key.pem \
+  --allow-host vikram.example.com           # reachable from the network, over TLS
+```
+
+One PTY per tab: closing or reloading the tab ends that session (there is no detach/reattach yet).
+Setup, security model and limits: [`docs/web.md`](docs/web.md).
 
 ---
 
@@ -275,6 +292,7 @@ are transactional.
 
 ```sh
 vikram                  # TUI
+vikram web              # the same TUI in a browser (token, loopback by default)
 vikram companion …      # desktop companion (cursor/docked, drag+pin)
 vikram chat "…"         # one-shot headless turn
 vikram sessions|project|workspace|files …

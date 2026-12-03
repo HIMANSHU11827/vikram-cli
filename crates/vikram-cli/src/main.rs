@@ -33,6 +33,7 @@ mod tools;
 mod transforms;
 mod usage;
 mod voice;
+mod web;
 mod workers;
 
 use clap::{Parser, Subcommand};
@@ -93,6 +94,36 @@ enum Command {
         /// Start a fresh session on launch instead of continuing one.
         #[arg(long, conflicts_with = "session")]
         fresh: bool,
+    },
+    /// Serve the terminal interface to a browser (same TUI, streamed over WebSocket).
+    Web {
+        /// Port to listen on. 0 asks the kernel for a free one.
+        #[arg(long, default_value_t = 7777)]
+        port: u16,
+        /// Address to bind. Loopback unless you also pass --public.
+        #[arg(long, default_value = "127.0.0.1")]
+        listen: String,
+        /// Environment variable holding the access token.
+        #[arg(long, default_value = "VIKRAM_WEB_TOKEN")]
+        token_env: String,
+        /// Allow binding a non-loopback address. Requires TLS or --trust-proxy.
+        #[arg(long)]
+        public: bool,
+        /// TLS is terminated by a reverse proxy in front of this process.
+        #[arg(long)]
+        trust_proxy: bool,
+        /// PEM certificate chain for direct TLS (leaf first).
+        #[arg(long, value_name = "PATH", requires = "tls_key")]
+        tls_cert: Option<PathBuf>,
+        /// PEM private key for direct TLS.
+        #[arg(long, value_name = "PATH", requires = "tls_cert")]
+        tls_key: Option<PathBuf>,
+        /// Extra host allowed in Host/Origin (a proxy domain or a LAN address).
+        #[arg(long, value_name = "HOST")]
+        allow_host: Vec<String>,
+        /// Run this command in the PTY instead of the terminal interface.
+        #[arg(long, value_name = "CMD")]
+        command: Option<String>,
     },
     /// Send one message and print the streamed response.
     Chat {
@@ -1319,6 +1350,28 @@ fn main() -> std::process::ExitCode {
     });
     match command {
         Command::Tui { session, fresh } => run_tui(config, session, fresh),
+        Command::Web {
+            port,
+            listen,
+            token_env,
+            public,
+            trust_proxy,
+            tls_cert,
+            tls_key,
+            allow_host,
+            command,
+        } => run_async(web::run(web::Options {
+            listen,
+            port,
+            token_env,
+            public,
+            trust_proxy,
+            tls_cert,
+            tls_key,
+            allow_host,
+            command,
+            token: None,
+        })),
         Command::Chat {
             message,
             fresh,

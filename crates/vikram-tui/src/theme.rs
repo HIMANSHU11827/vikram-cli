@@ -398,6 +398,7 @@ fn hex(value: &str) -> Option<Color> {
     Some(Color::Rgb(byte(0)?, byte(2)?, byte(4)?))
 }
 
+#[allow(clippy::items_after_test_module)]
 #[cfg(test)]
 mod theme_preset_tests {
     use super::*;

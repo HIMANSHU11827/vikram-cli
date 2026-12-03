@@ -38,7 +38,27 @@ discarded work. Recording is best-effort and scoped to the session — outside a
 CLI tool call) there is no conversation to recover into, so it is a no-op — and it never fails the
 tool that already succeeded.
 
-## 3. Cost and state — durable accounting
+## 3. Whole-workspace snapshots — shadow git
+
+Per-file checkpoints cover one path; a wrong *turn* can touch many. For that there is a second,
+coarser layer in [`checkpoint.rs`](../crates/vikram-runtime/src/checkpoint.rs): a bare git
+repository per workspace at `$VIKRAM_HOME/checkpoints/<project_hash>/repo.git`, used as a shadow
+of the worktree via `git --git-dir … --work-tree …`.
+
+- Before the first tool call of a turn whose permission request carries a side effect
+  (`LocalMutation`, `ExternalChange`, `Destructive` — never `None`), the turn loop commits the
+  whole non-ignored worktree once. The attempt is claimed on the session before the git work
+  runs, so parallel tool lanes cannot double it, and a failure downgrades to a warning — the
+  approved tool still runs.
+- `git add -A` semantics apply, so the workspace's own `.gitignore` files decide what is
+  captured; a nested repository is stored as a gitlink and its contents are not snapshotted.
+  Every git call runs with hooks and gpg disabled and no terminal prompt.
+- `vikram checkpoints list|snapshot|restore <id> [--yes]` is the operator surface. Restore
+  resolves the commit, previews the affected paths, asks for confirmation (or `--yes`), then
+  `read-tree --reset -u` plus `git clean -fd` returns tracked files to the snapshot and removes
+  untracked non-ignored files — paths the checkpoint's own ignore rules cover are left alone.
+
+## 4. Cost and state — durable accounting
 
 Each turn's token cost lands in the `usage` table (see
 [TOKEN_MANAGEMENT.md](TOKEN_MANAGEMENT.md)), and task state that outlives a single conversation

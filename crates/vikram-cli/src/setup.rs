@@ -100,7 +100,7 @@ pub fn run(
     )?;
     let preset = ProviderPreset::parse(&preset_name)
         .ok_or_else(|| format!("unknown provider `{preset_name}`"))?;
-    let (kind, default_url, default_model, default_key, key_required) = preset.defaults();
+    let (kind, default_url, default_model, default_key, _key_required) = preset.defaults();
     let default_url = if default_url.is_empty() {
         defaults.base_url.as_str()
     } else {
@@ -203,8 +203,10 @@ mod tests {
 
     #[test]
     fn answers_change_only_the_three_provider_fields() {
-        let mut config = Config::default();
-        config.max_steps = 7;
+        let config = Config {
+            max_steps: 7,
+            ..Config::default()
+        };
         let answers = Answers {
             base_url: " https://example.test/v1 ".into(),
             model: " test-model ".into(),
@@ -219,10 +221,12 @@ mod tests {
 
     #[test]
     fn defaults_round_trip_from_a_config() {
-        let mut config = Config::default();
-        config.base_url = "https://api.example/v1".into();
-        config.model = "m".into();
-        config.api_key_env = "K".into();
+        let config = Config {
+            base_url: "https://api.example/v1".into(),
+            model: "m".into(),
+            api_key_env: "K".into(),
+            ..Config::default()
+        };
         let answers = Answers::from_config(&config);
         let expected_key = config.api_key_env.clone();
         assert_eq!(answers.apply(config.clone()).base_url, config.base_url);
@@ -350,6 +354,7 @@ pub fn configure_provider(
     Ok(())
 }
 
+#[allow(clippy::items_after_test_module)]
 #[cfg(test)]
 mod provider_tests {
     use super::*;
