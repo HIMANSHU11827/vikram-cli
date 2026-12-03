@@ -77,6 +77,7 @@ impl OpenAiProvider {
         // ceiling only needs to outlast the longest plausible stream.
         let client = match reqwest::Client::builder()
             .use_preconfigured_tls(crate::tls_config())
+            .user_agent(format!("vikram/{}", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(1800))
             .build()
@@ -108,6 +109,22 @@ impl OpenAiProvider {
     fn endpoint(&self) -> String {
         format!("{}/chat/completions", self.base_url)
     }
+}
+
+/// Where a model listing lives. OpenCode Go's models live one path above its OpenAI-compatible
+/// base (`…/inference/go/v1/models`), not under the chat base.
+fn models_url(base_url: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+    if let Some(prefix) = base.strip_suffix("/openai/v1")
+        && is_opencode_go(base)
+    {
+        return format!("{prefix}/v1/models");
+    }
+    format!("{base}/models")
+}
+
+fn is_opencode_go(base_url: &str) -> bool {
+    base_url.contains("opencode.ai/inference/go")
 }
 
 /// The model identifiers an endpoint offers, from the body of a `GET {base_url}/models` reply.
@@ -520,11 +537,12 @@ pub async fn list_models(
     let _ = rustls::crypto::ring::default_provider().install_default();
     let client = reqwest::Client::builder()
         .use_preconfigured_tls(crate::tls_config())
+        .user_agent(format!("vikram/{}", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(20))
         .build()
         .map_err(|err| err.to_string())?;
-    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let url = models_url(base_url);
     let mut request = client.get(&url);
     if !api_key.is_empty() {
         request = request.bearer_auth(api_key);
@@ -571,6 +589,14 @@ impl Provider for OpenAiProvider {
         let client = self.client.clone();
         let endpoint = self.endpoint();
         let api_key = self.api_key.clone();
+        // OpenCode Go routes by conversation: it refuses clients that do not identify the
+        // session. `cache_key` is the stable per-session key the turn already supplies.
+        let go_session = is_opencode_go(&self.base_url)
+            .then(|| request.cache_key.clone())
+            .flatten()
+            .or_else(|| {
+                is_opencode_go(&self.base_url).then(|| format!("vikram-{}", std::process::id()))
+            });
         let mut body = build_request_body(&request, self.thinking);
         let mut stripped_fields: std::collections::BTreeSet<&'static str> =
             std::collections::BTreeSet::new();
@@ -581,6 +607,9 @@ impl Provider for OpenAiProvider {
             let response = loop {
                 attempt += 1;
                 let mut outgoing = client.post(&endpoint).json(&body);
+                if let Some(session) = go_session.as_deref() {
+                    outgoing = outgoing.header("x-opencode-session", session);
+                }
                 if !api_key.is_empty() {
                     outgoing = outgoing.bearer_auth(&api_key);
                 }
@@ -1333,6 +1362,20 @@ mod tests {
     /// test that is not about thinking.
     fn plain_body(request: &CompletionRequest) -> Value {
         build_request_body(request, ThinkingConfig::disabled())
+    }
+
+    #[test]
+    fn opencode_go_gets_its_own_models_path() {
+        assert!(is_opencode_go("https://opencode.ai/inference/go/openai/v1"));
+        assert!(!is_opencode_go("https://opencode.ai/inference/openai/v1"));
+        assert_eq!(
+            models_url("https://opencode.ai/inference/go/openai/v1"),
+            "https://opencode.ai/inference/go/v1/models"
+        );
+        assert_eq!(
+            models_url("https://api.openai.com/v1"),
+            "https://api.openai.com/v1/models"
+        );
     }
 
     #[test]

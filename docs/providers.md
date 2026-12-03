@@ -14,7 +14,8 @@ in config or in the provider list.
 | `openai` | OpenAI | paid |
 | `anthropic` | Anthropic, native Messages API | paid |
 | `deepseek` | DeepSeek | paid |
-| `opencode` | OpenCode (opencode.ai API key, OpenAI-compatible) | paid |
+| `opencode` | OpenCode Go subscription (sends the required session header) | paid |
+| `opencode-console` | OpenCode Console pay-as-you-go credits | paid |
 | `openrouter` | OpenRouter (one key, many vendors) | mixed (free and paid models) |
 | `gemini` | Google Gemini, OpenAI-compatible surface | free tier |
 | `groq` | Groq | free tier |
