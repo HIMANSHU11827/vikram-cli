@@ -86,8 +86,10 @@ pub fn clear() -> io::Result<()> {
     clear_at(&path())
 }
 
-/// Whether `pid` is a running overlay: `/proc/<pid>` exists and its command line mentions
-/// `vikram-companion-overlay`.
+/// Whether `pid` is a running sphere: `/proc/<pid>` exists and its command line is either the
+/// overlay's own executable or the `vikram` CLI's `companion` subcommand — `vikram companion`
+/// draws the same surface inside the `vikram` process, so its pid names a sphere exactly as the
+/// standalone binary's does.
 ///
 /// The command line is the point. A pid exists for as long as the kernel keeps it out of reuse, and
 /// a record left behind by a killed instance may name a pid that some unrelated program now owns;
@@ -96,14 +98,46 @@ pub fn clear() -> io::Result<()> {
 #[cfg(target_os = "linux")]
 fn is_overlay_cmdline(bytes: &[u8]) -> bool {
     let text = String::from_utf8_lossy(bytes);
-    let argv0 = text.split('\0').next().unwrap_or("");
+    let mut args = text.split('\0');
+    let argv0 = args.next().unwrap_or("");
     // Match the executable's own name, not a substring of the whole command
     // line: a build directory named after this crate made the test binary look
     // like the overlay, and an editor with the checkout open would too.
-    Path::new(argv0)
+    match Path::new(argv0)
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name == PROCESS_NAME)
+    {
+        Some(PROCESS_NAME) => true,
+        Some(CLI_NAME) => cli_runs_companion(args),
+        _ => false,
+    }
+}
+
+/// Whether a `vikram` command line's first positional is the `companion` subcommand.
+///
+/// Only the global flags can precede it, and of those only [`CLI_VALUE_FLAGS`] take a value, so
+/// the scan is exact rather than a substring check: `vikram chat companion` has `chat` first and
+/// is the terminal, and `vikram --model companion` has no subcommand at all.
+#[cfg(target_os = "linux")]
+fn cli_runs_companion<'a>(args: impl Iterator<Item = &'a str>) -> bool {
+    let mut args = args.filter(|arg| !arg.is_empty());
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            // Everything after the separator is positional; the first is the subcommand.
+            return args.next() == Some("companion");
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            if !long.contains('=') && CLI_VALUE_FLAGS.contains(&arg) {
+                args.next();
+            }
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        return arg == "companion";
+    }
+    false
 }
 
 #[cfg(target_os = "linux")]
@@ -350,12 +384,28 @@ mod tests {
             "a path that merely names the crate is not the overlay binary"
         );
         assert!(
-            !is_overlay_cmdline(b"/usr/bin/vikram\0companion\0--with-tui\0"),
-            "an in-process companion is not killed by pid: it shares the TUI process"
+            is_overlay_cmdline(b"/usr/bin/vikram\0companion\0--with-tui\0"),
+            "an in-process companion is a sphere: its pid is the one the record names"
+        );
+        assert!(
+            is_overlay_cmdline(b"/usr/bin/vikram\0--model\0gpt-5\0companion\0"),
+            "a global flag and its value before the subcommand still name the companion"
+        );
+        assert!(
+            is_overlay_cmdline(b"/usr/bin/vikram\0--mode=plan\0companion\0--auto-hide\0"),
+            "an inline flag value does not hide the subcommand"
         );
         assert!(
             !is_overlay_cmdline(b"/usr/bin/vikram\0chat\0companion\0"),
             "no argument named companion makes the CLI the overlay"
+        );
+        assert!(
+            !is_overlay_cmdline(b"/usr/bin/vikram\0--model\0companion\0"),
+            "a flag value that happens to be `companion` is not the subcommand"
+        );
+        assert!(
+            !is_overlay_cmdline(b"/usr/bin/vikram\0\0"),
+            "the bare CLI is the terminal, not a sphere"
         );
     }
 

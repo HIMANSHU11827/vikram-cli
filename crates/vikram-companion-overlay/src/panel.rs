@@ -92,6 +92,9 @@ pub struct Content<'a> {
     pub text: &'a str,
     /// How many characters of `text` the stream has revealed.
     pub visible_chars: usize,
+    /// The speaking envelope for the bubble's equalizer, 0..1. Zero is silence: the equalizer
+    /// draws its one-cell floor.
+    pub level: f32,
     /// The plan to draw, when one is live.
     pub plan: Option<Plan<'a>>,
 }
@@ -284,10 +287,9 @@ pub fn compose(panel: (u32, u32), content: &Content<'_>) -> Composed {
             let state = BubbleState {
                 text: &text,
                 visible_chars,
-                // No audio is decoded anywhere in this build, so there is no voice level to
-                // show. Zero draws the equalizer's one-cell floor, which is what silence looks
-                // like; a moving bar here would be a speaking meter with nothing behind it.
-                level: 0.0,
+                // The host's speaking envelope, handed through the stream: zero draws the
+                // equalizer's one-cell floor, which is what silence looks like.
+                level: content.level,
                 tail: TailSide::Bottom,
                 size: BubbleSize::Medium,
                 // With no level the tail's wiggle threshold is never crossed, so the clock only
@@ -441,6 +443,7 @@ mod tests {
                 sphere_lift: 0,
                 text,
                 visible_chars: visible,
+                level: 0.0,
                 plan,
             },
         )
@@ -458,6 +461,7 @@ mod tests {
                 sphere_lift: 0,
                 text: "",
                 visible_chars: 0,
+                level: 0.0,
                 plan: None,
             },
         );
@@ -639,6 +643,7 @@ mod tests {
                 sphere_lift: 0,
                 text: "big",
                 visible_chars: 3,
+                level: 0.0,
                 plan: None,
             },
         );
@@ -703,6 +708,7 @@ mod tests {
                 sphere_lift: 0,
                 text: "a tool finished",
                 visible_chars: 15,
+                level: 0.0,
                 plan: Some(plan),
             },
         );
@@ -713,6 +719,7 @@ mod tests {
                 sphere_lift: 6,
                 text: "a tool finished",
                 visible_chars: 15,
+                level: 0.0,
                 plan: Some(plan),
             },
         );

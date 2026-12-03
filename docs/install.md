@@ -314,3 +314,26 @@ for an API key — set the env var named by `api_key_env`, or put it in `~/.vikr
 | `vikram doctor` reports missing tools | Install the named package; hints are per-OS (`apt`/`brew`/`pkg`/`choco`) |
 | Network calls fail | Check `HTTPS_PROXY`/`HTTP_PROXY`; rustls needs no OS certificate configuration |
 | Daemon starts but every turn fails | No provider key in `/etc/vikram/vikram.env` (system unit) or `~/.vikram/.env` |
+
+## Platform matrix
+
+| Platform | Method | Status |
+|---|---|---|
+| Linux x86_64/aarch64 | `install.sh` (musl static binary) | supported |
+| Linux ARMv7 | source build | supported (no prebuilt asset) |
+| macOS Intel/Apple Silicon | `install.sh` | supported |
+| Windows x86_64/ARM64 (emulation) | `install.ps1` | supported |
+| Termux / Android aarch64 | `install.sh` (android asset) | supported |
+| Docker / containers | `Dockerfile`, `docker-compose.yml` | image build is the deployment path; install.sh works inside a container |
+| iOS / iPadOS | — | **not supported**: iOS cannot run an unsigned CLI binary; use a remote terminal/SSH to a supported host |
+| FreeBSD/OpenBSD | source build | untested |
+
+## Updating and removing
+
+```sh
+# update: re-run the installer; it replaces the binary only when the bytes differ
+curl -fsSL https://raw.githubusercontent.com/HIMANSHU11827/vikram-cli/master/install.sh | sh
+sh install.sh --uninstall   # binary + PATH block; $VIKRAM_HOME stays
+```
+
+Windows: re-run `install.ps1`; remove with `install.ps1 -Uninstall`.

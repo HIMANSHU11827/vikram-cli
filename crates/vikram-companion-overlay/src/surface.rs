@@ -47,6 +47,7 @@ use crate::mode::Mode;
 use crate::pin;
 use crate::presence::{self, Entrance, Presence};
 use crate::spring::Spring;
+use crate::voice::VoiceLevels;
 use crate::{bridge, layout_for, panel, sphere_radius, window_side};
 
 /// The layer-shell namespace: what `hyprctl layers` shows.
@@ -98,6 +99,10 @@ pub struct Spec {
     /// Fade the sphere away when nothing has happened for [`presence::IDLE_AFTER`]. Off by
     /// default: a sphere the user asked for stays where they put it.
     pub auto_hide: bool,
+    /// The voice envelopes, when the host owns the audio in this process (`vikram companion`).
+    /// `None` is silence: the standalone binary has no microphone and no speaker, so its levels
+    /// stay at zero and the sphere draws exactly what it always did.
+    pub voice: Option<Arc<VoiceLevels>>,
 }
 
 /// What actually happened, for the caller to report.
@@ -291,6 +296,7 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
             presence.set_auto_hide(spec.auto_hide);
             presence
         },
+        voice: spec.voice,
         cleared: false,
         last_mood: Mood::Neutral,
         tracker,
@@ -471,6 +477,8 @@ struct Overlay {
     hits: panel::Hits,
     /// The one rect the surface takes pointer input on, in panel pixels.
     input: Rect,
+    /// The voice envelopes the host feeds, when it owns the audio in this process.
+    voice: Option<Arc<VoiceLevels>>,
     /// The drag in progress, when the left button is held on the sphere.
     drag: Option<Drag>,
     /// The last press of the sphere, for the double click that resets the pin.
@@ -678,11 +686,19 @@ impl Overlay {
         self.cleared = false;
 
         // On screen, so the bubble is read now: the typing head advances and the answer's tail is
-        // windowed to the room the panel has.
+        // windowed to the room the panel has. The equalizer's level is the host's speaking
+        // envelope — the bubble belongs to the words being read aloud, so listening does not move
+        // it — and silence (no voice feed) is the zero it always drew.
+        let speaking = self
+            .voice
+            .as_ref()
+            .map_or(0.0, |voice| voice.speaking());
+        self.stream.set_voice(speaking);
         let plan = self.stream.plan().cloned();
         let view = self.stream.view(now_ms);
         let text = view.map(|view| view.text).unwrap_or_default();
         let visible_chars = view.map(|view| view.visible_chars).unwrap_or(0);
+        let voice_level = view.map(|view| view.level).unwrap_or(0.0);
 
         let placement = layout::place(
             self.mode,
@@ -750,6 +766,20 @@ impl Overlay {
         state.entrance = self.presence.entrance().render();
         state.entrance_t = presence.entrance_t;
         state.reduced_motion = self.reduced_motion;
+        // The voice envelopes are the host's, not the feed's: `vikram companion` raises them from
+        // its speaker and ears threads, and a run with no audio leaves both at zero. Read every
+        // frame so a level that drops mid-word is seen on the next one.
+        if let Some(voice) = &self.voice {
+            state.speaking = voice.speaking();
+            state.listening = voice.listening();
+        }
+        // The sphere blinks on its own clock once the entrance has settled; during the entrance
+        // the lid belongs to the entrance's picture and stays open.
+        state.blink_t = if state.entrance_t >= 1.0 {
+            blink_t(t)
+        } else {
+            0.0
+        };
         let sphere: Frame =
             vikram_companion::render(&state, self.sphere_side, self.sphere_side, self.unit);
 
@@ -758,6 +788,7 @@ impl Overlay {
             sphere_lift: presence.lift,
             text,
             visible_chars,
+            level: voice_level,
             plan: plan.as_ref().map(|plan| panel::Plan {
                 title: &plan.title,
                 steps: &plan.steps,
@@ -955,6 +986,21 @@ impl Overlay {
             _ => {}
         }
     }
+}
+
+/// The sphere's own blink: every few seconds the lid closes and opens over ~160 ms, a smooth
+/// sine so the eye shuts rather than snaps. A pure function of the animation clock — no producer,
+/// no state — so it costs nothing per frame and is identical on every run.
+fn blink_t(t: f32) -> f32 {
+    /// Seconds between blinks.
+    const PERIOD: f32 = 3.7;
+    /// How long the lid takes to close and open again, in seconds.
+    const SPAN: f32 = 0.16;
+    let phase = t.rem_euclid(PERIOD);
+    if phase >= SPAN {
+        return 0.0;
+    }
+    (phase / SPAN * std::f32::consts::PI).sin()
 }
 
 /// What one feed event does to the face: the state it leaves, the words it adds, and the reaction

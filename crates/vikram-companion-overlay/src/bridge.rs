@@ -20,10 +20,11 @@
 //! # What is drawn, and what is not
 //!
 //! An event says what the runtime is *doing*; it never says what the runtime *sounds* like. This
-//! mapping therefore only moves the body between idle, thinking and a few moods, and
-//! [`CompanionState::speaking`] and [`CompanionState::listening`] stay at zero: there is no audio behind
-//! them yet, and a sphere that mouths words at 60 fps with nothing behind it is a lie. Those two
-//! fields belong to the voice phase, which will raise them from a real envelope.
+//! mapping therefore only moves the body between idle, thinking and a few moods.
+//! [`CompanionState::speaking`] and [`CompanionState::listening`] are not its business either:
+//! they belong to the voice phase, which a host that owns the audio in-process (`vikram
+//! companion`) feeds through [`crate::surface::Spec::voice`] — never through this feed, because
+//! no event carries an envelope.
 //!
 //! # The seam
 //!
@@ -264,7 +265,9 @@ pub fn absorb(prev: &BridgeState, event: &WireEvent) -> BridgeState {
 }
 
 /// Project the bridge onto the renderer. `t` is the animation clock the overlay owns; `now_ms`
-/// retires a temporary mood. `speaking` and `listening` stay zero: see the module docs.
+/// retires a temporary mood. `speaking` and `listening` stay at their defaults here: the feed
+/// carries no audio, and the surface overwrites them from the host's [`crate::voice::VoiceLevels`]
+/// when there is one.
 pub fn companion(state: &BridgeState, now_ms: u64, t: f32) -> CompanionState {
     CompanionState {
         t,

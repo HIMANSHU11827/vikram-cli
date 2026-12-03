@@ -5545,6 +5545,17 @@ fn migrate(conn: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS kanban_cards_status ON kanban_cards(status);
         CREATE INDEX IF NOT EXISTS kanban_cards_assignee ON kanban_cards(assignee);
+
+        -- The session's live plan, as `update_plan` last wrote it. The runtime keeps a
+        -- process-local copy for the interface; this row is what a restart rehydrates from,
+        -- so a plan survives the process that wrote it. `steps` is the JSON checklist and
+        -- `revision` the write counter the in-memory copy compares against.
+        CREATE TABLE IF NOT EXISTS session_plans (
+            session     TEXT PRIMARY KEY,
+            revision    INTEGER NOT NULL,
+            steps       TEXT NOT NULL,
+            updated_ms  INTEGER NOT NULL
+        );
         "#,
     )?;
     // Columns added after the first release. SQLite has no `ADD COLUMN IF NOT EXISTS`, so each

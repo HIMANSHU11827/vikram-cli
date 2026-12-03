@@ -59,7 +59,11 @@ use vikram_runtime::config::Config;
 use vikram_runtime::types::RuntimeEvent;
 
 #[cfg(target_os = "linux")]
+use std::sync::Arc;
+#[cfg(target_os = "linux")]
 use vikram_companion_overlay::surface::{Source, Spec};
+#[cfg(target_os = "linux")]
+use vikram_companion_overlay::voice::VoiceLevels;
 
 /// The renderer's unit, and so the sphere's radius. Mirrored from
 /// `vikram_companion_overlay::args::DEFAULT_UNIT` so the flag works on a host that has no overlay
@@ -184,6 +188,12 @@ pub struct CompanionArgs {
     /// Freeze spin, ripple, breath and the thinking scan; keep the colour and the heart.
     #[arg(long)]
     pub reduce_motion: bool,
+    /// Fade the sphere away after a while with nothing happening.
+    ///
+    /// Off by default: a sphere the operator asked for stays where they put it. The standalone
+    /// `vikram-companion-overlay` binary takes the same flag.
+    #[arg(long)]
+    pub auto_hide: bool,
     /// Show the companion, or take the one on screen away, and exit.
     ///
     /// For a keyboard shortcut: on means "draw it and leave it", off means "stop it", whoever

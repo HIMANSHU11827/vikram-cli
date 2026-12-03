@@ -59,9 +59,10 @@
 //! the runtime it booted, already projected, over a channel in this process — no port and no
 //! token. Both map onto [`vikram_companion::CompanionState`]: a running turn or tool thinks, an
 //! approval or a question is upset because the runtime is waiting on a person, an error is upset
-//! for a couple of seconds, a shutdown is tired. Nothing raises `speaking` or `listening` — those
-//! need audio, and that is the voice phase's job. With no producer at all, or with a server that is
-//! not running, the sphere idles and one line on stderr says why; no state is invented.
+//! for a couple of seconds, a shutdown is tired. `speaking` and `listening` are not the feed's to
+//! say — a host that owns the audio in-process (`vikram companion`) feeds them through
+//! [`voice::VoiceLevels`] on the [`surface::Spec`]; with no producer at all, or with a server
+//! that is not running, the sphere idles and one line on stderr says why; no state is invented.
 //!
 //! # The panel
 //!
@@ -110,6 +111,7 @@ pub mod pin;
 pub mod presence;
 pub mod spring;
 pub mod stream;
+pub mod voice;
 
 #[cfg(target_os = "linux")]
 pub mod surface;

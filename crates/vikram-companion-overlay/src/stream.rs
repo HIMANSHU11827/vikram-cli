@@ -15,11 +15,12 @@
 //! drawn at all: the bubble is the answer, not the reasoning, and mixing the two would put text
 //! on screen that the runtime never committed.
 //!
-//! # No voice level
+//! # The voice level
 //!
-//! There is no audio in this build, so [`View::level`] is always zero and the bubble's equalizer
-//! draws its one-cell floor. It is a flat line because the companion is silent, not because a
-//! meter failed to animate.
+//! The stream itself has no audio, so [`Stream::set_voice`] is how the host hands it the speaking
+//! envelope it owns: `vikram companion` raises it from its speaker thread, and a run with no
+//! voice leaves it at zero — the bubble's equalizer then draws its one-cell floor, which is what
+//! silence looks like.
 //!
 //! # One bubble at a time
 //!
@@ -61,7 +62,7 @@ pub struct View<'a> {
     pub text: &'a str,
     /// How much of it has been typed.
     pub visible_chars: usize,
-    /// The voice envelope. Always zero: no audio is decoded anywhere in this build.
+    /// The voice envelope the host last set with [`Stream::set_voice`], 0..1.
     pub level: f32,
 }
 
@@ -101,6 +102,9 @@ pub struct Stream {
     /// The session the live plan belongs to. The bubble is one session's words; a plan from
     /// another session is not its card, however recently it arrived.
     plan_session: Option<String>,
+    /// The speaking envelope the host feeds, 0..1. The stream has no audio of its own; zero is
+    /// silence and draws the equalizer's floor.
+    voice: f32,
 }
 
 impl Stream {
@@ -204,7 +208,7 @@ impl Stream {
         Some(View {
             text: &self.text,
             visible_chars: self.visible,
-            level: 0.0,
+            level: self.voice,
         })
     }
 
@@ -220,6 +224,16 @@ impl Stream {
     fn is_done(&self, now_ms: u64) -> bool {
         self.done_at
             .is_some_and(|done| now_ms >= done.saturating_add(HOLD_MS))
+    }
+
+    /// The voice envelope the bubble's equalizer draws, 0..1. Called once per frame by the host
+    /// with the level its own audio reports; anything outside 0..1 or not a number is silence.
+    pub fn set_voice(&mut self, level: f32) {
+        self.voice = if level.is_finite() {
+            level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
     }
 
     /// Drop the bubble and the card: no feed, no words.

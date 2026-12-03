@@ -96,6 +96,8 @@ fn main() -> ExitCode {
             size: parsed.size,
             reset_pin: parsed.reset_pin,
             auto_hide: parsed.auto_hide,
+            // This binary owns no audio: no microphone, no speaker. The envelopes stay silent.
+            voice: None,
         };
         let started = Instant::now();
         match vikram_companion_overlay::surface::run(spec) {

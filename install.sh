@@ -199,7 +199,7 @@ PATH_MARK_BEGIN='# >>> vikram installer >>>'
 PATH_MARK_END='# <<< vikram installer <<<'
 
 path_block_line() {
-    printf 'export PATH="%s:$PATH"' "$BINDIR"
+    printf 'export PATH="%s:$PATH"\n' "$BINDIR"
 }
 
 add_to_path() {
