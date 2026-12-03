@@ -144,9 +144,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             if app.suggestions.is_none() {
                 if welcome {
                     widgets::welcome::render(frame, welcome_area, app, &theme);
-                } else if app
-                    .display_session()
-                    .is_none_or(|session| session.editor.is_empty())
+                } else if app.overlay.is_none()
+                    && app
+                        .display_session()
+                        .is_none_or(|session| session.editor.is_empty())
                 {
                     render_empty(frame, conversation, &theme);
                 }
