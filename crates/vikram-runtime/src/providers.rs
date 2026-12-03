@@ -69,6 +69,16 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         notes: "needs OPENAI_API_KEY",
     },
     ProviderPreset {
+        id: "opencode",
+        name: "OpenCode",
+        kind: "openai",
+        base_url: "https://opencode.ai/inference/openai/v1",
+        api_key_env: "OPENCODE_API_KEY",
+        model: "kimi-k3",
+        access: "paid",
+        notes: "API key from opencode.ai; OpenAI-compatible endpoint (paid models)",
+    },
+    ProviderPreset {
         id: "openrouter",
         name: "OpenRouter",
         kind: "openai",

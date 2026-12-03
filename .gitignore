@@ -10,3 +10,4 @@ research/
 
 # voice models are downloaded, not committed
 models/
+.vikram/

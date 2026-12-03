@@ -2021,6 +2021,30 @@ fn picker_takes_filter(kind: PickerKind) -> bool {
     )
 }
 
+/// The models the catalogue suggests for the endpoint currently in force. This is what keeps
+/// `/model` useful before a key exists: the live list needs the endpoint to answer, the catalogue
+/// does not.
+fn suggested_models_from(
+    entries: &[crate::provider_registry::ProviderEntry],
+    config: &Config,
+) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|entry| {
+            entry.base_url.trim_end_matches('/') == config.base_url.trim_end_matches('/')
+                && entry.kind == config.provider
+                && !entry.model.trim().is_empty()
+        })
+        .map(|entry| entry.model.clone())
+        .collect()
+}
+
+fn suggested_models(config: &Config) -> Vec<String> {
+    let entries = crate::provider_registry::effective()
+        .unwrap_or_else(|_| crate::provider_registry::builtins());
+    suggested_models_from(&entries, config)
+}
+
 /// Build the chooser for `kind` from what the runtime actually knows.
 ///
 /// Every row carries the value the runtime acts on, so choosing is an instruction. Where the source
@@ -2028,6 +2052,13 @@ fn picker_takes_filter(kind: PickerKind) -> bool {
 fn open_panel(handle: &RuntimeHandle, app: &mut App, kind: PickerKind) {
     match kind {
         PickerKind::Model => {
+            // The catalogue's suggestion is read before the network one: with no key the live
+            // list cannot answer, and an empty panel with an error is a dead end. The live read
+            // replaces this list when it succeeds.
+            let config = handle.config();
+            if app.models.is_empty() {
+                app.models = suggested_models(&config);
+            }
             // The listing is a network read: it is asked for here and lands later as
             // `ModelsListed`, which fills the panel that is already open.
             app.models_loading = true;
@@ -3153,10 +3184,20 @@ fn apply_act(
                 Ok(()) => {
                     // The list on screen belongs to the endpoint we just left, so it is dropped
                     // rather than offered: a model id from the old server is not a choice on the
-                    // new one. The fresh read fills the panel in when it lands.
-                    app.models.clear();
+                    // new one. The catalogue's suggestion fills the gap immediately; the live read
+                    // replaces it when it lands.
+                    let config = handle.config();
+                    app.models = suggested_models(&config);
                     app.models_error = None;
                     app.models_loading = true;
+                    // A new endpoint starts on the catalogue's model rather than "unset": the old
+                    // model is not valid here, and `presets use` behaves the same way.
+                    if let Some(model) = app.models.first().cloned()
+                        && let Some(session) = app.active_session().map(|view| view.id.clone())
+                        && let Err(error) = handle.set_model(&session, model)
+                    {
+                        report(app, error);
+                    }
                     handle.refresh_models();
                 }
                 Err(err) => report(app, err),
@@ -4481,5 +4522,24 @@ mod tests {
             overlay_scroll(&keyed),
             "a wheel notch is the arrow key it stands for"
         );
+    }
+    #[test]
+    fn the_catalogue_suggests_the_model_for_the_endpoint_in_force() {
+        let entries = crate::provider_registry::builtins();
+        let opencode = Config {
+            provider: "openai".into(),
+            base_url: "https://opencode.ai/inference/openai/v1".into(),
+            ..Config::default()
+        };
+        assert_eq!(
+            suggested_models_from(&entries, &opencode),
+            vec!["kimi-k3".to_owned()]
+        );
+        let unknown = Config {
+            provider: "openai".into(),
+            base_url: "https://not-a-provider.example/v1".into(),
+            ..Config::default()
+        };
+        assert!(suggested_models_from(&entries, &unknown).is_empty());
     }
 }
