@@ -219,6 +219,15 @@ enum Command {
         /// Probe the configured mode (local config, remote /health+/sessions, or SSH).
         #[arg(long)]
         test: bool,
+        /// Print the remote instance's sessions (remote/peer mode).
+        #[arg(long)]
+        sessions: bool,
+        /// Submit one turn to this remote session id.
+        #[arg(long, value_name = "ID")]
+        submit: Option<String>,
+        /// Text for --submit.
+        #[arg(long, value_name = "TEXT")]
+        text: Option<String>,
     },
     /// Inspect the sandbox profile and the environment a sandboxed command receives.
     Sandbox {
@@ -1442,7 +1451,19 @@ fn main() -> std::process::ExitCode {
                 exit(setup::run(non_interactive, base_url, model, api_key_env))
             }
         }
-        Command::Connection { test } => exit(if test {
+        Command::Connection {
+            test,
+            sessions,
+            submit,
+            text,
+        } => exit(if sessions {
+            connection::remote_sessions()
+        } else if let Some(session) = submit {
+            match text {
+                Some(text) => connection::remote_submit(&session, &text),
+                None => Err("--submit needs --text".to_string()),
+            }
+        } else if test {
             connection::test()
         } else {
             connection::status()
@@ -2168,7 +2189,9 @@ fn checkpoints_cmd(action: CheckpointsAction, config: &Config) -> std::process::
                     .map_err(|e| e.to_string())?;
                 println!("workspace: {}", workspace.display());
                 if rows.is_empty() {
-                    println!("no checkpoints yet — one is taken before the first workspace edit of a turn");
+                    println!(
+                        "no checkpoints yet — one is taken before the first workspace edit of a turn"
+                    );
                 }
                 let now = vikram_runtime::types::now_ms();
                 for row in rows {

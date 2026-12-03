@@ -244,7 +244,11 @@ pub fn preview_restore(workspace: &Path, home: &Path, id: &str) -> Result<Restor
 pub fn restore_checkpoint(workspace: &Path, home: &Path, id: &str) -> Result<RestoreReport> {
     let (git_dir, commit) = resolve_checkpoint(workspace, home, id)?;
     let affected = affected_paths(workspace, &git_dir, &commit);
-    git_ok(workspace, &git_dir, &["read-tree", "--reset", "-u", &commit])?;
+    git_ok(
+        workspace,
+        &git_dir,
+        &["read-tree", "--reset", "-u", &commit],
+    )?;
     git_ok(workspace, &git_dir, &["clean", "-fd"])?;
     Ok(RestoreReport {
         checkpoint: commit,

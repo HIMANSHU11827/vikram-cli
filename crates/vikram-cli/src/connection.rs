@@ -188,6 +188,18 @@ fn http_get(
     bearer: Option<&str>,
     timeout: Duration,
 ) -> Result<(u16, String), String> {
+    http_request(host, port, "GET", path, bearer, None, timeout)
+}
+
+fn http_request(
+    host: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<&str>,
+    timeout: Duration,
+) -> Result<(u16, String), String> {
     let address = (host, port)
         .to_socket_addrs()
         .map_err(|error| format!("cannot resolve {host}:{port}: {error}"))?
@@ -197,11 +209,18 @@ fn http_get(
         .map_err(|error| format!("cannot reach {host}:{port}: {error}"))?;
     stream.set_read_timeout(Some(timeout)).ok();
     stream.set_write_timeout(Some(timeout)).ok();
-    let mut request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
     if let Some(token) = bearer {
         request.push_str(&format!("Authorization: Bearer {token}\r\n"));
     }
+    if let Some(body) = body {
+        request.push_str("Content-Type: application/json\r\n");
+        request.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
     request.push_str("\r\n");
+    if let Some(body) = body {
+        request.push_str(body);
+    }
     stream
         .write_all(request.as_bytes())
         .map_err(|error| format!("write failed: {error}"))?;
@@ -302,5 +321,63 @@ pub fn configure(
     config.save().map_err(|error| error.to_string())?;
     println!("connection mode: {mode}");
     println!("next: vikram connection --test");
+    Ok(())
+}
+
+fn remote_target() -> Result<(String, u16, String, String, Duration), String> {
+    let config = Config::load().map_err(|error| error.to_string())?;
+    let connection = &config.connection;
+    if !matches!(connection.mode.as_str(), "remote" | "peer") {
+        return Err("this instance is not in remote/peer mode".to_string());
+    }
+    let (host, port, base) = parse_http_url(&connection.remote_url)?;
+    let token = token(&connection.token_env)
+        .ok_or_else(|| format!("${} is not set", connection.token_env))?;
+    Ok((
+        host,
+        port,
+        base,
+        token,
+        Duration::from_millis(connection.timeout_ms.max(200)),
+    ))
+}
+
+/// List the remote instance's sessions.
+pub fn remote_sessions() -> Result<(), String> {
+    let (host, port, base, token, timeout) = remote_target()?;
+    let (status, body) = http_get(
+        &host,
+        port,
+        &format!("{base}/sessions"),
+        Some(&token),
+        timeout,
+    )?;
+    if status != 200 {
+        return Err(format!("remote sessions: HTTP {status}: {body}"));
+    }
+    println!("{body}");
+    Ok(())
+}
+
+/// Submit one turn to a remote session.
+pub fn remote_submit(session: &str, text: &str) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Err("--text cannot be empty".to_string());
+    }
+    let (host, port, base, token, timeout) = remote_target()?;
+    let body = serde_json::json!({"text": text}).to_string();
+    let (status, response) = http_request(
+        &host,
+        port,
+        "POST",
+        &format!("{base}/sessions/{session}/submit"),
+        Some(&token),
+        Some(&body),
+        timeout,
+    )?;
+    if !(200..300).contains(&status) {
+        return Err(format!("remote submit: HTTP {status}: {response}"));
+    }
+    println!("{response}");
     Ok(())
 }
