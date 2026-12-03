@@ -20,6 +20,10 @@ const SKILLS: &[BuiltinSkill] = &[
         name: "skill-audit",
         content: include_str!("../builtin/skill-audit/SKILL.md"),
     },
+    BuiltinSkill {
+        name: "ship-quality",
+        content: include_str!("../builtin/ship-quality/SKILL.md"),
+    },
 ];
 
 pub fn catalog() -> &'static [BuiltinSkill] {

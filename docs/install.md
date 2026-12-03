@@ -30,7 +30,10 @@ sh install.sh --add-to-path             # write the PATH block
 sh install.sh --uninstall               # remove the binary and PATH block
 ```
 
-After installing: `vikram --version`, then `vikram doctor`.
+After installing: `vikram setup` (endpoint, model, key variable), then `vikram doctor`, then
+`vikram`. `setup` never reads a secret into `config.json`; it points at `$VIKRAM_HOME/.env`
+(mode 0600). Non-interactive:
+`vikram setup --base-url … --model … --api-key-env …`.
 
 ### Windows (PowerShell)
 

@@ -1255,6 +1255,17 @@ mod tests {
     }
 
     #[test]
+    fn autonomy_limits_have_safe_defaults_and_accept_older_files() {
+        let defaults = ContextConfig::default();
+        assert_eq!(defaults.hard_step_limit, 120);
+        assert!(defaults.strict_completion);
+        let older: Config = serde_json::from_str(r#"{"model":"m","api_key_env":"K"}"#)
+            .expect("a file written before these keys existed still loads");
+        assert_eq!(older.context.hard_step_limit, 120);
+        assert!(older.context.strict_completion);
+    }
+
+    #[test]
     fn tool_permissions_default_to_empty() {
         assert!(Config::default().security.tool_permissions.is_empty());
         assert!(Config::default().tool_permissions.is_empty());

@@ -43,8 +43,24 @@ pub const DIR: &str = "companion";
 /// The file inside that directory.
 pub const FILE: &str = "pid";
 
-/// What [`live`] looks for in a process's command line: the overlay's own name.
+/// What [`live`] looks for in a process's command line: the overlay's own name, or the `vikram`
+/// CLI running its `companion` subcommand — `vikram companion` hosts the same surface in-process,
+/// so its pid is a sphere too.
 const PROCESS_NAME: &str = "vikram-companion-overlay";
+
+/// The CLI binary that can host the companion in-process.
+const CLI_NAME: &str = "vikram";
+
+/// The `vikram` CLI's global flags that consume the next argument. Only these can sit between the
+/// program name and the subcommand, so the scan for `companion` must step over their values —
+/// `vikram --model companion` is a model named "companion" and the terminal, not the sphere.
+const CLI_VALUE_FLAGS: &[&str] = &[
+    "--model",
+    "--base-url",
+    "--workspace",
+    "--permission",
+    "--mode",
+];
 
 /// The record's path: `$VIKRAM_HOME/companion/pid`.
 pub fn path() -> PathBuf {

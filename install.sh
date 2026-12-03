@@ -452,7 +452,14 @@ Build from source instead:
         SRC=$TMP/vikram
         return 0
     fi
-    download_file "$url" "$TMP/vikram.tar.gz" || die "download failed: $url"
+    download_file "$url" "$TMP/vikram.tar.gz" || die "download failed: $url
+
+No release asset is available for $TAG/$TARGET yet. Either publish a release from
+.github/workflows/release.yml, or build from source:
+    git clone https://github.com/$REPO.git
+    cd vikram-cli
+    cargo build --release --locked -p vikram-cli
+    sh ./install.sh --bin target/release/vikram --no-service"
     # Checksums are published beside the archives; verify when the tools exist.
     if download_file "https://github.com/$REPO/releases/download/$TAG/SHA256SUMS" "$TMP/SHA256SUMS" 2>/dev/null; then
         expected=$(awk -v a="$asset" '$2 == a || $2 == "*"a { print $1 }' "$TMP/SHA256SUMS" | head -n1)

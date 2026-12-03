@@ -51,6 +51,7 @@ what is still missing.
 ```sh
 curl -fsSL https://raw.githubusercontent.com/HIMANSHU11827/vikram-cli/master/install.sh | sh
 vikram --version
+vikram setup            # choose endpoint/model/key variable (first run)
 vikram doctor
 ```
 
