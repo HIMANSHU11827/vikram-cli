@@ -1120,6 +1120,10 @@ pub struct App {
     pub theme_bg: Option<Color>,
     /// The operator's accent colour, when the config names one.
     pub theme_accent: Option<Color>,
+    /// Text typed before the first session exists; flushed into the session the TUI creates.
+    pub pending_input: String,
+    /// The active theme, resolved from the configured preset and per-colour overrides.
+    pub theme: Option<crate::theme::Theme>,
     pub tick: u64,
     pub show_bots: bool,
     pub should_quit: bool,
@@ -1234,6 +1238,8 @@ impl App {
             ascii,
             theme_bg: None,
             theme_accent: None,
+            pending_input: String::new(),
+            theme: None,
             tick: 0,
             show_bots: true,
             should_quit: false,

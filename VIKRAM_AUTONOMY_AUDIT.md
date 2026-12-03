@@ -83,12 +83,12 @@ A second audit traced the scheduler, crash recovery, worker leases and delivery.
 
 | ID | Gap |
 |---|---|
-| OP-1 | A crash makes the next boot set presence `asleep`; non-urgent slots are skipped and never auto-woken |
-| OP-2 | A one-time job interrupted mid-run stays enabled with `next_run_ms=NULL` forever |
-| OP-3 | Pool saturation marks the run `skipped`; a one-time job is disabled instead of queued |
-| OP-4 | Daemon timeout abandoned the turn; now cancelled and confirmed idle (fixed in this pass) |
-| OP-5 | Every agent/delegate/hive run leaked a `Runtime` self-check task and its DB/MCP resources |
-| OP-6 | Default `local` delivery is an append-only file no production surface reads |
+| OP-1 | A crash made the next boot set presence `asleep`; now auto-recovers to awake with one notice | **FIXED** |
+| OP-2 | An interrupted one-time job is disabled, marked `interrupted`, audited and named once | **FIXED** |
+| OP-3 | Pool saturation now leaves the slot due; it does not consume or disable the job | **FIXED** |
+| OP-4 | Daemon timeout cancels the turn and confirms idle, or reports unknown | **FIXED** |
+| OP-5 | Runtime self-check task and shutdown flag; every daemon run closes its runtime | **FIXED** |
+| OP-6 | `vikram inbox` reads/clears the default local delivery log | **PARTIAL** (no ack/unread state) |
 | OP-7 | No per-job token/cost ceiling; run rows do not record tokens, cost or the session id |
 
 P1: heartbeat blind to `unknown`/`NULL next`/delivery failures, silent auto-pause, trigger jobs

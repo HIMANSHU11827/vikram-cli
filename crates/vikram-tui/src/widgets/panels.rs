@@ -696,46 +696,55 @@ pub fn status_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     // provider reported gets a percentage; a window nobody reported gets the measured count instead,
     // since a share of an invented denominator would be a number with no meaning. A tilde says the
     // count is the estimator's, an asterisk says the window itself was assumed.
-    if let Some(ratio) = app.metrics.context_ratio() {
-        let bar = context_bar(ratio, 10, theme);
-        let approx = if app.metrics.context_measured {
-            ""
-        } else {
-            "~"
-        };
-        let assumed = if app.metrics.context_limit_assumed {
-            "*"
-        } else {
-            ""
-        };
-        let figure = if app.metrics.context_limit_assumed {
-            format!("{}{assumed}", human(app.metrics.context_used))
-        } else {
-            let pct = (f64::from(ratio) * 100.0).round() as u64;
-            format!("{approx}{pct}%{assumed}")
-        };
-        let pressure = context_pressure(ratio);
-        let style = context_style(pressure, theme);
-        let label_style = if pressure == ContextPressure::Normal {
-            theme.status_style(StatusSegment::Label)
-        } else {
-            style
-        };
-        left.push(Span::raw(sep.to_owned()));
-        left.push(Span::styled("ctx ", label_style));
-        left.push(Span::styled(format!("[{bar}] {figure}"), style));
-    } else if app.metrics.context_used > 0 {
-        // Nothing to fill the box with, not even an assumed window, so it is not drawn: an empty
-        // frame beside a real figure would read as zero usage rather than as an unknown window.
-        left.push(Span::raw(sep.to_owned()));
-        left.push(Span::styled(
-            "ctx ",
-            theme.status_style(StatusSegment::Label),
-        ));
-        left.push(Span::styled(
-            format!("{} tok", human(app.metrics.context_used)),
-            theme.status_style(StatusSegment::Value),
-        ));
+    // A fresh session has no transcript of its own; its "context" is the static tool/system
+    // baseline, and showing 14k tokens before the operator has typed anything reads as waste.
+    // The meter appears with the first message (or a running turn).
+    let show_context = app
+        .display_session()
+        .is_some_and(|session| !session.messages.is_empty())
+        || app.metrics.turn_elapsed_ms.is_some();
+    if show_context {
+        if let Some(ratio) = app.metrics.context_ratio() {
+            let bar = context_bar(ratio, 10, theme);
+            let approx = if app.metrics.context_measured {
+                ""
+            } else {
+                "~"
+            };
+            let assumed = if app.metrics.context_limit_assumed {
+                "*"
+            } else {
+                ""
+            };
+            let figure = if app.metrics.context_limit_assumed {
+                format!("{}{assumed}", human(app.metrics.context_used))
+            } else {
+                let pct = (f64::from(ratio) * 100.0).round() as u64;
+                format!("{approx}{pct}%{assumed}")
+            };
+            let pressure = context_pressure(ratio);
+            let style = context_style(pressure, theme);
+            let label_style = if pressure == ContextPressure::Normal {
+                theme.status_style(StatusSegment::Label)
+            } else {
+                style
+            };
+            left.push(Span::raw(sep.to_owned()));
+            left.push(Span::styled("ctx ", label_style));
+            left.push(Span::styled(format!("[{bar}] {figure}"), style));
+        } else if app.metrics.context_used > 0 {
+            // Nothing to fill the box with, not even an assumed window, so it is not drawn: an empty
+            // frame beside a real figure would read as zero usage rather than as an unknown window.
+            left.push(Span::raw(sep.to_owned()));
+            left.push(Span::styled(
+                "ctx ",
+                theme.status_style(StatusSegment::Label),
+            ));
+            left.push(Span::styled(
+                format!("{} tok", human(app.metrics.context_used)),
+                theme.status_style(StatusSegment::Value),
+            ));
+        }
     }
 
     // ◷ the turn timer. It exists only while a turn is running, and that is the point: a second

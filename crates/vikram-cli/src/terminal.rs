@@ -105,6 +105,7 @@ async fn run_with_launch(
     let mut app = App::new(ascii);
     app.theme_bg = theme_bg;
     app.theme_accent = theme_accent;
+    app.theme = Some(vikram_tui::theme::Theme::from_config(&config.theme, ascii));
     app.presence = vikram_daemon::cli::liveness()
         .ok()
         .map(|state| state.as_str().to_owned());
@@ -1322,6 +1323,12 @@ fn execute(handle: &RuntimeHandle, app: &mut App, command: UiCommand) {
                 Ok(id) => {
                     sync_view(handle, app);
                     select(app, &id);
+                    if !app.pending_input.is_empty() {
+                        let text = std::mem::take(&mut app.pending_input);
+                        if let Some(view) = app.display_session_mut() {
+                            view.editor.insert_str(&text);
+                        }
+                    }
                 }
                 Err(err) => report(app, err),
             }
@@ -1710,6 +1717,45 @@ fn open_command(
             }
             _ => {}
         }
+    }
+
+    if command.name == "theme" {
+        let wanted = args.trim();
+        if wanted.is_empty() {
+            app.push_notice(
+                NoticeLevel::Info,
+                format!(
+                    "themes: {} — use /theme <name>, or edit theme.preset and the per-colour keys in config.json",
+                    vikram_tui::theme::Theme::PRESETS.join(", ")
+                ),
+            );
+            return;
+        }
+        match vikram_tui::theme::Theme::from_preset(wanted, app.ascii) {
+            Some(theme) => {
+                app.theme = Some(theme);
+                match vikram_runtime::config::Config::load() {
+                    Ok(mut config) => {
+                        config.theme.preset = wanted.to_owned();
+                        if let Err(error) = config.save() {
+                            app.push_notice(NoticeLevel::Warn, format!("theme not saved: {error}"));
+                        }
+                    }
+                    Err(error) => {
+                        app.push_notice(NoticeLevel::Warn, format!("theme not saved: {error}"))
+                    }
+                }
+                app.push_notice(NoticeLevel::Info, format!("theme: {wanted}"));
+            }
+            None => app.push_notice(
+                NoticeLevel::Warn,
+                format!(
+                    "unknown theme `{wanted}`; choose one of: {}",
+                    vikram_tui::theme::Theme::PRESETS.join(", ")
+                ),
+            ),
+        }
+        return;
     }
 
     if command.name == "export" {

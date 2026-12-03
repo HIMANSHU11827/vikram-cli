@@ -333,6 +333,7 @@ mod tests {
                 sphere_lift: 0,
                 text: "the tests pass, so the change is safe to land.",
                 visible_chars: 48,
+                level: 0.0,
                 plan: Some(panel::Plan {
                     title: "PLAN 2/3",
                     steps: &steps,

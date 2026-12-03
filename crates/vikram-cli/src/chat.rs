@@ -51,8 +51,9 @@ pub async fn run(
     message: String,
     fresh: bool,
     session: Option<SessionId>,
+    verify_command: Option<String>,
 ) -> Result<Outcome, String> {
-    run_with_images(config, message, fresh, Vec::new(), session).await
+    run_with_images(config, message, fresh, Vec::new(), session, verify_command).await
 }
 
 /// The same headless turn, with images read from the local filesystem and attached to it.
@@ -62,6 +63,7 @@ pub async fn run_with_images(
     fresh: bool,
     images: Vec<PathBuf>,
     session: Option<SessionId>,
+    verify_command: Option<String>,
 ) -> Result<Outcome, String> {
     // Read the attachments before the runtime is built: a path that cannot be read is the
     // operator's mistake, and it should cost no session and no turn.
@@ -77,6 +79,7 @@ pub async fn run_with_images(
         sources,
         Sink::Plain,
         &mut String::new(),
+        verify_command,
     )
     .await
 }
@@ -98,6 +101,7 @@ pub async fn run_capture(
         Vec::new(),
         Sink::Plain,
         &mut reply,
+        None,
     )
     .await?;
     if outcome.exit_code() == 1 {
@@ -118,6 +122,7 @@ pub async fn run_json(
     fresh: bool,
     images: Vec<PathBuf>,
     session: Option<SessionId>,
+    verify_command: Option<String>,
 ) -> Outcome {
     let sources = match images
         .iter()
@@ -138,6 +143,7 @@ pub async fn run_json(
         sources,
         Sink::Json,
         &mut String::new(),
+        verify_command,
     )
     .await
     {
@@ -158,6 +164,7 @@ enum Sink {
 }
 
 /// The headless turn both entry points run, so their behaviour cannot diverge.
+#[allow(clippy::too_many_arguments)]
 async fn run_prepared(
     config: Config,
     message: String,
@@ -166,6 +173,7 @@ async fn run_prepared(
     sources: Vec<ImageSource>,
     sink: Sink,
     capture: &mut String,
+    verify_command: Option<String>,
 ) -> Result<Outcome, String> {
     let started = Instant::now();
     let runtime = Runtime::start(config)
@@ -175,6 +183,7 @@ async fn run_prepared(
     // One-shots never resolve presence: `presence` stays `None` here on purpose, so a headless
     // turn lands in the most-recent-or-fresh session exactly as before (docs/always-on.md §4.1).
     let session = open_session(&handle, &message, fresh, session, None)?;
+    apply_verify_command(&handle, &session, &verify_command)?;
     let mut events = handle.events();
     // Read once, before the turn, and only when a surface needs it: the model does not change
     // inside one turn, and a snapshot clones the transcript.
@@ -299,6 +308,7 @@ pub async fn run_interactive(
     first: Option<String>,
     fresh: bool,
     session: Option<SessionId>,
+    verify_command: Option<String>,
 ) -> Result<(), String> {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -322,6 +332,7 @@ pub async fn run_interactive(
     let handle = runtime.handle();
     let title = first.as_deref().unwrap_or("Interactive");
     let mut session = open_session(&handle, title, fresh, session, presence.as_ref())?;
+    apply_verify_command(&handle, &session, &verify_command)?;
     let mut events = handle.events();
     let mut surface = PlainSurface::stdio();
 
@@ -370,6 +381,9 @@ pub async fn run_interactive(
             }
             Some(Slash::New) => {
                 session = handle.create_session(None).map_err(|err| err.to_string())?;
+                // The flag named a check for this chat, not only its first session: `/new`
+                // opens a session of the same conversation, so it inherits the declaration.
+                apply_verify_command(&handle, &session, &verify_command)?;
                 eprintln!("[vikram] new session {session}");
             }
             Some(Slash::Switch(id)) => {
@@ -413,6 +427,23 @@ pub async fn run_interactive(
 
     settle_learning(&handle).await;
     Ok(())
+}
+
+/// Declare the session's acceptance check when the caller named one. The flag is the only way a
+/// headless turn sets it, so `None` leaves whatever the session already carries alone — a
+/// continued session keeps its declaration — while an empty value clears it.
+fn apply_verify_command(
+    handle: &RuntimeHandle,
+    session: &SessionId,
+    command: &Option<String>,
+) -> Result<(), String> {
+    let Some(command) = command else {
+        return Ok(());
+    };
+    let command = (!command.trim().is_empty()).then(|| command.clone());
+    handle
+        .set_verify_command(session, command)
+        .map_err(|err| err.to_string())
 }
 
 /// The one place the headless paths choose a session, so `--fresh` means the same thing in both.

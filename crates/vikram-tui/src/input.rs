@@ -588,14 +588,22 @@ fn handle_input(app: &mut App, key: KeyEvent) -> bool {
                 && !key.modifiers.contains(KeyModifiers::ALT)
                 && app
                     .display_session()
-                    .is_some_and(|session| session.editor.is_empty()) =>
+                    .is_none_or(|session| session.editor.is_empty()) =>
         {
             open_palette(app);
             true
         }
         KeyCode::Char(ch) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
-            if let Some(session) = app.display_session_mut() {
-                session.editor.insert_char(ch);
+            match app.display_session_mut() {
+                Some(session) => session.editor.insert_char(ch),
+                None => {
+                    // No session yet: typing starts one, the way OpenCode does. The text is
+                    // held until the host's `NewSession` round trip returns an id.
+                    app.pending_input.push(ch);
+                    if app.pending_input.len() == 1 {
+                        app.commands.push(UiCommand::NewSession);
+                    }
+                }
             }
             true
         }
@@ -2847,6 +2855,18 @@ mod tests {
             "Tab flips queue/steer; it must not send the draft"
         );
         assert_eq!(app.display_session().unwrap().editor.text(), "x");
+    }
+
+    #[test]
+    fn typing_with_no_session_starts_one_and_keeps_the_text() {
+        let mut app = crate::app::App::new(false);
+        handle_key(&mut app, key(KeyCode::Char('h')));
+        handle_key(&mut app, key(KeyCode::Char('i')));
+        assert_eq!(app.pending_input, "hi");
+        assert!(matches!(
+            app.take_commands().as_slice(),
+            [UiCommand::NewSession]
+        ));
     }
 
     #[test]

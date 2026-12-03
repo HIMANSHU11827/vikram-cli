@@ -196,6 +196,12 @@ pub const COMMANDS: &[Command] = &[
         outcome: Outcome::Action,
     },
     Command {
+        name: "theme",
+        aliases: &["colours", "colors"],
+        description: "Switch the colour theme (vikram, midnight, forest, mono, neon, ocean, rose, solar)",
+        outcome: Outcome::Action,
+    },
+    Command {
         name: "feedback",
         aliases: &[],
         description: "Tell the runtime what was wrong or right about the last turn",

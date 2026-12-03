@@ -117,6 +117,12 @@ enum Command {
         /// 1 failure, 130 cancelled.
         #[arg(long)]
         json: bool,
+        /// Shell check the session's turns must pass before a `Completed` answer is delivered:
+        /// a turn that tries to finish runs it first, and a failure is handed back to the model
+        /// with the output. Declared on the session this turn opens or continues, so it applies
+        /// to every later turn of that session. An empty value clears a declaration.
+        #[arg(long, value_name = "CMD")]
+        verify_command: Option<String>,
     },
     /// Steer a running session with a new instruction.
     Steer { id: String, message: Vec<String> },
@@ -371,6 +377,15 @@ enum Command {
         /// Print one JSON array (name, description, path) instead of prose.
         #[arg(long)]
         json: bool,
+    },
+    /// Read or clear the local notification inbox written by scheduled jobs.
+    Inbox {
+        /// Show the newest N notifications.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Delete the inbox instead of reading it.
+        #[arg(long)]
+        clear: bool,
     },
 }
 
@@ -821,6 +836,11 @@ struct JobArgs {
     /// Let a trigger fire this job's agent turn without an approval step.
     #[arg(long)]
     auto_approve: bool,
+    /// For an agent job: shell check the session's turns must pass before a `Completed` answer
+    /// is delivered. A failure is handed back to the model with the output, then the answer is
+    /// delivered anyway. An empty value clears the declaration.
+    #[arg(long = "verify-command", value_name = "CMD")]
+    verify_command: Option<String>,
 }
 
 /// The same fields, all optional, for editing an existing job.
@@ -875,6 +895,10 @@ struct JobChanges {
     /// Require the approval step again.
     #[arg(long = "no-auto-approve")]
     no_auto_approve: bool,
+    /// For an agent job: shell check the session's turns must pass before a `Completed` answer
+    /// is delivered. Only agent jobs take it; an empty value clears the declaration.
+    #[arg(long = "verify-command", value_name = "CMD")]
+    verify_command: Option<String>,
 }
 
 impl JobArgs {
@@ -896,6 +920,7 @@ impl JobArgs {
             disable: self.disabled,
             auto_approve: self.auto_approve,
             no_auto_approve: false,
+            verify_command: self.verify_command.clone(),
         }
     }
 }
@@ -1245,6 +1270,7 @@ fn main() -> std::process::ExitCode {
             interactive,
             image,
             json,
+            verify_command,
         } => {
             if interactive {
                 // The prompt reads one line per turn, and a line cannot carry an attachment: the
@@ -1265,7 +1291,13 @@ fn main() -> std::process::ExitCode {
                     Some(message.join(" "))
                 };
                 let session = session.map(vikram_contracts::SessionId::new);
-                return run_async(chat::run_interactive(config, first, fresh, session));
+                return run_async(chat::run_interactive(
+                    config,
+                    first,
+                    fresh,
+                    session,
+                    verify_command,
+                ));
             }
             let text = if message.is_empty() {
                 use std::io::{IsTerminal, Read};
@@ -1291,15 +1323,22 @@ fn main() -> std::process::ExitCode {
             if json {
                 return std::process::ExitCode::from(
                     runtime()
-                        .block_on(chat::run_json(config, text, fresh, image, session))
+                        .block_on(chat::run_json(
+                            config,
+                            text,
+                            fresh,
+                            image,
+                            session,
+                            verify_command,
+                        ))
                         .exit_code(),
                 );
             }
             let turn = async move {
                 if image.is_empty() {
-                    chat::run(config, text, fresh, session).await
+                    chat::run(config, text, fresh, session, verify_command).await
                 } else {
-                    chat::run_with_images(config, text, fresh, image, session).await
+                    chat::run_with_images(config, text, fresh, image, session, verify_command).await
                 }
             };
             exit_turn(runtime().block_on(turn))
@@ -1405,6 +1444,7 @@ fn main() -> std::process::ExitCode {
         Command::Dist { action } => exit(dist::run(action)),
         Command::Completions { shell } => exit(completions(&shell)),
         Command::Commands { json } => exit(list_custom_commands(json)),
+        Command::Inbox { limit, clear } => exit(inbox(limit, clear)),
     }
 }
 
@@ -3906,6 +3946,7 @@ fn draft_of(
         order: changes.order.clone(),
         enabled,
         auto_approve,
+        verify_command: changes.verify_command.clone(),
     })
 }
 
@@ -4064,6 +4105,16 @@ fn list_custom_commands(json: bool) -> Result<(), String> {
             command.path.display()
         );
     }
+    Ok(())
+}
+
+fn inbox(limit: usize, clear: bool) -> Result<(), String> {
+    let text = if clear {
+        vikram_daemon::cli::inbox_clear()?
+    } else {
+        vikram_daemon::cli::inbox_tail(limit)?
+    };
+    println!("{text}");
     Ok(())
 }
 

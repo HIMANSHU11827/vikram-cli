@@ -20,17 +20,29 @@ const READ_ONLY_GIT_VERBS: &[&str] = &[
     "rev-parse",
     "ls-files",
     "blame",
+    "remote",
 ];
 
 /// Everything a read-only git call may see. Providers keys, tokens and SSH agent sockets are
 /// cleared, so a repository that smuggles code into a read path finds nothing to exfiltrate.
 const READ_ONLY_GIT_ENV: &[&str] = &["PATH", "HOME", "LANG", "LC_ALL"];
 
-/// The tool verbs whose work can run a repository-supplied hook (`pre-commit` and friends), which
-/// is arbitrary code with this process's authority. The runtime's policy asks for these, because
+/// The tool verbs whose work can run a repository-supplied hook (`pre-commit` and friends —
+/// `pre-merge-commit`/`post-merge` for merge and pull, `post-checkout` for checkout), which is
+/// arbitrary code with this process's authority. The runtime's policy asks for these, because
 /// the hook is legitimate tooling — it keeps the environment it needs — and the operator is the
-/// only thing that can read that code before it runs.
-pub(crate) const HOOK_RUNNING_TOOL_VERBS: &[&str] = &["git_commit", "git.commit"];
+/// only thing that can read that code before it runs. `git.push` is absent on purpose: its
+/// `pre-push` hook rides the `ActionKind::Network` ask the network-write rule already raises.
+pub(crate) const HOOK_RUNNING_TOOL_VERBS: &[&str] = &[
+    "git_commit",
+    "git.commit",
+    "git_merge",
+    "git.merge",
+    "git_pull",
+    "git.pull",
+    "git_checkout",
+    "git.checkout",
+];
 
 /// What a git invocation does, and therefore how it must be started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -504,6 +516,448 @@ impl Tool for GitStash {
     }
 }
 
+/// An optional string argument that must never parse as a git option. `None` when absent.
+fn plain_arg<'a>(args: &'a Value, key: &str) -> Option<Result<&'a str, String>> {
+    args.get(key).and_then(Value::as_str).map(|value| {
+        if looks_like_option(value) {
+            Err(format!("`{value}` looks like an option, not a {key}"))
+        } else {
+            Ok(value)
+        }
+    })
+}
+
+fn refused(content: String) -> ToolOutput {
+    ToolOutput { content, ok: false }
+}
+
+pub(crate) struct GitPush;
+
+impl Tool for GitPush {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "git.push".into(),
+            description: "Push commits to a remote. This publishes outside the workspace, so \
+                          the call always asks; there is no quiet path for it."
+                .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "remote": {"type": "string", "description": "remote name; the branch's configured remote when omitted"},
+                    "refspec": {"type": "string", "description": "what to push, e.g. `HEAD:main`"},
+                    "set_upstream": {"type": "boolean", "description": "push with `-u` to set upstream tracking"}
+                }
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        // A push leaves the machine: it is a network write, the same class the policy's
+        // network-write ask rule exists for, so it prompts in every posture that can ask.
+        let remote = args
+            .get("remote")
+            .and_then(Value::as_str)
+            .unwrap_or("origin");
+        let refspec = args.get("refspec").and_then(Value::as_str).unwrap_or("");
+        let resource = format!("git push {remote} {refspec}").trim_end().to_owned();
+        Ok(PermissionRequest::new(
+            ActionKind::Network,
+            "git.push",
+            resource,
+            SideEffect::ExternalChange,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let mut argv = vec!["push".to_string()];
+        if args
+            .get("set_upstream")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            argv.push("--set-upstream".to_string());
+        }
+        for key in ["remote", "refspec"] {
+            match plain_arg(args, key) {
+                Some(Ok(value)) => argv.push(value.to_string()),
+                Some(Err(message)) => return Ok(refused(message)),
+                None => {}
+            }
+        }
+        Ok(run_git(&argv, ctx))
+    }
+}
+
+pub(crate) struct GitPull;
+
+impl Tool for GitPull {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "git.pull".into(),
+            description: "Fetch from a remote and merge into the current branch.".into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "remote": {"type": "string", "description": "remote name"},
+                    "refspec": {"type": "string", "description": "branch to merge, e.g. `main`"},
+                    "rebase": {"type": "boolean", "description": "rebase instead of merge (`--rebase`)"}
+                }
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let remote = args
+            .get("remote")
+            .and_then(Value::as_str)
+            .unwrap_or("origin");
+        let refspec = args.get("refspec").and_then(Value::as_str).unwrap_or("");
+        let resource = format!("git pull {remote} {refspec}").trim_end().to_owned();
+        Ok(PermissionRequest::new(
+            ActionKind::Execute,
+            "git.pull",
+            resource,
+            SideEffect::LocalMutation,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let mut argv = vec!["pull".to_string()];
+        if args.get("rebase").and_then(Value::as_bool).unwrap_or(false) {
+            argv.push("--rebase".to_string());
+        }
+        for key in ["remote", "refspec"] {
+            match plain_arg(args, key) {
+                Some(Ok(value)) => argv.push(value.to_string()),
+                Some(Err(message)) => return Ok(refused(message)),
+                None => {}
+            }
+        }
+        Ok(run_git(&argv, ctx))
+    }
+}
+
+pub(crate) struct GitFetch;
+
+impl Tool for GitFetch {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "git.fetch".into(),
+            description: "Download objects and refs from a remote without merging.".into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "remote": {"type": "string", "description": "remote name (default: origin)"},
+                    "refspec": {"type": "string", "description": "refspec to fetch"}
+                }
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let remote = args
+            .get("remote")
+            .and_then(Value::as_str)
+            .unwrap_or("origin");
+        let refspec = args.get("refspec").and_then(Value::as_str).unwrap_or("");
+        let resource = format!("git fetch {remote} {refspec}")
+            .trim_end()
+            .to_owned();
+        Ok(PermissionRequest::new(
+            ActionKind::Execute,
+            "git.fetch",
+            resource,
+            SideEffect::LocalMutation,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let mut argv = vec!["fetch".to_string()];
+        for key in ["remote", "refspec"] {
+            match plain_arg(args, key) {
+                Some(Ok(value)) => argv.push(value.to_string()),
+                Some(Err(message)) => return Ok(refused(message)),
+                None => {}
+            }
+        }
+        Ok(run_git(&argv, ctx))
+    }
+}
+
+pub(crate) struct GitCheckout;
+
+impl Tool for GitCheckout {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "git.checkout".into(),
+            description: "Switch branches or restore paths: `ref` checks out a branch, tag or \
+                          commit; `new_branch` creates and switches; `paths` discards working-tree \
+                          changes for those files."
+                .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "ref": {"type": "string", "description": "branch, tag or commit to check out"},
+                    "new_branch": {"type": "string", "description": "create this branch and switch to it (`-b`)"},
+                    "paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "paths to restore from HEAD, discarding local edits"
+                    }
+                }
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let paths = args
+            .get("paths")
+            .and_then(Value::as_array)
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let new_branch = args.get("new_branch").and_then(Value::as_str);
+        let resource = if paths > 0 {
+            format!("git checkout -- {paths} path(s)")
+        } else if let Some(name) = new_branch {
+            format!("git checkout -b {name}")
+        } else {
+            let reference = args.get("ref").and_then(Value::as_str).unwrap_or("HEAD");
+            format!("git checkout {reference}")
+        };
+        Ok(PermissionRequest::new(
+            ActionKind::Execute,
+            "git.checkout",
+            resource,
+            SideEffect::LocalMutation,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let paths: Vec<String> = args
+            .get("paths")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !paths.is_empty() {
+            let mut argv = vec!["checkout".to_string(), "--".to_string()];
+            argv.extend(paths);
+            return Ok(run_git(&argv, ctx));
+        }
+        let new_branch = args.get("new_branch").and_then(Value::as_str);
+        let reference = args.get("ref").and_then(Value::as_str);
+        let mut argv = vec!["checkout".to_string()];
+        match (new_branch, reference) {
+            (Some(name), _) => {
+                if looks_like_option(name) {
+                    return Ok(refused(format!(
+                        "`{name}` looks like an option, not a branch name"
+                    )));
+                }
+                argv.push("-b".to_string());
+                argv.push(name.to_string());
+                if let Some(start) = reference {
+                    if looks_like_option(start) {
+                        return Ok(refused(format!(
+                            "`{start}` looks like an option, not a revision"
+                        )));
+                    }
+                    argv.push(start.to_string());
+                }
+            }
+            (None, Some(reference)) => {
+                if looks_like_option(reference) {
+                    return Ok(refused(format!(
+                        "`{reference}` looks like an option, not a revision"
+                    )));
+                }
+                argv.push(reference.to_string());
+            }
+            (None, None) => {
+                return Ok(refused(
+                    "nothing to check out: pass `ref`, `new_branch`, or `paths`".to_string(),
+                ));
+            }
+        }
+        Ok(run_git(&argv, ctx))
+    }
+}
+
+pub(crate) struct GitTag;
+
+impl Tool for GitTag {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "git.tag".into(),
+            description: "List tags, or create one: lightweight by default, annotated with \
+                          `message`."
+                .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "tag name to create"},
+                    "message": {"type": "string", "description": "annotation message (`-a -m`); omit for a lightweight tag"},
+                    "list": {"type": "boolean", "description": "list tags instead of creating"}
+                }
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let list = args.get("list").and_then(Value::as_bool).unwrap_or(false);
+        let name = args.get("name").and_then(Value::as_str);
+        let resource = if list || name.is_none() {
+            "git tag -l".to_owned()
+        } else {
+            format!("git tag {}", name.unwrap_or(""))
+        };
+        let side_effect = if list || name.is_none() {
+            SideEffect::None
+        } else {
+            SideEffect::LocalMutation
+        };
+        let action = if side_effect == SideEffect::None {
+            ActionKind::Read
+        } else {
+            ActionKind::Execute
+        };
+        Ok(PermissionRequest::new(
+            action,
+            "git.tag",
+            resource,
+            side_effect,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let list = args.get("list").and_then(Value::as_bool).unwrap_or(false);
+        let name = args.get("name").and_then(Value::as_str);
+        if list || name.is_none() {
+            return Ok(run_git(&["tag".to_string(), "-l".to_string()], ctx));
+        }
+        let name = name.unwrap_or_default();
+        if looks_like_option(name) {
+            return Ok(refused(format!(
+                "`{name}` looks like an option, not a tag name"
+            )));
+        }
+        let message = args.get("message").and_then(Value::as_str);
+        let argv = match message {
+            Some(message) => vec![
+                "tag".to_string(),
+                "-a".to_string(),
+                name.to_string(),
+                "-m".to_string(),
+                message.to_string(),
+            ],
+            None => vec!["tag".to_string(), name.to_string()],
+        };
+        Ok(run_git(&argv, ctx))
+    }
+}
+
+pub(crate) struct GitMerge;
+
+impl Tool for GitMerge {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "git.merge".into(),
+            description: "Merge a branch or commit into the current branch (`--no-edit` is always \
+                          passed so no editor can stall the call; `abort` runs `merge --abort`)."
+                .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "ref": {"type": "string", "description": "branch or commit to merge"},
+                    "no_ff": {"type": "boolean", "description": "always create a merge commit (`--no-ff`)"},
+                    "abort": {"type": "boolean", "description": "abort the in-progress merge instead of merging"}
+                }
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let abort = args.get("abort").and_then(Value::as_bool).unwrap_or(false);
+        let reference = args.get("ref").and_then(Value::as_str);
+        let resource = if abort {
+            "git merge --abort".to_owned()
+        } else {
+            format!("git merge {}", reference.unwrap_or("HEAD"))
+        };
+        Ok(PermissionRequest::new(
+            ActionKind::Execute,
+            "git.merge",
+            resource,
+            SideEffect::LocalMutation,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        if args.get("abort").and_then(Value::as_bool).unwrap_or(false) {
+            return Ok(run_git(&["merge".to_string(), "--abort".to_string()], ctx));
+        }
+        let reference = match args.get("ref").and_then(Value::as_str) {
+            Some(reference) => reference,
+            None => {
+                return Ok(refused(
+                    "missing `ref`: the branch or commit to merge".to_string(),
+                ));
+            }
+        };
+        if looks_like_option(reference) {
+            return Ok(refused(format!(
+                "`{reference}` looks like an option, not a revision"
+            )));
+        }
+        let mut argv = vec!["merge".to_string(), "--no-edit".to_string()];
+        if args.get("no_ff").and_then(Value::as_bool).unwrap_or(false) {
+            argv.push("--no-ff".to_string());
+        }
+        argv.push(reference.to_string());
+        Ok(run_git(&argv, ctx))
+    }
+}
+
+pub(crate) struct GitRemote;
+
+impl Tool for GitRemote {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "git.remote".into(),
+            description: "List configured remotes and their fetch/push URLs (`git remote -v`)."
+                .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {}
+            }),
+        }
+    }
+
+    fn permission(&self, _args: &Value) -> Result<PermissionRequest, VikramError> {
+        Ok(PermissionRequest::new(
+            ActionKind::Read,
+            "git.remote",
+            "git",
+            SideEffect::None,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, _args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        Ok(run_git(&["remote".to_string(), "-v".to_string()], ctx))
+    }
+}
+
 // Aliases for the underscore-style names some callers/tests expect.
 // (primary tools above already use underscore names; provide dot-style aliases too)
 pub(crate) struct GitCommitTool;
@@ -556,6 +1010,37 @@ impl Tool for GitStashTool {
         GitStash.run(args, ctx)
     }
 }
+
+/// One spelling pair per new verb: the dotted name is canonical, the underscored one is the
+/// alias `families::ALIASES` deduplicates on advertisement.
+macro_rules! git_alias {
+    ($alias:ident, $primary:ident, $name:literal) => {
+        pub(crate) struct $alias;
+        impl Tool for $alias {
+            fn spec(&self) -> ToolSpec {
+                let mut s = $primary.spec();
+                s.name = $name.into();
+                s
+            }
+            fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+                let mut r = $primary.permission(args)?;
+                r.verb = $name.into();
+                Ok(r)
+            }
+            fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+                $primary.run(args, ctx)
+            }
+        }
+    };
+}
+
+git_alias!(GitPushTool, GitPush, "git_push");
+git_alias!(GitPullTool, GitPull, "git_pull");
+git_alias!(GitFetchTool, GitFetch, "git_fetch");
+git_alias!(GitCheckoutTool, GitCheckout, "git_checkout");
+git_alias!(GitTagTool, GitTag, "git_tag");
+git_alias!(GitMergeTool, GitMerge, "git_merge");
+git_alias!(GitRemoteTool, GitRemote, "git_remote");
 
 // Aliases for the underscore-style names some callers/tests expect.
 pub(crate) struct GitStatusTool;
@@ -990,5 +1475,165 @@ mod tests {
         assert!(some.resource.contains("2 file(s)"), "{}", some.resource);
         assert!(some.resource.contains("a.txt"), "{}", some.resource);
         assert!(some.resource.contains("b.txt"), "{}", some.resource);
+    }
+
+    fn init_repo(dir: &std::path::Path) {
+        Command::new("git")
+            .args(["init", "-q", "."])
+            .current_dir(dir)
+            .output()
+            .unwrap();
+    }
+
+    fn commit_file(dir: &std::path::Path, name: &str, body: &str, message: &str) {
+        std::fs::write(dir.join(name), body).unwrap();
+        Command::new("git")
+            .args(["add", name])
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        let mut commit = Command::new("git");
+        commit
+            .args(["commit", "-q", "-m", message])
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t");
+        let committed = commit.output().unwrap();
+        assert!(
+            committed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&committed.stderr)
+        );
+    }
+
+    #[test]
+    fn git_remote_lists_a_configured_remote() {
+        let dir = tempdir().unwrap();
+        let c = ctx(dir.path());
+        init_repo(dir.path());
+        let added = Command::new("git")
+            .args(["remote", "add", "origin", "https://example.com/repo.git"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(added.status.success());
+        let out = GitRemote.run(&json!({}), &c).unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert!(out.content.contains("origin"), "{}", out.content);
+        assert!(
+            out.content.contains("https://example.com/repo.git"),
+            "{}",
+            out.content
+        );
+    }
+
+    #[test]
+    fn git_tag_creates_and_lists() {
+        let dir = tempdir().unwrap();
+        let c = ctx(dir.path());
+        init_repo(dir.path());
+        commit_file(dir.path(), "a.txt", "one\n", "initial");
+        let created = GitTag
+            .run(&json!({"name": "v1.0", "message": "release"}), &c)
+            .unwrap();
+        assert!(created.ok, "{}", created.content);
+        let listed = GitTag.run(&json!({"list": true}), &c).unwrap();
+        assert!(listed.ok, "{}", listed.content);
+        assert!(listed.content.contains("v1.0"), "{}", listed.content);
+    }
+
+    #[test]
+    fn git_checkout_creates_and_switches_a_branch() {
+        let dir = tempdir().unwrap();
+        let c = ctx(dir.path());
+        init_repo(dir.path());
+        commit_file(dir.path(), "a.txt", "one\n", "initial");
+        let out = GitCheckout
+            .run(&json!({"new_branch": "feature"}), &c)
+            .unwrap();
+        assert!(out.ok, "{}", out.content);
+        let branch = Command::new("git")
+            .args(["branch", "--show-current"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&branch.stdout).trim(), "feature");
+        let listed = GitBranch.run(&json!({"list": true}), &c).unwrap();
+        assert!(listed.content.contains("feature"), "{}", listed.content);
+    }
+
+    #[test]
+    fn git_merge_merges_with_no_edit() {
+        let dir = tempdir().unwrap();
+        let c = ctx(dir.path());
+        init_repo(dir.path());
+        commit_file(dir.path(), "a.txt", "one\n", "initial");
+        GitCheckout.run(&json!({"new_branch": "side"}), &c).unwrap();
+        commit_file(dir.path(), "b.txt", "two\n", "side work");
+        GitCheckout.run(&json!({"ref": "master"}), &c).unwrap();
+        let out = GitMerge.run(&json!({"ref": "side"}), &c).unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert!(dir.path().join("b.txt").exists());
+    }
+
+    #[test]
+    fn mutating_git_tools_reject_option_like_arguments() {
+        let dir = tempdir().unwrap();
+        let c = ctx(dir.path());
+        init_repo(dir.path());
+        // A leading-dash value must never reach argv.
+        assert!(
+            !GitPush
+                .run(&json!({"remote": "--upload-pack=evil"}), &c)
+                .unwrap()
+                .ok
+        );
+        assert!(
+            !GitPull
+                .run(&json!({"remote": "-oProxyCommand=x"}), &c)
+                .unwrap()
+                .ok
+        );
+        assert!(
+            !GitFetch
+                .run(&json!({"refspec": "--depth=1"}), &c)
+                .unwrap()
+                .ok
+        );
+        assert!(!GitTag.run(&json!({"name": "-d"}), &c).unwrap().ok);
+        assert!(!GitMerge.run(&json!({"ref": "--abort=now"}), &c).unwrap().ok);
+    }
+
+    #[test]
+    fn git_push_is_a_network_write_that_always_asks() {
+        let request = GitPush
+            .permission(&json!({"remote": "origin", "refspec": "HEAD:main"}))
+            .unwrap();
+        assert_eq!(request.action, ActionKind::Network);
+        assert_eq!(request.side_effect, SideEffect::ExternalChange);
+        assert_eq!(request.resource, "git push origin HEAD:main");
+    }
+
+    #[test]
+    fn local_git_writes_declare_execute_local_mutation() {
+        for (tool, args) in [
+            (&GitPull as &dyn Tool, json!({})),
+            (&GitFetch as &dyn Tool, json!({})),
+            (&GitCheckout as &dyn Tool, json!({"ref": "main"})),
+            (&GitTag as &dyn Tool, json!({"name": "v1"})),
+            (&GitMerge as &dyn Tool, json!({"ref": "main"})),
+        ] {
+            let request = tool.permission(&args).unwrap();
+            assert_eq!(request.action, ActionKind::Execute, "{args}");
+            assert_eq!(request.side_effect, SideEffect::LocalMutation, "{args}");
+        }
+        let list = GitTag.permission(&json!({"list": true})).unwrap();
+        assert_eq!(list.action, ActionKind::Read);
+        assert_eq!(list.side_effect, SideEffect::None);
+        let remote = GitRemote.permission(&json!({})).unwrap();
+        assert_eq!(remote.action, ActionKind::Read);
+        assert_eq!(remote.side_effect, SideEffect::None);
     }
 }

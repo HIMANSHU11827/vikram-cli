@@ -9,8 +9,9 @@ impl Tool for AskUser {
         ToolSpec {
             name: "ask_user".into(),
             description: "Ask the user a blocking question and get a response. Use it when you \
-                          need a decision or missing information before proceeding — not for \
-                          things you can find out yourself."
+                          need a decision or missing information before proceeding — an \
+                          ambiguous deliverable's platform or audience, or anything you cannot \
+                          find out yourself."
                 .into(),
             schema: json!({
                 "type": "object",

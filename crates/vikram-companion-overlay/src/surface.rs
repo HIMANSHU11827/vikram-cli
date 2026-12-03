@@ -689,10 +689,7 @@ impl Overlay {
         // windowed to the room the panel has. The equalizer's level is the host's speaking
         // envelope — the bubble belongs to the words being read aloud, so listening does not move
         // it — and silence (no voice feed) is the zero it always drew.
-        let speaking = self
-            .voice
-            .as_ref()
-            .map_or(0.0, |voice| voice.speaking());
+        let speaking = self.voice.as_ref().map_or(0.0, |voice| voice.speaking());
         self.stream.set_voice(speaking);
         let plan = self.stream.plan().cloned();
         let view = self.stream.view(now_ms);
@@ -1526,6 +1523,16 @@ mod tests {
             !feed_closed(&mut state, &mut stream),
             "a second close is the same fact, not a second note"
         );
+    }
+
+    #[test]
+    fn the_sphere_blinks_on_its_own_clock() {
+        assert_eq!(blink_t(0.0), 0.0, "the lid starts open");
+        assert!(blink_t(0.08) > 0.9, "mid-blink the lid is nearly shut");
+        assert_eq!(blink_t(0.16), 0.0, "and opens again");
+        assert_eq!(blink_t(1.0), 0.0, "most of the period is open");
+        // One full period later the same phase draws the same lid.
+        assert_eq!(blink_t(3.7 + 0.08), blink_t(0.08));
     }
 
     #[test]

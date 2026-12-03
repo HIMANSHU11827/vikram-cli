@@ -122,6 +122,11 @@ fn every_builtin_declares_a_permission_shape() {
             "skill.read" => json!({"name": "x", "path": "r"}),
             "diagnostics.collect" => json!({}),
             "process" => json!({"action": "list"}),
+            "process.start" | "process_start" => json!({"command": "sleep 1"}),
+            "process.restart" | "process_restart" | "process.signal" | "process_signal" => {
+                json!({"pid": 1})
+            }
+            "db.query" => json!({"path": "db.sqlite", "query": "select 1"}),
             "task" => json!({"action": "list"}),
             "ask_user" => json!({"question": "q"}),
             "browser.fetch" => json!({"url": "https://example.com"}),

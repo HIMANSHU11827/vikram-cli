@@ -428,6 +428,9 @@ pub struct Draft {
     pub enabled: Option<bool>,
     /// Let a trigger start this job's agent turn without an approval step (`--auto-approve`).
     pub auto_approve: Option<bool>,
+    /// The shell check an agent job's session must pass before a `Completed` answer is
+    /// delivered (`--verify-command`). An empty value clears the declaration on edit.
+    pub verify_command: Option<String>,
 }
 
 impl Draft {
@@ -483,6 +486,9 @@ impl Draft {
         }
         if let Some(auto_approve) = self.auto_approve {
             job = job.auto_approve(auto_approve);
+        }
+        if let Some(command) = &self.verify_command {
+            job = job.verify_command(Some(command.clone()));
         }
         // A job that names nobody to run it fails on its first slot, hours after the typo and
         // possibly overnight. Refuse it while the operator is still looking at the command.
@@ -656,6 +662,9 @@ fn cron_show_with(needle: &str, upcoming: Option<usize>) -> Result<String, Strin
     if job.auto_approve {
         text.push_str("auto-approve: a trigger may start this agent turn\n");
     }
+    if let Some(command) = &job.verify_command {
+        text.push_str(&format!("verify-command: {command}\n"));
+    }
     if let Some(timeout) = job.timeout_ms {
         text.push_str(&format!("timeout: {}\n", humanize_ms(timeout)));
     }
@@ -796,6 +805,16 @@ pub fn cron_edit(needle: &str, draft: &Draft) -> Result<String, String> {
     if let Some(auto_approve) = draft.auto_approve {
         job.auto_approve = auto_approve;
     }
+    // An empty value clears the declaration; anything else is stored trimmed.
+    let verify_command = draft
+        .verify_command
+        .as_deref()
+        .map(str::trim)
+        .filter(|command| !command.is_empty())
+        .map(str::to_string);
+    if draft.verify_command.is_some() {
+        job.verify_command = verify_command.clone();
+    }
     job.updated_ms = now_ms();
     // Same rule as creation: an edited job that names nobody would only fail at its next slot.
     if job.mode == JobMode::Delegate && job.bot.trim().is_empty() {
@@ -803,6 +822,10 @@ pub fn cron_edit(needle: &str, draft: &Draft) -> Result<String, String> {
     }
     if job.mode == JobMode::Workflow && job.agent.trim().is_empty() {
         return Err("a workflow job needs a hive: add --agent <hive>".into());
+    }
+    // Same rule as creation: only an agent job opens the session the check runs on.
+    if verify_command.is_some() && job.mode != JobMode::Agent {
+        return Err("--verify-command is for an agent job".into());
     }
     store.update_job(&job).map_err(|err| err.to_string())?;
     audit(&home(), &format!("cron edit {} {}", job.id, job.schedule));
@@ -1148,6 +1171,7 @@ fn job_value(job: &Job) -> serde_json::Value {
         "last_status": job.last_status,
         "retries": job.retries,
         "target": job.target,
+        "verify_command": job.verify_command,
     })
 }
 
@@ -1844,6 +1868,7 @@ mod tests {
             next_run_ms: Some(40),
             last_status: "ok".into(),
             auto_approve: false,
+            verify_command: None,
         };
 
         let value = job_value(&job);
@@ -1857,5 +1882,45 @@ mod tests {
         assert_eq!(value["last_status"], "ok");
         assert_eq!(value["retries"], 2);
         assert_eq!(value["target"], "local");
+    }
+}
+
+/// The default `local` delivery sink, made readable. Returns the last `limit` lines.
+pub fn inbox_tail(limit: usize) -> Result<String, String> {
+    let path = notify::log_path(&home());
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(format!("inbox is empty ({})", path.display()));
+        }
+        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+    };
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if lines.is_empty() {
+        return Ok(format!("inbox is empty ({})", path.display()));
+    }
+    let take = limit.max(1);
+    let start = lines.len().saturating_sub(take);
+    Ok(format!(
+        "{}\n\n({} of {} notifications; {})",
+        lines[start..].join("\n"),
+        lines.len() - start,
+        lines.len(),
+        path.display()
+    ))
+}
+
+/// Remove the local notification log. Idempotent.
+pub fn inbox_clear() -> Result<String, String> {
+    let path = notify::log_path(&home());
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(format!("cleared {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok("inbox is already empty".to_string())
+        }
+        Err(error) => Err(format!("cannot remove {}: {error}", path.display())),
     }
 }

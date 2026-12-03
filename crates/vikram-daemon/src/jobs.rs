@@ -42,6 +42,9 @@ pub struct NewJob {
     pub env: Vec<(String, String)>,
     /// Where a script job's full stdout and stderr are appended, when it asks for a file.
     pub output_file: Option<String>,
+    /// The shell check an agent job's session must pass before a `Completed` answer is
+    /// delivered. Only agent jobs carry one.
+    pub verify_command: Option<String>,
 }
 
 impl NewJob {
@@ -136,6 +139,13 @@ impl NewJob {
         self.output_file = Some(path.into());
         self
     }
+
+    /// Declare the shell check the job's session must pass before a `Completed` answer is
+    /// delivered.
+    pub fn verify_command(mut self, command: Option<String>) -> Self {
+        self.verify_command = command;
+        self
+    }
 }
 
 /// What settling a run changed, so the daemon can say it out loud instead of guessing.
@@ -170,6 +180,9 @@ pub struct Claimed {
     pub job: Job,
     pub run: Run,
     pub slot: Millis,
+    /// The `last_run_ms` before the claim moved it, so a refused dispatch can put the job back
+    /// exactly as it was.
+    pub previous_last_run: Option<Millis>,
 }
 
 pub struct JobManager {
@@ -239,6 +252,16 @@ impl JobManager {
         };
         job.enabled = draft.enabled;
         job.auto_approve = draft.auto_approve;
+        job.verify_command = draft
+            .verify_command
+            .map(|command| command.trim().to_string())
+            .filter(|command| !command.is_empty());
+        // The check runs on the job's own session, which only an agent job opens.
+        if job.mode != JobMode::Agent && job.verify_command.is_some() {
+            return Err(ManagerError::Script(
+                "--verify-command is for an agent job".to_string(),
+            ));
+        }
         // Script-only options live in the payload envelope: the job row has no column for them,
         // and this needs no migration. Refuse them on other modes rather than silently ignore.
         if job.mode == JobMode::Script {
@@ -375,6 +398,7 @@ impl JobManager {
         now: Millis,
     ) -> Result<Option<Claimed>, ManagerError> {
         let next = self.next_slot(job, slot);
+        let previous_last_run = job.last_run_ms;
         let Some(run) = self
             .store
             .claim_begin_run(&job.id, slot, next, job, slot, None)?
@@ -385,7 +409,12 @@ impl JobManager {
         job.next_run_ms = next;
         job.last_run_ms = Some(slot);
         job.updated_ms = now;
-        Ok(Some(Claimed { job, run, slot }))
+        Ok(Some(Claimed {
+            job,
+            run,
+            slot,
+            previous_last_run,
+        }))
     }
 
     /// Record how a run ended and decide what the job does next.

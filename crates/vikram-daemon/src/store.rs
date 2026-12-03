@@ -167,6 +167,10 @@ pub struct Job {
     /// an approval step. Deny by default: `on postbox` waking a script is automation, but
     /// `on postbox` waking a model turn is a decision, and the job's config has to say yes.
     pub auto_approve: bool,
+    /// The shell check an agent job's session must pass before a `Completed` answer is
+    /// delivered. Only agent jobs carry one: script, delegate, workflow and maintenance runs
+    /// never open a session the check could attach to.
+    pub verify_command: Option<String>,
 }
 
 impl Job {
@@ -199,6 +203,7 @@ impl Job {
             next_run_ms: None,
             last_status: "never".into(),
             auto_approve: false,
+            verify_command: None,
         }
     }
 }
@@ -361,6 +366,7 @@ impl ScheduleStore {
         )?;
         self.add_column("daemon_runs", "delivery_note", "TEXT NOT NULL DEFAULT ''")?;
         self.add_column("daemon_jobs", "auto_approve", "INTEGER NOT NULL DEFAULT 0")?;
+        self.add_column("daemon_jobs", "verify_command", "TEXT")?;
         Ok(())
     }
 
@@ -388,9 +394,10 @@ impl ScheduleStore {
         conn.execute(
             "INSERT INTO daemon_jobs (id, name, description, schedule, timezone, mode, payload,
                  target, agent, bot, timeout_ms, retries, priority, order_mode, enabled,
-                 created_ms, updated_ms, last_run_ms, next_run_ms, last_status, auto_approve)
+                 created_ms, updated_ms, last_run_ms, next_run_ms, last_status, auto_approve,
+                 verify_command)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                 ?17, ?18, ?19, ?20, ?21)",
+                 ?17, ?18, ?19, ?20, ?21, ?22)",
             params![
                 job.id,
                 job.name,
@@ -413,6 +420,7 @@ impl ScheduleStore {
                 job.next_run_ms,
                 job.last_status,
                 i64::from(job.auto_approve),
+                job.verify_command,
             ],
         )?;
         Ok(())
@@ -425,7 +433,8 @@ impl ScheduleStore {
             "UPDATE daemon_jobs SET name = ?2, description = ?3, schedule = ?4, timezone = ?5,
                  mode = ?6, payload = ?7, target = ?8, agent = ?9, bot = ?10, timeout_ms = ?11,
                  retries = ?12, priority = ?13, order_mode = ?14, enabled = ?15, updated_ms = ?16,
-                 last_run_ms = ?17, next_run_ms = ?18, last_status = ?19, auto_approve = ?20
+                 last_run_ms = ?17, next_run_ms = ?18, last_status = ?19, auto_approve = ?20,
+                 verify_command = ?21
              WHERE id = ?1",
             params![
                 job.id,
@@ -448,6 +457,7 @@ impl ScheduleStore {
                 job.next_run_ms,
                 job.last_status,
                 i64::from(job.auto_approve),
+                job.verify_command,
             ],
         )?;
         if changed == 0 {
@@ -793,6 +803,7 @@ impl ScheduleStore {
         };
         drop(stmt);
         let now = crate::time::now_ms();
+        let mut job_ids: Vec<String> = Vec::new();
         for run in &rows {
             tx.execute(
                 "UPDATE daemon_runs SET status = 'unknown', finished_ms = ?2,
@@ -800,15 +811,90 @@ impl ScheduleStore {
                  WHERE id = ?1",
                 params![run.id, now],
             )?;
+            if !job_ids.contains(&run.job_id) {
+                job_ids.push(run.job_id.clone());
+            }
+        }
+        for job_id in job_ids {
             // The job's own status is what `jobs list` shows, so it has to say what the run rows
             // now say instead of keeping the last settled outcome.
             tx.execute(
                 "UPDATE daemon_jobs SET last_status = ?2 WHERE id = ?1",
-                params![run.job_id, RunStatus::Unknown.as_str()],
+                params![job_id, RunStatus::Unknown.as_str()],
             )?;
+            // A one-time job whose slot was consumed by the interrupted run has no next wake-up,
+            // so leaving it enabled would park it forever. Its side effects are unknown, and
+            // retrying could repeat them, so the honest state is paused and named.
+            let stranded: Option<(String, Option<Millis>, i64)> = tx
+                .query_row(
+                    "SELECT schedule, next_run_ms, enabled FROM daemon_jobs WHERE id = ?1",
+                    params![job_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            if let Some((schedule, None, enabled)) = stranded
+                && enabled != 0
+                && is_one_time_schedule(&schedule)
+            {
+                tx.execute(
+                    "UPDATE daemon_jobs SET enabled = 0, last_status = 'interrupted',
+                         updated_ms = ?2 WHERE id = ?1",
+                    params![job_id, now],
+                )?;
+                tx.execute(
+                    "INSERT INTO daemon_audit (at_ms, kind, subject, detail)
+                     VALUES (?1, 'job.interrupted', ?2, ?3)",
+                    params![
+                        now,
+                        job_id,
+                        "interrupted mid-run; paused for a human or an explicit re-run"
+                    ],
+                )?;
+            }
         }
         tx.commit()?;
         Ok(rows)
+    }
+
+    /// One-time jobs adoption paused because their only slot was used up. The daemon names each
+    /// one in a notice; the ledger already carries the `job.interrupted` row.
+    pub fn interrupted_jobs(&self) -> Result<Vec<Job>, StoreError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {JOB_COLUMNS} FROM daemon_jobs
+             WHERE enabled = 0 AND last_status = 'interrupted'
+             ORDER BY updated_ms DESC"
+        ))?;
+        let jobs = stmt
+            .query_map([], row_to_job)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(jobs)
+    }
+
+    /// Undo a claim whose work the pool refused to start. The slot goes back to exactly where it
+    /// was and the attempt row disappears, so the job is due again on the next tick instead of
+    /// being recorded as a skip it never asked for.
+    pub fn release_claim(
+        &self,
+        run_id: &str,
+        job_id: &str,
+        slot: Millis,
+        previous_last_run: Option<Millis>,
+        now: Millis,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM daemon_runs WHERE id = ?1 AND status = 'running'",
+            params![run_id],
+        )?;
+        tx.execute(
+            "UPDATE daemon_jobs SET next_run_ms = ?2, last_run_ms = ?3, updated_ms = ?4
+             WHERE id = ?1",
+            params![job_id, slot, previous_last_run, now],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Every run still marked `running`, whoever owns it. The supervisor's own in-flight work and
@@ -1073,7 +1159,14 @@ impl ScheduleStore {
 
 const JOB_COLUMNS: &str = "id, name, description, schedule, timezone, mode, payload, target, agent,
     bot, timeout_ms, retries, priority, enabled, created_ms, updated_ms, last_run_ms, next_run_ms,
-    last_status, order_mode, auto_approve";
+    last_status, order_mode, auto_approve, verify_command";
+
+/// Whether a schedule text can fire only once. An event subscription also rests with no next slot,
+/// but it stays armed by design, so only the clock shapes count as exhausted here.
+fn is_one_time_schedule(schedule: &str) -> bool {
+    let lower = schedule.trim().to_ascii_lowercase();
+    lower.starts_with("at ") || lower.starts_with("in ") || lower.starts_with("once ")
+}
 
 /// Newest first, with the slot and the attempt as tiebreakers. Runs started in the same
 /// millisecond — which is normal in a test and possible in a burst — must still come back in a
@@ -1194,6 +1287,7 @@ fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         // build cannot stop the job from running.
         order: row.get(19)?,
         auto_approve: row.get::<_, i64>(20)? != 0,
+        verify_command: row.get(21)?,
     })
 }
 
@@ -1257,10 +1351,16 @@ mod tests {
         let mut edited = read.clone();
         edited.payload = "look at the server".into();
         edited.next_run_ms = Some(1_000);
+        edited.verify_command = Some("cargo test".into());
         store.update_job(&edited).unwrap();
         let reread = store.get_job("job_report").unwrap().unwrap();
         assert_eq!(reread.payload, "look at the server");
         assert_eq!(reread.next_run_ms, Some(1_000));
+        assert_eq!(
+            reread.verify_command.as_deref(),
+            Some("cargo test"),
+            "the acceptance check survives a write and a read"
+        );
         assert_eq!(reread.created_ms, read.created_ms, "creation time is fixed");
     }
 
@@ -1379,6 +1479,46 @@ mod tests {
         assert_eq!(after.status, RunStatus::Unknown);
         assert!(after.finished_ms.is_some());
         assert!(after.error.contains("interrupted"));
+    }
+
+    #[test]
+    fn an_interrupted_one_time_job_is_paused_and_audited() {
+        let store = store();
+        let mut once = job("once", "at 1000000000000");
+        once.next_run_ms = None;
+        store.insert_job(&once).unwrap();
+        let run = store.begin_run(&once, 1_000, None).unwrap();
+
+        let adopted = store.adopt_orphans(None).unwrap();
+        assert_eq!(adopted.len(), 1);
+        let after = store.get_job(&once.id).unwrap().unwrap();
+        assert!(
+            !after.enabled,
+            "nothing is left to fire, so it must not stay armed"
+        );
+        assert_eq!(after.last_status, "interrupted");
+        assert_eq!(
+            store
+                .interrupted_jobs()
+                .unwrap()
+                .iter()
+                .map(|job| job.id.as_str())
+                .collect::<Vec<_>>(),
+            [once.id.as_str()]
+        );
+        let trail = store.audit_trail(20).unwrap();
+        assert_eq!(
+            trail
+                .iter()
+                .filter(|row| row.kind == "job.interrupted" && row.subject == once.id)
+                .count(),
+            1,
+            "{trail:?}"
+        );
+        assert_eq!(
+            store.get_run(&run.id).unwrap().unwrap().status,
+            RunStatus::Unknown
+        );
     }
 
     #[test]

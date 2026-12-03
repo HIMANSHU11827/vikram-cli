@@ -1870,6 +1870,10 @@ impl Store {
             "DELETE FROM file_changes WHERE session = ?1",
             params![id.as_str()],
         )?;
+        tx.execute(
+            "DELETE FROM session_plans WHERE session = ?1",
+            params![id.as_str()],
+        )?;
         tx.execute("DELETE FROM usage WHERE session = ?1", params![id.as_str()])?;
         // Workers spawned by this session have nowhere to report back once it is gone; leaving
         // the rows would offer a resume that can never land.
@@ -2375,6 +2379,39 @@ impl Store {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    // ---- session plans ---------------------------------------------------
+
+    /// Replace a session's stored plan. `steps` is the JSON checklist the runtime serializes;
+    /// the store keeps it opaque so the plan's shape stays the runtime's business.
+    pub fn set_session_plan(
+        &self,
+        session: &SessionId,
+        revision: u64,
+        steps: &str,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.lock().execute(
+            "INSERT INTO session_plans (session, revision, steps, updated_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(session) DO UPDATE SET revision = excluded.revision,
+               steps = excluded.steps, updated_ms = excluded.updated_ms",
+            params![session.as_str(), revision as i64, steps, now_ms as i64],
+        )?;
+        Ok(())
+    }
+
+    /// The stored plan as `(revision, steps_json)`, or `None` when the session never wrote one.
+    pub fn session_plan(&self, session: &SessionId) -> Result<Option<(u64, String)>> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT revision, steps FROM session_plans WHERE session = ?1",
+            params![session.as_str()],
+            |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(Into::into)
     }
 
     // ---- artifacts ------------------------------------------------------
@@ -6171,6 +6208,35 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, "wrk-1");
         assert_eq!(rows[0].status, "partial");
+    }
+
+    #[test]
+    fn session_plans_round_trip_and_die_with_the_session() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store
+            .create_session("planned", Path::new("/work"), None, 1)
+            .unwrap();
+        assert_eq!(store.session_plan(&session.id).unwrap(), None);
+
+        store
+            .set_session_plan(&session.id, 1, "[{\"text\":\"a\"}]", 2)
+            .unwrap();
+        assert_eq!(
+            store.session_plan(&session.id).unwrap(),
+            Some((1, "[{\"text\":\"a\"}]".to_owned()))
+        );
+
+        // A replacement keeps one row, at the newer revision.
+        store
+            .set_session_plan(&session.id, 2, "[{\"text\":\"b\"}]", 3)
+            .unwrap();
+        assert_eq!(
+            store.session_plan(&session.id).unwrap(),
+            Some((2, "[{\"text\":\"b\"}]".to_owned()))
+        );
+
+        store.delete_session(&session.id).unwrap();
+        assert_eq!(store.session_plan(&session.id).unwrap(), None);
     }
 
     #[test]

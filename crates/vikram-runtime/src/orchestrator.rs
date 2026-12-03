@@ -153,7 +153,7 @@ impl WorkerBrief {
 
 /// How long a brief's `verify_command` may run before it counts as failed: long enough for a
 /// real build or test, short enough that a wedged check cannot hold a worker open forever.
-const VERIFY_TIMEOUT_MS: u64 = 300_000;
+pub(crate) const VERIFY_TIMEOUT_MS: u64 = 300_000;
 /// How much of a failed check's output is quoted back to the worker as resume feedback.
 const VERIFY_FEEDBACK_CHARS: usize = 4_000;
 /// How much of it the parent's transcript is told about when the worker degrades.

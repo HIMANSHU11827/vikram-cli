@@ -37,6 +37,13 @@ impl Theme {
     pub fn new(ascii: bool) -> Self {
         Self {
             ascii,
+            ..Self::preset("vikram").unwrap_or_else(Self::default_dark)
+        }
+    }
+
+    fn default_dark() -> Self {
+        Self {
+            ascii: false,
             accent: Color::Rgb(255, 138, 0),
             accent_dim: Color::Rgb(170, 92, 0),
             text: Color::Rgb(225, 228, 232),
@@ -56,7 +63,70 @@ impl Theme {
         }
     }
 
-    /// Overlay the operator's colours on the shipped palette. The window colour is also the body
+    /// Built-in themes. Names are the values `/theme <name>` and `theme.preset` accept.
+    pub const PRESETS: &'static [&'static str] = &[
+        "vikram", "midnight", "forest", "mono", "neon", "ocean", "rose", "solar",
+    ];
+
+    pub fn preset(name: &str) -> Option<Self> {
+        let mut theme = Self::default_dark();
+        let (accent, accent_dim, bg, surface) = match name {
+            "vikram" => ((255, 138, 0), (170, 92, 0), (35, 37, 40), (41, 43, 47)),
+            "midnight" => ((96, 165, 250), (59, 100, 170), (17, 20, 28), (24, 28, 38)),
+            "forest" => ((110, 210, 150), (62, 130, 92), (18, 26, 22), (24, 34, 29)),
+            "mono" => ((220, 220, 220), (130, 130, 130), (24, 24, 24), (32, 32, 32)),
+            "neon" => ((255, 90, 200), (170, 50, 135), (20, 16, 28), (30, 22, 40)),
+            "ocean" => ((80, 200, 220), (40, 130, 150), (14, 24, 32), (20, 32, 42)),
+            "rose" => ((255, 140, 160), (180, 80, 105), (35, 24, 28), (44, 31, 36)),
+            "solar" => ((255, 200, 80), (170, 130, 40), (30, 28, 20), (38, 36, 26)),
+            _ => return None,
+        };
+        theme.accent = Color::Rgb(accent.0, accent.1, accent.2);
+        theme.accent_dim = Color::Rgb(accent_dim.0, accent_dim.1, accent_dim.2);
+        theme.bg = Color::Rgb(bg.0, bg.1, bg.2);
+        theme.panel = theme.bg;
+        theme.surface = Color::Rgb(surface.0, surface.1, surface.2);
+        Some(theme)
+    }
+
+    pub fn from_preset(name: &str, ascii: bool) -> Option<Self> {
+        Self::preset(name).map(|mut theme| {
+            theme.ascii = ascii;
+            theme
+        })
+    }
+
+    /// Build the active theme: the configured preset, then every per-colour override that parses.
+    pub fn from_config(config: &vikram_runtime::config::ThemeConfig, ascii: bool) -> Self {
+        let mut theme = Self::preset(&config.preset).unwrap_or_else(Self::default_dark);
+        theme.ascii = ascii;
+        if let Some(colour) = hex(&config.background) {
+            theme.bg = colour;
+            theme.panel = colour;
+        }
+        macro_rules! over {
+            ($field:ident, $value:expr) => {
+                if let Some(colour) = hex($value) {
+                    theme.$field = colour;
+                }
+            };
+        }
+        over!(accent, &config.accent);
+        over!(text, &config.text);
+        over!(dim, &config.dim);
+        over!(faint, &config.faint);
+        over!(border, &config.border);
+        over!(surface, &config.surface);
+        over!(prompt_band, &config.prompt_band);
+        over!(selection, &config.selection);
+        over!(ok, &config.ok);
+        over!(warn, &config.warn);
+        over!(error, &config.error);
+        over!(user, &config.user);
+        over!(tool, &config.tool);
+        theme
+    }
+
     /// of a dialog, because a panel is separated from the transcript by its frame, not by a
     /// different fill — one value keeps the two from drifting apart. Everything else the operator
     /// did not name stays as shipped.
@@ -316,5 +386,34 @@ mod tests {
         assert_eq!(theme.hollow_dot(), "○");
         assert_eq!(theme.subagents_glyph(), "◇");
         assert_eq!(theme.prompt(), "❯");
+    }
+}
+
+fn hex(value: &str) -> Option<Color> {
+    let value = value.trim().trim_start_matches('#');
+    if value.len() != 6 || !value.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let byte = |at: usize| u8::from_str_radix(&value[at..at + 2], 16).ok();
+    Some(Color::Rgb(byte(0)?, byte(2)?, byte(4)?))
+}
+
+#[cfg(test)]
+mod theme_preset_tests {
+    use super::*;
+
+    #[test]
+    fn every_advertised_preset_resolves_and_they_are_distinct() {
+        for name in Theme::PRESETS {
+            assert!(
+                Theme::from_preset(name, false).is_some(),
+                "advertised preset `{name}` must resolve"
+            );
+        }
+        assert_ne!(
+            Theme::preset("midnight").unwrap().accent,
+            Theme::preset("forest").unwrap().accent
+        );
+        assert!(Theme::from_preset("no-such-theme", false).is_none());
     }
 }

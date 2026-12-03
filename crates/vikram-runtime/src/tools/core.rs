@@ -475,6 +475,7 @@ impl ToolRegistry {
         registry.register(Box::new(ListDir));
         registry.register(Box::new(DocRead));
         registry.register(Box::new(DbBackup));
+        registry.register(Box::new(DbQuery));
         registry.register(Box::new(DeployRun));
         registry.register(Box::new(WriteFile));
         registry.register(Box::new(EditFile));
@@ -494,12 +495,26 @@ impl ToolRegistry {
         registry.register(Box::new(GitCommit));
         registry.register(Box::new(GitBranch));
         registry.register(Box::new(GitStash));
+        registry.register(Box::new(GitPush));
+        registry.register(Box::new(GitPull));
+        registry.register(Box::new(GitFetch));
+        registry.register(Box::new(GitCheckout));
+        registry.register(Box::new(GitTag));
+        registry.register(Box::new(GitMerge));
+        registry.register(Box::new(GitRemote));
         registry.register(Box::new(GitStatusTool));
         registry.register(Box::new(GitDiffTool));
         registry.register(Box::new(GitLogTool));
         registry.register(Box::new(GitCommitTool));
         registry.register(Box::new(GitBranchTool));
         registry.register(Box::new(GitStashTool));
+        registry.register(Box::new(GitPushTool));
+        registry.register(Box::new(GitPullTool));
+        registry.register(Box::new(GitFetchTool));
+        registry.register(Box::new(GitCheckoutTool));
+        registry.register(Box::new(GitTagTool));
+        registry.register(Box::new(GitMergeTool));
+        registry.register(Box::new(GitRemoteTool));
         registry.register(Box::new(BuildRun));
         registry.register(Box::new(TestRun));
         registry.register(Box::new(VerifyRun));
@@ -546,6 +561,9 @@ impl ToolRegistry {
         registry.register(Box::new(SystemStatus));
         registry.register(Box::new(SystemThreats));
         registry.register(Box::new(Process));
+        registry.register(Box::new(ProcessStart));
+        registry.register(Box::new(ProcessRestart));
+        registry.register(Box::new(ProcessSignal));
         registry.register(Box::new(Task));
         registry.register(Box::new(UpdatePlan));
         registry.register(Box::new(AskUser));
@@ -988,7 +1006,7 @@ fn clip_chars(text: &str, max: usize) -> String {
 }
 
 /// What a value is, in words, for an error that says what arrived instead of what was wanted.
-fn json_kind(value: &Value) -> &'static str {
+pub(crate) fn json_kind(value: &Value) -> &'static str {
     match value {
         Value::Null => "null",
         Value::Bool(_) => "a boolean",
@@ -1216,13 +1234,13 @@ mod gate_tests {
         assert_eq!(
             counts,
             vec![
-                ("ask", 161),
-                ("accept edit", 161),
-                ("allow list", 161),
-                ("auto", 161),
-                ("unattended", 150),
-                ("bypass", 161),
-                ("plan", 73),
+                ("ask", 179),
+                ("accept edit", 179),
+                ("allow list", 179),
+                ("auto", 179),
+                ("unattended", 166),
+                ("bypass", 179),
+                ("plan", 76),
             ]
         );
     }
@@ -1237,7 +1255,7 @@ mod gate_tests {
         assert!(unknown.is_empty(), "unclassified tools: {unknown:?}");
         assert_eq!(
             names.len(),
-            161,
+            179,
             "the builtin tool surface changed; classify the new tool in `gate_for` and update this \
              number only when the change is deliberate"
         );

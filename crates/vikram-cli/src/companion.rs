@@ -333,6 +333,17 @@ fn blocks_text(message: &vikram_contracts::message::Message) -> String {
     out
 }
 
+/// The listening envelope while the microphone is open. Below full: the ears hear whether or not
+/// anybody is talking, so a mid level reads as "listening" without claiming speech.
+#[cfg(target_os = "linux")]
+const LISTENING_LEVEL: f32 = 0.6;
+
+/// The speaking envelope while a reply is being read. Full: the session knows only that speech
+/// is in progress — it plays the whole clip before `speak` returns — not its amplitude, and a
+/// square honest level beats an invented curve.
+#[cfg(target_os = "linux")]
+const SPEAKING_LEVEL: f32 = 1.0;
+
 /// The companion's voice: every committed assistant reply on the bus is read out by the same local
 /// engine the terminal uses, so the sphere is something you talk to and not only a thing you watch.
 ///
@@ -341,9 +352,14 @@ fn blocks_text(message: &vikram_contracts::message::Message) -> String {
 ///
 /// Speech is best-effort on purpose. A host with no piper voice keeps a silent sphere instead of
 /// refusing to open one, so a failure is reported once and ends this thread rather than the run.
+///
+/// `voice` is the surface's speaking envelope: raised for the length of each `speak` — the honest
+/// start/stop fact, since the session plays the whole clip before it returns — and lowered again
+/// on every exit from it, so a cancelled or failed reply never leaves the sphere mid-word.
 #[cfg(target_os = "linux")]
 pub fn speaker(
     handle: &vikram_runtime::RuntimeHandle,
+    voice: Arc<VoiceLevels>,
 ) -> Result<std::thread::JoinHandle<()>, String> {
     let mut bus = handle.events();
     std::thread::Builder::new()
@@ -387,7 +403,10 @@ pub fn speaker(
                 }
                 // A cancel from the previous reply must not silence this one.
                 session.cancel_token().reset();
-                if let Err(error) = session.speak(&spoken) {
+                voice.set_speaking(SPEAKING_LEVEL);
+                let spoke = session.speak(&spoken);
+                voice.set_speaking(0.0);
+                if let Err(error) = spoke {
                     eprintln!("companion: speech skipped ({error})");
                 }
             }
@@ -405,8 +424,20 @@ pub fn speaker(
 /// Best-effort like the voice: a host with no microphone or no capture helper keeps a sphere that
 /// answers what it is sent, and the reason is printed once instead of opening a window that
 /// cannot listen.
+///
+/// `levels` is the surface's listening envelope: raised for the length of each `listen_live` —
+/// the microphone is open for that whole call — and lowered when it returns, including on error
+/// and on the backoff sleep, when nothing is being captured.
+///
+/// The session a heard sentence is submitted to is the presence session — "Talk to Vikram" is one
+/// designated conversation — resolved the same way `vikram voice chat` resolves it. When presence
+/// is off or unresolvable the ears fall back to the newest session the bus announces, which is
+/// the behaviour this path always had.
 #[cfg(target_os = "linux")]
-pub fn ears(handle: &vikram_runtime::RuntimeHandle) -> Result<std::thread::JoinHandle<()>, String> {
+pub fn ears(
+    handle: &vikram_runtime::RuntimeHandle,
+    levels: Arc<VoiceLevels>,
+) -> Result<std::thread::JoinHandle<()>, String> {
     let mut bus = handle.events();
     let handle = handle.clone();
     std::thread::Builder::new()
@@ -429,19 +460,35 @@ pub fn ears(handle: &vikram_runtime::RuntimeHandle) -> Result<std::thread::JoinH
                 }
             };
             let stop = voice.cancel_token();
+            // The presence session is where a spoken sentence belongs: the same binding
+            // `vikram voice chat` and the interactive surfaces resolve, created lazily by the
+            // store on first use. `stored_session` hands over only an id whose row still exists,
+            // so a binding that outlived its session degrades to the fallback instead of
+            // submitting into a void. `None` everywhere means the old rule: the newest session.
+            let runtime_config = handle.config();
+            let presence = if runtime_config.presence.enabled {
+                crate::presence::Presence::open(
+                    runtime_config.workspace_root(),
+                    (!runtime_config.model.trim().is_empty()).then(|| runtime_config.model.clone()),
+                )
+            } else {
+                None
+            };
             // Seed from the boot snapshot: the session normally exists before this
             // thread subscribes, and a broadcast has no replay, so a sphere-only
             // run that waited for a future `SessionCreated` slept forever.
-            let mut session = handle
-                .snapshot()
-                .sessions
-                .iter()
-                .max_by_key(|snapshot| snapshot.created_ms)
-                .map(|snapshot| snapshot.id.clone());
+            let mut session = presence_session(&presence).or_else(|| {
+                handle
+                    .snapshot()
+                    .sessions
+                    .iter()
+                    .max_by_key(|snapshot| snapshot.created_ms)
+                    .map(|snapshot| snapshot.id.clone())
+            });
             let mut last_error: Option<String> = None;
             loop {
                 if session.is_none() {
-                    session = latest_session(&mut bus);
+                    session = presence_session(&presence).or_else(|| latest_session(&mut bus));
                     if session.is_none() {
                         std::thread::sleep(Duration::from_millis(250));
                         continue;
@@ -449,7 +496,10 @@ pub fn ears(handle: &vikram_runtime::RuntimeHandle) -> Result<std::thread::JoinH
                 }
                 // A cancel from the previous reply must not silence the next utterance.
                 stop.reset();
-                match voice.listen_live(|_| {}) {
+                levels.set_listening(LISTENING_LEVEL);
+                let heard = voice.listen_live(|_| {});
+                levels.set_listening(0.0);
+                match heard {
                     Ok(Some(heard)) if !heard.trim().is_empty() => {
                         last_error = None;
                         let Some(id) = session.clone() else { continue };
@@ -478,6 +528,15 @@ pub fn ears(handle: &vikram_runtime::RuntimeHandle) -> Result<std::thread::JoinH
         .map_err(|error| format!("cannot start the companion ears thread: {error}"))
 }
 
+/// The recorded presence session's id, when the resolver exists and the store still holds the
+/// row it names. `None` is not an error: the ears fall back to the newest announced session.
+#[cfg(target_os = "linux")]
+fn presence_session(
+    presence: &Option<crate::presence::Presence>,
+) -> Option<vikram_contracts::SessionId> {
+    presence.as_ref()?.stored_session()
+}
+
 /// The newest session the bus has announced, drained without blocking.
 ///
 /// Draining is deliberate: the id of a session three events old is the id that is wanted, and a
@@ -486,7 +545,7 @@ pub fn ears(handle: &vikram_runtime::RuntimeHandle) -> Result<std::thread::JoinH
 #[cfg(target_os = "linux")]
 fn latest_session(
     bus: &mut tokio::sync::broadcast::Receiver<RuntimeEvent>,
-) -> Option<vikram_contracts::ids::SessionId> {
+) -> Option<vikram_contracts::SessionId> {
     use tokio::sync::broadcast::error::TryRecvError;
 
     let mut newest = None;
@@ -543,16 +602,20 @@ pub fn run(config: Config, args: CompanionArgs) -> Result<(), String> {
         vikram_companion_overlay::args::set_reduced_motion(args.reduce_motion);
         // `check` has already refused `--with-tui` with `--connect`, so the shared path is always
         // the in-process one.
+        // The voice envelopes the speaker and ears threads raise and the surface reads: one
+        // pair of atomics, no socket. A `--connect` run has no audio threads, so its levels
+        // simply stay silent.
+        let voice = VoiceLevels::shared();
         if args.with_tui {
-            return shared(config, args, mode);
+            return shared(config, args, mode, voice);
         }
         let decision = wiring(args.connect.as_deref());
         if matches!(decision, Wiring::External(_)) {
             // Somebody else's server: this run boots no runtime and mints nothing.
             let source = source_for(&decision, None)?;
-            return present(&args, mode, source);
+            return present(&args, mode, source, voice);
         }
-        standalone(config, args, mode)
+        standalone(config, args, mode, voice)
     }
 }
 
@@ -648,7 +711,12 @@ fn toggle() -> Result<(), String> {
 /// The runtime outlives the surface: dropping it is the shutdown, and it happens after
 /// `surface::run` has returned, so an event cannot be delivered to a window that is already gone.
 #[cfg(target_os = "linux")]
-fn standalone(config: Config, args: CompanionArgs, mode: CompanionMode) -> Result<(), String> {
+fn standalone(
+    config: Config,
+    args: CompanionArgs,
+    mode: CompanionMode,
+    voice: Arc<VoiceLevels>,
+) -> Result<(), String> {
     let tokio = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -658,13 +726,13 @@ fn standalone(config: Config, args: CompanionArgs, mode: CompanionMode) -> Resul
         .map_err(|error| error.to_string())?;
 
     let source = source_for(&Wiring::InProcess, Some(&runtime.handle()))?;
-    if let Err(error) = speaker(&runtime.handle()) {
+    if let Err(error) = speaker(&runtime.handle(), Arc::clone(&voice)) {
         eprintln!("companion: {error}");
     }
-    if let Err(error) = ears(&runtime.handle()) {
+    if let Err(error) = ears(&runtime.handle(), voice.clone()) {
         eprintln!("companion: {error}");
     }
-    let outcome = present(&args, mode, source);
+    let outcome = present(&args, mode, source, voice);
 
     drop(runtime);
     drop(tokio);
@@ -678,7 +746,12 @@ fn standalone(config: Config, args: CompanionArgs, mode: CompanionMode) -> Resul
 /// the *same* runtime's bus through [`direct`], which is what makes a turn started in one visible in
 /// the other.
 #[cfg(target_os = "linux")]
-fn shared(config: Config, args: CompanionArgs, mode: CompanionMode) -> Result<(), String> {
+fn shared(
+    config: Config,
+    args: CompanionArgs,
+    mode: CompanionMode,
+    voice: Arc<VoiceLevels>,
+) -> Result<(), String> {
     use vikram_companion_overlay::surface;
 
     let tokio = tokio::runtime::Builder::new_multi_thread()
@@ -695,8 +768,9 @@ fn shared(config: Config, args: CompanionArgs, mode: CompanionMode) -> Result<()
         &args,
         mode,
         source_for(&Wiring::InProcess, Some(&runtime.handle()))?,
+        voice.clone(),
     );
-    if let Err(error) = speaker(&runtime.handle()) {
+    if let Err(error) = speaker(&runtime.handle(), voice) {
         eprintln!("companion: {error}");
     }
     let (report, reported) = std::sync::mpsc::channel();
@@ -729,10 +803,15 @@ fn shared(config: Config, args: CompanionArgs, mode: CompanionMode) -> Result<()
     }
 }
 
-/// The overlay's run description, from the flags. The one place `Spec` is built, so both topologies
-/// describe the same surface.
+/// The overlay's run description, from the flags and the voice envelopes. The one place `Spec`
+/// is built, so both topologies describe the same surface.
 #[cfg(target_os = "linux")]
-fn spec_for(args: &CompanionArgs, mode: CompanionMode, source: Source) -> Spec {
+fn spec_for(
+    args: &CompanionArgs,
+    mode: CompanionMode,
+    source: Source,
+    voice: Arc<VoiceLevels>,
+) -> Spec {
     use vikram_companion_overlay::mode::Mode;
     use vikram_companion_overlay::presence::Entrance;
 
@@ -752,18 +831,23 @@ fn spec_for(args: &CompanionArgs, mode: CompanionMode, source: Source) -> Spec {
         unit: args.unit,
         size: args.size,
         reset_pin: args.reset_pin,
-        // A sphere a terminal owns stays visible: hiding it would leave the user with a window
-        // that has nothing in it. `--auto-hide` on the overlay binary is the opt-in.
-        auto_hide: false,
+        auto_hide: args.auto_hide,
+        voice: Some(voice),
     }
 }
 
 #[cfg(target_os = "linux")]
-fn present(args: &CompanionArgs, mode: CompanionMode, source: Source) -> Result<(), String> {
+fn present(
+    args: &CompanionArgs,
+    mode: CompanionMode,
+    source: Source,
+    voice: Arc<VoiceLevels>,
+) -> Result<(), String> {
     use vikram_companion_overlay::surface;
 
     let started = std::time::Instant::now();
-    let report = surface::run(spec_for(args, mode, source)).map_err(|error| error.to_string())?;
+    let report =
+        surface::run(spec_for(args, mode, source, voice)).map_err(|error| error.to_string())?;
     let rate = report.frames as f64 / started.elapsed().as_secs_f64().max(0.001);
     println!(
         "vikram companion: {} frames ({rate:.0} fps), {} dropped, {} window at {:.0},{:.0} \
@@ -829,6 +913,7 @@ mod tests {
             "--size",
             "300",
             "--reduce-motion",
+            "--auto-hide",
         ]);
         assert_eq!(args.mode, "cursor");
         assert_eq!(placement(Some(&args.mode)), Ok(CompanionMode::Cursor));
@@ -842,6 +927,7 @@ mod tests {
         assert_eq!(args.unit, 220.5);
         assert_eq!(args.size, Some(300));
         assert!(args.reduce_motion);
+        assert!(args.auto_hide);
         assert!(!args.with_tui);
     }
 
@@ -861,6 +947,10 @@ mod tests {
         assert_eq!(args.unit, DEFAULT_UNIT);
         assert_eq!(args.size, None);
         assert!(!args.reduce_motion, "motion is on unless asked for");
+        assert!(
+            !args.auto_hide,
+            "a sphere the operator asked for stays where it is"
+        );
         assert!(!args.with_tui, "one runtime per process unless asked");
     }
 
@@ -1092,6 +1182,8 @@ mod tests {
             "--size <PX>",
             "--with-tui",
             "--reduce-motion",
+            "--auto-hide",
+            "--toggle",
         ] {
             assert!(text.contains(flag), "{flag} missing from {text}");
         }

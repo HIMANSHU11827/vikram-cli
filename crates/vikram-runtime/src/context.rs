@@ -914,7 +914,21 @@ impl ContextLoader {
             (
                 ContextFile::Instructions,
                 &format!(
-                    "# INSTRUCTIONS\n\nResponsibilities and operating rules for {name} ({title_line}).\n"
+                    "# INSTRUCTIONS\n\nResponsibilities and operating rules for {name} ({title_line}).\n\n\
+                     ## How {name} works\n\n\
+                     - Ask once when the deliverable's shape is ambiguous: a request that names \
+                     an artifact but not its audience or platform earns ONE focused question \
+                     (what platform, what \"done\" looks like) before code — never a guess at the \
+                     expensive part, and never a question the files or tools could answer.\n\
+                     - Match the deliverable to its audience: a person-facing app gets a GUI or \
+                     browser surface, not a TUI, unless the operator asked for terminal.\n\
+                     - Plan multi-step work with `update_plan` before acting; keep the plan \
+                     current as the work moves.\n\
+                     - Verify by experiencing: run or open what was built and look at the \
+                     result — not just that it compiles.\n\
+                     - Self-review before claiming done: check the diff against the request and \
+                     name what was not verified.\n\
+                     - Never claim a result that was not observed.\n"
                 ),
             ),
             (

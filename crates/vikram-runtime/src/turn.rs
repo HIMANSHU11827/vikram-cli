@@ -37,6 +37,26 @@ use crate::verification::FailureKind;
 /// enough that building the metrics snapshot costs nothing measurable.
 const LIVE_METRIC_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// How many times a max_tokens stop is answered with an automatic "continue" before the
+/// truncated answer is delivered as it stands. Each continue spends a provider round, so the
+/// bound is small on purpose: a model that truncates every answer is not finishing by trying
+/// harder, and the hard step limit and turn deadline still apply behind it.
+const MAX_TRUNCATION_CONTINUES: u32 = 2;
+
+/// What the model is told when its answer was cut off at the output-token limit and the turn
+/// continues rather than ending. The partial answer is already committed, so the instruction
+/// only has to point at it.
+const TRUNCATED_CONTINUE_NUDGE: &str = "\
+Your previous answer was cut off at the output-token limit — it is in the transcript above, \
+incomplete. Continue exactly where it left off: pick up mid-sentence and finish the answer, \
+without repeating what is already written.";
+
+/// How many times a session's declared `verify_command` may run in one turn. The first failure
+/// buys the model one fix-and-finish round (the same single resume a worker brief's check gets);
+/// later failures are reported and the held answer is delivered, so a check that can never
+/// pass cannot trap the turn.
+const MAX_TURN_VERIFY_CHECKS: u32 = 3;
+
 /// An agent turn carries the task record it must close when it finishes.
 pub struct AgentRun {
     pub agent: Arc<ManagedBot>,
@@ -209,12 +229,22 @@ You reported the work as finished, but a file-editing call in this turn failed a
 retried successfully — its ✗ result is above. A change that was never made cannot be finished. Fix \
 the cause and run that call again, or say plainly what failed and what is still undone.";
 
+/// What the model is told when it tries to end a turn while its own plan still has steps that
+/// are not done. The gate nudges rather than blocks: the honest exits are finishing the steps or
+/// rewriting the plan, and a reply that says why the rest cannot be done is an answer too.
+const PLAN_PENDING_NUDGE: &str = "\
+You ended your turn with steps in your plan still pending or in progress. The operator is \
+watching that checklist, so a finished-sounding reply over unfinished steps reads as a claim, \
+not a result. Continue the plan now — call the tools the next step needs — or update_plan to \
+mark what is done and say plainly why the remaining steps cannot be done in this turn.";
+
 /// The name each gate goes by in the journal and in the notice it publishes. They are the
 /// vocabulary an operator greps for, so they do not follow the wording of the instruction.
 const GATE_ANNOUNCED: &str = "announced_but_not_performed";
 const GATE_UNVERIFIED_EDITS: &str = "unverified_edits";
 const GATE_UNVERIFIED_CLAIM: &str = "unverified_claim";
 const GATE_TERMINAL: &str = "terminal_guard";
+const GATE_PLAN_PENDING: &str = "plan_pending";
 
 /// One stop gate's verdict on a text-only reply.
 enum Verdict {
@@ -307,6 +337,8 @@ struct StopFacts<'a> {
     verified_this_turn: bool,
     /// Tree-editing tools that ran and failed this turn and were never retried successfully.
     failed_edits: &'a [String],
+    /// The session's plan still has pending or in-progress steps.
+    unfinished_plan: bool,
 }
 
 /// Whether the turn's own edits still carry no passing evidence.
@@ -329,6 +361,7 @@ struct StopChain {
     edits: u32,
     claim: u32,
     terminal: u32,
+    plan: u32,
     total: u32,
     limit: u32,
 }
@@ -345,6 +378,7 @@ impl StopChain {
             edits: 0,
             claim: 0,
             terminal: 0,
+            plan: 0,
             total: 0,
             limit,
         }
@@ -362,6 +396,7 @@ impl StopChain {
             GATE_UNVERIFIED_EDITS => self.edits,
             GATE_UNVERIFIED_CLAIM => self.claim,
             GATE_TERMINAL => self.terminal,
+            GATE_PLAN_PENDING => self.plan,
             _ => 0,
         }
     }
@@ -380,6 +415,7 @@ impl StopChain {
             GATE_UNVERIFIED_EDITS => self.edits += 1,
             GATE_UNVERIFIED_CLAIM => self.claim += 1,
             GATE_TERMINAL => self.terminal += 1,
+            GATE_PLAN_PENDING => self.plan += 1,
             _ => {}
         }
         self.total += 1;
@@ -458,6 +494,25 @@ impl StopChain {
                     &format!(
                         "the reply declared the work finished while `{failed}` failed this turn and \
                          was never retried successfully"
+                    ),
+                ),
+            );
+        }
+        // Last, because it is the weakest signal: the plan is the model's own checklist, and a
+        // reply that explains why the rest cannot be done is an answer, not a dodge. The budget
+        // is the turn-wide nudge limit, so a model that keeps stopping over the same unfinished
+        // steps still gets its held answer delivered when the budget runs out.
+        if facts.unfinished_plan && self.plan < self.limit && self.can_veto() {
+            return self.veto(
+                GATE_PLAN_PENDING,
+                PLAN_PENDING_NUDGE,
+                stop_notice(
+                    GATE_PLAN_PENDING,
+                    &format!(
+                        "the reply ended the turn with plan steps still open — asked the model \
+                         to continue or update the plan ({}/{})",
+                        self.plan + 1,
+                        self.limit
                     ),
                 ),
             );
@@ -1870,8 +1925,19 @@ const WORK_CONTRACT: &str = r"How you work, in every turn:
 12. Independent calls go in one round; dependent calls wait. Several read-only lookups that
     do not depend on each other belong in a single message; anything that needs the last
     result comes after it.
-13. Stop when the job is done or when you are blocked. Say which, in one sentence, and name the
-    check that proved it.";
+13. Ask once when the deliverable's shape is ambiguous. When a request names an artifact but
+    not its audience or platform — 'a game', 'a dashboard', 'a tool' — ask ONE focused
+    `ask_user` question (the platform, and what done looks like) before writing code;
+    guessing the platform is the expensive mistake. Ask only when the answer changes what
+    you build — never for what you can discover yourself.
+14. Match the deliverable to its audience. A thing a person will look at or use gets a GUI
+    or browser surface, not a TUI, unless the operator asked for terminal.
+15. Verify by experiencing. Run it, open it, look at what you built — `browser.open`, a
+    screenshot, the program's own output — not just compile it.
+16. Self-review before you claim done. Re-check the diff against the request and name what
+    you did not verify.
+17. Stop when the job is done or when you are blocked. Say which, in one sentence, and name
+    the check that proved it.";
 
 /// What the model can reach for, said to it in its own system message right after the contract.
 ///
@@ -1919,7 +1985,10 @@ When to reach for what:
     delegated session or a roster on one task; `spawn_worker` detaches background work and
     `worker.*` collects, notes and resumes it.
 14. Changes to VIKRAM itself — skills, config, self-assessment — are proposed to the
-    operator, never applied unprompted."#;
+    operator, never applied unprompted.
+15. `ask_user` is a blocking question to the operator: a decision or missing information
+    you cannot discover yourself — an ambiguous deliverable's platform or audience — never
+    a way to ask what a tool or the files could answer."#;
 
 /// Said to a bot on every turn in its own session, in place of the app's preamble.
 ///
@@ -2086,13 +2155,20 @@ pub(crate) async fn run_turn(
         .verification_nudge_limit;
     let mut stop_chain = StopChain::new(verification_nudge_limit);
     // The wall-clock budget, separate from `max_steps`: a step count cannot bound a turn whose
-    // steps each take minutes.
-    let turn_deadline = inner
-        .config
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .turn_deadline_secs
-        .map(std::time::Duration::from_secs);
+    // steps each take minutes. `0` disables it; a worker session is exempt because its own turn
+    // and token budgets are the tighter bound — the interactive default must not cut a restored
+    // worker mid-checkpoint.
+    let turn_deadline = if is_worker {
+        None
+    } else {
+        inner
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .turn_deadline_secs
+            .filter(|secs| *secs > 0)
+            .map(std::time::Duration::from_secs)
+    };
     let mut stuck = StuckDetector::new();
     // Tree-editing tools that ran and failed this turn and were never retried successfully: the
     // evidence a "finished" claim is checked against.
@@ -2107,6 +2183,19 @@ pub(crate) async fn run_turn(
     // Whether a verification actually passed this turn — the evidence a closing claim is checked
     // against. Only a successful check counts; a failed run is an attempt, not proof.
     let mut verified_this_turn = false;
+    // How many times this turn already answered a max_tokens stop with "continue". Bounded: a
+    // model that truncates every round is spending the same budget a hard limit would.
+    let mut truncation_continues = 0u32;
+    // The session's declared acceptance check (`verify_command`), run when the model first tries
+    // to end the turn. `verify_checks` bounds how often it runs; `verify_retried` is the one
+    // fix-and-finish round a failure buys, mirroring a worker brief's single verify-resume.
+    let session_verify = (!is_worker)
+        .then(|| session.verify_command())
+        .flatten()
+        .map(|command| command.trim().to_owned())
+        .filter(|command| !command.is_empty());
+    let mut verify_checks = 0u32;
+    let mut verify_retried = false;
     // A turn that fails before its normal end still reports zeroed evidence rather than whatever
     // the previous turn left behind.
     set_last_completion_evidence(&session.id, CompletionEvidence::default());
@@ -2156,6 +2245,15 @@ pub(crate) async fn run_turn(
     };
 
     session.begin_turn(now_ms());
+    // A plan written before a restart lives in the store, not in this process's map. Folding it
+    // back in here — the first moment the session needs it — is what makes `update_plan` state
+    // durable; a newer in-memory revision always wins over the stored row.
+    if let Some(plan) = crate::tools::hydrate_plan(&inner.store, &session.id) {
+        inner.emit(RuntimeEvent::PlanUpdated {
+            session: session.id.clone(),
+            plan: crate::tools::process::plan_view(&plan),
+        });
+    }
     // The user message is already durable, so the count of user-role messages is this turn's
     // ordinal. Providers that mirror the conversation hear about the turn here; the builtin
     // ignores it.
@@ -3121,6 +3219,7 @@ pub(crate) async fn run_turn(
                 edited_this_turn,
                 verified_this_turn,
                 failed_edits: &failed_edits,
+                unfinished_plan: crate::tools::plan_unfinished(&session.id),
             };
             if let Verdict::Veto {
                 instruction,
@@ -3202,6 +3301,100 @@ pub(crate) async fn run_turn(
                     });
                 }
             }
+            // The session's declared acceptance check runs before a normal answer is delivered:
+            // a submission that named its own `verify_command` is not finished until the check
+            // says so. A truncated or refused answer never reaches here — there is nothing
+            // complete to verify. The first failure holds the answer and hands the model the
+            // check output once, exactly like a worker brief's single verify-resume; a second
+            // failure is reported and the answer delivered, because a check that can never pass
+            // must not trap the turn.
+            if stop.is_none()
+                && let Some(command) = session_verify.as_deref()
+                && verify_checks < MAX_TURN_VERIFY_CHECKS
+                && !cancel.is_cancelled()
+            {
+                verify_checks += 1;
+                let mut check_ctx = inner.tool_context_for(&session.id);
+                check_ctx.cancel = Some(cancel.clone());
+                let command = command.to_owned();
+                let check = tokio::task::spawn_blocking(move || {
+                    crate::tools::run_declared_check(
+                        &command,
+                        &check_ctx,
+                        crate::orchestrator::VERIFY_TIMEOUT_MS,
+                    )
+                })
+                .await
+                .unwrap_or_else(|err| crate::tools::ToolOutput {
+                    content: format!("verify_command task failed: {err}"),
+                    ok: false,
+                });
+                if check.ok {
+                    verified_this_turn = true;
+                    inner.journal(
+                        &session.id,
+                        RecordKind::Status,
+                        serde_json::json!({
+                            "turn": turn.as_str(),
+                            "turn_verify": "passed",
+                            "command": session_verify.as_deref().unwrap_or_default(),
+                        }),
+                    );
+                } else if !verify_retried {
+                    verify_retried = true;
+                    inner.journal(
+                        &session.id,
+                        RecordKind::Status,
+                        serde_json::json!({
+                            "turn": turn.as_str(),
+                            "turn_verify": "failed",
+                            "command": session_verify.as_deref().unwrap_or_default(),
+                            "output": truncate(&check.content, 4_000),
+                        }),
+                    );
+                    inner.emit(RuntimeEvent::Notice {
+                        level: NoticeLevel::Warn,
+                        text: format!(
+                            "verify_command `{}` failed — handed back to the model once with \
+                             the check output",
+                            session_verify.as_deref().unwrap_or_default()
+                        ),
+                    });
+                    final_text = std::mem::take(&mut text_buffer);
+                    reasoning_buffer.clear();
+                    let feedback = format!(
+                        "verify_command `{}` exited non-zero, so the work is not accepted yet. \
+                         Fix the underlying cause — not the report — then finish again.\n\n\
+                         Check output:\n{}",
+                        session_verify.as_deref().unwrap_or_default(),
+                        truncate(&check.content, 4_000)
+                    );
+                    queue_instruction(
+                        &session.id,
+                        &turn,
+                        Message::text(Role::User, feedback, Trust::Host),
+                    );
+                    continue;
+                } else {
+                    inner.journal(
+                        &session.id,
+                        RecordKind::Status,
+                        serde_json::json!({
+                            "turn": turn.as_str(),
+                            "turn_verify": "failed_again",
+                            "command": session_verify.as_deref().unwrap_or_default(),
+                        }),
+                    );
+                    inner.emit(RuntimeEvent::Notice {
+                        level: NoticeLevel::Warn,
+                        text: format!(
+                            "verify_command `{}` failed again after the one retry — the answer \
+                             is delivered with the failure on record",
+                            session_verify.as_deref().unwrap_or_default()
+                        ),
+                    });
+                }
+            }
             // Delivered: the current answer if this round produced one, otherwise the answer the
             // last veto held. Either way the turn ends with the last thing the model wrote.
             let answer = if !text_buffer.is_empty() {
@@ -3273,6 +3466,41 @@ pub(crate) async fn run_turn(
                     ),
                 });
                 terminal = TurnOutcome::BudgetExhausted;
+            }
+            // A max_tokens stop is not automatically the end while the turn can still spend a
+            // round: the partial answer is already committed above, so "continue" picks up
+            // mid-sentence instead of restarting — which is what an operator typing "continue"
+            // used to buy by hand. Bounded by MAX_TRUNCATION_CONTINUES, and the hard step limit
+            // and turn deadline at the top of the loop still apply to every extra round.
+            if stop == Some(StopSignal::Truncated)
+                && !is_worker
+                && truncation_continues < MAX_TRUNCATION_CONTINUES
+                && !cancel.is_cancelled()
+            {
+                truncation_continues += 1;
+                queue_instruction(
+                    &session.id,
+                    &turn,
+                    Message::text(Role::User, TRUNCATED_CONTINUE_NUDGE, Trust::Host),
+                );
+                inner.journal(
+                    &session.id,
+                    RecordKind::Status,
+                    serde_json::json!({
+                        "turn": turn.as_str(),
+                        "truncated_continue": truncation_continues,
+                        "of": MAX_TRUNCATION_CONTINUES,
+                    }),
+                );
+                inner.emit(RuntimeEvent::Notice {
+                    level: NoticeLevel::Info,
+                    text: format!(
+                        "the answer hit the output-token limit — continuing automatically \
+                         ({truncation_continues} of {MAX_TRUNCATION_CONTINUES})"
+                    ),
+                });
+                final_text = answer;
+                continue;
             }
             final_text = answer;
             break;
@@ -5139,6 +5367,48 @@ async fn run_tool_once(
     let mut arguments_text = truncate(&call.arguments.to_string(), 8_000);
     let elapsed = move || started.elapsed().as_millis() as u64;
 
+    // Every call gets its own cancellation token, never the session's shared one. The session
+    // token is reset in place by the next `begin_turn`, so a stray blocking task that outlived
+    // its turn would see it go quiet again and run forever; this token is cancelled once, by the
+    // abort path below, and stays cancelled for the stray tool that still holds it. A watcher
+    // forwards the session token's cancel into it, so a tool that honors `ctx.cancel` (the shell
+    // runner kills its child on it) actually stops instead of being abandoned mid-write.
+    let call_cancel = vikram_contracts::CancellationToken::new();
+    let call_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let call_watcher = {
+        let call_cancel = call_cancel.clone();
+        let call_done = Arc::clone(&call_done);
+        let session_cancel = cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                if call_done.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                if session_cancel.is_cancelled() {
+                    call_cancel.cancel();
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+    };
+    // However this call ends — denial, timeout, cancel, panic-free return — the watcher and the
+    // done flag are retired with it, so nothing polls the session token past the call's life.
+    struct CallCancelGuard {
+        done: Arc<std::sync::atomic::AtomicBool>,
+        watcher: tokio::task::JoinHandle<()>,
+    }
+    impl Drop for CallCancelGuard {
+        fn drop(&mut self) {
+            self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.watcher.abort();
+        }
+    }
+    let _call_cancel_guard = CallCancelGuard {
+        done: call_done,
+        watcher: call_watcher,
+    };
+
     let Some(tool) = inner.tools.get(&call.name) else {
         let content = unknown_tool_text(&inner.tools, &call.name);
         inner.emit(RuntimeEvent::ToolFinished {
@@ -5392,7 +5662,7 @@ async fn run_tool_once(
             });
 
             let timeout_ms = session.prompt_timeout_ms();
-            let allowed = match wait_for_approval(rx, cancel, timeout_ms).await {
+            let allowed = match wait_for_approval(rx, &call_cancel, timeout_ms).await {
                 GateAnswer::Answered(allowed) => allowed,
                 GateAnswer::Cancelled => {
                     // Drop the pending entry — a late answer must not resolve (or worse, persist an
@@ -5548,7 +5818,7 @@ async fn run_tool_once(
     // Enrich with session/agent identity and the turn's cancellation handle so a
     // blocking tool can observe cancellation directly instead of only via abort.
     context.agent = agent.as_ref().map(|run| run.agent.profile.name.clone());
-    context.cancel = Some(cancel.clone());
+    context.cancel = Some(call_cancel.clone());
     let arguments = call.arguments.clone();
     let handle = tool.clone();
     let mut blocking = tokio::task::spawn_blocking(move || handle.run(&arguments, &context));
@@ -5559,9 +5829,11 @@ async fn run_tool_once(
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
         } => {
-            // The turn no longer waits on the tool, and the blocking task is dropped; a
-            // tool that honors its stop-hook stops, a stray one finishes unknown and its
-            // result is discarded.
+            // Signal the tool through its own token first: a tool that honors `ctx.cancel`
+            // (the shell runner kills its child on it) stops for real, where `abort` only
+            // detaches the blocking task and leaves the work running unwatched. The token is
+            // per-call and never reset, so even a stray that outlives this turn still sees it.
+            call_cancel.cancel();
             blocking.abort();
             inner.journal(
                 &session.id,
@@ -5607,7 +5879,7 @@ async fn run_tool_once(
             inner.publish_bot(&run.agent);
         }
         let timeout_ms = session.prompt_timeout_ms();
-        match wait_for_answer(receiver, cancel, timeout_ms).await {
+        match wait_for_answer(receiver, &call_cancel, timeout_ms).await {
             GateAnswer::Answered(answer) => content = format!("{content}\nUser answered: {answer}"),
             GateAnswer::Cancelled => {
                 inner.close_question(&request_id);
@@ -5616,31 +5888,53 @@ async fn run_tool_once(
             }
             GateAnswer::Expired => {
                 // Same discipline as the approval gate: the question is withdrawn so a late answer
-                // resolves nothing, the expiry is durable, and the turn that asked ends rather
-                // than asking a second question nobody is there to read.
+                // resolves nothing, the expiry is durable. In an unattended posture nobody was
+                // ever going to answer, so the first expiry buys the model one best-guess retry
+                // instead of ending the turn; a second unanswered question still ends it.
                 inner.close_question(&request_id);
+                let unattended_fallback = origin == Origin::Model
+                    && inner.mode() == PermissionMode::Unattended
+                    && session.take_unattended_fallback();
                 inner.journal(
                     &session.id,
                     RecordKind::Status,
                     serde_json::json!({
                         "question": request_id,
-                        "prompt_timeout": true,
+                        "prompt_timeout": !unattended_fallback,
+                        "unattended_fallback": unattended_fallback,
                         "waited_ms": timeout_ms,
                     }),
                 );
-                inner.emit(RuntimeEvent::Notice {
-                    level: NoticeLevel::Warn,
-                    text: format!(
-                        "the question `{request_id}` went unanswered for {}s: the call failed and \
-                         the turn is ending",
-                        timeout_ms / 1000
-                    ),
-                });
-                if origin == Origin::Model {
-                    session.note_prompt_timeout();
+                if unattended_fallback {
+                    inner.emit(RuntimeEvent::Notice {
+                        level: NoticeLevel::Warn,
+                        text: format!(
+                            "the question `{request_id}` went unanswered for {}s and no operator \
+                             is available: the model was told to proceed on its best judgement \
+                             — once per turn",
+                            timeout_ms / 1000
+                        ),
+                    });
+                    content = format!(
+                        "{content}\nStatus: unanswered — no operator is available. State the \
+                         assumption you are proceeding on, record it in your answer, and continue. \
+                         Do not ask again unless a different answer would change what you build."
+                    );
+                } else {
+                    inner.emit(RuntimeEvent::Notice {
+                        level: NoticeLevel::Warn,
+                        text: format!(
+                            "the question `{request_id}` went unanswered for {}s: the call failed and \
+                             the turn is ending",
+                            timeout_ms / 1000
+                        ),
+                    });
+                    if origin == Origin::Model {
+                        session.note_prompt_timeout();
+                    }
+                    ok = false;
+                    content = format!("{content}\nStatus: timed out with no answer");
                 }
-                ok = false;
-                content = format!("{content}\nStatus: timed out with no answer");
             }
         }
     }
@@ -11670,6 +11964,10 @@ mod tests {
             "couldn't verify",
             "Read the slice, not the whole",
             "Independent calls go in one round",
+            "Ask once when the deliverable's shape is ambiguous",
+            "Match the deliverable to its audience",
+            "Verify by experiencing",
+            "Self-review before you claim done",
         ] {
             assert!(WORK_CONTRACT.contains(rule), "the contract states `{rule}`");
         }
@@ -11735,6 +12033,7 @@ mod tests {
             "`session.search`",
             "`mcp.access`",
             "never applied unprompted",
+            "`ask_user` is a blocking question",
         ] {
             assert!(CAPABILITY_NOTE.contains(rule), "the note states `{rule}`");
         }
@@ -11872,16 +12171,26 @@ mod tests {
         );
     }
     /// `max_tokens` means the answer was cut off. It is kept — the words that arrived are real —
-    /// but the turn's own outcome says so, and it is not retried. No caller has to search the
-    /// answer for a marker: the outcome is the verdict, and the state a session is left in is
-    /// activity only, so a truncated turn and a finished one both leave it `Idle`.
+    /// and the turn continues it automatically, a bounded number of times, before the verdict
+    /// says so. No caller has to search the answer for a marker: the outcome is the verdict, and
+    /// the state a session is left in is activity only, so a truncated turn and a finished one
+    /// both leave it `Idle`.
     #[tokio::test]
     async fn a_truncated_answer_is_reported_as_truncated_rather_than_completed() {
-        let (notices, messages, statuses, provider, (state, outcome)) = run_for_stop(vec![vec![
-            ProviderEvent::TextDelta("half an ans".into()),
-            truncation_note(),
-            finished(),
-        ]])
+        // Every round truncates: the first answer plus the two automatic continues all hit
+        // `max_tokens`, and only then is the cut-off answer delivered as Truncated.
+        let truncated_round = || {
+            vec![
+                ProviderEvent::TextDelta("half an ans".into()),
+                truncation_note(),
+                finished(),
+            ]
+        };
+        let (notices, messages, statuses, provider, (state, outcome)) = run_for_stop(vec![
+            truncated_round(),
+            truncated_round(),
+            truncated_round(),
+        ])
         .await;
 
         assert_eq!(
@@ -11924,8 +12233,9 @@ mod tests {
         );
         assert_eq!(
             provider.taken().len(),
-            1,
-            "a truncated answer is not re-asked: it would truncate again"
+            3,
+            "a truncated answer is continued automatically, but only MAX_TRUNCATION_CONTINUES \
+             times: the first round plus two continues, then the cut-off answer is delivered"
         );
     }
 
@@ -15202,13 +15512,22 @@ mod tests {
     async fn a_truncated_answer_reports_a_truncated_outcome() {
         let dir = tempfile::tempdir().expect("temp dir");
         let _home = isolated_home(dir.path());
-        let provider = Arc::new(ScriptedProvider::new(vec![vec![
-            ProviderEvent::TextDelta("half an ans".into()),
-            ProviderEvent::TextDelta(format!(
-                "\n{TRUNCATION_MARKER} the model reached its output-token limit (`max_tokens`)]"
-            )),
-            finished(),
-        ]]));
+        // Every round truncates, so the bounded auto-continue spends its two extra rounds and
+        // the cut-off answer is still what the turn ends on.
+        let truncated_round = || {
+            vec![
+                ProviderEvent::TextDelta("half an ans".into()),
+                ProviderEvent::TextDelta(format!(
+                    "\n{TRUNCATION_MARKER} the model reached its output-token limit (`max_tokens`)]"
+                )),
+                finished(),
+            ]
+        };
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            truncated_round(),
+            truncated_round(),
+            truncated_round(),
+        ]));
         let model: Arc<dyn Provider> = provider.clone();
         let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
             .await

@@ -124,6 +124,14 @@ pub struct SessionRuntime {
     /// How long a gated prompt may wait before it counts as expired. See
     /// [`DEFAULT_PROMPT_TIMEOUT_MS`].
     prompt_timeout_ms: AtomicU64,
+    /// How many `ask_user` questions this turn already answered with the unattended fallback.
+    /// The fallback is one-per-turn: the first unanswered question buys the model a best-guess
+    /// retry, the second ends the turn — a model that keeps asking is talking to nobody.
+    unattended_fallbacks: AtomicU64,
+    /// An optional acceptance check the session's owner declared (a chat or task submission's
+    /// `verify_command`). When set, a turn that tries to end `Completed` runs it first; a
+    /// non-zero exit buys the model one fix-and-finish round, like a worker brief's check.
+    verify_command: Mutex<Option<String>>,
     /// Names of the context artifacts (memories, skills) injected into this session's
     /// in-flight turn, accumulated across provider rounds and drained by the learning
     /// pipeline at turn end so an experience records what the model actually saw.
@@ -172,6 +180,8 @@ impl SessionRuntime {
             turn_claimed: AtomicBool::new(false),
             prompt_timeout: AtomicBool::new(false),
             prompt_timeout_ms: AtomicU64::new(DEFAULT_PROMPT_TIMEOUT_MS),
+            unattended_fallbacks: AtomicU64::new(0),
+            verify_command: Mutex::new(None),
             context_artifacts: Mutex::new(BTreeSet::new()),
         }
     }
@@ -297,6 +307,32 @@ impl SessionRuntime {
 
     pub fn set_prompt_timeout_ms(&self, ms: u64) {
         self.prompt_timeout_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Spend this turn's one unattended `ask_user` fallback. `true` the first time it is called
+    /// in a turn — the caller then answers the question with the best-guess instruction instead
+    /// of ending the turn; `false` once it is spent, so a second unanswered question still ends
+    /// the turn `PromptTimeout`.
+    pub fn take_unattended_fallback(&self) -> bool {
+        self.unattended_fallbacks.fetch_add(1, Ordering::SeqCst) == 0
+    }
+
+    /// The session's declared acceptance check, when its submitter set one.
+    pub fn verify_command(&self) -> Option<String> {
+        self.verify_command
+            .lock()
+            .unwrap_or_else(|e| {
+                eprintln!("vikram: session verify_command lock mutex poisoned; recovering");
+                e.into_inner()
+            })
+            .clone()
+    }
+
+    pub fn set_verify_command(&self, command: Option<String>) {
+        *self.verify_command.lock().unwrap_or_else(|e| {
+            eprintln!("vikram: session verify_command lock mutex poisoned; recovering");
+            e.into_inner()
+        }) = command;
     }
 
     pub fn parent(&self) -> Option<SessionId> {
@@ -972,6 +1008,9 @@ impl SessionRuntime {
         // break the `take_prompt_timeout` check never reached would otherwise hand the next turn
         // a stale flag and end it `PromptTimeout` for a prompt nobody was waiting on.
         self.prompt_timeout.store(false, Ordering::SeqCst);
+        // The unattended question fallback is per-turn like the prompt timeout it replaces:
+        // each turn gets one best-guess answer, not one for the session's whole life.
+        self.unattended_fallbacks.store(0, Ordering::SeqCst);
         *self.turn_started_ms.lock().unwrap_or_else(|e| {
             eprintln!("vikram: session started lock mutex poisoned; recovering");
             e.into_inner()

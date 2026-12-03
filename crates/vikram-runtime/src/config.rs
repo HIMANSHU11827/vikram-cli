@@ -75,10 +75,12 @@ pub struct Config {
     pub verification_nudge_limit: u32,
     /// Wall-clock budget for one turn, separate from `max_steps`: a step count cannot bound a turn
     /// whose steps each take minutes. On expiry the turn stops where it stands, commits the answer
-    /// it was holding, and records `budget_exhausted`. `None` — the default — sets no deadline;
-    /// a worker's own profile is where a tight one belongs, because an interactive turn may
-    /// legitimately think for a while.
-    #[serde(default)]
+    /// it was holding, and records `budget_exhausted`. Defaults to four hours — long enough for a
+    /// genuinely hard interactive turn, short enough that a wedged one cannot run forever; `0`
+    /// disables the deadline entirely. Worker sessions are exempt: their own turn and token
+    /// budgets are the tighter bound, and a restored worker must not be cut by the interactive
+    /// default.
+    #[serde(default = "default_turn_deadline_secs")]
     pub turn_deadline_secs: Option<u64>,
     /// A cheaper model used only to name sessions. Empty means the main model is used. Title
     /// generation is a few words of output, so spending the reasoning model on it is waste the
@@ -344,6 +346,12 @@ fn default_hard_step_limit() -> u32 {
 /// A minute of silence from a model endpoint is already the wrong experience; ten is a hang.
 fn default_stream_silence_secs() -> u64 {
     60
+}
+
+/// Four hours: the backstop for an interactive turn that has genuinely gone wrong, not a budget
+/// a healthy turn should ever meet. `0` in the config disables the deadline.
+fn default_turn_deadline_secs() -> Option<u64> {
+    Some(14_400)
 }
 
 impl SecurityConfig {
@@ -704,17 +712,62 @@ impl Default for PresenceConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThemeConfig {
+    /// Built-in preset: vikram, midnight, forest, mono, neon, ocean, rose, solar.
+    #[serde(default = "default_theme_preset")]
+    pub preset: String,
     /// Window and panel body, six hex digits, no leading `#`.
     pub background: String,
     /// Frames, titles and the prompt, six hex digits.
     pub accent: String,
+    /// Per-colour overrides. Empty means "use the preset".
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub dim: String,
+    #[serde(default)]
+    pub faint: String,
+    #[serde(default)]
+    pub border: String,
+    #[serde(default)]
+    pub surface: String,
+    #[serde(default)]
+    pub prompt_band: String,
+    #[serde(default)]
+    pub selection: String,
+    #[serde(default)]
+    pub ok: String,
+    #[serde(default)]
+    pub warn: String,
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub tool: String,
+}
+
+fn default_theme_preset() -> String {
+    "vikram".to_string()
 }
 
 impl Default for ThemeConfig {
     fn default() -> Self {
         Self {
+            preset: default_theme_preset(),
             background: "232528".into(),
             accent: "ff8a00".into(),
+            text: String::new(),
+            dim: String::new(),
+            faint: String::new(),
+            border: String::new(),
+            surface: String::new(),
+            prompt_band: String::new(),
+            selection: String::new(),
+            ok: String::new(),
+            warn: String::new(),
+            error: String::new(),
+            user: String::new(),
+            tool: String::new(),
         }
     }
 }
@@ -739,7 +792,7 @@ impl Default for Config {
             learning_review_every: 0,
             memory_nudge_interval: 10,
             verification_nudge_limit: 3,
-            turn_deadline_secs: None,
+            turn_deadline_secs: default_turn_deadline_secs(),
             title_model: String::new(),
             ascii_fallback: false,
             thinking: false,

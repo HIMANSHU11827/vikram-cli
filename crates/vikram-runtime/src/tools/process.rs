@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use vikram_contracts::{ActionKind, PermissionRequest, SideEffect, Trust, VikramError};
@@ -153,7 +154,7 @@ impl Tool for Process {
 /// with the target. Ancestors are walked through `/proc` where it exists (Linux); elsewhere
 /// only the self pid and process group are known.
 #[cfg(unix)]
-fn kills_own_tree(pid: i64) -> bool {
+pub(crate) fn kills_own_tree(pid: i64) -> bool {
     let own = std::process::id() as i64;
     if pid == own {
         return true;
@@ -187,7 +188,7 @@ fn kills_own_tree(pid: i64) -> bool {
 }
 
 #[cfg(not(unix))]
-fn kills_own_tree(pid: i64) -> bool {
+pub(crate) fn kills_own_tree(pid: i64) -> bool {
     pid == std::process::id() as i64
 }
 
@@ -337,8 +338,9 @@ impl Tool for Task {
     }
 }
 
-/// One step of a session's plan, as the model wrote it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One step of a session's plan, as the model wrote it. Serialized for the durable copy the
+/// store keeps, so a restart can hand the same checklist back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanStep {
     pub text: String,
     pub status: PlanStatus,
@@ -346,7 +348,8 @@ pub struct PlanStep {
 
 /// Where a step stands. Three states, because a checklist with more is a project tracker and this
 /// is what the agent is doing right now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PlanStatus {
     Pending,
     InProgress,
@@ -412,8 +415,10 @@ impl Plan {
     }
 }
 
-/// Plans are per session and live for the life of the process. They are deliberately not the
-/// global `tasks.json`: a task is something the operator keeps, a plan is what the agent is doing
+/// Plans are per session. The map is the live copy an interface reads; every write is also
+/// persisted to the store (`session_plans`), and [`hydrate_plan`] folds the stored row back in
+/// when a session runs a turn after a restart. They are deliberately not the global
+/// `tasks.json`: a task is something the operator keeps, a plan is what the agent is doing
 /// in this conversation, and merging the two would make every session's checklist one list.
 fn plans() -> &'static std::sync::Mutex<std::collections::HashMap<String, Plan>> {
     static PLANS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Plan>>> =
@@ -442,6 +447,38 @@ pub fn all_plans() -> Vec<(String, Plan)> {
         .collect();
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
+}
+
+/// Fold the session's stored plan back into the live map when the store holds a newer revision
+/// than this process has. Called when a turn starts, which is the moment a rehydrated session
+/// first needs its checklist again; returns the plan when one was (re)loaded so the caller can
+/// republish it to the interface.
+pub fn hydrate_plan(
+    store: &vikram_store::Store,
+    session: &vikram_contracts::SessionId,
+) -> Option<Plan> {
+    let (revision, steps_json) = store.session_plan(session).ok()??;
+    let steps: Vec<PlanStep> = serde_json::from_str(&steps_json).ok()?;
+    let mut plans = plans().lock().expect("plans lock");
+    if plans
+        .get(session.as_str())
+        .is_some_and(|plan| plan.revision >= revision)
+    {
+        return None;
+    }
+    let plan = Plan { steps, revision };
+    plans.insert(session.as_str().to_owned(), plan.clone());
+    Some(plan)
+}
+
+/// Whether the session's plan still has steps that are not done — the fact the turn-end gate
+/// reads before letting a reply finish the turn.
+pub fn plan_unfinished(session: &vikram_contracts::SessionId) -> bool {
+    plan_for(session).is_some_and(|plan| {
+        plan.steps
+            .iter()
+            .any(|step| step.status != PlanStatus::Done)
+    })
 }
 
 /// A step count beyond this is a tracker, not a plan, and would spend the context it is meant to
@@ -554,6 +591,22 @@ impl Tool for UpdatePlan {
                 session: session.clone(),
                 plan: plan_view(&plan),
             });
+            // The map is the live copy; the store row is what a restart rehydrates from, so a
+            // plan the operator was watching does not evaporate with the process. A failed
+            // write is reported rather than silent: the interface keeps showing a plan that
+            // will not survive the next launch.
+            let steps_json = serde_json::to_string(&plan.steps).unwrap_or_default();
+            if let Err(err) = runtime.store.set_session_plan(
+                session,
+                plan.revision,
+                &steps_json,
+                crate::types::now_ms(),
+            ) {
+                runtime.emit(crate::types::RuntimeEvent::Notice {
+                    level: crate::types::NoticeLevel::Warn,
+                    text: format!("the plan could not be saved for restart: {err}"),
+                });
+            }
         }
         Ok(ToolOutput {
             content: plan.render(),
@@ -563,7 +616,7 @@ impl Tool for UpdatePlan {
 }
 
 /// The plan in the shape an event carries: titles and status words, no tool types.
-fn plan_view(plan: &Plan) -> crate::types::PlanView {
+pub(crate) fn plan_view(plan: &Plan) -> crate::types::PlanView {
     crate::types::PlanView {
         steps: plan
             .steps

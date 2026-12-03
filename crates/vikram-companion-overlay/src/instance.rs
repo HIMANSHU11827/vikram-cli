@@ -103,10 +103,7 @@ fn is_overlay_cmdline(bytes: &[u8]) -> bool {
     // Match the executable's own name, not a substring of the whole command
     // line: a build directory named after this crate made the test binary look
     // like the overlay, and an editor with the checkout open would too.
-    match Path::new(argv0)
-        .file_name()
-        .and_then(|name| name.to_str())
-    {
+    match Path::new(argv0).file_name().and_then(|name| name.to_str()) {
         Some(PROCESS_NAME) => true,
         Some(CLI_NAME) => cli_runs_companion(args),
         _ => false,

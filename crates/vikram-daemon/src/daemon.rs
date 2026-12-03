@@ -42,7 +42,7 @@ use crate::time::{self, Millis};
 #[cfg(test)]
 use crate::triggers::EventBus;
 use crate::triggers::{QuietHours, TriggerKind, URGENT_PRIORITY};
-use crate::worker::{Finished, Limits, TaskClass, WorkerPool};
+use crate::worker::{Finished, Limits, PoolError, TaskClass, WorkerPool};
 
 /// How often the supervisor looks for work when the caller does not say.
 pub const DEFAULT_TICK_MS: u64 = 5_000;
@@ -51,6 +51,15 @@ pub const DEFAULT_JOB_TIMEOUT_MS: Millis = 10 * 60_000;
 /// How late a slot may be before it is skipped instead of run. A laptop closed overnight should not
 /// wake up and run every ten minute check it missed while it slept.
 pub const DEFAULT_CATCH_UP_MS: Millis = 30 * 60_000;
+/// How often a pool that has no room for a due job is named in the audit ledger. The job stays
+/// due between these rows; the row is a rate limit on noise, not a skip.
+pub const BUSY_AUDIT_MS: Millis = 60_000;
+/// How long a persisted busy marker keeps a saturated slot from being coalesced as stale. A live
+/// daemon refreshes it every minute; this only bounds the case where the daemon itself went away.
+pub const BUSY_QUEUE_TTL_MS: Millis = 24 * 60 * 60_000;
+/// The state key holding which dead lock owner was already recovered from, so a boot after the
+/// same crash notices once instead of every time it starts.
+const RECOVERED_KEY: &str = "presence.recovered";
 
 /// The identity a daemon-claimed card is assigned to. The CAS claim adopts it like any worker
 /// name, and a card created `--assignee daemon` (or left unassigned) is the dispatcher's work.
@@ -293,6 +302,8 @@ pub struct TickReport {
     pub triggered: Vec<String>,
     /// Jobs and notifications quiet hours or presence held back this pass.
     pub suppressed: Vec<String>,
+    /// Due jobs the pool had no room for. Their slot is untouched, so they are offered again.
+    pub queued: Vec<String>,
     /// Cards the sweep claimed for a dispatcher turn this pass.
     pub kanban_dispatched: Vec<String>,
     /// Cards the sweep returned to `ready` or `failed` this pass.
@@ -398,7 +409,9 @@ impl Daemon {
         // first pass of a fresh daemon may say that: once this process has work in flight, a
         // `running` row is its own, and adopting it would rewrite a healthy job as interrupted.
         if self.running.is_empty() {
-            report.adopted = self.store.adopt_orphans(None)?.len();
+            let adopted = self.store.adopt_orphans(None)?;
+            report.adopted = adopted.len();
+            self.notice_interrupted(now, &mut report).await?;
         }
 
         // A cancel is a request written by `vikram jobs cancel`. Nothing aborts a task on its own,
@@ -462,6 +475,13 @@ impl Daemon {
                 self.store.skip_slot(&job.id, next, now)?;
                 self.store.audit("job.suppress", &job.id, &reason, now)?;
                 report.suppressed.push(job.id);
+                continue;
+            }
+            // No free slot is a queue, not a skip: claiming would move the slot and close a run
+            // the pool never started, and for a one-time job that is indistinguishable from
+            // exhaustion. Check before claiming so the job is offered again untouched.
+            if !self.pool.has_room(class_of(job.mode)) {
+                self.note_busy(&job, now, &mut report)?;
                 continue;
             }
             match self.jobs.claim(&job, slot, now) {
@@ -960,6 +980,13 @@ impl Daemon {
         if next > now || now - next <= self.catch_up_ms {
             return Ok(false);
         }
+        // A slot the pool had no room for is queued, not missed. Coalescing it would silently
+        // drop work the operator is still waiting on, so the busy marker holds it due.
+        if let Some(queued_at) = self.store.state_ms(&busy_key(&job.id))?
+            && now.saturating_sub(queued_at) <= BUSY_QUEUE_TTL_MS
+        {
+            return Ok(false);
+        }
         let next = self.jobs.next_slot(job, now);
         self.store.skip_slot(&job.id, next, now)?;
         Ok(true)
@@ -987,7 +1014,12 @@ impl Daemon {
         now: Millis,
         report: &mut TickReport,
     ) -> Result<(), StoreError> {
-        let Claimed { job, run, slot } = claimed;
+        let Claimed {
+            job,
+            run,
+            slot,
+            previous_last_run,
+        } = claimed;
         let timeout = job.timeout_ms.unwrap_or(DEFAULT_JOB_TIMEOUT_MS).max(1_000);
         let stop = Some(member_probe(self.store.clone(), &run.id));
         let presence = self.presence_session_for(&job);
@@ -999,6 +1031,7 @@ impl Daemon {
                     job_id: job.id.clone(),
                     run_id: run.id.clone(),
                 });
+                self.store.delete_state(&busy_key(&job.id))?;
                 self.store.audit(
                     "job.dispatch",
                     &job.id,
@@ -1008,14 +1041,22 @@ impl Daemon {
                 report.dispatched.push(job.id);
                 Ok(())
             }
+            Err(PoolError::Busy(_)) => {
+                // The capacity check in `tick` should make this unreachable, but a refused claim
+                // must still put the job back exactly where it was: the slot is not consumed and
+                // no run happened. `skip_run` here would disable a one-time job for being early.
+                self.store
+                    .release_claim(&run.id, &job.id, slot, previous_last_run, now)?;
+                self.note_busy(&job, now, report)?;
+                Ok(())
+            }
             Err(err) => {
-                // No free slot is not a failure of the job: the run is closed so the next tick can
-                // take it again, and the reason is recorded rather than left in flight forever.
-                // `skip_run` also switches the job off when it has no next slot — a one-time job
-                // whose dispatch was refused would otherwise sit enabled forever, never firing.
+                // A genuine dispatch failure other than saturation: the attempt row is closed and
+                // the slot advances. A job with no next slot is exhausted and switched off.
+                // `skip_run` remains the honest record for these cases.
                 let next = self.jobs.next_slot(&job, now);
                 // Only a clock job with no next slot is exhausted. An event-driven
-                // job rests with no next slot and must stay armed: a Busy pool for
+                // job rests with no next slot and must stay armed: a failing pool for
                 // one tick is not a reason to unsubscribe it from its trigger.
                 let exhausted = next.is_none() && !self.jobs.event_driven(&job);
                 self.store.skip_run(
@@ -1030,6 +1071,25 @@ impl Daemon {
                 Ok(())
             }
         }
+    }
+
+    /// Record that a due job has no free slot without touching the job. The audit row is rate
+    /// limited to one per minute per job; the marker also keeps `stale_slot` from coalescing the
+    /// queued slot before the pool frees up.
+    fn note_busy(&self, job: &Job, now: Millis, report: &mut TickReport) -> Result<(), StoreError> {
+        let key = busy_key(&job.id);
+        let last = self.store.state_ms(&key)?;
+        if last.is_none_or(|at| now.saturating_sub(at) >= BUSY_AUDIT_MS) {
+            self.store.audit(
+                "job.busy",
+                &job.id,
+                "no free worker slot; kept due for the next tick",
+                now,
+            )?;
+            self.store.set_state_ms(&key, now)?;
+        }
+        report.queued.push(job.id.clone());
+        Ok(())
     }
 
     /// Stop a job whose failure chain reached [`max_consecutive_failures`], recording the count
@@ -1300,12 +1360,44 @@ impl Daemon {
         Ok(())
     }
 
-    /// The stale-heartbeat check (docs/always-on.md §4.2). Process-down used to be undetectable:
-    /// nothing wrote a state on the next boot, so a crashed daemon left its presence claiming
-    /// awake or dozing. The lock file is the heartbeat — `previous` is the owner observed *before*
-    /// this process took the lock, because `Lock::acquire` overwrites it. Only a lock that names a
-    /// dead process proves staleness: a live pid, no lock, or an unreadable file is a no-op, and a
-    /// presence already asleep needs no second transition.
+    /// Name every interrupted one-time job once. Adoption already paused it and wrote the
+    /// `job.interrupted` ledger row; this is the operator-facing half, keyed by the run slot so a
+    /// later explicit re-run that is interrupted again earns a fresh notice.
+    async fn notice_interrupted(
+        &self,
+        now: Millis,
+        report: &mut TickReport,
+    ) -> Result<(), StoreError> {
+        for job in self.store.interrupted_jobs()? {
+            let key = format!("interrupted.notice.{}", job.id);
+            let fingerprint = job.last_run_ms.map(|at| at.to_string()).unwrap_or_default();
+            if self.store.state(&key)?.as_deref() == Some(fingerprint.as_str()) {
+                continue;
+            }
+            let notice = Notice {
+                job: job.id.clone(),
+                name: job.name.clone(),
+                status: "interrupted".into(),
+                summary: "interrupted mid-run; paused for a human or an explicit re-run".into(),
+                session: None,
+                at: now,
+            };
+            let delivered = notify::deliver(&Destination::Local, &notice, &self.home).await;
+            self.store.set_state(&key, &fingerprint)?;
+            report.delivered.push((job.id, delivered.delivered));
+        }
+        Ok(())
+    }
+
+    /// The stale-heartbeat check (docs/always-on.md §4.2). The lock file is the heartbeat, and a
+    /// lock that names a dead process proves the previous daemon crashed. A crash must not turn
+    /// autonomy off, so the recovery is to `awake` with one warning notice, not to `asleep`. Only
+    /// an operator's own sleep survives a crash: an `Asleep` whose reason is not
+    /// [`STALE_REASON`] is a decision, and the stale check leaves it alone.
+    ///
+    /// `previous` is the owner observed *before* this process took the lock, because
+    /// `Lock::acquire` overwrites it. A live pid, no lock, or an unreadable file is a no-op, and
+    /// the same dead owner is only recovered from once.
     pub fn settle_stale_lock(
         &self,
         previous: Option<Owner>,
@@ -1318,14 +1410,64 @@ impl Daemon {
             return Ok(false);
         }
         let presence = Presence::load(&self.store)?;
-        if presence.state == Liveness::Asleep {
+        let reason = Presence::reason(&self.store)?;
+        if presence.state == Liveness::Asleep && reason.as_deref() != Some(STALE_REASON) {
             return Ok(false);
         }
+        let fingerprint = format!("{}:{}", owner.pid, owner.started_ms);
+        if self.store.state(RECOVERED_KEY)?.as_deref() == Some(fingerprint.as_str()) {
+            return Ok(false);
+        }
+        let was_asleep = presence.state == Liveness::Asleep;
         presence
-            .moved(Liveness::Asleep, now)
+            .moved(Liveness::Awake, now)
             .apply(&self.store, now)?;
         Presence::record_reason(&self.store, STALE_REASON)?;
+        self.store.set_state(RECOVERED_KEY, &fingerprint)?;
+        self.store.audit(
+            "presence.recover",
+            "",
+            &format!(
+                "previous daemon pid {} is gone; presence awake{}",
+                owner.pid,
+                if was_asleep { " (was asleep)" } else { "" }
+            ),
+            now,
+        )?;
+        let notice = Notice {
+            job: "daemon".into(),
+            name: "daemon recovery".into(),
+            status: "warn".into(),
+            summary: format!(
+                "recovered from a crashed previous daemon (pid {}); presence is awake",
+                owner.pid
+            ),
+            session: None,
+            at: now,
+        };
+        self.write_notice(&notice);
         Ok(true)
+    }
+
+    /// Write a notice from a synchronous boot path. `notify::deliver` is async, but this runs
+    /// before the run loop and cannot await; the local log is the same file every other notice
+    /// uses, so the operator reads one place.
+    fn write_notice(&self, notice: &Notice) -> bool {
+        use std::io::Write;
+        let path = notify::log_path(&self.home);
+        if let Some(parent) = path.parent()
+            && std::fs::create_dir_all(parent).is_err()
+        {
+            return false;
+        }
+        let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        else {
+            return false;
+        };
+        writeln!(file, "{}", notice.line()).is_ok() && file.flush().is_ok()
     }
 
     /// Run until `stop` is notified. Each pass is bounded, because a tick that hangs looks exactly
@@ -1388,6 +1530,7 @@ fn work_for(
                 };
                 let request =
                     AgentRequest::new(job.payload.clone()).title(runner::title_from(&job.payload));
+                let request = request.verify_command(job.verify_command.clone());
                 let request = match job.target.strip_prefix("model:") {
                     Some(model) => request.model(model.to_string()),
                     None => request,
@@ -1492,6 +1635,12 @@ fn class_of(mode: JobMode) -> TaskClass {
     }
 }
 
+/// The state key that marks a due job queued behind a full pool, and carries the last
+/// `job.busy` audit time used to rate-limit the row.
+fn busy_key(job_id: &str) -> String {
+    format!("busy.{job_id}")
+}
+
 /// The modes that start a model turn, and are therefore behind the approval boundary when a
 /// trigger — not an operator — is doing the waking. A script runs a command the operator wrote;
 /// an agent, delegate or workflow turn spends the operator's model on the trigger's behalf.
@@ -1562,7 +1711,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_dead_previous_owner_sleeps_an_awake_presence() {
+    async fn a_dead_previous_owner_recovers_an_awake_presence() {
         let store = store();
         let dir = home();
         let now = time::now_ms();
@@ -1574,7 +1723,7 @@ mod tests {
         };
         assert!(daemon.settle_stale_lock(Some(dead), now).unwrap());
         let presence = Presence::load(&store).unwrap();
-        assert_eq!(presence.state, Liveness::Asleep);
+        assert_eq!(presence.state, Liveness::Awake);
         assert_eq!(presence.since, now);
         assert_eq!(
             Presence::reason(&store).unwrap().as_deref(),
@@ -1582,13 +1731,13 @@ mod tests {
         );
         let trail = store.audit_trail(10).unwrap();
         assert!(
-            trail.iter().any(|row| row.kind == "presence.set"),
+            trail.iter().any(|row| row.kind == "presence.recover"),
             "{trail:?}"
         );
     }
 
     #[tokio::test]
-    async fn a_lock_file_naming_a_dead_pid_is_the_stale_heartbeat() {
+    async fn a_lock_file_naming_a_dead_pid_recovers_to_awake() {
         let dir = home();
         std::fs::create_dir_all(dir.path().join("daemon")).unwrap();
         std::fs::write(
@@ -1606,7 +1755,47 @@ mod tests {
         let previous = owner(dir.path()).unwrap();
         assert_eq!(previous.as_ref().map(|owner| owner.alive), Some(false));
         assert!(daemon.settle_stale_lock(previous, at + 1).unwrap());
-        assert_eq!(Presence::load(&store).unwrap().state, Liveness::Asleep);
+        assert_eq!(Presence::load(&store).unwrap().state, Liveness::Awake);
+    }
+
+    #[tokio::test]
+    async fn a_crash_recovers_autonomy_and_notices_exactly_once() {
+        let dir = home();
+        std::fs::create_dir_all(dir.path().join("daemon")).unwrap();
+        std::fs::write(
+            dir.path().join("daemon").join("daemon.lock"),
+            r#"{"pid":4294967,"started_ms":1,"host":""}"#,
+        )
+        .unwrap();
+        let store = store();
+        let now = time::now_ms();
+        let daemon = Daemon::new(store.clone(), dir.path());
+        let previous = owner(dir.path()).unwrap();
+        assert_eq!(previous.as_ref().map(|owner| owner.alive), Some(false));
+        assert!(
+            daemon.settle_stale_lock(previous, now).unwrap(),
+            "a dead previous owner is a crash the boot must recover from"
+        );
+        assert_eq!(Presence::load(&store).unwrap().state, Liveness::Awake);
+
+        let log = std::fs::read_to_string(notify::log_path(dir.path())).unwrap();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.contains("warn"), "{log}");
+        assert!(
+            log.contains("recovered from a crashed previous daemon"),
+            "{log}"
+        );
+
+        // A second boot sees the same dead lock; the recovery already happened.
+        let again = Daemon::new(store.clone(), dir.path());
+        let previous = owner(dir.path()).unwrap();
+        assert!(!again.settle_stale_lock(previous, now + 1).unwrap());
+        let log = std::fs::read_to_string(notify::log_path(dir.path())).unwrap();
+        assert_eq!(
+            log.lines().count(),
+            1,
+            "the second boot must not repeat it: {log}"
+        );
     }
 
     #[tokio::test]
@@ -1763,6 +1952,168 @@ mod tests {
             run.status,
             RunStatus::Unknown,
             "a run nobody watched is unknown, not failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_one_time_job_is_paused_audited_and_named_once() {
+        let store = store();
+        let manager = JobManager::new(store.clone());
+        let now = time::now_ms();
+        // A schedule whose only instant has passed: once claimed, it has no next slot at all.
+        let mut job = Job::new(
+            "job_once_crash",
+            "once crash",
+            format!("at {}", now - 1_000),
+        );
+        job.mode = JobMode::Script;
+        job.payload = "echo once".into();
+        job.target = "none".into();
+        job.enabled = true;
+        job.created_ms = now;
+        job.updated_ms = now;
+        job.next_run_ms = Some(now);
+        store.insert_job(&job).unwrap();
+        let claimed = manager.claim(&job, now, now).unwrap().unwrap();
+        assert!(claimed.job.next_run_ms.is_none());
+        assert_eq!(
+            store.get_job(&job.id).unwrap().unwrap().next_run_ms,
+            None,
+            "the claim consumed the only slot and left the run running"
+        );
+
+        let dir = home();
+        let mut daemon = Daemon::new(store.clone(), dir.path());
+        let report = daemon.tick(now).await.unwrap();
+        assert_eq!(report.adopted, 1);
+
+        let after = store.get_job(&job.id).unwrap().unwrap();
+        assert!(
+            !after.enabled,
+            "a stranded one-time job is paused, not left armed"
+        );
+        assert_eq!(after.last_status, "interrupted");
+        let runs = store.runs_for(&job.id, 5).unwrap();
+        assert_eq!(runs.len(), 1, "the interrupted attempt is the only run");
+        assert_eq!(
+            runs[0].status,
+            RunStatus::Unknown,
+            "a stranded one-time job is not retried: its effects are unknown"
+        );
+        let trail = store.audit_trail(50).unwrap();
+        assert_eq!(
+            trail
+                .iter()
+                .filter(|row| row.kind == "job.interrupted" && row.subject == job.id)
+                .count(),
+            1,
+            "{trail:?}"
+        );
+        let log = std::fs::read_to_string(notify::log_path(dir.path())).unwrap();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(
+            log.contains("once crash"),
+            "the notice names the job: {log}"
+        );
+        assert!(log.contains("interrupted"), "{log}");
+
+        // The next boot's tick must not rediscover it as news.
+        let second = daemon.tick(now + 1_000).await.unwrap();
+        assert_eq!(second.adopted, 0);
+        let log = std::fs::read_to_string(notify::log_path(dir.path())).unwrap();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert_eq!(
+            store
+                .audit_trail(50)
+                .unwrap()
+                .iter()
+                .filter(|row| row.kind == "job.interrupted")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_full_pool_queues_a_due_job_without_consuming_its_slot() {
+        let store = store();
+        let manager = JobManager::new(store.clone());
+        let now = time::now_ms();
+        let blocker = manager
+            .create(
+                NewJob::new("blocker", "every 1m")
+                    .mode(JobMode::Script)
+                    .payload("sleep 5")
+                    .target("none")
+                    .priority(10),
+                now,
+            )
+            .unwrap();
+        manager.run_now(&blocker.id, now).unwrap();
+
+        let mut once = Job::new(
+            "job_once_queue",
+            "once queued",
+            format!("at {}", now - 1_000),
+        );
+        once.mode = JobMode::Script;
+        once.payload = "echo queued".into();
+        once.target = "none".into();
+        once.enabled = true;
+        once.created_ms = now;
+        once.updated_ms = now;
+        once.next_run_ms = Some(now);
+        store.insert_job(&once).unwrap();
+
+        let dir = home();
+        let mut daemon = Daemon::new(store.clone(), dir.path()).with_limits(Limits {
+            script: 1,
+            agent: 1,
+            workflow: 1,
+        });
+        let first = daemon.tick(now).await.unwrap();
+        assert!(
+            first.dispatched.contains(&blocker.id),
+            "{:?}",
+            first.dispatched
+        );
+        assert!(
+            first.queued.contains(&once.id),
+            "the saturated job is queued, not skipped: {:?}",
+            first.queued
+        );
+        let queued = store.get_job(&once.id).unwrap().unwrap();
+        assert!(queued.enabled, "Busy must never disable a one-time job");
+        assert_eq!(
+            queued.next_run_ms,
+            Some(now),
+            "the slot is left exactly where it was"
+        );
+        assert!(
+            store
+                .due_jobs(now)
+                .unwrap()
+                .iter()
+                .any(|job| job.id == once.id),
+            "the job is still due after the tick"
+        );
+        assert!(
+            store.runs_for(&once.id, 5).unwrap().is_empty(),
+            "no run row stands for work the pool never started"
+        );
+
+        // A second tick inside the audit window reports the same queue without a new row.
+        let second = daemon.tick(now + 1_000).await.unwrap();
+        assert!(second.queued.contains(&once.id), "{:?}", second.queued);
+        let busy_rows = store
+            .audit_trail(50)
+            .unwrap()
+            .iter()
+            .filter(|row| row.kind == "job.busy" && row.subject == once.id)
+            .count();
+        assert_eq!(busy_rows, 1, "job.busy is rate limited to once per minute");
+        assert!(
+            store.get_job(&once.id).unwrap().unwrap().enabled,
+            "still enabled after a second saturated tick"
         );
     }
 

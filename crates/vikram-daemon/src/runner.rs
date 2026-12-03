@@ -117,6 +117,10 @@ pub struct AgentRequest {
     /// sessions. The session must already exist in the store; `submit` fails honestly if the
     /// runtime did not load it.
     pub session: Option<SessionId>,
+    /// The shell check the session's turns must pass before a `Completed` answer is delivered.
+    /// Runs through the same sandboxed path `shell.run` uses; a failure is handed back to the
+    /// model with the output, bounded so a check that can never pass cannot trap the turn.
+    pub verify_command: Option<String>,
 }
 
 impl AgentRequest {
@@ -127,6 +131,7 @@ impl AgentRequest {
             model: None,
             unattended: true,
             session: None,
+            verify_command: None,
         }
     }
 
@@ -144,6 +149,13 @@ impl AgentRequest {
 
     pub fn model(mut self, model: impl Into<String>) -> Self {
         self.model = Some(model.into());
+        self
+    }
+
+    /// Declare (or clear, with `None`) the shell check the job's session must pass before a
+    /// `Completed` answer is delivered.
+    pub fn verify_command(mut self, command: Option<String>) -> Self {
+        self.verify_command = command;
         self
     }
 }
@@ -165,6 +177,33 @@ struct ActiveTurn {
 }
 
 type ActiveSlot = Arc<Mutex<Option<ActiveTurn>>>;
+type RuntimeSlot = Arc<Mutex<Option<RuntimeHandle>>>;
+
+/// Stops the runtime the turn started if `run_agent` is dropped before its explicit shutdown. The
+/// runtime's own `Drop` also sets the stop flag, but this backstop runs the full shutdown path
+/// (cancel sessions, publish the event) as soon as the run ends by any means.
+struct RuntimeShutdownGuard {
+    slot: RuntimeSlot,
+    armed: bool,
+}
+
+impl Drop for RuntimeShutdownGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            shutdown_runtime(&self.slot);
+        }
+    }
+}
+
+fn shutdown_runtime(slot: &RuntimeSlot) {
+    let handle = slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(handle) = handle {
+        handle.shutdown();
+    }
+}
 
 /// How long a cancelled turn is given to report itself idle before the run is recorded `unknown`.
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
@@ -204,14 +243,25 @@ pub async fn run_agent(config: Config, request: AgentRequest, timeout: Duration)
         .clone()
         .unwrap_or_else(|| title_from(&request.prompt));
     let slot = ActiveSlot::default();
+    let runtime_slot = RuntimeSlot::default();
     let mut guard = ActiveTurnGuard {
         slot: Arc::clone(&slot),
         armed: true,
     };
+    let mut runtime_guard = RuntimeShutdownGuard {
+        slot: Arc::clone(&runtime_slot),
+        armed: true,
+    };
     let started = Instant::now();
-    let work = turn(config, request, title, Arc::clone(&slot));
+    let work = turn(
+        config,
+        request,
+        title,
+        Arc::clone(&slot),
+        Arc::clone(&runtime_slot),
+    );
 
-    match tokio::time::timeout(timeout, work).await {
+    let outcome = match tokio::time::timeout(timeout, work).await {
         Ok(outcome) => {
             guard.armed = false;
             outcome
@@ -220,7 +270,12 @@ pub async fn run_agent(config: Config, request: AgentRequest, timeout: Duration)
             guard.armed = false;
             timed_out(&slot, timeout, started.elapsed()).await
         }
-    }
+    };
+    // The turn is finished or the deadline path has cancelled and confirmed it idle; only then
+    // stop the runtime its task started.
+    runtime_guard.armed = false;
+    shutdown_runtime(&runtime_slot);
+    outcome
 }
 
 /// Close out a run whose deadline fired: cancel the turn, give it a short grace to report idle, and
@@ -349,12 +404,17 @@ async fn turn(
     request: AgentRequest,
     title: String,
     slot: ActiveSlot,
+    runtime_slot: RuntimeSlot,
 ) -> RunOutcome {
     let runtime = match Runtime::start(config).await {
         Ok(runtime) => runtime,
         Err(err) => return RunOutcome::failed(format!("could not start the runtime: {err}")),
     };
     let handle = runtime.handle();
+    // Publish the handle before any fallible setup, so every exit path can stop the runtime.
+    *runtime_slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle.clone());
     let snapshot = handle.snapshot();
     if let RuntimeStatus::Error(reason) = &snapshot.status {
         return RunOutcome::failed(format!(
@@ -390,6 +450,14 @@ async fn turn(
             .is_err()
     {
         return RunOutcome::failed("could not switch the session to unattended");
+    }
+    // Declared before the first submit so the turn's Completed answer is checked. Each run
+    // opens its own session (or reuses the presence one), so the declaration is applied per
+    // run rather than assumed to persist.
+    if let Some(command) = &request.verify_command
+        && let Err(err) = handle.set_verify_command(&session, Some(command.clone()))
+    {
+        return RunOutcome::failed(format!("could not declare the verify command: {err}"));
     }
 
     let mut events = handle.events();

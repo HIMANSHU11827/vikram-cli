@@ -1,6 +1,6 @@
 ---
 name: ship-quality
-description: Use when building or changing a user-facing artifact (app, game, site, tool, script) so the deliverable matches its audience, is verified by actually running and experiencing it, and is self-reviewed before claiming done.
+description: Use when asked to build or change a user-facing artifact — app, game, dashboard, site, tool, script — so the deliverable matches its audience, is verified by actually running and experiencing it, and is self-reviewed before claiming done.
 license: MIT
 vikram:
   version: 0.1.0

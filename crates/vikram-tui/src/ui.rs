@@ -13,7 +13,7 @@ use crate::theme::Theme;
 use crate::widgets;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
-    let theme = Theme::new(app.ascii).with_colours(app.theme_bg, app.theme_accent);
+    let theme = app.theme.unwrap_or_else(|| Theme::new(app.ascii));
     let area = frame.area();
     app.thought_hits.clear();
     // Every hit region is rewritten by the widget that draws it, and only when that widget draws.

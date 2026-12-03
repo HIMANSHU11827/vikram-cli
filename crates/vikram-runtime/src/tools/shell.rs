@@ -41,12 +41,17 @@ const MIN_TIMEOUT_MS: u64 = 1_000;
 
 /// One shell invocation: what to run, how long it may take, what to feed it, and whether it belongs
 /// in this call at all.
-struct ShellCall {
+pub(crate) struct ShellCall {
     command: String,
     timeout_ms: u64,
     stdin: Option<String>,
     background: bool,
     escalate: Option<crate::sandbox::SandboxGrant>,
+    /// A working directory other than the workspace root (`process.start` only; `shell.run`
+    /// always runs at the root).
+    cwd: Option<std::path::PathBuf>,
+    /// Extra environment for the child, on top of the inherited one (`process.start` only).
+    env: Vec<(String, String)>,
 }
 
 impl ShellCall {
@@ -78,6 +83,8 @@ impl ShellCall {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             escalate,
+            cwd: None,
+            env: Vec::new(),
         })
     }
 
@@ -89,6 +96,26 @@ impl ShellCall {
             stdin: None,
             background: false,
             escalate: None,
+            cwd: None,
+            env: Vec::new(),
+        }
+    }
+
+    /// A detached start with its own working directory and environment — what `process.start`
+    /// builds. `background` is always set: the call returns at spawn, never at exit.
+    pub(crate) fn detached(
+        command: String,
+        cwd: Option<std::path::PathBuf>,
+        env: Vec<(String, String)>,
+    ) -> Self {
+        Self {
+            command,
+            timeout_ms: 0,
+            stdin: None,
+            background: true,
+            escalate: None,
+            cwd,
+            env,
         }
     }
 }
@@ -181,7 +208,10 @@ fn shell_command(call: &ShellCall, ctx: &ToolContext) -> std::process::Command {
     let mut cmd = std::process::Command::new(&program);
     cmd.args(&args);
     sandbox_for(call, ctx).wrap_command(&mut cmd, &ctx.workspace_root);
-    cmd.current_dir(&ctx.workspace_root);
+    cmd.current_dir(call.cwd.as_deref().unwrap_or(&ctx.workspace_root));
+    for (key, value) in &call.env {
+        cmd.env(key, value);
+    }
     cmd
 }
 
@@ -198,6 +228,8 @@ pub(crate) fn run_declared_check(command: &str, ctx: &ToolContext, timeout_ms: u
             stdin: None,
             background: false,
             escalate: None,
+            cwd: None,
+            env: Vec::new(),
         },
         ctx,
     )
@@ -215,7 +247,7 @@ pub(crate) fn run_declared_check(command: &str, ctx: &ToolContext, timeout_ms: u
 /// is appended so the model never mistakes host execution for isolation.
 fn run_shell_command(call: &ShellCall, ctx: &ToolContext) -> ToolOutput {
     if call.background {
-        return spawn_in_background(call, ctx);
+        return spawn_in_background(call, ctx).output;
     }
     let mut cmd = shell_command(call, ctx);
     let sandbox_note = ctx.sandbox.enforcement_notice();
@@ -309,13 +341,29 @@ fn run_shell_command(call: &ShellCall, ctx: &ToolContext) -> ToolOutput {
     }
 }
 
+/// What a background start produced: the pid a later `process.signal`/`process.restart` can name,
+/// and the answer the caller sees. `pid` is `None` exactly when the spawn failed.
+pub(crate) struct BackgroundSpawn {
+    pub pid: Option<u32>,
+    pub output: ToolOutput,
+}
+
+impl BackgroundSpawn {
+    fn failed(content: String) -> Self {
+        Self {
+            pid: None,
+            output: ToolOutput { content, ok: false },
+        }
+    }
+}
+
 /// Start a command that outlives the call, and answer with what it takes to watch it.
 ///
 /// A build, a test suite or a dev server is a normal thing to want and an abnormal thing to block a
 /// turn on. This returns the pid and the log path immediately; the command's output goes to the log
 /// as it arrives, and a watcher thread reaps the child and appends its exit status so the last line
 /// of the log says whether it is still running.
-fn spawn_in_background(call: &ShellCall, ctx: &ToolContext) -> ToolOutput {
+pub(crate) fn spawn_in_background(call: &ShellCall, ctx: &ToolContext) -> BackgroundSpawn {
     let log = log_for(ctx, "bg");
     if let Some(parent) = log.path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -323,10 +371,10 @@ fn spawn_in_background(call: &ShellCall, ctx: &ToolContext) -> ToolOutput {
     let mut file = match std::fs::File::create(&log.path) {
         Ok(file) => file,
         Err(e) => {
-            return ToolOutput {
-                content: format!("could not open a log at {}: {e}", log.path.display()),
-                ok: false,
-            };
+            return BackgroundSpawn::failed(format!(
+                "could not open a log at {}: {e}",
+                log.path.display()
+            ));
         }
     };
     // The header makes the log self-describing: found in the store an hour later it still names the
@@ -337,13 +385,10 @@ fn spawn_in_background(call: &ShellCall, ctx: &ToolContext) -> ToolOutput {
     match file.try_clone() {
         Ok(stdout) => cmd.stdout(std::process::Stdio::from(stdout)),
         Err(e) => {
-            return ToolOutput {
-                content: format!(
-                    "could not duplicate {} for the command's output: {e}",
-                    log.path.display()
-                ),
-                ok: false,
-            };
+            return BackgroundSpawn::failed(format!(
+                "could not duplicate {} for the command's output: {e}",
+                log.path.display()
+            ));
         }
     };
     cmd.stderr(std::process::Stdio::from(file));
@@ -353,10 +398,7 @@ fn spawn_in_background(call: &ShellCall, ctx: &ToolContext) -> ToolOutput {
             // turn that started it has moved on.
             Ok((stdin, _staged)) => cmd.stdin(std::process::Stdio::from(stdin)),
             Err(e) => {
-                return ToolOutput {
-                    content: e,
-                    ok: false,
-                };
+                return BackgroundSpawn::failed(e);
             }
         },
         None => cmd.stdin(std::process::Stdio::null()),
@@ -371,10 +413,10 @@ fn spawn_in_background(call: &ShellCall, ctx: &ToolContext) -> ToolOutput {
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
-            return ToolOutput {
-                content: format!("failed to start `{}` in the background: {e}", call.command),
-                ok: false,
-            };
+            return BackgroundSpawn::failed(format!(
+                "failed to start `{}` in the background: {e}",
+                call.command
+            ));
         }
     };
     let pid = child.id();
@@ -392,10 +434,11 @@ fn spawn_in_background(call: &ShellCall, ctx: &ToolContext) -> ToolOutput {
             );
         }
     });
+    let cwd = call.cwd.as_deref().unwrap_or(&ctx.workspace_root);
     let mut body = format!(
         "[background] started `{}` (pid {pid}) in {}; it keeps running after this call returns",
         call.command,
-        ctx.workspace_root.display()
+        cwd.display()
     );
     body.push_str(&format!(
         "\n[background] its output is being written to {}",
@@ -406,9 +449,12 @@ fn spawn_in_background(call: &ShellCall, ctx: &ToolContext) -> ToolOutput {
         page_hint(&log)
     ));
     append_sandbox_note(&mut body, &sandbox_note);
-    ToolOutput {
-        content: body,
-        ok: true,
+    BackgroundSpawn {
+        pid: Some(pid),
+        output: ToolOutput {
+            content: body,
+            ok: true,
+        },
     }
 }
 
@@ -1174,6 +1220,8 @@ mod tests {
             escalate: Some(crate::sandbox::SandboxGrant::WritePath(
                 std::path::PathBuf::from("target/out"),
             )),
+            cwd: None,
+            env: Vec::new(),
         };
         let sandbox = sandbox_for(&call, &ctx);
         assert_eq!(
@@ -1299,6 +1347,8 @@ mod tests {
             stdin: None,
             background: true,
             escalate: None,
+            cwd: None,
+            env: Vec::new(),
         };
         let started = std::time::Instant::now();
         let out = run_shell_command(&call, &ctx);
@@ -1360,6 +1410,8 @@ mod tests {
             stdin: Some("hello from stdin\n".to_owned()),
             background: false,
             escalate: None,
+            cwd: None,
+            env: Vec::new(),
         };
         let out = run_shell_command(&call, &ctx);
         assert!(out.ok, "{}", out.content);

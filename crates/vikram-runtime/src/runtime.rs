@@ -763,6 +763,11 @@ pub(crate) struct RuntimeInner {
     pub boot_resumed: Mutex<HashSet<crate::orchestrator::WorkerId>>,
     /// Self-check ticks completed, for tests and diagnostics.
     pub self_check_ticks: AtomicU64,
+    /// Set when the runtime begins shutting down. Long-lived boot tasks poll it so a dropped
+    /// runtime does not leave them holding its stores.
+    pub shutdown: AtomicBool,
+    /// Wakes the self-check loop out of its interval wait when `shutdown` is set.
+    pub shutdown_notify: tokio::sync::Notify,
     /// Monotonic sequence for `RuntimeEvent::Activity`; ids derive from it so a consumer can order
     /// the stream without relying on arrival order.
     pub activity_seq: AtomicU64,
@@ -2909,6 +2914,16 @@ pub(crate) struct SelfCheckReport {
 }
 
 impl RuntimeInner {
+    /// Mark the runtime as shutting down and wake the periodic self-check out of its interval
+    /// wait. Returns `true` only for the first call; the flag itself is idempotent.
+    pub(crate) fn begin_shutdown(&self) -> bool {
+        if self.shutdown.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        self.shutdown_notify.notify_one();
+        true
+    }
+
     /// Boot the periodic self-check: one task, one interval, findings surface as
     /// [`RuntimeEvent::Notice`]s. The first tick fires immediately. Returns `false`
     /// when a check is already scheduled, so callers cannot double-schedule it.
@@ -2922,7 +2937,13 @@ impl RuntimeInner {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut tick: u64 = 0;
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    _ = inner.shutdown_notify.notified() => break,
+                }
+                if inner.shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
                 tick += 1;
                 inner.self_check_ticks.fetch_add(1, Ordering::SeqCst);
                 inner
@@ -3959,6 +3980,8 @@ impl Runtime {
             self_check_scheduled: AtomicBool::new(false),
             boot_resumed: Mutex::new(HashSet::new()),
             self_check_ticks: AtomicU64::new(0),
+            shutdown: AtomicBool::new(false),
+            shutdown_notify: tokio::sync::Notify::new(),
             activity_seq: AtomicU64::new(0),
             served_models: Mutex::new(None),
             warm_folds: Mutex::new(HashMap::new()),
@@ -4691,6 +4714,19 @@ impl RuntimeHandle {
 
     pub fn submit(&self, session: &SessionId, text: String) -> Result<()> {
         self.submit_message(session, Message::user(text))
+    }
+
+    /// Declare (or clear, with `None`) the shell check a session's turns must pass before a
+    /// `Completed` answer is delivered — the session-level counterpart of a worker brief's
+    /// `verify_command`. The check runs through the same sandboxed path `shell.run` uses, once
+    /// per turn at most [`crate::turn`] decides to ask for it; a failure is handed back to the
+    /// model with the output, bounded so a check that can never pass cannot trap the turn.
+    pub fn set_verify_command(&self, session: &SessionId, command: Option<String>) -> Result<()> {
+        let Some(session) = self.inner.session(session) else {
+            return Err(RuntimeError::SessionNotFound(session.clone()));
+        };
+        session.set_verify_command(command);
+        Ok(())
     }
 
     /// Custom slash commands visible to this runtime: project `.vikram/commands/*.md` over user
@@ -7075,6 +7111,7 @@ impl RuntimeHandle {
     }
 
     pub fn shutdown(&self) {
+        self.inner.begin_shutdown();
         self.inner
             .emit(RuntimeEvent::Status(RuntimeStatus::Stopping));
         for session in self.inner.session_list() {
@@ -7084,6 +7121,21 @@ impl RuntimeHandle {
             agent.cancel_handle().cancel();
         }
         self.inner.emit(RuntimeEvent::Shutdown);
+    }
+}
+
+impl Runtime {
+    pub fn shutdown(&self) {
+        self.handle.shutdown();
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        // A backstop, not the shutdown path: a caller that dropped the runtime without calling
+        // `shutdown` still stops the self-check, so a short-lived runtime (one daemon job) cannot
+        // leave the task holding its stores. Non-blocking on purpose.
+        self.handle.inner.begin_shutdown();
     }
 }
 
@@ -10380,6 +10432,35 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_the_self_check_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let runtime = Runtime::start_with_self_check_interval(
+            config_for(dir.path()),
+            std::time::Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+        let handle = runtime.handle();
+
+        wait_for_ticks(&handle, 1).await;
+        runtime.shutdown();
+        assert!(handle.inner.shutdown.load(Ordering::SeqCst));
+
+        // A tick already in flight may finish, but the interval must never start another one.
+        // Waiting before sampling keeps a tick that passed the flag check just before shutdown
+        // from making the comparison race.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let stopped_at = handle.inner.self_check_ticks.load(Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(
+            handle.inner.self_check_ticks.load(Ordering::SeqCst),
+            stopped_at,
+            "the self-check kept ticking after shutdown"
+        );
     }
 
     #[tokio::test]

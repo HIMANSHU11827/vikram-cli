@@ -666,7 +666,14 @@ pub fn set_companion(handle: &RuntimeHandle, mode: CompanionMode) -> (bool, Stri
     };
     match activate(handle, tokio, mode) {
         Ok(url) => {
-            let text = format!("companion: {} — overlay on {url}", mode.as_str());
+            // This overlay is a separate process with no runtime of its own, so it has no
+            // voice: the sphere it draws is sight only. Saying so here is cheaper than an
+            // operator wondering why the companion never speaks — `vikram companion` is the
+            // path that listens and talks.
+            let text = format!(
+                "companion: {} — overlay on {url} (voice needs `vikram companion`)",
+                mode.as_str()
+            );
             match remember(handle, mode) {
                 Ok(()) => (true, text),
                 Err(err) => (

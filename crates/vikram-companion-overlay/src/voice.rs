@@ -91,6 +91,10 @@ mod tests {
         levels.set_listening(-0.2);
         assert_eq!(levels.listening(), 0.0);
         levels.set_speaking(f32::NAN);
-        assert_eq!(levels.speaking(), 0.0, "a NaN is silence, not a stuck level");
+        assert_eq!(
+            levels.speaking(),
+            0.0,
+            "a NaN is silence, not a stuck level"
+        );
     }
 }
