@@ -504,6 +504,11 @@ pub enum UiCommand {
     CloseSession {
         session: SessionId,
     },
+    /// Drop an empty starter session the runtime bootstrapped for a launch that is landing
+    /// elsewhere. Housekeeping, not an operator decision: it is never announced.
+    DiscardSession {
+        session: SessionId,
+    },
     /// The operator confirmed closing a session that still had queued or steering messages; skips
     /// the pending-count check [`UiCommand::CloseSession`] performs first.
     CloseSessionConfirmed {
@@ -1719,7 +1724,29 @@ impl App {
         self.approvals = snapshot.approvals;
 
         let live: Vec<SessionId> = snapshot.sessions.iter().map(|r| r.id.clone()).collect();
+        // A launch that will land on presence does not want the empty starter session the
+        // runtime bootstrapped beside it: drawing both is what made one launch show two tabs.
+        // The row is closed for good rather than merely hidden, so the next launch does not
+        // restore it again.
+        let launch_target = (!self.presence_routed)
+            .then(|| self.presence_session.clone())
+            .flatten();
         for row in snapshot.sessions {
+            let disposable = launch_target
+                .as_ref()
+                .is_some_and(|target| target != &row.id)
+                && row.messages.is_empty()
+                && vikram_runtime::titling::is_placeholder(&row.title);
+            if disposable {
+                let session = row.id.clone();
+                let already_queued = self.commands.iter().any(|command| {
+                    matches!(command, UiCommand::DiscardSession { session: queued } if queued == &session)
+                });
+                if !already_queued {
+                    self.commands.push(UiCommand::DiscardSession { session });
+                }
+                continue;
+            }
             match self.session_index(&row.id) {
                 Some(index) => self.sessions[index].apply_snapshot(row),
                 None => self.sessions.push(SessionView::from_snapshot(row)),
@@ -3149,6 +3176,46 @@ mod selection_and_folds {
             app.take_commands().is_empty(),
             "a live session needs no open"
         );
+    }
+
+    #[test]
+    fn a_presence_launch_discards_the_empty_starter_tab_beside_it() {
+        let mut app = App::new(false);
+        let mut starter = snapshot(Vec::new());
+        starter.title = "New Session".to_owned();
+        let starter_id = starter.id.clone();
+        let mut presence = snapshot(vec![user("hello")]);
+        presence.title = "Presence".to_owned();
+        let presence_id = presence.id.clone();
+        app.presence_session = Some(presence_id.clone());
+
+        app.sync_snapshot(state_snapshot(vec![starter, presence]));
+
+        assert_eq!(app.active_session().map(|s| &s.id), Some(&presence_id));
+        assert_eq!(
+            app.sessions.len(),
+            1,
+            "an unused starter is not a second tab beside the presence conversation"
+        );
+        assert_eq!(
+            app.take_commands(),
+            vec![UiCommand::DiscardSession {
+                session: starter_id
+            }],
+            "and its row is closed so the next launch does not restore it"
+        );
+    }
+
+    #[test]
+    fn without_presence_an_empty_starter_still_opens() {
+        let mut app = App::new(false);
+        app.presence_session = None;
+        let mut starter = snapshot(Vec::new());
+        starter.title = "New Session".to_owned();
+        app.sync_snapshot(state_snapshot(vec![starter]));
+
+        assert_eq!(app.sessions.len(), 1);
+        assert!(app.take_commands().is_empty());
     }
 
     #[test]

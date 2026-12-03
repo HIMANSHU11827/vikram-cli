@@ -1401,6 +1401,7 @@ fn execute(handle: &RuntimeHandle, app: &mut App, command: UiCommand) {
             }
         }
         UiCommand::CloseSessionConfirmed { session } => close_session_tab(handle, app, session),
+        UiCommand::DiscardSession { session } => discard_starter_session(handle, app, session),
         UiCommand::RunShell { session, command } => {
             // The runtime gates it: same evaluator, same floor, same approval prompt and journal as
             // a model-issued tool call, with the operator's provenance instead of the model's.
@@ -1567,6 +1568,26 @@ fn execute(handle: &RuntimeHandle, app: &mut App, command: UiCommand) {
             handle.shutdown();
             app.should_quit = true;
         }
+    }
+}
+
+/// Close the empty starter session a launch is not landing on. The tab was never drawn; this
+/// closes its row so the next launch does not restore it beside the presence conversation.
+/// Silent on purpose: the operator has not closed anything.
+fn discard_starter_session(handle: &RuntimeHandle, app: &mut App, session: SessionId) {
+    let still_disposable = app
+        .sessions
+        .iter()
+        .find(|view| view.id == session)
+        .map_or(true, |view| {
+            view.messages.is_empty() && vikram_runtime::titling::is_placeholder(&view.title)
+        });
+    if !still_disposable {
+        return;
+    }
+    match handle.close_session(&session) {
+        Ok(()) => sync_view(handle, app),
+        Err(err) => report(app, err),
     }
 }
 
