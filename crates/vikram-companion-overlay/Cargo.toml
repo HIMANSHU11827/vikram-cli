@@ -12,7 +12,7 @@ publish = false
 vikram-companion = { path = "../vikram-companion" }
 # The overlay is a wlr-layer-shell client. SCTK owns the protocol plumbing, the shm slot pool
 # and the calloop adapter; no hand-written protocol code and no `unsafe`.
-smithay-client-toolkit = { version = "0.20", default-features = false, features = ["calloop"] }
+smithay-client-toolkit = { version = "0.20", default-features = false, features = ["calloop", "xkbcommon"] }
 # The event loop the Wayland source and the 60 fps frame timer both live in. Same 0.14 the
 # toolkit re-exports, so there is one calloop in the graph.
 calloop = "0.14"

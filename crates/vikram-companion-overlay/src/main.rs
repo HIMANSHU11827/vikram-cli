@@ -98,6 +98,8 @@ fn main() -> ExitCode {
             auto_hide: parsed.auto_hide,
             // This binary owns no audio: no microphone, no speaker. The envelopes stay silent.
             voice: None,
+            // No runtime in this binary either, so the face is read-only.
+            control: None,
         };
         let started = Instant::now();
         match vikram_companion_overlay::surface::run(spec) {

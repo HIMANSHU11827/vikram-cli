@@ -31,6 +31,8 @@ use vikram_runtime::config::{
     vikram_home,
 };
 
+use crate::provider_registry::{self, CustomProvider, ProviderEntry};
+
 /// The only preset format this build reads and writes.
 const PRESET_VERSION: u64 = 1;
 
@@ -95,14 +97,43 @@ pub enum PresetsAction {
     /// List the built-in provider presets: curated OpenAI-compatible and native
     /// endpoints, with the one matching the current config marked.
     Providers,
-    /// Apply a built-in provider preset (`vikram presets providers` lists them) to
-    /// config.json in one shot: provider, base_url, api_key_env and a suggested model.
+    /// Apply a provider (`vikram presets providers` lists them) to config.json in one
+    /// shot: provider, base_url, api_key_env and a suggested model.
     Use {
         name: String,
         /// Skip the confirmation prompt.
         #[arg(long)]
         yes: bool,
     },
+    /// Add or replace a provider of your own. It is stored in $VIKRAM_HOME/providers.json
+    /// and appears beside the built-ins in `providers`, `use` and the TUI picker.
+    ProviderAdd {
+        /// Short id used by `presets use`: letters, digits, `-`, `_`.
+        id: String,
+        /// Human-facing name (defaults to the id).
+        #[arg(long)]
+        name: Option<String>,
+        /// `openai` for any /chat/completions endpoint, `anthropic` for the native API.
+        #[arg(long, default_value = "openai")]
+        kind: String,
+        /// Endpoint base URL, e.g. https://relay.example.com/v1.
+        #[arg(long)]
+        base_url: String,
+        /// Name of the environment variable holding the key (empty only for local http://).
+        #[arg(long, default_value = "")]
+        api_key_env: String,
+        /// Suggested model; leave empty to choose later.
+        #[arg(long, default_value = "")]
+        model: String,
+        /// local, free, free tier, mixed, paid or custom.
+        #[arg(long, default_value = "custom")]
+        access: String,
+        /// One line shown by `providers`.
+        #[arg(long, default_value = "")]
+        notes: String,
+    },
+    /// Forget one of your own providers. Built-ins cannot be removed.
+    ProviderRemove { id: String },
     /// Scan recorded experiences and learning proposals for recurring
     /// model/provider/context patterns. Read-only; prints suggestions as text.
     Suggest,
@@ -129,7 +160,27 @@ pub fn run(action: PresetsAction) -> Result<(), String> {
         PresetsAction::Export { name, out } => export(&name, out.as_deref()),
         PresetsAction::Import { file } => import(&file),
         PresetsAction::Providers => providers(),
-        PresetsAction::Use { name, yes } => use_builtin(&name, yes),
+        PresetsAction::Use { name, yes } => use_provider(&name, yes),
+        PresetsAction::ProviderAdd {
+            id,
+            name,
+            kind,
+            base_url,
+            api_key_env,
+            model,
+            access,
+            notes,
+        } => add_provider(CustomProvider {
+            id,
+            name: name.unwrap_or_default(),
+            kind,
+            base_url,
+            api_key_env,
+            model,
+            access,
+            notes,
+        }),
+        PresetsAction::ProviderRemove { id } => remove_provider(&id),
         PresetsAction::Suggest => suggest(),
     }
 }
@@ -971,15 +1022,15 @@ fn persist_config(config: &Config) -> Result<PathBuf, String> {
 
 /// The `PresetConfig` view of a built-in provider preset, so `use` goes through the same
 /// merge ([`apply_to`]) and diff ([`diff_lines`]) as a file preset.
-fn builtin_config(preset: &vikram_runtime::providers::ProviderPreset) -> PresetConfig {
+fn entry_config(entry: &ProviderEntry) -> PresetConfig {
     PresetConfig {
-        base_url: Some(preset.base_url.to_owned()),
-        provider: Some(preset.kind.to_owned()),
-        api_key_env: Some(preset.api_key_env.to_owned()),
-        model: if preset.model.is_empty() {
+        base_url: Some(entry.base_url.to_owned()),
+        provider: Some(entry.kind.to_owned()),
+        api_key_env: Some(entry.api_key_env.to_owned()),
+        model: if entry.model.is_empty() {
             None
         } else {
-            Some(preset.model.to_owned())
+            Some(entry.model.to_owned())
         },
         ..PresetConfig::default()
     }
@@ -988,71 +1039,99 @@ fn builtin_config(preset: &vikram_runtime::providers::ProviderPreset) -> PresetC
 /// Whether the durable config already points at this built-in preset's endpoint. The
 /// model is deliberately not compared: a preset's suggested model is a starting point,
 /// and an operator who picked another model on the same endpoint is still "on" it.
-fn builtin_is_active(config: &Config, preset: &vikram_runtime::providers::ProviderPreset) -> bool {
+fn entry_is_active(config: &Config, entry: &ProviderEntry) -> bool {
     let kind = if config.provider.trim().is_empty() {
         "openai"
     } else {
         config.provider.trim()
     };
-    kind == preset.kind
-        && config.base_url.trim_end_matches('/') == preset.base_url.trim_end_matches('/')
-        && config.api_key_env == preset.api_key_env
+    kind == entry.kind
+        && config.base_url.trim_end_matches('/') == entry.base_url.trim_end_matches('/')
+        && config.api_key_env == entry.api_key_env
 }
 
 fn providers() -> Result<(), String> {
     let config = Config::load().map_err(|e| e.to_string())?;
+    let entries = provider_registry::effective()?;
     println!(
-        "{:<10} {:<22} {:<10} {:<38} {:<24} model",
-        "id", "name", "kind", "base_url", "key env"
+        "{:<12} {:<22} {:<9} {:<9} {:<40} {:<22} model",
+        "id", "name", "access", "kind", "base_url", "key env"
     );
-    for preset in vikram_runtime::providers::PROVIDER_PRESETS {
-        let key_env = if preset.requires_key() {
-            preset.api_key_env
+    for entry in &entries {
+        let key_env = if entry.requires_key() {
+            entry.api_key_env.as_str()
         } else {
             "(none — local)"
         };
-        let model = if preset.model.is_empty() {
+        let model = if entry.model.is_empty() {
             "(choose your own)"
         } else {
-            preset.model
+            entry.model.as_str()
         };
-        let marker = if builtin_is_active(&config, preset) {
+        let marker = if entry_is_active(&config, entry) {
             "  <- active"
         } else {
             ""
         };
+        let name = if entry.custom {
+            format!("{} (custom)", entry.name)
+        } else {
+            entry.name.clone()
+        };
         println!(
-            "{:<10} {:<22} {:<10} {:<38} {:<24} {}{}",
-            preset.id, preset.name, preset.kind, preset.base_url, key_env, model, marker
+            "{:<12} {:<22} {:<9} {:<9} {:<40} {:<22} {}{}",
+            entry.id, name, entry.access, entry.kind, entry.base_url, key_env, model, marker
         );
-        println!("           {}", preset.notes);
+        println!("             {}", entry.notes);
     }
     println!(
         "\napply one with `vikram presets use <id>`; keys are read from the named env var (or \
          $VIKRAM_HOME/.env), never stored"
     );
+    println!(
+        "add your own: `vikram presets provider-add <id> --base-url https://…/v1 \
+         --api-key-env MY_KEY`"
+    );
     Ok(())
 }
 
-fn use_builtin(name: &str, yes: bool) -> Result<(), String> {
-    let preset = vikram_runtime::providers::provider_preset(name).ok_or_else(|| {
-        format!("no provider preset `{name}`; `vikram presets providers` lists them")
-    })?;
-    let preset_config = builtin_config(preset);
+fn add_provider(custom: CustomProvider) -> Result<(), String> {
+    let saved = provider_registry::add(custom)?;
+    println!(
+        "saved provider `{}` to {}",
+        saved.id,
+        provider_registry::store_path().display()
+    );
+    println!("apply it with `vikram presets use {}`", saved.id);
+    Ok(())
+}
+
+fn remove_provider(id: &str) -> Result<(), String> {
+    if provider_registry::remove(id)? {
+        println!("removed provider `{id}`");
+        Ok(())
+    } else {
+        Err(format!(
+            "no custom provider `{id}`; built-ins cannot be removed"
+        ))
+    }
+}
+
+fn use_provider(name: &str, yes: bool) -> Result<(), String> {
+    let entry = provider_registry::find(name)?
+        .ok_or_else(|| format!("no provider `{name}`; `vikram presets providers` lists them"))?;
+    let preset_config = entry_config(&entry);
     // Same rule as preset apply: work against the durable file, not flag overrides.
     let mut config = Config::load().map_err(|e| e.to_string())?;
     let lines = diff_lines(&config, &preset_config);
     if lines.is_empty() {
         println!(
-            "config already matches provider preset `{}`; nothing to do",
-            preset.id
+            "config already matches provider `{}`; nothing to do",
+            entry.id
         );
         return Ok(());
     }
-    println!(
-        "applying provider preset `{}` ({}):",
-        preset.id, preset.name
-    );
+    println!("applying provider `{}` ({}):", entry.id, entry.name);
     for line in &lines {
         println!("  {line}");
     }
@@ -1061,11 +1140,7 @@ fn use_builtin(name: &str, yes: bool) -> Result<(), String> {
     }
     apply_to(&mut config, &preset_config);
     let dst = persist_config(&config)?;
-    println!(
-        "applied provider preset `{}` to {}",
-        preset.id,
-        dst.display()
-    );
+    println!("applied provider `{}` to {}", entry.id, dst.display());
     Ok(())
 }
 
@@ -1742,7 +1817,7 @@ mod tests {
 
         providers().unwrap();
 
-        use_builtin("groq", true).unwrap();
+        use_provider("groq", true).unwrap();
         let applied = Config::load().unwrap();
         assert_eq!(applied.provider, "openai");
         assert_eq!(applied.base_url, "https://api.groq.com/openai/v1");
@@ -1759,11 +1834,11 @@ mod tests {
         );
 
         // Applying the same preset again is an honest no-op.
-        use_builtin("groq", true).unwrap();
+        use_provider("groq", true).unwrap();
 
         // A keyless local preset empties api_key_env — the sentinel the provider
         // layer reads as "no key needed".
-        use_builtin("OLLAMA", true).unwrap();
+        use_provider("OLLAMA", true).unwrap();
         let applied = Config::load().unwrap();
         assert_eq!(applied.api_key_env, "");
         assert_eq!(applied.base_url, "http://localhost:11434/v1");
@@ -1771,9 +1846,9 @@ mod tests {
         assert_eq!(applied.model, "llama-3.3-70b-versatile");
         assert!(applied.is_model_configured());
 
-        assert!(use_builtin("not-a-preset", true).is_err());
+        assert!(use_provider("not-a-preset", true).is_err());
         // The anthropic preset switches the provider kind, not just the URL.
-        use_builtin("anthropic", true).unwrap();
+        use_provider("anthropic", true).unwrap();
         let applied = Config::load().unwrap();
         assert_eq!(applied.provider, "anthropic");
         assert_eq!(applied.api_key_env, "ANTHROPIC_API_KEY");
@@ -1785,14 +1860,20 @@ mod tests {
         let _guard = home_guard(tmp.path());
         write_config(tmp.path(), "gpt-old");
         let config = Config::load().unwrap();
-        let openai = vikram_runtime::providers::provider_preset("openai").unwrap();
-        assert!(builtin_is_active(&config, openai));
-        let groq = vikram_runtime::providers::provider_preset("groq").unwrap();
-        assert!(!builtin_is_active(&config, groq));
+        let entry = |id: &str| {
+            crate::provider_registry::builtins()
+                .into_iter()
+                .find(|entry| entry.id == id)
+                .unwrap()
+        };
+        let openai = entry("openai");
+        assert!(entry_is_active(&config, &openai));
+        let groq = entry("groq");
+        assert!(!entry_is_active(&config, &groq));
         // A trailing slash on the configured URL is the same endpoint.
         let mut slashed = config.clone();
         slashed.base_url = format!("{}/", openai.base_url);
-        assert!(builtin_is_active(&slashed, openai));
+        assert!(entry_is_active(&slashed, &openai));
     }
 
     #[test]

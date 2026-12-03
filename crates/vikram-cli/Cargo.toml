@@ -10,11 +10,15 @@ rust-version.workspace = true
 name = "vikram"
 path = "src/main.rs"
 
+[features]
+desktop = ["dep:vikram-desktop", "vikram-desktop/desktop"]
+
 [dependencies]
 vikram-contracts.workspace = true
 vikram-runtime.workspace = true
 vikram-skills.workspace = true
 vikram-tui.workspace = true
+vikram-desktop = { path = "../vikram-desktop", optional = true }
 vikram-store.workspace = true
 vikram-mcp.workspace = true
 vikram-acp.workspace = true

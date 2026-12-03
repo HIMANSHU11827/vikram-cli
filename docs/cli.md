@@ -13,7 +13,7 @@
 
 | Group | Commands |
 |---|---|
-| surfaces | `tui`, `web`, `chat`, `steer`, `companion` |
+| surfaces | `tui`, `web`, `mode`, `chat`, `steer`, `companion` |
 | conversation | `sessions`, `usage`, `project`, `workspace`, `checkpoints`, `files` |
 | identity | `users`, `login`, `logout`, `whoami`, `profiles`, `entities`, `bots`, `hive`, `tickets` |
 | runtime | `config`, `presets`, `doctor`, `allow`, `tools`, `init` |
@@ -35,8 +35,19 @@
 - `vikram login --user <name>` / `whoami` / `logout` — sign the CLI in as the same account the
   browser uses. Sign-in sets the active identity, so new sessions are stamped with that user.
 - `vikram web [--port N] [--listen ADDR]` — serve the same TUI to a browser tab: a PTY child, a
-  WebSocket, and xterm.js. Loopback and token-authenticated by default; a non-loopback bind needs
-  `--public` plus direct TLS or `--trust-proxy`. See [`web.md`](web.md).
+  WebSocket, and xterm.js. Account sign-in, loopback by default; a non-loopback bind needs
+  `--public` plus direct TLS or `--trust-proxy`. The owner console lives at `/admin`. See
+  [`web.md`](web.md).
+- `vikram doctor [--fix] [--dry-run]` — local checks (home, store, model, endpoint, key, policy,
+  sandbox, MCP, source tree). `--fix` applies safe, reversible repairs: create the home, `.env` and
+  workspace, tighten permissions, move an unparseable config or unreadable store aside and rebuild,
+  drop a stale daemon lock, reset an unknown provider kind, remove the obsolete `web.token`, then
+  re-check. `--dry-run` prints the repairs without writing.
+- `vikram mode [owner|team|users]` — who may sign in through the browser: owner accounts only,
+  owners and users, or users only. Stored in `config.json`; enforced at sign-in.
+- `vikram presets providers|use|provider-add|provider-remove` — the endpoint catalogue: built-ins
+  with free/free-tier/paid/local labels, apply one, or add your own OpenAI/Anthropic-compatible
+  endpoint. See [`providers.md`](providers.md).
 - `vikram sessions ...` — `list`, `new`, `show`, `rename`, `archive`, `duplicate`, `fork`,
   `export`, `recover`, `interrupted`, `rm`.
 - `vikram checkpoints list|snapshot|restore <id> [--yes]` — whole-workspace shadow snapshots

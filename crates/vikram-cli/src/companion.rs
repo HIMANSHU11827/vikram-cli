@@ -61,8 +61,9 @@ use vikram_runtime::types::RuntimeEvent;
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
 #[cfg(target_os = "linux")]
-use vikram_companion_overlay::surface::{Source, Spec};
+use vikram_companion_overlay::surface::Control;
 #[cfg(target_os = "linux")]
+use vikram_companion_overlay::surface::{Source, Spec};
 use vikram_companion_overlay::voice::VoiceLevels;
 
 /// The renderer's unit, and so the sphere's radius. Mirrored from
@@ -613,7 +614,8 @@ pub fn run(config: Config, args: CompanionArgs) -> Result<(), String> {
         if matches!(decision, Wiring::External(_)) {
             // Somebody else's server: this run boots no runtime and mints nothing.
             let source = source_for(&decision, None)?;
-            return present(&args, mode, source, voice);
+            // No runtime lives in this process, so the face is read-only: no composer, no Stop.
+            return present(&args, mode, source, voice, None);
         }
         standalone(config, args, mode, voice)
     }
@@ -732,7 +734,14 @@ fn standalone(
     if let Err(error) = ears(&runtime.handle(), voice.clone()) {
         eprintln!("companion: {error}");
     }
-    let outcome = present(&args, mode, source, voice);
+    let control = match controller(&runtime.handle()) {
+        Ok(control) => Some(control),
+        Err(error) => {
+            eprintln!("companion: {error}");
+            None
+        }
+    };
+    let outcome = present(&args, mode, source, voice, control);
 
     drop(runtime);
     drop(tokio);
@@ -764,11 +773,19 @@ fn shared(
 
     println!("{ONE_RUNTIME}");
 
+    let control = match controller(&runtime.handle()) {
+        Ok(control) => Some(control),
+        Err(error) => {
+            eprintln!("companion: {error}");
+            None
+        }
+    };
     let spec = spec_for(
         &args,
         mode,
         source_for(&Wiring::InProcess, Some(&runtime.handle()))?,
         voice.clone(),
+        control,
     );
     if let Err(error) = speaker(&runtime.handle(), voice) {
         eprintln!("companion: {error}");
@@ -803,6 +820,63 @@ fn shared(
     }
 }
 
+/// The way back from the sphere: typed text and Stop, applied to the same presence session the
+/// ears submit to. The channel is the only bridge; no socket is opened and no secret exists.
+#[cfg(target_os = "linux")]
+pub fn controller(
+    handle: &vikram_runtime::RuntimeHandle,
+) -> Result<std::sync::mpsc::Sender<Control>, String> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let handle = handle.clone();
+    let config = handle.config();
+    let presence = if config.presence.enabled {
+        crate::presence::Presence::open(
+            config.workspace_root(),
+            (!config.model.trim().is_empty()).then(|| config.model.clone()),
+        )
+    } else {
+        None
+    };
+    std::thread::Builder::new()
+        .name("vikram-companion-control".to_owned())
+        .spawn(move || {
+            let mut session = presence_session(&presence).or_else(|| newest_session(&handle));
+            for control in receiver {
+                if session.is_none() {
+                    session = presence_session(&presence).or_else(|| newest_session(&handle));
+                }
+                match control {
+                    Control::Submit(text) => match session.as_ref() {
+                        Some(id) => {
+                            if let Err(error) = handle.submit(id, text) {
+                                eprintln!("companion: could not send the typed turn ({error})");
+                            }
+                        }
+                        None => eprintln!("companion: no session for the typed turn"),
+                    },
+                    Control::Stop => {
+                        if let Some(id) = session.as_ref()
+                            && let Err(error) = handle.cancel(id)
+                        {
+                            eprintln!("companion: could not stop the turn ({error})");
+                        }
+                    }
+                }
+            }
+        })
+        .map_err(|error| format!("cannot start the companion control thread: {error}"))?;
+    Ok(sender)
+}
+
+fn newest_session(handle: &vikram_runtime::RuntimeHandle) -> Option<vikram_contracts::SessionId> {
+    handle
+        .snapshot()
+        .sessions
+        .iter()
+        .max_by_key(|session| session.created_ms)
+        .map(|session| session.id.clone())
+}
+
 /// The overlay's run description, from the flags and the voice envelopes. The one place `Spec`
 /// is built, so both topologies describe the same surface.
 #[cfg(target_os = "linux")]
@@ -811,6 +885,7 @@ fn spec_for(
     mode: CompanionMode,
     source: Source,
     voice: Arc<VoiceLevels>,
+    control: Option<std::sync::mpsc::Sender<Control>>,
 ) -> Spec {
     use vikram_companion_overlay::mode::Mode;
     use vikram_companion_overlay::presence::Entrance;
@@ -833,6 +908,7 @@ fn spec_for(
         reset_pin: args.reset_pin,
         auto_hide: args.auto_hide,
         voice: Some(voice),
+        control,
     }
 }
 
@@ -842,12 +918,13 @@ fn present(
     mode: CompanionMode,
     source: Source,
     voice: Arc<VoiceLevels>,
+    control: Option<std::sync::mpsc::Sender<Control>>,
 ) -> Result<(), String> {
     use vikram_companion_overlay::surface;
 
     let started = std::time::Instant::now();
-    let report =
-        surface::run(spec_for(args, mode, source, voice)).map_err(|error| error.to_string())?;
+    let report = surface::run(spec_for(args, mode, source, voice, control))
+        .map_err(|error| error.to_string())?;
     let rate = report.frames as f64 / started.elapsed().as_secs_f64().max(0.001);
     println!(
         "vikram companion: {} frames ({rate:.0} fps), {} dropped, {} window at {:.0},{:.0} \

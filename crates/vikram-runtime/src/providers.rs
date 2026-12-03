@@ -29,6 +29,9 @@ pub struct ProviderPreset {
     /// Suggested first `config.model`. Empty means "the endpoint's own choice" (a local
     /// server's model is whichever one the operator pulled), so `use` leaves `model` alone.
     pub model: &'static str,
+    /// What using it costs, in one word: `local`, `free`, `free tier`, `mixed` or `paid`.
+    /// Suggested rows, not a billing promise — the provider's own pricing is the truth.
+    pub access: &'static str,
     /// One line on what the operator needs before this endpoint answers.
     pub notes: &'static str,
 }
@@ -62,6 +65,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         base_url: "https://api.openai.com/v1",
         api_key_env: "OPENAI_API_KEY",
         model: "gpt-4o",
+        access: "paid",
         notes: "needs OPENAI_API_KEY",
     },
     ProviderPreset {
@@ -71,6 +75,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         base_url: "https://openrouter.ai/api/v1",
         api_key_env: "OPENROUTER_API_KEY",
         model: "openai/gpt-4o-mini",
+        access: "mixed",
         notes: "one key, many vendors; needs OPENROUTER_API_KEY",
     },
     ProviderPreset {
@@ -80,6 +85,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         base_url: "https://api.groq.com/openai/v1",
         api_key_env: "GROQ_API_KEY",
         model: "llama-3.3-70b-versatile",
+        access: "free tier",
         notes: "fast open-weight models; needs GROQ_API_KEY",
     },
     ProviderPreset {
@@ -89,6 +95,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         base_url: "https://api.together.xyz/v1",
         api_key_env: "TOGETHER_API_KEY",
         model: "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+        access: "paid",
         notes: "open-weight hosting; needs TOGETHER_API_KEY",
     },
     ProviderPreset {
@@ -98,6 +105,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         base_url: "https://api.fireworks.ai/inference/v1",
         api_key_env: "FIREWORKS_API_KEY",
         model: "accounts/fireworks/models/llama-v3p3-70b-instruct",
+        access: "paid",
         notes: "open-weight hosting; needs FIREWORKS_API_KEY",
     },
     ProviderPreset {
@@ -107,6 +115,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         base_url: "http://localhost:11434/v1",
         api_key_env: "",
         model: "",
+        access: "local",
         notes: "local, no key; `ollama pull <model>` first, then `config set model`",
     },
     ProviderPreset {
@@ -116,6 +125,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         base_url: "http://localhost:1234/v1",
         api_key_env: "",
         model: "",
+        access: "local",
         notes: "local, no key; start the server in LM Studio, then `config set model`",
     },
     ProviderPreset {
@@ -125,6 +135,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         base_url: "https://integrate.api.nvidia.com/v1",
         api_key_env: "NVIDIA_API_KEY",
         model: "meta/llama-3.3-70b-instruct",
+        access: "free tier",
         notes: "build.nvidia.com catalog; needs NVIDIA_API_KEY",
     },
     ProviderPreset {
@@ -134,6 +145,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         base_url: "https://api.deepseek.com/v1",
         api_key_env: "DEEPSEEK_API_KEY",
         model: "deepseek-chat",
+        access: "paid",
         notes: "needs DEEPSEEK_API_KEY",
     },
     ProviderPreset {
@@ -143,6 +155,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         base_url: "https://api.mistral.ai/v1",
         api_key_env: "MISTRAL_API_KEY",
         model: "mistral-large-latest",
+        access: "free tier",
         notes: "needs MISTRAL_API_KEY",
     },
     ProviderPreset {
@@ -152,6 +165,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
         api_key_env: "GEMINI_API_KEY",
         model: "gemini-2.5-flash",
+        access: "free tier",
         notes: "Google's OpenAI-compatible surface; needs GEMINI_API_KEY",
     },
     ProviderPreset {
@@ -161,6 +175,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         base_url: "https://api.x.ai/v1",
         api_key_env: "XAI_API_KEY",
         model: "grok-4",
+        access: "paid",
         notes: "needs XAI_API_KEY",
     },
     ProviderPreset {
@@ -170,7 +185,118 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         base_url: "https://api.anthropic.com",
         api_key_env: "ANTHROPIC_API_KEY",
         model: "claude-sonnet-4-5",
+        access: "paid",
         notes: "native Messages API, not OpenAI-compatible; needs ANTHROPIC_API_KEY",
+    },
+    ProviderPreset {
+        id: "cerebras",
+        name: "Cerebras",
+        kind: "openai",
+        base_url: "https://api.cerebras.ai/v1",
+        api_key_env: "CEREBRAS_API_KEY",
+        model: "llama-3.3-70b",
+        access: "free tier",
+        notes: "very fast inference; free tier, needs CEREBRAS_API_KEY",
+    },
+    ProviderPreset {
+        id: "perplexity",
+        name: "Perplexity",
+        kind: "openai",
+        base_url: "https://api.perplexity.ai",
+        api_key_env: "PERPLEXITY_API_KEY",
+        model: "sonar",
+        access: "paid",
+        notes: "search-grounded models; needs PERPLEXITY_API_KEY",
+    },
+    ProviderPreset {
+        id: "cohere",
+        name: "Cohere",
+        kind: "openai",
+        base_url: "https://api.cohere.ai/compatibility/v1",
+        api_key_env: "COHERE_API_KEY",
+        model: "command-r-plus",
+        access: "free tier",
+        notes: "OpenAI-compatible surface; needs COHERE_API_KEY",
+    },
+    ProviderPreset {
+        id: "moonshot",
+        name: "Moonshot (Kimi)",
+        kind: "openai",
+        base_url: "https://api.moonshot.ai/v1",
+        api_key_env: "MOONSHOT_API_KEY",
+        model: "",
+        access: "paid",
+        notes: "set the model your account exposes; needs MOONSHOT_API_KEY",
+    },
+    ProviderPreset {
+        id: "qwen",
+        name: "Qwen (DashScope)",
+        kind: "openai",
+        base_url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        api_key_env: "DASHSCOPE_API_KEY",
+        model: "qwen-plus",
+        access: "free tier",
+        notes: "Alibaba's OpenAI-compatible mode; needs DASHSCOPE_API_KEY",
+    },
+    ProviderPreset {
+        id: "deepinfra",
+        name: "DeepInfra",
+        kind: "openai",
+        base_url: "https://api.deepinfra.com/v1/openai",
+        api_key_env: "DEEPINFRA_API_KEY",
+        model: "meta-llama/Meta-Llama-3.1-70B-Instruct",
+        access: "paid",
+        notes: "open-weight hosting; needs DEEPINFRA_API_KEY",
+    },
+    ProviderPreset {
+        id: "hyperbolic",
+        name: "Hyperbolic",
+        kind: "openai",
+        base_url: "https://api.hyperbolic.xyz/v1",
+        api_key_env: "HYPERBOLIC_API_KEY",
+        model: "meta-llama/Llama-3.3-70B-Instruct",
+        access: "paid",
+        notes: "open-weight hosting; needs HYPERBOLIC_API_KEY",
+    },
+    ProviderPreset {
+        id: "nebius",
+        name: "Nebius AI Studio",
+        kind: "openai",
+        base_url: "https://api.studio.nebius.com/v1",
+        api_key_env: "NEBIUS_API_KEY",
+        model: "meta-llama/Llama-3.3-70B-Instruct",
+        access: "paid",
+        notes: "open-weight hosting; needs NEBIUS_API_KEY",
+    },
+    ProviderPreset {
+        id: "sambanova",
+        name: "SambaNova",
+        kind: "openai",
+        base_url: "https://api.sambanova.ai/v1",
+        api_key_env: "SAMBANOVA_API_KEY",
+        model: "Meta-Llama-3.3-70B-Instruct",
+        access: "free tier",
+        notes: "free tier for open-weight models; needs SAMBANOVA_API_KEY",
+    },
+    ProviderPreset {
+        id: "vllm",
+        name: "vLLM (local)",
+        kind: "openai",
+        base_url: "http://localhost:8000/v1",
+        api_key_env: "",
+        model: "",
+        access: "local",
+        notes: "local, no key; start `vllm serve <model>` first",
+    },
+    ProviderPreset {
+        id: "llamacpp",
+        name: "llama.cpp (local)",
+        kind: "openai",
+        base_url: "http://localhost:8080/v1",
+        api_key_env: "",
+        model: "",
+        access: "local",
+        notes: "local, no key; start `llama-server` first",
     },
 ];
 
@@ -192,6 +318,15 @@ mod tests {
         for preset in PROVIDER_PRESETS {
             assert!(ids.insert(preset.id), "duplicate preset id {}", preset.id);
             assert!(!preset.name.is_empty(), "{}: empty name", preset.id);
+            assert!(
+                matches!(
+                    preset.access,
+                    "local" | "free" | "free tier" | "mixed" | "paid"
+                ),
+                "{}: unknown access label {}",
+                preset.id,
+                preset.access
+            );
             assert!(
                 matches!(preset.kind, "openai" | "anthropic"),
                 "{}: bad kind {}",

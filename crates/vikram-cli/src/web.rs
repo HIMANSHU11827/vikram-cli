@@ -13,17 +13,18 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::mpsc::{TryRecvError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use vikram_runtime::config::{Config, UsageMode, WebConfig};
 use vikram_store::Store;
 
 use crate::password;
 
-use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tungstenite::protocol::{Role, WebSocket, WebSocketConfig};
 
 const XTERM_JS: &[u8] = include_bytes!("../assets/xterm.js");
@@ -52,6 +53,14 @@ pub struct Options {
     pub user_permission: String,
     /// Open the page in this machine's browser once the listener is up.
     pub open_browser: bool,
+    /// Which roles may sign in at all (config.usage_mode).
+    pub usage_mode: UsageMode,
+    /// Where the owner console persists server settings. Defaults to `config.json`.
+    pub settings_path: Option<PathBuf>,
+    /// Password work factor for accounts created in the owner console. Tests lower it.
+    pub password_iterations: u32,
+    /// Parent of the per-account homes. Defaults to `$VIKRAM_HOME/accounts`.
+    pub accounts_root: Option<PathBuf>,
 }
 
 impl Default for Options {
@@ -67,6 +76,10 @@ impl Default for Options {
             command: None,
             user_permission: "ask".to_owned(),
             open_browser: false,
+            usage_mode: UsageMode::Owner,
+            settings_path: None,
+            password_iterations: crate::password::ITERATIONS,
+            accounts_root: None,
         }
     }
 }
@@ -88,7 +101,11 @@ struct State {
     tls: Option<Arc<rustls::ServerConfig>>,
     stop: Arc<AtomicBool>,
     store: Store,
+    settings_path: PathBuf,
+    accounts_root: PathBuf,
     sessions: Mutex<HashMap<String, Session>>,
+    /// One TUI child per account, kept across tab reloads and reconnects.
+    ptys: Mutex<HashMap<String, Arc<PtySession>>>,
 }
 
 /// A running server. Dropping it stops the accept loop.
@@ -126,6 +143,7 @@ impl Running {
 
     pub fn stop(&mut self) {
         self.state.stop.store(true, Ordering::Relaxed);
+        shutdown_sessions(&self.state);
         if let Some(handle) = self.accept.take() {
             let _ = handle.join();
         }
@@ -166,6 +184,12 @@ pub async fn run(options: Options) -> Result<(), String> {
 
 /// Bind, check that an account exists, and start accepting. Returns once the listener is live.
 pub fn start(options: Options) -> Result<Running, String> {
+    // The pre-account build kept a shared bearer secret here. Accounts replaced it; leaving an
+    // old secret on disk would only invite it back.
+    let legacy = vikram_runtime::config::vikram_home().join("web.token");
+    if legacy.is_file() {
+        let _ = std::fs::remove_file(&legacy);
+    }
     let store = Store::open(&vikram_runtime::config::database_path())
         .map_err(|error| format!("cannot open the store: {error}"))?;
     start_with_store(options, store)
@@ -173,13 +197,25 @@ pub fn start(options: Options) -> Result<Running, String> {
 
 pub fn start_with_store(options: Options, store: Store) -> Result<Running, String> {
     validate(&options)?;
-    if !store
-        .has_web_accounts()
-        .map_err(|error| format!("cannot read the user store: {error}"))?
-    {
-        return Err("no account can sign in yet. Create one locally:\n  \
-             vikram users new alice --role owner\nThen run `vikram web` again."
-            .to_owned());
+    let users = store
+        .list_users()
+        .map_err(|error| format!("cannot read the user store: {error}"))?;
+    let eligible = users
+        .iter()
+        .filter(|user| user.has_password && options.usage_mode.allows(&user.role))
+        .count();
+    if eligible == 0 {
+        return Err(format!(
+            "no account can sign in in `{}` mode ({}). Create one locally:\n  \
+             vikram users new alice --role {}\nThen run `vikram web` again.",
+            options.usage_mode.as_str(),
+            options.usage_mode.description(),
+            if options.usage_mode == UsageMode::Users {
+                "user"
+            } else {
+                "owner"
+            }
+        ));
     }
     let tls = match (&options.tls_cert, &options.tls_key) {
         (Some(cert), Some(key)) => Some(Arc::new(build_tls(cert, key)?)),
@@ -195,12 +231,23 @@ pub fn start_with_store(options: Options, store: Store) -> Result<Running, Strin
         .set_nonblocking(true)
         .map_err(|error| format!("cannot configure the listener: {error}"))?;
 
+    let settings_path = options
+        .settings_path
+        .clone()
+        .unwrap_or_else(vikram_runtime::config::config_path);
+    let accounts_root = options
+        .accounts_root
+        .clone()
+        .unwrap_or_else(|| vikram_runtime::config::vikram_home().join("accounts"));
     let state = Arc::new(State {
         options,
         tls,
+        settings_path,
+        accounts_root,
         stop: Arc::new(AtomicBool::new(false)),
         store,
         sessions: Mutex::new(HashMap::new()),
+        ptys: Mutex::new(HashMap::new()),
     });
     let accept_state = state.clone();
     let accept = thread::spawn(move || {
@@ -640,6 +687,10 @@ fn handle<S: WebStream>(mut stream: S, state: Arc<State>) -> Result<(), String> 
             }
         }
         ("POST", "/auth") => login(&mut stream, &request, &state),
+        ("GET", "/admin") => admin_get(&mut stream, &request, &state),
+        ("POST", "/admin/account") => admin_account(&mut stream, &request, &state),
+        ("POST", "/admin/mode") => admin_mode(&mut stream, &request, &state),
+        ("POST", "/admin/server") => admin_server(&mut stream, &request, &state),
         ("GET", path) if path.starts_with("/assets/") => {
             let asset = match path {
                 "/assets/xterm.js" => Some(("text/javascript; charset=utf-8", XTERM_JS)),
@@ -784,6 +835,16 @@ fn login<S: Write>(stream: &mut S, request: &Request, state: &State) -> Result<(
 
     match credential {
         Some(credential) if password_ok && username_ok => {
+            if !state.options.usage_mode.allows(&credential.user.role) {
+                thread::sleep(Duration::from_millis(250));
+                return write_login(
+                    stream,
+                    Some(&format!(
+                        "This account cannot sign in in `{}` mode.",
+                        state.options.usage_mode.as_str()
+                    )),
+                );
+            }
             let now = vikram_runtime::types::now_ms();
             let sid = random_hex(32);
             {
@@ -855,6 +916,516 @@ fn session_for(request: &Request, state: &State) -> Option<Session> {
         }
         None => None,
     }
+}
+
+fn write_redirect<S: Write>(stream: &mut S, location: &str) -> Result<(), String> {
+    write_response(
+        stream,
+        303,
+        "See Other",
+        "text/plain; charset=utf-8",
+        &[
+            ("Location", location.to_owned()),
+            ("Cache-Control", "no-store".to_owned()),
+        ],
+        b"",
+    )
+}
+
+fn admin_get<S: Write>(stream: &mut S, request: &Request, state: &State) -> Result<(), String> {
+    let Some(session) = session_for(request, state) else {
+        return write_redirect(stream, "/");
+    };
+    if session.role != "owner" {
+        return write_response(
+            stream,
+            403,
+            "Forbidden",
+            "text/plain; charset=utf-8",
+            &[],
+            b"the console is for owner accounts\n",
+        );
+    }
+    let page = admin_page(state, notice_text(&request.query).as_deref())?;
+    write_response(
+        stream,
+        200,
+        "OK",
+        "text/html; charset=utf-8",
+        &page_headers(),
+        page.as_bytes(),
+    )
+}
+
+fn admin_guard<S: Write>(
+    stream: &mut S,
+    request: &Request,
+    state: &State,
+) -> Result<Option<Session>, String> {
+    let Some(session) = session_for(request, state) else {
+        write_redirect(stream, "/")?;
+        return Ok(None);
+    };
+    if session.role != "owner" {
+        write_response(
+            stream,
+            403,
+            "Forbidden",
+            "text/plain; charset=utf-8",
+            &[],
+            b"the console is for owner accounts\n",
+        )?;
+        return Ok(None);
+    }
+    // SameSite already blocks a cross-site form; the Origin check is the second lock.
+    if !origin_allowed(request, state) {
+        write_response(
+            stream,
+            403,
+            "Forbidden",
+            "text/plain; charset=utf-8",
+            &[],
+            b"origin not allowed\n",
+        )?;
+        return Ok(None);
+    }
+    Ok(Some(session))
+}
+
+fn admin_account<S: Write>(stream: &mut S, request: &Request, state: &State) -> Result<(), String> {
+    let Some(session) = admin_guard(stream, request, state)? else {
+        return Ok(());
+    };
+    let action = request.form("action").unwrap_or_default();
+    match admin_account_action(&action, request, state, &session) {
+        Ok(code) => write_redirect(stream, &format!("/admin?ok={code}")),
+        Err(code) => write_redirect(stream, &format!("/admin?err={code}")),
+    }
+}
+
+fn admin_account_action(
+    action: &str,
+    request: &Request,
+    state: &State,
+    session: &Session,
+) -> Result<&'static str, &'static str> {
+    let field = |name: &str| request.form(name).unwrap_or_default();
+    let now = vikram_runtime::types::now_ms();
+    match action {
+        "add" => {
+            let name = field("name");
+            let name = name.trim();
+            if name.is_empty() {
+                return Err("name");
+            }
+            if state
+                .store
+                .find_user_by_name(name)
+                .map_err(|_| "store")?
+                .is_some()
+            {
+                return Err("name-taken");
+            }
+            let role = match field("role").as_str() {
+                "owner" => "owner",
+                "user" => "user",
+                _ => return Err("role"),
+            };
+            let password = field("password");
+            let verifier = crate::password::hash_with(&password, state.options.password_iterations)
+                .map_err(|_| "password")?;
+            let user = state
+                .store
+                .create_user_with_role(name, role, now)
+                .map_err(|_| "store")?;
+            state
+                .store
+                .set_user_password(
+                    &user.id,
+                    &verifier.salt,
+                    &verifier.hash,
+                    verifier.iterations,
+                    Some(role),
+                    now,
+                )
+                .map_err(|_| "store")?;
+            Ok("added")
+        }
+        "passwd" => {
+            let id = vikram_contracts::UserId::new(field("id"));
+            let user = state
+                .store
+                .get_user(&id)
+                .map_err(|_| "store")?
+                .ok_or("account")?;
+            let password = field("password");
+            let verifier = crate::password::hash_with(&password, state.options.password_iterations)
+                .map_err(|_| "password")?;
+            state
+                .store
+                .set_user_password(
+                    &user.id,
+                    &verifier.salt,
+                    &verifier.hash,
+                    verifier.iterations,
+                    None,
+                    now,
+                )
+                .map_err(|_| "store")?;
+            Ok("password")
+        }
+        "role" => {
+            let role = match field("role").as_str() {
+                "owner" => "owner",
+                "user" => "user",
+                _ => return Err("role"),
+            };
+            let id = vikram_contracts::UserId::new(field("id"));
+            state
+                .store
+                .set_user_role(&id, role, now)
+                .map_err(|_| "account")?;
+            Ok("role")
+        }
+        "remove" => {
+            let id = vikram_contracts::UserId::new(field("id"));
+            if id.as_str() == session.user {
+                return Err("self");
+            }
+            let users = state.store.list_users().map_err(|_| "store")?;
+            let target = users.iter().find(|user| user.id == id).ok_or("account")?;
+            let owners = users.iter().filter(|user| user.role == "owner").count();
+            if target.role == "owner" && owners <= 1 {
+                return Err("last-owner");
+            }
+            state.store.delete_user(&id).map_err(|_| "store")?;
+            let removed = state
+                .ptys
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(id.as_str());
+            if let Some(pty) = removed {
+                pty.kill();
+            }
+            Ok("removed")
+        }
+        _ => Err("action"),
+    }
+}
+
+fn admin_mode<S: Write>(stream: &mut S, request: &Request, state: &State) -> Result<(), String> {
+    if admin_guard(stream, request, state)?.is_none() {
+        return Ok(());
+    }
+    let Some(mode) = request
+        .form("mode")
+        .and_then(|value| UsageMode::parse(&value))
+    else {
+        return write_redirect(stream, "/admin?err=mode");
+    };
+    let mut config = load_settings(state)?;
+    config.usage_mode = mode;
+    save_settings(state, &config)?;
+    write_redirect(stream, &format!("/admin?ok={}", mode.as_str()))
+}
+
+fn admin_server<S: Write>(stream: &mut S, request: &Request, state: &State) -> Result<(), String> {
+    if admin_guard(stream, request, state)?.is_none() {
+        return Ok(());
+    }
+    let field = |name: &str| request.form(name).unwrap_or_default();
+    let listen = field("listen").trim().to_owned();
+    let Ok(port) = field("port").trim().parse::<u16>() else {
+        return write_redirect(stream, "/admin?err=server");
+    };
+    let tls_cert = optional_path(field("tls_cert"));
+    let tls_key = optional_path(field("tls_key"));
+    let allow_host = field("allow_host")
+        .split(',')
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let user_permission = match field("user_permission").trim() {
+        "" => "ask".to_owned(),
+        value => value.to_owned(),
+    };
+    let next = WebConfig {
+        listen: listen.clone(),
+        port,
+        public: !field("public").is_empty(),
+        trust_proxy: !field("trust_proxy").is_empty(),
+        tls_cert: tls_cert.clone(),
+        tls_key: tls_key.clone(),
+        allow_host: allow_host.clone(),
+        user_permission: user_permission.clone(),
+        open_browser: !field("open_browser").is_empty(),
+    };
+    let probe = Options {
+        listen,
+        port,
+        public: next.public,
+        trust_proxy: next.trust_proxy,
+        tls_cert,
+        tls_key,
+        allow_host,
+        command: None,
+        user_permission,
+        open_browser: next.open_browser,
+        usage_mode: UsageMode::Owner,
+        settings_path: None,
+        password_iterations: 1,
+        accounts_root: None,
+    };
+    if validate(&probe).is_err() {
+        return write_redirect(stream, "/admin?err=server");
+    }
+    let mut config = load_settings(state)?;
+    config.web = next;
+    save_settings(state, &config)?;
+    write_redirect(stream, "/admin?ok=server")
+}
+
+fn optional_path(value: String) -> Option<PathBuf> {
+    let value = value.trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(value))
+    }
+}
+
+fn load_settings(state: &State) -> Result<Config, String> {
+    match std::fs::read_to_string(&state.settings_path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|error| format!("cannot parse {}: {error}", state.settings_path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+        Err(error) => Err(format!(
+            "cannot read {}: {error}",
+            state.settings_path.display()
+        )),
+    }
+}
+
+fn save_settings(state: &State, config: &Config) -> Result<(), String> {
+    if let Some(parent) = state.settings_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+    }
+    let text = serde_json::to_string_pretty(config)
+        .map_err(|error| format!("cannot encode settings: {error}"))?;
+    let temporary = state.settings_path.with_extension("json.tmp");
+    std::fs::write(&temporary, text.as_bytes())
+        .map_err(|error| format!("cannot write {}: {error}", temporary.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&temporary, &state.settings_path)
+        .map_err(|error| format!("cannot replace {}: {error}", state.settings_path.display()))
+}
+
+fn notice_text(query: &str) -> Option<String> {
+    let (key, code) = query
+        .split('&')
+        .find_map(|pair| pair.split_once('='))
+        .unwrap_or(("", ""));
+    let text = match (key, code) {
+        ("ok", "added") => "Account created.",
+        ("ok", "password") => "Password updated.",
+        ("ok", "role") => "Role updated.",
+        ("ok", "removed") => "Account removed.",
+        ("ok", "owner") | ("ok", "team") | ("ok", "users") => {
+            "Usage mode saved; restart `vikram web` to apply it."
+        }
+        ("ok", "server") => "Server settings saved; restart `vikram web` to apply them.",
+        ("err", "name") => "A name is required.",
+        ("err", "name-taken") => "A user with that name already exists.",
+        ("err", "password") => "The password must be at least 8 characters.",
+        ("err", "role") => "Choose a valid role.",
+        ("err", "account") => "That account no longer exists.",
+        ("err", "self") => "You cannot remove the account you are signed in with.",
+        ("err", "last-owner") => "The last owner cannot be removed.",
+        ("err", "mode") => "Choose owner, team, or users.",
+        ("err", "server") => "Those server settings are not valid together.",
+        ("err", "action") => "Unknown action.",
+        ("err", "store") => "The store could not be updated.",
+        _ => return None,
+    };
+    Some(text.to_owned())
+}
+
+fn escape_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+const ADMIN_HTML: &str = r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vikram console</title>
+<style>
+  :root { color-scheme: dark; }
+  body{margin:0;background:#141414;color:#e6e6e6;font:14px/1.5 ui-sans-serif,system-ui,sans-serif}
+  main{max-width:1050px;margin:0 auto;padding:24px 18px 60px}
+  h1{font-size:18px;color:#ff9f1c;margin:0 0 4px}
+  h2{font-size:14px;margin:28px 0 8px;color:#b9b9b9;text-transform:uppercase;letter-spacing:.08em}
+  p{margin:6px 0 12px;color:#b9b9b9}
+  .notice{border:1px solid #4a6a3a;background:#1d2a1a;color:#cfe6c4;padding:8px 10px;border-radius:6px}
+  table{width:100%;border-collapse:collapse}
+  th,td{text-align:left;padding:8px 6px;border-bottom:1px solid #2c2c2c;vertical-align:top}
+  th{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:#8d8d8d}
+  code{font-family:ui-monospace,monospace;color:#9cdcfe}
+  form{display:inline-flex;gap:4px;margin:0 4px 4px 0;align-items:center}
+  input,select,button{font:inherit;padding:6px 8px;border-radius:5px;border:1px solid #4a4a4a;background:#1d1d1d;color:#e6e6e6}
+  input[type=password]{width:150px}
+  input[type=text]{width:170px}
+  button{cursor:pointer;background:#2a2a2a}
+  button:hover{background:#343434}
+  button.danger{border-color:#7a3a3a;color:#ffb4b4}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px;align-items:end}
+  .grid label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:#b9b9b9}
+  .check{flex-direction:row;align-items:center;gap:8px;margin-top:18px}
+  .hint{font-size:12px;color:#8d8d8d}
+  a{color:#61afef}
+</style></head>
+<body><main>
+<h1>vikram console</h1>
+<p class="hint">Owner-only. Account changes apply immediately; mode and server changes apply on the
+next <code>vikram web</code> start.</p>
+__NOTICE__
+<h2>Usage mode</h2>
+<p>__MODE_DESC__</p>
+<form method="post" action="/admin/mode">
+  <select name="mode">__MODE_OPTIONS__</select>
+  <button>Save mode</button>
+</form>
+
+<h2>Web server</h2>
+<form method="post" action="/admin/server">
+  <div class="grid">
+    <label>Listen address<input type="text" name="listen" value="__LISTEN__"></label>
+    <label>Port<input type="text" name="port" value="__PORT__"></label>
+    <label>User posture<input type="text" name="user_permission" value="__USER_PERM__"></label>
+    <label>Allowed hosts (comma separated)<input type="text" name="allow_host" value="__HOSTS__"></label>
+    <label>TLS certificate path<input type="text" name="tls_cert" value="__CERT__"></label>
+    <label>TLS key path<input type="text" name="tls_key" value="__KEY__"></label>
+  </div>
+  <label class="check"><input type="checkbox" name="public" __PUBLIC__> public (non-loopback) bind</label>
+  <label class="check"><input type="checkbox" name="trust_proxy" __TRUST__> TLS is terminated by a reverse proxy</label>
+  <label class="check"><input type="checkbox" name="open_browser" __OPEN__> open the page on launch</label>
+  <button>Save server settings</button>
+</form>
+
+<h2>Accounts</h2>
+<table>
+<thead><tr><th>id</th><th>name</th><th>role</th><th>password</th><th>actions</th></tr></thead>
+<tbody>__USERS__</tbody>
+</table>
+<form method="post" action="/admin/account">
+  <input type="hidden" name="action" value="add">
+  <input type="text" name="name" placeholder="username" required>
+  <select name="role"><option value="user">user</option><option value="owner">owner</option></select>
+  <input type="password" name="password" placeholder="password (8+)" required>
+  <button>Add account</button>
+</form>
+<p class="hint">Accounts can also be created and repaired locally with <code>vikram users</code>.
+Passwords are stored as salted PBKDF2 verifiers; the password itself is never written.</p>
+</main></body></html>"#;
+
+fn admin_page(state: &State, notice: Option<&str>) -> Result<String, String> {
+    let config = load_settings(state)?;
+    let users = state.store.list_users().map_err(|e| e.to_string())?;
+    let notice = notice
+        .map(|text| format!("<p class=\"notice\">{}</p>", escape_html(text)))
+        .unwrap_or_default();
+    let mut mode_options = String::new();
+    for mode in UsageMode::ALL {
+        mode_options.push_str(&format!(
+            "<option value=\"{}\"{}>{}</option>",
+            mode.as_str(),
+            if mode == config.usage_mode {
+                " selected"
+            } else {
+                ""
+            },
+            escape_html(mode.as_str())
+        ));
+    }
+    let mut rows = String::new();
+    for user in &users {
+        let id = escape_html(user.id.as_str());
+        let name = escape_html(&user.name);
+        let role = escape_html(&user.role);
+        let user_selected = if user.role == "user" { " selected" } else { "" };
+        let owner_selected = if user.role == "owner" {
+            " selected"
+        } else {
+            ""
+        };
+        rows.push_str(&format!(
+            "<tr><td><code>{id}</code></td><td>{name}</td><td>{role}</td><td>{}</td><td>\
+             <form method=\"post\" action=\"/admin/account\"><input type=\"hidden\" name=\"action\" \
+             value=\"passwd\"><input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"password\" \
+             name=\"password\" placeholder=\"new password\" required><button>Reset</button></form>\
+             <form method=\"post\" action=\"/admin/account\"><input type=\"hidden\" name=\"action\" \
+             value=\"role\"><input type=\"hidden\" name=\"id\" value=\"{id}\"><select name=\"role\">\
+             <option value=\"user\"{user_selected}>user</option>\
+             <option value=\"owner\"{owner_selected}>owner</option></select><button>Set role</button></form>\
+             <form method=\"post\" action=\"/admin/account\"><input type=\"hidden\" name=\"action\" \
+             value=\"remove\"><input type=\"hidden\" name=\"id\" value=\"{id}\">\
+             <button class=\"danger\">Remove</button></form></td></tr>",
+            if user.has_password { "yes" } else { "no" },
+        ));
+    }
+    let cert = config
+        .web
+        .tls_cert
+        .as_ref()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
+    let key = config
+        .web
+        .tls_key
+        .as_ref()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
+    Ok(ADMIN_HTML
+        .replace("__NOTICE__", &notice)
+        .replace(
+            "__MODE_DESC__",
+            &escape_html(config.usage_mode.description()),
+        )
+        .replace("__MODE_OPTIONS__", &mode_options)
+        .replace("__LISTEN__", &escape_html(&config.web.listen))
+        .replace("__PORT__", &config.web.port.to_string())
+        .replace("__USER_PERM__", &escape_html(&config.web.user_permission))
+        .replace("__HOSTS__", &escape_html(&config.web.allow_host.join(", ")))
+        .replace("__CERT__", &escape_html(&cert))
+        .replace("__KEY__", &escape_html(&key))
+        .replace("__PUBLIC__", if config.web.public { "checked" } else { "" })
+        .replace(
+            "__TRUST__",
+            if config.web.trust_proxy {
+                "checked"
+            } else {
+                ""
+            },
+        )
+        .replace(
+            "__OPEN__",
+            if config.web.open_browser {
+                "checked"
+            } else {
+                ""
+            },
+        )
+        .replace("__USERS__", &rows))
 }
 
 fn constant_time_eq(left: &str, right: &str) -> bool {
@@ -1131,13 +1702,123 @@ fn child_command(options: &Options, session: &Session) -> Result<CommandBuilder,
     }
 }
 
-fn bridge<S: WebStream>(
-    mut socket: WebSocket<Prefixed<S>>,
-    state: Arc<State>,
+/// How much output a detached session keeps for replay. A TUI repaints often, so this is hours of
+/// ordinary work; past it the oldest bytes go, which can only cost the first frame after a
+/// reattach.
+const OUTPUT_CAP: usize = 8 * 1024 * 1024;
+
+/// A detached session is kept this long. Output and input both refresh it, so a long turn keeps
+/// its session even when nobody is looking at the tab.
+const SESSION_IDLE_MS: u64 = 30 * 60 * 1000;
+
+struct Output {
+    log: Vec<u8>,
+    subscribers: Vec<std::sync::mpsc::SyncSender<Arc<Vec<u8>>>>,
+    truncated: bool,
+}
+
+/// One live TUI process and the bytes it has produced. Detaching a browser only removes a
+/// subscriber; the child keeps running, and the next connection replays the log and continues.
+struct PtySession {
+    writer: Mutex<Box<dyn Write + Send>>,
+    master: Mutex<Box<dyn MasterPty + Send>>,
+    child: Mutex<Box<dyn Child + Send + Sync>>,
+    output: Mutex<Output>,
+    last_active_ms: AtomicU64,
+    alive: AtomicBool,
+    cols: AtomicU16,
+    rows: AtomicU16,
+}
+
+impl PtySession {
+    fn touch(&self) {
+        self.last_active_ms
+            .store(vikram_runtime::types::now_ms(), Ordering::Relaxed);
+    }
+
+    fn push(&self, chunk: &[u8]) {
+        self.touch();
+        let mut output = self.output.lock().unwrap_or_else(|e| e.into_inner());
+        output.log.extend_from_slice(chunk);
+        if output.log.len() > OUTPUT_CAP {
+            let excess = output.log.len() - OUTPUT_CAP;
+            output.log.drain(..excess);
+            output.truncated = true;
+        }
+        let payload = Arc::new(chunk.to_vec());
+        output.subscribers.retain(|sender| {
+            !matches!(
+                sender.try_send(payload.clone()),
+                Err(std::sync::mpsc::TrySendError::Disconnected(_))
+            )
+        });
+    }
+
+    fn subscribe(&self) -> (Vec<u8>, bool, std::sync::mpsc::Receiver<Arc<Vec<u8>>>) {
+        let (sender, receiver) = sync_channel(64);
+        let mut output = self.output.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot = output.log.clone();
+        let truncated = output.truncated;
+        output.subscribers.push(sender);
+        self.touch();
+        (snapshot, truncated, receiver)
+    }
+
+    fn write_input(&self, data: &[u8]) {
+        self.touch();
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = writer.write_all(data).and_then(|()| writer.flush());
+    }
+
+    fn resize(&self, cols: u16, rows: u16) {
+        self.cols.store(cols, Ordering::Relaxed);
+        self.rows.store(rows, Ordering::Relaxed);
+        let master = self.master.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = master.resize(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        });
+    }
+
+    fn kill(&self) {
+        self.alive.store(false, Ordering::Relaxed);
+        let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = child.kill();
+    }
+}
+
+/// The account's own Vikram home and workspace. Data written by one account is not visible to
+/// another through Vikram, and provider settings are copied once so a fresh account still works.
+/// This is separation of Vikram's state, not an OS sandbox: a shell command still runs as the host
+/// user.
+fn account_home(state: &State, session: &Session) -> PathBuf {
+    let base = vikram_runtime::config::vikram_home();
+    let home = state.accounts_root.join(&session.user);
+    let workspace = home.join("workspace");
+    let _ = std::fs::create_dir_all(&workspace);
+    for name in ["config.json", ".env"] {
+        let from = base.join(name);
+        let to = home.join(name);
+        if from.is_file() && !to.exists() {
+            let _ = std::fs::copy(&from, &to);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    home
+}
+
+fn spawn_pty(
+    state: &State,
+    session: &Session,
     cols: u16,
     rows: u16,
-    session: Session,
-) -> Result<(), String> {
+) -> Result<Arc<PtySession>, String> {
     let pair = native_pty_system()
         .openpty(PtySize {
             rows,
@@ -1146,42 +1827,127 @@ fn bridge<S: WebStream>(
             pixel_height: 0,
         })
         .map_err(|error| format!("cannot open a PTY: {error}"))?;
-    let mut command = child_command(&state.options, &session)?;
+    let home = account_home(state, session);
+    let mut command = child_command(&state.options, session)?;
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
     command.env("VIKRAM_WEB", "1");
     command.env("VIKRAM_WEB_USER_ID", &session.user);
     command.env("VIKRAM_WEB_USER", &session.name);
     command.env("VIKRAM_WEB_ROLE", &session.role);
-    let mut child = pair
+    command.env("VIKRAM_HOME", &home);
+    command.cwd(home.join("workspace"));
+    let child = pair
         .slave
         .spawn_command(command)
         .map_err(|error| format!("cannot start the terminal process: {error}"))?;
     drop(pair.slave);
 
     let master = pair.master;
-    let mut writer = master
+    let writer = master
         .take_writer()
         .map_err(|error| format!("cannot write to the PTY: {error}"))?;
     let mut reader = master
         .try_clone_reader()
         .map_err(|error| format!("cannot read from the PTY: {error}"))?;
-    let (output, incoming) = sync_channel::<Vec<u8>>(64);
-    let pump = thread::spawn(move || {
+    let now = vikram_runtime::types::now_ms();
+    let pty = Arc::new(PtySession {
+        writer: Mutex::new(writer),
+        master: Mutex::new(master),
+        child: Mutex::new(child),
+        output: Mutex::new(Output {
+            log: Vec::new(),
+            subscribers: Vec::new(),
+            truncated: false,
+        }),
+        last_active_ms: AtomicU64::new(now),
+        alive: AtomicBool::new(true),
+        cols: AtomicU16::new(cols),
+        rows: AtomicU16::new(rows),
+    });
+    let reader_session = pty.clone();
+    thread::spawn(move || {
         let mut buffer = [0u8; 8192];
         loop {
             match reader.read(&mut buffer) {
                 Ok(0) => break,
-                Ok(read) => {
-                    if output.send(buffer[..read].to_vec()).is_err() {
-                        break;
-                    }
-                }
+                Ok(read) => reader_session.push(&buffer[..read]),
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }
+        reader_session.alive.store(false, Ordering::Relaxed);
+        reader_session
+            .output
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .subscribers
+            .clear();
     });
+    Ok(pty)
+}
+
+fn sweep_sessions(state: &State) {
+    let now = vikram_runtime::types::now_ms();
+    let mut ptys = state.ptys.lock().unwrap_or_else(|e| e.into_inner());
+    ptys.retain(|_, pty| {
+        let idle = now.saturating_sub(pty.last_active_ms.load(Ordering::Relaxed));
+        if idle > SESSION_IDLE_MS {
+            pty.kill();
+            false
+        } else {
+            true
+        }
+    });
+}
+
+fn shutdown_sessions(state: &State) {
+    let mut ptys = state.ptys.lock().unwrap_or_else(|e| e.into_inner());
+    for (_, pty) in ptys.drain() {
+        pty.kill();
+    }
+}
+
+fn attach_pty(
+    state: &State,
+    session: &Session,
+    cols: u16,
+    rows: u16,
+) -> Result<Arc<PtySession>, String> {
+    sweep_sessions(state);
+    let mut ptys = state.ptys.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = ptys.get(&session.user) {
+        if existing.alive.load(Ordering::Relaxed) {
+            existing.resize(cols, rows);
+            existing.touch();
+            return Ok(existing.clone());
+        }
+        ptys.remove(&session.user);
+    }
+    let spawned = spawn_pty(state, session, cols, rows)?;
+    ptys.insert(session.user.clone(), spawned.clone());
+    Ok(spawned)
+}
+
+fn bridge<S: WebStream>(
+    mut socket: WebSocket<Prefixed<S>>,
+    state: Arc<State>,
+    cols: u16,
+    rows: u16,
+    session: Session,
+) -> Result<(), String> {
+    let pty = attach_pty(&state, &session, cols, rows)?;
+    let (snapshot, truncated, incoming) = pty.subscribe();
+    if truncated {
+        // The log lost its beginning; a blank screen is better than a half-parsed one. The TUI
+        // repaints on the next resize or key, and the replay below follows.
+        let _ = socket.send(tungstenite::Message::Binary(
+            b"\x1b[2J\x1b[H".to_vec().into(),
+        ));
+    }
+    if !snapshot.is_empty() {
+        let _ = socket.send(tungstenite::Message::Binary(snapshot.into()));
+    }
 
     let mut open = true;
     while open && !state.stop.load(Ordering::Relaxed) {
@@ -1190,7 +1956,7 @@ fn bridge<S: WebStream>(
             match incoming.try_recv() {
                 Ok(chunk) => {
                     if socket
-                        .send(tungstenite::Message::Binary(chunk.into()))
+                        .send(tungstenite::Message::Binary((*chunk).clone().into()))
                         .is_err()
                     {
                         open = false;
@@ -1212,27 +1978,14 @@ fn bridge<S: WebStream>(
             continue;
         }
         match socket.read() {
-            Ok(tungstenite::Message::Binary(data)) => {
-                if writer
-                    .write_all(&data)
-                    .and_then(|()| writer.flush())
-                    .is_err()
-                {
-                    break;
-                }
-            }
+            Ok(tungstenite::Message::Binary(data)) => pty.write_input(&data),
             Ok(tungstenite::Message::Text(text)) => {
                 if let Ok(control) = serde_json::from_str::<Control>(&text)
                     && control.kind == "resize"
                 {
                     let cols = control.cols.unwrap_or(cols).clamp(20, 500);
                     let rows = control.rows.unwrap_or(rows).clamp(5, 300);
-                    let _ = master.resize(PtySize {
-                        rows,
-                        cols,
-                        pixel_width: 0,
-                        pixel_height: 0,
-                    });
+                    pty.resize(cols, rows);
                 }
             }
             Ok(tungstenite::Message::Ping(payload)) => {
@@ -1251,12 +2004,7 @@ fn bridge<S: WebStream>(
             Err(_) => break,
         }
     }
-
-    drop(writer);
-    let _ = child.kill();
     let _ = socket.close(None);
-    drop(master);
-    let _ = pump.join();
     Ok(())
 }
 
@@ -1281,6 +2029,10 @@ mod web_tests {
     }
 
     fn fixture(command: &str) -> Fixture {
+        fixture_mode(command, UsageMode::Owner)
+    }
+
+    fn fixture_mode(command: &str, mode: UsageMode) -> Fixture {
         let directory = tempfile::tempdir().expect("tempdir");
         let store = Store::open(&directory.path().join("vikram.sqlite")).expect("store");
         let user = store
@@ -1297,12 +2049,46 @@ mod web_tests {
                 1,
             )
             .expect("password");
-        let running = start_with_store(options(command), store.clone()).expect("start");
+        let mut options = options(command);
+        options.usage_mode = mode;
+        options.settings_path = Some(directory.path().join("config.json"));
+        options.accounts_root = Some(directory.path().join("accounts"));
+        options.password_iterations = 1_000;
+        let running = start_with_store(options, store.clone()).expect("start");
         Fixture {
             running,
             store,
             _dir: directory,
         }
+    }
+
+    fn add_user(store: &Store, name: &str, role: &str, password: &str) {
+        let user = store
+            .create_user_with_role(name, role, 1)
+            .expect("create user");
+        let verifier = crate::password::hash_with(password, 1_000).expect("hash");
+        store
+            .set_user_password(
+                &user.id,
+                &verifier.salt,
+                &verifier.hash,
+                verifier.iterations,
+                Some(role),
+                1,
+            )
+            .expect("password");
+    }
+
+    fn post_admin(addr: SocketAddr, path: &str, cookie: &str, body: &str) -> String {
+        raw(
+            addr,
+            &format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: {COOKIE}={cookie}\r\n\
+                 Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
     }
 
     fn raw(addr: SocketAddr, request: &str) -> String {
@@ -1628,5 +2414,203 @@ mod web_tests {
              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
         );
         assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+    }
+
+    #[test]
+    fn owner_console_is_owner_only() {
+        let fixture = fixture_mode("cat", UsageMode::Team);
+        add_user(&fixture.store, "carol", "user", "carol-password");
+
+        let anonymous = get(fixture.running.addr(), "/admin", None);
+        assert!(anonymous.starts_with("HTTP/1.1 303"), "{anonymous}");
+
+        let owner = signed_in(fixture.running.addr());
+        let page = get(fixture.running.addr(), "/admin", Some(&owner));
+        assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+        assert!(page.contains("Usage mode"), "{page}");
+        assert!(page.contains("carol"), "{page}");
+
+        let user_session = login(fixture.running.addr(), "carol", "carol-password");
+        assert!(user_session.starts_with("HTTP/1.1 303"), "{user_session}");
+        let user_cookie = cookie_from(&user_session);
+        let denied = get(fixture.running.addr(), "/admin", Some(&user_cookie));
+        assert!(denied.starts_with("HTTP/1.1 403"), "{denied}");
+    }
+
+    #[test]
+    fn owner_adds_an_account_from_the_console() {
+        let fixture = fixture("cat");
+        let cookie = signed_in(fixture.running.addr());
+        let response = post_admin(
+            fixture.running.addr(),
+            "/admin/account",
+            &cookie,
+            "action=add&name=carol&role=user&password=carol-password",
+        );
+        assert!(response.starts_with("HTTP/1.1 303"), "{response}");
+        assert!(response.contains("ok=added"), "{response}");
+        let credential = fixture
+            .store
+            .find_user_credential("carol")
+            .expect("read")
+            .expect("account");
+        assert_eq!(credential.user.role, "user");
+        assert!(crate::password::verify(
+            "carol-password",
+            &credential.password_salt,
+            &credential.password_hash,
+            credential.password_iters
+        ));
+    }
+
+    #[test]
+    fn the_last_owner_cannot_be_removed_from_the_console() {
+        let fixture = fixture("cat");
+        let cookie = signed_in(fixture.running.addr());
+        let owner = fixture
+            .store
+            .find_user_by_name("vikram")
+            .expect("read")
+            .expect("owner");
+        let response = post_admin(
+            fixture.running.addr(),
+            "/admin/account",
+            &cookie,
+            &format!("action=remove&id={}", owner.id.as_str()),
+        );
+        assert!(response.starts_with("HTTP/1.1 303"), "{response}");
+        assert!(response.contains("err=self") || response.contains("err=last-owner"));
+        assert!(
+            fixture
+                .store
+                .find_user_by_name("vikram")
+                .expect("read")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn server_settings_are_saved_for_the_next_run() {
+        let fixture = fixture("cat");
+        let cookie = signed_in(fixture.running.addr());
+        let response = post_admin(
+            fixture.running.addr(),
+            "/admin/server",
+            &cookie,
+            "listen=0.0.0.0&port=8443&public=on&trust_proxy=on&allow_host=vikram.example.com&user_permission=plan&open_browser=on&tls_cert=&tls_key=",
+        );
+        assert!(response.starts_with("HTTP/1.1 303"), "{response}");
+        assert!(response.contains("ok=server"), "{response}");
+        let path = fixture._dir.path().join("config.json");
+        let text = std::fs::read_to_string(&path).expect("config written");
+        assert!(text.contains("\"listen\": \"0.0.0.0\""), "{text}");
+        assert!(text.contains("\"port\": 8443"), "{text}");
+        assert!(text.contains("\"public\": true"), "{text}");
+        assert!(text.contains("\"trust_proxy\": true"), "{text}");
+        assert!(text.contains("vikram.example.com"), "{text}");
+        assert!(text.contains("\"user_permission\": \"plan\""), "{text}");
+    }
+
+    #[test]
+    fn mode_controls_who_can_sign_in() {
+        let team = fixture_mode("cat", UsageMode::Team);
+        add_user(&team.store, "carol", "user", "carol-password");
+        let allowed = login(team.running.addr(), "carol", "carol-password");
+        assert!(allowed.starts_with("HTTP/1.1 303"), "{allowed}");
+
+        let owner_only = fixture("cat");
+        add_user(&owner_only.store, "dave", "user", "dave-password");
+        let denied = login(owner_only.running.addr(), "dave", "dave-password");
+        assert!(denied.starts_with("HTTP/1.1 200"), "{denied}");
+        assert!(denied.contains("cannot sign in"), "{denied}");
+        assert!(!denied.contains("Set-Cookie"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reload_reuses_the_same_pty() {
+        let fixture = fixture("cat");
+        let cookie = signed_in(fixture.running.addr());
+
+        let mut first = websocket(fixture.running.addr(), &cookie, None);
+        let head = read_head(&mut first);
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        let mut socket = WebSocket::from_raw_socket(first, Role::Client, None);
+        socket
+            .send(tungstenite::Message::Binary(
+                b"first-marker\n".to_vec().into(),
+            ))
+            .expect("send");
+        let mut seen = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            match socket.read() {
+                Ok(tungstenite::Message::Binary(data)) => {
+                    seen.extend_from_slice(&data);
+                    if String::from_utf8_lossy(&seen).contains("first-marker") {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&seen).contains("first-marker"),
+            "first connection saw {:?}",
+            String::from_utf8_lossy(&seen)
+        );
+        let _ = socket.close(None);
+
+        // Detach, then attach again with the same sign-in cookie. The child was never killed,
+        // so the replay carries the first marker and the same `cat` answers again.
+        let mut second = websocket(fixture.running.addr(), &cookie, None);
+        let head = read_head(&mut second);
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        let mut socket = WebSocket::from_raw_socket(second, Role::Client, None);
+        let mut seen = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            match socket.read() {
+                Ok(tungstenite::Message::Binary(data)) => {
+                    seen.extend_from_slice(&data);
+                    if String::from_utf8_lossy(&seen).contains("first-marker") {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&seen).contains("first-marker"),
+            "reattach replayed {:?}",
+            String::from_utf8_lossy(&seen)
+        );
+        socket
+            .send(tungstenite::Message::Binary(
+                b"second-marker\n".to_vec().into(),
+            ))
+            .expect("send");
+        let mut seen = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            match socket.read() {
+                Ok(tungstenite::Message::Binary(data)) => {
+                    seen.extend_from_slice(&data);
+                    if String::from_utf8_lossy(&seen).contains("second-marker") {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&seen).contains("second-marker"),
+            "the same child answered {:?}",
+            String::from_utf8_lossy(&seen)
+        );
+        let _ = socket.close(None);
     }
 }

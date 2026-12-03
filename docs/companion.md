@@ -82,6 +82,26 @@ vikram config set companion docked     # or cursor, or off
 `vikram companion` (with or without `--with-tui`) remains the direct path when you want the overlay
 as the foreground process rather than a child of the TUI.
 
+## Proximity menu and typing
+
+`vikram companion` is not only a display. Bring the pointer near the sphere and a small card
+appears above it with two rows:
+
+- **Type a message** — opens the composer as a speech bubble above the sphere. Type, `Enter` sends
+  the line to the presence session, `Esc` closes it and gives the keyboard back to your app.
+- **Stop turn** — cancels the turn currently running in that session.
+
+The menu hides again 1.5 s after the pointer leaves, and the sphere stays click-through everywhere
+except the sphere and the menu rows. On compositors without a global pointer query (anything other
+than Hyprland today), a single click on the sphere opens the same menu.
+
+This control path exists only where the runtime lives in the same process: `vikram companion` and
+`vikram companion --with-tui`. A `--connect` run and the standalone `vikram-companion-overlay`
+binary follow somebody else's feed, so they are read-only and show no menu.
+
+Approvals still cannot be answered from the sphere; they appear as a state and are answered in the
+TUI for now.
+
 ## What works end to end
 
 - **Two modes.** `cursor` follows the pointer through Hyprland IPC on a critically damped spring;

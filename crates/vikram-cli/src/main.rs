@@ -25,6 +25,7 @@ mod password;
 mod plugins;
 mod presence;
 mod presets;
+mod provider_registry;
 mod registry;
 mod settings;
 mod setup;
@@ -97,17 +98,22 @@ enum Command {
         #[arg(long, conflicts_with = "session")]
         fresh: bool,
     },
+    /// Show or choose who the browser is for: owner, team, or users.
+    Mode {
+        /// owner (only owners), team (owners and users), users (only users). Omit to show.
+        value: Option<String>,
+    },
     /// Serve the terminal interface to a browser (same TUI, streamed over WebSocket).
     Web {
-        /// Port to listen on. 0 asks the kernel for a free one.
-        #[arg(long, default_value_t = 7777)]
-        port: u16,
-        /// Address to bind. Loopback unless you also pass --public.
-        #[arg(long, default_value = "127.0.0.1")]
-        listen: String,
-        /// Starting posture for `user` accounts; owners keep the configured posture.
-        #[arg(long, default_value = "ask")]
-        user_permission: String,
+        /// Port to listen on. 0 asks the kernel for a free one. Default: config web.port.
+        #[arg(long)]
+        port: Option<u16>,
+        /// Address to bind. Default: config web.listen.
+        #[arg(long)]
+        listen: Option<String>,
+        /// Starting posture for `user` accounts. Default: config web.user_permission.
+        #[arg(long)]
+        user_permission: Option<String>,
         /// Do not open the page in this machine's browser.
         #[arg(long)]
         no_open: bool,
@@ -129,6 +135,15 @@ enum Command {
         /// Run this command in the PTY instead of the terminal interface.
         #[arg(long, value_name = "CMD")]
         command: Option<String>,
+    },
+    /// Open the native desktop window (same TUI, no browser).
+    Desktop {
+        /// Start a fresh session on launch instead of continuing one.
+        #[arg(long, conflicts_with = "session")]
+        fresh: bool,
+        /// Open this session on start instead of the usual pick.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
     },
     /// Send one message and print the streamed response.
     Chat {
@@ -215,8 +230,16 @@ enum Command {
         #[command(subcommand)]
         action: presets::PresetsAction,
     },
-    /// Check the runtime's local prerequisites.
-    Doctor,
+    /// Check the runtime's local prerequisites, and optionally repair what is safely repairable.
+    Doctor {
+        /// Apply safe, reversible repairs (private permissions, missing dirs, stale lock, broken
+        /// config/store), then re-check.
+        #[arg(long)]
+        fix: bool,
+        /// With --fix: print what would change without writing anything.
+        #[arg(long, requires = "fix")]
+        dry_run: bool,
+    },
     /// First-run provider setup: endpoint, model and the environment variable that holds the key.
     Setup {
         /// OpenAI-compatible base URL (implies saving without prompting).
@@ -1326,7 +1349,7 @@ fn main() -> std::process::ExitCode {
     // worker all get it from here.
     vikram_daemon::tools::install();
     let cli = Cli::parse();
-    let is_doctor = matches!(cli.command, Some(Command::Doctor));
+    let is_doctor = matches!(cli.command, Some(Command::Doctor { .. }));
     // `--mode` on the companion is the sphere's placement, not the approval posture: the
     // subcommand declares the flag itself and checks it in `companion::placement`.
     let is_companion = matches!(cli.command, Some(Command::Companion(_)));
@@ -1392,6 +1415,7 @@ fn main() -> std::process::ExitCode {
     });
     match command {
         Command::Tui { session, fresh } => run_tui(config, session, fresh),
+        Command::Mode { value } => exit(mode_cmd(value)),
         Command::Web {
             port,
             listen,
@@ -1403,18 +1427,31 @@ fn main() -> std::process::ExitCode {
             tls_key,
             allow_host,
             command,
-        } => run_async(web::run(web::Options {
-            listen,
-            port,
-            public,
-            trust_proxy,
-            tls_cert,
-            tls_key,
-            allow_host,
-            command,
-            user_permission,
-            open_browser: !no_open,
-        })),
+        } => {
+            let usage_mode = config.usage_mode;
+            let web = config.web;
+            let tls_cert = tls_cert.or(web.tls_cert);
+            let tls_key = tls_key.or(web.tls_key);
+            let mut hosts = web.allow_host;
+            hosts.extend(allow_host);
+            run_async(web::run(web::Options {
+                listen: listen.unwrap_or(web.listen),
+                port: port.unwrap_or(web.port),
+                public: public || web.public,
+                trust_proxy: trust_proxy || web.trust_proxy,
+                tls_cert,
+                tls_key,
+                allow_host: hosts,
+                command,
+                user_permission: user_permission.unwrap_or(web.user_permission),
+                open_browser: !no_open && web.open_browser,
+                usage_mode,
+                settings_path: None,
+                password_iterations: password::ITERATIONS,
+                accounts_root: None,
+            }))
+        }
+        Command::Desktop { fresh, session } => run_desktop(session, fresh),
         Command::Chat {
             message,
             fresh,
@@ -1512,7 +1549,7 @@ fn main() -> std::process::ExitCode {
         Command::Bots { action } => bots(action.unwrap_or(BotsAction::List)),
         Command::Config { action } => config_command(action, config),
         Command::Presets { action } => exit(presets::run(action)),
-        Command::Doctor => run_async(doctor::run(config)),
+        Command::Doctor { fix, dry_run } => run_async(doctor::run(config, fix, dry_run)),
         Command::Setup {
             base_url,
             model,
@@ -1526,15 +1563,7 @@ fn main() -> std::process::ExitCode {
             ssh_identity,
         } => {
             if let Some(name) = provider_preset {
-                match setup::ProviderPreset::parse(&name) {
-                    Some(preset) => {
-                        exit(setup::configure_provider(preset, url, model, api_key_env))
-                    }
-                    None => exit(Err(format!(
-                        "unknown provider `{name}`; use {}",
-                        setup::ProviderPreset::NAMES.join(", ")
-                    ))),
-                }
+                exit(setup::configure_provider(&name, url, model, api_key_env))
             } else if let Some(mode) = connect_mode {
                 exit(connection::configure(
                     &mode,
@@ -1727,6 +1756,46 @@ where
         Err(err) => {
             eprintln!("vikram: {err}");
             std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_desktop(session: Option<String>, fresh: bool) -> std::process::ExitCode {
+    #[cfg(not(feature = "desktop"))]
+    {
+        let _ = (session, fresh);
+        eprintln!("vikram desktop: this build was compiled without the `desktop` feature");
+        std::process::ExitCode::FAILURE
+    }
+    #[cfg(feature = "desktop")]
+    {
+        let mut command = match std::env::current_exe() {
+            Ok(path) => portable_pty::CommandBuilder::new(path),
+            Err(error) => {
+                eprintln!("vikram desktop: cannot find this binary: {error}");
+                return std::process::ExitCode::FAILURE;
+            }
+        };
+        command.arg("tui");
+        if fresh {
+            command.arg("--fresh");
+        }
+        if let Some(session) = session.as_deref() {
+            command.arg("--session");
+            command.arg(session);
+        }
+        command.env("TERM", "xterm-256color");
+        command.env("COLORTERM", "truecolor");
+        command.env("VIKRAM_DESKTOP", "1");
+        if let Ok(cwd) = std::env::current_dir() {
+            command.cwd(cwd);
+        }
+        match vikram_desktop::run(command, 110, 32, 10_000) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("vikram desktop: {error}");
+                std::process::ExitCode::FAILURE
+            }
         }
     }
 }
@@ -2473,6 +2542,58 @@ fn bots(action: BotsAction) -> std::process::ExitCode {
         Ok(())
     })();
     exit(result)
+}
+
+/// `vikram mode` — one switch for who the browser is for. It is stored in config.json, so the
+/// next `vikram web` (or a running one, for sign-in policy) obeys it.
+fn mode_cmd(requested: Option<String>) -> Result<(), String> {
+    let mut config = Config::load().map_err(|error| error.to_string())?;
+    match requested {
+        None => {
+            println!(
+                "usage mode: {} — {}",
+                config.usage_mode.as_str(),
+                config.usage_mode.description()
+            );
+            println!();
+            for mode in vikram_runtime::config::UsageMode::ALL {
+                println!("  {:<6} {}", mode.as_str(), mode.description());
+            }
+            println!();
+            println!(
+                "web: {}:{} public={} trust_proxy={} user_permission={} open_browser={}",
+                config.web.listen,
+                config.web.port,
+                config.web.public,
+                config.web.trust_proxy,
+                config.web.user_permission,
+                config.web.open_browser
+            );
+            println!("change it with `vikram mode owner|team|users`");
+            Ok(())
+        }
+        Some(value) => {
+            let mode = vikram_runtime::config::UsageMode::parse(&value)
+                .ok_or_else(|| format!("unknown mode `{value}`; use owner, team or users"))?;
+            config.usage_mode = mode;
+            config.save().map_err(|error| error.to_string())?;
+            println!("usage mode: {} — {}", mode.as_str(), mode.description());
+            match mode {
+                vikram_runtime::config::UsageMode::Owner => println!(
+                    "next: create or keep an owner account (`vikram users new <name> --role owner`)"
+                ),
+                vikram_runtime::config::UsageMode::Team => println!(
+                    "next: owners and users can sign in; users start at `{}`",
+                    config.web.user_permission
+                ),
+                vikram_runtime::config::UsageMode::Users => {
+                    println!("next: only `user` accounts can sign in; owners administer locally")
+                }
+            }
+            println!("run `vikram web` to apply it");
+            Ok(())
+        }
+    }
 }
 
 /// The same account and password the browser uses, applied to the local CLI: the active identity

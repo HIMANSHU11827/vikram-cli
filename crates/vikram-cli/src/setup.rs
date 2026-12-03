@@ -94,23 +94,54 @@ pub fn run(
     println!("Press Enter to keep the value in brackets. Ctrl+C leaves everything unchanged.");
     println!();
 
-    let preset_name = ask(
-        "Provider (openai, anthropic, openrouter, ollama, lmstudio, custom)",
-        "openai",
-    )?;
-    let preset = ProviderPreset::parse(&preset_name)
-        .ok_or_else(|| format!("unknown provider `{preset_name}`"))?;
-    let (kind, default_url, default_model, default_key, _key_required) = preset.defaults();
-    let default_url = if default_url.is_empty() {
-        defaults.base_url.as_str()
+    let entries = crate::provider_registry::effective()?;
+    println!("Providers:");
+    for entry in &entries {
+        println!(
+            "  {:<12} {:<9} {}{}",
+            entry.id,
+            entry.access,
+            entry.name,
+            if entry.custom { " (custom)" } else { "" }
+        );
+    }
+    println!("  custom       —         type your own base URL");
+    println!();
+    let current_id = entries
+        .iter()
+        .find(|entry| {
+            entry.base_url.trim_end_matches('/') == defaults.base_url.trim_end_matches('/')
+        })
+        .map(|entry| entry.id.as_str())
+        .unwrap_or("openai");
+    let preset_name = ask("Provider id (or custom)", current_id)?;
+    let entry = if preset_name.eq_ignore_ascii_case("custom") {
+        None
     } else {
-        default_url
+        Some(
+            crate::provider_registry::find(&preset_name)?.ok_or_else(|| {
+                format!("unknown provider `{preset_name}`; `vikram presets providers` lists them")
+            })?,
+        )
     };
-    let default_model = if defaults.model.is_empty() {
-        default_model
-    } else {
-        defaults.model.as_str()
-    };
+    let kind = entry
+        .as_ref()
+        .map(|entry| entry.kind.as_str())
+        .unwrap_or("openai");
+    let default_url = entry
+        .as_ref()
+        .map(|entry| entry.base_url.as_str())
+        .filter(|url| !url.is_empty())
+        .unwrap_or(defaults.base_url.as_str());
+    let default_model = entry
+        .as_ref()
+        .map(|entry| entry.model.as_str())
+        .filter(|model| !model.is_empty())
+        .unwrap_or(defaults.model.as_str());
+    let default_key = entry
+        .as_ref()
+        .map(|entry| entry.api_key_env.as_str())
+        .unwrap_or(defaults.api_key_env.as_str());
     let base_url = ask("Provider base URL", default_url)?;
     let model = ask("Model", default_model)?;
     let api_key_env = ask("API key environment variable", default_key)?;
@@ -235,121 +266,62 @@ mod tests {
     }
 }
 
-/// Known provider presets. Custom means "I will give the base URL myself".
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProviderPreset {
-    OpenAi,
-    Anthropic,
-    OpenRouter,
-    Ollama,
-    LmStudio,
-    Custom,
-}
-
-impl ProviderPreset {
-    pub const NAMES: &'static [&'static str] = &[
-        "openai",
-        "anthropic",
-        "openrouter",
-        "ollama",
-        "lmstudio",
-        "custom",
-    ];
-
-    pub fn parse(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "openai" | "open-ai" => Some(Self::OpenAi),
-            "anthropic" | "claude" => Some(Self::Anthropic),
-            "openrouter" | "open-router" => Some(Self::OpenRouter),
-            "ollama" | "local" => Some(Self::Ollama),
-            "lmstudio" | "lm-studio" => Some(Self::LmStudio),
-            "custom" => Some(Self::Custom),
-            _ => None,
-        }
-    }
-
-    /// (kind, base_url, default model, key variable, key required).
-    pub fn defaults(self) -> (&'static str, &'static str, &'static str, &'static str, bool) {
-        match self {
-            Self::OpenAi => (
-                "openai",
-                "https://api.openai.com/v1",
-                "gpt-4o-mini",
-                "OPENAI_API_KEY",
-                true,
-            ),
-            Self::Anthropic => (
-                "anthropic",
-                "https://api.anthropic.com",
-                "claude-sonnet-4-5",
-                "ANTHROPIC_API_KEY",
-                true,
-            ),
-            Self::OpenRouter => (
-                "openai",
-                "https://openrouter.ai/api/v1",
-                "openai/gpt-4o-mini",
-                "OPENROUTER_API_KEY",
-                true,
-            ),
-            Self::Ollama => (
-                "openai",
-                "http://127.0.0.1:11434/v1",
-                "llama3.2",
-                "OLLAMA_API_KEY",
-                false,
-            ),
-            Self::LmStudio => (
-                "openai",
-                "http://127.0.0.1:1234/v1",
-                "local-model",
-                "LMSTUDIO_API_KEY",
-                false,
-            ),
-            Self::Custom => ("openai", "", "", "OPENAI_API_KEY", true),
-        }
-    }
-}
-
-/// Apply a provider preset. Empty overrides keep the preset's value.
+/// Apply a provider by id (a built-in or one from `$VIKRAM_HOME/providers.json`).
+/// Empty overrides keep the provider's value; `custom` needs a base URL.
 pub fn configure_provider(
-    preset: ProviderPreset,
+    id: &str,
     base_url: Option<String>,
     model: Option<String>,
     api_key_env: Option<String>,
 ) -> Result<(), String> {
-    let (kind, default_url, default_model, default_key, key_required) = preset.defaults();
-    let mut config = Config::load().map_err(|error| error.to_string())?;
+    let entry = if id.eq_ignore_ascii_case("custom") {
+        None
+    } else {
+        Some(crate::provider_registry::find(id)?.ok_or_else(|| {
+            format!("unknown provider `{id}`; `vikram presets providers` lists them")
+        })?)
+    };
     let base_url = base_url
         .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| default_url.to_string());
+        .or_else(|| entry.as_ref().map(|entry| entry.base_url.clone()))
+        .unwrap_or_default();
     if base_url.trim().is_empty() {
-        return Err("custom provider needs --base-url http(s)://host/v1".to_string());
+        return Err("custom provider needs --url http(s)://host/v1".to_owned());
     }
     if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
         return Err(format!("base URL must be http(s)://… (got `{base_url}`)"));
     }
-    config.provider = kind.to_string();
+    let kind = entry
+        .as_ref()
+        .map(|entry| entry.kind.clone())
+        .unwrap_or_else(|| "openai".to_owned());
+    let model = model
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| entry.as_ref().map(|entry| entry.model.clone()))
+        .unwrap_or_default();
+    let api_key_env = api_key_env
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| entry.as_ref().map(|entry| entry.api_key_env.clone()))
+        .unwrap_or_default();
+
+    let mut config = Config::load().map_err(|error| error.to_string())?;
+    config.provider = kind.clone();
     config.base_url = base_url.clone();
-    config.model = model
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| default_model.to_string());
-    config.api_key_env = api_key_env
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| default_key.to_string());
+    config.model = model;
+    config.api_key_env = api_key_env.clone();
     config.save().map_err(|error| error.to_string())?;
     println!(
         "saved: provider={kind} base_url={base_url} model={} key_env={}",
         config.model, config.api_key_env
     );
-    if key_required {
+    if config.api_key_env.trim().is_empty() {
+        println!("local endpoint: no API key required; start the server before chatting");
+    } else {
         println!(
             "next: export {}=<key>  (or add it to {})",
             config.api_key_env,
             vikram_home().join(".env").display()
         );
-    } else {
-        println!("local endpoint: no API key required; start the server before chatting");
     }
     Ok(())
 }
@@ -357,23 +329,17 @@ pub fn configure_provider(
 #[allow(clippy::items_after_test_module)]
 #[cfg(test)]
 mod provider_tests {
-    use super::*;
-
     #[test]
-    fn every_advertised_preset_parses_and_has_defaults() {
-        for name in ProviderPreset::NAMES {
-            let preset = ProviderPreset::parse(name).expect(name);
-            let (kind, url, model, key, required) = preset.defaults();
-            assert!(kind == "openai" || kind == "anthropic");
-            assert!(!key.is_empty());
-            if preset != ProviderPreset::Custom {
-                assert!(!model.is_empty(), "{name} needs a default model");
-                assert!(url.starts_with("http"), "{name} needs a default URL");
-            }
-            if preset == ProviderPreset::Ollama || preset == ProviderPreset::LmStudio {
-                assert!(!required, "{name} is a local endpoint");
-            }
+    fn every_builtin_id_resolves_and_answers() {
+        for preset in vikram_runtime::providers::PROVIDER_PRESETS {
+            assert!(
+                crate::provider_registry::builtins()
+                    .iter()
+                    .any(|entry| entry.id == preset.id),
+                "{} is missing from the registry",
+                preset.id
+            );
+            assert!(preset.kind == "openai" || preset.kind == "anthropic");
         }
-        assert!(ProviderPreset::parse("no-such").is_none());
     }
 }

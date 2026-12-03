@@ -2329,31 +2329,39 @@ fn open_panel(handle: &RuntimeHandle, app: &mut App, kind: PickerKind) {
             // One row per endpoint this build knows by name, then the escape hatch. A preset is a
             // shortcut for three config values, not a second registry: what is written is the same
             // `base_url`/`api_key_env`/`provider` triple a manual edit would set.
-            let mut items: Vec<PickerItem> = PROVIDERS
+            let entries = crate::provider_registry::effective()
+                .unwrap_or_else(|_| crate::provider_registry::builtins());
+            let config_kind = if config.provider.trim().is_empty() {
+                "openai"
+            } else {
+                config.provider.trim()
+            };
+            let mut items: Vec<PickerItem> = entries
                 .iter()
-                .map(|preset| {
-                    // Each row reports its own variable, so "set" beside a row means that endpoint
-                    // is usable — not that the endpoint currently in force happens to have a key.
-                    let key = if vikram_runtime::config::Config::key_present(preset.api_key_env) {
-                        "key set"
+                .map(|entry| {
+                    let host = entry
+                        .base_url
+                        .trim_start_matches("https://")
+                        .trim_start_matches("http://");
+                    let detail = if entry.requires_key() {
+                        let key = if vikram_runtime::config::Config::key_present(&entry.api_key_env)
+                        {
+                            "key set"
+                        } else {
+                            "no key"
+                        };
+                        format!("${} · {key} · {host}", entry.api_key_env)
                     } else {
-                        "no key"
+                        format!("no key · {host}")
                     };
                     let item = PickerItem::new(
-                        preset.name,
-                        // The scheme is dropped from the detail: it is the same for every row and
-                        // costs the columns that the key state needs to stay readable.
-                        format!(
-                            "${env} · {key} · {host}",
-                            env = preset.api_key_env,
-                            host = preset
-                                .base_url
-                                .trim_start_matches("https://")
-                                .trim_start_matches("http://"),
-                        ),
-                        preset.encode(),
+                        entry.name.clone(),
+                        detail,
+                        encode_provider(&entry.kind, &entry.base_url, &entry.api_key_env),
                     );
-                    if config.base_url.trim_end_matches('/') == preset.base_url {
+                    if config.base_url.trim_end_matches('/') == entry.base_url.trim_end_matches('/')
+                        && config_kind == entry.kind
+                    {
                         item.as_current()
                     } else {
                         item
@@ -2370,11 +2378,15 @@ fn open_panel(handle: &RuntimeHandle, app: &mut App, kind: PickerKind) {
                 .with_note("the key itself is never stored here: it lives in $VIKRAM_HOME/.env");
             // Open on the endpoint in force, which is the answer to "where am I pointed?" without
             // reading every row.
-            if let Some(current) = PROVIDERS
-                .iter()
-                .find(|preset| preset.base_url == config.base_url.trim_end_matches('/'))
-            {
-                picker.select_value(&current.encode());
+            if let Some(current) = entries.iter().find(|entry| {
+                entry.base_url.trim_end_matches('/') == config.base_url.trim_end_matches('/')
+                    && entry.kind == config_kind
+            }) {
+                picker.select_value(&encode_provider(
+                    &current.kind,
+                    &current.base_url,
+                    &current.api_key_env,
+                ));
             }
             app.open_picker(picker);
         }
@@ -2863,82 +2875,13 @@ const PROVIDER_SEPARATOR: char = '\u{1e}';
 /// The row that opens a prompt instead of naming a preset.
 const CUSTOM_PROVIDER: &str = "custom";
 
-/// An endpoint this build knows by name.
-///
-/// A preset carries exactly the three things that make an endpoint usable and nothing else. The
-/// config file stays the single source of truth: choosing a row writes those three values, which is
-/// the same edit `vikram config set base_url … && vikram config set api_key_env …` makes.
-struct ProviderPreset {
-    name: &'static str,
-    base_url: &'static str,
-    api_key_env: &'static str,
-    kind: &'static str,
+/// The row value: `kind`, `base_url`, `api_key_env`, in that order, separated by
+/// [`PROVIDER_SEPARATOR`]. No URL or variable name contains that character, so splitting is
+/// exact rather than hopeful. The table itself is the runtime catalogue plus the operator's own
+/// entries, so this picker cannot drift from `vikram presets providers`.
+fn encode_provider(kind: &str, base_url: &str, api_key_env: &str) -> String {
+    format!("{kind}{PROVIDER_SEPARATOR}{base_url}{PROVIDER_SEPARATOR}{api_key_env}")
 }
-
-impl ProviderPreset {
-    /// The row value: `kind`, `base_url`, `api_key_env`, in that order, separated by
-    /// [`PROVIDER_SEPARATOR`]. No URL or variable name contains that character, so splitting is
-    /// exact rather than hopeful.
-    fn encode(&self) -> String {
-        format!(
-            "{kind}{PROVIDER_SEPARATOR}{url}{PROVIDER_SEPARATOR}{env}",
-            kind = self.kind,
-            url = self.base_url,
-            env = self.api_key_env
-        )
-    }
-}
-
-const PROVIDERS: &[ProviderPreset] = &[
-    ProviderPreset {
-        name: "OpenRouter",
-        base_url: "https://openrouter.ai/api/v1",
-        api_key_env: "OPENROUTER_API_KEY",
-        kind: "openai",
-    },
-    ProviderPreset {
-        name: "NVIDIA NIM",
-        base_url: "https://integrate.api.nvidia.com/v1",
-        api_key_env: "NVIDIA_API_KEY",
-        kind: "openai",
-    },
-    ProviderPreset {
-        name: "OpenAI",
-        base_url: "https://api.openai.com/v1",
-        api_key_env: "OPENAI_API_KEY",
-        kind: "openai",
-    },
-    ProviderPreset {
-        name: "Anthropic",
-        base_url: "https://api.anthropic.com",
-        api_key_env: "ANTHROPIC_API_KEY",
-        kind: "anthropic",
-    },
-    ProviderPreset {
-        name: "Groq",
-        base_url: "https://api.groq.com/openai/v1",
-        api_key_env: "GROQ_API_KEY",
-        kind: "openai",
-    },
-    ProviderPreset {
-        name: "Together",
-        base_url: "https://api.together.xyz/v1",
-        api_key_env: "TOGETHER_API_KEY",
-        kind: "openai",
-    },
-    ProviderPreset {
-        name: "Ollama (local)",
-        base_url: "http://127.0.0.1:11434/v1",
-        api_key_env: "OLLAMA_API_KEY",
-        kind: "openai",
-    },
-    ProviderPreset {
-        name: "LM Studio (local)",
-        base_url: "http://127.0.0.1:1234/v1",
-        api_key_env: "LMSTUDIO_API_KEY",
-        kind: "openai",
-    },
-];
 
 fn has_no_rows(picker: &Picker) -> bool {
     picker.items.is_empty()

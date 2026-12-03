@@ -99,6 +99,43 @@ pub fn checks(config: &Config) -> Vec<Check> {
         out.push(Check::new(Level::Ok, format!("model: {}", config.model)));
     }
 
+    if matches!(config.provider.trim(), "openai" | "anthropic") {
+        out.push(Check::new(
+            Level::Ok,
+            format!("provider kind: {}", config.provider.trim()),
+        ));
+    } else {
+        out.push(Check::new(
+            Level::Fail,
+            format!(
+                "provider kind `{}` is not one this build speaks (openai or anthropic); \
+                 `vikram doctor --fix` resets it",
+                config.provider.trim()
+            ),
+        ));
+    }
+    if config.base_url.starts_with("http://") || config.base_url.starts_with("https://") {
+        out.push(Check::new(
+            Level::Ok,
+            format!("endpoint: {}", config.base_url),
+        ));
+    } else {
+        out.push(Check::new(
+            Level::Fail,
+            format!(
+                "endpoint `{}` is not an http(s) URL; `vikram presets use <id>` writes a valid one",
+                config.base_url
+            ),
+        ));
+    }
+    if config.api_key_env.trim().is_empty() && config.base_url.starts_with("https://") {
+        out.push(Check::new(
+            Level::Warn,
+            "remote endpoint has no key variable; a local server can be keyless, a remote one \
+             cannot",
+        ));
+    }
+
     // The permission method a run would actually start in, and the layer that decided it.
     let availability = vikram_runtime::config::ModeAvailability::resolve(&config.security);
     let start = if availability.permits(config.mode) {
@@ -250,9 +287,229 @@ pub fn checks(config: &Config) -> Vec<Check> {
     out
 }
 
-pub async fn run(config: Config) -> Result<(), String> {
+/// One repair that was (or would be) applied. `text` is written for a human; nothing secret is
+/// ever included.
+pub struct Repair {
+    pub text: String,
+}
+
+struct Paths {
+    home: PathBuf,
+    config: PathBuf,
+    database: PathBuf,
+    env: PathBuf,
+    providers: PathBuf,
+    allow_list: PathBuf,
+    web_token: PathBuf,
+    daemon_lock: PathBuf,
+}
+
+impl Paths {
+    fn current() -> Self {
+        let home = vikram_runtime::config::vikram_home();
+        Self {
+            config: vikram_runtime::config::config_path(),
+            database: database_path(),
+            env: home.join(".env"),
+            providers: crate::provider_registry::store_path(),
+            allow_list: vikram_runtime::RuleBook::open().path().to_path_buf(),
+            web_token: home.join("web.token"),
+            daemon_lock: home.join("daemon").join("daemon.lock"),
+            home,
+        }
+    }
+}
+
+pub fn repair(config: &Config, dry_run: bool) -> Vec<Repair> {
+    repair_at(&Paths::current(), config, dry_run)
+}
+
+fn repair_at(paths: &Paths, config: &Config, dry_run: bool) -> Vec<Repair> {
+    let mut repairs = Vec::new();
+    let mut fix = |text: String| repairs.push(Repair { text });
+
+    // 1. The home and its private permissions.
+    if !paths.home.exists() {
+        if !dry_run {
+            let _ = std::fs::create_dir_all(&paths.home);
+        }
+        fix(format!("created runtime home {}", paths.home.display()));
+    }
+
+    // 2. A config that does not parse is moved aside, not overwritten in place.
+    if let Ok(raw) = std::fs::read_to_string(&paths.config)
+        && serde_json::from_str::<Config>(&raw).is_err()
+    {
+        let backup = paths
+            .config
+            .with_extension(format!("broken-{}", now_stamp()));
+        if !dry_run {
+            let _ = std::fs::rename(&paths.config, &backup);
+            if let Ok(text) = serde_json::to_string_pretty(&Config::default()) {
+                let _ = std::fs::write(&paths.config, text);
+            }
+        }
+        fix(format!(
+            "config did not parse; moved it to {} and wrote defaults (run `vikram setup`)",
+            backup.display()
+        ));
+    }
+
+    // 3. A provider kind this build cannot speak is reset to the default dialect.
+    if let Ok(raw) = std::fs::read_to_string(&paths.config)
+        && let Ok(mut parsed) = serde_json::from_str::<Config>(&raw)
+        && !matches!(parsed.provider.trim(), "openai" | "anthropic")
+    {
+        let bad = parsed.provider.clone();
+        parsed.provider = "openai".to_owned();
+        if !dry_run && let Ok(text) = serde_json::to_string_pretty(&parsed) {
+            let _ = std::fs::write(&paths.config, text);
+        }
+        fix(format!(
+            "provider kind `{bad}` is not supported; reset to `openai` (endpoint and key kept)"
+        ));
+    }
+
+    // 4. The secrets file must exist and stay private even when empty.
+    if !paths.env.exists() {
+        if !dry_run {
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&paths.env);
+        }
+        fix(format!("created {}", paths.env.display()));
+    }
+
+    // 5. Tighten anything that leaked group/other access.
+    for path in [
+        &paths.config,
+        &paths.env,
+        &paths.providers,
+        &paths.allow_list,
+    ] {
+        if let Some(mode) = loose_mode(path)
+            && mode & 0o077 != 0
+        {
+            if !dry_run {
+                tighten(path);
+            }
+            fix(format!(
+                "tightened permissions on {} (was {:o})",
+                path.display(),
+                mode
+            ));
+        }
+    }
+
+    // 6. The pre-account web secret is dead; remove it rather than leave a stale way in.
+    if paths.web_token.exists() {
+        if !dry_run {
+            let _ = std::fs::remove_file(&paths.web_token);
+        }
+        fix(format!(
+            "removed the obsolete web token {}",
+            paths.web_token.display()
+        ));
+    }
+
+    // 7. A workspace root that does not exist is created, never silently replaced.
+    if let Some(root) = config.workspace_root.as_ref()
+        && !root.exists()
+    {
+        if !dry_run {
+            let _ = std::fs::create_dir_all(root);
+        }
+        fix(format!("created workspace root {}", root.display()));
+    }
+
+    // 8. A store that cannot open is renamed aside and rebuilt. The old file stays for forensics.
+    if vikram_store::Store::open(&paths.database).is_err() && paths.database.exists() {
+        let backup = paths
+            .database
+            .with_extension(format!("corrupt-{}", now_stamp()));
+        if !dry_run {
+            let _ = std::fs::rename(&paths.database, &backup);
+            let _ = std::fs::remove_file(paths.database.with_extension("db-wal"));
+            let _ = std::fs::remove_file(paths.database.with_extension("db-shm"));
+            let _ = vikram_store::Store::open(&paths.database);
+        }
+        fix(format!(
+            "store did not open; moved it to {} and rebuilt (sessions are in the old file)",
+            backup.display()
+        ));
+    }
+
+    // 9. A daemon lock whose process is gone is the classic "starts twice" residue.
+    if let Ok(Some(owner)) = vikram_daemon::daemon::owner(&paths.home)
+        && !owner.alive
+    {
+        if !dry_run {
+            let _ = std::fs::remove_file(&paths.daemon_lock);
+        }
+        fix(format!(
+            "removed a stale daemon lock from pid {}",
+            owner.pid
+        ));
+    }
+
+    repairs
+}
+
+fn now_stamp() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+#[cfg(unix)]
+fn loose_mode(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .ok()
+        .map(|m| m.permissions().mode() & 0o777)
+}
+
+#[cfg(not(unix))]
+fn loose_mode(_path: &Path) -> Option<u32> {
+    None
+}
+
+#[cfg(unix)]
+fn tighten(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn tighten(_path: &Path) {}
+
+pub async fn run(config: Config, fix: bool, dry_run: bool) -> Result<(), String> {
     println!("VIKRAM doctor");
     println!("home: {}", vikram_runtime::config::vikram_home().display());
+    if fix {
+        let repairs = repair(&config, dry_run);
+        if repairs.is_empty() {
+            println!("doctor: nothing to repair");
+        } else {
+            for repair in &repairs {
+                println!(
+                    "  {} {}",
+                    if dry_run { "would fix" } else { "fixed" },
+                    repair.text
+                );
+            }
+        }
+        if dry_run {
+            println!("doctor: dry run; no file was changed");
+        }
+    }
+    let config = if fix {
+        Config::load().unwrap_or(config)
+    } else {
+        config
+    };
     let mut checks = checks(&config);
     checks.extend(probe_checks(&config).await);
     for check in &checks {
@@ -741,6 +998,123 @@ fn terminal_size() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn paths_at(root: &Path) -> Paths {
+        Paths {
+            home: root.to_path_buf(),
+            config: root.join("config.json"),
+            database: root.join("vikram.db"),
+            env: root.join(".env"),
+            providers: root.join("providers.json"),
+            allow_list: root.join("allow-list.json"),
+            web_token: root.join("web.token"),
+            daemon_lock: root.join("daemon").join("daemon.lock"),
+        }
+    }
+
+    #[test]
+    fn repair_creates_the_missing_private_bits() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let paths = paths_at(directory.path());
+        std::fs::write(&paths.web_token, "old-secret").expect("token");
+        let config = Config {
+            provider: "not-a-kind".to_owned(),
+            workspace_root: Some(directory.path().join("missing-workspace")),
+            ..Config::default()
+        };
+        let raw = serde_json::to_string_pretty(&config).expect("encode");
+        std::fs::write(&paths.config, raw).expect("config");
+
+        let repairs = repair_at(&paths, &config, false);
+        assert!(
+            repairs.len() >= 4,
+            "{:?}",
+            repairs.iter().map(|r| &r.text).collect::<Vec<_>>()
+        );
+        assert!(paths.env.exists(), "the secrets file is created");
+        assert!(!paths.web_token.exists(), "the obsolete token is gone");
+        assert!(directory.path().join("missing-workspace").is_dir());
+        let saved: Config =
+            serde_json::from_str(&std::fs::read_to_string(&paths.config).expect("config"))
+                .expect("parse");
+        assert_eq!(saved.provider, "openai");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&paths.env)
+                .expect("env")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn a_dry_run_changes_nothing() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let paths = paths_at(directory.path());
+        std::fs::write(&paths.web_token, "old-secret").expect("token");
+        let repairs = repair_at(&paths, &Config::default(), true);
+        assert!(!repairs.is_empty());
+        assert!(paths.web_token.exists(), "the dry run left the file alone");
+        assert!(!paths.env.exists(), "the dry run did not create .env");
+    }
+
+    #[test]
+    fn an_unparseable_config_is_moved_aside_not_overwritten() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let paths = paths_at(directory.path());
+        std::fs::write(&paths.config, "{ this is not json").expect("config");
+
+        let repairs = repair_at(&paths, &Config::default(), false);
+        assert!(
+            repairs
+                .iter()
+                .any(|repair| repair.text.contains("did not parse"))
+        );
+        let saved = std::fs::read_to_string(&paths.config).expect("new config");
+        assert!(serde_json::from_str::<Config>(&saved).is_ok());
+        let backups = std::fs::read_dir(directory.path())
+            .expect("dir")
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("config.broken-")
+            })
+            .count();
+        assert_eq!(backups, 1, "the old config is kept");
+    }
+
+    #[test]
+    fn a_corrupt_store_is_kept_and_rebuilt() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let paths = paths_at(directory.path());
+        std::fs::write(&paths.database, b"not a sqlite database").expect("db");
+
+        let repairs = repair_at(&paths, &Config::default(), false);
+        assert!(
+            repairs
+                .iter()
+                .any(|repair| repair.text.contains("store did not open"))
+        );
+        assert!(
+            vikram_store::Store::open(&paths.database).is_ok(),
+            "a fresh store opens"
+        );
+        let corrupt = std::fs::read_dir(directory.path())
+            .expect("dir")
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("vikram.corrupt-")
+            })
+            .count();
+        assert_eq!(corrupt, 1, "the unreadable file is kept for forensics");
+    }
 
     #[test]
     fn an_undecided_check_is_not_a_failure() {

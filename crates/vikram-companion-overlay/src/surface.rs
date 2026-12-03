@@ -5,7 +5,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use calloop::EventLoop;
@@ -16,10 +16,13 @@ use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
 use smithay_client_toolkit::reexports::client::protocol::{
-    wl_output, wl_pointer, wl_seat, wl_shm, wl_surface,
+    wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface,
 };
 use smithay_client_toolkit::reexports::client::{Connection, QueueHandle};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::seat::keyboard::{
+    KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers,
+};
 use smithay_client_toolkit::seat::pointer::{
     BTN_LEFT, PointerEvent, PointerEventKind, PointerHandler,
 };
@@ -32,8 +35,8 @@ use smithay_client_toolkit::shell::wlr_layer::{
 use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{
-    delegate_compositor, delegate_layer, delegate_output, delegate_pointer, delegate_registry,
-    delegate_seat, delegate_shm, registry_handlers,
+    delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
+    delegate_registry, delegate_seat, delegate_shm, registry_handlers,
 };
 use vikram_companion::{CompanionState, Frame, Mood};
 use vikram_link::wire::WireEvent;
@@ -67,6 +70,18 @@ const OUTPUT_GRACE: Duration = Duration::from_secs(2);
 
 /// How often the in-process forwarder looks up from its channel to check whether it should stop.
 const BUS_POLL: Duration = Duration::from_millis(100);
+
+/// The proximity menu: two honest actions. Approval rows join it when an approval is pending.
+const MENU_ROWS: [&str; 2] = ["Type a message", "Stop turn"];
+
+/// A command the sphere can send back to the runtime it is attached to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Control {
+    /// A typed line from the composer.
+    Submit(String),
+    /// Stop the current turn.
+    Stop,
+}
 
 /// Where the face's events come from.
 ///
@@ -103,6 +118,9 @@ pub struct Spec {
     /// `None` is silence: the standalone binary has no microphone and no speaker, so its levels
     /// stay at zero and the sphere draws exactly what it always did.
     pub voice: Option<Arc<VoiceLevels>>,
+    /// The way back to the runtime: typed text and Stop. `None` is a read-only face (the
+    /// standalone overlay and a `--connect` run have no runtime in this process).
+    pub control: Option<Sender<Control>>,
 }
 
 /// What actually happened, for the caller to report.
@@ -297,6 +315,14 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
             presence
         },
         voice: spec.voice,
+        control: spec.control,
+        menu_visible: false,
+        menu_left_at: None,
+        composer: None,
+        keyboard: None,
+        keyboard_focused: false,
+        keyboard_on: false,
+        input_key: None,
         cleared: false,
         last_mood: Mood::Neutral,
         tracker,
@@ -479,6 +505,20 @@ struct Overlay {
     input: Rect,
     /// The voice envelopes the host feeds, when it owns the audio in this process.
     voice: Option<Arc<VoiceLevels>>,
+    /// Where typed text and Stop go. `None` keeps the sphere read-only.
+    control: Option<Sender<Control>>,
+    /// The proximity menu, and the point the pointer last left it.
+    menu_visible: bool,
+    menu_left_at: Option<Instant>,
+    /// The one-line composer, when the operator is typing.
+    composer: Option<String>,
+    /// The seat's keyboard, once it offers one.
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    keyboard_focused: bool,
+    /// Whether this surface is currently asking for keyboard focus.
+    keyboard_on: bool,
+    /// The input-region signature last sent, so an unchanged frame does not recommit it.
+    input_key: Option<Vec<(i32, i32, i32, i32)>>,
     /// The drag in progress, when the left button is held on the sphere.
     drag: Option<Drag>,
     /// The last press of the sphere, for the double click that resets the pin.
@@ -535,22 +575,58 @@ impl Overlay {
     /// rect moves with it. It commits, so the region takes effect whether or not a frame is being
     /// drawn — a hidden presence draws nothing.
     fn apply_input_region(&mut self) -> Result<(), String> {
-        let input = drag::sphere_input(self.panel, self.sphere_side, self.radius);
+        let sphere = drag::sphere_input(self.panel, self.sphere_side, self.radius);
+        let mut rects = Vec::new();
+        let mut key = Vec::new();
+        // No pointer is no interaction: an empty region keeps the whole panel click-through.
+        if self.pointer.is_some() && sphere.w >= 1.0 && sphere.h >= 1.0 {
+            rects.push(sphere);
+            key.push((
+                sphere.x.round() as i32,
+                sphere.y.round() as i32,
+                sphere.w.round() as i32,
+                sphere.h.round() as i32,
+            ));
+        }
+        if self.menu_visible {
+            for row in self.hits.menu_rows.iter().flatten() {
+                rects.push(*row);
+                key.push((
+                    row.x.round() as i32,
+                    row.y.round() as i32,
+                    row.w.round() as i32,
+                    row.h.round() as i32,
+                ));
+            }
+        }
+        if self.composer.is_some()
+            && let Some(bubble) = self.hits.bubble
+        {
+            rects.push(bubble);
+            key.push((
+                bubble.x.round() as i32,
+                bubble.y.round() as i32,
+                bubble.w.round() as i32,
+                bubble.h.round() as i32,
+            ));
+        }
+        self.input = sphere;
+        if self.input_key.as_ref() == Some(&key) {
+            return Ok(());
+        }
         let region = Region::new(&self.compositor)
-            .map_err(|error| format!("cannot create the sphere's input region: {error}"))?;
-        // No pointer is no drag: an empty region keeps the whole panel click-through.
-        if self.pointer.is_some() && input.w >= 1.0 && input.h >= 1.0 {
+            .map_err(|error| format!("cannot create the companion's input region: {error}"))?;
+        for rect in rects {
             region.add(
-                input.x.round() as i32,
-                input.y.round() as i32,
-                input.w.round() as i32,
-                input.h.round() as i32,
+                rect.x.round() as i32,
+                rect.y.round() as i32,
+                rect.w.round() as i32,
+                rect.h.round() as i32,
             );
         }
-        // The region is copied into the surface's pending state; the commit below applies it.
         self.layer.set_input_region(Some(region.wl_region()));
         self.layer.commit();
-        self.input = input;
+        self.input_key = Some(key);
         Ok(())
     }
 
@@ -559,6 +635,29 @@ impl Overlay {
         // A press is the one input that can arrive while the sphere is faded out, so it is what
         // wakes the presence. Nothing else is needed for an entrance: `activity` starts one.
         self.presence.activity(Instant::now());
+        // The menu is hit-tested before the sphere: a row is a button, not a drag handle.
+        if self.menu_visible {
+            for (row, rect) in self.hits.menu_rows.iter().flatten().copied().enumerate() {
+                if local.x >= rect.x
+                    && local.x < rect.x + rect.w
+                    && local.y >= rect.y
+                    && local.y < rect.y + rect.h
+                {
+                    self.menu_action(row);
+                    return;
+                }
+            }
+        }
+        // A click inside the composer is for the text field, never a drag.
+        if self.composer.is_some()
+            && let Some(bubble) = self.hits.bubble
+            && local.x >= bubble.x
+            && local.x < bubble.x + bubble.w
+            && local.y >= bubble.y
+            && local.y < bubble.y + bubble.h
+        {
+            return;
+        }
         // Before the first frame the panel has no box to drag from, and a press cannot be on a
         // sphere that has not been placed yet.
         if !self.placed || !drag::hits_sphere(self.input, local) {
@@ -603,6 +702,16 @@ impl Overlay {
             return;
         };
         if !drag.moved() {
+            // A click without travel is the universal way in, for compositors where the global
+            // pointer is not readable (hover is the Hyprland path).
+            if self.control.is_some() && !self.menu_visible && self.composer.is_none() {
+                self.menu_visible = true;
+                self.menu_left_at = None;
+                self.wants_keyboard(true);
+                if let Err(error) = self.apply_input_region() {
+                    eprintln!("vikram-companion-overlay: {error}");
+                }
+            }
             return;
         }
         if let Some(centre) = self.pinned {
@@ -646,6 +755,139 @@ impl Overlay {
         self.started.elapsed().as_millis() as u64
     }
 
+    /// The sphere's centre in the same global coordinates the compositor reports the pointer in.
+    fn sphere_centre(&self) -> Point {
+        let side = f64::from(self.sphere_side);
+        Point {
+            x: self.window.x + f64::from(self.panel.0) - side / 2.0,
+            y: self.window.y + f64::from(self.panel.1) - side / 2.0,
+        }
+    }
+
+    /// Show the menu when the pointer is near, hide it after it has been away for a moment.
+    /// Hysteresis keeps a pointer resting at the edge from flickering it.
+    fn update_menu(&mut self, cursor: Option<Point>) {
+        if self.control.is_none() {
+            self.menu_visible = false;
+            return;
+        }
+        if self.composer.is_some() {
+            self.menu_visible = false;
+            return;
+        }
+        let Some(cursor) = cursor else {
+            return;
+        };
+        let centre = self.sphere_centre();
+        let distance = ((cursor.x - centre.x).powi(2) + (cursor.y - centre.y).powi(2)).sqrt();
+        if distance <= self.radius + 60.0 {
+            if !self.menu_visible {
+                self.menu_visible = true;
+                // On-demand lets the click that follows focus this surface without taking the
+                // keyboard from the window underneath until then.
+                self.wants_keyboard(true);
+                if let Err(error) = self.apply_input_region() {
+                    eprintln!("vikram-companion-overlay: {error}");
+                }
+            }
+            self.menu_left_at = None;
+        } else if self.menu_visible {
+            let left = *self.menu_left_at.get_or_insert_with(Instant::now);
+            if left.elapsed() >= Duration::from_millis(1_500) {
+                self.menu_visible = false;
+                self.wants_keyboard(false);
+                if let Err(error) = self.apply_input_region() {
+                    eprintln!("vikram-companion-overlay: {error}");
+                }
+            }
+        }
+    }
+
+    fn menu_action(&mut self, row: usize) {
+        match row {
+            0 => self.open_composer(),
+            1 => {
+                self.menu_visible = false;
+                self.send_control(Control::Stop);
+                self.wants_keyboard(false);
+                let _ = self.apply_input_region();
+            }
+            _ => {}
+        }
+    }
+
+    fn open_composer(&mut self) {
+        self.menu_visible = false;
+        self.menu_left_at = None;
+        self.composer = Some(String::new());
+        self.presence.activity(Instant::now());
+        self.wants_keyboard(true);
+        if let Err(error) = self.apply_input_region() {
+            eprintln!("vikram-companion-overlay: {error}");
+        }
+    }
+
+    fn close_composer(&mut self) {
+        self.composer = None;
+        self.wants_keyboard(false);
+        if let Err(error) = self.apply_input_region() {
+            eprintln!("vikram-companion-overlay: {error}");
+        }
+    }
+
+    fn wants_keyboard(&mut self, on: bool) {
+        if self.keyboard_on == on {
+            return;
+        }
+        self.keyboard_on = on;
+        self.layer.set_keyboard_interactivity(if on {
+            KeyboardInteractivity::OnDemand
+        } else {
+            KeyboardInteractivity::None
+        });
+        self.layer.commit();
+    }
+
+    fn send_control(&self, control: Control) {
+        if let Some(sender) = &self.control {
+            let _ = sender.send(control);
+        }
+    }
+
+    fn key_typed(&mut self, event: KeyEvent) {
+        if self.composer.is_none() {
+            return;
+        }
+        match event.keysym {
+            Keysym::Escape => self.close_composer(),
+            Keysym::Return => {
+                let text = self.composer.take().unwrap_or_default();
+                self.wants_keyboard(false);
+                if let Err(error) = self.apply_input_region() {
+                    eprintln!("vikram-companion-overlay: {error}");
+                }
+                let text = text.trim();
+                if !text.is_empty() {
+                    self.send_control(Control::Submit(text.to_owned()));
+                }
+            }
+            Keysym::BackSpace => {
+                if let Some(composer) = self.composer.as_mut() {
+                    composer.pop();
+                }
+            }
+            _ => {
+                if let (Some(text), Some(composer)) = (event.utf8, self.composer.as_mut()) {
+                    for character in text.chars() {
+                        if !character.is_control() && composer.chars().count() < 400 {
+                            composer.push(character);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn draw(&mut self) {
         let now = Instant::now();
         let delta = now.duration_since(self.last_frame).as_secs_f64();
@@ -659,6 +901,10 @@ impl Overlay {
         };
 
         let cursor = self.tracker.as_ref().and_then(CursorTracker::sample);
+        // Hover is read from the compositor's global pointer, so it works in both modes and does
+        // not need a permanent input region around the sphere. The window is last frame's: a
+        // frame of lag on a proximity menu is invisible.
+        self.update_menu(cursor);
         self.log_degrade_once();
 
         // The presence decides whether anything is drawn at all, and it is asked before the answer
@@ -670,6 +916,15 @@ impl Overlay {
         let presence = self.presence.observe(now, busy);
 
         if !presence.draw() {
+            // A hidden presence has no menu and no composer: release both before the blank frame.
+            if self.composer.is_some() || self.menu_visible {
+                self.composer = None;
+                self.menu_visible = false;
+                self.wants_keyboard(false);
+                if let Err(error) = self.apply_input_region() {
+                    eprintln!("vikram-companion-overlay: {error}");
+                }
+            }
             // Hidden is transparent, not unmapped: one blank frame, then no more drawing until
             // an event wakes the presence.
             if !self.cleared {
@@ -791,8 +1046,16 @@ impl Overlay {
                 steps: &plan.steps,
             }),
         };
-        let composed = panel::compose(self.panel, &content);
+        let composer_display = self.composer.as_ref().map(|text| format!("> {text}_"));
+        let extra = panel::Extra {
+            menu: self.menu_visible.then_some(&MENU_ROWS[..]),
+            composer: composer_display.as_deref(),
+        };
+        let composed = panel::compose_with(self.panel, &content, extra);
         self.hits = composed.hits;
+        if let Err(error) = self.apply_input_region() {
+            eprintln!("vikram-companion-overlay: {error}");
+        }
         let intensity = presence.intensity * presence.alpha;
         match self.upload(&composed.frame, intensity) {
             Ok(true) => self.frames += 1,
@@ -1260,11 +1523,28 @@ impl SeatHandler for Overlay {
         seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
+        if capability == Capability::Keyboard {
+            if self.keyboard.is_some() {
+                return;
+            }
+            match self.seat_state.get_keyboard(qh, &seat, None) {
+                Ok(keyboard) => {
+                    self.keyboard = Some(keyboard);
+                    eprintln!(
+                        "vikram-companion-overlay: keyboard bound; the menu can type into the \
+                         presence session"
+                    );
+                }
+                Err(error) => eprintln!(
+                    "vikram-companion-overlay: the seat offers no keyboard, so the composer \
+                     cannot type ({error})"
+                ),
+            }
+            return;
+        }
         if capability != Capability::Pointer || self.pointer.is_some() {
             return;
         }
-        // A pointer is all the overlay wants: no keyboard, so `KeyboardInteractivity::None` stays
-        // honest and the compositor never hands this surface a key.
         match self.seat_state.get_pointer(qh, &seat) {
             Ok(pointer) => {
                 self.pointer = Some(pointer);
@@ -1292,6 +1572,13 @@ impl SeatHandler for Overlay {
         _seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
+        if capability == Capability::Keyboard
+            && let Some(keyboard) = self.keyboard.take()
+        {
+            keyboard.release();
+            self.keyboard_focused = false;
+            return;
+        }
         if capability == Capability::Pointer
             && let Some(pointer) = self.pointer.take()
         {
@@ -1307,6 +1594,76 @@ impl SeatHandler for Overlay {
     }
 
     fn remove_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: wl_seat::WlSeat) {
+    }
+}
+
+impl KeyboardHandler for Overlay {
+    fn enter(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _surface: &wl_surface::WlSurface,
+        _serial: u32,
+        _raw: &[u32],
+        _keysyms: &[Keysym],
+    ) {
+        self.keyboard_focused = true;
+    }
+
+    fn leave(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _surface: &wl_surface::WlSurface,
+        _serial: u32,
+    ) {
+        self.keyboard_focused = false;
+    }
+
+    fn press_key(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _serial: u32,
+        event: KeyEvent,
+    ) {
+        self.key_typed(event);
+    }
+
+    fn repeat_key(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _serial: u32,
+        event: KeyEvent,
+    ) {
+        self.key_typed(event);
+    }
+
+    fn release_key(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _serial: u32,
+        _event: KeyEvent,
+    ) {
+    }
+
+    fn update_modifiers(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _serial: u32,
+        _modifiers: Modifiers,
+        _raw_modifiers: RawModifiers,
+        _layout: u32,
+    ) {
     }
 }
 
@@ -1360,6 +1717,7 @@ delegate_compositor!(Overlay);
 delegate_output!(Overlay);
 delegate_layer!(Overlay);
 delegate_seat!(Overlay);
+delegate_keyboard!(Overlay);
 delegate_pointer!(Overlay);
 delegate_shm!(Overlay);
 delegate_registry!(Overlay);

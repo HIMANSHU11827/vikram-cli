@@ -152,6 +152,123 @@ pub struct Config {
     /// CLI one-shots are unaffected either way.
     #[serde(default)]
     pub presence: PresenceConfig,
+    /// Who may sign in to the browser: only owners, owners and users, or only users.
+    #[serde(default)]
+    pub usage_mode: UsageMode,
+    /// Browser surface settings, editable locally or from the owner console.
+    #[serde(default)]
+    pub web: WebConfig,
+}
+
+/// Who the browser surface is for. The mode is the single switch: it decides which roles may
+/// sign in, and the owner console turns it into concrete policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UsageMode {
+    /// One trusted operator: only `owner` accounts may sign in.
+    #[default]
+    Owner,
+    /// A small team: owners and users may sign in; users start at `web.user_permission`.
+    Team,
+    /// Hand the box to users: only `user` accounts may sign in; administration stays local.
+    Users,
+}
+
+impl UsageMode {
+    pub const ALL: [UsageMode; 3] = [UsageMode::Owner, UsageMode::Team, UsageMode::Users];
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "owner" | "owner-only" | "solo" | "private" => Some(Self::Owner),
+            "team" | "owner+users" | "owner-and-users" | "mixed" => Some(Self::Team),
+            "users" | "users-only" | "shared" | "public" => Some(Self::Users),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Team => "team",
+            Self::Users => "users",
+        }
+    }
+
+    /// Whether an account with `role` may sign in through the browser in this mode.
+    pub fn allows(self, role: &str) -> bool {
+        match self {
+            Self::Owner => role == "owner",
+            Self::Team => role == "owner" || role == "user",
+            Self::Users => role == "user",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Owner => {
+                "owner accounts only; user accounts are refused, and administration is local"
+            }
+            Self::Team => {
+                "owners and users; users start at web.user_permission and get their own home"
+            }
+            Self::Users => {
+                "user accounts only; owners administer locally and cannot sign in through the browser"
+            }
+        }
+    }
+}
+
+/// The browser surface's defaults. `vikram web` flags override these for one run; the owner
+/// console edits them for every run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebConfig {
+    #[serde(default = "default_web_listen")]
+    pub listen: String,
+    #[serde(default = "default_web_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub public: bool,
+    #[serde(default)]
+    pub trust_proxy: bool,
+    #[serde(default)]
+    pub tls_cert: Option<PathBuf>,
+    #[serde(default)]
+    pub tls_key: Option<PathBuf>,
+    #[serde(default)]
+    pub allow_host: Vec<String>,
+    /// Starting posture for `user` accounts in team/users mode.
+    #[serde(default = "default_web_user_permission")]
+    pub user_permission: String,
+    #[serde(default = "default_true")]
+    pub open_browser: bool,
+}
+
+fn default_web_listen() -> String {
+    "127.0.0.1".to_owned()
+}
+
+fn default_web_port() -> u16 {
+    7777
+}
+
+fn default_web_user_permission() -> String {
+    "ask".to_owned()
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            listen: default_web_listen(),
+            port: default_web_port(),
+            public: false,
+            trust_proxy: false,
+            tls_cert: None,
+            tls_key: None,
+            allow_host: Vec::new(),
+            user_permission: default_web_user_permission(),
+            open_browser: default_true(),
+        }
+    }
 }
 
 /// One entry in [`Config::fallback_endpoints`]: a complete endpoint specification.
@@ -892,6 +1009,8 @@ impl Default for Config {
             evolution: EvolutionConfig::default(),
             companion: CompanionMode::Off,
             presence: PresenceConfig::default(),
+            usage_mode: UsageMode::default(),
+            web: WebConfig::default(),
         }
     }
 }

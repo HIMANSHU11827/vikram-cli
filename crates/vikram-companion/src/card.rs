@@ -130,6 +130,18 @@ pub(crate) fn card_height(layout: &CardLayout) -> i32 {
 
 /// The card's clickable cells. The close cross always exists; the footer pill exists only when
 /// the state carries a label.
+/// One clickable rect per bullet, in the card's own cell space. Empty for every other body.
+/// The row spans the card's full width so a menu can use a whole line as a button.
+pub fn bullet_rects(state: &CardState) -> Vec<Rect> {
+    let CardBody::Bullets(items) = state.body else {
+        return Vec::new();
+    };
+    let layout = CardLayout::new(state);
+    (0..items.len())
+        .map(|index| Rect::new(0, BODY_TOP + index as i32 * ROW, layout.w, ROW))
+        .collect()
+}
+
 pub fn card_rects(state: &CardState) -> CardRects {
     let layout = CardLayout::new(state);
     CardRects {
@@ -439,4 +451,29 @@ pub(crate) fn timeline_columns(w: i32, count: usize) -> Vec<i32> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod bullet_tests {
+    use super::*;
+
+    #[test]
+    fn bullet_rects_are_one_clickable_row_each() {
+        let state = CardState {
+            title: "companion",
+            body: CardBody::Bullets(&["Type a message", "Stop turn"]),
+            footer: None,
+            width_cells: 120,
+            reveal_t: 1.0,
+        };
+        let rows = bullet_rects(&state);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].y + rows[0].h, rows[1].y, "rows are contiguous");
+        assert!(rows[0].w > 0 && rows[0].h > 0);
+        let prose = CardState {
+            body: CardBody::Text("x"),
+            ..state
+        };
+        assert!(bullet_rects(&prose).is_empty());
+    }
 }

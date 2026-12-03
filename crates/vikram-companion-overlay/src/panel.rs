@@ -30,7 +30,7 @@
 //! Everything here is a pure function of frames and strings: no Wayland, no clock, no socket.
 
 use vikram_companion::bubble::{BubbleSize, BubbleState, TailSide, render_bubble};
-use vikram_companion::card::{CardBody, CardState, card_rects, render_card};
+use vikram_companion::card::{CardBody, CardState, bullet_rects, card_rects, render_card};
 use vikram_companion::{Frame, PALETTE};
 
 use crate::layout::Rect;
@@ -129,6 +129,8 @@ pub struct Hits {
     pub bubble: Option<Rect>,
     /// The card's close cross.
     pub card_close: Option<Rect>,
+    /// One rect per menu row, when the card is the proximity menu (four rows is the cap).
+    pub menu_rows: [Option<Rect>; 4],
 }
 
 impl Hits {
@@ -138,6 +140,7 @@ impl Hits {
         [self.bubble, self.card_close]
             .into_iter()
             .flatten()
+            .chain(self.menu_rows.iter().flatten().copied())
             .collect()
     }
 
@@ -248,8 +251,21 @@ fn text_rows(frame: &Frame) -> usize {
     (cells.saturating_sub(BUBBLE_CHROME_CELLS) / BUBBLE_ROW_CELLS) as usize
 }
 
-/// Compose one panel: card, then bubble, then the sphere last so nothing ever covers it.
+/// The interactive layer the host can add without changing [`Content`]: the proximity menu as a
+/// card of clickable rows, and a composer as the bubble's text.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Extra<'a> {
+    pub menu: Option<&'a [&'a str]>,
+    pub composer: Option<&'a str>,
+}
+
+/// Compose without the interactive layer: the historical surface.
 pub fn compose(panel: (u32, u32), content: &Content<'_>) -> Composed {
+    compose_with(panel, content, Extra::default())
+}
+
+/// Compose one panel: card, then bubble, then the sphere last so nothing ever covers it.
+pub fn compose_with(panel: (u32, u32), content: &Content<'_>, extra: Extra<'_>) -> Composed {
     let (width, height) = panel;
     // A `--size` of 4096 is 64 MiB of pixels; the arithmetic is done in `usize` so the multiply
     // cannot wrap before the allocation sees it.
@@ -272,18 +288,25 @@ pub fn compose(panel: (u32, u32), content: &Content<'_>) -> Composed {
             .saturating_sub(u32::try_from(content.sphere_lift.max(0)).unwrap_or(0)),
     );
 
+    let text = extra.composer.unwrap_or(content.text);
+    let visible_chars = if extra.composer.is_some() {
+        text.chars().count()
+    } else {
+        content.visible_chars
+    };
     // A card takes its room before the bubble does: the bubble is shortened to make space.
-    let card_room = content
-        .plan
-        .map(|plan| card_height(plan.steps.len().min(MAX_BULLETS)) * CELL + GAP)
-        .unwrap_or(0);
+    let card_room = match (extra.menu, content.plan) {
+        (Some(rows), _) => card_height(rows.len().min(MAX_BULLETS)) * CELL + GAP,
+        (None, Some(plan)) => card_height(plan.steps.len().min(MAX_BULLETS)) * CELL + GAP,
+        (None, None) => 0,
+    };
     let rows = bubble_rows(bubble_bottom.saturating_sub(card_room));
 
     let mut bubble: Option<(Frame, u32)> = None;
-    if !content.text.is_empty() {
+    if !text.is_empty() {
         let mut capacity = rows * BUBBLE_COLUMNS;
         loop {
-            let (text, visible_chars) = window(content.text, content.visible_chars, capacity);
+            let (text, visible_chars) = window(text, visible_chars, capacity);
             let state = BubbleState {
                 text: &text,
                 visible_chars,
@@ -314,8 +337,23 @@ pub fn compose(panel: (u32, u32), content: &Content<'_>) -> Composed {
     }
 
     let mut card: Option<(Frame, u32, vikram_companion::card::CardRects)> = None;
-    if let Some(plan) = content.plan {
-        let top = bubble.as_ref().map(|(_, y)| *y).unwrap_or(bubble_bottom);
+    let top = bubble.as_ref().map(|(_, y)| *y).unwrap_or(bubble_bottom);
+    if let Some(rows) = extra.menu {
+        if !rows.is_empty() {
+            let tall = card_height(rows.len().min(MAX_BULLETS)) * CELL;
+            if top >= tall + GAP {
+                let state = CardState {
+                    title: "companion",
+                    body: CardBody::Bullets(rows),
+                    footer: None,
+                    width_cells: CARD_CELLS,
+                    reveal_t: 1.0,
+                };
+                let drawn = render_card(&state);
+                card = Some((drawn, top - tall - GAP, card_rects(&state)));
+            }
+        }
+    } else if let Some(plan) = content.plan {
         for count in (1..=plan.steps.len().min(MAX_BULLETS)).rev() {
             let lines = plan_bullets(plan.steps, count);
             let tall = card_height(lines.len()) * CELL;
@@ -372,6 +410,23 @@ pub fn compose(panel: (u32, u32), content: &Content<'_>) -> Composed {
             f64::from(close.w as u32 * CELL),
             f64::from(close.h as u32 * CELL),
         ));
+        if let Some(rows) = extra.menu {
+            let state = CardState {
+                title: "companion",
+                body: CardBody::Bullets(rows),
+                footer: None,
+                width_cells: CARD_CELLS,
+                reveal_t: 1.0,
+            };
+            for (slot, row) in hits.menu_rows.iter_mut().zip(bullet_rects(&state)) {
+                *slot = Some(Rect::new(
+                    f64::from(x) + f64::from(row.x as u32 * CELL),
+                    f64::from(*y) + f64::from(row.y as u32 * CELL),
+                    f64::from(row.w as u32 * CELL),
+                    f64::from(row.h as u32 * CELL),
+                ));
+            }
+        }
     }
 
     blit(&mut frame, content.sphere, lifted_at.0, lifted_at.1);
@@ -521,6 +576,55 @@ mod tests {
         );
         assert_eq!(cx, PANEL_WIDTH - u32::from(CARD_CELLS) * CELL);
         assert!(composed.hits.card_close.is_some());
+    }
+
+    #[test]
+    fn the_proximity_menu_draws_a_card_with_one_rect_per_row() {
+        let composed = compose_with(
+            panel_size(sphere(340.0).width),
+            &Content {
+                sphere: &sphere(340.0),
+                sphere_lift: 0,
+                text: "",
+                visible_chars: 0,
+                level: 0.0,
+                plan: None,
+            },
+            Extra {
+                menu: Some(&["Type a message", "Stop turn"]),
+                composer: None,
+            },
+        );
+        assert!(composed.placement.card.is_some(), "the menu is a card");
+        let rows: Vec<Rect> = composed.hits.menu_rows.iter().flatten().copied().collect();
+        assert_eq!(rows.len(), 2, "one click target per row");
+        assert!(rows[0].y < rows[1].y);
+        assert!(rows[1].bottom() <= f64::from(composed.frame.height));
+        assert!(
+            composed.hits.card_close.is_some(),
+            "the card keeps its cross"
+        );
+    }
+
+    #[test]
+    fn a_composer_becomes_the_bubble_text() {
+        let composed = compose_with(
+            panel_size(sphere(340.0).width),
+            &Content {
+                sphere: &sphere(340.0),
+                sphere_lift: 0,
+                text: "",
+                visible_chars: 0,
+                level: 0.0,
+                plan: None,
+            },
+            Extra {
+                menu: None,
+                composer: Some("> hello_"),
+            },
+        );
+        assert!(composed.hits.bubble.is_some(), "the composer is visible");
+        assert!(composed.placement.bubble.is_some());
     }
 
     #[test]

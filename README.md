@@ -159,8 +159,9 @@ Key map and hit-region contract: [`docs/tui.md`](docs/tui.md)
 `vikram web` puts the TUI in a browser tab without a second UI: the interface runs unchanged in a
 PTY child, xterm.js renders it, and a WebSocket carries keystrokes and resizes. A local run opens
 the page for you; sign-in uses the accounts in Vikram's store — the same users, passwords and roles
-as the CLI. Loopback by default, with direct TLS (`--tls-cert`/`--tls-key`) or a TLS reverse proxy
-(`--trust-proxy`).
+as the CLI. `vikram mode owner|team|users` is the one switch for who may sign in, and the owner
+console at `/admin` manages accounts, the mode and the saved web server settings. Loopback by
+default, with direct TLS (`--tls-cert`/`--tls-key`) or a TLS reverse proxy (`--trust-proxy`).
 
 ```sh
 vikram users new alice --role owner         # create the account locally (never from the browser)
@@ -169,10 +170,12 @@ vikram web --public --listen 0.0.0.0 --tls-cert cert.pem --tls-key key.pem \
   --allow-host vikram.example.com           # reachable from the network, over TLS
 ```
 
-One PTY per tab: closing or reloading the tab ends that session (there is no detach/reattach yet).
-`owner` accounts keep the configured permission posture; `user` accounts start at
-`--user-permission` (default `ask`). `vikram login` applies the same account to the CLI. Setup,
-roles, security model and limits: [`docs/web.md`](docs/web.md).
+Each account keeps one PTY across reloads and dropped connections (30 minutes idle, replayed on
+reconnect), so closing a tab no longer ends a turn. Accounts get their own home and workspace under
+`$VIKRAM_HOME/accounts/`; that separates Vikram data, not the host OS. `owner` accounts keep the
+configured permission posture; `user` accounts start at `--user-permission` (default `ask`).
+`vikram login` applies the same account to the CLI. Setup, modes, roles, security model and limits:
+[`docs/web.md`](docs/web.md).
 
 ---
 
@@ -296,7 +299,8 @@ are transactional.
 
 ```sh
 vikram                  # TUI
-vikram web              # the same TUI in a browser (token, loopback by default)
+vikram mode owner|team|users   # who the browser is for
+vikram web              # the same TUI in a browser (accounts, loopback by default)
 vikram companion …      # desktop companion (cursor/docked, drag+pin)
 vikram chat "…"         # one-shot headless turn
 vikram sessions|project|workspace|files …
@@ -311,13 +315,25 @@ vikram workers …        # delegated workers on record (list/show)
 vikram link …           # link API for remote devices (serve, token add/rm/list)
 vikram evolution …      # learning loop (status, proposals, mapek, cycle)
 vikram plugins|skills|mcp|tools …
-vikram config|allow|doctor|presets|learning …
+vikram presets providers|use|provider-add|provider-remove   # endpoint catalogue
+vikram doctor [--fix]  # real checks, safe reversible repairs
+vikram config|allow|presets|learning …
 ```
 
 Mutating verbs check the target before printing success; the store's keyed mutators return
 `StoreError::NotFound` on a zero-row update rather than a phantom `Ok`.
 
 ---
+
+## Providers
+
+Vikram speaks the OpenAI `/chat/completions` API and Anthropic's native Messages API. Twenty-plus
+endpoints are built in — OpenAI, Anthropic, DeepSeek, OpenRouter, Gemini, Groq, Cerebras, Mistral,
+Together, Fireworks, xAI, Perplexity, Qwen, Ollama, LM Studio, vLLM and more — with free, free-tier,
+paid and local labels. `vikram presets providers` lists them, `vikram presets use <id>` applies one,
+and `vikram presets provider-add` stores your own endpoint in `$VIKRAM_HOME/providers.json`. Keys are
+read from the named environment variable or `.env`, never stored in config. See
+[`docs/providers.md`](docs/providers.md).
 
 ## Configuration
 

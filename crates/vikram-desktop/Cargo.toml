@@ -1,0 +1,26 @@
+[package]
+name = "vikram-desktop"
+description = "Native desktop surface for Vikram: rio-vt over a PTY running the same TUI."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version = "1.100"
+publish = false
+
+[features]
+desktop = ["dep:eframe"]
+
+[dependencies]
+rio-vt = { version = "0.5.32", default-features = false }
+portable-pty = "0.9"
+rustc-hash = "2.1"
+eframe = { version = "0.38", default-features = false, features = [
+    "default_fonts",
+    "glow",
+    "wayland",
+    "x11",
+], optional = true }
+
+[dev-dependencies]
+tempfile = "3"
