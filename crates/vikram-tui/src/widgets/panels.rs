@@ -1455,13 +1455,21 @@ fn overlay_content(
             title,
             hint,
             editor,
-            ..
+            action,
         } => {
+            // A secret is typed blind: its digits are what the operator may be shoulder-surfed
+            // for, and the panel is often on a shared screen.
+            let shown = match action {
+                crate::app::PromptAction::SetApiKey { .. } => {
+                    "•".repeat(editor.text().chars().count())
+                }
+                _ => editor.text().to_owned(),
+            };
             let mut lines = vec![Line::from(Span::styled(format!("  {hint}"), theme.muted()))];
             lines.push(Line::from(vec![
                 Span::styled("  › ", theme.accent),
                 Span::styled(
-                    editor.text(),
+                    shown,
                     Style::default()
                         .fg(theme.accent)
                         .add_modifier(Modifier::BOLD),

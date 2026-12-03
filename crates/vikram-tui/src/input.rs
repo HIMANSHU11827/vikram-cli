@@ -1702,6 +1702,9 @@ fn handle_overlay(app: &mut App, key: KeyEvent) -> bool {
                         PromptAction::SetEndpoint => {
                             Some(UiCommand::SetEndpoint { base_url: text })
                         }
+                        PromptAction::SetApiKey { env } => {
+                            Some(UiCommand::SetApiKey { env, key: text })
+                        }
                         PromptAction::AddAllowRule => {
                             session_id.map(|session| UiCommand::AllowRule {
                                 session,
@@ -3097,6 +3100,28 @@ mod tests {
         handle_key(&mut app, key(KeyCode::Enter));
         assert!(app.pending_question.is_some());
         assert!(app.take_answers().is_empty());
+    }
+
+    #[test]
+    fn a_key_prompt_commits_the_key_to_the_variable_it_names() {
+        let mut app = app_with_session();
+        app.open_prompt(
+            "API key",
+            "saved to $VIKRAM_HOME/.env",
+            PromptAction::SetApiKey {
+                env: "NVIDIA_API_KEY".into(),
+            },
+        );
+        handle_paste(&mut app, "nvapi-test");
+        handle_key(&mut app, key(KeyCode::Enter));
+
+        assert_eq!(
+            app.take_commands(),
+            vec![UiCommand::SetApiKey {
+                env: "NVIDIA_API_KEY".into(),
+                key: "nvapi-test".into(),
+            }]
+        );
     }
 
     #[test]

@@ -1427,6 +1427,36 @@ fn execute(handle: &RuntimeHandle, app: &mut App, command: UiCommand) {
                 Err(err) => report(app, err),
             }
         }
+        UiCommand::SetApiKey { env, key } => {
+            match vikram_runtime::config::write_secret(&env, &key) {
+                Ok(path) => match handle.reload_config() {
+                    Ok(()) => {
+                        // The endpoint can answer now, so the live list replaces the catalogue's
+                        // suggestion without waiting for the next `/model`.
+                        app.models_error = None;
+                        app.models_loading = true;
+                        handle.refresh_models();
+                        app.push_notice(
+                            vikram_runtime::types::NoticeLevel::Info,
+                            format!("saved ${env} to {} (0600)", path.display()),
+                        );
+                        // An exported variable wins over the file by design; saying so here is
+                        // the difference between "the key I typed is ignored" and a known cause.
+                        if std::env::var(&env).is_ok_and(|value| !value.trim().is_empty()) {
+                            app.push_notice(
+                                vikram_runtime::types::NoticeLevel::Warn,
+                                format!(
+                                    "this shell also exports ${env}, which still wins; unset it \
+                                     (or restart vikram from a shell that does not set it)"
+                                ),
+                            );
+                        }
+                    }
+                    Err(error) => report(app, error),
+                },
+                Err(error) => report(app, error),
+            }
+        }
         UiCommand::Unallow { index } => match handle.unallow(index) {
             Ok(rule) => app.push_notice(NoticeLevel::Info, format!("forgot {}", rule.describe())),
             Err(err) => report(app, err),
@@ -2404,9 +2434,27 @@ fn open_panel(handle: &RuntimeHandle, app: &mut App, kind: PickerKind) {
                 format!("keep ${} and type a base URL", config.api_key_env),
                 CUSTOM_PROVIDER.to_owned(),
             ));
-            // The reassurance was a row, so the panel counted it as a provider you could pick.
-            let mut picker = Picker::new(kind, "Provider", items)
-                .with_note("the key itself is never stored here: it lives in $VIKRAM_HOME/.env");
+            // The current endpoint's key is one keystroke away: choosing a provider and typing its
+            // key used to be two different programs, so `/provider` could never finish the job.
+            if !config.api_key_env.trim().is_empty() {
+                let state = if vikram_runtime::config::Config::key_present(&config.api_key_env) {
+                    "key set"
+                } else {
+                    "no key"
+                };
+                items.push(PickerItem::new(
+                    "api key…",
+                    format!(
+                        "${} · {state} · saved to $VIKRAM_HOME/.env",
+                        config.api_key_env
+                    ),
+                    SET_API_KEY.to_owned(),
+                ));
+            }
+            let mut picker = Picker::new(kind, "Provider", items).with_note(
+                "choose an endpoint, then paste its key: written to $VIKRAM_HOME/.env (0600), \
+                 never to config.json",
+            );
             // Open on the endpoint in force, which is the answer to "where am I pointed?" without
             // reading every row.
             if let Some(current) = entries.iter().find(|entry| {
@@ -2906,6 +2954,26 @@ const PROVIDER_SEPARATOR: char = '\u{1e}';
 /// The row that opens a prompt instead of naming a preset.
 const CUSTOM_PROVIDER: &str = "custom";
 
+/// The row that opens the key prompt for the endpoint currently in force.
+const SET_API_KEY: &str = "api-key";
+
+/// Ask for the secret of `env`. The hint says where it goes, because a key typed into a terminal
+/// with no visible destination is a key operators reasonably refuse to type.
+fn ask_for_api_key(app: &mut App, env: &str) {
+    let state = if vikram_runtime::config::Config::key_present(env) {
+        "already set; type a new one to replace it"
+    } else {
+        "not set"
+    };
+    app.open_prompt(
+        "API key",
+        format!("${env} ({state}) — saved to $VIKRAM_HOME/.env, never to config.json"),
+        vikram_tui::app::PromptAction::SetApiKey {
+            env: env.to_owned(),
+        },
+    );
+}
+
 /// The row value: `kind`, `base_url`, `api_key_env`, in that order, separated by
 /// [`PROVIDER_SEPARATOR`]. No URL or variable name contains that character, so splitting is
 /// exact rather than hopeful. The table itself is the runtime catalogue plus the operator's own
@@ -3172,6 +3240,19 @@ fn apply_act(
                 );
                 return;
             }
+            if value == SET_API_KEY {
+                let env = handle.config().api_key_env;
+                if env.trim().is_empty() {
+                    app.push_notice(
+                        vikram_runtime::types::NoticeLevel::Warn,
+                        "this endpoint names no key variable; choose a provider that needs one"
+                            .to_owned(),
+                    );
+                } else {
+                    ask_for_api_key(app, &env);
+                }
+                return;
+            }
             let mut parts = value.split(PROVIDER_SEPARATOR);
             let (Some(kind), Some(base_url), Some(api_key_env)) =
                 (parts.next(), parts.next(), parts.next())
@@ -3189,7 +3270,6 @@ fn apply_act(
                     let config = handle.config();
                     app.models = suggested_models(&config);
                     app.models_error = None;
-                    app.models_loading = true;
                     // A new endpoint starts on the catalogue's model rather than "unset": the old
                     // model is not valid here, and `presets use` behaves the same way.
                     if let Some(model) = app.models.first().cloned()
@@ -3198,7 +3278,18 @@ fn apply_act(
                     {
                         report(app, error);
                     }
-                    handle.refresh_models();
+                    // A provider with no key is half-chosen: ask for the key now, and read the
+                    // model list once it is written, because without a key that read is a refusal
+                    // the operator would have to decode.
+                    if !api_key_env.trim().is_empty()
+                        && !vikram_runtime::config::Config::key_present(api_key_env)
+                    {
+                        app.models_loading = false;
+                        ask_for_api_key(app, api_key_env);
+                    } else {
+                        app.models_loading = true;
+                        handle.refresh_models();
+                    }
                 }
                 Err(err) => report(app, err),
             }

@@ -1208,6 +1208,99 @@ fn home_dotenv() -> std::collections::BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
+/// Set, replace or (with an empty `value`) forget one secret in `$VIKRAM_HOME/.env`.
+///
+/// The file belongs to the operator: comments and unrelated lines survive, and one variable is
+/// rewritten in place rather than the whole file being replaced by a map. It is created 0600 and
+/// swapped in by rename, so an interrupted write cannot truncate a key that was already there.
+/// Returns the file that changed so the caller can say where the secret went without echoing it.
+pub fn write_secret(name: &str, value: &str) -> Result<PathBuf, RuntimeError> {
+    let path = vikram_home().join(".env");
+    let name = name.trim();
+    let value = value.trim();
+    let valid_name = name
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !valid_name {
+        return Err(RuntimeError::Config {
+            path,
+            reason: format!("`{name}` is not an environment variable name"),
+        });
+    }
+    if value.contains(['\n', '\r']) {
+        return Err(RuntimeError::Config {
+            path,
+            reason: "a secret cannot span lines".into(),
+        });
+    }
+    let home = ensure_home()?;
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
+    let mut replaced = false;
+    let mut kept = Vec::with_capacity(lines.len() + 1);
+    for line in lines.drain(..) {
+        let bare = line.trim().strip_prefix("export ").unwrap_or(line.trim());
+        let is_target = bare
+            .split_once('=')
+            .is_some_and(|(key, _)| key.trim() == name);
+        if !is_target {
+            kept.push(line);
+            continue;
+        }
+        replaced = true;
+        if !value.is_empty() {
+            kept.push(format!("{name}={value}"));
+        }
+    }
+    if value.is_empty() && !replaced {
+        // Forgetting a variable that was never there is already the desired state.
+        return Ok(path);
+    }
+    if !value.is_empty() && !replaced {
+        kept.push(format!("{name}={value}"));
+    }
+    if kept.is_empty() {
+        kept.push("# VIKRAM secrets — one KEY=VALUE per line, never commit this file.".to_owned());
+    }
+    let body = format!("{}\n", kept.join("\n"));
+    let temporary = home.join(format!(".env.{}.tmp", std::process::id()));
+    {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary).map_err(|e| RuntimeError::Config {
+            path: temporary.clone(),
+            reason: e.to_string(),
+        })?;
+        file.write_all(body.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|e| RuntimeError::Config {
+                path: temporary.clone(),
+                reason: e.to_string(),
+            })?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600));
+    }
+    if let Err(error) = std::fs::rename(&temporary, &path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(RuntimeError::Config {
+            path,
+            reason: error.to_string(),
+        });
+    }
+    Ok(path)
+}
+
 pub fn plugins_dir() -> PathBuf {
     vikram_home().join("plugins")
 }
@@ -1467,6 +1560,77 @@ mod tests {
         assert_eq!(map.get("QUOTED").map(String::as_str), Some("third value"));
         assert_eq!(map.get("SINGLE").map(String::as_str), Some("fourth"));
         assert_eq!(map.len(), 4, "a line without a key is not a setting");
+    }
+
+    #[test]
+    fn writing_a_secret_creates_a_private_file_the_runtime_reads_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+
+        let path = write_secret("VIKRAM_TEST_KEY", "  sk-live  ").expect("write a secret");
+        assert_eq!(path, dir.path().join(".env"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "VIKRAM_TEST_KEY=sk-live\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "a secret file must not be group/world readable"
+            );
+        }
+
+        let cfg = Config {
+            api_key_env: "VIKRAM_TEST_KEY".into(),
+            ..Config::default()
+        };
+        assert_eq!(cfg.api_key().as_deref(), Some("sk-live"));
+    }
+
+    #[test]
+    fn writing_a_secret_keeps_the_operator_s_other_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        std::fs::write(
+            dir.path().join(".env"),
+            "# mine\nexport OTHER=keep\nVIKRAM_TEST_KEY=old\n",
+        )
+        .unwrap();
+
+        write_secret("VIKRAM_TEST_KEY", "new").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".env")).unwrap(),
+            "# mine\nexport OTHER=keep\nVIKRAM_TEST_KEY=new\n"
+        );
+
+        write_secret("VIKRAM_TEST_KEY", "").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".env")).unwrap(),
+            "# mine\nexport OTHER=keep\n",
+            "an empty value forgets the variable and nothing else"
+        );
+    }
+
+    #[test]
+    fn a_secret_needs_a_variable_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        for name in ["", "1BAD", "not a name", "A-B"] {
+            let error = write_secret(name, "value").expect_err("a bad name is refused");
+            assert!(
+                error
+                    .to_string()
+                    .contains("not an environment variable name"),
+                "{name}: {error}"
+            );
+        }
+        assert!(
+            !dir.path().join(".env").exists(),
+            "a refused write must not leave a file behind"
+        );
     }
 
     #[test]

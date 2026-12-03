@@ -321,6 +321,8 @@ pub enum PromptAction {
     SetModel,
     /// The typed text is a base URL for an endpoint no preset names.
     SetEndpoint,
+    /// The typed text is the secret for `env`; the host writes it to `$VIKRAM_HOME/.env`.
+    SetApiKey { env: String },
     /// The typed text is an allow-list rule to save.
     AddAllowRule,
     /// The typed text is "name: description" for a new skill.
@@ -368,8 +370,10 @@ impl PromptAction {
             PromptAction::InstallPlugin => Some(PickerKind::Plugins),
             PromptAction::SaveMemory => Some(PickerKind::Memory),
             PromptAction::EditPending { .. } => Some(PickerKind::Pending),
-            // These two configure the process itself; there is no list holding the result.
-            PromptAction::SetModel | PromptAction::SetEndpoint => None,
+            // These configure the process itself; there is no list holding the result.
+            PromptAction::SetModel | PromptAction::SetEndpoint | PromptAction::SetApiKey { .. } => {
+                None
+            }
         }
     }
 }
@@ -470,6 +474,11 @@ pub enum UiCommand {
     /// Point this process at another endpoint, keeping the key variable and dialect already set.
     SetEndpoint {
         base_url: String,
+    },
+    /// Store the key for `env` in `$VIKRAM_HOME/.env` and bring the provider up with it.
+    SetApiKey {
+        env: String,
+        key: String,
     },
     Cancel {
         session: SessionId,
