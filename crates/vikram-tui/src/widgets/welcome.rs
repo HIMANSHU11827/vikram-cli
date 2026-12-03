@@ -74,7 +74,7 @@ const MASCOT: [&str; 7] = [
 const MASCOT_COLOR: Color = Color::Rgb(217, 119, 87);
 
 const WORDMARK_WIDTH: u16 = 38;
-const WORDMARK_HEIGHT: u16 = 8;
+const WORDMARK_HEIGHT: u16 = 7;
 
 /// The landing screen is for a session that has not started a turn: no messages, no activity, no
 /// plan, and no panel already asking for an answer. The draft is allowed: the landing prompt is the
@@ -270,7 +270,7 @@ fn placeholder(theme: &Theme) -> Line<'static> {
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(" Ask Vikram anything... ", Style::default().fg(theme.text)),
+        Span::styled("Ask Vikram anything... ", Style::default().fg(theme.text)),
         Span::styled("\"Fix broken tests\"", theme.muted()),
     ])
 }
@@ -325,24 +325,18 @@ fn wordmark_lines(theme: &Theme) -> Vec<Line<'static>> {
     let main = Style::default()
         .fg(theme.accent)
         .add_modifier(Modifier::BOLD);
-    let shadow = Style::default().fg(theme.accent_dim);
-    let rows: Vec<String> = (0..7)
+    let edge = Style::default().fg(theme.accent_dim);
+    (0..7)
         .map(|row| {
-            GLYPHS
+            let line = GLYPHS
                 .iter()
                 .map(|glyph| glyph[row])
                 .collect::<Vec<_>>()
-                .join("  ")
+                .join("  ");
+            let style = if row == 6 { edge } else { main };
+            Line::from(Span::styled(line, style))
         })
-        .collect();
-    let mut lines: Vec<Line<'static>> = rows
-        .iter()
-        .map(|row| Line::from(Span::styled(row.clone(), main)))
-        .collect();
-    if let Some(last) = rows.last() {
-        lines.push(Line::from(Span::styled(last.clone(), shadow)));
-    }
-    lines
+        .collect()
 }
 
 fn render_ascii(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
