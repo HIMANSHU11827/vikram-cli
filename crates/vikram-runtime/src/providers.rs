@@ -328,6 +328,33 @@ pub fn provider_preset(id: &str) -> Option<&'static ProviderPreset> {
         .find(|preset| preset.id.eq_ignore_ascii_case(id))
 }
 
+/// The name a person knows the configured endpoint by, for interfaces that have room for a name
+/// rather than a protocol. `openai-compat` describes how we speak, not who answers.
+///
+/// A preset that matches both the kind and the URL wins; otherwise the host is the most honest
+/// label a custom endpoint can give. An unconfigured endpoint has no name at all, so callers can
+/// keep saying "unset" instead of inventing one.
+pub fn display_name(kind: &str, base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return String::new();
+    }
+    if let Some(preset) = PROVIDER_PRESETS.iter().find(|preset| {
+        preset.kind.eq_ignore_ascii_case(kind.trim())
+            && preset
+                .base_url
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(base)
+    }) {
+        return preset.name.to_owned();
+    }
+    let after_scheme = base.split_once("://").map_or(base, |(_, rest)| rest);
+    match after_scheme.split('/').next() {
+        Some(host) if !host.is_empty() => host.to_owned(),
+        _ => base.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,6 +412,32 @@ mod tests {
             "ids match case-insensitively"
         );
         assert!(provider_preset("nope").is_none());
+    }
+
+    #[test]
+    fn an_endpoint_is_named_the_way_the_operator_knows_it() {
+        assert_eq!(
+            display_name("openai", "https://opencode.ai/inference/go/openai/v1/"),
+            "OpenCode Go"
+        );
+        assert_eq!(
+            display_name("openai", "https://integrate.api.nvidia.com/v1"),
+            "NVIDIA NIM"
+        );
+        assert_eq!(
+            display_name("anthropic", "https://api.anthropic.com"),
+            "Anthropic (native)"
+        );
+        assert_eq!(
+            display_name("openai", "https://example.com/v1"),
+            "example.com",
+            "a custom endpoint is named by its host, not by its protocol"
+        );
+        assert_eq!(
+            display_name("openai", ""),
+            "",
+            "nothing configured has no name to show"
+        );
     }
 
     #[test]

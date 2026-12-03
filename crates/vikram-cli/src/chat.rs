@@ -709,7 +709,7 @@ async fn stream_turn_with(
         )
     {
         handle
-            .set_mode(session, PermissionMode::Unattended)
+            .set_mode_ephemeral(session, PermissionMode::Unattended)
             .map_err(|err| err.to_string())?;
         surface.headless_notice(
             "headless: running unattended; workspace commands run, prompts and network writes are \

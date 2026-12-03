@@ -2131,7 +2131,7 @@ pub async fn run(config: Config) -> Result<(), String> {
     if handle.mode() == PermissionMode::Ask {
         if let Some(session) = handle.snapshot().sessions.first().map(|s| s.id.clone()) {
             handle
-                .set_mode(&session, PermissionMode::Unattended)
+                .set_mode_ephemeral(&session, PermissionMode::Unattended)
                 .map_err(|err| err.to_string())?;
         }
         eprintln!("[gateway] running unattended; anything needing approval is refused");

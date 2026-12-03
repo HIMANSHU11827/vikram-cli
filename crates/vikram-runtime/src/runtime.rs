@@ -1471,12 +1471,13 @@ impl RuntimeInner {
                     Some(live)
                 }
             },
-            provider: self
-                .provider
-                .read()
-                .expect("provider lock")
-                .as_ref()
-                .map(|p| p.name().to_owned()),
+            // The sidebar names the endpoint the operator chose, not the dialect we speak to it:
+            // `openai-compat` is true of a dozen providers and answers no question anyone asks.
+            provider: {
+                let config = self.config.read().unwrap_or_else(|e| e.into_inner());
+                let name = crate::providers::display_name(&config.provider, &config.base_url);
+                (!name.is_empty()).then_some(name)
+            },
             context_used,
             context_window,
             context_measured,
@@ -4597,6 +4598,22 @@ impl RuntimeHandle {
     /// Switch posture, and record it. A posture refused by a layer above this runtime is an error
     /// naming that layer, never a silent step down to something else.
     pub fn set_mode(&self, session: &SessionId, mode: PermissionMode) -> Result<()> {
+        self.set_mode_ephemeral(session, mode)?;
+        // A posture the operator picked is a standing choice, not a per-turn one. It is written
+        // down the same way the model is, so a restart starts on what they chose instead of on the
+        // default. The file is re-read first: the running copy predates any model chosen since
+        // boot, and saving that copy would quietly undo it.
+        let mut config = crate::config::Config::load()?;
+        config.mode = mode;
+        config.save()?;
+        Ok(())
+    }
+
+    /// Change the posture for this process only. A surface that has no human at it — a pipe, a
+    /// gateway — must refuse instead of prompting, but that adaptation belongs to *that run*.
+    /// Writing it down would silently change the next interactive session's posture, which is how
+    /// a `vikram chat` check made the TUI start on `unattended`.
+    pub fn set_mode_ephemeral(&self, session: &SessionId, mode: PermissionMode) -> Result<()> {
         let previous = self.inner.mode();
         self.inner.set_mode(mode)?;
         if previous != mode {
@@ -4607,6 +4624,7 @@ impl RuntimeHandle {
                     "decision": "mode",
                     "from": previous.as_str(),
                     "to": mode.as_str(),
+                    "scope": "run",
                 }),
             );
             self.inner.emit(RuntimeEvent::ModeChanged {
@@ -4615,13 +4633,6 @@ impl RuntimeHandle {
                 mode,
             });
         }
-        // A posture is a standing choice, not a per-turn one. It is written down the same way the
-        // model is, so a restart starts on what the operator picked instead of on the default.
-        // The file is re-read first: the running copy predates any model chosen since boot, and
-        // saving that copy would quietly undo it.
-        let mut config = crate::config::Config::load()?;
-        config.mode = mode;
-        config.save()?;
         Ok(())
     }
 
@@ -9646,6 +9657,33 @@ mod tests {
 
         handle.reload_config().unwrap();
         assert_eq!(handle.config().model, "reloaded-model");
+    }
+
+    #[tokio::test]
+    async fn a_headless_mode_change_is_not_saved_as_the_standing_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let runtime = Runtime::start(config_for(dir.path())).await.unwrap();
+        let handle = runtime.handle();
+        let session = handle.create_session(Some("headless".into())).unwrap();
+
+        handle
+            .set_mode_ephemeral(&session, PermissionMode::Unattended)
+            .unwrap();
+        assert_eq!(handle.mode(), PermissionMode::Unattended);
+        assert_eq!(
+            Config::load().unwrap().mode,
+            PermissionMode::AcceptEdits,
+            "a posture chosen because this run has no human must not become the next \
+             interactive start's posture"
+        );
+
+        handle.set_mode(&session, PermissionMode::Plan).unwrap();
+        assert_eq!(
+            Config::load().unwrap().mode,
+            PermissionMode::Plan,
+            "a posture the operator chose is still written down"
+        );
     }
 
     #[tokio::test]
