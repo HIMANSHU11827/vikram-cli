@@ -91,6 +91,11 @@ appears above it with two rows:
   the line to the presence session, `Esc` closes it and gives the keyboard back to your app.
 - **Stop turn** — cancels the turn currently running in that session.
 
+While the runtime is blocked on an approval, the card becomes **Allow** / **Deny** / **Stop turn**
+with the verb in its title (`allow fs.write?`). Answering from the sphere is the same decision the
+TUI would send, and the card disappears when the runtime reports it resolved — whichever surface
+answered it.
+
 The menu hides again 1.5 s after the pointer leaves, and the sphere stays click-through everywhere
 except the sphere and the menu rows. On compositors without a global pointer query (anything other
 than Hyprland today), a single click on the sphere opens the same menu.
@@ -98,9 +103,6 @@ than Hyprland today), a single click on the sphere opens the same menu.
 This control path exists only where the runtime lives in the same process: `vikram companion` and
 `vikram companion --with-tui`. A `--connect` run and the standalone `vikram-companion-overlay`
 binary follow somebody else's feed, so they are read-only and show no menu.
-
-Approvals still cannot be answered from the sphere; they appear as a state and are answered in the
-TUI for now.
 
 ## What works end to end
 

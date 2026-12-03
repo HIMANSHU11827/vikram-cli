@@ -861,6 +861,15 @@ pub fn controller(
                             eprintln!("companion: could not stop the turn ({error})");
                         }
                     }
+                    Control::Approval { id, allow } => {
+                        if let Err(error) = handle.answer_approval(
+                            &vikram_contracts::ApprovalId::new(id),
+                            allow,
+                            false,
+                        ) {
+                            eprintln!("companion: could not answer the approval ({error})");
+                        }
+                    }
                 }
             }
         })

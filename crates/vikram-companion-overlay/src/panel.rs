@@ -253,10 +253,22 @@ fn text_rows(frame: &Frame) -> usize {
 
 /// The interactive layer the host can add without changing [`Content`]: the proximity menu as a
 /// card of clickable rows, and a composer as the bubble's text.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct Extra<'a> {
     pub menu: Option<&'a [&'a str]>,
+    /// The menu card's title: "companion" normally, "allow fs.write?" while one waits.
+    pub menu_title: &'a str,
     pub composer: Option<&'a str>,
+}
+
+impl Default for Extra<'_> {
+    fn default() -> Self {
+        Self {
+            menu: None,
+            menu_title: "companion",
+            composer: None,
+        }
+    }
 }
 
 /// Compose without the interactive layer: the historical surface.
@@ -343,7 +355,7 @@ pub fn compose_with(panel: (u32, u32), content: &Content<'_>, extra: Extra<'_>) 
             let tall = card_height(rows.len().min(MAX_BULLETS)) * CELL;
             if top >= tall + GAP {
                 let state = CardState {
-                    title: "companion",
+                    title: extra.menu_title,
                     body: CardBody::Bullets(rows),
                     footer: None,
                     width_cells: CARD_CELLS,
@@ -412,7 +424,7 @@ pub fn compose_with(panel: (u32, u32), content: &Content<'_>, extra: Extra<'_>) 
         ));
         if let Some(rows) = extra.menu {
             let state = CardState {
-                title: "companion",
+                title: extra.menu_title,
                 body: CardBody::Bullets(rows),
                 footer: None,
                 width_cells: CARD_CELLS,
@@ -592,6 +604,7 @@ mod tests {
             },
             Extra {
                 menu: Some(&["Type a message", "Stop turn"]),
+                menu_title: "companion",
                 composer: None,
             },
         );
@@ -620,6 +633,7 @@ mod tests {
             },
             Extra {
                 menu: None,
+                menu_title: "companion",
                 composer: Some("> hello_"),
             },
         );

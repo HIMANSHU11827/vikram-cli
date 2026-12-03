@@ -39,7 +39,7 @@ use smithay_client_toolkit::{
     delegate_registry, delegate_seat, delegate_shm, registry_handlers,
 };
 use vikram_companion::{CompanionState, Frame, Mood};
-use vikram_link::wire::WireEvent;
+use vikram_link::wire::{ApprovalRow, EventKind, WireEvent};
 
 use crate::buffer;
 use crate::drag::{self, Clicks, Drag};
@@ -81,6 +81,8 @@ pub enum Control {
     Submit(String),
     /// Stop the current turn.
     Stop,
+    /// Answer a waiting approval.
+    Approval { id: String, allow: bool },
 }
 
 /// Where the face's events come from.
@@ -319,6 +321,7 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
         menu_visible: false,
         menu_left_at: None,
         composer: None,
+        pending_approval: None,
         keyboard: None,
         keyboard_focused: false,
         keyboard_on: false,
@@ -512,6 +515,8 @@ struct Overlay {
     menu_left_at: Option<Instant>,
     /// The one-line composer, when the operator is typing.
     composer: Option<String>,
+    /// The approval the runtime is waiting on, if any. The menu turns into Allow/Deny.
+    pending_approval: Option<ApprovalRow>,
     /// The seat's keyboard, once it offers one.
     keyboard: Option<wl_keyboard::WlKeyboard>,
     keyboard_focused: bool,
@@ -803,15 +808,45 @@ impl Overlay {
         }
     }
 
+    /// The rows the menu shows now: two ordinary actions, or Allow/Deny plus them.
+    fn menu_rows(&self) -> &'static [&'static str] {
+        if self.pending_approval.is_some() {
+            // Three rows: the panel's card budget is three bullets, and typing while the runtime
+            // is blocked on a decision is not the useful action.
+            &["Allow", "Deny", "Stop turn"]
+        } else {
+            &MENU_ROWS
+        }
+    }
+
+    fn menu_title(&self) -> String {
+        match &self.pending_approval {
+            Some(prompt) => format!("allow {}?", prompt.verb),
+            None => "companion".to_owned(),
+        }
+    }
+
     fn menu_action(&mut self, row: usize) {
-        match row {
-            0 => self.open_composer(),
-            1 => {
+        let approval = self
+            .pending_approval
+            .as_ref()
+            .map(|prompt| prompt.approval.as_str().to_owned());
+        match (approval.as_deref(), row) {
+            (Some(id), 0) => self.send_control(Control::Approval {
+                id: id.to_owned(),
+                allow: true,
+            }),
+            (Some(id), 1) => self.send_control(Control::Approval {
+                id: id.to_owned(),
+                allow: false,
+            }),
+            (Some(_), 2) | (None, 1) => {
                 self.menu_visible = false;
                 self.send_control(Control::Stop);
                 self.wants_keyboard(false);
                 let _ = self.apply_input_region();
             }
+            (None, 0) => self.open_composer(),
             _ => {}
         }
     }
@@ -946,6 +981,9 @@ impl Overlay {
         // it — and silence (no voice feed) is the zero it always drew.
         let speaking = self.voice.as_ref().map_or(0.0, |voice| voice.speaking());
         self.stream.set_voice(speaking);
+        let menu_visible = self.menu_visible;
+        let menu_rows = self.menu_rows();
+        let menu_title = self.menu_title();
         let plan = self.stream.plan().cloned();
         let view = self.stream.view(now_ms);
         let text = view.map(|view| view.text).unwrap_or_default();
@@ -1048,7 +1086,8 @@ impl Overlay {
         };
         let composer_display = self.composer.as_ref().map(|text| format!("> {text}_"));
         let extra = panel::Extra {
-            menu: self.menu_visible.then_some(&MENU_ROWS[..]),
+            menu: menu_visible.then_some(menu_rows),
+            menu_title: &menu_title,
             composer: composer_display.as_deref(),
         };
         let composed = panel::compose_with(self.panel, &content, extra);
@@ -1231,7 +1270,12 @@ impl Overlay {
                 // bridge already set, not a separate one.
                 let now = Instant::now();
                 self.presence.activity(now);
-                match absorb_event(&mut self.link_state, &mut self.stream, &wire) {
+                match absorb_event(
+                    &mut self.link_state,
+                    &mut self.stream,
+                    &mut self.pending_approval,
+                    &wire,
+                ) {
                     presence::Reaction::Bounce => self.presence.bounce(now),
                     presence::Reaction::Dim => self.presence.dim(now),
                     presence::Reaction::None => {}
@@ -1269,11 +1313,25 @@ fn blink_t(t: f32) -> f32 {
 fn absorb_event(
     link_state: &mut Option<bridge::BridgeState>,
     stream: &mut crate::stream::Stream,
+    pending: &mut Option<ApprovalRow>,
     wire: &WireEvent,
 ) -> presence::Reaction {
     let prev = link_state.unwrap_or_default();
     *link_state = Some(bridge::absorb(&prev, wire));
     stream.absorb(wire);
+    // The menu turns into Allow/Deny only while the runtime is actually blocked. A resolved
+    // approval clears it however it was answered (this sphere, the TUI, or an allow-list rule).
+    match &wire.event {
+        EventKind::ApprovalRequested(row) => *pending = Some(row.clone()),
+        EventKind::ApprovalResolved { approval, .. }
+            if pending
+                .as_ref()
+                .is_some_and(|row| &row.approval == approval) =>
+        {
+            *pending = None;
+        }
+        _ => {}
+    }
     presence::reaction(&wire.event)
 }
 
@@ -1779,7 +1837,7 @@ mod tests {
         loop {
             match feed.try_recv() {
                 Ok(bridge::LinkEvent::Event(wire)) => {
-                    thoughts.push(absorb_event(&mut link_state, &mut stream, &wire));
+                    thoughts.push(absorb_event(&mut link_state, &mut stream, &mut None, &wire));
                 }
                 Ok(other) => {
                     panic!("the in-process feed forwards events and nothing else: {other:?}")
@@ -1881,6 +1939,36 @@ mod tests {
             !feed_closed(&mut state, &mut stream),
             "a second close is the same fact, not a second note"
         );
+    }
+
+    #[test]
+    fn an_approval_becomes_allow_deny_and_clears_when_resolved() {
+        use vikram_contracts::ApprovalId;
+        use vikram_runtime::types::{ApprovalPrompt, RuntimeEvent};
+
+        let mut link_state = None;
+        let mut stream = Stream::new();
+        let mut pending: Option<ApprovalRow> = None;
+        let requested = WireEvent::from(&RuntimeEvent::ApprovalRequested(ApprovalPrompt {
+            approval: ApprovalId::new("apv_1"),
+            session: vikram_contracts::SessionId::new("ses_1"),
+            verb: "fs.write".into(),
+            resource: "/tmp/work/a.txt".into(),
+            reason: "write a file".into(),
+            amendment: None,
+            preview: None,
+        }));
+        absorb_event(&mut link_state, &mut stream, &mut pending, &requested);
+        let row = pending.as_ref().expect("the approval is pending");
+        assert_eq!(row.verb, "fs.write");
+        assert_eq!(row.approval.as_str(), "apv_1");
+
+        let resolved = WireEvent::from(&RuntimeEvent::ApprovalResolved {
+            approval: ApprovalId::new("apv_1"),
+            allowed: true,
+        });
+        absorb_event(&mut link_state, &mut stream, &mut pending, &resolved);
+        assert!(pending.is_none(), "a resolved approval leaves the menu");
     }
 
     #[test]
