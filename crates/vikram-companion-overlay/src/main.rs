@@ -100,6 +100,7 @@ fn main() -> ExitCode {
             voice: None,
             // No runtime in this binary either, so the face is read-only.
             control: None,
+            capture: false,
         };
         let started = Instant::now();
         match vikram_companion_overlay::surface::run(spec) {

@@ -89,6 +89,8 @@ appears above it with two rows:
 
 - **Type a message** — opens the composer as a speech bubble above the sphere. Type, `Enter` sends
   the line to the presence session, `Esc` closes it and gives the keyboard back to your app.
+- **Look at screen** — captures the current screen once with `grim` and sends it with "tell me what
+  you see". Nothing is written to disk, and the row only appears when `grim` is on `PATH`.
 - **Stop turn** — cancels the turn currently running in that session.
 
 While the runtime is blocked on an approval, the card becomes **Allow** / **Deny** / **Stop turn**

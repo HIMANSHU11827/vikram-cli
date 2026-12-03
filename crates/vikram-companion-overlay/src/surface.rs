@@ -74,6 +74,18 @@ const BUS_POLL: Duration = Duration::from_millis(100);
 /// The proximity menu: two honest actions. Approval rows join it when an approval is pending.
 const MENU_ROWS: [&str; 2] = ["Type a message", "Stop turn"];
 
+/// The rows for the current state. Three at most, because the panel's card budget is three
+/// bullets; an approval replaces the ordinary actions rather than growing past the card.
+fn menu_rows_for(pending: bool, capture: bool) -> &'static [&'static str] {
+    if pending {
+        &["Allow", "Deny", "Stop turn"]
+    } else if capture {
+        &["Type a message", "Look at screen", "Stop turn"]
+    } else {
+        &MENU_ROWS
+    }
+}
+
 /// A command the sphere can send back to the runtime it is attached to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Control {
@@ -81,6 +93,8 @@ pub enum Control {
     Submit(String),
     /// Stop the current turn.
     Stop,
+    /// Capture the screen once and ask the runtime about it.
+    Look,
     /// Answer a waiting approval.
     Approval { id: String, allow: bool },
 }
@@ -120,9 +134,12 @@ pub struct Spec {
     /// `None` is silence: the standalone binary has no microphone and no speaker, so its levels
     /// stay at zero and the sphere draws exactly what it always did.
     pub voice: Option<Arc<VoiceLevels>>,
-    /// The way back to the runtime: typed text and Stop. `None` is a read-only face (the
+    /// The way back to the runtime: typed text, Stop and Look. `None` is a read-only face (the
     /// standalone overlay and a `--connect` run have no runtime in this process).
     pub control: Option<Sender<Control>>,
+    /// Whether this host can capture the screen (`grim` is on `PATH`). The Look row is hidden
+    /// when it is false rather than offering an action that cannot work.
+    pub capture: bool,
 }
 
 /// What actually happened, for the caller to report.
@@ -318,6 +335,7 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
         },
         voice: spec.voice,
         control: spec.control,
+        capture: spec.capture,
         menu_visible: false,
         menu_left_at: None,
         composer: None,
@@ -508,8 +526,10 @@ struct Overlay {
     input: Rect,
     /// The voice envelopes the host feeds, when it owns the audio in this process.
     voice: Option<Arc<VoiceLevels>>,
-    /// Where typed text and Stop go. `None` keeps the sphere read-only.
+    /// Where typed text, Stop and Look go. `None` keeps the sphere read-only.
     control: Option<Sender<Control>>,
+    /// Whether the Look row is offered.
+    capture: bool,
     /// The proximity menu, and the point the pointer last left it.
     menu_visible: bool,
     menu_left_at: Option<Instant>,
@@ -810,13 +830,7 @@ impl Overlay {
 
     /// The rows the menu shows now: two ordinary actions, or Allow/Deny plus them.
     fn menu_rows(&self) -> &'static [&'static str] {
-        if self.pending_approval.is_some() {
-            // Three rows: the panel's card budget is three bullets, and typing while the runtime
-            // is blocked on a decision is not the useful action.
-            &["Allow", "Deny", "Stop turn"]
-        } else {
-            &MENU_ROWS
-        }
+        menu_rows_for(self.pending_approval.is_some(), self.capture)
     }
 
     fn menu_title(&self) -> String {
@@ -840,9 +854,15 @@ impl Overlay {
                 id: id.to_owned(),
                 allow: false,
             }),
-            (Some(_), 2) | (None, 1) => {
+            (Some(_), 2) | (None, 2) => {
                 self.menu_visible = false;
                 self.send_control(Control::Stop);
+                self.wants_keyboard(false);
+                let _ = self.apply_input_region();
+            }
+            (None, 1) => {
+                self.menu_visible = false;
+                self.send_control(Control::Look);
                 self.wants_keyboard(false);
                 let _ = self.apply_input_region();
             }
@@ -1939,6 +1959,20 @@ mod tests {
             !feed_closed(&mut state, &mut stream),
             "a second close is the same fact, not a second note"
         );
+    }
+
+    #[test]
+    fn the_menu_rows_follow_the_capabilities() {
+        assert_eq!(
+            menu_rows_for(false, false),
+            &["Type a message", "Stop turn"]
+        );
+        assert_eq!(
+            menu_rows_for(false, true),
+            &["Type a message", "Look at screen", "Stop turn"]
+        );
+        assert_eq!(menu_rows_for(true, true), &["Allow", "Deny", "Stop turn"]);
+        assert!(menu_rows_for(true, false).len() <= 3);
     }
 
     #[test]

@@ -54,6 +54,7 @@ use clap::{Args, ValueEnum};
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
+use vikram_contracts::{ImageSource, Message, SessionId};
 use vikram_link::wire::WireEvent;
 use vikram_runtime::config::Config;
 use vikram_runtime::types::RuntimeEvent;
@@ -607,17 +608,18 @@ pub fn run(config: Config, args: CompanionArgs) -> Result<(), String> {
         // pair of atomics, no socket. A `--connect` run has no audio threads, so its levels
         // simply stay silent.
         let voice = VoiceLevels::shared();
+        let capture = on_path("grim");
         if args.with_tui {
-            return shared(config, args, mode, voice);
+            return shared(config, args, mode, voice, capture);
         }
         let decision = wiring(args.connect.as_deref());
         if matches!(decision, Wiring::External(_)) {
             // Somebody else's server: this run boots no runtime and mints nothing.
             let source = source_for(&decision, None)?;
             // No runtime lives in this process, so the face is read-only: no composer, no Stop.
-            return present(&args, mode, source, voice, None);
+            return present(&args, mode, source, voice, None, false);
         }
-        standalone(config, args, mode, voice)
+        standalone(config, args, mode, voice, capture)
     }
 }
 
@@ -718,6 +720,7 @@ fn standalone(
     args: CompanionArgs,
     mode: CompanionMode,
     voice: Arc<VoiceLevels>,
+    capture: bool,
 ) -> Result<(), String> {
     let tokio = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -741,7 +744,7 @@ fn standalone(
             None
         }
     };
-    let outcome = present(&args, mode, source, voice, control);
+    let outcome = present(&args, mode, source, voice, control, capture);
 
     drop(runtime);
     drop(tokio);
@@ -760,6 +763,7 @@ fn shared(
     args: CompanionArgs,
     mode: CompanionMode,
     voice: Arc<VoiceLevels>,
+    capture: bool,
 ) -> Result<(), String> {
     use vikram_companion_overlay::surface;
 
@@ -786,6 +790,7 @@ fn shared(
         source_for(&Wiring::InProcess, Some(&runtime.handle()))?,
         voice.clone(),
         control,
+        capture,
     );
     if let Err(error) = speaker(&runtime.handle(), voice) {
         eprintln!("companion: {error}");
@@ -818,6 +823,47 @@ fn shared(
         }
         Err(std::sync::mpsc::TryRecvError::Disconnected) => outcome,
     }
+}
+
+/// Whether a command is on PATH without executing it.
+fn on_path(name: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|directory| directory.join(name).is_file()))
+        .unwrap_or(false)
+}
+
+/// One explicit screen look: `grim` captures the current output, the PNG is inlined as an image
+/// block (the runtime's own image path), and the turn asks for a description. Nothing is written
+/// to disk, and the capture happens only when the operator presses the row.
+#[cfg(target_os = "linux")]
+fn look_at_screen(
+    handle: &vikram_runtime::RuntimeHandle,
+    session: &SessionId,
+) -> Result<(), String> {
+    use base64::Engine;
+    let output = std::process::Command::new("grim")
+        // 0.75 keeps a 4K capture inside the runtime's attachment limit without making text
+        // unreadable at ordinary font sizes.
+        .args(["-s", "0.75", "-t", "png", "-"])
+        .output()
+        .map_err(|error| format!("cannot run grim: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "grim: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    if output.stdout.is_empty() {
+        return Err("grim produced an empty image".to_owned());
+    }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&output.stdout);
+    let message = Message::user_with_images(
+        "This is my screen. Tell me what you see, and ask before acting on it.",
+        vec![ImageSource::data("image/png", encoded)],
+    );
+    handle
+        .submit_message(session, message)
+        .map_err(|error| error.to_string())
 }
 
 /// The way back from the sphere: typed text and Stop, applied to the same presence session the
@@ -861,6 +907,14 @@ pub fn controller(
                             eprintln!("companion: could not stop the turn ({error})");
                         }
                     }
+                    Control::Look => match session.as_ref() {
+                        Some(id) => {
+                            if let Err(error) = look_at_screen(&handle, id) {
+                                eprintln!("companion: look failed ({error})");
+                            }
+                        }
+                        None => eprintln!("companion: no session to look from"),
+                    },
                     Control::Approval { id, allow } => {
                         if let Err(error) = handle.answer_approval(
                             &vikram_contracts::ApprovalId::new(id),
@@ -895,6 +949,7 @@ fn spec_for(
     source: Source,
     voice: Arc<VoiceLevels>,
     control: Option<std::sync::mpsc::Sender<Control>>,
+    capture: bool,
 ) -> Spec {
     use vikram_companion_overlay::mode::Mode;
     use vikram_companion_overlay::presence::Entrance;
@@ -918,6 +973,7 @@ fn spec_for(
         auto_hide: args.auto_hide,
         voice: Some(voice),
         control,
+        capture,
     }
 }
 
@@ -928,11 +984,12 @@ fn present(
     source: Source,
     voice: Arc<VoiceLevels>,
     control: Option<std::sync::mpsc::Sender<Control>>,
+    capture: bool,
 ) -> Result<(), String> {
     use vikram_companion_overlay::surface;
 
     let started = std::time::Instant::now();
-    let report = surface::run(spec_for(args, mode, source, voice, control))
+    let report = surface::run(spec_for(args, mode, source, voice, control, capture))
         .map_err(|error| error.to_string())?;
     let rate = report.frames as f64 / started.elapsed().as_secs_f64().max(0.001);
     println!(
@@ -1071,6 +1128,13 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn path_lookup_is_honest() {
+        assert!(on_path("sh") || on_path("bash"), "a shell is on PATH");
+        assert!(!on_path("vikram-no-such-binary-xyz"));
+        assert!(!on_path(""));
+    }
+
     #[test]
     fn the_flag_bounds_are_the_overlays_own() {
         use vikram_companion_overlay::args as overlay;
