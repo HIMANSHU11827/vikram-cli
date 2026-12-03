@@ -113,6 +113,12 @@ pub struct Config {
     /// a rebuild.
     #[serde(default)]
     pub theme: ThemeConfig,
+    /// Screen layout presets and toggles.
+    #[serde(default)]
+    pub layout: LayoutConfig,
+    /// How this instance reaches a runtime (local, remote link, SSH, peer).
+    #[serde(default)]
+    pub connection: ConnectionConfig,
     /// Per-tool permission overrides: tool name -> "allow"/"deny"/"ask". Checked before the
     /// ordinary rules when evaluating a tool call. Empty by default. (May also be set under
     /// `security.tool_permissions`; both are honoured.)
@@ -707,6 +713,71 @@ impl Default for PresenceConfig {
     }
 }
 
+/// How this Vikram instance reaches its runtime.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConnectionConfig {
+    /// local | remote | ssh | peer
+    pub mode: String,
+    /// Display label used to tell peers and connections apart.
+    pub name: String,
+    /// remote/peer: http(s) URL of the other instance's link server.
+    pub remote_url: String,
+    /// Environment variable holding the bearer token (never the token itself).
+    pub token_env: String,
+    /// ssh: user@host[:port]
+    pub ssh_host: String,
+    /// ssh: optional identity file.
+    pub ssh_identity: String,
+    /// ssh: remote vikram binary path, when not on PATH.
+    pub ssh_vikram: String,
+    /// Probe timeout in milliseconds.
+    pub timeout_ms: u64,
+}
+
+impl Default for ConnectionConfig {
+    fn default() -> Self {
+        Self {
+            mode: "local".into(),
+            name: "This device".into(),
+            remote_url: String::new(),
+            token_env: "VIKRAM_LINK_TOKEN".into(),
+            ssh_host: String::new(),
+            ssh_identity: String::new(),
+            ssh_vikram: "vikram".into(),
+            timeout_ms: 5000,
+        }
+    }
+}
+
+/// Screen layout: the arrangement shipped as a preset, with explicit toggles.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LayoutConfig {
+    /// classic, focus, left, minimal, zen or compact.
+    pub preset: String,
+    /// right, left or hidden.
+    pub panels: String,
+    pub tabs: bool,
+    pub status: bool,
+    pub shortcuts: bool,
+    /// comfortable or compact.
+    pub density: String,
+}
+
+impl Default for LayoutConfig {
+    fn default() -> Self {
+        Self {
+            preset: "classic".into(),
+            panels: "right".into(),
+            tabs: true,
+            status: true,
+            shortcuts: true,
+            density: "comfortable".into(),
+        }
+    }
+}
+
 /// The two colours an operator is most likely to have an opinion about. The rest of the palette
 /// either derives from these or stays fixed, so the section stays short enough to edit by hand.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -801,6 +872,8 @@ impl Default for Config {
             mode: PermissionMode::default(),
             security: SecurityConfig::default(),
             theme: ThemeConfig::default(),
+            layout: LayoutConfig::default(),
+            connection: ConnectionConfig::default(),
             tool_permissions: std::collections::HashMap::new(),
             skill_proposal_gate: true,
             evolution: EvolutionConfig::default(),

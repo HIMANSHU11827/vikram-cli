@@ -22,6 +22,7 @@ pub mod anthropic;
 pub mod bots;
 pub mod browser;
 pub mod bus;
+pub mod checkpoint;
 pub(crate) mod claims;
 pub mod compaction;
 pub mod computer;

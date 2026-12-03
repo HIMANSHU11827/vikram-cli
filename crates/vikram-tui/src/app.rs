@@ -1124,6 +1124,8 @@ pub struct App {
     pub pending_input: String,
     /// The active theme, resolved from the configured preset and per-colour overrides.
     pub theme: Option<crate::theme::Theme>,
+    /// Operator layout preferences.
+    pub layout: crate::layout::LayoutPrefs,
     pub tick: u64,
     pub show_bots: bool,
     pub should_quit: bool,
@@ -1240,6 +1242,7 @@ impl App {
             theme_accent: None,
             pending_input: String::new(),
             theme: None,
+            layout: crate::layout::LayoutPrefs::default(),
             tick: 0,
             show_bots: true,
             should_quit: false,

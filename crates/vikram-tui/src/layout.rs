@@ -30,20 +30,97 @@ pub fn bots_width(total: u16) -> u16 {
     (total / 3).clamp(24, 40)
 }
 
+/// Operator layout preferences. The defaults are the classic screen.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LayoutPrefs {
+    pub preset: String,
+    /// `right`, `left` or `hidden`.
+    pub panels: String,
+    pub tabs: bool,
+    pub status: bool,
+    pub shortcuts: bool,
+    /// `comfortable` or `compact`.
+    pub density: String,
+}
+
+impl Default for LayoutPrefs {
+    fn default() -> Self {
+        Self {
+            preset: "classic".into(),
+            panels: "right".into(),
+            tabs: true,
+            status: true,
+            shortcuts: true,
+            density: "comfortable".into(),
+        }
+    }
+}
+
+impl LayoutPrefs {
+    pub const PRESETS: &'static [&'static str] =
+        &["classic", "focus", "left", "minimal", "zen", "compact"];
+
+    pub fn for_preset(name: &str) -> Option<Self> {
+        let mut prefs = Self::default();
+        prefs.preset = name.to_owned();
+        match name {
+            "classic" => {}
+            "focus" => prefs.panels = "hidden".into(),
+            "left" => prefs.panels = "left".into(),
+            "minimal" => {
+                prefs.panels = "hidden".into();
+                prefs.status = false;
+                prefs.shortcuts = false;
+            }
+            "zen" => {
+                prefs.panels = "hidden".into();
+                prefs.tabs = false;
+                prefs.status = false;
+                prefs.shortcuts = false;
+                prefs.density = "compact".into();
+            }
+            "compact" => prefs.density = "compact".into(),
+            _ => return None,
+        }
+        Some(prefs)
+    }
+
+    pub fn compact(&self) -> bool {
+        self.density == "compact"
+    }
+
+    /// Resolve the config section, falling back to the classic screen on an unknown preset.
+    pub fn from_config(config: &vikram_runtime::config::LayoutConfig) -> Self {
+        let mut prefs = Self::for_preset(&config.preset).unwrap_or_default();
+        prefs.preset = config.preset.clone();
+        if matches!(config.panels.as_str(), "right" | "left" | "hidden") {
+            prefs.panels = config.panels.clone();
+        }
+        if matches!(config.density.as_str(), "comfortable" | "compact") {
+            prefs.density = config.density.clone();
+        }
+        prefs.tabs = config.tabs;
+        prefs.status = config.status;
+        prefs.shortcuts = config.shortcuts;
+        prefs
+    }
+}
+
 pub fn layout(
     area: Rect,
+    prefs: &LayoutPrefs,
     show_hive: bool,
     show_bots: bool,
     input_lines: usize,
     show_notice: bool,
 ) -> Regions {
     let compact = area.height < BOTS_COLLAPSE_HEIGHT;
-    // The composer is a filled strip with no frame, so its rows are all usable: one row of text
-    // per line and nothing spent on a border above and below it. It opens tall enough to write a
-    // real instruction without scrolling, and grows from there to the cap.
-    let input_height = ((input_lines.max(1) as u16) + 2).clamp(3, 10);
-    let shortcuts_height: u16 = if compact { 0 } else { 1 };
-    let fixed = 1 + input_height + 1 + shortcuts_height;
+    let max_input = if prefs.compact() { 5 } else { 10 };
+    let input_height = ((input_lines.max(1) as u16) + 2).clamp(3, max_input);
+    let tabs_height: u16 = u16::from(prefs.tabs);
+    let shortcuts_height: u16 = if compact || !prefs.shortcuts { 0 } else { 1 };
+    let status_height: u16 = u16::from(prefs.status);
+    let fixed = tabs_height + input_height + status_height + shortcuts_height;
 
     // The notice line is owed whenever the app has something to say, but it must never cost the
     // conversation its last rows: on a short terminal the message is what gets dropped.
@@ -51,27 +128,46 @@ pub fn layout(
     let fixed = fixed + u16::from(show_notice);
 
     let main_height = area.height.saturating_sub(fixed);
-    let tabs = Rect::new(area.x, area.y, area.width, 1.min(area.height));
-    let main = Rect::new(area.x, area.y.saturating_add(1), area.width, main_height);
+    let tabs = Rect::new(area.x, area.y, area.width, tabs_height);
+    let main = Rect::new(
+        area.x,
+        area.y.saturating_add(tabs_height),
+        area.width,
+        main_height,
+    );
 
-    let panel_visible =
-        (show_hive || show_bots) && area.width >= BOTS_MIN_WIDTH && main_height >= 4;
+    let panel_visible = prefs.panels != "hidden"
+        && (show_hive || show_bots)
+        && area.width >= BOTS_MIN_WIDTH
+        && main_height >= 4;
     let (conversation, panel) = if panel_visible {
         let width = bots_width(area.width).min(area.width.saturating_sub(30));
-        (
-            Rect::new(
-                main.x,
-                main.y,
-                main.width.saturating_sub(width),
-                main.height,
-            ),
-            Some(Rect::new(
-                main.x + main.width.saturating_sub(width),
-                main.y,
-                width,
-                main.height,
-            )),
-        )
+        if prefs.panels == "left" {
+            (
+                Rect::new(
+                    main.x + width,
+                    main.y,
+                    main.width.saturating_sub(width),
+                    main.height,
+                ),
+                Some(Rect::new(main.x, main.y, width, main.height)),
+            )
+        } else {
+            (
+                Rect::new(
+                    main.x,
+                    main.y,
+                    main.width.saturating_sub(width),
+                    main.height,
+                ),
+                Some(Rect::new(
+                    main.x + main.width.saturating_sub(width),
+                    main.y,
+                    width,
+                    main.height,
+                )),
+            )
+        }
     } else {
         (main, None)
     };
@@ -95,7 +191,7 @@ pub fn layout(
         (None, None)
     };
 
-    let mut y = area.y + 1 + main_height;
+    let mut y = area.y + tabs_height + main_height;
     let notice = if show_notice {
         let rect = Rect::new(area.x, y, area.width, 1);
         y += 1;
@@ -105,8 +201,8 @@ pub fn layout(
     };
     let input = Rect::new(area.x, y, area.width, input_height);
     y += input_height;
-    let status = Rect::new(area.x, y, area.width, 1);
-    y += 1;
+    let status = Rect::new(area.x, y, area.width, status_height);
+    y += status_height;
     let shortcuts = if shortcuts_height > 0 {
         Some(Rect::new(area.x, y, area.width, 1))
     } else {
@@ -133,7 +229,14 @@ mod tests {
 
     #[test]
     fn a_wide_terminal_shows_the_bots_panel() {
-        let regions = layout(Rect::new(0, 0, 120, 40), true, true, 1, false);
+        let regions = layout(
+            Rect::new(0, 0, 120, 40),
+            &LayoutPrefs::default(),
+            true,
+            true,
+            1,
+            false,
+        );
         assert!(regions.bots.is_some());
         let bots = regions.bots.unwrap();
         assert!(bots.width >= 24 && bots.width <= 40);
@@ -142,14 +245,28 @@ mod tests {
 
     #[test]
     fn a_narrow_terminal_collapses_bots_without_losing_the_conversation() {
-        let regions = layout(Rect::new(0, 0, 70, 30), true, true, 1, false);
+        let regions = layout(
+            Rect::new(0, 0, 70, 30),
+            &LayoutPrefs::default(),
+            true,
+            true,
+            1,
+            false,
+        );
         assert!(regions.bots.is_none());
         assert_eq!(regions.conversation.width, 70);
     }
 
     #[test]
     fn a_short_terminal_drops_the_shortcut_bar_but_keeps_the_input() {
-        let regions = layout(Rect::new(0, 0, 100, 14), true, true, 1, false);
+        let regions = layout(
+            Rect::new(0, 0, 100, 14),
+            &LayoutPrefs::default(),
+            true,
+            true,
+            1,
+            false,
+        );
         assert!(regions.compact);
         assert!(regions.shortcuts.is_none());
         assert!(regions.input.height >= 1);
@@ -158,23 +275,44 @@ mod tests {
 
     #[test]
     fn the_notice_line_sits_directly_above_the_input() {
-        let regions = layout(Rect::new(0, 0, 120, 40), true, true, 1, true);
+        let regions = layout(
+            Rect::new(0, 0, 120, 40),
+            &LayoutPrefs::default(),
+            true,
+            true,
+            1,
+            true,
+        );
         let notice = regions.notice.expect("a notice was asked for");
         assert_eq!(notice.height, 1);
         assert_eq!(notice.y + 1, regions.input.y);
         assert_eq!(notice.width, 120);
         assert_eq!(
             regions.main.height,
-            layout(Rect::new(0, 0, 120, 40), true, true, 1, false)
-                .main
-                .height
+            layout(
+                Rect::new(0, 0, 120, 40),
+                &LayoutPrefs::default(),
+                true,
+                true,
+                1,
+                false
+            )
+            .main
+            .height
                 - 1
         );
     }
 
     #[test]
     fn a_short_terminal_refuses_to_spend_a_row_on_the_notice() {
-        let regions = layout(Rect::new(0, 0, 100, 6), true, true, 1, true);
+        let regions = layout(
+            Rect::new(0, 0, 100, 6),
+            &LayoutPrefs::default(),
+            true,
+            true,
+            1,
+            true,
+        );
         assert!(regions.notice.is_none());
         assert!(regions.conversation.height >= 1);
     }
@@ -185,7 +323,7 @@ mod tests {
             for height in [10, 14, 24, 50] {
                 for show_notice in [false, true] {
                     let area = Rect::new(0, 0, width, height);
-                    let r = layout(area, true, true, 3, show_notice);
+                    let r = layout(area, &LayoutPrefs::default(), true, true, 3, show_notice);
                     assert!(r.tabs.height <= area.height);
                     assert!(r.status.y >= r.input.y + r.input.height);
                     if let Some(notice) = r.notice {
@@ -201,15 +339,36 @@ mod tests {
 
     #[test]
     fn input_grows_with_content_up_to_a_cap() {
-        let one = layout(Rect::new(0, 0, 120, 40), true, true, 1, false)
-            .input
-            .height;
-        let five = layout(Rect::new(0, 0, 120, 40), true, true, 5, false)
-            .input
-            .height;
-        let fifty = layout(Rect::new(0, 0, 120, 40), true, true, 50, false)
-            .input
-            .height;
+        let one = layout(
+            Rect::new(0, 0, 120, 40),
+            &LayoutPrefs::default(),
+            true,
+            true,
+            1,
+            false,
+        )
+        .input
+        .height;
+        let five = layout(
+            Rect::new(0, 0, 120, 40),
+            &LayoutPrefs::default(),
+            true,
+            true,
+            5,
+            false,
+        )
+        .input
+        .height;
+        let fifty = layout(
+            Rect::new(0, 0, 120, 40),
+            &LayoutPrefs::default(),
+            true,
+            true,
+            50,
+            false,
+        )
+        .input
+        .height;
         assert_eq!(one, 3);
         assert_eq!(five, 7);
         assert_eq!(fifty, 10);

@@ -4789,6 +4789,7 @@ dependencies = [
  "crossterm",
  "insta",
  "ratatui",
+ "serde",
  "serde_json",
  "tempfile",
  "unicode-width",

@@ -106,6 +106,7 @@ async fn run_with_launch(
     app.theme_bg = theme_bg;
     app.theme_accent = theme_accent;
     app.theme = Some(vikram_tui::theme::Theme::from_config(&config.theme, ascii));
+    app.layout = vikram_tui::layout::LayoutPrefs::from_config(&config.layout);
     app.presence = vikram_daemon::cli::liveness()
         .ok()
         .map(|state| state.as_str().to_owned());
@@ -1717,6 +1718,74 @@ fn open_command(
             }
             _ => {}
         }
+    }
+
+    if command.name == "layout" {
+        let args = args.trim();
+        let dir = vikram_runtime::config::vikram_home().join("layouts");
+        if args.is_empty() {
+            app.push_notice(
+                NoticeLevel::Info,
+                format!(
+                    "layouts: {} — /layout <name>, or /layout save <name> to keep the current screen",
+                    vikram_tui::layout::LayoutPrefs::PRESETS.join(", ")
+                ),
+            );
+            return;
+        }
+        if let Some(name) = args.strip_prefix("save ") {
+            let name = name.trim();
+            if name.is_empty() {
+                app.push_notice(NoticeLevel::Warn, "usage: /layout save <name>".to_owned());
+                return;
+            }
+            let path = dir.join(format!("{name}.json"));
+            match serde_json::to_string_pretty(&app.layout)
+                .map_err(|error| error.to_string())
+                .and_then(|json| {
+                    std::fs::create_dir_all(&dir)
+                        .map_err(|error| error.to_string())
+                        .and_then(|_| {
+                            std::fs::write(&path, json).map_err(|error| error.to_string())
+                        })
+                }) {
+                Ok(()) => app.push_notice(
+                    NoticeLevel::Info,
+                    format!("layout saved to {}", path.display()),
+                ),
+                Err(error) => {
+                    app.push_notice(NoticeLevel::Warn, format!("layout not saved: {error}"))
+                }
+            }
+            return;
+        }
+        let saved = std::fs::read_to_string(dir.join(format!("{args}.json")))
+            .ok()
+            .and_then(|json| serde_json::from_str::<vikram_tui::layout::LayoutPrefs>(&json).ok());
+        let chosen = saved.or_else(|| vikram_tui::layout::LayoutPrefs::for_preset(args));
+        let Some(mut prefs) = chosen else {
+            app.push_notice(
+                NoticeLevel::Warn,
+                format!(
+                    "unknown layout `{args}`; choose one of: {}",
+                    vikram_tui::layout::LayoutPrefs::PRESETS.join(", ")
+                ),
+            );
+            return;
+        };
+        prefs.preset = args.to_owned();
+        app.layout = prefs.clone();
+        if let Ok(mut config) = vikram_runtime::config::Config::load() {
+            config.layout.preset = prefs.preset.clone();
+            config.layout.panels = prefs.panels.clone();
+            config.layout.tabs = prefs.tabs;
+            config.layout.status = prefs.status;
+            config.layout.shortcuts = prefs.shortcuts;
+            config.layout.density = prefs.density.clone();
+            let _ = config.save();
+        }
+        app.push_notice(NoticeLevel::Info, format!("layout: {args}"));
+        return;
     }
 
     if command.name == "theme" {

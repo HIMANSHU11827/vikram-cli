@@ -53,7 +53,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // A notice is feedback the operator asked for by pressing something. It gets a row of its own
     // directly above the input so it can never be confused with the transcript or the status line.
     let show_notice = app.live_notice().is_some();
-    let regions = layout::layout(area, show_hive, show_bots, input_lines, show_notice);
+    let regions = layout::layout(
+        area,
+        &app.layout,
+        show_hive,
+        show_bots,
+        input_lines,
+        show_notice,
+    );
     app.bots_rect = regions.bots.map(|r| (r.x, r.y, r.width, r.height));
 
     widgets::session_tabs(frame, regions.tabs, app, &theme);

@@ -196,6 +196,12 @@ pub const COMMANDS: &[Command] = &[
         outcome: Outcome::Action,
     },
     Command {
+        name: "layout",
+        aliases: &["screen"],
+        description: "Switch or save a screen layout (classic, focus, left, minimal, zen, compact)",
+        outcome: Outcome::Action,
+    },
+    Command {
         name: "theme",
         aliases: &["colours", "colors"],
         description: "Switch the colour theme (vikram, midnight, forest, mono, neon, ocean, rose, solar)",

@@ -73,6 +73,10 @@ pub struct SessionRuntime {
     pub updated_ms: AtomicU64,
     /// Set when a turn starts; cleared when it finishes. Used for the elapsed-time metric.
     pub turn_started_ms: Mutex<Option<u64>>,
+    /// Shadow-git checkpoint taken for the in-flight turn's first workspace mutation, keyed by
+    /// the `turn_started_ms` it belongs to so a new turn never inherits the previous one's
+    /// snapshot. See [`crate::checkpoint`].
+    pub shadow_checkpoint: Mutex<Option<(u64, String)>>,
     /// How long each finished turn took, keyed by the index of the assistant message it ended with.
     /// A receipt measures a turn, not a message, so it lives beside the transcript and rides the
     /// snapshot into whichever interface opens this session next.
@@ -162,6 +166,7 @@ impl SessionRuntime {
             created_ms: row.created_ms,
             updated_ms: AtomicU64::new(row.updated_ms),
             turn_started_ms: Mutex::new(None),
+            shadow_checkpoint: Mutex::new(None),
             turn_times: Mutex::new(BTreeMap::new()),
             activities: Mutex::new(Vec::new()),
             project_id: Mutex::new(row.project_id),

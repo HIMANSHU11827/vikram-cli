@@ -5354,6 +5354,72 @@ fn emit_tool_denial(
     });
 }
 
+/// Take this turn's shadow-git checkpoint on the first mutating call, once per turn. The slot
+/// is keyed by `turn_started_ms`, so parallel dispatch lanes race on one mutex and only a single
+/// `git add -A` runs; a call outside a turn (an operator `!`) snapshots every time. A failure is
+/// a warning, never a block — the tool still runs.
+async fn ensure_shadow_checkpoint(inner: &Arc<RuntimeInner>, session: &Arc<SessionRuntime>) {
+    let started = *session
+        .turn_started_ms
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(started) = started else {
+        take_shadow_checkpoint(inner).await;
+        return;
+    };
+    {
+        let mut slot = session
+            .shadow_checkpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|(turn, _)| *turn == started) {
+            return;
+        }
+        // Claim before the slow git work so a second lane skips instead of doubling the snapshot.
+        // An empty id marks "attempted": a failure is reported once and not retried this turn.
+        *slot = Some((started, String::new()));
+    }
+    if let Some(id) = take_shadow_checkpoint(inner).await {
+        *session
+            .shadow_checkpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((started, id));
+    }
+}
+
+/// Run `checkpoint::checkpoint_now` off the async executor — `git add -A` over a large tree is
+/// blocking work — and report the outcome as a notice.
+async fn take_shadow_checkpoint(inner: &Arc<RuntimeInner>) -> Option<String> {
+    let workspace = inner.workspace_root.clone();
+    let home = inner.workspace.home().to_path_buf();
+    let result =
+        tokio::task::spawn_blocking(move || crate::checkpoint::checkpoint_now(&workspace, &home))
+            .await;
+    match result {
+        Ok(Ok(id)) => {
+            inner.emit(RuntimeEvent::Notice {
+                level: NoticeLevel::Info,
+                text: format!("workspace checkpoint {id}"),
+            });
+            Some(id)
+        }
+        Ok(Err(err)) => {
+            inner.emit(RuntimeEvent::Notice {
+                level: NoticeLevel::Warn,
+                text: format!("workspace checkpoint failed: {err}; continuing without one"),
+            });
+            None
+        }
+        Err(err) => {
+            inner.emit(RuntimeEvent::Notice {
+                level: NoticeLevel::Warn,
+                text: format!("workspace checkpoint failed: {err}; continuing without one"),
+            });
+            None
+        }
+    }
+}
+
 async fn run_tool_once(
     inner: &Arc<RuntimeInner>,
     session: &Arc<SessionRuntime>,
@@ -5778,6 +5844,14 @@ async fn run_tool_once(
             }
         }
         Decision::Allow => {}
+    }
+
+    // A call that can change the world gets one whole-workspace shadow snapshot per turn,
+    // taken lazily here — after the policy gate has allowed it — so a wrong turn can be rolled
+    // back wholesale. Reads (`SideEffect::None`) never trigger it, and a checkpoint failure only
+    // warns: it must never block the tool that was already approved.
+    if request.side_effect != SideEffect::None {
+        ensure_shadow_checkpoint(inner, session).await;
     }
 
     // Arguments are journaled for replay, but a command can carry a credential (`curl -H

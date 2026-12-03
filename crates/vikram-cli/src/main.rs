@@ -9,6 +9,7 @@ mod archive;
 mod bench;
 mod chat;
 mod companion;
+mod connection;
 mod dist;
 mod doctor;
 mod evolution;
@@ -153,6 +154,11 @@ enum Command {
         #[command(subcommand)]
         action: WorkspaceAction,
     },
+    /// List and restore whole-workspace shadow checkpoints taken before agent edits.
+    Checkpoints {
+        #[command(subcommand)]
+        action: CheckpointsAction,
+    },
     /// Browse files a session produced.
     Files {
         #[command(subcommand)]
@@ -189,6 +195,30 @@ enum Command {
         /// Print the guidance without prompting (also implied when stdin is not a terminal).
         #[arg(long)]
         non_interactive: bool,
+        /// Provider preset: openai, anthropic, openrouter, ollama, lmstudio or custom.
+        #[arg(long = "provider-preset", value_name = "NAME")]
+        provider_preset: Option<String>,
+        /// Connection mode: local, remote, ssh or peer (cloud is not offered).
+        #[arg(long = "connect-mode", value_name = "MODE")]
+        connect_mode: Option<String>,
+        /// Remote/peer link URL, e.g. http://127.0.0.1:7717.
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
+        /// Environment variable holding the link token (never the token itself).
+        #[arg(long = "token-env", value_name = "VAR")]
+        token_env: Option<String>,
+        /// SSH target, user@host[:port].
+        #[arg(long = "ssh-host", value_name = "HOST")]
+        ssh_host: Option<String>,
+        /// SSH identity file.
+        #[arg(long = "ssh-identity", value_name = "PATH")]
+        ssh_identity: Option<String>,
+    },
+    /// Show or probe how this instance reaches its runtime.
+    Connection {
+        /// Probe the configured mode (local config, remote /health+/sessions, or SSH).
+        #[arg(long)]
+        test: bool,
     },
     /// Inspect the sandbox profile and the environment a sandboxed command receives.
     Sandbox {
@@ -1088,6 +1118,23 @@ enum WorkspaceAction {
 }
 
 #[derive(Debug, Subcommand)]
+enum CheckpointsAction {
+    /// List recorded workspace snapshots, newest first.
+    List,
+    /// Snapshot the workspace right now, outside any turn.
+    Snapshot,
+    /// Restore the whole workspace to a checkpoint. Overwrites worktree files and removes
+    /// files the checkpoint does not know (except git-ignored paths).
+    Restore {
+        /// Checkpoint id from `checkpoints list` (full hash or unique prefix).
+        id: String,
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum FilesAction {
     /// List artifacts for one session, or across all sessions when omitted.
     List { session: Option<String> },
@@ -1355,6 +1402,7 @@ fn main() -> std::process::ExitCode {
         } => exit(usage::run(session, limit, json)),
         Command::Project { action } => projects(action),
         Command::Workspace { action } => workspace_cmd(action),
+        Command::Checkpoints { action } => checkpoints_cmd(action, &config),
         Command::Files { action } => files(action),
         Command::Bots { action } => bots(action.unwrap_or(BotsAction::List)),
         Command::Config { action } => config_command(action, config),
@@ -1365,7 +1413,40 @@ fn main() -> std::process::ExitCode {
             model,
             api_key_env,
             non_interactive,
-        } => exit(setup::run(non_interactive, base_url, model, api_key_env)),
+            provider_preset,
+            connect_mode,
+            url,
+            token_env,
+            ssh_host,
+            ssh_identity,
+        } => {
+            if let Some(name) = provider_preset {
+                match setup::ProviderPreset::parse(&name) {
+                    Some(preset) => {
+                        exit(setup::configure_provider(preset, url, model, api_key_env))
+                    }
+                    None => exit(Err(format!(
+                        "unknown provider `{name}`; use {}",
+                        setup::ProviderPreset::NAMES.join(", ")
+                    ))),
+                }
+            } else if let Some(mode) = connect_mode {
+                exit(connection::configure(
+                    &mode,
+                    url,
+                    token_env,
+                    ssh_host,
+                    ssh_identity,
+                ))
+            } else {
+                exit(setup::run(non_interactive, base_url, model, api_key_env))
+            }
+        }
+        Command::Connection { test } => exit(if test {
+            connection::test()
+        } else {
+            connection::status()
+        }),
         Command::Sandbox { action } => sandbox_command(action, &config),
         Command::Voice { action } => match action {
             voice::VoiceAction::Chat { .. } => run_async(voice::chat(config, action)),
@@ -2068,6 +2149,71 @@ fn workspace_cmd(action: WorkspaceAction) -> std::process::ExitCode {
                     .restore_file(&id, &path)
                     .map_err(|e| e.to_string())?;
                 println!("restored {}", path.display());
+            }
+        }
+        Ok(())
+    })();
+
+    exit(result)
+}
+
+fn checkpoints_cmd(action: CheckpointsAction, config: &Config) -> std::process::ExitCode {
+    let result = (|| -> Result<(), String> {
+        let workspace = config.workspace_root();
+        let workspace = std::fs::canonicalize(&workspace).unwrap_or(workspace);
+        let home = vikram_home();
+        match action {
+            CheckpointsAction::List => {
+                let rows = vikram_runtime::checkpoint::list_checkpoints(&workspace, &home)
+                    .map_err(|e| e.to_string())?;
+                println!("workspace: {}", workspace.display());
+                if rows.is_empty() {
+                    println!("no checkpoints yet — one is taken before the first workspace edit of a turn");
+                }
+                let now = vikram_runtime::types::now_ms();
+                for row in rows {
+                    println!(
+                        "{}  {}  {}",
+                        &row.id[..row.id.len().min(12)],
+                        format_age(now, row.created_ms),
+                        row.summary
+                    );
+                }
+            }
+            CheckpointsAction::Snapshot => {
+                let id = vikram_runtime::checkpoint::checkpoint_now(&workspace, &home)
+                    .map_err(|e| e.to_string())?;
+                println!("checkpoint {}", &id[..id.len().min(12)]);
+            }
+            CheckpointsAction::Restore { id, yes } => {
+                // Preview first so the confirmation names what the restore would touch.
+                let preview = vikram_runtime::checkpoint::preview_restore(&workspace, &home, &id)
+                    .map_err(|e| e.to_string())?;
+                if !yes {
+                    crate::dist::confirm(&format!(
+                        "restore {} to checkpoint {}? This overwrites worktree files and \
+                         removes files the checkpoint does not know ({} path{} affected). [y/N] ",
+                        workspace.display(),
+                        &preview.checkpoint[..preview.checkpoint.len().min(12)],
+                        preview.affected.len(),
+                        if preview.affected.len() == 1 { "" } else { "s" },
+                    ))?;
+                }
+                let report = vikram_runtime::checkpoint::restore_checkpoint(&workspace, &home, &id)
+                    .map_err(|e| e.to_string())?;
+                println!(
+                    "restored {} to checkpoint {} ({} path{} changed)",
+                    workspace.display(),
+                    &report.checkpoint[..report.checkpoint.len().min(12)],
+                    report.affected.len(),
+                    if report.affected.len() == 1 { "" } else { "s" },
+                );
+                for path in report.affected.iter().take(50) {
+                    println!("  {path}");
+                }
+                if report.affected.len() > 50 {
+                    println!("  … and {} more", report.affected.len() - 50);
+                }
             }
         }
         Ok(())
