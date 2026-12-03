@@ -577,6 +577,10 @@ pub enum UiCommand {
     Clear {
         session: SessionId,
     },
+    /// Read the stored transcript, including messages a context fold removed from the model window.
+    ShowHistory {
+        session: SessionId,
+    },
     /// Forget one remembered key: the memory panel's second verb.
     ForgetMemory {
         scope: String,

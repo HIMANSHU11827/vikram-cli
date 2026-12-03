@@ -3291,7 +3291,7 @@ impl RuntimeInner {
                 None
             };
             // Housekeeping the append-only tables need a clock for: side-table retention and the
-            // journal's safe prune (orphans past the floor plus every compaction-covered prefix).
+            // journal's safe prune (orphans and compaction-covered rows past the age floor).
             // The hourly tick is the only clock this process has, so a session that never restarts
             // is no longer the case where these tables grow without bound.
             let now = vikram_evolution::now_ms();
@@ -5541,6 +5541,35 @@ impl RuntimeHandle {
         Ok(live.id.clone())
     }
 
+    /// The conversation the journal still holds for `session`, with no context fold applied.
+    ///
+    /// This is the transcript the operator read, not the window the model is sent: a fold replaces
+    /// old messages only in the request, and their journal rows remain until retention. `/history`
+    /// is the surface for it, so a compacted conversation does not become unreadable.
+    pub fn history(&self, session: &SessionId) -> Result<Vec<Message>> {
+        let exists = self
+            .inner
+            .store
+            .get_session(session)
+            .map_err(|e| RuntimeError::Store(e.to_string()))?
+            .is_some();
+        if !exists {
+            return Err(RuntimeError::SessionNotFound(session.clone()));
+        }
+        let records = self
+            .inner
+            .store
+            .replay_messages(session)
+            .map_err(|e| RuntimeError::Store(e.to_string()))?;
+        let (messages, _) = crate::compaction::replay_transcript(
+            records
+                .into_iter()
+                .filter(|record| record.kind != RecordKind::Compaction)
+                .map(|record| (record.seq, record.ts_ms, record.kind, record.payload)),
+        );
+        Ok(messages)
+    }
+
     /// Every session the store knows, live ones first. Built from both halves because a closed tab is
     /// not a deleted session: the live set says what is running, the store says what exists.
     pub fn session_catalogue(&self) -> Vec<SessionSummary> {
@@ -7737,6 +7766,71 @@ mod tests {
         assert!(out.ok, "{}", out.content);
         assert!(out.content.contains("extmem_search"), "{}", out.content);
         assert_eq!(tool_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn history_keeps_the_messages_a_fold_removed_from_the_model_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let runtime = Runtime::start(config_for(dir.path())).await.unwrap();
+        let handle = runtime.handle();
+        let id = handle.create_session(Some("History".into())).unwrap();
+        let journal = handle.inner.store.journal();
+        journal
+            .append(
+                &vikram_contracts::NewRecord::new(
+                    id.clone(),
+                    RecordKind::Message,
+                    serde_json::json!({"message": Message::user("first question")}),
+                )
+                .at(1_000),
+            )
+            .unwrap();
+        journal
+            .append(
+                &vikram_contracts::NewRecord::new(
+                    id.clone(),
+                    RecordKind::Message,
+                    serde_json::json!({"message": Message::text(
+                        vikram_contracts::Role::Assistant,
+                        "first answer",
+                        vikram_contracts::Trust::Model
+                    )}),
+                )
+                .at(1_001),
+            )
+            .unwrap();
+        journal
+            .append(
+                &vikram_contracts::NewRecord::new(
+                    id.clone(),
+                    RecordKind::Compaction,
+                    serde_json::json!({
+                        "summary": Message::system(
+                            "[VIKRAM context summary] 2 earlier messages folded; the 0 most \
+                             recent are verbatim below. Originals are durable in the journal \
+                             through seq 2 and can be re-read."
+                        ),
+                        "through_seq": 2,
+                        "folded_messages": 2,
+                    }),
+                )
+                .at(1_002),
+            )
+            .unwrap();
+
+        let history = handle.history(&id).unwrap();
+        let text = history
+            .iter()
+            .map(Message::text_body)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("first question"), "{text}");
+        assert!(text.contains("first answer"), "{text}");
+        assert!(
+            !text.contains("context summary"),
+            "history is the conversation, not the model's checkpoint: {text}"
+        );
     }
 
     #[tokio::test]

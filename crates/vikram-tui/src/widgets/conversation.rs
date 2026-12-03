@@ -472,6 +472,12 @@ fn conversation_lines_with_hits(
         if turn_start.is_some_and(|start| message_index > start) {
             break;
         }
+        // A context fold is bookkeeping, not something either side said. Drawing its body made a
+        // degraded internal summary look like a system message in the middle of the conversation.
+        if vikram_runtime::compaction::is_compaction_summary(message) {
+            push_context_fold(&mut lines, message, width, theme);
+            continue;
+        }
         match message.role {
             Role::User => push_user(
                 &mut lines,
@@ -2447,6 +2453,33 @@ fn push_message_body(
     }
 }
 
+/// One quiet rule where the context was folded. The summary itself is the model's working note —
+/// a human who wants the conversation it replaced reads `/history`, not the checkpoint.
+fn push_context_fold(
+    lines: &mut Vec<Line<'static>>,
+    message: &Message,
+    width: usize,
+    theme: &Theme,
+) {
+    let folded = vikram_runtime::compaction::fold_counts(message)
+        .map(|(folded, _, _)| folded)
+        .unwrap_or(0);
+    let label = match folded {
+        0 => "earlier messages folded".to_owned(),
+        1 => "1 earlier message folded".to_owned(),
+        folded => format!("{folded} earlier messages folded"),
+    };
+    let rule = theme.separator();
+    let full = format!("{rule}{rule} {label} · /history {rule}{rule}");
+    let line = if UnicodeWidthStr::width(full.as_str()) <= width {
+        full
+    } else {
+        format!("{label} · /history")
+    };
+    lines.push(Line::from(""));
+    lines.push(Line::styled(line, theme.muted()));
+}
+
 fn separator_line(width: usize, theme: &Theme) -> Line<'static> {
     Line::styled(
         theme.separator().repeat(width.clamp(1, SEPARATOR_CAP)),
@@ -2614,6 +2647,36 @@ mod tests {
             "the queued words must stay on screen: {rendered}"
         );
         assert!(rendered.contains("queued"), "got {rendered}");
+    }
+
+    #[test]
+    fn a_context_fold_draws_a_quiet_divider_not_the_internal_summary() {
+        let app = App::new(false);
+        let theme = Theme::new(false);
+        let mut session = sample_session();
+        session.messages.push(Message::system(
+            "[VIKRAM context summary] 6 earlier messages folded; the 12 most recent are \
+             verbatim below. Originals are durable in the journal through seq 62 and can be \
+             re-read.\n\
+             SUMMARY DEGRADED (model summarizer unavailable) — verify file contents\n\
+             ### Work completed\ninternal note the operator should not be shown",
+        ));
+        session.messages.push(Message::user("hello"));
+
+        let lines = conversation_lines_with_hits(&app, &session, 76, &theme).0;
+        let rendered = lines.iter().map(text_of).collect::<Vec<_>>().join("\n");
+
+        assert!(rendered.contains("6 earlier messages folded"), "{rendered}");
+        assert!(rendered.contains("/history"), "{rendered}");
+        assert!(
+            !rendered.contains("internal note the operator should not be shown"),
+            "the model's checkpoint body belongs behind /history: {rendered}"
+        );
+        assert!(!rendered.contains("SUMMARY DEGRADED"), "{rendered}");
+        assert!(
+            rendered.contains("hello"),
+            "the turn still renders: {rendered}"
+        );
     }
 
     #[test]

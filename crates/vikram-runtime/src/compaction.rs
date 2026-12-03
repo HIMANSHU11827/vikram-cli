@@ -106,34 +106,49 @@ pub fn is_compaction_summary(message: &Message) -> bool {
 
 const SUMMARY_HEADER: &str = "[VIKRAM context summary]";
 
-/// The sentence `FoldNote::render_degraded` writes after the header, with its three numbers:
-/// `" N earlier messages folded; the M most recent are verbatim below. Originals are durable in
-/// the journal through seq S and can be re-read."` Anything else is a quote, not a fold.
-fn is_fold_header(rest: &str) -> bool {
-    fn is_uint(text: &str) -> bool {
-        !text.is_empty() && text.chars().all(|c| c.is_ascii_digit())
+/// The counts a fold header carries: `(folded, kept, through_seq)`. `None` for anything that is
+/// not exactly the sentence [`FoldNote::render_degraded`] writes, so a message that merely quotes
+/// the header stays content.
+///
+/// Exposed because the interface draws the fold as a divider rather than dumping the summary into
+/// the conversation: it needs the folded count without parsing the header a second time.
+pub fn fold_counts(message: &Message) -> Option<(u64, u64, u64)> {
+    if message.role != Role::System {
+        return None;
     }
-    let Some(rest) = rest.strip_prefix(' ') else {
-        return false;
+    let [Block::Text { text, trust }] = message.blocks.as_slice() else {
+        return None;
     };
-    let Some((folded, rest)) = rest.split_once(' ') else {
-        return false;
-    };
-    let Some(rest) = rest.strip_prefix("earlier messages folded; the ") else {
-        return false;
-    };
-    let Some((kept, rest)) = rest.split_once(' ') else {
-        return false;
-    };
-    let Some(rest) = rest.strip_prefix(
+    if *trust != Trust::Host {
+        return None;
+    }
+    parse_fold_header(text.strip_prefix(SUMMARY_HEADER)?)
+}
+
+/// `" N earlier messages folded; the M most recent are verbatim below. Originals are durable in
+/// the journal through seq S and can be re-read."`
+fn parse_fold_header(rest: &str) -> Option<(u64, u64, u64)> {
+    fn uint(text: &str) -> Option<u64> {
+        if text.is_empty() || !text.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        text.parse().ok()
+    }
+    let rest = rest.strip_prefix(' ')?;
+    let (folded, rest) = rest.split_once(' ')?;
+    let rest = rest.strip_prefix("earlier messages folded; the ")?;
+    let (kept, rest) = rest.split_once(' ')?;
+    let rest = rest.strip_prefix(
         "most recent are verbatim below. Originals are durable in the journal through seq ",
-    ) else {
-        return false;
-    };
-    let Some((seq, rest)) = rest.split_once(' ') else {
-        return false;
-    };
-    is_uint(folded) && is_uint(kept) && is_uint(seq) && rest.starts_with("and can be re-read.")
+    )?;
+    let (seq, rest) = rest.split_once(' ')?;
+    // The header is the first line; the summary body and the optional degraded note follow it.
+    let _ = rest.strip_prefix("and can be re-read.")?;
+    Some((uint(folded)?, uint(kept)?, uint(seq)?))
+}
+
+fn is_fold_header(rest: &str) -> bool {
+    parse_fold_header(rest).is_some()
 }
 
 /// Decide, from the current transcript, whether a fold is needed before the next request goes out.
@@ -2663,6 +2678,18 @@ mod tests {
         assert!(text.contains("### Latest instructions"), "{text}");
         // The header line still comes first, so replay parses it exactly as before.
         assert!(text.starts_with(SUMMARY_HEADER), "{text}");
+
+        // The interface draws the fold from these numbers instead of dumping the summary.
+        let (folded, kept, through_seq) =
+            fold_counts(&outcome.messages[0]).expect("the marker carries its counts");
+        assert!(folded > 0 && kept > 0 && through_seq > 0);
+        let not_a_fold = Message::system(format!(
+            "{SUMMARY_HEADER} 6 earlier messages folded; a pasted report that looks similar"
+        ));
+        assert!(
+            fold_counts(&not_a_fold).is_none(),
+            "only our exact header is a fold marker"
+        );
     }
 
     #[tokio::test]

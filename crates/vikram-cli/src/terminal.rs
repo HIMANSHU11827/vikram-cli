@@ -1511,6 +1511,10 @@ fn execute(handle: &RuntimeHandle, app: &mut App, command: UiCommand) {
                 view.clear_transcript();
             }
         }
+        UiCommand::ShowHistory { session } => match handle.history(&session) {
+            Ok(messages) => app.open_info("Conversation history", history_lines(&messages)),
+            Err(err) => report(app, err),
+        },
         UiCommand::ForgetMemory { scope, key } => match handle.memory_delete(&key, &scope) {
             Ok(true) => app.push_notice(NoticeLevel::Info, format!("forgot {scope}/{key}")),
             Ok(false) => {
@@ -1637,6 +1641,80 @@ fn select(app: &mut App, id: &SessionId) {
 
 fn report(app: &mut App, err: vikram_runtime::RuntimeError) {
     app.push_notice(vikram_runtime::types::NoticeLevel::Error, err.to_string());
+}
+
+/// A stored transcript as text a reader can scroll. Folds are skipped: they are the model's
+/// working note, and this view exists precisely to show the conversation they replaced.
+fn history_lines(messages: &[vikram_contracts::Message]) -> Vec<String> {
+    /// One tool result can be megabytes; the history panel is a conversation view, not a log
+    /// tail, so a long body is cut and the cut is stated.
+    const MESSAGE_CAP: usize = 2_000;
+    use vikram_contracts::Role;
+    let mut lines = Vec::new();
+    for message in messages {
+        if vikram_runtime::compaction::is_compaction_summary(message) {
+            continue;
+        }
+        let body = message.text_body();
+        let body = body.trim();
+        if body.is_empty() {
+            continue;
+        }
+        let body = if body.chars().count() > MESSAGE_CAP {
+            format!(
+                "{}…\n(truncated at {MESSAGE_CAP} characters)",
+                body.chars().take(MESSAGE_CAP).collect::<String>()
+            )
+        } else {
+            body.to_owned()
+        };
+        let who = match message.role {
+            Role::User => "you",
+            Role::Assistant => "vikram",
+            Role::Tool => "tool",
+            Role::System => "note",
+        };
+        lines.push(format!("{who}:"));
+        for line in wrap_text(&body, 74) {
+            lines.push(format!("  {line}"));
+        }
+        lines.push(String::new());
+    }
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    if lines.is_empty() {
+        lines.push("! the journal holds no readable messages for this conversation".to_owned());
+    }
+    lines
+}
+
+/// Break prose at word boundaries so the history panel does not clip a long line. Existing line
+/// breaks are preserved; a word longer than the width is left intact rather than cut.
+fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for paragraph in text.lines() {
+        if paragraph.trim().is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut line = String::new();
+        for word in paragraph.split_whitespace() {
+            if line.is_empty() {
+                line.push_str(word);
+            } else if line.chars().count() + 1 + word.chars().count() <= width {
+                line.push(' ');
+                line.push_str(word);
+            } else {
+                out.push(std::mem::take(&mut line));
+                line.push_str(word);
+            }
+        }
+        if !line.is_empty() {
+            out.push(line);
+        }
+    }
+    out
 }
 
 /// The words `/companion` accepts, in the order the notice lists them.
@@ -3835,9 +3913,12 @@ fn run_action(app: &mut App, session: &SessionId, name: &str) {
             });
             app.push_notice(
                 NoticeLevel::Info,
-                "cleared this view; the stored conversation is untouched — /sessions brings it back",
+                "cleared this view; the stored conversation is untouched — /history reads it",
             );
         }
+        "history" => app.commands.push(UiCommand::ShowHistory {
+            session: session.clone(),
+        }),
         "new" => {
             app.commands.push(UiCommand::NewSession);
         }

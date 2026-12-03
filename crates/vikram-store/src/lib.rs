@@ -687,8 +687,9 @@ pub const MAX_JOURNAL_PAYLOAD_BYTES: usize = 1_048_576;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JournalPruneReport {
     /// Journal rows deleted: entries whose `session` has no `sessions` row and whose `ts_ms` is
-    /// older than the cutoff (unreachable), plus entries at or below a session's
-    /// `session_compaction.prunable_through_seq` (covered by a journalled compaction marker).
+    /// older than the cutoff (unreachable), plus entries older than the cutoff and at or below a
+    /// session's `session_compaction.prunable_through_seq` (covered by a journalled compaction
+    /// marker).
     pub deleted: u64,
     /// Rows kept because their session still exists and no compaction marker covers them.
     /// Archived sessions keep their journal too — unarchiving resumes the same transcript.
@@ -5075,23 +5076,29 @@ impl Store {
     /// swept while its runtime still holds the id.
     ///
     /// The second part is the deep prune: rows with `seq <= session_compaction.prunable_through_seq`
-    /// are deleted for any session that has one. That marker is written only after its compaction
-    /// record commits, so every deleted row is covered by a summary the surviving marker row
-    /// (always at a higher seq) replays. Journal seqs are contiguous from 1, so the deleted
-    /// prefix shows up as a gap on replay and `project_from_journal` applies the summary without
-    /// draining originals that no longer exist. Everything else stays: `effect` ids still dedupe
-    /// retried appends, and sessions without a compaction marker keep their whole journal.
+    /// are deleted for any session that has one, once they also pass the same age floor. That
+    /// marker is written only after its compaction record commits, so every deleted row is covered
+    /// by a summary the surviving marker row (always at a higher seq) replays. Waiting for the
+    /// age floor is what keeps a folded conversation readable: pruning the moment a fold commits
+    /// made the words vanish from view even though the operator could still scroll to them a
+    /// minute earlier. Journal seqs are contiguous from 1, so the deleted prefix shows up as a gap
+    /// on replay and `project_from_journal` applies the summary without draining originals that no
+    /// longer exist. Everything else stays: `effect` ids still dedupe retried appends, and
+    /// sessions without a compaction marker keep their whole journal.
     pub fn prune_journal(&self, now_ms: u64, max_age_ms: u64) -> Result<JournalPruneReport> {
         let cutoff = now_ms.saturating_sub(max_age_ms) as i64;
         let conn = self.lock();
         let deleted = conn.execute(
             "DELETE FROM journal
-             WHERE (ts_ms < ?1 AND session NOT IN (SELECT id FROM sessions))
-                OR EXISTS (
-                    SELECT 1 FROM session_compaction sc
-                    WHERE sc.session = journal.session
-                      AND journal.seq <= sc.prunable_through_seq
-                )",
+             WHERE ts_ms < ?1
+               AND (
+                    session NOT IN (SELECT id FROM sessions)
+                    OR EXISTS (
+                        SELECT 1 FROM session_compaction sc
+                        WHERE sc.session = journal.session
+                          AND journal.seq <= sc.prunable_through_seq
+                    )
+               )",
             params![cutoff],
         )? as u64;
         let kept_sessions = count_where(
@@ -7580,6 +7587,47 @@ mod tests {
         assert_eq!(store.prunable_through_seq(&session.id).unwrap(), Some(4));
         let report = store.prune_journal(1_000_000, 1).unwrap();
         assert_eq!(report.deleted, 0, "nothing left inside the covered span");
+    }
+
+    #[test]
+    fn a_folded_prefix_stays_readable_until_the_age_floor() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store
+            .create_session("folded", Path::new("/work"), None, 1)
+            .unwrap();
+        let journal = store.journal();
+        for i in 0..6u64 {
+            journal
+                .append(
+                    &NewRecord::new(
+                        session.id.clone(),
+                        RecordKind::Message,
+                        serde_json::json!({"i": i}),
+                    )
+                    .at(1_000 + i),
+                )
+                .unwrap();
+        }
+        store.note_session_compaction(&session.id, 4).unwrap();
+
+        // The fold is fresh: the retention window has not passed, so nothing is deleted and the
+        // operator can still read the messages the model stopped being sent.
+        let report = store.prune_journal(1_000, 500).unwrap();
+        assert_eq!(report.deleted, 0);
+        assert_eq!(store.replay_messages(&session.id).unwrap().len(), 6);
+
+        // Once the covered rows are older than the window, the deep prune still bounds the table.
+        let report = store.prune_journal(2_000, 500).unwrap();
+        assert_eq!(report.deleted, 4, "only the covered prefix ages out");
+        assert_eq!(
+            store
+                .replay_messages(&session.id)
+                .unwrap()
+                .iter()
+                .map(|record| record.seq)
+                .collect::<Vec<_>>(),
+            vec![5, 6]
+        );
     }
 
     #[test]

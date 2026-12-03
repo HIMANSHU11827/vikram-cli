@@ -82,6 +82,12 @@ pub const COMMANDS: &[Command] = &[
         outcome: Outcome::Action,
     },
     Command {
+        name: "history",
+        aliases: &["transcript"],
+        description: "Read this conversation's full stored transcript",
+        outcome: Outcome::Action,
+    },
+    Command {
         name: "tasks",
         aliases: &[],
         description: "Background tasks; choosing one stops it",
