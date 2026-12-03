@@ -39,6 +39,24 @@ vikram desktop
   TUI is not left waiting.
 - Closing the window stops the child.
 
+## Landing screen
+
+An untouched session opens on the landing screen, in the shape OpenCode uses: the Vikram mascot,
+the VIKRAM wordmark, and a left-bar prompt with the current posture under it. The prompt is the
+real input — typing keeps the screen up and shows the draft in the box; the first turn leaves it
+for the transcript. The footer carries the working directory, the shortcuts, and the runtime
+state.
+
+The same screen appears in the TUI, the web terminal, and the native window, because all three
+draw the same TUI.
+
+## Session view
+
+A session adds a details column on the right: context usage, MCP counts, token usage, and the
+provider/model. The operator's messages carry the same left bar as the prompt, and the composer
+keeps the posture and model on a line beneath the draft. A fresh home shows `unset` rather than
+inventing a provider or model.
+
 ## Fonts
 
 The window loads, in order:

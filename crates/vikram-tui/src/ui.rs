@@ -53,11 +53,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // A notice is feedback the operator asked for by pressing something. It gets a row of its own
     // directly above the input so it can never be confused with the transcript or the status line.
     let show_notice = app.live_notice().is_some();
-    let regions = layout::layout(
+    let welcome_state = widgets::welcome::is_welcome(app);
+    let show_details = app
+        .display_session()
+        .is_some_and(|session| !session.messages.is_empty() || !session.activity.is_empty());
+    let regions = layout::layout_with_details(
         area,
         &app.layout,
         show_hive,
         show_bots,
+        show_details,
         input_lines,
         show_notice,
     );
@@ -114,6 +119,18 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         conversation.height,
     ));
 
+    let welcome_area = if welcome_state {
+        let bottom = regions.input.y + regions.input.height;
+        Rect {
+            y: regions.conversation.y,
+            height: bottom.saturating_sub(regions.conversation.y),
+            ..regions.conversation
+        }
+    } else {
+        conversation
+    };
+    let welcome = welcome_state && widgets::welcome::fits(welcome_area, app);
+
     let thought_hits = match app.display_session() {
         // A session that has not said anything yet is the same state as no session at all from the
         // operator's side: an empty area with a cursor in the input. Both get the card. Activity is
@@ -125,7 +142,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             // The card is for an empty box. The moment a prefix opens its list the operator is
             // already working, and two surfaces fighting over the same rows read as a drawing bug.
             if app.suggestions.is_none() {
-                render_empty(frame, conversation, &theme);
+                if welcome {
+                    widgets::welcome::render(frame, welcome_area, app, &theme);
+                } else if app
+                    .display_session()
+                    .is_none_or(|session| session.editor.is_empty())
+                {
+                    render_empty(frame, conversation, &theme);
+                }
             }
             Vec::new()
         }
@@ -142,18 +166,29 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if let Some(bots_area) = regions.bots {
         widgets::bots_panel(frame, bots_area, app, &theme);
     }
+    if let Some(details_area) = regions.details {
+        widgets::details_panel(frame, details_area, app, &theme);
+    }
 
     if let Some(notice_area) = regions.notice {
         widgets::plasma(frame, notice_area, app, &theme);
     }
 
-    render_input(frame, regions.input, app, &theme);
+    if !welcome {
+        render_input(frame, regions.input, app, &theme);
+    }
     if app.suggestions.is_some() {
         widgets::suggestions_popup(frame, regions.input, app, &theme);
     }
-    widgets::status_bar(frame, regions.status, app, &theme);
+    if welcome {
+        widgets::welcome::status(frame, regions.status, app, &theme);
+    } else {
+        widgets::status_bar(frame, regions.status, app, &theme);
+    }
 
-    if let Some(shortcuts_area) = regions.shortcuts {
+    if let Some(shortcuts_area) = regions.shortcuts
+        && !welcome
+    {
         widgets::shortcuts(frame, shortcuts_area, app, &theme);
     }
 
@@ -250,13 +285,10 @@ fn preview(text: &str) -> String {
 }
 
 fn render_input(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
-    if area.width == 0 || area.height == 0 {
+    if area.width < 2 || area.height == 0 {
         return;
     }
     let focused = app.focus == Focus::Input;
-    // The composer is a strip, not a box: a full-width band with square edges that brightens while
-    // the keyboard can land in it. The fill separates it from the transcript, so no frame is drawn
-    // and no column is spent on a border the operator has to read past.
     let band = if focused {
         theme.prompt_band
     } else {
@@ -270,8 +302,27 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         return;
     };
     let editor = &session.editor;
-    let prompt_width: u16 = 2;
-    let visible_rows = area.height as usize;
+
+    let bar = if theme.ascii { "|" } else { "┃" };
+    for y in area.y..area.y + area.height {
+        if let Some(cell) = frame.buffer_mut().cell_mut((area.x, y)) {
+            cell.set_symbol(bar);
+            cell.set_style(
+                Style::default()
+                    .fg(theme.accent)
+                    .bg(band)
+                    .add_modifier(Modifier::BOLD),
+            );
+        }
+    }
+    let text_area = Rect {
+        x: area.x + 1,
+        y: area.y,
+        width: area.width - 1,
+        height: area.height,
+    };
+    let prefix: u16 = 3;
+    let visible_rows = (area.height as usize).saturating_sub(2).max(1);
 
     // A queued or steered follow-up is the one thing the operator must not lose sight of while
     // typing, so it takes the right margin ahead of everything else.
@@ -301,20 +352,20 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         let placeholder = "Type your message...";
         let mut spans = vec![
             Span::styled(
-                theme.prompt(),
+                " ❯ ",
                 Style::default()
                     .fg(theme.accent)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::raw(" "),
             Span::styled(placeholder, Style::default().fg(theme.faint)),
         ];
         let (right, right_style) = match &tag {
             Some(tag) => (tag.as_str(), Style::default().fg(theme.accent_dim)),
             None => (hint, theme.muted()),
         };
-        let used = prompt_width as usize + UnicodeWidthStr::width(placeholder);
-        let pad = (area.width as usize).saturating_sub(used + UnicodeWidthStr::width(right) + 2);
+        let used = prefix as usize + UnicodeWidthStr::width(placeholder);
+        let pad =
+            (text_area.width as usize).saturating_sub(used + UnicodeWidthStr::width(right) + 2);
         if pad >= 1 {
             spans.push(Span::raw(" ".repeat(pad)));
             spans.push(Span::styled(right.to_owned(), right_style));
@@ -324,10 +375,7 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     } else {
         let (row, _col) = editor.cursor();
         let cursor_x = editor.cursor_x();
-        // Every rendered row carries a two-cell prefix (the prompt glyph or two spaces), so the
-        // cursor's cell is prefix + display width before it. When that passes the right edge the
-        // whole band pans left — without this a long line loses the cursor entirely.
-        hscroll = (prompt_width as usize + cursor_x + 1).saturating_sub(area.width as usize);
+        hscroll = (prefix as usize + cursor_x + 1).saturating_sub(text_area.width as usize);
         let top = row.saturating_sub(visible_rows.saturating_sub(1));
         let end = (top + visible_rows).min(editor.line_count());
         for index in top..end {
@@ -336,17 +384,14 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
             };
             let opener = lines.is_empty();
             let mut spans = if opener {
-                vec![
-                    Span::styled(
-                        theme.prompt(),
-                        Style::default()
-                            .fg(theme.accent)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw(" "),
-                ]
+                vec![Span::styled(
+                    " ❯ ",
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                )]
             } else {
-                vec![Span::raw("  ")]
+                vec![Span::raw("   ")]
             };
             spans.push(Span::styled(
                 text.to_owned(),
@@ -356,8 +401,8 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
                 let right = tag
                     .clone()
                     .unwrap_or_else(|| app.send_mode.label().to_owned());
-                let used = prompt_width as usize + UnicodeWidthStr::width(text);
-                let pad = (area.width as usize)
+                let used = prefix as usize + UnicodeWidthStr::width(text);
+                let pad = (text_area.width as usize)
                     .saturating_sub(used + UnicodeWidthStr::width(right.as_str()) + 2);
                 if pad >= 1 {
                     spans.push(Span::raw(" ".repeat(pad)));
@@ -374,20 +419,45 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
 
     frame.render_widget(
         Paragraph::new(lines).scroll((0, u16::try_from(hscroll).unwrap_or(u16::MAX))),
-        area,
+        text_area,
+    );
+
+    let provider = app.metrics.provider.as_deref().unwrap_or("unset");
+    let model = app
+        .metrics
+        .model
+        .as_deref()
+        .or_else(|| {
+            app.display_session()
+                .and_then(|session| session.model.as_deref())
+        })
+        .unwrap_or("unset");
+    let meta = if provider == "unset" && model == "unset" {
+        format!("   {} · model unset", app.mode.label())
+    } else {
+        format!("   {} · {} {}", app.mode.label(), provider, model)
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(meta, theme.muted()))),
+        Rect {
+            x: text_area.x,
+            y: area.y + area.height.saturating_sub(2),
+            width: text_area.width,
+            height: 1,
+        },
     );
 
     let y = area
         .y
         .saturating_add(cursor_row)
-        .min(area.y + area.height.saturating_sub(1));
+        .min(area.y + area.height.saturating_sub(2));
     if focused && !editor.is_empty() {
-        let x = (area.x as usize + prompt_width as usize + editor.cursor_x())
+        let x = (text_area.x as usize + prefix as usize + editor.cursor_x())
             .saturating_sub(hscroll)
             .min(area.x as usize + area.width as usize - 1) as u16;
         frame.set_cursor_position((x, y));
     } else if focused {
-        frame.set_cursor_position((area.x + prompt_width, y));
+        frame.set_cursor_position((text_area.x + prefix, area.y));
     }
 }
 
@@ -474,7 +544,7 @@ mod tests {
         );
         assert_eq!(
             app.conversation_rect,
-            Some((0, 1, 100, 23)),
+            Some((0, 1, 100 - layout::bots_width(100), 23)),
             "the strip takes one transcript row and nothing else"
         );
     }
@@ -506,7 +576,7 @@ mod tests {
         );
         assert_eq!(
             app.conversation_rect,
-            Some((0, 1, 100, 24)),
+            Some((0, 1, 100 - layout::bots_width(100), 24)),
             "a session that never planned renders exactly as it did before"
         );
     }

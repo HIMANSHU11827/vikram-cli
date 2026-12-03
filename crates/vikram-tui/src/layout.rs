@@ -15,6 +15,9 @@ pub struct Regions {
     pub hive: Option<Rect>,
     /// `None` when the panel is collapsed or no bots.
     pub bots: Option<Rect>,
+    /// The session details column (context, MCP, token usage). `None` on the landing screen,
+    /// when panels are hidden, or when hive/bots already own the column.
+    pub details: Option<Rect>,
     /// One line of feedback directly above the input. `None` when nothing is happening.
     pub notice: Option<Rect>,
     pub input: Rect,
@@ -116,6 +119,26 @@ pub fn layout(
     input_lines: usize,
     show_notice: bool,
 ) -> Regions {
+    layout_with_details(
+        area,
+        prefs,
+        show_hive,
+        show_bots,
+        false,
+        input_lines,
+        show_notice,
+    )
+}
+
+pub fn layout_with_details(
+    area: Rect,
+    prefs: &LayoutPrefs,
+    show_hive: bool,
+    show_bots: bool,
+    show_details: bool,
+    input_lines: usize,
+    show_notice: bool,
+) -> Regions {
     let compact = area.height < BOTS_COLLAPSE_HEIGHT;
     let max_input = if prefs.compact() { 5 } else { 10 };
     let input_height = ((input_lines.max(1) as u16) + 2).clamp(3, max_input);
@@ -138,8 +161,14 @@ pub fn layout(
         main_height,
     );
 
+    let show_details = show_details
+        && prefs.panels != "hidden"
+        && !show_hive
+        && !show_bots
+        && area.width >= 100
+        && main_height >= 8;
     let panel_visible = prefs.panels != "hidden"
-        && (show_hive || show_bots)
+        && (show_hive || show_bots || show_details)
         && area.width >= BOTS_MIN_WIDTH
         && main_height >= 4;
     let (conversation, panel) = if panel_visible {
@@ -173,24 +202,27 @@ pub fn layout(
     } else {
         (main, None)
     };
-    // Split panel vertically between hive and bots.
-    let (hive, bots) = if let Some(p) = panel {
-        if show_hive && show_bots {
+    // Split the column between hive and bots, or hand the whole column to the session details.
+    let (hive, bots, details) = if let Some(p) = panel {
+        if show_details {
+            (None, None, Some(p))
+        } else if show_hive && show_bots {
             let hive_height = (p.height / 2).max(3).min(p.height.saturating_sub(3));
             let bots_height = p.height.saturating_sub(hive_height);
             (
                 Some(Rect::new(p.x, p.y, p.width, hive_height)),
                 Some(Rect::new(p.x, p.y + hive_height, p.width, bots_height)),
+                None,
             )
         } else if show_hive {
-            (Some(p), None)
+            (Some(p), None, None)
         } else if show_bots {
-            (None, Some(p))
+            (None, Some(p), None)
         } else {
-            (None, None)
+            (None, None, None)
         }
     } else {
-        (None, None)
+        (None, None, None)
     };
 
     let mut y = area.y + tabs_height + main_height;
@@ -217,6 +249,7 @@ pub fn layout(
         conversation,
         hive,
         bots,
+        details,
         notice,
         input,
         status,
@@ -240,9 +273,28 @@ mod tests {
             false,
         );
         assert!(regions.bots.is_some());
+        assert!(regions.details.is_none());
         let bots = regions.bots.unwrap();
         assert!(bots.width >= 24 && bots.width <= 40);
         assert_eq!(regions.conversation.width + bots.width, 120);
+    }
+
+    #[test]
+    fn a_wide_session_gets_the_details_column() {
+        let regions = layout_with_details(
+            Rect::new(0, 0, 120, 40),
+            &LayoutPrefs::default(),
+            false,
+            false,
+            true,
+            1,
+            false,
+        );
+        let details = regions.details.expect("details");
+        assert!(details.width >= 24 && details.width <= 40);
+        assert_eq!(regions.conversation.width + details.width, 120);
+        assert!(regions.hive.is_none());
+        assert!(regions.bots.is_none());
     }
 
     #[test]

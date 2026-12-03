@@ -2,6 +2,7 @@
 //! be asserted against a `TestBackend` buffer without a terminal.
 
 pub mod conversation;
+pub mod details;
 pub mod image;
 pub mod indent;
 pub mod markdown;
@@ -9,8 +10,10 @@ pub mod panels;
 pub mod payload;
 pub mod picker;
 pub mod preview;
+pub mod welcome;
 
 pub use conversation::{conversation, extract_file_path};
+pub use details::details_panel;
 pub use panels::{
     APPROVAL_ACTIONS, OverlayClick, approval_panel_height, bots_panel, hive_panel, overlay, plasma,
     selection_overlay, session_tabs, shortcuts, status_bar, suggestions_popup,

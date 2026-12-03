@@ -1166,27 +1166,43 @@ pub fn overlay(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     }
 
     if let Overlay::Picker(picker) = &current {
-        // A chooser gets its own width: a model name and its detail do not fit in a 62-column
-        // dialog, and a clipped row is a row the operator cannot tell apart from another. The width
-        // comes from the rows themselves, measured in display columns, then capped by the region.
-        let width = (crate::widgets::wanted_width(picker) + 4)
-            .max(DIALOG_WIDTH.max(112))
-            .min(area.width);
-        let body = crate::widgets::picker_body(picker, theme, width.saturating_sub(4));
-        let height = (body.lines.len() as u16 + 3).min(area.height);
-        let rect = docked(area, width, height);
+        // A chooser is a full-width sheet above the composer, the way OpenCode draws one: a title,
+        // the filter with its count, the rows, and the keys. No frame and no fixed width: a model
+        // name and its detail get the columns they need instead of being clipped to a dialog.
+        let title = match picker.kind {
+            crate::widgets::PickerKind::Model => "Search models",
+            crate::widgets::PickerKind::Command => "Commands",
+            crate::widgets::PickerKind::Provider => "Search providers",
+            crate::widgets::PickerKind::Mcp => "Search integrations",
+            _ => picker.title.as_str(),
+        };
+        let width = area.width;
+        let body = crate::widgets::picker_body(picker, theme, width);
+        let height = (body.lines.len() as u16 + 1).min(area.height);
+        let rect = Rect {
+            x: area.x,
+            y: area.y + area.height.saturating_sub(height),
+            width,
+            height,
+        };
         frame.render_widget(Clear, rect);
-        let block = panel_frame(
-            Line::from(Span::styled(
-                format!(" {} ", crate::widgets::picker_title(picker)),
+        frame
+            .buffer_mut()
+            .set_style(rect, Style::default().bg(theme.surface));
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(" {title}"),
                 Style::default()
                     .fg(theme.accent)
                     .add_modifier(Modifier::BOLD),
-            )),
-            theme,
+            ))),
+            Rect { height: 1, ..rect },
         );
-        let inner = block.inner(rect);
-        frame.render_widget(block, rect);
+        let inner = Rect {
+            y: rect.y + 1,
+            height: rect.height.saturating_sub(1),
+            ..rect
+        };
         frame.render_widget(Paragraph::new(body.lines), inner);
 
         // The rows, so a click can name one. `first_row` is the only thing that knows where the

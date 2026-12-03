@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -769,7 +769,10 @@ fn push_user(
 /// edge to edge so the ask reads as one owned line.
 fn compose_prompt_row(theme: &Theme, width: usize, body: Option<Line<'static>>) -> Line<'static> {
     let band = Style::default().bg(theme.prompt_band);
+    let bar = if theme.ascii { "|" } else { "┃" };
     let mut spans = vec![
+        Span::styled(" ", band),
+        Span::styled(bar, band.fg(theme.accent).add_modifier(Modifier::BOLD)),
         Span::styled(" ", band),
         Span::styled(theme.prompt(), band.fg(theme.accent)),
         Span::styled(" ", band),
