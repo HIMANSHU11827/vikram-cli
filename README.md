@@ -316,6 +316,7 @@ vikram link …           # link API for remote devices (serve, token add/rm/lis
 vikram evolution …      # learning loop (status, proposals, mapek, cycle)
 vikram plugins|skills|mcp|tools …
 vikram presets providers|use|provider-add|provider-remove   # endpoint catalogue
+vikram voice setup    # Whisper/Cactus + Piper, downloaded and configured
 vikram doctor [--fix]  # real checks, safe reversible repairs
 vikram config|allow|presets|learning …
 ```

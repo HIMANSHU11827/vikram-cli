@@ -127,6 +127,25 @@ pub enum VoiceAction {
         #[command(subcommand)]
         action: VoiceModelAction,
     },
+    /// Download and configure the local voice stack (Cactus/Whisper + Piper).
+    Setup {
+        /// `auto` (Cactus if installed, else whisper), `cactus`, or a wavo hub name such as
+        /// `whisper-base.en`.
+        #[arg(long, default_value = "auto", value_name = "ASR")]
+        asr: String,
+        /// wavo quantization: q8_0, q4_k_m, q5_k_m, q6_k or f16.
+        #[arg(long, value_name = "QUANT")]
+        quant: Option<String>,
+        /// Piper voice (`locale-name-quality`), or `none` to leave TTS alone.
+        #[arg(long, default_value = "en_US-lessac-medium", value_name = "VOICE")]
+        tts: String,
+        /// Do not download the Piper runtime; use the `piper` already on PATH.
+        #[arg(long)]
+        no_piper_runtime: bool,
+        /// Accept the downloads without prompting.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -891,6 +910,258 @@ fn model_command(action: VoiceModelAction) -> Result<(), String> {
     }
 }
 
+/// Download and configure a working local stack. Cactus stays the default when its engine is
+/// installed (its own downloader fetches the weights); otherwise a wavo Whisper model is pulled.
+/// Piper is installed beside the models when it is not already on `PATH`.
+fn setup_command(
+    asr: &str,
+    quant: Option<&str>,
+    tts: &str,
+    no_piper_runtime: bool,
+    yes: bool,
+) -> Result<(), String> {
+    let mut config = VoiceConfig::load().map_err(|err| err.to_string())?;
+    let requested = asr.trim().to_ascii_lowercase();
+    let cactus_installed = vikram_voice::which("cactus").is_some();
+    let use_cactus = match requested.as_str() {
+        "auto" => cactus_installed,
+        "cactus" => {
+            if !cactus_installed {
+                return Err(
+                    "the Cactus engine (`cactus`) is not on PATH; install it, or use \
+                     `--asr whisper-base.en`"
+                        .to_owned(),
+                );
+            }
+            true
+        }
+        _ => false,
+    };
+    let whisper = if requested.is_empty() || requested == "auto" || requested == "cactus" {
+        vikram_voice::DEFAULT_MODEL
+    } else {
+        asr.trim()
+    };
+    if !yes {
+        confirm_downloads(use_cactus, whisper, tts)?;
+    }
+
+    if use_cactus {
+        eprintln!("voice: downloading Cactus Whistle with `cactus download whistle`");
+        let status = std::process::Command::new("cactus")
+            .args(["download", "whistle"])
+            .status()
+            .map_err(|error| format!("cannot run cactus: {error}"))?;
+        if !status.success() {
+            return Err("`cactus download whistle` failed; see its output above".to_owned());
+        }
+        config.asr_engine = AsrEngineChoice::Cactus;
+        config.cactus_enabled = true;
+        config.asr_model = PathBuf::new();
+        println!("asr: cactus (whistle)");
+    } else {
+        let dir = models_root(&config);
+        let quant =
+            Quant::parse(quant.unwrap_or(&config.asr_quant)).map_err(|err| err.to_string())?;
+        eprintln!("voice: pulling {whisper} ({quant}) into {}", dir.display());
+        let path = Hub::at(&dir)
+            .pull_quant(whisper, quant, |_| std::ops::ControlFlow::Continue(()))
+            .map_err(|err| err.to_string())?;
+        config.asr_engine = AsrEngineChoice::Wavo;
+        config.cactus_enabled = false;
+        config.asr_model = path.clone();
+        println!("asr: whisper {whisper} ({})", path.display());
+    }
+
+    if !tts.eq_ignore_ascii_case("none") {
+        let voices = models_root(&config).join("piper");
+        std::fs::create_dir_all(&voices)
+            .map_err(|error| format!("cannot create {}: {error}", voices.display()))?;
+        let voice = download_piper_voice(tts, &voices)?;
+        let helper = if vikram_voice::which("piper").is_some() {
+            // A system Piper is preferable to a second copy; don't download one.
+            "piper".to_owned()
+        } else if no_piper_runtime {
+            return Err(
+                "piper is not on PATH and --no-piper-runtime was given; install it or drop the \
+                 flag"
+                    .to_owned(),
+            );
+        } else {
+            install_piper()?.display().to_string()
+        };
+        config.tts_voice = Some(voice.clone());
+        config.tts_helper = helper;
+        config.tts_provider = "vikram".to_owned();
+        config.tts_enabled = true;
+        println!("tts: piper {tts} ({})", voice.display());
+    }
+
+    config.enabled = true;
+    let saved = config.save().map_err(|err| err.to_string())?;
+    println!("saved {}", saved.display());
+    let status = probe(&config);
+    for line in status.lines() {
+        println!("{line}");
+    }
+    println!("next: vikram voice say --enable \"hello\"");
+    Ok(())
+}
+
+fn confirm_downloads(cactus: bool, whisper: &str, tts: &str) -> Result<(), String> {
+    use std::io::{IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        return Err("pass --yes to accept the downloads when stdin is not a terminal".to_owned());
+    }
+    println!("voice setup will download:");
+    if cactus {
+        println!("  ASR  Cactus Whistle (via `cactus download whistle`)");
+    } else {
+        println!("  ASR  wavo Whisper {whisper}");
+    }
+    if !tts.eq_ignore_ascii_case("none") {
+        println!("  TTS  Piper {tts}, and the Piper runtime if it is not on PATH");
+    }
+    print!("proceed? [y/N] ");
+    std::io::stdout()
+        .flush()
+        .map_err(|error| error.to_string())?;
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .map_err(|error| error.to_string())?;
+    if matches!(answer.trim(), "y" | "Y" | "yes" | "YES") {
+        Ok(())
+    } else {
+        Err("cancelled".to_owned())
+    }
+}
+
+/// `https://huggingface.co/rhasspy/piper-voices/...` for a `locale-name-quality` voice. Pure so
+/// the URL shape is tested without a download.
+fn piper_urls(name: &str) -> Result<(String, String), String> {
+    let parts: Vec<&str> = name.split('-').collect();
+    if parts.len() != 3 || !parts[0].contains('_') || parts[1].is_empty() || parts[2].is_empty() {
+        return Err(format!(
+            "voice `{name}` is not `locale-name-quality`, e.g. en_US-lessac-medium"
+        ));
+    }
+    let locale = parts[0];
+    let language = locale.split('_').next().unwrap_or(locale);
+    let base = format!(
+        "https://huggingface.co/rhasspy/piper-voices/resolve/main/{language}/{locale}/{}/{}/{name}.onnx",
+        parts[1], parts[2]
+    );
+    Ok((base.clone(), format!("{base}.json")))
+}
+
+fn download_piper_voice(name: &str, dir: &Path) -> Result<PathBuf, String> {
+    let (onnx_url, json_url) = piper_urls(name)?;
+    let onnx = dir.join(format!("{name}.onnx"));
+    let json = dir.join(format!("{name}.onnx.json"));
+    if !onnx.is_file() {
+        download(&onnx_url, &onnx)?;
+    }
+    if !json.is_file() {
+        download(&json_url, &json)?;
+    }
+    Ok(onnx)
+}
+
+fn download(url: &str, destination: &Path) -> Result<(), String> {
+    if let Some(parent) = destination.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+    }
+    eprintln!("voice: downloading {url}");
+    let status = std::process::Command::new("curl")
+        .args(["-fL", "--retry", "2", "-o"])
+        .arg(destination)
+        .arg(url)
+        .status()
+        .map_err(|error| format!("cannot run curl: {error}"))?;
+    if !status.success() {
+        return Err(format!("download failed: {url}"));
+    }
+    let size = std::fs::metadata(destination)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    if size == 0 {
+        return Err(format!(
+            "download wrote an empty file: {}",
+            destination.display()
+        ));
+    }
+    Ok(())
+}
+
+/// The prebuilt Piper release for this platform. Windows has a zip that this build does not
+/// extract; the message says so instead of pretending.
+fn piper_release() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => Some(
+            "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_linux_x86_64.tar.gz",
+        ),
+        ("linux", "aarch64") => Some(
+            "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_linux_aarch64.tar.gz",
+        ),
+        ("macos", "aarch64") => Some(
+            "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_macos_aarch64.tar.gz",
+        ),
+        ("macos", "x86_64") => Some(
+            "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_macos_x64.tar.gz",
+        ),
+        _ => None,
+    }
+}
+
+/// Unpack Piper under `$VIKRAM_HOME/tools/piper` and return the wrapper that sets the library and
+/// data paths before exec'ing it. The wrapper is what `tts_helper` points at, so the existing
+/// synth path needs no special case.
+fn install_piper() -> Result<PathBuf, String> {
+    let root = vikram_runtime::config::vikram_home()
+        .join("tools")
+        .join("piper");
+    let wrapper = root.join("piper-wrapper");
+    if wrapper.is_file() {
+        return Ok(wrapper);
+    }
+    let url = piper_release().ok_or_else(|| {
+        "no prebuilt Piper for this platform; install piper and rerun with --no-piper-runtime"
+            .to_owned()
+    })?;
+    let tools = root.parent().expect("tools path has a parent");
+    std::fs::create_dir_all(tools)
+        .map_err(|error| format!("cannot create {}: {error}", tools.display()))?;
+    let archive = tools.join("piper.tar.gz");
+    download(url, &archive)?;
+    let status = std::process::Command::new("tar")
+        .arg("xzf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(tools)
+        .status()
+        .map_err(|error| format!("cannot run tar: {error}"))?;
+    let _ = std::fs::remove_file(&archive);
+    if !status.success() || !root.join("piper").is_file() {
+        return Err("the Piper archive did not contain piper/piper".to_owned());
+    }
+    let script = "#!/bin/sh\n\
+DIR=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n\
+export LD_LIBRARY_PATH=\"$DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"\n\
+export DYLD_LIBRARY_PATH=\"$DIR${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}\"\n\
+export ESPEAK_DATA_PATH=\"$DIR/espeak-ng-data\"\n\
+exec \"$DIR/piper\" \"$@\"\n";
+    std::fs::write(&wrapper, script)
+        .map_err(|error| format!("cannot write {}: {error}", wrapper.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755));
+    }
+    Ok(wrapper)
+}
+
 pub fn config_command(action: VoiceConfigAction) -> Result<(), String> {
     match action {
         VoiceConfigAction::Show => print!("{}", render_show()?),
@@ -1021,6 +1292,13 @@ pub fn run(action: VoiceAction) -> Result<(), String> {
         }
         VoiceAction::Config { action } => config_command(action),
         VoiceAction::Model { action } => model_command(action),
+        VoiceAction::Setup {
+            asr,
+            quant,
+            tts,
+            no_piper_runtime,
+            yes,
+        } => setup_command(&asr, quant.as_deref(), &tts, no_piper_runtime, yes),
         VoiceAction::Status { asr_model } => {
             let base = VoiceConfig::load().map_err(|err| err.to_string())?;
             let config = config(
@@ -1287,6 +1565,25 @@ fn wav_pcm(bytes: &[u8]) -> Result<Vec<i16>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn piper_voice_urls_follow_the_hub_layout() {
+        let (onnx, json) = super::piper_urls("en_US-lessac-medium").expect("valid name");
+        assert!(
+            onnx.ends_with("/en/en_US/lessac/medium/en_US-lessac-medium.onnx"),
+            "{onnx}"
+        );
+        assert_eq!(json, format!("{onnx}.json"));
+        assert!(super::piper_urls("bad-name").is_err());
+        assert!(super::piper_urls("en_US-lessac").is_err());
+    }
+
+    #[test]
+    fn a_prebuilt_piper_exists_for_the_common_unix_targets() {
+        if matches!(std::env::consts::OS, "linux" | "macos") {
+            assert!(super::piper_release().is_some());
+        }
+    }
+
     use super::*;
     use vikram_runtime::config::lock_security_env;
 

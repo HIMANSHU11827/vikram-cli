@@ -84,7 +84,8 @@ as the foreground process rather than a child of the TUI.
 
 ## Proximity menu and typing
 
-`vikram companion` is not only a display. Bring the pointer near the sphere and a small card
+`vikram companion` is not only a display. Its ears and voice use the local stack; provision it once
+with `vikram voice setup` (Cactus when installed, otherwise Whisper, plus Piper). Bring the pointer near the sphere and a small card
 appears above it with two rows:
 
 - **Type a message** — opens the composer as a speech bubble above the sphere. Type, `Enter` sends

@@ -38,6 +38,12 @@
   WebSocket, and xterm.js. Account sign-in, loopback by default; a non-loopback bind needs
   `--public` plus direct TLS or `--trust-proxy`. The owner console lives at `/admin`. See
   [`web.md`](web.md).
+- `vikram voice setup [--asr auto|cactus|whisper-base.en] [--tts <voice>|none] [--yes]` —
+  provisions the local voice stack. With the Cactus engine installed it runs
+  `cactus download whistle` and keeps Cactus; otherwise it downloads a wavo Whisper model and
+  switches to it. It also downloads a Piper voice and, when `piper` is not on `PATH`, the prebuilt
+  Piper runtime under `$VIKRAM_HOME/tools/piper` with a wrapper that sets its library/data paths.
+  `--tts none` leaves speech alone; a system Piper is preferred over a second copy.
 - `vikram doctor [--fix] [--dry-run]` — local checks (home, store, model, endpoint, key, policy,
   sandbox, MCP, source tree). `--fix` applies safe, reversible repairs: create the home, `.env` and
   workspace, tighten permissions, move an unparseable config or unreadable store aside and rebuild,
