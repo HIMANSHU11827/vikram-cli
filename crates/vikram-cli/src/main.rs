@@ -1170,6 +1170,8 @@ enum SessionsAction {
     },
     /// Rename a session.
     Rename { id: String, title: String },
+    /// Pin a session to a model (new sessions inherit config.model instead).
+    Model { id: String, model: String },
     /// Archive a session (kept, hidden from default listings).
     Archive { id: String },
     /// Duplicate a session's metadata and conversation.
@@ -2117,6 +2119,20 @@ fn sessions(action: SessionsAction) -> std::process::ExitCode {
                     .rename_session(&id, &title, now)
                     .map_err(|e| e.to_string())?;
                 println!("renamed {id} to {title}");
+            }
+            SessionsAction::Model { id, model } => {
+                let id = vikram_contracts::SessionId::new(id);
+                if store.get_session(&id).map_err(|e| e.to_string())?.is_none() {
+                    return Err(format!("session {id} not found"));
+                }
+                let model = model.trim().to_owned();
+                if model.is_empty() {
+                    return Err("a model name cannot be empty".to_owned());
+                }
+                store
+                    .set_session_model(&id, Some(&model), now)
+                    .map_err(|e| e.to_string())?;
+                println!("{id} now runs on {model}");
             }
             SessionsAction::Archive { id } => {
                 let id = vikram_contracts::SessionId::new(id);

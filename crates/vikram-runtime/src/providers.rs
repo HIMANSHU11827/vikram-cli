@@ -154,9 +154,9 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         kind: "openai",
         base_url: "https://integrate.api.nvidia.com/v1",
         api_key_env: "NVIDIA_API_KEY",
-        model: "meta/llama-3.3-70b-instruct",
+        model: "z-ai/glm-5.3-flash",
         access: "free tier",
-        notes: "build.nvidia.com catalog; needs NVIDIA_API_KEY",
+        notes: "build.nvidia.com catalog; models rotate, so check `vikram presets providers`/`/model`",
     },
     ProviderPreset {
         id: "deepseek",
