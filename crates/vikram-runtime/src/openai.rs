@@ -324,7 +324,7 @@ fn quota_window_exhausted(body: &str) -> bool {
 /// without the named field fixes the request where a resend of the same body would fail
 /// identically. Returns the body key to strip.
 fn rejected_optional_field(status: reqwest::StatusCode, body: &str) -> Option<&'static str> {
-    if status != reqwest::StatusCode::BAD_REQUEST {
+    if !matches!(status.as_u16(), 400 | 422) {
         return None;
     }
     let body = body.to_lowercase();
@@ -392,6 +392,17 @@ pub(crate) fn retry_decision(
     if status.as_u16() == 402 || credit_exhausted(body) || quota_window_exhausted(body) {
         return Retry::Never;
     }
+    // A bare 422 says "unprocessable" and nothing else. NIM's gateway emits one when a leg behind
+    // it refuses a request the model never parsed, and the same turn often succeeds a moment
+    // later. One retry is cheap; a 422 that carries a body is a refusal of the request itself, so
+    // repeating it would only fail again.
+    if status.as_u16() == 422 {
+        return if body.trim().is_empty() && attempt < 2 {
+            Retry::After(wait.unwrap_or_else(|| backoff(attempt)))
+        } else {
+            Retry::Never
+        };
+    }
     if !retryable_status(status) {
         return Retry::Never;
     }
@@ -426,7 +437,10 @@ pub(crate) fn credit_exhausted(body: &str) -> bool {
 /// Put a refused request into words the operator can act on. The raw provider body is kept, because
 /// it is often the only place the request id and the exact reason appear, but it never leads.
 fn explain_rejection(status: reqwest::StatusCode, body: &str, endpoint: &str) -> String {
-    let detail = truncate(body, 240);
+    let detail = match truncate(body, 240) {
+        text if text.trim().is_empty() => "(the provider sent no body)".to_owned(),
+        text => text,
+    };
     if status.as_u16() == 402 || credit_exhausted(body) {
         return format!(
             "the account has no credit left for {endpoint} ({status}). Top up, or switch with \
@@ -442,6 +456,11 @@ fn explain_rejection(status: reqwest::StatusCode, body: &str, endpoint: &str) ->
         404 => format!(
             "no endpoint or model at ({status}) {endpoint}. Check `model` and `base_url`. \
              Provider said: {detail}"
+        ),
+        422 => format!(
+            "the provider could not process the request ({status}) at {endpoint}; it either \
+             refused a field or its gateway dropped the request before the model saw it. One \
+             retry was made. Provider said: {detail}"
         ),
         429 => format!(
             "rate limited ({status}) by {endpoint} after retries. Wait for the window to reset, \
@@ -1969,6 +1988,42 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_422_earns_one_retry_but_a_described_one_does_not() {
+        assert_eq!(
+            retry_decision(reqwest::StatusCode::UNPROCESSABLE_ENTITY, "", None, 1),
+            Retry::After(backoff(1)),
+            "an unexplained gateway 422 is worth one resend"
+        );
+        assert_eq!(
+            retry_decision(reqwest::StatusCode::UNPROCESSABLE_ENTITY, "  ", None, 2),
+            Retry::Never,
+            "one retry means one, not three"
+        );
+        assert_eq!(
+            retry_decision(
+                reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+                r#"{"detail":"unknown field tools"}"#,
+                None,
+                1
+            ),
+            Retry::Never,
+            "when the provider says why, repeating the same body cannot help"
+        );
+    }
+
+    #[test]
+    fn a_refusal_with_no_body_says_so_instead_of_ending_at_a_colon() {
+        let text = explain_rejection(
+            reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+            "",
+            "https://api.example/v1",
+        );
+        assert!(text.contains("could not process"), "{text}");
+        assert!(text.contains("(the provider sent no body)"), "{text}");
+        assert!(!text.trim_end().ends_with(':'), "{text}");
+    }
+
+    #[test]
     fn the_attempt_budget_is_finite() {
         assert_eq!(
             retry_decision(
@@ -2163,7 +2218,7 @@ mod tests {
     }
 
     #[test]
-    fn a_400_naming_an_optional_field_is_the_only_shape_the_downgrade_applies_to() {
+    fn a_refusal_naming_an_optional_field_is_the_only_shape_the_downgrade_applies_to() {
         let strict =
             r#"{"error":{"message":"Unrecognized request argument supplied: stream_options"}}"#;
         assert_eq!(
@@ -2184,7 +2239,13 @@ mod tests {
             ),
             Some("prompt_cache_key")
         );
-        // A 400 about anything else, or the same words on another status, is not this retry.
+        // NIM validates some bodies as 422 rather than 400; the named field is just as strippable.
+        assert_eq!(
+            rejected_optional_field(reqwest::StatusCode::UNPROCESSABLE_ENTITY, strict),
+            Some("stream_options")
+        );
+        // A refusal about anything else, or the same words without naming a field, is not this
+        // retry.
         assert_eq!(
             rejected_optional_field(
                 reqwest::StatusCode::BAD_REQUEST,
@@ -2193,7 +2254,7 @@ mod tests {
             None
         );
         assert_eq!(
-            rejected_optional_field(reqwest::StatusCode::UNPROCESSABLE_ENTITY, strict),
+            rejected_optional_field(reqwest::StatusCode::NOT_FOUND, strict),
             None
         );
     }
