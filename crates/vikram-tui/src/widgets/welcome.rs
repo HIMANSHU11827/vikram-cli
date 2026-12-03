@@ -136,13 +136,13 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     frame.render_widget(Paragraph::new(wordmark), wordmark_area);
     y += WORDMARK_HEIGHT + 1;
 
-    let prompt_width = width.min(78);
-    let prompt_height = draft_lines(app) + 1;
+    let prompt_width = width;
+    let prompt_h = prompt_height(app);
     let prompt_area = Rect {
         x: area.x + (area.width - prompt_width) / 2,
         y,
         width: prompt_width,
-        height: prompt_height,
+        height: prompt_h,
     };
     let block = Block::default()
         .borders(Borders::LEFT)
@@ -156,7 +156,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     {
         frame.set_cursor_position((prompt_area.x + 1 + cursor_x, prompt_area.y + cursor_y));
     }
-    y += prompt_height + 1;
+    y += prompt_h + 1;
 
     let footer = Rect {
         x: content_x,
@@ -207,7 +207,7 @@ pub fn status(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
 }
 
 fn layout_height(app: &App) -> u16 {
-    MASCOT.len() as u16 + 1 + WORDMARK_HEIGHT + 1 + draft_lines(app) + 1 + 1 + 1
+    MASCOT.len() as u16 + 1 + WORDMARK_HEIGHT + 1 + prompt_height(app) + 1 + 1 + 1
 }
 
 fn draft_lines(app: &App) -> u16 {
@@ -218,6 +218,10 @@ fn draft_lines(app: &App) -> u16 {
     lines.clamp(1, 5) as u16
 }
 
+fn prompt_height(app: &App) -> u16 {
+    draft_lines(app) + 3
+}
+
 fn prompt_lines(
     app: &App,
     theme: &Theme,
@@ -225,23 +229,23 @@ fn prompt_lines(
 ) -> (Vec<Line<'static>>, Option<(u16, u16)>) {
     let inner_width = prompt_width.saturating_sub(1) as usize;
     let text_room = inner_width.saturating_sub(3);
+    let mut lines = vec![Line::from("")];
     let Some(session) = app.display_session() else {
-        return (
-            vec![placeholder(theme), metadata(app, theme, text_room)],
-            Some((3, 0)),
-        );
+        lines.push(placeholder(theme));
+        lines.push(metadata(app, theme, text_room));
+        lines.push(Line::from(""));
+        return (lines, Some((3, 1)));
     };
     let editor = &session.editor;
     if editor.is_empty() {
-        return (
-            vec![placeholder(theme), metadata(app, theme, text_room)],
-            Some((3, 0)),
-        );
+        lines.push(placeholder(theme));
+        lines.push(metadata(app, theme, text_room));
+        lines.push(Line::from(""));
+        return (lines, Some((3, 1)));
     }
     let visible = editor.line_count().clamp(1, 5);
     let (cursor_row, _) = editor.cursor();
     let start = cursor_row.saturating_sub(visible.saturating_sub(1));
-    let mut lines = Vec::new();
     for row in start..(start + visible).min(editor.line_count()) {
         let text = editor.line(row).unwrap_or("");
         let clipped: String = text.chars().take(text_room).collect();
@@ -257,8 +261,9 @@ fn prompt_lines(
         ]));
     }
     lines.push(metadata(app, theme, text_room));
+    lines.push(Line::from(""));
     let cursor_x = (3 + editor.cursor_x()).min(inner_width.saturating_sub(1));
-    let cursor_y = cursor_row.saturating_sub(start);
+    let cursor_y = 1 + cursor_row.saturating_sub(start);
     (lines, Some((cursor_x as u16, cursor_y as u16)))
 }
 
