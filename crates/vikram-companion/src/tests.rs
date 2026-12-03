@@ -966,6 +966,47 @@ fn rendering_is_deterministic_for_a_fixed_state() {
 }
 
 #[test]
+fn reduced_motion_holds_the_frame_still() {
+    // Same state, ten seconds apart, with the animation frozen: one picture, byte for byte.
+    // Thinking is on because its scan arc is the one term with its own clock.
+    let first = CompanionState {
+        t: 0.0,
+        thinking: true,
+        mood: Mood::Hype,
+        reduced_motion: true,
+        ..Default::default()
+    };
+    let later = CompanionState { t: 10.0, ..first };
+    let scene = scene_of(&first);
+    assert_eq!(scene.spin, 0.0, "reduced motion stops the spin");
+    assert_eq!(scene.wavy, 0.0, "reduced motion flattens the ripple");
+    assert_eq!(scene.breath, 0.0, "reduced motion stops the breath");
+    assert_eq!(scene.t, 0.0, "animated terms see a frozen clock");
+    assert_eq!(
+        frame_of(&first),
+        frame_of(&later),
+        "the same reduced-motion state renders the same bytes at t = 0 and t = 10"
+    );
+}
+
+#[test]
+fn full_motion_keeps_moving_at_the_same_two_times() {
+    // The control: without the flag the clock is real, so ten seconds is a different picture.
+    let first = CompanionState {
+        t: 0.0,
+        thinking: true,
+        mood: Mood::Hype,
+        ..Default::default()
+    };
+    let later = CompanionState { t: 10.0, ..first };
+    assert_ne!(
+        frame_of(&first),
+        frame_of(&later),
+        "full motion must differ between t = 0 and t = 10"
+    );
+}
+
+#[test]
 fn a_materialize_reveals_more_dots_as_it_advances() {
     let neutral = frame_of(&CompanionState {
         t: 1.0,

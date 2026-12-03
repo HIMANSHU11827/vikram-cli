@@ -18,7 +18,17 @@ fn scope_for(ctx: &ToolContext, asked: Option<&str>) -> String {
         Some(scope) if !scope.is_empty() => scope.to_owned(),
         _ => match ctx.bot.as_deref() {
             Some(bot) if !bot.is_empty() => format!("bot:{bot}"),
-            _ => "global".to_owned(),
+            // The memory table is shared by every account on a machine. A main
+            // agent's default shelf is therefore the active user, not `global`,
+            // so one user's notes are not recalled into another user's turns.
+            // `global` stays reachable as an explicit read-only shared shelf.
+            _ => ctx
+                .runtime
+                .as_ref()
+                .and_then(|runtime| runtime.store.get_active_identity().ok())
+                .and_then(|identity| identity.user)
+                .map(|user| format!("user:{user}"))
+                .unwrap_or_else(|| "global".to_owned()),
         },
     }
 }

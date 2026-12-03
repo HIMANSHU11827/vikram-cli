@@ -66,6 +66,36 @@ use vikram_companion_overlay::surface::{Source, Spec};
 /// crate; the test below keeps the two equal on Linux.
 pub const DEFAULT_UNIT: f32 = 340.0;
 
+/// The window-side bounds, mirrored from `vikram_companion_overlay::args`; the Linux test below
+/// keeps them equal. A value outside this range is a typo, not a desktop.
+pub const MIN_SIZE: u32 = 32;
+pub const MAX_SIZE: u32 = 4096;
+
+/// The renderer-unit bounds, mirrored from the overlay for the same reason.
+pub const MIN_UNIT: f32 = 64.0;
+pub const MAX_UNIT: f32 = 2000.0;
+
+/// Refuse a window side or renderer unit the overlay cannot draw.
+///
+/// `vikram companion` builds the same surface as `vikram-companion-overlay`, so it must refuse the
+/// same out-of-range values — and it must do so before a runtime or a window exists, or a typo
+/// becomes a 64 MiB allocation or a sphere with no LEDs.
+pub fn bounds(size: Option<u32>, unit: f32) -> Result<(), String> {
+    if let Some(size) = size
+        && !(MIN_SIZE..=MAX_SIZE).contains(&size)
+    {
+        return Err(format!(
+            "--size must be between {MIN_SIZE} and {MAX_SIZE} pixels, got {size}"
+        ));
+    }
+    if !unit.is_finite() || !(MIN_UNIT..=MAX_UNIT).contains(&unit) {
+        return Err(format!(
+            "--unit must be between {MIN_UNIT:.0} and {MAX_UNIT:.0}, got {unit}"
+        ));
+    }
+    Ok(())
+}
+
 /// Where the sphere lives on screen.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CompanionMode {
@@ -151,6 +181,9 @@ pub struct CompanionArgs {
     /// Run the terminal interface beside the overlay: one runtime, one event bus, both surfaces.
     #[arg(long)]
     pub with_tui: bool,
+    /// Freeze spin, ripple, breath and the thinking scan; keep the colour and the heart.
+    #[arg(long)]
+    pub reduce_motion: bool,
     /// Show the companion, or take the one on screen away, and exit.
     ///
     /// For a keyboard shortcut: on means "draw it and leave it", off means "stop it", whoever
@@ -314,18 +347,24 @@ pub fn speaker(
                 }
             };
             // The sphere is a presence, not a terminal: being spoken to is what it is for.
-            let config = vikram_voice::VoiceConfig {
-                enabled: true,
-                ..config
-            };
-            let mut session = match vikram_voice::VoiceSession::start(config) {
+            // Forced in memory only; the operator's saved switches in voice.json stay as chosen.
+            let mut config = config;
+            voice_on(&mut config);
+            let mut session = match vikram_voice::VoiceSession::start_output(config) {
                 Ok(session) => session,
                 Err(error) => {
                     eprintln!("companion: voice off ({error})");
                     return;
                 }
             };
-            while let Ok(event) = bus.blocking_recv() {
+            loop {
+                let event = match bus.blocking_recv() {
+                    Ok(event) => event,
+                    // A long turn emits thousands of per-token events; lagging is a
+                    // missed delta, not the end of speech.
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
                 let RuntimeEvent::MessageCommitted { message, .. } = event else {
                     continue;
                 };
@@ -370,10 +409,8 @@ pub fn ears(handle: &vikram_runtime::RuntimeHandle) -> Result<std::thread::JoinH
                     return;
                 }
             };
-            let config = vikram_voice::VoiceConfig {
-                enabled: true,
-                ..config
-            };
+            let mut config = config;
+            voice_on(&mut config);
             let mut voice = match vikram_voice::VoiceSession::start(config) {
                 Ok(session) => session,
                 Err(error) => {
@@ -382,9 +419,16 @@ pub fn ears(handle: &vikram_runtime::RuntimeHandle) -> Result<std::thread::JoinH
                 }
             };
             let stop = voice.cancel_token();
-            // The session the overlay is already showing. Learned from the bus, and re-learned if
-            // a submit says it is gone (the operator started another one in the terminal).
-            let mut session = None;
+            // Seed from the boot snapshot: the session normally exists before this
+            // thread subscribes, and a broadcast has no replay, so a sphere-only
+            // run that waited for a future `SessionCreated` slept forever.
+            let mut session = handle
+                .snapshot()
+                .sessions
+                .iter()
+                .max_by_key(|snapshot| snapshot.created_ms)
+                .map(|snapshot| snapshot.id.clone());
+            let mut last_error: Option<String> = None;
             loop {
                 if session.is_none() {
                     session = latest_session(&mut bus);
@@ -397,16 +441,26 @@ pub fn ears(handle: &vikram_runtime::RuntimeHandle) -> Result<std::thread::JoinH
                 stop.reset();
                 match voice.listen_live(|_| {}) {
                     Ok(Some(heard)) if !heard.trim().is_empty() => {
+                        last_error = None;
                         let Some(id) = session.clone() else { continue };
                         if let Err(error) = handle.submit(&id, heard) {
                             eprintln!("companion: heard, but could not send ({error})");
                             session = None;
                         }
                     }
-                    Ok(_) => {}
+                    Ok(_) => {
+                        last_error = None;
+                    }
                     Err(error) => {
-                        eprintln!("companion: listening stopped ({error})");
-                        return;
+                        // A missing model or a flaky device is not a reason to go
+                        // deaf for the rest of the run: note it once, back off,
+                        // retry. Cancel is the operator closing the loop.
+                        let text = error.to_string();
+                        if last_error.as_deref() != Some(text.as_str()) {
+                            eprintln!("companion: listening paused ({text}); retrying");
+                            last_error = Some(text);
+                        }
+                        std::thread::sleep(Duration::from_secs(2));
                     }
                 }
             }
@@ -445,6 +499,9 @@ const ONE_RUNTIME: &str =
 
 /// Run the companion until the surface closes or `--exit-after-secs` elapses.
 pub fn run(config: Config, args: CompanionArgs) -> Result<(), String> {
+    // The geometry bounds come before everything: they are the surface's own limits, and an
+    // out-of-range flag must be refused before a runtime, a thread or a window exists.
+    bounds(args.size, args.unit)?;
     // The switch comes before placement: a shortcut has no mode of its own, and the sphere it is
     // turning off may be in either one.
     if args.toggle {
@@ -456,9 +513,8 @@ pub fn run(config: Config, args: CompanionArgs) -> Result<(), String> {
     check(&args)?;
 
     // The companion is a presence you talk to, not a terminal you type at, so voice is part of
-    // being the sphere rather than a switch to remember. Saved voice settings (voice, language,
-    // rate) are kept; only the three switches are forced on.
-    force_voice_on();
+    // being the sphere rather than a switch to remember. Each voice thread forces the switches
+    // on in memory; the saved settings stay exactly as the operator left them.
 
     #[cfg(not(target_os = "linux"))]
     {
@@ -472,6 +528,9 @@ pub fn run(config: Config, args: CompanionArgs) -> Result<(), String> {
 
     #[cfg(target_os = "linux")]
     {
+        // The surface reads this once, at start-up; the flag is not a config file setting and is
+        // not saved, so a run without it keeps the saved configuration untouched.
+        vikram_companion_overlay::args::set_reduced_motion(args.reduce_motion);
         // `check` has already refused `--with-tui` with `--connect`, so the shared path is always
         // the in-process one.
         if args.with_tui {
@@ -497,21 +556,6 @@ fn voice_on(voice: &mut vikram_voice::VoiceConfig) -> bool {
     voice.stt_enabled = true;
     voice.tts_enabled = true;
     changed
-}
-
-/// Load the voice settings, force them on, and persist the change.
-///
-/// A companion that cannot read its voice settings still runs: the sphere is the product, the
-/// voice stack reports its own missing helpers.
-fn force_voice_on() {
-    let Ok(mut voice) = vikram_voice::VoiceConfig::load() else {
-        return;
-    };
-    if voice_on(&mut voice)
-        && let Err(error) = voice.save()
-    {
-        eprintln!("vikram companion: could not save voice mode: {error}");
-    }
 }
 
 /// What `--toggle` says when it takes a sphere away, and when it draws one.
@@ -774,6 +818,7 @@ mod tests {
             "220.5",
             "--size",
             "300",
+            "--reduce-motion",
         ]);
         assert_eq!(args.mode, "cursor");
         assert_eq!(placement(Some(&args.mode)), Ok(CompanionMode::Cursor));
@@ -786,6 +831,7 @@ mod tests {
         assert_eq!(args.exit_after_secs, Some(3));
         assert_eq!(args.unit, 220.5);
         assert_eq!(args.size, Some(300));
+        assert!(args.reduce_motion);
         assert!(!args.with_tui);
     }
 
@@ -804,7 +850,48 @@ mod tests {
         assert_eq!(args.exit_after_secs, None);
         assert_eq!(args.unit, DEFAULT_UNIT);
         assert_eq!(args.size, None);
+        assert!(!args.reduce_motion, "motion is on unless asked for");
         assert!(!args.with_tui, "one runtime per process unless asked");
+    }
+
+    #[test]
+    fn an_out_of_range_size_or_unit_is_refused_before_a_window_exists() {
+        assert_eq!(bounds(None, DEFAULT_UNIT), Ok(()));
+        assert_eq!(bounds(Some(MIN_SIZE), MIN_UNIT), Ok(()));
+        assert_eq!(bounds(Some(MAX_SIZE), MAX_UNIT), Ok(()));
+
+        let small = bounds(Some(MIN_SIZE - 1), DEFAULT_UNIT).unwrap_err();
+        assert!(small.contains("--size"), "{small}");
+        assert!(small.contains("32"), "{small}");
+        assert!(small.contains("31"), "{small}");
+
+        let large = bounds(Some(MAX_SIZE + 1), DEFAULT_UNIT).unwrap_err();
+        assert!(large.contains("--size"), "{large}");
+        assert!(large.contains("4096"), "{large}");
+
+        let unit_low = bounds(None, MIN_UNIT - 0.1).unwrap_err();
+        assert!(unit_low.contains("--unit"), "{unit_low}");
+        assert!(
+            unit_low.contains("64") && unit_low.contains("2000"),
+            "both ends are named: {unit_low}"
+        );
+
+        let unit_high = bounds(None, MAX_UNIT + 1.0).unwrap_err();
+        assert!(unit_high.contains("--unit"), "{unit_high}");
+        assert!(
+            bounds(None, f32::NAN).is_err(),
+            "a non-number is not a unit"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_flag_bounds_are_the_overlays_own() {
+        use vikram_companion_overlay::args as overlay;
+        assert_eq!(MIN_SIZE, overlay::MIN_SIZE);
+        assert_eq!(MAX_SIZE, overlay::MAX_SIZE);
+        assert_eq!(MIN_UNIT, overlay::MIN_UNIT);
+        assert_eq!(MAX_UNIT, overlay::MAX_UNIT);
     }
 
     #[test]
@@ -994,6 +1081,7 @@ mod tests {
             "--unit <UNIT>",
             "--size <PX>",
             "--with-tui",
+            "--reduce-motion",
         ] {
             assert!(text.contains(flag), "{flag} missing from {text}");
         }

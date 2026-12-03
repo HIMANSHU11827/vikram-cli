@@ -853,12 +853,24 @@ impl SessionRuntime {
         true
     }
 
-    /// Set a steer instruction to be incorporated at the next safe point.
+    /// Set a steer instruction to be incorporated at the next safe point. A second
+    /// instruction before the first is picked up is appended, not dropped: the
+    /// operator typed both, so discarding the earlier one loses an instruction
+    /// while still reporting success.
     pub fn steer(&self, text: String) {
-        *self.steer.lock().unwrap_or_else(|e| {
+        let mut guard = self.steer.lock().unwrap_or_else(|e| {
             eprintln!("vikram: session steer lock mutex poisoned; recovering");
             e.into_inner()
-        }) = Some(text);
+        });
+        match guard.as_mut() {
+            Some(existing) => {
+                if !existing.ends_with('\n') {
+                    existing.push('\n');
+                }
+                existing.push_str(&text);
+            }
+            None => *guard = Some(text),
+        }
     }
 
     /// Take the pending steer instruction, if any.
@@ -1074,8 +1086,16 @@ mod tests {
         })
     }
 
-    /// `TurnState` says what the runtime is doing, so a session that has finished a turn is simply
-    /// idle — whatever the verdict was. The verdict is recorded beside it, once, so no caller has to
+    #[test]
+    fn a_second_steer_is_appended_not_dropped() {
+        let session = session();
+        session.steer("first".into());
+        session.steer("second".into());
+        assert_eq!(session.take_steer().as_deref(), Some("first\nsecond"));
+        assert!(session.take_steer().is_none());
+    }
+
+    /// `TurnState` says what the runtime is doing, so a session that has finished a turn is simply    /// idle — whatever the verdict was. The verdict is recorded beside it, once, so no caller has to
     /// read the answer text to find out whether the answer can be trusted.
     #[test]
     fn finishing_a_turn_records_the_verdict_and_leaves_the_session_idle() {

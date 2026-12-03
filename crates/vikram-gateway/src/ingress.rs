@@ -12,11 +12,13 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{Mutex, Semaphore, mpsc, watch};
+use tokio::time::timeout;
 
 use crate::event::MessageEvent;
 use crate::host::{GatewayPlatform, ReplyFuture};
@@ -26,6 +28,29 @@ use crate::platform::{OutboundMedia, PlatformAdapter, SendResult};
 pub const MAX_HEAD_BYTES: usize = 64 * 1024;
 /// Largest webhook body accepted.
 pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// How long a client has to finish sending the request head.
+pub const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a client has to finish sending the declared body, starting after the head arrives.
+pub const BODY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Concurrent connections allowed before new accepts are shed with a 503.
+pub const MAX_CONNECTIONS: usize = 256;
+/// A shed connection only gets this long to receive its 503 before the socket is dropped.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Webhook paths whose adapters parse a JSON body. A body that parses as JSON is also treated as
+/// JSON on its own, covering platform manifests and raft routes mounted at arbitrary paths.
+const JSON_WEBHOOK_PATHS: &[&str] = &[
+    "/bluebubbles",
+    "/whatsapp_cloud",
+    "/dingtalk_robot",
+    "/feishu",
+    "/line",
+    "/slack",
+    "/qqbot",
+    "/google_chat",
+    "/teams",
+    "/a2a",
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WebhookRequest {
@@ -127,7 +152,14 @@ impl Default for WebhookHub {
 #[async_trait]
 impl WebhookHandler for WebhookHub {
     async fn handle(&self, request: WebhookRequest) -> (u16, String) {
-        match self.routes.get(&request.path) {
+        // Match the route on the path component only. Handlers need the query
+        // string (`hub.mode`, `?password=`, `?token=`, raft's `?max=`), but a
+        // query-bearing webhook must not 404 before it reaches one.
+        let path = request
+            .path
+            .split_once('?')
+            .map_or(request.path.as_str(), |(path, _)| path);
+        match self.routes.get(path) {
             Some(route) => route.handle(request).await,
             None => (404, "not found".to_string()),
         }
@@ -138,12 +170,34 @@ impl WebhookHandler for WebhookHub {
 pub async fn serve(
     bind: &str,
     hub: Arc<dyn WebhookHandler>,
-    mut stop: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(bind)
         .await
         .map_err(|err| format!("cannot bind {bind}: {err}"))?;
     eprintln!("[gateway] webhook ingress listening on {bind}");
+    serve_on(
+        listener,
+        hub,
+        stop,
+        MAX_CONNECTIONS,
+        HEAD_TIMEOUT,
+        BODY_TIMEOUT,
+    )
+    .await
+}
+
+/// The accept loop, with its limits passed in so tests can bind an ephemeral port and use short
+/// timeouts instead of waiting out the production values.
+async fn serve_on(
+    listener: TcpListener,
+    hub: Arc<dyn WebhookHandler>,
+    mut stop: watch::Receiver<bool>,
+    max_connections: usize,
+    head_timeout: Duration,
+    body_timeout: Duration,
+) -> Result<(), String> {
+    let permits = Arc::new(Semaphore::new(max_connections));
     loop {
         tokio::select! {
             changed = stop.changed() => {
@@ -153,33 +207,143 @@ pub async fn serve(
             }
             accepted = listener.accept() => {
                 let Ok((stream, _peer)) = accepted else { continue };
+                // Acquire synchronously in the accept loop: two connections accepted back to back
+                // then get a deterministic permit/full answer instead of racing inside tasks.
+                let permit = Arc::clone(&permits).try_acquire_owned();
                 let hub = Arc::clone(&hub);
                 tokio::spawn(async move {
-                    let _ = handle_connection(stream, hub).await;
+                    match permit {
+                        Ok(_permit) => {
+                            let _ = handle_connection(stream, hub, head_timeout, body_timeout).await;
+                        }
+                        Err(_) => {
+                            let mut stream = stream;
+                            let _ = timeout(BUSY_TIMEOUT, respond(&mut stream, 503, "busy")).await;
+                        }
+                    }
                 });
             }
         }
     }
 }
 
+enum HeadRead {
+    End(usize),
+    TooLarge,
+    Closed,
+}
+
+async fn read_head(
+    stream: &mut tokio::net::TcpStream,
+    buffer: &mut Vec<u8>,
+    chunk: &mut [u8; 4096],
+) -> Result<HeadRead, std::io::Error> {
+    loop {
+        let read = stream.read(chunk).await?;
+        if read == 0 {
+            return Ok(HeadRead::Closed);
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(position) = find_head_end(buffer) {
+            return Ok(HeadRead::End(position));
+        }
+        if buffer.len() > MAX_HEAD_BYTES {
+            return Ok(HeadRead::TooLarge);
+        }
+    }
+}
+
+async fn read_body(
+    stream: &mut tokio::net::TcpStream,
+    chunk: &mut [u8; 4096],
+    mut body: Vec<u8>,
+    declared: usize,
+) -> Result<Vec<u8>, std::io::Error> {
+    while body.len() < declared {
+        let read = stream.read(chunk).await?;
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    Ok(body)
+}
+
+/// Whether the media type names JSON: `application/json` (parameters such as `charset` ignored)
+/// or a structured-syntax `+json` type.
+fn is_json_media_type(value: &str) -> bool {
+    let media = value
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    media == "application/json" || media.ends_with("+json")
+}
+
+/// Whether the body is a JSON object or array. A bare scalar is not treated as a JSON webhook
+/// body: form-encoded and other textual payloads must not trip the media-type check.
+fn is_json_body(body: &[u8]) -> bool {
+    let Some(first) = body
+        .iter()
+        .find(|byte| !byte.is_ascii_whitespace())
+        .copied()
+    else {
+        return false;
+    };
+    if !matches!(first, b'{' | b'[') {
+        return false;
+    }
+    serde_json::from_slice::<serde_json::Value>(body).is_ok()
+}
+
+/// The 415 decision: a POST whose declared media type is not JSON, on a route whose adapter reads
+/// JSON or with a body that already parses as JSON. A request that declares no `Content-Type` stays
+/// permissive — several senders omit it, and the route's signature and parse checks still run.
+fn rejects_unsupported_media_type(
+    method: &str,
+    path: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> bool {
+    if method != "POST" {
+        return false;
+    }
+    let Some(content_type) = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.as_str())
+    else {
+        return false;
+    };
+    if content_type.trim().is_empty() || is_json_media_type(content_type) {
+        return false;
+    }
+    let path = path.split_once('?').map_or(path, |(path, _)| path);
+    JSON_WEBHOOK_PATHS.contains(&path) || is_json_body(body)
+}
+
 async fn handle_connection(
     mut stream: tokio::net::TcpStream,
     hub: Arc<dyn WebhookHandler>,
+    head_timeout: Duration,
+    body_timeout: Duration,
 ) -> Result<(), std::io::Error> {
     let mut buffer = Vec::with_capacity(8 * 1024);
     let mut chunk = [0u8; 4096];
-    let head_end = loop {
-        let read = stream.read(&mut chunk).await?;
-        if read == 0 {
-            return Ok(());
-        }
-        buffer.extend_from_slice(&chunk[..read]);
-        if let Some(position) = find_head_end(&buffer) {
-            break position;
-        }
-        if buffer.len() > MAX_HEAD_BYTES {
+    let head_end = match timeout(
+        head_timeout,
+        read_head(&mut stream, &mut buffer, &mut chunk),
+    )
+    .await
+    {
+        Ok(Ok(HeadRead::End(position))) => position,
+        Ok(Ok(HeadRead::TooLarge)) => {
             return respond(&mut stream, 431, "request head too large").await;
         }
+        Ok(Ok(HeadRead::Closed)) => return Ok(()),
+        Ok(Err(err)) => return Err(err),
+        Err(_) => return respond(&mut stream, 408, "request timeout").await,
     };
 
     let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
@@ -193,20 +357,30 @@ async fn handle_connection(
         return respond(&mut stream, 413, "body too large").await;
     }
 
-    let mut body: Vec<u8> = buffer[head_end..].to_vec();
-    while body.len() < declared {
-        let read = stream.read(&mut chunk).await?;
-        if read == 0 {
-            break;
-        }
-        body.extend_from_slice(&chunk[..read]);
-    }
+    let body = buffer[head_end..].to_vec();
+    let body = match timeout(
+        body_timeout,
+        read_body(&mut stream, &mut chunk, body, declared),
+    )
+    .await
+    {
+        Ok(Ok(body)) => body,
+        Ok(Err(err)) => return Err(err),
+        Err(_) => return respond(&mut stream, 408, "request timeout").await,
+    };
     // A peer that declares N bytes and hangs up early must not have its truncated body dispatched:
     // a signature or parse check over half a payload is not a check at all.
     if body.len() < declared {
         return respond(&mut stream, 400, "incomplete body").await;
     }
+    let mut body = body;
     body.truncate(declared);
+
+    // A well-formed body in the wrong media type is a client error the route should not have to
+    // parse: answer 415 before authentication so a text/plain probe never reaches an adapter.
+    if rejects_unsupported_media_type(&method, &path, &headers, &body) {
+        return respond(&mut stream, 415, "unsupported media type").await;
+    }
 
     let request = WebhookRequest {
         method,
@@ -225,12 +399,8 @@ fn find_head_end(buffer: &[u8]) -> Option<usize> {
         .map(|position| position + 4)
 }
 
-async fn respond(
-    stream: &mut tokio::net::TcpStream,
-    status: u16,
-    body: &str,
-) -> Result<(), std::io::Error> {
-    let reason = match status {
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
         200 => "OK",
         202 => "Accepted",
         400 => "Bad Request",
@@ -238,10 +408,21 @@ async fn respond(
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
         431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
         _ => "Error",
-    };
+    }
+}
+
+async fn respond(
+    stream: &mut tokio::net::TcpStream,
+    status: u16,
+    body: &str,
+) -> Result<(), std::io::Error> {
+    let reason = reason_phrase(status);
     let content_type = if body.trim_start().starts_with(['{', '[']) {
         "application/json"
     } else {
@@ -395,6 +576,186 @@ mod tests {
         assert_eq!(find_head_end(b"POST / HTTP/1.1\r\n"), None);
     }
 
+    #[test]
+    fn status_codes_carry_a_reason_phrase() {
+        assert_eq!(reason_phrase(408), "Request Timeout");
+        assert_eq!(reason_phrase(503), "Service Unavailable");
+        assert_eq!(reason_phrase(431), "Request Header Fields Too Large");
+        assert_eq!(reason_phrase(413), "Payload Too Large");
+        assert_eq!(reason_phrase(415), "Unsupported Media Type");
+        assert_eq!(reason_phrase(999), "Error");
+    }
+
+    #[test]
+    fn a_non_json_content_type_on_a_json_webhook_is_415() {
+        let headers = |value: &str| vec![("Content-Type".to_string(), value.to_string())];
+        let json_body = br#"{"type":"message","id":"a-1"}"#;
+
+        // A charset parameter does not stop `application/json` from being JSON.
+        assert!(!rejects_unsupported_media_type(
+            "POST",
+            "/teams",
+            &headers("application/json; charset=utf-8"),
+            json_body,
+        ));
+        assert!(!rejects_unsupported_media_type(
+            "POST",
+            "/teams",
+            &headers("application/vnd.api+json"),
+            json_body,
+        ));
+        // The route is a JSON webhook even when the body itself does not parse.
+        assert!(rejects_unsupported_media_type(
+            "POST",
+            "/teams",
+            &headers("text/plain"),
+            b"not json",
+        ));
+        // A body that parses as JSON is enough on a route the list does not name.
+        assert!(rejects_unsupported_media_type(
+            "POST",
+            "/manifest-hook",
+            &headers("text/plain"),
+            json_body,
+        ));
+        // A form post to an unknown route is not JSON and keeps its existing handling.
+        assert!(!rejects_unsupported_media_type(
+            "POST",
+            "/sms",
+            &headers("application/x-www-form-urlencoded"),
+            b"Body=hi&From=%2B1",
+        ));
+        // A missing header stays permissive; GET is never a JSON body route.
+        assert!(!rejects_unsupported_media_type(
+            "POST",
+            "/teams",
+            &[],
+            json_body,
+        ));
+        assert!(!rejects_unsupported_media_type(
+            "GET",
+            "/teams",
+            &headers("text/plain"),
+            json_body,
+        ));
+    }
+
+    #[test]
+    fn ingress_limits_are_wired_to_bounded_values() {
+        assert_eq!(HEAD_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(BODY_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(MAX_CONNECTIONS, 256);
+        assert!(HEAD_TIMEOUT < BODY_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_request_head_gets_408_and_the_connection_closes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hub: Arc<dyn WebhookHandler> = Arc::new(WebhookHub::new());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            // Short timeouts keep the test well under a second.
+            handle_connection(
+                stream,
+                hub,
+                Duration::from_millis(100),
+                Duration::from_millis(500),
+            )
+            .await
+        });
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        // A complete request line is not a complete head; the server waits for CRLFCRLF.
+        client
+            .write_all(b"POST /hook HTTP/1.1\r\nHost: local")
+            .await
+            .expect("write partial head");
+        let mut response = Vec::new();
+        client
+            .read_to_end(&mut response)
+            .await
+            .expect("read response");
+        let response = String::from_utf8_lossy(&response);
+        assert!(
+            response.starts_with("HTTP/1.1 408 Request Timeout"),
+            "unexpected response: {response:?}"
+        );
+        let result = server.await.expect("server task");
+        assert!(result.is_ok(), "408 write failed: {result:?}");
+    }
+
+    #[tokio::test]
+    async fn a_stalled_body_gets_408_after_the_head() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hub: Arc<dyn WebhookHandler> = Arc::new(WebhookHub::new());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            handle_connection(
+                stream,
+                hub,
+                Duration::from_millis(500),
+                Duration::from_millis(100),
+            )
+            .await
+        });
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        // The head is complete, but only two of the ten declared body bytes ever arrive.
+        client
+            .write_all(b"POST /hook HTTP/1.1\r\nHost: local\r\nContent-Length: 10\r\n\r\nab")
+            .await
+            .expect("write head and partial body");
+        let mut response = Vec::new();
+        client
+            .read_to_end(&mut response)
+            .await
+            .expect("read response");
+        let response = String::from_utf8_lossy(&response);
+        assert!(
+            response.starts_with("HTTP/1.1 408 Request Timeout"),
+            "unexpected response: {response:?}"
+        );
+        let result = server.await.expect("server task");
+        assert!(result.is_ok(), "408 write failed: {result:?}");
+    }
+
+    #[tokio::test]
+    async fn a_full_connection_cap_answers_503() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        // Keep the sender alive so `stop.changed()` does not end the accept loop.
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let hub: Arc<dyn WebhookHandler> = Arc::new(WebhookHub::new());
+        let server = tokio::spawn(serve_on(
+            listener,
+            hub,
+            stop_rx,
+            1,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        ));
+
+        // The first connection holds the only permit by never finishing its head.
+        let first = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("first connect");
+        let mut shed = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("second connect");
+        let mut response = Vec::new();
+        shed.read_to_end(&mut response).await.expect("read 503");
+        let response = String::from_utf8_lossy(&response);
+        assert!(
+            response.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "unexpected response: {response:?}"
+        );
+
+        drop(first);
+        server.abort();
+    }
+
     #[tokio::test]
     async fn the_hub_routes_by_exact_path_and_404s_otherwise() {
         let hub = WebhookHub::new().route(
@@ -418,6 +779,28 @@ mod tests {
             body: Vec::new(),
         };
         assert_eq!(hub.handle(missing).await.0, 404);
+    }
+
+    #[tokio::test]
+    async fn a_route_matches_when_the_request_carries_a_query_string() {
+        let hub = WebhookHub::new().route(
+            "/whatsapp_cloud",
+            event_route(|request| Box::pin(async move { (200, request.path.clone()) })),
+        );
+        let request = WebhookRequest {
+            method: "GET".into(),
+            path: "/whatsapp_cloud?hub.mode=subscribe&hub.verify_token=t".into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        assert_eq!(
+            hub.handle(request).await,
+            (
+                200,
+                "/whatsapp_cloud?hub.mode=subscribe&hub.verify_token=t".into()
+            ),
+            "the handler still sees the full target"
+        );
     }
 
     #[tokio::test]

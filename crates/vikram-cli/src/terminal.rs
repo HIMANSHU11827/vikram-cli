@@ -4,7 +4,7 @@
 //! every exit path, including a panic. The loop never blocks the runtime: terminal input, runtime
 //! observations and the UI tick are three independent sources.
 
-use std::io::{self, IsTerminal, Stdout};
+use std::io::{self, IsTerminal, Stdout, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    EventStream, KeyCode, KeyEvent, KeyModifiers, KeyboardEnhancementFlags, MouseEventKind,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -27,7 +27,7 @@ use ratatui::style::Color;
 use tokio::sync::broadcast::error::RecvError;
 use vikram_contracts::{BotId, PermissionMode, SessionId};
 use vikram_runtime::config::{CompanionMode, Config};
-use vikram_runtime::types::{NoticeLevel, TurnState};
+use vikram_runtime::types::{NoticeLevel, RuntimeEvent, TurnState, now_ms};
 use vikram_runtime::{BotControl, Runtime, RuntimeHandle};
 use vikram_tui::app::{App, BotAction, Focus, Overlay, UiCommand};
 use vikram_tui::commands::{self, Outcome};
@@ -37,11 +37,49 @@ use vikram_voice::{VoiceConfig, VoiceSession};
 
 type Term = Terminal<CrosstermBackend<Stdout>>;
 
+/// Fold a runtime snapshot into the view and carry the command files it discovered. The files are
+/// read here, at snapshot boundaries, rather than from the input loop, which sees every key.
+fn sync_view(handle: &RuntimeHandle, app: &mut App) {
+    app.sync_snapshot(handle.snapshot());
+    app.set_custom_commands(
+        handle
+            .custom_commands()
+            .into_iter()
+            .map(|command| (command.name, command.description))
+            .collect(),
+    );
+}
+
+/// The plain entry point: start a runtime and open the usual session.
+///
+/// The CLI calls [`run_session`] so launch flags ride along; this stays as the flagless form.
+#[allow(dead_code)]
 pub async fn run(config: Config) -> Result<(), String> {
+    run_session(config, None, false).await
+}
+
+/// What the interface should open when it starts. Empty means the usual rule: the session the
+/// runtime snapshot already points at (or presence routing), exactly as a bare `vikram tui`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TuiLaunch {
+    /// An explicit `--session` id.
+    pub session: Option<SessionId>,
+    /// `--fresh`: start a new conversation instead of continuing one.
+    pub fresh: bool,
+}
+
+/// Launch the terminal, opening `session` — or a fresh one when `fresh` — on start. The two are
+/// mutually exclusive at the CLI, and a named session that cannot be opened is reported in the
+/// interface rather than turning the launch into a dead window.
+pub async fn run_session(
+    config: Config,
+    session: Option<SessionId>,
+    fresh: bool,
+) -> Result<(), String> {
     let runtime = Runtime::start(config.clone())
         .await
         .map_err(|err| format!("could not start runtime: {err}"))?;
-    run_with(config, runtime).await
+    run_with_launch(config, runtime, TuiLaunch { session, fresh }).await
 }
 
 /// Run the terminal against a runtime that is already booted.
@@ -51,6 +89,14 @@ pub async fn run(config: Config) -> Result<(), String> {
 /// one journal. The caller keeps ownership: this function returns when the terminal exits and
 /// drops nothing.
 pub async fn run_with(config: Config, runtime: Runtime) -> Result<(), String> {
+    run_with_launch(config, runtime, TuiLaunch::default()).await
+}
+
+async fn run_with_launch(
+    config: Config,
+    runtime: Runtime,
+    launch: TuiLaunch,
+) -> Result<(), String> {
     let ascii = config.ascii_fallback;
     let theme_bg = configured_colour(&config.theme.background, "theme.background");
     let theme_accent = configured_colour(&config.theme.accent, "theme.accent");
@@ -62,7 +108,8 @@ pub async fn run_with(config: Config, runtime: Runtime) -> Result<(), String> {
     app.presence = vikram_daemon::cli::liveness()
         .ok()
         .map(|state| state.as_str().to_owned());
-    app.sync_snapshot(handle.snapshot());
+    sync_view(&handle, &mut app);
+    queue_launch(&mut app, &launch);
 
     let mut terminal = setup_terminal()?;
     let outcome = event_loop(&mut terminal, &mut app, &handle).await;
@@ -71,6 +118,17 @@ pub async fn run_with(config: Config, runtime: Runtime) -> Result<(), String> {
     crate::settings::shutdown();
     restore_terminal(&mut terminal);
     outcome
+}
+
+/// Turn the launch flags into the instructions the interface already understands, so the TUI has
+/// one session-pick path — the same one a tab click and Ctrl+N use — instead of a second one that
+/// could drift. A fresh launch is queued after any presence routing, so it wins.
+fn queue_launch(app: &mut App, launch: &TuiLaunch) {
+    if let Some(session) = launch.session.clone() {
+        app.commands.push(UiCommand::SwitchSession { session });
+    } else if launch.fresh {
+        app.commands.push(UiCommand::NewSession);
+    }
 }
 
 /// Read a `rrggbb` colour out of the config. A value that is not six hex digits is reported and
@@ -314,6 +372,10 @@ async fn event_loop(
         }
 
         if app.should_quit {
+            // `/exit` sets the flag and queues a Quit command; breaking here skipped
+            // the command, so in-flight turns and tools were never cancelled and no
+            // Shutdown event reached the surfaces. Shut the runtime down first.
+            handle.shutdown();
             break;
         }
 
@@ -328,11 +390,44 @@ async fn event_loop(
             received = runtime_events.recv() => {
                 match received {
                     Ok(event) => {
+                        // The bell is a property of a finished turn, so the finish has to be
+                        // recognised before the event is folded into the view: afterwards the
+                        // start time is gone and only the duration survives. A turn is timed
+                        // from its start event (or the snapshot that first reported it working);
+                        // a missing start means no bell rather than a credited duration.
+                        let session = event_session(&event);
+                        let was_working = session
+                            .as_ref()
+                            .and_then(|id| app.sessions.iter().find(|view| view.id == *id))
+                            .is_some_and(|view| view.working());
+                        let started = session
+                            .as_ref()
+                            .and_then(|id| app.sessions.iter().find(|view| view.id == *id))
+                            .and_then(|view| view.turn_started_ms);
+                        let finished_event =
+                            matches!(&event, RuntimeEvent::TurnFinished { .. });
                         speak_stream(&mut voice_mode, &event);
                         app.on_event(event);
+                        if started.is_some()
+                            && (finished_event || was_working)
+                            && app.approvals.is_empty()
+                            && app.pending_question.is_none()
+                            && let Some(id) = session
+                            && let Some(view) = app.sessions.iter().find(|view| view.id == id)
+                            && !view.working()
+                        {
+                            let ran_ms = if view.turn_elapsed_ms > 0 {
+                                view.turn_elapsed_ms
+                            } else {
+                                now_ms().saturating_sub(started.unwrap_or_default())
+                            };
+                            if turn_deserves_bell(Duration::from_millis(ran_ms)) {
+                                ring_bell();
+                            }
+                        }
                     }
                     Err(RecvError::Lagged(_)) => {
-                        app.sync_snapshot(handle.snapshot());
+                        sync_view(handle, app);
                         app.push_notice(
                             vikram_runtime::types::NoticeLevel::Warn,
                             "view fell behind the runtime; resynchronised",
@@ -356,6 +451,39 @@ async fn event_loop(
     Ok(())
 }
 
+/// The session a runtime event belongs to, when the event can finish a turn. A created or updated
+/// snapshot carries its own id; a finished turn names the session it ran in.
+fn event_session(event: &RuntimeEvent) -> Option<SessionId> {
+    match event {
+        RuntimeEvent::TurnFinished { session, .. } => Some(session.clone()),
+        RuntimeEvent::SessionCreated(snapshot) | RuntimeEvent::SessionUpdated(snapshot) => {
+            Some(snapshot.id.clone())
+        }
+        _ => None,
+    }
+}
+
+/// A turn earns a bell only after it has run long enough for the operator to have looked away.
+/// Fifteen seconds is the line: shorter waits finish while the eye is still on the spinner.
+fn turn_deserves_bell(ran: Duration) -> bool {
+    ran >= Duration::from_secs(15)
+}
+
+/// One audible mark, written straight to stdout because the alternate screen belongs to ratatui.
+/// The flush is required: without it the bell can sit in the buffer until the next frame.
+fn ring_bell() {
+    print!("\x07");
+    let _ = io::stdout().flush();
+}
+
+/// The arrow a wheel notch stands in for. No modifiers: a wheel is a plain vertical move.
+fn wheel_key(up: bool) -> KeyEvent {
+    KeyEvent::new(
+        if up { KeyCode::Up } else { KeyCode::Down },
+        KeyModifiers::NONE,
+    )
+}
+
 fn apply_terminal_event(app: &mut App, event: Event) {
     match event {
         Event::Key(key) => {
@@ -367,34 +495,38 @@ fn apply_terminal_event(app: &mut App, event: Event) {
             input::handle_paste(app, &text);
         }
         Event::Mouse(mouse) => match mouse.kind {
-            // The wheel scrolls whatever is under the cursor: an open panel moves its cursor,
-            // the transcript moves only when the pointer is inside it, and a panel with no wheel
-            // of its own swallows the event so the transcript behind it cannot drift unseen.
+            // The wheel scrolls whatever is under the cursor: an open panel moves the same
+            // selection its arrow keys move, the transcript moves only when the pointer is inside
+            // it, and a panel with no wheel of its own swallows the event so the transcript behind
+            // it cannot drift unseen. Synthesising the arrow key is what keeps the wheel and the
+            // keyboard from drifting apart as panels change.
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 let up = matches!(mouse.kind, MouseEventKind::ScrollUp);
-                match app.overlay.as_mut() {
-                    Some(Overlay::Picker(picker)) => picker.move_by(if up { -2 } else { 2 }),
-                    Some(Overlay::Skills { scroll }) => {
-                        *scroll = if up {
-                            scroll.saturating_sub(3)
+                let scrolls = matches!(
+                    app.overlay.as_ref(),
+                    Some(Overlay::Picker(_))
+                        | Some(Overlay::Help { .. })
+                        | Some(Overlay::Approvals { .. })
+                        | Some(Overlay::Inspector { .. })
+                        | Some(Overlay::Skills { .. })
+                        | Some(Overlay::Info { .. })
+                        | Some(Overlay::Confirm { .. })
+                        | Some(Overlay::HistorySearch { .. })
+                );
+                if scrolls {
+                    input::handle_key(app, wheel_key(up));
+                } else if app.overlay.is_none() {
+                    let inside = app.conversation_rect.is_some_and(|(x, y, w, h)| {
+                        mouse.column >= x
+                            && mouse.column < x.saturating_add(w)
+                            && mouse.row >= y
+                            && mouse.row < y.saturating_add(h)
+                    });
+                    if inside {
+                        if up {
+                            app.scroll_up(3);
                         } else {
-                            scroll.saturating_add(3)
-                        };
-                    }
-                    Some(_) => {}
-                    None => {
-                        let inside = app.conversation_rect.is_some_and(|(x, y, w, h)| {
-                            mouse.column >= x
-                                && mouse.column < x.saturating_add(w)
-                                && mouse.row >= y
-                                && mouse.row < y.saturating_add(h)
-                        });
-                        if inside {
-                            if up {
-                                app.scroll_up(3);
-                            } else {
-                                app.scroll_down(3);
-                            }
+                            app.scroll_down(3);
                         }
                     }
                 }
@@ -548,7 +680,11 @@ fn apply_terminal_event(app: &mut App, event: Event) {
             }
             _ => {}
         },
-        Event::Resize(_, _) => {}
+        Event::Resize(_, _) => {
+            // Every cell on screen moves with the new geometry, so a highlight captured under the
+            // old width no longer borders the text it was dragged over.
+            app.selection = None;
+        }
         _ => {}
     }
 }
@@ -1119,7 +1255,7 @@ fn execute(handle: &RuntimeHandle, app: &mut App, command: UiCommand) {
         UiCommand::DeleteBot { bot } => match handle.bot_delete(&bot) {
             Ok(()) => {
                 app.push_notice(NoticeLevel::Info, "bot deleted");
-                app.sync_snapshot(handle.snapshot());
+                sync_view(handle, app);
             }
             Err(err) => report(app, err),
         },
@@ -1184,7 +1320,7 @@ fn execute(handle: &RuntimeHandle, app: &mut App, command: UiCommand) {
             };
             match created {
                 Ok(id) => {
-                    app.sync_snapshot(handle.snapshot());
+                    sync_view(handle, app);
                     select(app, &id);
                 }
                 Err(err) => report(app, err),
@@ -1195,7 +1331,7 @@ fn execute(handle: &RuntimeHandle, app: &mut App, command: UiCommand) {
                 // The chat may be a row the store held but this view never loaded, so the snapshot
                 // is refreshed before selecting — otherwise there is no tab to move to.
                 if app.session_index(&session).is_none() {
-                    app.sync_snapshot(handle.snapshot());
+                    sync_view(handle, app);
                 }
                 select(app, &session);
             }
@@ -1204,7 +1340,7 @@ fn execute(handle: &RuntimeHandle, app: &mut App, command: UiCommand) {
         UiCommand::NewBotChat { bot } => match handle.bot_new_chat(&bot) {
             Ok(session) => {
                 if app.session_index(&session).is_none() {
-                    app.sync_snapshot(handle.snapshot());
+                    sync_view(handle, app);
                 }
                 select(app, &session);
             }
@@ -1219,7 +1355,7 @@ fn execute(handle: &RuntimeHandle, app: &mut App, command: UiCommand) {
                 Some(_) => true,
                 None => match handle.open_session(&session) {
                     Ok(_) => {
-                        app.sync_snapshot(handle.snapshot());
+                        sync_view(handle, app);
                         true
                     }
                     Err(err) => {
@@ -1423,7 +1559,7 @@ fn close_session_tab(handle: &RuntimeHandle, app: &mut App, session: SessionId) 
     } else if was_active && let Some(first) = app.sessions.first().map(|s| s.id.clone()) {
         select(app, &first);
     }
-    app.sync_snapshot(handle.snapshot());
+    sync_view(handle, app);
 }
 
 fn select(app: &mut App, id: &SessionId) {
@@ -1490,6 +1626,17 @@ fn open_command(
     args: &str,
 ) {
     let Some(command) = commands::find(word) else {
+        // A project or user command file: `/<name> args` is a prompt with a name.
+        if let Some(prompt) = handle.expand_custom_command(word, args) {
+            app.push_notice(
+                NoticeLevel::Info,
+                format!("/{word} expanded from a command file"),
+            );
+            if let Err(err) = handle.submit(session, prompt) {
+                report(app, err);
+            }
+            return;
+        }
         // A near miss is the commonest reason a command "does nothing". Name the command the
         // operator almost typed instead of only saying the word was wrong.
         let hint = match commands::nearest(word) {
@@ -1563,6 +1710,77 @@ fn open_command(
             }
             _ => {}
         }
+    }
+
+    if command.name == "export" {
+        match handle.export_session(session, vikram_store::ExportFormat::Markdown) {
+            Ok(text) => {
+                let dir = vikram_runtime::config::vikram_home().join("exports");
+                let path = dir.join(format!("{}.md", session.as_str()));
+                let written =
+                    std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, text));
+                match written {
+                    Ok(()) => app.push_notice(
+                        NoticeLevel::Info,
+                        format!("session exported to {}", path.display()),
+                    ),
+                    Err(error) => app.push_notice(
+                        NoticeLevel::Error,
+                        format!("cannot write {}: {error}", path.display()),
+                    ),
+                }
+            }
+            Err(error) => {
+                app.push_notice(NoticeLevel::Error, error.to_string());
+            }
+        }
+        return;
+    }
+
+    if command.name == "commands" {
+        let found = handle.custom_commands();
+        if found.is_empty() {
+            app.push_notice(
+                NoticeLevel::Info,
+                "no custom commands; add `.vikram/commands/<name>.md`".to_owned(),
+            );
+        } else {
+            let list = found
+                .iter()
+                .map(|command| format!("/{} — {}", command.name, command.description))
+                .collect::<Vec<_>>()
+                .join("\n");
+            app.push_notice(NoticeLevel::Info, list);
+        }
+        return;
+    }
+
+    if command.name == "retry" {
+        let last = handle
+            .snapshot()
+            .sessions
+            .into_iter()
+            .find(|snapshot| snapshot.id == *session)
+            .and_then(|snapshot| {
+                snapshot
+                    .messages
+                    .into_iter()
+                    .rev()
+                    .find(|message| message.role == vikram_contracts::Role::User)
+            })
+            .map(|message| message.text_body());
+        match last {
+            Some(text) if !text.trim().is_empty() => {
+                if let Err(err) = handle.submit(session, text) {
+                    report(app, err);
+                }
+            }
+            _ => app.push_notice(
+                NoticeLevel::Warn,
+                "there is no earlier user message to retry".to_owned(),
+            ),
+        }
+        return;
     }
 
     if command.name == "companion" {
@@ -3446,6 +3664,9 @@ fn run_action(app: &mut App, session: &SessionId, name: &str) {
         "copy" => {
             app.copy_last_assistant_message();
         }
+        "copy-code" => {
+            app.copy_last_code_block();
+        }
         "exit" => {
             app.commands.push(UiCommand::Quit);
             app.should_quit = true;
@@ -4049,6 +4270,58 @@ mod tests {
     }
 
     #[test]
+    fn launch_flags_become_the_session_pick_the_interface_already_knows() {
+        let session = SessionId::generate();
+
+        let mut app = App::new(false);
+        queue_launch(
+            &mut app,
+            &TuiLaunch {
+                session: Some(session.clone()),
+                fresh: false,
+            },
+        );
+        assert!(
+            matches!(
+                app.commands.as_slice(),
+                [UiCommand::SwitchSession { session: id }] if *id == session
+            ),
+            "`--session` must use the same switch a tab click uses, not a second path"
+        );
+
+        let mut app = App::new(false);
+        queue_launch(
+            &mut app,
+            &TuiLaunch {
+                session: None,
+                fresh: true,
+            },
+        );
+        assert!(matches!(app.commands.as_slice(), [UiCommand::NewSession]));
+
+        let mut app = App::new(false);
+        queue_launch(&mut app, &TuiLaunch::default());
+        assert!(
+            app.commands.is_empty(),
+            "a bare launch keeps the snapshot's own session"
+        );
+    }
+
+    #[test]
+    fn a_resize_drops_a_selection_built_for_the_old_geometry() {
+        let mut app = app_with_one_thought();
+        app.selection = Some(vikram_tui::app::Selection {
+            anchor: (1, 2),
+            cursor: (5, 2),
+        });
+        apply_terminal_event(&mut app, Event::Resize(100, 30));
+        assert!(
+            app.selection.is_none(),
+            "the cells moved with the window, so the old highlight names new text"
+        );
+    }
+
+    #[test]
     fn setup_asks_for_the_modes_the_event_loop_reads() {
         let commands = setup_commands(true);
         assert!(
@@ -4102,5 +4375,53 @@ mod tests {
             "paste does not depend on keyboard enhancement"
         );
         assert_eq!(teardown.len(), setup.len());
+    }
+
+    #[test]
+    fn a_long_turn_earns_a_bell_and_a_short_one_does_not() {
+        assert!(turn_deserves_bell(Duration::from_secs(15)));
+        assert!(turn_deserves_bell(Duration::from_secs(16)));
+        assert!(!turn_deserves_bell(Duration::from_millis(14_900)));
+    }
+
+    fn wheel(app: &mut App, up: bool) {
+        apply_terminal_event(
+            app,
+            Event::Mouse(MouseEvent {
+                kind: if up {
+                    MouseEventKind::ScrollUp
+                } else {
+                    MouseEventKind::ScrollDown
+                },
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::empty(),
+            }),
+        );
+    }
+
+    fn overlay_scroll(app: &App) -> usize {
+        app.overlay
+            .as_ref()
+            .and_then(Overlay::scroll_offset)
+            .expect("the panel scrolls")
+    }
+
+    #[test]
+    fn the_wheel_moves_a_scrolling_panel_exactly_like_its_arrow_keys() {
+        let mut wheeled = app_with_one_thought();
+        wheeled.overlay = Some(Overlay::Help { scroll: 0 });
+        let mut keyed = app_with_one_thought();
+        keyed.overlay = Some(Overlay::Help { scroll: 0 });
+        for _ in 0..3 {
+            wheel(&mut wheeled, false);
+            input::handle_key(&mut keyed, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        assert_eq!(overlay_scroll(&wheeled), 3);
+        assert_eq!(
+            overlay_scroll(&wheeled),
+            overlay_scroll(&keyed),
+            "a wheel notch is the arrow key it stands for"
+        );
     }
 }

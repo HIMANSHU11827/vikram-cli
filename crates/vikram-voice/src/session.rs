@@ -1228,6 +1228,19 @@ pub struct VoiceSession<S = DeviceSource, R = VoiceRecognizer, Y = VoiceSynth, P
 
 impl VoiceSession {
     pub fn start(config: VoiceConfig) -> Result<Self> {
+        Self::start_with_capture(config, true)
+    }
+
+    /// A speaker-only session: synthesis and playback do not need a microphone.
+    ///
+    /// [`VoiceSession::start`] refuses when the capture probe is missing because the
+    /// recognizer records here; using it for the speaker made a machine with good audio
+    /// output and no input silent. Callers that only speak use this constructor.
+    pub fn start_output(config: VoiceConfig) -> Result<Self> {
+        Self::start_with_capture(config, false)
+    }
+
+    fn start_with_capture(config: VoiceConfig, require_capture: bool) -> Result<Self> {
         config.validate()?;
         if !config.enabled {
             return Err(VoiceError::Disabled);
@@ -1235,7 +1248,8 @@ impl VoiceSession {
         let recognizer = VoiceRecognizer::new(&config);
         // The browser bridge captures in the page, so a machine with no microphone can still
         // dictate through it. Every other provider records here and needs the device.
-        if recognizer.captures_audio()
+        if require_capture
+            && recognizer.captures_audio()
             && let StageStatus::Missing(reason) = probe(&config).capture
         {
             return Err(VoiceError::MissingHelper(reason));

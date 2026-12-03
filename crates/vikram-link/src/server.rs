@@ -20,9 +20,9 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tungstenite::protocol::{Role, WebSocket, WebSocketConfig};
 use vikram_contracts::{ApprovalId, SessionId};
 use vikram_runtime::RuntimeHandle;
@@ -35,6 +35,14 @@ const EVENT_TICK: Duration = Duration::from_millis(25);
 const OWNER_REFRESH: Duration = Duration::from_secs(2);
 /// The default audit page.
 const AUDIT_PAGE: usize = 200;
+/// The largest request body a route will parse. Anything above this is refused with a 413 before
+/// JSON parsing, so a huge payload never reaches `serde_json`.
+const MAX_REQUEST_BODY: usize = 2 * 1024 * 1024;
+/// A request id is echoed as a header, so it is kept short and ASCII.
+const REQUEST_ID_MAX: usize = 128;
+/// The http reader's own body ceiling. It answers this exact text, which the connection turns into
+/// a 413 rather than a generic parse failure.
+const HTTP_BODY_TOO_LARGE: &str = "the request body is larger than this server accepts";
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -267,6 +275,108 @@ fn resolve(bind: &str) -> Result<SocketAddr, String> {
         .ok_or_else(|| format!("`{bind}` did not resolve to an address"))
 }
 
+/// Keep a client-supplied request id to printable ASCII, at most [`REQUEST_ID_MAX`] characters.
+/// CR and LF go first: an id is written into a response header, so a newline in it would split the
+/// header and let a caller inject one.
+fn sanitize_request_id(raw: &str) -> String {
+    raw.chars()
+        .filter(|ch| ch.is_ascii() && !ch.is_ascii_control())
+        .take(REQUEST_ID_MAX)
+        .collect()
+}
+
+/// A short id for a request that did not carry one: 16 hex digits built from the wall clock and a
+/// per-process counter, which is enough to correlate a reply with a log line without a dependency.
+fn generate_request_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or(0);
+    format!(
+        "{:016x}",
+        nanos ^ sequence.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    )
+}
+
+/// The id for a response: the caller's if it is non-empty after sanitizing, otherwise a fresh one.
+fn request_id_for(request: Option<&Request>) -> String {
+    request
+        .and_then(|request| request.header("x-request-id"))
+        .map(str::trim)
+        .map(sanitize_request_id)
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(generate_request_id)
+}
+
+/// Whether a body is above the ceiling. Kept pure so the limit can be tested without a socket.
+fn over_body_limit(len: usize) -> bool {
+    len > MAX_REQUEST_BODY
+}
+
+/// The 413 for a body over the ceiling, or `None` when the body is small enough to parse.
+fn body_limit_response(request: &Request) -> Option<Response> {
+    over_body_limit(request.body.len()).then(|| {
+        Response::json(
+            413,
+            json!({"error": format!(
+                "the request body is larger than this server accepts ({MAX_REQUEST_BODY} bytes)"
+            )}),
+        )
+    })
+}
+
+/// Whether this route reads a body at all, so the ceiling is applied before any JSON parsing.
+fn route_reads_body(method: &str, segments: &[&str]) -> bool {
+    matches!(
+        (method, segments),
+        ("POST", ["sessions", _, "submit"])
+            | ("POST", ["triggers", _])
+            | ("POST", ["link", "tokens"])
+            | ("POST", ["link", "approvals", _])
+    )
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Status",
+    }
+}
+
+/// Write a response with its request id. This mirrors [`http::write_response`] and adds the one
+/// header every answer carries.
+fn write_response(
+    stream: &mut dyn Write,
+    response: &Response,
+    request_id: &str,
+) -> std::io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Request-Id: {}\r\nConnection: close\r\n\r\n",
+        response.status,
+        reason(response.status),
+        response.content_type,
+        response.body.len(),
+        request_id
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(&response.body)?;
+    stream.flush()
+}
+
 /// A connection is either a plain socket or the same socket under TLS. The variants exist so the
 /// read timeout can still be set on the underlying `TcpStream` after the TLS layer is wrapped
 /// around it, which is what lets the event loop poll without a second thread.
@@ -329,15 +439,40 @@ fn connection(stream: TcpStream, shared: Arc<Shared>) -> Result<(), String> {
     let request = match http::read_request(&mut conn) {
         Ok(request) => request,
         Err(err) => {
-            let _ = http::write_response(&mut conn, &Response::json(400, json!({"error": err})));
+            let request_id = generate_request_id();
+            // The reader refuses a body over its own ceiling before a `Request` exists. That is a
+            // 413 on the wire, not a malformed request, so the status is preserved here.
+            let status = if err == HTTP_BODY_TOO_LARGE { 413 } else { 400 };
+            let _ = write_response(
+                &mut conn,
+                &Response::json(status, json!({"error": err})),
+                &request_id,
+            );
             return Ok(());
         }
     };
+    let request_id = request_id_for(Some(&request));
     if request.path == "/events" {
-        return events(conn, &request, &shared);
+        return events(conn, &request, &shared, &request_id);
     }
     let response = route(&request, &shared);
-    http::write_response(&mut conn, &response).map_err(|e| format!("cannot answer: {e}"))
+    write_response(&mut conn, &response, &request_id).map_err(|e| format!("cannot answer: {e}"))
+}
+
+/// The liveness payload. `ok` and `service` are kept alongside `status` so an existing probe that
+/// reads them does not have to change; `status` is the stable field new probes use.
+fn health_body() -> Value {
+    json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+        "ok": true,
+        "service": "vikram-link",
+    })
+}
+
+/// The authenticated round trip a client uses to prove its token reaches the daemon.
+fn ping_body() -> Value {
+    json!({"pong": true})
 }
 
 fn route(request: &Request, shared: &Shared) -> Response {
@@ -349,20 +484,20 @@ fn route(request: &Request, shared: &Shared) -> Response {
         .collect();
     // Liveness is deliberately open: a probe that needs a secret is a probe that pages somebody at
     // three in the morning. It answers one bit and a version, nothing about this runtime.
-    if request.method == "GET" && segments == ["health"] {
-        return Response::json(
-            200,
-            json!({
-                "ok": true,
-                "service": "vikram-link",
-                "version": env!("CARGO_PKG_VERSION"),
-            }),
-        );
+    if request.method == "GET" && (segments == ["health"] || segments == ["healthz"]) {
+        return Response::json(200, health_body());
     }
     let auth = match authenticate(request, shared) {
         Ok(auth) => auth,
         Err(response) => return response,
     };
+    // The ceiling is checked after auth, before any body is parsed, and only on routes that read
+    // one: a body sent to a GET is ignored exactly as it was before.
+    if route_reads_body(&request.method, &segments)
+        && let Some(response) = body_limit_response(request)
+    {
+        return response;
+    }
     match (request.method.as_str(), segments.as_slice()) {
         ("GET", ["sessions"]) => guarded(
             shared,
@@ -386,6 +521,7 @@ fn route(request: &Request, shared: &Shared) -> Response {
                 fire_trigger(shared, name, request)
             })
         }
+        ("GET", ["link", "ping"]) => Response::json(200, ping_body()),
         ("GET", ["link", "tokens"]) => {
             guarded(shared, &auth, Action::ListTokens, None, "tokens", || {
                 list_tokens(shared)
@@ -911,11 +1047,16 @@ fn answer_approval(shared: &Shared, auth: &Auth, id: &str, request: &Request) ->
     )
 }
 
-fn events(mut conn: Conn, request: &Request, shared: &Shared) -> Result<(), String> {
+fn events(
+    mut conn: Conn,
+    request: &Request,
+    shared: &Shared,
+    request_id: &str,
+) -> Result<(), String> {
     let auth = match authenticate(request, shared) {
         Ok(auth) => auth,
         Err(response) => {
-            let _ = http::write_response(&mut conn, &response);
+            let _ = write_response(&mut conn, &response, request_id);
             return Ok(());
         }
     };
@@ -930,29 +1071,29 @@ fn events(mut conn: Conn, request: &Request, shared: &Shared) -> Result<(), Stri
             )
             .denied(denial.to_string()),
         );
-        let _ = http::write_response(&mut conn, &refusal(&denial));
+        let _ = write_response(&mut conn, &refusal(&denial), request_id);
         return Ok(());
     }
     if !request.wants_upgrade() {
         let response = Response::json(400, json!({"error": "`/events` needs a WebSocket upgrade"}));
-        let _ = http::write_response(&mut conn, &response);
+        let _ = write_response(&mut conn, &response, request_id);
         return Ok(());
     }
     let Some(key) = request.header("sec-websocket-key") else {
         let response = Response::json(400, json!({"error": "missing Sec-WebSocket-Key"}));
-        let _ = http::write_response(&mut conn, &response);
+        let _ = write_response(&mut conn, &response, request_id);
         return Ok(());
     };
     let version = request.header("sec-websocket-version").unwrap_or_default();
     if version != "13" {
         let response = Response::json(400, json!({"error": "Sec-WebSocket-Version must be 13"}));
-        let _ = http::write_response(&mut conn, &response);
+        let _ = write_response(&mut conn, &response, request_id);
         return Ok(());
     }
 
     let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
     let head = format!(
-        "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\nX-Request-Id: {request_id}\r\n\r\n"
     );
     conn.write_all(head.as_bytes())
         .and_then(|()| conn.flush())
@@ -1058,4 +1199,196 @@ fn tls_config(cert: &Path, key_path: &Path) -> Result<rustls::ServerConfig, Stri
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| format!("the certificate and key do not match: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vikram_runtime::{Config, Runtime};
+
+    fn request_with_id(id: &str) -> Request {
+        Request {
+            method: "GET".into(),
+            path: "/health".into(),
+            headers: vec![("X-Request-Id".into(), id.into())],
+            ..Request::default()
+        }
+    }
+
+    #[test]
+    fn health_and_ping_payloads_have_the_contract_shape() {
+        let health = health_body();
+        assert_eq!(health["status"], "ok");
+        assert_eq!(health["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(ping_body(), json!({"pong": true}));
+    }
+
+    #[test]
+    fn request_ids_are_clean_ascii_and_bounded() {
+        assert_eq!(sanitize_request_id("abc\r\ndef\n"), "abcdef");
+        assert_eq!(sanitize_request_id("héllo"), "hllo");
+        let long = "a".repeat(REQUEST_ID_MAX + 50);
+        assert_eq!(sanitize_request_id(&long).len(), REQUEST_ID_MAX);
+        assert_eq!(
+            request_id_for(Some(&request_with_id(" trace-1 \r\n"))),
+            "trace-1"
+        );
+        // An id that sanitizes to nothing falls back to a generated one.
+        let blank = request_id_for(Some(&request_with_id("\r\n")));
+        assert_eq!(blank.len(), 16, "a generated id is short and non-empty");
+    }
+
+    #[test]
+    fn generated_request_ids_are_short_ascii_and_distinct() {
+        let first = generate_request_id();
+        let second = generate_request_id();
+        assert_eq!(first.len(), 16);
+        assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_ne!(first, second, "the counter keeps two ids apart");
+    }
+
+    #[test]
+    fn a_body_is_refused_only_above_the_ceiling() {
+        assert!(!over_body_limit(0));
+        assert!(!over_body_limit(MAX_REQUEST_BODY));
+        assert!(over_body_limit(MAX_REQUEST_BODY + 1));
+
+        let small = Request {
+            body: vec![0u8; MAX_REQUEST_BODY],
+            ..Request::default()
+        };
+        assert!(body_limit_response(&small).is_none());
+
+        let large = Request {
+            body: vec![0u8; MAX_REQUEST_BODY + 1],
+            ..Request::default()
+        };
+        let response = body_limit_response(&large).expect("over the ceiling");
+        assert_eq!(response.status, 413);
+    }
+
+    #[test]
+    fn routes_that_read_a_body_are_the_four_post_endpoints() {
+        assert!(route_reads_body("POST", &["sessions", "ses_1", "submit"]));
+        assert!(route_reads_body("POST", &["triggers", "deploy"]));
+        assert!(route_reads_body("POST", &["link", "tokens"]));
+        assert!(route_reads_body("POST", &["link", "approvals", "apr_1"]));
+        assert!(!route_reads_body("GET", &["sessions"]));
+        assert!(!route_reads_body("GET", &["link", "ping"]));
+        assert!(!route_reads_body("DELETE", &["link", "tokens", "laptop"]));
+    }
+
+    #[test]
+    fn health_is_open_and_ping_needs_a_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = vikram_runtime::config::lock_security_env();
+        unsafe { std::env::set_var("VIKRAM_HOME", dir.path().join("home")) };
+        let tokio = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let runtime = tokio
+            .block_on(Runtime::start(Config {
+                model: "test-model".into(),
+                workspace_root: Some(dir.path().to_path_buf()),
+                ..Config::default()
+            }))
+            .unwrap();
+        let secret = {
+            let mut store = TokenStore::at_home().unwrap();
+            store
+                .add(
+                    AddRequest {
+                        name: "probe".into(),
+                        tier: "read".into(),
+                        lifetime: Lifetime::Permanent,
+                        owner: false,
+                    },
+                    now_ms(),
+                    crate::token::DEFAULT_MAX_TEMP_MS,
+                )
+                .unwrap()
+                .secret
+        };
+        let server = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".into(),
+            tls_cert: None,
+            tls_key: None,
+            env_token: None,
+        })
+        .unwrap();
+        let addr = server.local_addr();
+        let shutdown = server.shutdown();
+        let stopper = shutdown.clone();
+        let handle = runtime.handle();
+        let runtime_handle = tokio.handle().clone();
+        let serving = std::thread::spawn(move || {
+            let _ = server.serve_until(handle, runtime_handle, shutdown);
+        });
+
+        let (status, body, id) = raw_request(addr, "GET", "/health", None, None);
+        assert_eq!(status, 200, "health needs no token: {body}");
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(id.as_deref().map(str::len), Some(16), "an id is generated");
+
+        let (status, body, id) = raw_request(addr, "GET", "/healthz", None, Some("healthz-1"));
+        assert_eq!(status, 200, "the alias needs no token: {body}");
+        assert_eq!(id.as_deref(), Some("healthz-1"), "a caller id is echoed");
+
+        let (status, body, id) = raw_request(addr, "GET", "/link/ping", None, Some("ping-1"));
+        assert_eq!(status, 401, "ping needs a token: {body}");
+        assert_eq!(
+            id.as_deref(),
+            Some("ping-1"),
+            "even a refusal carries the id"
+        );
+
+        let (status, body, _) = raw_request(addr, "GET", "/link/ping", Some(&secret), None);
+        assert_eq!(status, 200, "a read token may ping: {body}");
+        assert_eq!(body["pong"], true);
+
+        stopper.stop();
+        let _ = serving.join();
+    }
+
+    fn raw_request(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        request_id: Option<&str>,
+    ) -> (u16, Value, Option<String>) {
+        let mut stream = TcpStream::connect(addr).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut head = format!("{method} {path} HTTP/1.1\r\nHost: link\r\nConnection: close\r\n");
+        if let Some(token) = token {
+            head.push_str(&format!("Authorization: Bearer {token}\r\n"));
+        }
+        if let Some(request_id) = request_id {
+            head.push_str(&format!("X-Request-Id: {request_id}\r\n"));
+        }
+        head.push_str("\r\n");
+        stream.write_all(head.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).expect("read the answer");
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0);
+        let id = head
+            .lines()
+            .find_map(|line| line.strip_prefix("X-Request-Id: "))
+            .map(str::to_owned);
+        (
+            status,
+            serde_json::from_str(body).unwrap_or(Value::Null),
+            id,
+        )
+    }
 }

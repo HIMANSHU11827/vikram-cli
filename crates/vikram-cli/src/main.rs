@@ -25,6 +25,7 @@ mod presence;
 mod presets;
 mod registry;
 mod settings;
+mod setup;
 mod skills;
 mod terminal;
 mod tools;
@@ -84,7 +85,14 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Launch the terminal interface (default).
-    Tui,
+    Tui {
+        /// Open this session on start instead of the usual pick.
+        #[arg(long, value_name = "ID", conflicts_with = "fresh")]
+        session: Option<String>,
+        /// Start a fresh session on launch instead of continuing one.
+        #[arg(long, conflicts_with = "session")]
+        fresh: bool,
+    },
     /// Send one message and print the streamed response.
     Chat {
         /// Message text. If omitted, reads stdin.
@@ -125,6 +133,9 @@ enum Command {
         /// Ledger rows to show with --session.
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// Emit the rows as a JSON array instead of a table.
+        #[arg(long)]
+        json: bool,
     },
     /// Manage project directories sessions can work in.
     Project {
@@ -158,6 +169,26 @@ enum Command {
     },
     /// Check the runtime's local prerequisites.
     Doctor,
+    /// First-run provider setup: endpoint, model and the environment variable that holds the key.
+    Setup {
+        /// OpenAI-compatible base URL (implies saving without prompting).
+        #[arg(long, value_name = "URL")]
+        base_url: Option<String>,
+        /// Model identifier.
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+        /// Environment variable holding the bearer token.
+        #[arg(long = "api-key-env", value_name = "VAR")]
+        api_key_env: Option<String>,
+        /// Print the guidance without prompting (also implied when stdin is not a terminal).
+        #[arg(long)]
+        non_interactive: bool,
+    },
+    /// Inspect the sandbox profile and the environment a sandboxed command receives.
+    Sandbox {
+        #[command(subcommand)]
+        action: SandboxAction,
+    },
     /// Check local voice helpers or run one push-to-talk utterance.
     Voice {
         #[command(subcommand)]
@@ -328,6 +359,34 @@ enum Command {
     Dist {
         #[command(subcommand)]
         action: dist::DistAction,
+    },
+    /// Print a shell completion script: bash, zsh, fish, powershell or elvish.
+    Completions {
+        /// The shell to generate for.
+        #[arg(value_name = "SHELL")]
+        shell: String,
+    },
+    /// List custom slash commands from `.vikram/commands` and `$VIKRAM_HOME/commands`.
+    Commands {
+        /// Print one JSON array (name, description, path) instead of prose.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SandboxAction {
+    /// Show the resolved profile, mechanism, mounts, network and env passthrough names.
+    Rules {
+        /// Emit one JSON object instead of prose.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List env variable names a sandboxed command receives; values are redacted.
+    Env {
+        /// Emit one JSON object instead of prose.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -510,6 +569,9 @@ enum WorkersAction {
         /// Only workers in this state (`running`, `partial`, `done`, `degraded`).
         #[arg(long)]
         status: Option<String>,
+        /// Emit the workers as a JSON array instead of a table.
+        #[arg(long)]
+        json: bool,
     },
     /// One worker: its brief, its artifact, and any note waiting for it.
     Show {
@@ -665,7 +727,12 @@ enum CronAction {
     /// Create a scheduled job.
     Add(JobArgs),
     /// Show one job and its next run.
-    Show { id: String },
+    Show {
+        id: String,
+        /// Also print the next N run slots (max 50).
+        #[arg(long, value_name = "N")]
+        upcoming: Option<usize>,
+    },
     /// Change one job; only the flags given are touched.
     Edit {
         id: String,
@@ -709,6 +776,14 @@ struct JobArgs {
     schedule: String,
     /// The instruction to an agent, or the command to a script.
     payload: String,
+    /// For a script job: repeatable environment entries, KEY=VALUE. Only these and a
+    /// small base allowlist reach the child process.
+    #[arg(long = "env", value_name = "KEY=VALUE")]
+    env: Vec<String>,
+    /// For a script job: also stream full stdout/stderr to this file (inside the job cwd,
+    /// daemon cwd, or $VIKRAM_HOME).
+    #[arg(long = "output-file", value_name = "PATH")]
+    output_file: Option<String>,
     /// How it runs: agent, script, workflow, delegate, or maintenance. Named `--job-mode` because `--mode`
     /// already means this process's approval posture.
     #[arg(long = "job-mode")]
@@ -832,6 +907,9 @@ enum JobsAction {
         /// How many runs to show.
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// Emit the jobs as a JSON array instead of a table.
+        #[arg(long)]
+        json: bool,
     },
     /// One run in full: what it printed and what it returned.
     Inspect { id: String },
@@ -894,17 +972,42 @@ enum TicketsAction {
     Rm { id: String },
 }
 
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum SessionSort {
+    /// Most recently updated first.
+    Updated,
+    /// Oldest first, the default listing order.
+    Created,
+    /// Title, case-insensitively.
+    Title,
+}
+
 #[derive(Debug, Subcommand)]
 enum SessionsAction {
     /// List sessions.
-    List,
+    List {
+        /// Print one JSON array (id, title, cwd, model, status, timestamps) instead of a table.
+        #[arg(long)]
+        json: bool,
+        /// Order the loaded rows: updated, created or title.
+        #[arg(long, value_enum)]
+        sort: Option<SessionSort>,
+        /// Only sessions associated with this project directory.
+        #[arg(long, value_name = "PATH")]
+        project: Option<PathBuf>,
+    },
     /// Create a new session.
     New {
         #[arg(default_value = "Session")]
         title: String,
     },
     /// Show one session's metadata, workspace and project.
-    Show { id: String },
+    Show {
+        id: String,
+        /// Print one JSON object instead of the text block.
+        #[arg(long)]
+        json: bool,
+    },
     /// Rename a session.
     Rename { id: String, title: String },
     /// Archive a session (kept, hidden from default listings).
@@ -993,8 +1096,12 @@ enum ConfigAction {
     Set { key: String, value: String },
     /// Print the configuration file path.
     Path,
-    /// Validate the configuration loaded from the default path.
-    Validate,
+    /// Validate the configuration loaded from the default path, or from a candidate file.
+    Validate {
+        /// A candidate config file to parse without writing anything.
+        #[arg(value_name = "PATH")]
+        path: Option<PathBuf>,
+    },
     /// Set a per-tool permission override: allow, deny, or ask.
     SetToolPermission { tool: String, permission: String },
 }
@@ -1125,9 +1232,12 @@ fn main() -> std::process::ExitCode {
         config.mode = requested;
     }
 
-    let command = cli.command.unwrap_or(Command::Tui);
+    let command = cli.command.unwrap_or(Command::Tui {
+        session: None,
+        fresh: false,
+    });
     match command {
-        Command::Tui => run_tui(config),
+        Command::Tui { session, fresh } => run_tui(config, session, fresh),
         Command::Chat {
             message,
             fresh,
@@ -1199,7 +1309,11 @@ fn main() -> std::process::ExitCode {
             run_async(steer_cmd(config, id, text))
         }
         Command::Sessions { action } => sessions(action),
-        Command::Usage { session, limit } => exit(usage::run(session, limit)),
+        Command::Usage {
+            session,
+            limit,
+            json,
+        } => exit(usage::run(session, limit, json)),
         Command::Project { action } => projects(action),
         Command::Workspace { action } => workspace_cmd(action),
         Command::Files { action } => files(action),
@@ -1207,6 +1321,13 @@ fn main() -> std::process::ExitCode {
         Command::Config { action } => config_command(action, config),
         Command::Presets { action } => exit(presets::run(action)),
         Command::Doctor => run_async(doctor::run(config)),
+        Command::Setup {
+            base_url,
+            model,
+            api_key_env,
+            non_interactive,
+        } => exit(setup::run(non_interactive, base_url, model, api_key_env)),
+        Command::Sandbox { action } => sandbox_command(action, &config),
         Command::Voice { action } => match action {
             voice::VoiceAction::Chat { .. } => run_async(voice::chat(config, action)),
             other => exit(voice::run(other)),
@@ -1255,7 +1376,12 @@ fn main() -> std::process::ExitCode {
         Command::Learning { action } => learning(action),
         Command::Evolution { action } => exit(evolution::run(action)),
         Command::Memory { action } => exit(memory_cmd::run(action, &database_path())),
-        Command::Workers { action } => exit(workers::run(action, &database_path())),
+        Command::Workers { action } => match action {
+            WorkersAction::List { status, json } if json => {
+                exit(workers_list_json(status.as_deref()))
+            }
+            other => exit(workers::run(other, &database_path())),
+        },
         Command::Graph { action } => exit(graph::run(
             action.unwrap_or(GraphAction::Show),
             &database_path(),
@@ -1265,7 +1391,10 @@ fn main() -> std::process::ExitCode {
         Command::Daemon { action } => daemon(action.unwrap_or(DaemonAction::Status)),
         Command::Heartbeat { action } => heartbeat(action.unwrap_or(HeartbeatAction::Status)),
         Command::Cron { action } => cron(action.unwrap_or(CronAction::List)),
-        Command::Jobs { action } => jobs(action.unwrap_or(JobsAction::List { limit: 20 })),
+        Command::Jobs { action } => jobs(action.unwrap_or(JobsAction::List {
+            limit: 20,
+            json: false,
+        })),
         Command::Gateway { action } => match action {
             Some(action) => exit(gateway_config::run(action)),
             None => run_async(gateway::run(config)),
@@ -1274,6 +1403,56 @@ fn main() -> std::process::ExitCode {
         Command::Companion(args) => exit(companion::run(config, args)),
         Command::Bench { action } => exit(bench::run(action)),
         Command::Dist { action } => exit(dist::run(action)),
+        Command::Completions { shell } => exit(completions(&shell)),
+        Command::Commands { json } => exit(list_custom_commands(json)),
+    }
+}
+
+/// The sandbox the runtime would resolve for this configuration, without arming it.
+fn sandbox_for_config(config: &Config) -> vikram_runtime::sandbox::Sandbox {
+    let settings = &config.security.sandbox;
+    if settings.enabled {
+        vikram_runtime::sandbox::Sandbox::detect_with_profile(
+            settings.profile,
+            settings.allow_network,
+            settings.read_only_paths.clone(),
+        )
+    } else {
+        vikram_runtime::sandbox::Sandbox::disabled("disabled in config")
+    }
+}
+
+fn sandbox_command(action: SandboxAction, config: &Config) -> std::process::ExitCode {
+    let sandbox = sandbox_for_config(config);
+    let workspace = config
+        .workspace_root
+        .clone()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    match action {
+        SandboxAction::Rules { json } => {
+            let report = sandbox.rules_report_for(&workspace);
+            if json {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(text) => println!("{text}"),
+                    Err(err) => return exit(Err(format!("cannot render sandbox rules: {err}"))),
+                }
+            } else {
+                println!("{}", report.to_prose());
+            }
+            exit(Ok(()))
+        }
+        SandboxAction::Env { json } => {
+            let report = sandbox.rules_for(&workspace).env_report();
+            if json {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(text) => println!("{text}"),
+                    Err(err) => return exit(Err(format!("cannot render sandbox env: {err}"))),
+                }
+            } else {
+                println!("{}", report.to_prose());
+            }
+            exit(Ok(()))
+        }
     }
 }
 
@@ -1308,8 +1487,9 @@ where
     }
 }
 
-fn run_tui(config: Config) -> std::process::ExitCode {
-    match runtime().block_on(terminal::run(config)) {
+fn run_tui(config: Config, session: Option<String>, fresh: bool) -> std::process::ExitCode {
+    let session = session.map(vikram_contracts::SessionId::new);
+    match runtime().block_on(terminal::run_session(config, session, fresh)) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("vikram: {err}");
@@ -1320,6 +1500,44 @@ fn run_tui(config: Config) -> std::process::ExitCode {
 
 fn open_store() -> Result<Store, String> {
     Store::open(&database_path()).map_err(|err| err.to_string())
+}
+
+/// `vikram workers list --json`: the same records `workers list` reads, without the prose.
+fn workers_list_json(status: Option<&str>) -> Result<(), String> {
+    let db = database_path();
+    if !db.exists() {
+        return Err(format!(
+            "no database at {} — the runtime has not recorded anything yet",
+            db.display()
+        ));
+    }
+    let store = Store::open(&db).map_err(|err| err.to_string())?;
+    let rows = store.list_workers().map_err(|err| err.to_string())?;
+    let filter = status.map(|state| state.trim().to_lowercase());
+    let values: Vec<serde_json::Value> = rows
+        .iter()
+        .filter(|row| {
+            filter
+                .as_ref()
+                .is_none_or(|state| row.status.to_lowercase() == *state)
+        })
+        .map(|row| {
+            serde_json::json!({
+                "id": row.id,
+                "session": row.session,
+                "parent": row.parent,
+                "status": row.status,
+                "attempts": row.attempts,
+                "created_ms": row.created_ms,
+                "updated_ms": row.updated_ms,
+            })
+        })
+        .collect();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&values).map_err(|err| err.to_string())?
+    );
+    Ok(())
 }
 
 /// Remove a deleted session's managed `sessions/<id>` directory — unless a surviving session's
@@ -1429,14 +1647,89 @@ fn open_workspace(store: &Store) -> vikram_runtime::WorkspaceManager {
     vikram_runtime::WorkspaceManager::new(store.clone(), vikram_home())
 }
 
+fn session_json(row: &vikram_store::SessionRow) -> serde_json::Value {
+    serde_json::json!({
+        "id": row.id,
+        "title": row.title,
+        "cwd": row.cwd,
+        "model": row.model,
+        "bot": row.bot,
+        "status": row.status,
+        "project_id": row.project_id,
+        "created_ms": row.created_ms,
+        "updated_ms": row.updated_ms,
+    })
+}
+
+fn sort_sessions(rows: &mut [vikram_store::SessionRow], sort: Option<SessionSort>) {
+    match sort {
+        None => {}
+        Some(SessionSort::Updated) => rows.sort_by_key(|a| std::cmp::Reverse(a.updated_ms)),
+        Some(SessionSort::Created) => rows.sort_by_key(|a| a.created_ms),
+        Some(SessionSort::Title) => rows.sort_by(|a, b| {
+            a.title
+                .to_lowercase()
+                .cmp(&b.title.to_lowercase())
+                .then_with(|| a.created_ms.cmp(&b.created_ms))
+        }),
+    }
+}
+
+fn filter_sessions_by_project(
+    rows: Vec<vikram_store::SessionRow>,
+    projects: &[vikram_store::ProjectRow],
+    wanted: &Path,
+) -> Vec<vikram_store::SessionRow> {
+    rows.into_iter()
+        .filter(|row| {
+            row.project_id.as_ref().is_some_and(|id| {
+                projects
+                    .iter()
+                    .any(|project| &project.id == id && project.path.as_path() == wanted)
+            })
+        })
+        .collect()
+}
+
+fn resolve_project_path(path: &Path) -> PathBuf {
+    match std::fs::canonicalize(path) {
+        Ok(canon) => canon,
+        Err(_) => {
+            let parent = path.parent().unwrap_or_else(|| Path::new("."));
+            match std::fs::canonicalize(parent) {
+                Ok(base) => base.join(path.file_name().unwrap_or_default()),
+                Err(_) => path.to_path_buf(),
+            }
+        }
+    }
+}
+
 fn sessions(action: SessionsAction) -> std::process::ExitCode {
     let result = (|| -> Result<(), String> {
         let store = open_store()?;
         let workspace = open_workspace(&store);
         let now = vikram_runtime::types::now_ms();
         match action {
-            SessionsAction::List => {
-                let rows = store.list_sessions().map_err(|e| e.to_string())?;
+            SessionsAction::List {
+                json,
+                sort,
+                project,
+            } => {
+                let mut rows = store.list_sessions().map_err(|e| e.to_string())?;
+                if let Some(project) = project {
+                    let wanted = resolve_project_path(&project);
+                    let projects = store.list_projects().map_err(|e| e.to_string())?;
+                    rows = filter_sessions_by_project(rows, &projects, &wanted);
+                }
+                sort_sessions(&mut rows, sort);
+                if json {
+                    let values: Vec<serde_json::Value> = rows.iter().map(session_json).collect();
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&values).map_err(|e| e.to_string())?
+                    );
+                    return Ok(());
+                }
                 if rows.is_empty() {
                     println!("no sessions");
                 }
@@ -1464,12 +1757,20 @@ fn sessions(action: SessionsAction) -> std::process::ExitCode {
                     .map_err(|e| e.to_string())?;
                 println!("{}", row.id);
             }
-            SessionsAction::Show { id } => {
+            SessionsAction::Show { id, json } => {
                 let id = vikram_contracts::SessionId::new(id);
                 let row = store
                     .get_session(&id)
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| format!("session {id} not found"))?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&session_json(&row))
+                            .map_err(|e| e.to_string())?
+                    );
+                    return Ok(());
+                }
                 let ws = workspace.session_workspace(&id);
                 let project = row
                     .project_id
@@ -2825,6 +3126,8 @@ fn mcp_add(name: &str, command: &str, args: &[String], env: &[String]) -> Result
                 args: args.to_vec(),
                 env: env_map,
                 enabled: true,
+                // Unset keeps the client's 120 s default; `mcp add` has no flag for this yet.
+                timeout_secs: None,
             });
         Ok(format!("added MCP server `{name}`"))
     })
@@ -3255,17 +3558,36 @@ fn config_command(action: ConfigAction, config: Config) -> std::process::ExitCod
             println!("home: {}", vikram_home().display());
             std::process::ExitCode::SUCCESS
         }
-        ConfigAction::Validate => {
-            // Reload from the default path so validation reflects the durable file rather than any
-            // in-memory overrides applied by global flags.
-            let loaded = match Config::load() {
-                Ok(c) => c,
+        ConfigAction::Validate { path } => {
+            let Some(path) = path else {
+                // Reload from the default path so validation reflects the durable file rather than
+                // any in-memory overrides applied by global flags.
+                let loaded = match Config::load() {
+                    Ok(c) => c,
+                    Err(err) => {
+                        eprintln!("vikram: {err}");
+                        return std::process::ExitCode::FAILURE;
+                    }
+                };
+                return config_validate(&loaded);
+            };
+            let raw = match std::fs::read_to_string(&path) {
+                Ok(raw) => raw,
                 Err(err) => {
-                    eprintln!("vikram: {err}");
+                    eprintln!("vikram: {}: {err}", path.display());
                     return std::process::ExitCode::FAILURE;
                 }
             };
-            config_validate(&loaded)
+            match serde_json::from_str::<Config>(&raw) {
+                Ok(_) => {
+                    println!("valid: {}", path.display());
+                    std::process::ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("vikram: {}: {err}", path.display());
+                    std::process::ExitCode::FAILURE
+                }
+            }
         }
         ConfigAction::Init => {
             // Write what is on disk (or defaults), not this process's flag overrides: a global
@@ -3480,7 +3802,7 @@ fn cron(action: CronAction) -> std::process::ExitCode {
     match action {
         CronAction::List => report(cli::cron_list()),
         CronAction::Add(args) => report(add_job(&args)),
-        CronAction::Show { id } => report(cli::cron_show(&id)),
+        CronAction::Show { id, upcoming } => report(cli::cron_show_upcoming(&id, upcoming)),
         CronAction::Edit { id, job } => report(edit_job(&id, &job)),
         CronAction::Pause { id } => report(cli::cron_pause(&id)),
         CronAction::Resume { id } => report(cli::cron_resume(&id)),
@@ -3502,7 +3824,13 @@ fn cron(action: CronAction) -> std::process::ExitCode {
 fn jobs(action: JobsAction) -> std::process::ExitCode {
     use vikram_daemon::cli;
     match action {
-        JobsAction::List { limit } => report(cli::jobs_list(limit)),
+        JobsAction::List { limit, json } => {
+            if json {
+                report(cli::jobs_list_json(limit))
+            } else {
+                report(cli::jobs_list(limit))
+            }
+        }
         JobsAction::Inspect { id } => report(cli::jobs_inspect(&id)),
         JobsAction::Cancel { id, agent } => match agent {
             Some(agent) => report(cli::jobs_cancel_member(&id, &agent)),
@@ -3516,8 +3844,14 @@ fn add_job(args: &JobArgs) -> Result<String, String> {
         &args.changes(),
         Some(args.name.clone()),
         Some(args.schedule.clone()),
-    );
-    vikram_daemon::cli::cron_add(&args.name, &args.schedule, &draft)
+    )?;
+    vikram_daemon::cli::cron_add_script(
+        &args.name,
+        &args.schedule,
+        &draft,
+        &args.env,
+        args.output_file.as_deref(),
+    )
 }
 
 fn edit_job(id: &str, changes: &JobChanges) -> Result<String, String> {
@@ -3527,7 +3861,7 @@ fn edit_job(id: &str, changes: &JobChanges) -> Result<String, String> {
     if changes.auto_approve && changes.no_auto_approve {
         return Err("--auto-approve and --no-auto-approve cannot be used together".to_owned());
     }
-    let draft = draft_of(changes, None, None);
+    let draft = draft_of(changes, None, None)?;
     vikram_daemon::cli::cron_edit(id, &draft)
 }
 
@@ -3537,7 +3871,7 @@ fn draft_of(
     changes: &JobChanges,
     name: Option<String>,
     schedule: Option<String>,
-) -> vikram_daemon::cli::Draft {
+) -> Result<vikram_daemon::cli::Draft, String> {
     let enabled = match (changes.enable, changes.disable) {
         (true, false) => Some(true),
         (false, true) => Some(false),
@@ -3548,14 +3882,19 @@ fn draft_of(
         (false, true) => Some(false),
         _ => None,
     };
-    vikram_daemon::cli::Draft {
+    let mode = match changes.job_mode.as_deref() {
+        None => None,
+        Some(text) => Some(vikram_daemon::store::JobMode::parse(text).ok_or_else(|| {
+            format!(
+                "unknown job mode `{text}`; expected agent, script, workflow, delegate or maintenance"
+            )
+        })?),
+    };
+    Ok(vikram_daemon::cli::Draft {
         name,
         schedule: schedule.or_else(|| changes.schedule.clone()),
         payload: changes.payload.clone(),
-        mode: changes
-            .job_mode
-            .as_deref()
-            .and_then(vikram_daemon::store::JobMode::parse),
+        mode,
         target: changes.target.clone(),
         timezone: changes.timezone.clone(),
         description: changes.description.clone(),
@@ -3567,7 +3906,7 @@ fn draft_of(
         order: changes.order.clone(),
         enabled,
         auto_approve,
-    }
+    })
 }
 
 fn init(path: Option<PathBuf>) -> std::process::ExitCode {
@@ -3666,6 +4005,68 @@ fn exit_turn(turn: Result<chat::Outcome, String>) -> std::process::ExitCode {
     }
 }
 
+/// Write a completion script for `shell` to stdout so it can be sourced or
+/// installed (`vikram completions zsh > ~/.zfunc/_vikram`).
+fn completions(shell: &str) -> Result<(), String> {
+    use clap::CommandFactory;
+    let shell = match shell.to_ascii_lowercase().as_str() {
+        "bash" => clap_complete::Shell::Bash,
+        "zsh" => clap_complete::Shell::Zsh,
+        "fish" => clap_complete::Shell::Fish,
+        "powershell" | "pwsh" => clap_complete::Shell::PowerShell,
+        "elvish" => clap_complete::Shell::Elvish,
+        other => {
+            return Err(format!(
+                "unknown shell `{other}`; use bash, zsh, fish, powershell or elvish"
+            ));
+        }
+    };
+    let mut command = Cli::command();
+    clap_complete::generate(shell, &mut command, "vikram", &mut std::io::stdout());
+    Ok(())
+}
+
+fn list_custom_commands(json: bool) -> Result<(), String> {
+    let workspace = std::env::current_dir()
+        .map_err(|error| format!("cannot read the current directory: {error}"))?;
+    let home = vikram_runtime::config::vikram_home();
+    let commands = vikram_runtime::custom_commands::discover(&workspace, &home);
+    if json {
+        let values: Vec<serde_json::Value> = commands
+            .iter()
+            .map(|command| {
+                serde_json::json!({
+                    "name": command.name,
+                    "description": command.description,
+                    "path": command.path,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&values).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    if commands.is_empty() {
+        println!(
+            "no custom commands; add `.vikram/commands/<name>.md` in this project or \
+             `{}`",
+            home.join("commands").display()
+        );
+        return Ok(());
+    }
+    for command in commands {
+        println!(
+            "/{:<20} {:<48} {}",
+            command.name,
+            command.description,
+            command.path.display()
+        );
+    }
+    Ok(())
+}
+
 fn exit(result: Result<(), String>) -> std::process::ExitCode {
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -3690,6 +4091,220 @@ mod tests {
     fn open_test_store(home: &Path) -> Store {
         std::fs::create_dir_all(home).unwrap();
         Store::open(&home.join("vikram.db")).unwrap()
+    }
+
+    fn test_session(
+        id: &str,
+        title: &str,
+        created_ms: u64,
+        updated_ms: u64,
+        project: Option<&str>,
+    ) -> vikram_store::SessionRow {
+        vikram_store::SessionRow {
+            id: vikram_contracts::SessionId::new(id),
+            title: title.to_owned(),
+            cwd: PathBuf::from("/tmp/work"),
+            model: Some("test-model".to_owned()),
+            bot: Some(vikram_contracts::BotId::new("bot-1")),
+            created_ms,
+            updated_ms,
+            status: "active".to_owned(),
+            project_id: project.map(vikram_contracts::ProjectId::new),
+            title_source: "manual".to_owned(),
+            title_status: "ready".to_owned(),
+            parent_session: None,
+            forked_from: None,
+        }
+    }
+
+    fn test_project(id: &str, path: &str) -> vikram_store::ProjectRow {
+        vikram_store::ProjectRow {
+            id: vikram_contracts::ProjectId::new(id),
+            name: "project".to_owned(),
+            path: PathBuf::from(path),
+            status: "active".to_owned(),
+            created_ms: 1,
+            updated_ms: 1,
+        }
+    }
+
+    #[test]
+    fn session_json_has_the_published_shape() {
+        let row = test_session("ses-1", "One", 10, 20, Some("proj-1"));
+        let value = session_json(&row);
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "id": "ses-1",
+                "title": "One",
+                "cwd": "/tmp/work",
+                "model": "test-model",
+                "bot": "bot-1",
+                "status": "active",
+                "project_id": "proj-1",
+                "created_ms": 10,
+                "updated_ms": 20,
+            })
+        );
+    }
+
+    #[test]
+    fn session_sorting_orders_loaded_rows_in_memory() {
+        let mut rows = vec![
+            test_session("ses-a", "beta", 3, 30, None),
+            test_session("ses-b", "Alpha", 1, 10, None),
+            test_session("ses-c", "gamma", 2, 20, None),
+        ];
+
+        sort_sessions(&mut rows, None);
+        let ids: Vec<_> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["ses-a", "ses-b", "ses-c"],
+            "default order is untouched"
+        );
+
+        sort_sessions(&mut rows, Some(SessionSort::Updated));
+        let ids: Vec<_> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["ses-a", "ses-c", "ses-b"]);
+
+        sort_sessions(&mut rows, Some(SessionSort::Created));
+        let ids: Vec<_> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["ses-b", "ses-c", "ses-a"]);
+
+        sort_sessions(&mut rows, Some(SessionSort::Title));
+        let ids: Vec<_> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["ses-b", "ses-a", "ses-c"],
+            "titles compare case-insensitively"
+        );
+    }
+
+    #[test]
+    fn project_filter_keeps_only_sessions_attached_to_that_path() {
+        let projects = vec![
+            test_project("proj-1", "/tmp/one"),
+            test_project("proj-2", "/tmp/two"),
+        ];
+        let rows = vec![
+            test_session("ses-a", "A", 1, 1, Some("proj-1")),
+            test_session("ses-b", "B", 2, 2, Some("proj-2")),
+            test_session("ses-c", "C", 3, 3, None),
+        ];
+        let kept = filter_sessions_by_project(rows, &projects, Path::new("/tmp/two"));
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id.as_str(), "ses-b");
+
+        let none = filter_sessions_by_project(kept, &projects, Path::new("/tmp/three"));
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn session_list_flags_parse_and_unknown_sorts_are_refused() {
+        use clap::Parser;
+
+        let cli = Cli::try_parse_from([
+            "vikram",
+            "sessions",
+            "list",
+            "--sort",
+            "title",
+            "--project",
+            "/tmp/one",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Sessions {
+                action: SessionsAction::List { sort, project, .. },
+            }) => {
+                assert!(matches!(sort, Some(SessionSort::Title)));
+                assert_eq!(project.as_deref(), Some(Path::new("/tmp/one")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["vikram", "sessions", "list", "--sort", "bogus"]).is_err(),
+            "an unknown sort is a clap error"
+        );
+    }
+
+    #[test]
+    fn sessions_show_accepts_json_and_commands_accepts_json() {
+        use clap::Parser;
+
+        let cli = Cli::try_parse_from(["vikram", "sessions", "show", "ses-1", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Sessions {
+                action: SessionsAction::Show { json: true, .. }
+            })
+        ));
+
+        let cli = Cli::try_parse_from(["vikram", "commands", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Commands { json: true })
+        ));
+    }
+
+    #[test]
+    fn config_validate_takes_an_optional_candidate_path() {
+        use clap::Parser;
+
+        let cli = Cli::try_parse_from(["vikram", "config", "validate"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Config {
+                action: ConfigAction::Validate { path: None }
+            })
+        ));
+
+        let cli =
+            Cli::try_parse_from(["vikram", "config", "validate", "/tmp/candidate.json"]).unwrap();
+        match cli.command {
+            Some(Command::Config {
+                action: ConfigAction::Validate { path: Some(path) },
+            }) => assert_eq!(path, Path::new("/tmp/candidate.json")),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tui_launch_flags_pick_a_session_or_a_fresh_one() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from(["vikram", "tui", "--session", "sess-1"]).unwrap();
+        match cli.command {
+            Some(Command::Tui { session, fresh }) => {
+                assert_eq!(session.as_deref(), Some("sess-1"));
+                assert!(!fresh, "a named session is not also a fresh one");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["vikram", "tui", "--fresh"]).unwrap();
+        match cli.command {
+            Some(Command::Tui { session, fresh }) => {
+                assert!(fresh);
+                assert!(session.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["vikram", "tui"]).unwrap();
+        match cli.command {
+            Some(Command::Tui { session, fresh }) => {
+                assert!(session.is_none(), "a bare launch keeps the usual pick");
+                assert!(!fresh);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["vikram", "tui", "--session", "sess-1", "--fresh"]).is_err(),
+            "--session and --fresh name two different starts and cannot be combined"
+        );
     }
 
     #[test]
@@ -4083,5 +4698,85 @@ mod tests {
                 }
             })
         ));
+    }
+
+    #[test]
+    fn sandbox_rules_and_env_accept_json_and_emit_redacted_shapes() {
+        use clap::Parser;
+
+        let cli = Cli::try_parse_from(["vikram", "sandbox", "rules", "--json"])
+            .expect("sandbox rules --json parses");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Sandbox {
+                action: SandboxAction::Rules { json: true }
+            })
+        ));
+
+        let cli = Cli::try_parse_from(["vikram", "sandbox", "env", "--json"])
+            .expect("sandbox env --json parses");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Sandbox {
+                action: SandboxAction::Env { json: true }
+            })
+        ));
+
+        let mut config = Config::default();
+        config.security.sandbox.enabled = false;
+        let sandbox = sandbox_for_config(&config);
+        let workspace = PathBuf::from("/work/project");
+
+        let report = sandbox.rules_report_for(&workspace);
+        let value = serde_json::to_value(&report).expect("rules serialize");
+        for key in [
+            "profile",
+            "mechanism",
+            "enforced",
+            "unenforced_reason",
+            "workspace_root",
+            "writable_roots",
+            "read_only_roots",
+            "write_guards",
+            "network_allowed",
+            "home_hidden",
+            "env_passthrough",
+            "bwrap_missing_flag",
+        ] {
+            assert!(value.get(key).is_some(), "missing JSON key {key}");
+        }
+        assert_eq!(value["profile"], "off");
+        assert_eq!(value["mechanism"], "pass_through");
+        assert!(value["writable_roots"].is_array());
+        assert!(value["read_only_roots"].is_array());
+        assert!(value["write_guards"].is_array());
+        assert!(
+            value["env_passthrough"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|name| name == "PATH")
+        );
+        assert!(!value.to_string().contains("super-secret"));
+
+        let env = sandbox
+            .rules_for(&workspace)
+            .env_report_with(|name| matches!(name, "PATH" | "HOME"));
+        let value = serde_json::to_value(&env).expect("env serialize");
+        let variables = value["variables"].as_array().expect("variables array");
+        let path = variables
+            .iter()
+            .find(|entry| entry["name"] == "PATH")
+            .expect("PATH is allow-listed");
+        assert_eq!(path["set"], true);
+        assert_eq!(path["value"], "<redacted>");
+        let term = variables
+            .iter()
+            .find(|entry| entry["name"] == "TERM")
+            .expect("TERM is allow-listed");
+        assert_eq!(term["set"], false);
+        assert!(term["value"].is_null());
+        assert!(!value.to_string().contains("super-secret"));
+        assert!(env.to_prose().contains("PATH=<redacted>"));
     }
 }

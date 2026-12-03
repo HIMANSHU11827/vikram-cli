@@ -284,11 +284,29 @@ impl Selector {
 }
 
 /// Lowercase alphanumeric runs of at least two characters, deduplicated in first-seen order.
+/// Words that name no skill on their own. Without this list a request as generic
+/// as "use the file" scored a match on every description containing "use".
+const STOPWORDS: &[&str] = &[
+    "the", "and", "for", "with", "that", "this", "from", "into", "are", "was", "were", "you",
+    "your", "can", "will", "not", "but", "all", "any", "use", "using", "used", "make", "made",
+    "how", "what", "when", "where", "which", "who", "why", "get", "set", "run", "runs", "write",
+    "read", "about", "then", "than", "them", "they", "have", "has", "had", "our", "out", "also",
+    "should", "would", "could", "does", "did", "doing", "one", "two", "new", "via", "per",
+];
+
+/// Two-letter tokens that are real domain words, not noise.
+const SHORT_WORDS: &[&str] = &[
+    "ai", "ci", "db", "go", "js", "ml", "os", "pr", "qa", "rs", "ts", "ui", "ux",
+];
+
 fn tokens(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut current = String::new();
     let push = |current: &mut String, out: &mut Vec<String>| {
-        if current.chars().count() >= 2 && !out.iter().any(|t| t == current) {
+        let length = current.chars().count();
+        let keep = (length >= 3 && !STOPWORDS.contains(&current.as_str()))
+            || (length == 2 && SHORT_WORDS.contains(&current.as_str()));
+        if keep && !out.iter().any(|t| t == current) {
             out.push(current.clone());
         }
         current.clear();
@@ -573,7 +591,12 @@ mod tests {
 
     #[test]
     fn tokens_are_lowercase_unique_and_ignore_single_characters() {
-        assert_eq!(tokens("Rust and CI, rust a"), vec!["rust", "and", "ci"]);
+        assert_eq!(tokens("Rust and CI, rust a"), vec!["rust", "ci"]);
         assert!(tokens("a b c").is_empty());
+        assert_eq!(
+            tokens("use the file with go"),
+            vec!["file", "go"],
+            "stopwords are not triggers; domain two-letter words are"
+        );
     }
 }

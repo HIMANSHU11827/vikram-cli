@@ -144,6 +144,9 @@ pub enum Verdict {
 pub struct TokenStore {
     path: PathBuf,
     state: State,
+    /// The file's mtime when `state` was last read or written. `verify` reloads when
+    /// it changes, so a `token rm` in another process takes effect on the next request.
+    loaded_mtime: Option<std::time::SystemTime>,
 }
 
 impl TokenStore {
@@ -166,7 +169,38 @@ impl TokenStore {
                 ));
             }
         };
-        Ok(TokenStore { path, state })
+        Ok(TokenStore {
+            path: path.clone(),
+            state,
+            loaded_mtime: Self::mtime(&path),
+        })
+    }
+
+    fn mtime(path: &std::path::Path) -> Option<std::time::SystemTime> {
+        std::fs::metadata(path)
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+    }
+
+    /// Re-read the file when another process changed it. A parse failure keeps the
+    /// in-memory state: a corrupt file must not silently un-revoke a token.
+    fn reload_if_changed(&mut self) {
+        let current = Self::mtime(&self.path);
+        if current == self.loaded_mtime {
+            return;
+        }
+        let Ok(bytes) = std::fs::read(&self.path) else {
+            return;
+        };
+        let Ok(state) = serde_json::from_slice(&bytes) else {
+            eprintln!(
+                "vikram link: ignoring unreadable token store at {}; keeping the last good state",
+                self.path.display()
+            );
+            return;
+        };
+        self.state = state;
+        self.loaded_mtime = current;
     }
 
     /// `$VIKRAM_HOME/link/tokens.json`.
@@ -331,6 +365,7 @@ impl TokenStore {
     /// Is this secret good, and for what? Every record is compared, with no early exit, so the
     /// work does not depend on which token matched.
     pub fn verify(&mut self, secret: &str, now: u64) -> Verdict {
+        self.reload_if_changed();
         let mut matched: Option<usize> = None;
         for (index, record) in self.state.tokens.iter().enumerate() {
             let candidate = digest(&record.salt, secret);
@@ -368,9 +403,9 @@ impl TokenStore {
             return Verdict::Expired { name, expires_ms };
         }
         self.state.tokens[index].last_seen_ms = Some(now);
-        // A failed write must not fail the request: the token is valid, and the next write will
-        // carry the timestamp.
-        let _ = self.save();
+        // No write on the auth path. A full-file rewrite here used to erase a token
+        // minted by another process and resurface one revoked on disk. `last_seen` is
+        // advisory and rides the next real mutation.
         let record = &self.state.tokens[index];
         Verdict::Valid(Verified {
             name: record.name.clone(),
@@ -379,7 +414,7 @@ impl TokenStore {
         })
     }
 
-    fn save(&self) -> Result<(), String> {
+    fn save(&mut self) -> Result<(), String> {
         let dir = self
             .path
             .parent()
@@ -394,6 +429,7 @@ impl TokenStore {
         restrict(&tmp, 0o600);
         std::fs::rename(&tmp, &self.path)
             .map_err(|e| format!("cannot replace {}: {e}", self.path.display()))?;
+        self.loaded_mtime = Self::mtime(&self.path);
         Ok(())
     }
 }
@@ -660,6 +696,43 @@ mod tests {
         assert!(err.contains("already exists"), "{err}");
         store.revoke("laptop").unwrap();
         add(&mut store, "laptop", "read", Lifetime::Permanent);
+    }
+
+    #[test]
+    fn a_revocation_in_another_process_takes_effect_without_a_restart() {
+        let dir = tempfile::tempdir().expect("temp");
+        let path = dir.path().join("tokens.json");
+        let mut server = TokenStore::open(&path).expect("the server opens the store");
+        let minted = server
+            .add(
+                AddRequest {
+                    name: "live".into(),
+                    tier: "read".into(),
+                    lifetime: Lifetime::Permanent,
+                    owner: false,
+                },
+                1_000,
+                DEFAULT_MAX_TEMP_MS,
+            )
+            .expect("minted");
+        assert!(matches!(
+            server.verify(&minted.secret, 1_001),
+            Verdict::Valid(_)
+        ));
+
+        // The CLI is a second process with its own store. Its revocation must be
+        // seen by the already-running server, not only after a restart.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut cli = TokenStore::open(&path).expect("the CLI opens the store");
+        assert!(cli.revoke("live").expect("revoked"));
+
+        assert!(
+            matches!(
+                server.verify(&minted.secret, 1_002),
+                Verdict::Revoked { .. }
+            ),
+            "the running server must reload the revoked token"
+        );
     }
 
     #[test]

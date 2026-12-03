@@ -1,9 +1,24 @@
 //! `vikram-companion-overlay` — the desktop presence, as a command.
 
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
 use vikram_companion_overlay::{args, sphere_radius, window_side};
+
+/// Render the settled default state at the window's dimensions and write it as a P6 PPM. This is
+/// the whole `--dump-frame` path: no display, no Wayland connection, no surface.
+fn dump_default_frame(path: &Path, unit: f32, size: Option<u32>) -> std::io::Result<(u32, u32)> {
+    let side = window_side(unit, size);
+    let frame = vikram_companion::render(
+        &vikram_companion::CompanionState::default(),
+        side,
+        side,
+        unit,
+    );
+    frame.save_ppm(path)?;
+    Ok((frame.width, frame.height))
+}
 
 fn main() -> ExitCode {
     let parsed = match args::parse(std::env::args().skip(1)) {
@@ -17,6 +32,27 @@ fn main() -> ExitCode {
     if parsed.help {
         println!("{}", args::USAGE);
         return ExitCode::SUCCESS;
+    }
+
+    // `--dump-frame` is deliberately before every surface or feed path: it renders an in-memory
+    // frame, writes it, and exits, so it works on a host with no compositor at all.
+    if let Some(path) = parsed.dump_frame.as_deref() {
+        return match dump_default_frame(path, parsed.unit, parsed.size) {
+            Ok((width, height)) => {
+                eprintln!(
+                    "vikram-companion-overlay: wrote {} ({width}x{height}, P6)",
+                    path.display()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!(
+                    "vikram-companion-overlay: could not write {}: {error}",
+                    path.display()
+                );
+                ExitCode::FAILURE
+            }
+        };
     }
 
     let (panel_width, panel_height) =
@@ -98,5 +134,47 @@ fn main() -> ExitCode {
              layer-shell surface; nothing was drawn"
         );
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dumping_a_default_frame_writes_a_p6_with_the_window_dimensions() {
+        let path =
+            std::env::temp_dir().join(format!("vikram-dump-frame-{}.ppm", std::process::id()));
+        let (width, height) = dump_default_frame(&path, args::DEFAULT_UNIT, Some(64))
+            .expect("the default frame is written");
+        let saved = std::fs::read(&path).expect("the PPM exists");
+        let _ = std::fs::remove_file(&path);
+
+        let header = format!("P6\n{width} {height}\n255\n");
+        assert_eq!(
+            (width, height),
+            (64, 64),
+            "the explicit size is the frame size"
+        );
+        assert!(
+            saved.starts_with(header.as_bytes()),
+            "P6 header: {header:?}"
+        );
+        assert_eq!(
+            saved.len(),
+            header.len() + 64 * 64 * 3,
+            "one RGB triple per pixel after the header"
+        );
+    }
+
+    #[test]
+    fn the_default_unit_sizes_the_dump_like_the_window() {
+        let path =
+            std::env::temp_dir().join(format!("vikram-dump-unit-{}.ppm", std::process::id()));
+        let (width, height) = dump_default_frame(&path, args::DEFAULT_UNIT, None)
+            .expect("the default frame is written");
+        let _ = std::fs::remove_file(&path);
+        let side = window_side(args::DEFAULT_UNIT, None);
+        assert_eq!((width, height), (side, side));
     }
 }

@@ -245,7 +245,11 @@ impl WorkspaceManager {
             created_ms: now,
             updated_ms: now,
         };
-        self.store.register_artifact(&row)?;
+        let id = self.store.register_artifact(&row)?;
+        let mut row = row;
+        // The store may have deduplicated onto an existing checksum row; return
+        // the id that actually exists, not the one this caller proposed.
+        row.id = id;
         Ok(row)
     }
 

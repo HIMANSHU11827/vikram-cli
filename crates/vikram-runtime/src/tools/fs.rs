@@ -106,8 +106,8 @@ const READ_DEFAULT_LINES: usize = 2000;
 /// `file:line` citations paste back into the file.
 const READ_NUMBER_WIDTH: usize = 5;
 
-/// Room kept free for the trailing range announcement, so the announcement itself can never push a
-/// read of a file that fits the byte cap over it.
+/// Room kept free for the leading continuation announcement, so the announcement itself can never
+/// push a read of a file that fits the byte cap over it. A longer path widens the reservation.
 const READ_NOTE_BYTES: usize = 128;
 
 /// Optional integer argument. Absent means the tool's default; a present non-integer is an error
@@ -186,22 +186,53 @@ fn clip_bytes(text: &str, max: usize) -> &str {
 }
 
 /// The window one `fs.read` call returns: lines numbered from `offset` (1-based), at most `limit` of
-/// them, bounded by [`MAX_TOOL_OUTPUT`] so no single line can flood the context. A cut window says
-/// which lines it holds and which offset continues it — the caller never has to guess where it is.
-fn read_window(content: &str, offset: usize, limit: usize) -> String {
+/// them, or the last `limit` lines when `tail` is set. Bounded by [`MAX_TOOL_OUTPUT`] so no single
+/// line can flood the context. A cut window leads with the exact call that continues it — the caller
+/// never has to guess where it is.
+fn read_window(content: &str, offset: usize, limit: usize, raw_path: &str, tail: bool) -> String {
     let lines: Vec<&str> = content.lines().collect();
     let total = lines.len();
-    let first = offset.max(1);
     if total == 0 {
         return "… the file is empty".to_owned();
     }
-    if first > total {
-        return format!("… no lines: offset {first} is past the last line of {total}");
-    }
-    let last = first.saturating_add(limit.max(1) - 1).min(total);
-    let budget = MAX_TOOL_OUTPUT.saturating_sub(READ_NOTE_BYTES);
+    let first = if tail {
+        total.saturating_sub(limit.max(1) - 1).max(1)
+    } else {
+        let first = offset.max(1);
+        if first > total {
+            return format!("… no lines: offset {first} is past the last line of {total}");
+        }
+        first
+    };
+    let last = if tail {
+        total
+    } else {
+        first.saturating_add(limit.max(1) - 1).min(total)
+    };
+    // Reserve the longest continuation line this window could need, so a long path cannot push
+    // the numbered content past the tool-output cap.
+    let resume = last.saturating_add(1);
+    let reservation = [
+        format!(
+            "… cut: showing lines {first}-{last} of {total}; continue with fs.read path={raw_path} offset={resume}"
+        ),
+        format!(
+            "… cut: showing lines {first}-{last} of {total}; earlier lines omitted (tail read)"
+        ),
+        format!(
+            "… cut at the {MAX_TOOL_OUTPUT}-byte read cap: line {last} of {total}; continue with \
+             fs.read path={raw_path} offset={resume}"
+        ),
+    ]
+    .into_iter()
+    .map(|note| note.len() + 1)
+    .max()
+    .unwrap_or(0)
+    .max(READ_NOTE_BYTES);
+    let budget = MAX_TOOL_OUTPUT.saturating_sub(reservation);
     let mut out = String::new();
     let mut shown_through = first.saturating_sub(1);
+    let mut clipped = false;
     for number in first..=last {
         let text = lines[number - 1];
         let rendered = numbered_line(number, text);
@@ -213,6 +244,7 @@ fn read_window(content: &str, offset: usize, limit: usize) -> String {
                     "\n… [line {number} clipped at the {MAX_TOOL_OUTPUT}-byte read cap]"
                 ));
                 shown_through = number;
+                clipped = true;
             }
             break;
         }
@@ -220,14 +252,26 @@ fn read_window(content: &str, offset: usize, limit: usize) -> String {
         out.push('\n');
         shown_through = number;
     }
-    if shown_through < total {
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str(&format!(
-            "… showing lines {first}-{shown_through} of {total}; call read with offset={}",
-            shown_through + 1
-        ));
+    if shown_through < total || clipped {
+        let next = shown_through + 1;
+        let note = if clipped && shown_through >= total {
+            format!(
+                "… cut at the {MAX_TOOL_OUTPUT}-byte read cap: line {shown_through} of {total}; \
+                 continue with fs.read path={raw_path} offset={next}"
+            )
+        } else {
+            format!(
+                "… cut: showing lines {first}-{shown_through} of {total}; continue with \
+                 fs.read path={raw_path} offset={next}"
+            )
+        };
+        return format!("{note}\n{out}");
+    }
+    if tail && first > 1 {
+        return format!(
+            "… cut: showing lines {first}-{shown_through} of {total}; earlier lines omitted \
+             (tail read)\n{out}"
+        );
     }
     out
 }
@@ -239,7 +283,7 @@ impl Tool for ReadFile {
         ToolSpec {
             name: "fs.read".into(),
             description: format!(
-                "Read a text file from the workspace, one numbered line per line. Default: the first {READ_DEFAULT_LINES} lines; page with offset (1-based start line) and limit (line count)."
+                "Read a text file from the workspace, one numbered line per line. Default: the first {READ_DEFAULT_LINES} lines; page with offset (1-based start line) and limit (line count). Set tail to read the last limit lines instead; tail and offset are mutually exclusive."
             ),
             schema: json!({
                 "type": "object",
@@ -247,11 +291,15 @@ impl Tool for ReadFile {
                     "path": {"type": "string"},
                     "offset": {
                         "type": "integer",
-                        "description": "1-based line to start from (default 1)"
+                        "description": "1-based line to start from (default 1); not with `tail`"
                     },
                     "limit": {
                         "type": "integer",
                         "description": format!("maximum lines to return (default {READ_DEFAULT_LINES})")
+                    },
+                    "tail": {
+                        "type": "boolean",
+                        "description": "last `limit` lines"
                     }
                 },
                 "required": ["path"]
@@ -272,6 +320,14 @@ impl Tool for ReadFile {
 
     fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         let raw = arg_str(args, "path")?;
+        let tail = arg_flag(args, "tail")?;
+        if tail && matches!(args.get("offset"), Some(value) if !value.is_null()) {
+            return Ok(refused(
+                "`tail` and `offset` are mutually exclusive: a tail read names the last `limit` \
+                 lines, so it has no starting offset"
+                    .into(),
+            ));
+        }
         let offset = arg_count(args, "offset")?.unwrap_or(1);
         let limit = arg_count(args, "limit")?.unwrap_or(READ_DEFAULT_LINES);
         let (path, _) = canonical_resource(&ctx.workspace_root, &raw)?;
@@ -279,7 +335,7 @@ impl Tool for ReadFile {
             Ok(text) => {
                 note_file_seen(ctx, &path);
                 Ok(ToolOutput {
-                    content: read_window(&text, offset, limit),
+                    content: read_window(&text, offset, limit, &raw, tail),
                     ok: true,
                 })
             }
@@ -288,6 +344,103 @@ impl Tool for ReadFile {
                 ok: false,
             }),
         }
+    }
+}
+
+pub(crate) struct StatEntry;
+
+/// Resolve `raw` without following a symlink in its final component, so `fs.stat` can report the
+/// link itself. The parent still goes through [`canonical_resource`], so a path whose parent
+/// escapes the workspace is refused exactly as an ordinary read would be.
+fn stat_target(ctx: &ToolContext, raw: &str) -> Result<std::path::PathBuf, VikramError> {
+    let candidate = Path::new(raw);
+    match candidate.file_name() {
+        Some(name) => {
+            let parent = candidate
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let (parent, _) = canonical_resource(&ctx.workspace_root, &parent.to_string_lossy())?;
+            Ok(parent.join(name))
+        }
+        None => canonical_resource(&ctx.workspace_root, raw).map(|(path, _)| path),
+    }
+}
+
+fn modified_ms(meta: &std::fs::Metadata) -> Option<u64> {
+    meta.modified()
+        .ok()?
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .map(|elapsed| elapsed.as_millis() as u64)
+}
+
+impl Tool for StatEntry {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "fs.stat".into(),
+            description: "Describe one path in the workspace: whether it is a file, directory or \
+                          symlink, its size in bytes, its modification time in milliseconds, its \
+                          line count when it is a file, and its target when it is a symlink."
+                .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Path to describe."}
+                },
+                "required": ["path"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
+        let path = arg_str(args, "path")?;
+        Ok(PermissionRequest::new(
+            ActionKind::Read,
+            "fs.stat",
+            path,
+            SideEffect::None,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        let raw = arg_str(args, "path")?;
+        let path = stat_target(ctx, &raw)?;
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) => return Ok(refused(format!("cannot stat `{raw}`: {e}"))),
+        };
+        let file_type = meta.file_type();
+        let kind = if file_type.is_symlink() {
+            "symlink"
+        } else if file_type.is_dir() {
+            "dir"
+        } else if file_type.is_file() {
+            "file"
+        } else {
+            "other"
+        };
+        let mut info = json!({
+            "path": raw,
+            "type": kind,
+            "size_bytes": meta.len(),
+            "modified_ms": modified_ms(&meta),
+        });
+        if file_type.is_file()
+            && let Ok(bytes) = std::fs::read(&path)
+        {
+            info["lines"] = json!(String::from_utf8_lossy(&bytes).lines().count());
+        }
+        if file_type.is_symlink()
+            && let Ok(target) = std::fs::read_link(&path)
+        {
+            info["target"] = json!(target.to_string_lossy());
+        }
+        Ok(ToolOutput {
+            content: serde_json::to_string_pretty(&info).unwrap_or_else(|_| info.to_string()),
+            ok: true,
+        })
     }
 }
 
@@ -570,13 +723,17 @@ impl Tool for EditFile {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "fs.edit".into(),
-            description: "Edit a file by replacing an exact string; an exact match that is not found is retried ignoring leading/trailing whitespace and CRLF.".into(),
+            description: "Edit a file by replacing an exact string; an exact match that is not found is retried ignoring leading/trailing whitespace and CRLF. Set replace_all to replace every occurrence instead of requiring a unique one.".into(),
             schema: json!({
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
                     "old_string": {"type": "string"},
-                    "new_string": {"type": "string"}
+                    "new_string": {"type": "string"},
+                    "replace_all": {
+                        "type": "boolean",
+                        "description": "replace all exact matches"
+                    }
                 },
                 "required": ["path", "old_string", "new_string"]
             }),
@@ -616,6 +773,7 @@ impl Tool for EditFile {
         let raw = arg_str(args, "path")?;
         let old_string = arg_str(args, "old_string")?;
         let new_string = arg_str(args, "new_string")?;
+        let replace_all = arg_flag(args, "replace_all")?;
         let (path, _) = canonical_resource(&ctx.workspace_root, &raw)?;
         // An edit changes part of a file, so the file must have been seen this session:
         // `old_string` matched against stale context is how the wrong hunk gets replaced.
@@ -633,44 +791,52 @@ impl Tool for EditFile {
         };
         let count = content.matches(&old_string).count();
         let mut note = String::new();
-        let new_content = match count {
-            1 => content.replacen(&old_string, &new_string, 1),
-            count if count > 1 => {
-                return Ok(ToolOutput {
-                    content: format!("old_string appears {count} times, must be unique"),
-                    ok: false,
-                });
+        let new_content = if replace_all {
+            if count == 0 {
+                return Ok(refused(not_found(&content, &raw, &old_string)));
             }
-            _ => match whitespace_match(&content, &old_string) {
-                WhitespaceMatch::Unique { start, end, line } => {
-                    let mut replaced =
-                        String::with_capacity(content.len().saturating_add(new_string.len()));
-                    replaced.push_str(&content[..start]);
-                    replaced.push_str(&new_string);
-                    replaced.push_str(&content[end..]);
-                    note = format!(" (whitespace-tolerant match at line {line})");
-                    replaced
-                }
-                WhitespaceMatch::Ambiguous(lines) => {
-                    let lines = lines
-                        .iter()
-                        .map(usize::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ");
+            note = format!(" (replaced {count} occurrences)");
+            content.replace(&old_string, &new_string)
+        } else {
+            match count {
+                1 => content.replacen(&old_string, &new_string, 1),
+                count if count > 1 => {
                     return Ok(ToolOutput {
-                        content: format!(
-                            "old_string is ambiguous: it matches several places after ignoring whitespace, at lines {lines}; include more surrounding text to make it unique"
-                        ),
+                        content: format!("old_string appears {count} times, must be unique"),
                         ok: false,
                     });
                 }
-                WhitespaceMatch::Absent => {
-                    return Ok(ToolOutput {
-                        content: not_found(&content, &raw, &old_string),
-                        ok: false,
-                    });
-                }
-            },
+                _ => match whitespace_match(&content, &old_string) {
+                    WhitespaceMatch::Unique { start, end, line } => {
+                        let mut replaced =
+                            String::with_capacity(content.len().saturating_add(new_string.len()));
+                        replaced.push_str(&content[..start]);
+                        replaced.push_str(&new_string);
+                        replaced.push_str(&content[end..]);
+                        note = format!(" (whitespace-tolerant match at line {line})");
+                        replaced
+                    }
+                    WhitespaceMatch::Ambiguous(lines) => {
+                        let lines = lines
+                            .iter()
+                            .map(usize::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Ok(ToolOutput {
+                            content: format!(
+                                "old_string is ambiguous: it matches several places after ignoring whitespace, at lines {lines}; include more surrounding text to make it unique"
+                            ),
+                            ok: false,
+                        });
+                    }
+                    WhitespaceMatch::Absent => {
+                        return Ok(ToolOutput {
+                            content: not_found(&content, &raw, &old_string),
+                            ok: false,
+                        });
+                    }
+                },
+            }
         };
         // The requested state already holds. Reporting "edited ... bytes" here would claim a change
         // that did not happen, and an empty diff would read as one.
@@ -762,6 +928,14 @@ impl Tool for DeleteFile {
     fn preview(&self, call: &ToolCall, ctx: &ToolContext) -> Option<ApprovalPreview> {
         let raw = call.arguments.get("path")?.as_str()?;
         let (path, _) = canonical_resource(&ctx.workspace_root, raw).ok()?;
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && meta.is_dir()
+        {
+            return Some(ApprovalPreview::Body {
+                title: format!("delete {raw}"),
+                text: directory_delete_summary(&path, raw, count_entries(&path)),
+            });
+        }
         // Bytes, not text: a binary file has no readable diff, so it gets no preview.
         let before = std::fs::read_to_string(&path).ok()?;
         Some(ApprovalPreview::Diff {
@@ -832,6 +1006,52 @@ fn count_entries(path: &Path) -> usize {
         .sum()
 }
 
+/// The top-level names a directory delete would remove, sorted, truncated to `limit`, with the
+/// untruncated count so the caller can say how many were left out.
+fn top_level_entries(path: &Path, limit: usize) -> (usize, Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return (0, Vec::new());
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(Result::ok)
+        .map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                format!("{name}/")
+            } else {
+                name
+            }
+        })
+        .collect();
+    names.sort();
+    let total = names.len();
+    names.truncate(limit);
+    (total, names)
+}
+
+/// What a directory delete takes out: the recursive entry count, then up to five top-level names
+/// (a fifth is enough to recognise the tree without spilling the whole listing into the prompt).
+fn directory_delete_summary(path: &Path, raw: &str, entries: usize) -> String {
+    if entries == 0 {
+        return format!(
+            "`{raw}` is a directory holding 0 entries; deleting it removes nothing inside"
+        );
+    }
+    let (top_total, names) = top_level_entries(path, 5);
+    let mut text =
+        format!("`{raw}` is a directory holding {entries} entries; deleting it removes:");
+    for name in &names {
+        text.push_str(&format!("\n  {name}"));
+    }
+    if top_total > names.len() {
+        text.push_str(&format!(
+            "\n  … and {} more top-level entries",
+            top_total - names.len()
+        ));
+    }
+    text
+}
+
 /// Remove a path and everything under it. The recursion reads each entry's own metadata, so a
 /// symlink is removed as a link and never walked: a link planted inside the workspace cannot turn
 /// a delete into a write somewhere else.
@@ -872,7 +1092,8 @@ fn delete_directory(ctx: &ToolContext, path: &Path, raw: &str, recursive: bool) 
     let entries = count_entries(path);
     if entries > 0 && !recursive {
         return refused(format!(
-            "`{raw}` is a directory holding {entries} entries; pass recursive=true to delete it and everything inside"
+            "{}\npass recursive=true to delete it and everything inside",
+            directory_delete_summary(path, raw, entries)
         ));
     }
     match remove_tree(path) {
@@ -912,6 +1133,24 @@ fn destination_for(from: &Path, to: &Path) -> std::path::PathBuf {
 
 pub(crate) struct GlobFiles;
 
+/// Which entry types `fs.glob` returns. Absent `kind` keeps the old behaviour of both.
+#[derive(Clone, Copy)]
+enum GlobKind {
+    Any,
+    File,
+    Dir,
+}
+
+impl GlobKind {
+    fn accepts(self, is_dir: bool) -> bool {
+        match self {
+            GlobKind::Any => true,
+            GlobKind::File => !is_dir,
+            GlobKind::Dir => is_dir,
+        }
+    }
+}
+
 impl Tool for GlobFiles {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
@@ -931,19 +1170,25 @@ impl Tool for GlobFiles {
                     },
                     "path": {
                         "type": "string",
-                        "description": "Directory to match under, relative to the root.",
-                        "default": "."
+                        "description": "directory under the root"
                     },
                     "max_results": {
                         "type": "integer",
-                        "description": format!("Maximum paths (default {GLOB_DEFAULT_RESULTS}, hard cap {GLOB_HARD_RESULTS})."),
-                        "default": GLOB_DEFAULT_RESULTS
+                        "description": "max paths (default 200, cap 1000)"
                     },
                     "sort": {
                         "type": "string",
-                        "description": "`mtime` (newest first) or `path`.",
-                        "enum": ["mtime", "path"],
-                        "default": "mtime"
+                        "description": "mtime or path",
+                        "enum": ["mtime", "path"]
+                    },
+                    "kind": {
+                        "type": "string",
+                        "description": "file or dir",
+                        "enum": ["file", "dir"]
+                    },
+                    "max_depth": {
+                        "type": "integer",
+                        "description": "depth (1 = children)"
                     }
                 },
                 "required": ["pattern"]
@@ -985,6 +1230,31 @@ impl Tool for GlobFiles {
                 )));
             }
         };
+        let kind = match args.get("kind") {
+            None | Some(Value::Null) => GlobKind::Any,
+            Some(Value::String(kind)) => match kind.as_str() {
+                "file" => GlobKind::File,
+                "dir" => GlobKind::Dir,
+                other => {
+                    return Ok(refused(format!(
+                        "`{other}` is not a kind: use `file` or `dir`"
+                    )));
+                }
+            },
+            Some(other) => {
+                return Ok(refused(format!(
+                    "`kind` must be `file` or `dir`, not {}",
+                    match other {
+                        Value::Bool(_) => "a boolean",
+                        Value::Number(_) => "a number",
+                        Value::Array(_) => "an array",
+                        Value::Object(_) => "an object",
+                        _ => "null",
+                    }
+                )));
+            }
+        };
+        let max_depth = arg_count(args, "max_depth")?.map(|depth| depth.min(MAX_DEPTH));
         let raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
         let (root, _) = canonical_resource(&ctx.workspace_root, raw)?;
         if !root.is_dir() {
@@ -1002,7 +1272,7 @@ impl Tool for GlobFiles {
         let positive = !pattern.trim_start().starts_with('!');
         let mut builder = WalkBuilder::new(&root);
         builder
-            .max_depth(Some(MAX_DEPTH))
+            .max_depth(Some(max_depth.unwrap_or(MAX_DEPTH)))
             .follow_links(false)
             .hidden(false)
             .require_git(false);
@@ -1027,6 +1297,9 @@ impl Tool for GlobFiles {
                 continue;
             };
             if file_type.is_symlink() || (!file_type.is_file() && !file_type.is_dir()) {
+                continue;
+            }
+            if !kind.accepts(file_type.is_dir()) {
                 continue;
             }
             let include = match overrides.matched(entry.path(), file_type.is_dir()) {
@@ -1110,11 +1383,13 @@ impl Tool for MoveEntry {
     }
 
     fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
-        let path = arg_str(args, "path")?;
+        // The write happens at `to`: naming the source let a scoped worker move
+        // a file outside its file_scope, and told the operator the wrong path.
+        let to = arg_str(args, "to")?;
         Ok(PermissionRequest::new(
             ActionKind::Write,
             "fs.move",
-            path,
+            to,
             SideEffect::LocalMutation,
             Trust::Model,
         ))
@@ -1202,11 +1477,12 @@ impl Tool for CopyEntry {
     }
 
     fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
-        let path = arg_str(args, "path")?;
+        // The write happens at `to`, not at the copied source.
+        let to = arg_str(args, "to")?;
         Ok(PermissionRequest::new(
             ActionKind::Write,
             "fs.copy",
-            path,
+            to,
             SideEffect::LocalMutation,
             Trust::Model,
         ))
@@ -1586,6 +1862,87 @@ mod tests {
     }
 
     #[test]
+    fn edit_replace_all_replaces_every_exact_occurrence_and_reports_the_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.txt");
+        std::fs::write(&path, "red green red blue red\n").unwrap();
+        let ctx = workspace_ctx(dir.path());
+        let out = EditFile
+            .run(
+                &json!({
+                    "path": "f.txt",
+                    "old_string": "red",
+                    "new_string": "RED",
+                    "replace_all": true
+                }),
+                &ctx,
+            )
+            .unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert!(
+            out.content.contains("replaced 3 occurrences"),
+            "the result names how many were replaced: {}",
+            out.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "RED green RED blue RED\n"
+        );
+    }
+
+    #[test]
+    fn edit_replace_all_still_reports_one_occurrence_as_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.txt");
+        std::fs::write(&path, "alpha beta\n").unwrap();
+        let ctx = workspace_ctx(dir.path());
+        let out = EditFile
+            .run(
+                &json!({
+                    "path": "f.txt",
+                    "old_string": "beta",
+                    "new_string": "BETA",
+                    "replace_all": true
+                }),
+                &ctx,
+            )
+            .unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert!(
+            out.content.contains("replaced 1 occurrences"),
+            "{}",
+            out.content
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "alpha BETA\n");
+    }
+
+    #[test]
+    fn edit_replace_all_with_no_match_fails_and_touches_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.txt");
+        std::fs::write(&path, "alpha\n").unwrap();
+        let ctx = workspace_ctx(dir.path());
+        let out = EditFile
+            .run(
+                &json!({
+                    "path": "f.txt",
+                    "old_string": "missing",
+                    "new_string": "BETA",
+                    "replace_all": true
+                }),
+                &ctx,
+            )
+            .unwrap();
+        assert!(!out.ok, "{}", out.content);
+        assert!(out.content.contains("not found"), "{}", out.content);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "alpha\n",
+            "a zero-match replace_all writes nothing"
+        );
+    }
+
+    #[test]
     fn read_numbers_every_line_from_one() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("f.txt"), "alpha\nbeta\n").unwrap();
@@ -1609,8 +1966,15 @@ mod tests {
             .unwrap();
         assert!(out.ok, "{}", out.content);
         assert!(
-            out.content.starts_with("    3| line 3\n    4| line 4\n"),
-            "the window starts at the 1-based offset: {}",
+            out.content.starts_with(
+                "… cut: showing lines 3-4 of 10; continue with fs.read path=f.txt offset=5\n"
+            ),
+            "the cut is announced first with the exact continuation call: {}",
+            out.content
+        );
+        assert!(
+            out.content.contains("\n    3| line 3\n    4| line 4\n"),
+            "the content follows the announcement: {}",
             out.content
         );
         assert!(
@@ -1618,9 +1982,65 @@ mod tests {
             "only the requested lines are returned: {}",
             out.content
         );
+    }
+
+    #[test]
+    fn read_tail_returns_the_last_limit_lines_and_names_the_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let body: String = (1..=10).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(dir.path().join("f.txt"), &body).unwrap();
+        let ctx = workspace_ctx(dir.path());
+        let out = ReadFile
+            .run(&json!({"path": "f.txt", "tail": true, "limit": 3}), &ctx)
+            .unwrap();
+        assert!(out.ok, "{}", out.content);
         assert!(
-            out.content.contains("showing lines 3-4 of 10"),
-            "the range is announced: {}",
+            out.content.starts_with(
+                "… cut: showing lines 8-10 of 10; earlier lines omitted (tail read)\n"
+            ),
+            "a tail cut names the range it returned: {}",
+            out.content
+        );
+        assert!(
+            out.content
+                .contains("    8| line 8\n    9| line 9\n   10| line 10\n"),
+            "the last three lines are returned: {}",
+            out.content
+        );
+        assert!(
+            !out.content.contains("line 7"),
+            "lines before the tail window are not returned: {}",
+            out.content
+        );
+    }
+
+    #[test]
+    fn read_tail_of_a_short_file_returns_all_of_it_without_a_cut_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f.txt"), "alpha\nbeta\n").unwrap();
+        let ctx = workspace_ctx(dir.path());
+        let out = ReadFile
+            .run(&json!({"path": "f.txt", "tail": true, "limit": 10}), &ctx)
+            .unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert_eq!(out.content, "    1| alpha\n    2| beta\n");
+    }
+
+    #[test]
+    fn read_refuses_tail_together_with_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f.txt"), "alpha\nbeta\n").unwrap();
+        let ctx = workspace_ctx(dir.path());
+        let out = ReadFile
+            .run(
+                &json!({"path": "f.txt", "tail": true, "offset": 1, "limit": 3}),
+                &ctx,
+            )
+            .unwrap();
+        assert!(!out.ok, "{}", out.content);
+        assert!(
+            out.content.contains("mutually exclusive"),
+            "the refusal names the conflict: {}",
             out.content
         );
     }
@@ -1633,16 +2053,19 @@ mod tests {
         let out = ReadFile.run(&json!({"path": "f.txt"}), &ctx).unwrap();
         assert!(out.ok, "{}", out.content);
         let lines: Vec<&str> = out.content.lines().collect();
-        assert_eq!(lines.len(), 2001, "2000 lines plus one announcement line");
-        assert!(
-            lines[1999].starts_with(" 2000| "),
-            "the last returned line is 2000: {}",
-            lines[1999]
+        assert_eq!(
+            lines.len(),
+            2001,
+            "one announcement line plus 2000 content lines"
         );
         assert!(
-            lines[2000].contains("showing lines 1-2000 of 2500")
-                && lines[2000].contains("offset=2001"),
-            "the cut says what was returned and how to continue: {}",
+            lines[0].contains("cut") && lines[0].contains("fs.read path=f.txt offset=2001"),
+            "the first line says it was cut and how to continue: {}",
+            lines[0]
+        );
+        assert!(
+            lines[2000].starts_with(" 2000| "),
+            "the last returned line is 2000: {}",
             lines[2000]
         );
     }
@@ -1776,6 +2199,93 @@ mod tests {
     }
 
     #[test]
+    fn stat_reports_a_files_type_size_lines_and_modified_time() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f.txt"), "alpha\nbeta\n").unwrap();
+        let ctx = workspace_ctx(dir.path());
+        let out = StatEntry.run(&json!({"path": "f.txt"}), &ctx).unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert!(
+            out.content.contains("\"type\": \"file\""),
+            "{}",
+            out.content
+        );
+        assert!(
+            out.content.contains("\"size_bytes\": 11"),
+            "the size is the byte length on disk: {}",
+            out.content
+        );
+        assert!(
+            out.content.contains("\"lines\": 2"),
+            "a file reports its line count: {}",
+            out.content
+        );
+        assert!(
+            out.content.contains("\"modified_ms\": "),
+            "the modification time is reported: {}",
+            out.content
+        );
+    }
+
+    #[test]
+    fn stat_reports_a_directory_without_a_line_count() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let ctx = workspace_ctx(dir.path());
+        let out = StatEntry.run(&json!({"path": "sub"}), &ctx).unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert!(out.content.contains("\"type\": \"dir\""), "{}", out.content);
+        assert!(
+            !out.content.contains("\"lines\""),
+            "a directory has no lines: {}",
+            out.content
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stat_reports_a_symlink_and_its_target_instead_of_following_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("real.txt"), "body\n").unwrap();
+        std::os::unix::fs::symlink("real.txt", dir.path().join("link.txt")).unwrap();
+        let ctx = workspace_ctx(dir.path());
+        let out = StatEntry.run(&json!({"path": "link.txt"}), &ctx).unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert!(
+            out.content.contains("\"type\": \"symlink\""),
+            "the link itself is described, not its target: {}",
+            out.content
+        );
+        assert!(
+            out.content.contains("\"target\": \"real.txt\""),
+            "the link target is reported: {}",
+            out.content
+        );
+        assert!(
+            !out.content.contains("\"lines\""),
+            "a symlink has no line count of its own: {}",
+            out.content
+        );
+    }
+
+    #[test]
+    fn stat_reports_a_missing_path_as_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = workspace_ctx(dir.path());
+        let out = StatEntry.run(&json!({"path": "nope.txt"}), &ctx).unwrap();
+        assert!(!out.ok, "{}", out.content);
+        assert!(out.content.contains("cannot stat"), "{}", out.content);
+    }
+
+    #[test]
+    fn stat_permission_is_a_read_of_the_named_path() {
+        let req = StatEntry.permission(&json!({"path": "a.txt"})).unwrap();
+        assert_eq!(req.action, ActionKind::Read);
+        assert_eq!(req.verb, "fs.stat");
+        assert_eq!(req.side_effect, SideEffect::None);
+    }
+
+    #[test]
     fn glob_finds_nested_files_and_skips_an_ignored_directory() {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), ".gitignore", "ignored/\n");
@@ -1861,6 +2371,62 @@ mod tests {
     }
 
     #[test]
+    fn glob_filters_by_kind_without_changing_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "src/main.rs", "");
+        write(dir.path(), "notes.md", "");
+        let ctx = workspace_ctx(dir.path());
+        let both = GlobFiles
+            .run(&json!({"pattern": "**", "sort": "path"}), &ctx)
+            .unwrap();
+        assert_eq!(
+            both.content, "notes.md\nsrc/\nsrc/main.rs",
+            "the default kind still returns files and directories"
+        );
+        let files = GlobFiles
+            .run(
+                &json!({"pattern": "**", "kind": "file", "sort": "path"}),
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(files.content, "notes.md\nsrc/main.rs");
+        let dirs = GlobFiles
+            .run(
+                &json!({"pattern": "**", "kind": "dir", "sort": "path"}),
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(dirs.content, "src/");
+    }
+
+    #[test]
+    fn glob_max_depth_stops_below_the_requested_level() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a.txt", "");
+        write(dir.path(), "sub/b.txt", "");
+        write(dir.path(), "sub/deep/c.txt", "");
+        let ctx = workspace_ctx(dir.path());
+        let shallow = GlobFiles
+            .run(
+                &json!({"pattern": "**/*.txt", "max_depth": 1, "sort": "path"}),
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(shallow.content, "a.txt", "{}", shallow.content);
+        let deeper = GlobFiles
+            .run(
+                &json!({"pattern": "**/*.txt", "max_depth": 2, "sort": "path"}),
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(
+            deeper.content, "a.txt\nsub/b.txt",
+            "max_depth 2 reaches one directory down: {}",
+            deeper.content
+        );
+    }
+
+    #[test]
     fn glob_says_so_when_nothing_matches_instead_of_failing() {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "a.txt", "");
@@ -1919,6 +2485,64 @@ mod tests {
             dir.path().join("gone/nested/b.txt").exists(),
             "a refused delete removes nothing"
         );
+    }
+
+    #[test]
+    fn delete_directory_preview_names_the_count_and_top_level_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "gone/a.txt", "");
+        write(dir.path(), "gone/b.txt", "");
+        write(dir.path(), "gone/nested/c.txt", "");
+        let ctx = workspace_ctx(dir.path());
+
+        let preview = DeleteFile.preview(&call("fs.delete", json!({"path": "gone"})), &ctx);
+        let Some(ApprovalPreview::Body { title, text }) = preview else {
+            panic!("a directory delete gets a body preview, got {preview:?}");
+        };
+        assert_eq!(title, "delete gone");
+        assert!(
+            text.contains("4 entries"),
+            "the recursive count is named: {text}"
+        );
+        assert!(text.contains("a.txt"), "a top-level file is named: {text}");
+        assert!(
+            text.contains("b.txt"),
+            "a second top-level file is named: {text}"
+        );
+        assert!(
+            text.contains("nested/"),
+            "a top-level directory keeps its slash: {text}"
+        );
+        assert!(
+            !text.contains("c.txt"),
+            "a nested child is not a top-level entry: {text}"
+        );
+
+        let out = DeleteFile.run(&json!({"path": "gone"}), &ctx).unwrap();
+        assert!(!out.ok, "{}", out.content);
+        assert!(out.content.contains("4 entries"), "{}", out.content);
+        assert!(out.content.contains("a.txt"), "{}", out.content);
+        assert!(out.content.contains("nested/"), "{}", out.content);
+    }
+
+    #[test]
+    fn delete_directory_preview_caps_the_top_level_names_at_five() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "c", "d", "e", "f", "g"] {
+            write(dir.path(), &format!("gone/{name}.txt"), "");
+        }
+        let ctx = workspace_ctx(dir.path());
+        let preview = DeleteFile.preview(&call("fs.delete", json!({"path": "gone"})), &ctx);
+        let Some(ApprovalPreview::Body { text, .. }) = preview else {
+            panic!("a directory delete gets a body preview");
+        };
+        assert!(text.contains("7 entries"), "{text}");
+        assert!(text.contains("a.txt") && text.contains("e.txt"), "{text}");
+        assert!(
+            !text.contains("f.txt"),
+            "only five names are listed: {text}"
+        );
+        assert!(text.contains("and 2 more top-level entries"), "{text}");
     }
 
     #[test]

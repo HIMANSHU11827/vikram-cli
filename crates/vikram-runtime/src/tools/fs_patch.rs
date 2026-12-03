@@ -363,6 +363,32 @@ fn parse_patch(text: &str) -> Result<Vec<FilePatch>, VikramError> {
 
 /// The first target the diff names, for the policy line. It never fails: a malformed patch must
 /// reach `run` to be told so, not be denied on a path this guess could not find.
+/// The scoped policy verdict for one file this patch would write. `None` means
+/// there is no live runtime to ask (a direct tool call) or the write is allowed.
+fn write_refused_by_policy(path: &Path, ctx: &ToolContext) -> Option<String> {
+    let runtime = ctx.runtime.as_ref()?;
+    let session = ctx.session.as_ref().and_then(|id| runtime.session(id));
+    let scope = session
+        .as_ref()
+        .map(|session| session.capability_scope())
+        .unwrap_or_default();
+    let depth = session.as_ref().map(|session| session.depth()).unwrap_or(0);
+    let request = PermissionRequest::new(
+        ActionKind::Write,
+        "fs.write",
+        path.to_string_lossy().into_owned(),
+        SideEffect::LocalMutation,
+        Trust::Model,
+    );
+    match runtime.judge_scoped(&request, &scope, depth) {
+        vikram_contracts::Decision::Allow => None,
+        vikram_contracts::Decision::Deny { reason } => Some(reason),
+        vikram_contracts::Decision::RequireApproval { reason, .. } => Some(format!(
+            "{reason} (fs.patch cannot ask for each file; apply it as fs.write)"
+        )),
+    }
+}
+
 fn first_path(patch: &str) -> String {
     let mut old: Option<&str> = None;
     for line in patch.split('\n') {
@@ -743,6 +769,22 @@ impl Tool for PatchFiles {
                 }
             };
             targets.push(Target { file, path, before });
+        }
+
+        // `permission()` names the first `+++` path because a policy request has one
+        // resource. A multi-file patch has many writes, so each resolved target is
+        // judged under the same scoped policy before anything is written: a worker
+        // cannot slip a second file past its file scope by putting an allowed file
+        // first, and an operator rule protecting one path applies to it.
+        if !dry_run {
+            for target in &targets {
+                if let Some(reason) = write_refused_by_policy(&target.path, ctx) {
+                    return Ok(refused(format!(
+                        "`{}` was refused by policy: {reason}",
+                        target.path.display()
+                    )));
+                }
+            }
         }
 
         let unseen: Vec<String> = targets

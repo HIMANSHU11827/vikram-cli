@@ -816,8 +816,20 @@ fn list_item(row: &str, theme: &Theme) -> Option<Vec<Piece>> {
     for marker in ["- ", "* ", "+ "] {
         if let Some(content) = rest.strip_prefix(marker) {
             let mut pieces = vec![Piece::new(indent.to_owned(), Style::default())];
-            pieces.push(Piece::new(bullet, Style::default().fg(theme.accent_dim)));
-            pieces.extend(inline(content, theme.body(), theme));
+            if let Some((checked, text)) = task_item(content) {
+                let mark = if theme.ascii {
+                    if checked { "[x] " } else { "[ ] " }
+                } else if checked {
+                    "☑ "
+                } else {
+                    "☐ "
+                };
+                pieces.push(Piece::new(mark, Style::default().fg(theme.accent_dim)));
+                pieces.extend(inline(text, theme.body(), theme));
+            } else {
+                pieces.push(Piece::new(bullet, Style::default().fg(theme.accent_dim)));
+                pieces.extend(inline(content, theme.body(), theme));
+            }
             return Some(pieces);
         }
     }
@@ -838,6 +850,23 @@ fn list_item(row: &str, theme: &Theme) -> Option<Vec<Piece>> {
         }
     }
     None
+}
+
+fn task_item(content: &str) -> Option<(bool, &str)> {
+    let (checked, rest) = if let Some(rest) = content.strip_prefix("[ ]") {
+        (false, rest)
+    } else if let Some(rest) = content
+        .strip_prefix("[x]")
+        .or_else(|| content.strip_prefix("[X]"))
+    {
+        (true, rest)
+    } else {
+        return None;
+    };
+    if rest.is_empty() {
+        return Some((checked, rest));
+    }
+    rest.strip_prefix(' ').map(|text| (checked, text))
 }
 
 // ---------------------------------------------------------------------------
@@ -1305,6 +1334,24 @@ mod tests {
 
         let ascii = markdown_lines("- one", 40, &Theme::new(true));
         assert_eq!(text_of(&ascii[0]), "- one");
+    }
+
+    #[test]
+    fn task_list_items_show_a_checkbox_and_keep_the_rest_of_the_line() {
+        let theme = Theme::new(false);
+        let lines = markdown_lines(
+            "- [ ] todo\n- [x] done\n- [X] also\n  * [ ] nested",
+            40,
+            &theme,
+        );
+        assert_eq!(text_of(&lines[0]), "☐ todo");
+        assert_eq!(text_of(&lines[1]), "☑ done");
+        assert_eq!(text_of(&lines[2]), "☑ also");
+        assert_eq!(text_of(&lines[3]), "  ☐ nested");
+
+        let ascii = markdown_lines("- [ ] todo\n- [x] done", 40, &Theme::new(true));
+        assert_eq!(text_of(&ascii[0]), "[ ] todo");
+        assert_eq!(text_of(&ascii[1]), "[x] done");
     }
 
     #[test]

@@ -124,6 +124,17 @@ pub struct SandboxRules {
     pub target_dir: Option<PathBuf>,
 }
 
+/// VCS control paths that stay read-only even when their workspace root is writable. A sandboxed
+/// build script or `git commit` can otherwise rewrite hooks or config and persist code execution
+/// outside the jail. The second field marks a directory: bwrap's read-only bind covers the tree,
+/// while the Seatbelt profile needs a `subpath` deny instead of a `literal` one.
+const VCS_WRITE_GUARDS: &[(&str, bool)] = &[
+    (".git/hooks", true),
+    (".git/config", false),
+    (".git/config.worktree", false),
+    (".hg/hgrc", false),
+];
+
 impl SandboxRules {
     pub fn for_profile(profile: SandboxProfile, paths: &SandboxPaths) -> Self {
         let mut read_write: Vec<PathBuf> = Vec::new();
@@ -175,6 +186,9 @@ impl SandboxRules {
     pub fn allows_write(&self, path: &Path) -> bool {
         if self.profile == SandboxProfile::Off {
             return true;
+        }
+        if self.is_write_guarded(path) {
+            return false;
         }
         self.read_write.iter().any(|root| path.starts_with(root))
     }
@@ -234,6 +248,12 @@ impl SandboxRules {
         for path in &self.read_only {
             push_bind(&mut args, "--ro-bind-try", path);
         }
+        // bwrap applies mounts in order, so these read-only binds come after the writable
+        // workspace bind and carve the VCS control paths back out of it. `-try` keeps a
+        // workspace without a `.git` directory (or a `.git` file in a worktree) working.
+        for (path, _) in self.vcs_write_guards() {
+            push_bind(&mut args, "--ro-bind-try", &path);
+        }
         if !self.network {
             args.push("--unshare-net".into());
         }
@@ -251,7 +271,7 @@ impl SandboxRules {
         args
     }
 
-    fn env_passthrough(&self) -> Vec<String> {
+    pub fn env_passthrough(&self) -> Vec<String> {
         let mut vars: Vec<String> = [
             "PATH",
             "HOME",
@@ -300,6 +320,225 @@ impl SandboxRules {
             );
         }
         vars
+    }
+
+    /// Subpaths inside the workspace that are kept read-only even though an enclosing root is
+    /// writable. Empty for `Off`.
+    pub fn write_guards(&self) -> Vec<PathBuf> {
+        self.vcs_write_guards()
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect()
+    }
+
+    fn vcs_write_guards(&self) -> Vec<(PathBuf, bool)> {
+        if self.profile == SandboxProfile::Off {
+            return Vec::new();
+        }
+        VCS_WRITE_GUARDS
+            .iter()
+            .map(|(relative, is_dir)| (self.workspace_root.join(relative), *is_dir))
+            .collect()
+    }
+
+    fn is_write_guarded(&self, path: &Path) -> bool {
+        self.write_guards()
+            .iter()
+            .any(|guard| path.starts_with(guard))
+    }
+
+    /// Env variable names a sandboxed command can receive, with the host's values never read.
+    /// The report lists every allow-listed name; `set` says whether the wrapper would forward it.
+    pub fn env_report(&self) -> SandboxEnvReport {
+        self.env_report_with(|name| std::env::var(name).is_ok())
+    }
+
+    /// The controlled-environment form of [`Self::env_report`]: the caller supplies presence,
+    /// values are never accepted, so a test can pin the report without touching the process.
+    pub fn env_report_with<F>(&self, mut is_set: F) -> SandboxEnvReport
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let variables = self
+            .env_passthrough()
+            .into_iter()
+            .map(|name| {
+                let set = is_set(&name);
+                SandboxEnvEntry {
+                    value: set.then(|| REDACTED_VALUE.to_string()),
+                    set,
+                    name,
+                }
+            })
+            .collect();
+        SandboxEnvReport {
+            profile: self.profile,
+            network_allowed: self.network,
+            variables,
+        }
+    }
+}
+
+const REDACTED_VALUE: &str = "<redacted>";
+
+/// One allow-listed variable. The host value is never stored: only its presence and a fixed
+/// redaction marker leave the resolver.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SandboxEnvEntry {
+    pub name: String,
+    /// Whether the host has a value to forward.
+    pub set: bool,
+    /// `Some("<redacted>")` when set, `None` when the wrapper would not pass the name through.
+    pub value: Option<String>,
+}
+
+impl SandboxEnvEntry {
+    fn prose(&self) -> String {
+        match (&self.value, self.set) {
+            (Some(value), _) => format!("  {}={value}", self.name),
+            (None, false) => format!("  {} (unset; not forwarded)", self.name),
+            (None, true) => format!("  {}=<redacted>", self.name),
+        }
+    }
+}
+
+/// The env names a sandboxed command receives, with every value redacted. Serializable so the
+/// same shape backs `vikram sandbox env --json` and the prose form.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SandboxEnvReport {
+    pub profile: SandboxProfile,
+    pub network_allowed: bool,
+    pub variables: Vec<SandboxEnvEntry>,
+}
+
+impl SandboxEnvReport {
+    pub fn to_prose(&self) -> String {
+        let mut lines = vec![
+            format!(
+                "profile={} network={}",
+                self.profile.as_str(),
+                if self.network_allowed {
+                    "allowed"
+                } else {
+                    "denied"
+                }
+            ),
+            "env passthrough (values redacted):".to_string(),
+        ];
+        lines.extend(self.variables.iter().map(SandboxEnvEntry::prose));
+        lines.join("\n")
+    }
+}
+
+/// The resolved profile as an operator-facing report. Pure formatting over [`SandboxRules`] plus
+/// the mechanism/enforcement state, so `vikram sandbox rules` and its `--json` form cannot drift.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SandboxRulesReport {
+    pub profile: SandboxProfile,
+    pub mechanism: SandboxMechanism,
+    pub enforced: bool,
+    pub unenforced_reason: Option<String>,
+    pub workspace_root: String,
+    pub writable_roots: Vec<String>,
+    pub read_only_roots: Vec<String>,
+    /// VCS control paths carved back out of a writable workspace.
+    pub write_guards: Vec<String>,
+    pub network_allowed: bool,
+    pub home_hidden: bool,
+    pub env_passthrough: Vec<String>,
+    /// The first `bwrap --help` flag this build uses and the installed binary lacks, when known.
+    pub bwrap_missing_flag: Option<String>,
+}
+
+impl SandboxRulesReport {
+    fn from_rules(
+        rules: &SandboxRules,
+        mechanism: SandboxMechanism,
+        enforced: bool,
+        unenforced_reason: Option<String>,
+        bwrap_missing_flag: Option<String>,
+    ) -> Self {
+        let paths = |paths: Vec<PathBuf>| {
+            paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect()
+        };
+        Self {
+            profile: rules.profile,
+            mechanism,
+            enforced,
+            unenforced_reason,
+            workspace_root: rules.workspace_root.display().to_string(),
+            writable_roots: paths(rules.read_write.clone()),
+            read_only_roots: paths(rules.read_only.clone()),
+            write_guards: paths(rules.write_guards()),
+            network_allowed: rules.network,
+            home_hidden: rules.hidden_home.is_some(),
+            env_passthrough: rules.env_passthrough(),
+            bwrap_missing_flag,
+        }
+    }
+
+    pub fn to_prose(&self) -> String {
+        let list = |lines: &mut Vec<String>, title: &str, items: &[String]| {
+            lines.push(title.to_string());
+            if items.is_empty() {
+                lines.push("  - none".to_string());
+            } else {
+                lines.extend(items.iter().map(|item| format!("  - {item}")));
+            }
+        };
+        let mut lines = vec![format!(
+            "profile={} mechanism={:?} enforced={}",
+            self.profile.as_str(),
+            self.mechanism,
+            self.enforced
+        )];
+        lines.push(format!(
+            "network={}",
+            if self.network_allowed {
+                "allowed"
+            } else {
+                "denied"
+            }
+        ));
+        lines.push(format!("workspace: {}", self.workspace_root));
+        list(&mut lines, "writable roots:", &self.writable_roots);
+        list(&mut lines, "read-only roots:", &self.read_only_roots);
+        list(
+            &mut lines,
+            "vcs write guards (read-only inside the workspace):",
+            &self.write_guards,
+        );
+        lines.push(format!(
+            "home: {}",
+            if self.home_hidden {
+                "hidden"
+            } else {
+                "not hidden"
+            }
+        ));
+        lines.push("env passthrough (values redacted):".to_string());
+        if self.env_passthrough.is_empty() {
+            lines.push("  - none".to_string());
+        } else {
+            lines.extend(
+                self.env_passthrough
+                    .iter()
+                    .map(|name| format!("  - {name}=<redacted>")),
+            );
+        }
+        if let Some(flag) = &self.bwrap_missing_flag {
+            lines.push(format!("bwrap: missing required flag {flag}"));
+        }
+        if let Some(reason) = &self.unenforced_reason {
+            lines.push(format!(
+                "unenforced: {reason} — commands run UNSANDBOXED on the host; \
+                 permission policy still applies"
+            ));
+        }
+        lines.join("\n")
     }
 }
 
@@ -508,6 +747,143 @@ impl SandboxDenial {
     }
 }
 
+/// The `bwrap` flags [`SandboxRules::bwrap_args`] emits. A probe of the installed binary compares
+/// against this list so a missing flag is named instead of surfacing as an opaque spawn failure.
+pub const BWRAP_REQUIRED_FLAGS: &[&str] = &[
+    "--die-with-parent",
+    "--new-session",
+    "--unshare-pid",
+    "--ro-bind",
+    "--dev-bind-try",
+    "--proc",
+    "--tmpfs",
+    "--bind",
+    "--bind-try",
+    "--ro-bind-try",
+    "--unshare-net",
+    "--clearenv",
+    "--setenv",
+];
+
+/// What the installed bubblewrap's help text advertises.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BwrapCapability {
+    /// True when at least one flag was recognizable, i.e. `--help` produced real help text.
+    pub help_read: bool,
+    /// Flags this runtime requires, in [`BWRAP_REQUIRED_FLAGS`] order.
+    pub required: Vec<String>,
+    /// Required flags the help text did not advertise, first missing first.
+    pub missing: Vec<String>,
+    /// Why the probe itself failed (binary absent, `--help` failed, or no help text).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl BwrapCapability {
+    pub fn from_help(help: &str) -> Self {
+        let advertised = bwrap_flags_in(help);
+        let required: Vec<String> = BWRAP_REQUIRED_FLAGS
+            .iter()
+            .map(|flag| (*flag).to_string())
+            .collect();
+        let missing = required
+            .iter()
+            .filter(|flag| !advertised.contains(flag))
+            .cloned()
+            .collect();
+        let help_read = !advertised.is_empty();
+        let error = (!help_read).then(|| "bwrap --help printed no recognizable flags".to_string());
+        Self {
+            help_read,
+            required,
+            missing,
+            error,
+        }
+    }
+
+    pub fn first_missing(&self) -> Option<&str> {
+        self.missing.first().map(String::as_str)
+    }
+
+    pub fn is_ok(&self) -> bool {
+        self.error.is_none() && self.help_read && self.missing.is_empty()
+    }
+
+    /// A diagnostic that names the first missing flag, or the reason the probe could not decide.
+    pub fn detail(&self) -> Option<String> {
+        if let Some(error) = &self.error {
+            return Some(error.clone());
+        }
+        self.first_missing().map(|flag| {
+            format!(
+                "bwrap is missing required flag {flag} ({} of {} required flags absent)",
+                self.missing.len(),
+                self.required.len()
+            )
+        })
+    }
+}
+
+/// Parse a `bwrap --help` document without requiring bubblewrap to be installed.
+pub fn probe_bwrap_help(help: &str) -> BwrapCapability {
+    BwrapCapability::from_help(help)
+}
+
+/// Probe the installed bubblewrap. Returns a structured capability even when it is absent, so a
+/// caller can print why isolation is unavailable rather than only "command failed".
+pub fn bwrap_capability() -> BwrapCapability {
+    let output = match Command::new("bwrap").arg("--help").output() {
+        Ok(output) => output,
+        Err(err) => {
+            let required: Vec<String> = BWRAP_REQUIRED_FLAGS
+                .iter()
+                .map(|flag| (*flag).to_string())
+                .collect();
+            return BwrapCapability {
+                help_read: false,
+                required: required.clone(),
+                missing: required,
+                error: Some(format!("bwrap --help could not be run: {err}")),
+            };
+        }
+    };
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !output.stderr.is_empty() {
+        text.push('\n');
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+    }
+    let mut capability = BwrapCapability::from_help(&text);
+    if !output.status.success() && !capability.help_read {
+        capability.error = Some(format!("bwrap --help exited with {}", output.status));
+    }
+    capability
+}
+
+/// The diagnostic for the first capability gap, or `None` when the installed bubblewrap can run
+/// every flag this build emits.
+pub fn bwrap_capability_error() -> Option<String> {
+    bwrap_capability().detail()
+}
+
+fn bwrap_flags_in(help: &str) -> Vec<String> {
+    let mut flags: Vec<String> = Vec::new();
+    for raw in help.split_whitespace() {
+        let token = raw.trim_matches(|c: char| {
+            matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']' | '|' | '.')
+        });
+        if token.len() > 2
+            && token.starts_with("--")
+            && token[2..]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && !flags.iter().any(|seen| seen == token)
+        {
+            flags.push(token.to_string());
+        }
+    }
+    flags
+}
+
 /// What this host can actually enforce. `enforcing_wrapper` is false when the kernel supports
 /// Landlock but nothing in this crate applies it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -641,6 +1017,34 @@ impl Sandbox {
             }
         }
         rules
+    }
+
+    /// The operator-facing rules view for the sandbox's own workspace root.
+    pub fn rules_report(&self) -> SandboxRulesReport {
+        self.rules_report_for(&self.paths.workspace_root)
+    }
+
+    /// The operator-facing rules view for an explicit workspace root, including a bubblewrap
+    /// capability note when this build probes the installed binary.
+    pub fn rules_report_for(&self, workspace_root: &Path) -> SandboxRulesReport {
+        let rules = self.rules_for(workspace_root);
+        let bwrap_missing_flag = if self.mechanism == SandboxMechanism::Bubblewrap {
+            let capability = bwrap_capability();
+            capability
+                .help_read
+                .then(|| capability.first_missing().map(str::to_owned))
+                .flatten()
+        } else {
+            None
+        };
+        SandboxRulesReport::from_rules(
+            &rules,
+            self.mechanism,
+            self.is_enforced(),
+            self.degraded_reason()
+                .or_else(|| self.passthrough_reason.clone()),
+            bwrap_missing_flag,
+        )
     }
 
     /// Grant one capability for this sandbox's lifetime. Returns a copy so the original policy is
@@ -885,6 +1289,14 @@ impl Sandbox {
                  (deny file-write* (literal \"{quoted}\"))\n"
             ));
         }
+        // A deny wins over the `file-write*` allow regardless of order, so these carve the VCS
+        // control paths out of a workspace that is otherwise writable. The directory form uses
+        // `subpath` so hooks cannot be replaced wholesale.
+        for (path, is_dir) in rules.vcs_write_guards() {
+            let quoted = sbpl_path(&path);
+            let selector = if is_dir { "subpath" } else { "literal" };
+            denies.push_str(&format!("(deny file-write* ({selector} \"{quoted}\"))\n"));
+        }
         format!(
             "(version 1)\n(deny default)\n(allow process-fork)\n(allow sysctl-read)\n(allow file-read*)\n(allow file-write* {writable})\n(allow signal (target self))\n(allow iokit-open)\n{denies}{network}\n{extras}\n"
         )
@@ -896,7 +1308,10 @@ impl Sandbox {
             return (false, format!("sandbox degraded at wrap time: {reason}"));
         }
         match self.mechanism {
-            SandboxMechanism::Bubblewrap => (bwrap_available(), "bubblewrap available".into()),
+            SandboxMechanism::Bubblewrap => match bwrap_status() {
+                Ok(()) => (true, "bubblewrap available".into()),
+                Err(detail) => (false, detail),
+            },
             SandboxMechanism::Seatbelt => {
                 (sandbox_exec_available(), "sandbox-exec available".into())
             }
@@ -928,21 +1343,25 @@ impl Sandbox {
 
 fn detect_mechanism() -> (SandboxMechanism, Option<String>) {
     if cfg!(any(target_os = "linux", target_os = "android")) {
-        if bwrap_available() {
-            (SandboxMechanism::Bubblewrap, None)
-        } else {
-            let landlock = landlock_status();
-            let detail = if landlock.lsm_present {
-                "landlock lsm is present but no enforcing wrapper is shipped"
-            } else {
-                "landlock is not present in this kernel's LSM list"
-            };
-            (
-                SandboxMechanism::PassThrough,
-                Some(format!(
-                    "bubblewrap not installed and {detail}; OS isolation inactive"
-                )),
-            )
+        match bwrap_status() {
+            Ok(()) => (SandboxMechanism::Bubblewrap, None),
+            Err(bwrap_error) => {
+                let landlock = landlock_status();
+                let detail = if landlock.lsm_present {
+                    "landlock lsm is present but no enforcing wrapper is shipped"
+                } else {
+                    "landlock is not present in this kernel's LSM list"
+                };
+                let bwrap_note = if bwrap_error.contains("could not be run") {
+                    "bubblewrap not installed".to_string()
+                } else {
+                    format!("bubblewrap unusable ({bwrap_error})")
+                };
+                (
+                    SandboxMechanism::PassThrough,
+                    Some(format!("{bwrap_note} and {detail}; OS isolation inactive")),
+                )
+            }
         }
     } else if cfg!(target_os = "macos") {
         if sandbox_exec_available() {
@@ -1355,14 +1774,11 @@ fn rewrap<S: Into<String>>(cmd: &mut Command, wrapper: &str, preargs: Vec<S>) {
     }
 }
 
-fn bwrap_available() -> bool {
-    Command::new("bwrap")
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+fn bwrap_status() -> Result<(), String> {
+    match bwrap_capability().detail() {
+        None => Ok(()),
+        Some(detail) => Err(detail),
+    }
 }
 
 fn sandbox_exec_available() -> bool {
@@ -2027,5 +2443,183 @@ mod tests {
         let stdout = String::from_utf8_lossy(&out.stdout);
         eprintln!("status={:?}\nstdout:\n{stdout}", out.status);
         assert!(stdout.contains("NET_DENIED"), "stdout: {stdout}");
+    }
+
+    #[test]
+    fn vcs_control_paths_are_read_only_binds_after_the_workspace() {
+        let rules = SandboxRules::for_profile(SandboxProfile::Strict, &paths());
+        assert!(!rules.allows_write(Path::new("/work/project/.git/hooks/pre-commit")));
+        assert!(!rules.allows_write(Path::new("/work/project/.git/config")));
+        assert!(!rules.allows_write(Path::new("/work/project/.git/config.worktree")));
+        assert!(!rules.allows_write(Path::new("/work/project/.hg/hgrc")));
+        assert!(
+            rules.allows_write(Path::new("/work/project/src/main.rs")),
+            "the rest of the workspace stays writable"
+        );
+
+        let args = rules.bwrap_args();
+        let workspace = args
+            .windows(3)
+            .position(|w| w[0] == "--bind" && w[1] == "/work/project" && w[2] == "/work/project")
+            .expect("workspace bound read-write");
+        for guard in [
+            "/work/project/.git/hooks",
+            "/work/project/.git/config",
+            "/work/project/.git/config.worktree",
+            "/work/project/.hg/hgrc",
+        ] {
+            let index = args
+                .windows(3)
+                .position(|w| w[0] == "--ro-bind-try" && w[1] == guard && w[2] == guard)
+                .unwrap_or_else(|| panic!("{guard} must be re-bound read-only: {args:?}"));
+            assert!(
+                index > workspace,
+                "{guard} must be mounted after the writable workspace bind"
+            );
+        }
+    }
+
+    #[test]
+    fn seatbelt_profile_text_denies_writes_to_vcs_control_paths() {
+        let sandbox = seatbelt_sandbox(Path::new("/home/dev"));
+        let rules = SandboxRules::for_profile(SandboxProfile::Strict, &sandbox.paths);
+        let text = sandbox.seatbelt_profile_text(&rules);
+        assert!(
+            text.contains("(deny file-write* (subpath \"/work/project/.git/hooks\"))"),
+            "{text}"
+        );
+        for file in [
+            "/work/project/.git/config",
+            "/work/project/.git/config.worktree",
+            "/work/project/.hg/hgrc",
+        ] {
+            let rule = format!("(deny file-write* (literal \"{file}\"))");
+            assert!(
+                text.contains(&rule),
+                "missing write guard for {file}: {text}"
+            );
+        }
+        // The read guard is not widened: only writes are refused.
+        assert!(!text.contains("(deny file-read* (literal \"/work/project/.git/config\"))"));
+    }
+
+    #[test]
+    fn off_profile_has_no_vcs_write_guards() {
+        let rules = SandboxRules::for_profile(SandboxProfile::Off, &paths());
+        assert!(rules.write_guards().is_empty());
+        assert!(rules.allows_write(Path::new("/work/project/.git/config")));
+    }
+
+    #[test]
+    fn env_report_uses_a_controlled_environment_and_redacts_values() {
+        let rules = SandboxRules::for_profile(SandboxProfile::Build, &paths());
+        let report = rules.env_report_with(|name| matches!(name, "PATH" | "CARGO_HOME"));
+        let entry = |name: &str| {
+            report
+                .variables
+                .iter()
+                .find(|entry| entry.name == name)
+                .unwrap_or_else(|| panic!("{name} missing from the allowlist report"))
+        };
+
+        assert!(entry("PATH").set);
+        assert_eq!(entry("PATH").value.as_deref(), Some("<redacted>"));
+        assert!(entry("CARGO_HOME").set);
+        assert!(!entry("HOME").set);
+        assert_eq!(entry("HOME").value, None);
+        assert!(
+            report
+                .variables
+                .iter()
+                .all(|entry| entry.value.as_deref() != Some("super-secret")),
+            "the report never carries a value"
+        );
+
+        let prose = report.to_prose();
+        assert!(prose.contains("PATH=<redacted>"), "{prose}");
+        assert!(prose.contains("HOME (unset; not forwarded)"), "{prose}");
+        assert!(!prose.contains("super-secret"));
+    }
+
+    #[test]
+    fn rules_report_lists_the_resolved_surface_and_redacts_env_values() {
+        let sandbox = seatbelt_sandbox(Path::new("/home/dev"));
+        let report = sandbox.rules_report_for(Path::new("/work/project"));
+        assert_eq!(report.profile, SandboxProfile::Strict);
+        assert_eq!(report.mechanism, SandboxMechanism::Seatbelt);
+        assert!(report.enforced);
+        assert_eq!(report.workspace_root, "/work/project");
+        assert_eq!(report.writable_roots, vec!["/work/project"]);
+        assert!(report.read_only_roots.is_empty());
+        assert!(!report.network_allowed);
+        assert!(report.home_hidden);
+        assert!(report.env_passthrough.contains(&"PATH".to_string()));
+        assert!(
+            report
+                .write_guards
+                .contains(&"/work/project/.git/config".to_string())
+        );
+
+        let prose = report.to_prose();
+        for expected in [
+            "profile=strict",
+            "mechanism=Seatbelt",
+            "network=denied",
+            "workspace: /work/project",
+            "writable roots:",
+            "read-only roots:",
+            "vcs write guards",
+            "home: hidden",
+            "PATH=<redacted>",
+        ] {
+            assert!(
+                prose.contains(expected),
+                "missing `{expected}` in:\n{prose}"
+            );
+        }
+    }
+
+    fn bwrap_help(flags: &[&str]) -> String {
+        flags
+            .iter()
+            .map(|flag| format!("  {flag} ARG"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn bwrap_help_probe_names_the_first_missing_flag() {
+        let help = bwrap_help(
+            &BWRAP_REQUIRED_FLAGS
+                .iter()
+                .copied()
+                .filter(|flag| *flag != "--bind-try")
+                .collect::<Vec<_>>(),
+        );
+        let capability = probe_bwrap_help(&help);
+        assert!(!capability.is_ok());
+        assert_eq!(capability.first_missing(), Some("--bind-try"));
+        let detail = capability.detail().expect("a diagnostic");
+        assert!(detail.contains("--bind-try"), "{detail}");
+        assert!(!detail.contains("command failed"), "{detail}");
+    }
+
+    #[test]
+    fn bwrap_help_probe_matches_whole_flag_tokens() {
+        // `--bind-try` must not satisfy the required `--bind`.
+        let capability = probe_bwrap_help("--bind-try");
+        assert!(
+            capability.missing.iter().any(|flag| flag == "--bind"),
+            "substring matching would hide a missing --bind: {:?}",
+            capability.missing
+        );
+    }
+
+    #[test]
+    fn bwrap_help_probe_accepts_a_complete_fixture() {
+        let help = bwrap_help(BWRAP_REQUIRED_FLAGS);
+        let capability = probe_bwrap_help(&help);
+        assert!(capability.is_ok(), "{:?}", capability.detail());
+        assert_eq!(capability.detail(), None);
     }
 }

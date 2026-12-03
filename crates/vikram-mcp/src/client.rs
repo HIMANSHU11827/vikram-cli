@@ -11,6 +11,19 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 
+/// Handshake and listing requests are small and should answer promptly.
+const PROTOCOL_TIMEOUT: Duration = Duration::from_secs(5);
+/// A resource file or prompt may be larger than a listing but is still a read.
+const CONTENT_TIMEOUT: Duration = Duration::from_secs(30);
+/// A tool call runs the server's own work; 5 seconds turned ordinary MCP tools
+/// into false timeouts and left their late response in the stream.
+const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(120);
+/// A paginated listing may span pages, but never without bound: a broken or
+/// hostile server must not keep the client reading cursors forever.
+const MAX_LIST_PAGES: usize = 20;
+/// The most entries one paginated listing may collect across all its pages.
+const MAX_LIST_ITEMS: usize = 5000;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerSpec {
     pub name: String,
@@ -19,6 +32,10 @@ pub struct ServerSpec {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Per-server override for `tools/call`, in seconds. `None` keeps
+    /// [`TOOL_CALL_TIMEOUT`]; a value outside 1..=3600 is clamped.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
 }
 
 /// What a server subprocess may inherit from the runtime. A server is third-party code: it gets
@@ -63,6 +80,9 @@ pub struct ServerState {
     pub resources: usize,
     pub prompts: usize,
     pub error: Option<String>,
+    /// The optional `instructions` string from the server's `initialize` result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
 }
 
 /// The optional behavioural hints a server publishes for a tool in `tools/list`. Every field is
@@ -101,9 +121,13 @@ pub fn parse_annotations(value: &Value) -> ToolAnnotations {
 /// Turn a `tools/list` result into tool definitions, keeping whatever annotations the server
 /// published. Entries without a usable name are dropped: a nameless tool cannot be called.
 pub fn tools_from_result(server: &str, result: &Value) -> Vec<ToolInfo> {
-    let Some(entries) = result.get("tools").and_then(Value::as_array) else {
-        return Vec::new();
-    };
+    match result.get("tools").and_then(Value::as_array) {
+        Some(entries) => tools_from_entries(server, entries),
+        None => Vec::new(),
+    }
+}
+
+fn tools_from_entries(server: &str, entries: &[Value]) -> Vec<ToolInfo> {
     entries
         .iter()
         .filter_map(|t| {
@@ -130,6 +154,147 @@ pub fn tools_from_result(server: &str, result: &Value) -> Vec<ToolInfo> {
             })
         })
         .collect()
+}
+
+/// Read the `nextCursor` of a `tools/list`, `resources/list` or `prompts/list`
+/// result. An absent, non-string or empty cursor means "this was the last page".
+/// A whole JSON-RPC response is accepted too, in which case its `result` is used.
+pub fn next_cursor(value: &Value) -> Option<&str> {
+    let result = value.get("result").unwrap_or(value);
+    result
+        .get("nextCursor")
+        .and_then(Value::as_str)
+        .filter(|cursor| !cursor.is_empty())
+}
+
+/// Read the optional `instructions` string from an `initialize` result. A whole
+/// JSON-RPC response is accepted, as is the bare result object.
+pub fn parse_instructions(value: &Value) -> Option<String> {
+    let result = value.get("result").unwrap_or(value);
+    result
+        .get("instructions")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_owned)
+}
+
+/// Schema keywords this client understands at the top level. A schema using
+/// anything else is left entirely to the server: guessing at an unsupported
+/// constraint would reject calls the server itself would have accepted.
+const SUPPORTED_SCHEMA_KEYWORDS: &[&str] = &[
+    "$schema",
+    "additionalProperties",
+    "default",
+    "description",
+    "examples",
+    "properties",
+    "required",
+    "title",
+    "type",
+];
+
+/// Keywords understood on one property schema. Anything richer (`$ref`,
+/// `enum`, `oneOf`, `items`, ...) makes that property skip validation.
+const SUPPORTED_PROPERTY_KEYWORDS: &[&str] = &[
+    "$schema",
+    "default",
+    "description",
+    "examples",
+    "title",
+    "type",
+];
+
+/// Check `arguments` against the subset of JSON Schema this client supports:
+/// an object root, `required` names present, and the type of each top-level
+/// property. Unsupported keywords make validation permissive rather than
+/// wrong: the server remains the authority for anything richer.
+pub fn validate_tool_arguments(
+    schema: &Value,
+    arguments: &Value,
+) -> std::result::Result<(), String> {
+    let Some(schema) = schema.as_object() else {
+        return Ok(());
+    };
+    if schema.get("type").and_then(Value::as_str) != Some("object") {
+        return Ok(());
+    }
+    if schema
+        .keys()
+        .any(|key| !SUPPORTED_SCHEMA_KEYWORDS.contains(&key.as_str()))
+    {
+        return Ok(());
+    }
+    let Some(arguments) = arguments.as_object() else {
+        return Err("arguments must be an object".to_string());
+    };
+
+    if let Some(required) = schema.get("required").and_then(Value::as_array) {
+        for field in required {
+            if let Some(name) = field.as_str()
+                && !arguments.contains_key(name)
+            {
+                return Err(format!("missing required argument `{name}`"));
+            }
+        }
+    }
+
+    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+        for (name, property_schema) in properties {
+            let Some(value) = arguments.get(name) else {
+                continue;
+            };
+            validate_property_type(name, property_schema, value)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_property_type(
+    path: &str,
+    schema: &Value,
+    value: &Value,
+) -> std::result::Result<(), String> {
+    let Some(schema) = schema.as_object() else {
+        return Ok(());
+    };
+    if schema
+        .keys()
+        .any(|key| !SUPPORTED_PROPERTY_KEYWORDS.contains(&key.as_str()))
+    {
+        return Ok(());
+    }
+    let Some(expected) = schema.get("type").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let matches = match expected {
+        "string" => value.is_string(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "number" => value.is_number(),
+        "boolean" => value.is_boolean(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        // An unknown type name is not ours to judge.
+        _ => return Ok(()),
+    };
+    if matches {
+        Ok(())
+    } else {
+        Err(format!(
+            "argument `{path}` must be a {expected}, got {}",
+            json_type_name(value)
+        ))
+    }
+}
+
+fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,6 +328,81 @@ struct Connection {
     resources: Vec<ResourceInfo>,
     prompts: Vec<PromptInfo>,
     next_id: u64,
+    timeout_secs: Option<u64>,
+    tools_dirty: bool,
+}
+
+/// The timeout for one `tools/call`, honouring a server's own override but
+/// keeping it within a sane range so a bad config cannot hang or truncate a call.
+fn call_timeout(spec: Option<u64>) -> Duration {
+    match spec {
+        Some(secs) => Duration::from_secs(secs.clamp(1, 3600)),
+        None => TOOL_CALL_TIMEOUT,
+    }
+}
+
+/// A JSON-RPC notification (no `id`) announcing that a server's tool list changed.
+fn is_tools_changed_notification(value: &Value) -> bool {
+    value.get("id").is_none()
+        && value.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed")
+}
+
+/// Turn a `tools/call` result into observable output, surfacing a server-side
+/// failure. MCP reports a failed tool as a normal result carrying
+/// `"isError": true`; treating that as success would record a failure as one.
+/// The most text bytes a tool result may put into the model's context. A server can return a whole
+/// file or log; past this the result is cut at a UTF-8 boundary and the original size is named.
+const MAX_TOOL_RESULT_BYTES: usize = 64 * 1024;
+
+/// Cap a joined tool-result text at [`MAX_TOOL_RESULT_BYTES`], never in the middle of a character.
+/// The marker is appended after the kept bytes, so it is always visible in full.
+fn cap_tool_text(text: String) -> String {
+    if text.len() <= MAX_TOOL_RESULT_BYTES {
+        return text;
+    }
+    let original = text.len();
+    let mut cut = MAX_TOOL_RESULT_BYTES;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut capped = text;
+    capped.truncate(cut);
+    capped.push_str(&format!(
+        "\n\n[result cut at {MAX_TOOL_RESULT_BYTES} bytes; the original was {original} bytes]"
+    ));
+    capped
+}
+
+fn render_tool_result(result: &Value) -> std::result::Result<String, String> {
+    let mut text = String::new();
+    if let Some(content) = result.get("content").and_then(Value::as_array) {
+        for c in content {
+            if let Some(part) = c.get("text").and_then(Value::as_str) {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(part);
+            }
+        }
+    }
+    let text = if text.is_empty() {
+        result.to_string()
+    } else {
+        text
+    };
+    let text = cap_tool_text(text);
+    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+        return Err(format!("tool reported an error: {text}"));
+    }
+    Ok(text)
+}
+
+/// Record a notification that would otherwise be skipped while waiting for a
+/// response. No live refresh happens here; the runtime decides what to do.
+fn note_notification(conn: &mut Connection, value: &Value) {
+    if is_tools_changed_notification(value) {
+        conn.tools_dirty = true;
+    }
 }
 
 impl McpRegistry {
@@ -177,6 +417,7 @@ impl McpRegistry {
                 resources: 0,
                 prompts: 0,
                 error: None,
+                instructions: None,
             })
             .collect();
         Self {
@@ -202,6 +443,14 @@ impl McpRegistry {
         &self.states
     }
 
+    /// The optional guidance the server published in its `initialize` result.
+    pub fn server_instructions(&self, name: &str) -> Option<&str> {
+        self.states
+            .iter()
+            .find(|state| state.name == name)
+            .and_then(|state| state.instructions.as_deref())
+    }
+
     pub fn tool_defs(&self) -> Vec<ToolInfo> {
         self.connections
             .values()
@@ -211,6 +460,15 @@ impl McpRegistry {
 
     pub fn server_tools(&self, name: &str) -> Option<Vec<ToolInfo>> {
         self.connections.get(name).map(|c| c.tools.clone())
+    }
+
+    /// Whether the server announced `notifications/tools/list_changed` since the
+    /// last call, consuming the flag. The runtime then decides to re-list tools.
+    pub fn take_tools_dirty(&mut self, server: &str) -> bool {
+        self.connections
+            .get_mut(server)
+            .map(|c| std::mem::take(&mut c.tools_dirty))
+            .unwrap_or(false)
     }
 
     pub fn resources_count(&self) -> usize {
@@ -256,12 +514,13 @@ impl McpRegistry {
         write_line(&mut conn.stdin, &request).await?;
 
         for _ in 0..50 {
-            let line = read_line(&mut conn.lines, "resources/read").await?;
+            let line = read_line_for(&mut conn.lines, "resources/read", CONTENT_TIMEOUT).await?;
             let value: Value = match serde_json::from_str(&line) {
                 Ok(v) => v,
                 Err(_) => continue,
             };
             if value.get("id").and_then(Value::as_u64) != Some(id) {
+                note_notification(conn, &value);
                 continue;
             }
             if let Some(err) = value.get("error") {
@@ -313,12 +572,13 @@ impl McpRegistry {
         write_line(&mut conn.stdin, &request).await?;
 
         for _ in 0..50 {
-            let line = read_line(&mut conn.lines, "prompts/get").await?;
+            let line = read_line_for(&mut conn.lines, "prompts/get", CONTENT_TIMEOUT).await?;
             let value: Value = match serde_json::from_str(&line) {
                 Ok(v) => v,
                 Err(_) => continue,
             };
             if value.get("id").and_then(Value::as_u64) != Some(id) {
+                note_notification(conn, &value);
                 continue;
             }
             if let Some(err) = value.get("error") {
@@ -344,7 +604,16 @@ impl McpRegistry {
         let mut failures: Vec<String> = Vec::new();
         for server in &servers {
             match establish(server).await {
-                Ok((child, stdin, lines, tools, resources, prompts)) => {
+                Ok((
+                    child,
+                    stdin,
+                    lines,
+                    tools,
+                    resources,
+                    prompts,
+                    instructions,
+                    timeout_secs,
+                )) => {
                     let count = tools.len();
                     let rcount = resources.len();
                     let pcount = prompts.len();
@@ -358,6 +627,8 @@ impl McpRegistry {
                             resources,
                             prompts,
                             next_id: 10,
+                            timeout_secs,
+                            tools_dirty: false,
                         },
                     );
                     states.push(ServerState {
@@ -368,6 +639,7 @@ impl McpRegistry {
                         resources: rcount,
                         prompts: pcount,
                         error: None,
+                        instructions,
                     });
                 }
                 Err(err) => {
@@ -380,6 +652,7 @@ impl McpRegistry {
                         resources: 0,
                         prompts: 0,
                         error: Some(err),
+                        instructions: None,
                     });
                 }
             }
@@ -403,7 +676,7 @@ impl McpRegistry {
             let _ = self.disconnect(&server.name).await;
         }
         match establish(server).await {
-            Ok((child, stdin, lines, tools, resources, prompts)) => {
+            Ok((child, stdin, lines, tools, resources, prompts, instructions, timeout_secs)) => {
                 let count = tools.len();
                 let rcount = resources.len();
                 let pcount = prompts.len();
@@ -417,6 +690,8 @@ impl McpRegistry {
                         resources,
                         prompts,
                         next_id: 10,
+                        timeout_secs,
+                        tools_dirty: false,
                     },
                 );
                 if let Some(state) = self.states.iter_mut().find(|s| s.name == server.name) {
@@ -426,6 +701,7 @@ impl McpRegistry {
                     state.resources = rcount;
                     state.prompts = pcount;
                     state.error = None;
+                    state.instructions = instructions;
                 } else {
                     self.states.push(ServerState {
                         name: server.name.clone(),
@@ -435,6 +711,7 @@ impl McpRegistry {
                         resources: rcount,
                         prompts: pcount,
                         error: None,
+                        instructions,
                     });
                 }
                 if !self.configured.iter().any(|s| s.name == server.name) {
@@ -447,6 +724,7 @@ impl McpRegistry {
                     state.connected = false;
                     state.tools = 0;
                     state.error = Some(err.clone());
+                    state.instructions = None;
                 } else {
                     self.states.push(ServerState {
                         name: server.name.clone(),
@@ -456,6 +734,7 @@ impl McpRegistry {
                         resources: 0,
                         prompts: 0,
                         error: Some(err.clone()),
+                        instructions: None,
                     });
                 }
                 Err(err)
@@ -481,6 +760,7 @@ impl McpRegistry {
             state.connected = false;
             state.tools = 0;
             state.error = None;
+            state.instructions = None;
         }
         Ok(())
     }
@@ -497,12 +777,51 @@ impl McpRegistry {
         failures
     }
 
+    /// Re-initialize a connection whose child has exited, before any call is
+    /// written. A call is never replayed: this runs only while the old process
+    /// is known to be gone, so nothing done on the wire can be duplicated.
+    async fn ensure_live(&mut self, server_name: &str) -> std::result::Result<(), String> {
+        let Some(conn) = self.connections.get_mut(server_name) else {
+            return Err(format!("server `{server_name}` not connected"));
+        };
+        let exited = match conn.child.try_wait() {
+            Ok(status) => status.is_some(),
+            // If the state of the child cannot be confirmed, treat it as gone
+            // and reconnect rather than write into a stream that may be closed.
+            Err(_) => true,
+        };
+        if !exited {
+            return Ok(());
+        }
+
+        self.connections.remove(server_name);
+        let spec = self
+            .configured
+            .iter()
+            .find(|spec| spec.name == server_name)
+            .cloned()
+            .ok_or_else(|| format!("server `{server_name}` exited and is no longer configured"))?;
+        self.connect(&spec).await.map(|_| ())
+    }
+
     pub async fn call_tool(
         &mut self,
         server_name: &str,
         tool_name: &str,
         arguments: Value,
     ) -> std::result::Result<String, String> {
+        self.ensure_live(server_name).await?;
+
+        // Validate before writing: a rejected call must not reach the server, and
+        // a call that may have run must never be retried.
+        if let Some(tool) = self
+            .connections
+            .get(server_name)
+            .and_then(|conn| conn.tools.iter().find(|tool| tool.name == tool_name))
+        {
+            validate_tool_arguments(&tool.input_schema, &arguments)?;
+        }
+
         let conn = self
             .connections
             .get_mut(server_name)
@@ -521,35 +840,22 @@ impl McpRegistry {
         });
         write_line(&mut conn.stdin, &request).await?;
 
+        let limit = call_timeout(conn.timeout_secs);
         for _ in 0..50 {
-            let line = read_line(&mut conn.lines, "tools/call").await?;
+            let line = read_line_for(&mut conn.lines, "tools/call", limit).await?;
             let value: Value = match serde_json::from_str(&line) {
                 Ok(v) => v,
                 Err(_) => continue,
             };
             if value.get("id").and_then(Value::as_u64) != Some(id) {
+                note_notification(conn, &value);
                 continue;
             }
             if let Some(err) = value.get("error") {
                 return Err(format!("tool call error: {err}"));
             }
             let result = value.get("result").cloned().unwrap_or(Value::Null);
-            if let Some(content) = result.get("content").and_then(Value::as_array) {
-                let mut out = String::new();
-                for c in content {
-                    if let Some(text) = c.get("text").and_then(Value::as_str) {
-                        if !out.is_empty() {
-                            out.push('\n');
-                        }
-                        out.push_str(text);
-                    }
-                }
-                if out.is_empty() {
-                    out = result.to_string();
-                }
-                return Ok(out);
-            }
-            return Ok(result.to_string());
+            return render_tool_result(&result);
         }
         Err("no response to tools/call".into())
     }
@@ -565,6 +871,8 @@ async fn establish(
         Vec<ToolInfo>,
         Vec<ResourceInfo>,
         Vec<PromptInfo>,
+        Option<String>,
+        Option<u64>,
     ),
     String,
 > {
@@ -615,46 +923,46 @@ async fn establish(
         });
     }
 
+    let instructions = parse_instructions(&init_value);
+
     write_line(
         &mut stdin,
         &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
     )
     .await?;
-    write_line(
-        &mut stdin,
-        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
-    )
-    .await?;
 
-    let mut tools = Vec::new();
-    for _ in 0..10 {
-        let line = read_line(&mut lines, "tools/list").await?;
-        let value: Value = match serde_json::from_str(&line) {
-            Ok(value) => value,
-            Err(_) => continue,
-        };
-        if value.get("id").and_then(Value::as_u64) == Some(2) {
-            if let Some(err) = value.get("error") {
+    // Request ids are allocated across pages so each page is a distinct
+    // JSON-RPC request. `tools/list` is required: a rejection or a broken
+    // stream here fails the connection.
+    let mut next_id: u64 = 2;
+    let tool_items =
+        match list_paginated(&mut stdin, &mut lines, &mut next_id, "tools/list", "tools").await {
+            Ok(items) => items,
+            Err(err) => {
                 let cleanup = terminate(&mut child).await;
-                let rejected = format!("tools/list rejected: {err}");
                 return Err(match cleanup {
-                    Ok(()) => rejected,
-                    Err(err) => format!("{rejected} (also failed to stop child: {err})"),
+                    Ok(()) => err,
+                    Err(cleanup_err) => {
+                        format!("{err} (also failed to stop child: {cleanup_err})")
+                    }
                 });
             }
-            if let Some(result) = value.get("result") {
-                tools = tools_from_result(&server.name, result);
-            }
-            break;
-        }
-    }
+        };
+    let tools = tools_from_entries(&server.name, &tool_items);
 
     // `resources` and `prompts` are optional MCP capabilities: a server may
     // legitimately answer -32601 Method not found, and a timeout or closed
     // stream must not kill a connection whose initialize/tools/list already
     // succeeded. Failures here yield empty lists, not a dropped connection.
-    let resource_items =
-        optional_items(&mut stdin, &mut lines, 3, "resources/list", "resources").await;
+    let resource_items = list_paginated(
+        &mut stdin,
+        &mut lines,
+        &mut next_id,
+        "resources/list",
+        "resources",
+    )
+    .await
+    .unwrap_or_default();
     let mut resources = Vec::new();
     for r in resource_items {
         let uri = r
@@ -685,7 +993,15 @@ async fn establish(
         });
     }
 
-    let prompt_items = optional_items(&mut stdin, &mut lines, 4, "prompts/list", "prompts").await;
+    let prompt_items = list_paginated(
+        &mut stdin,
+        &mut lines,
+        &mut next_id,
+        "prompts/list",
+        "prompts",
+    )
+    .await
+    .unwrap_or_default();
     let mut prompts = Vec::new();
     for p in prompt_items {
         let name = p
@@ -708,46 +1024,80 @@ async fn establish(
         });
     }
 
-    Ok((child, stdin, lines, tools, resources, prompts))
+    Ok((
+        child,
+        stdin,
+        lines,
+        tools,
+        resources,
+        prompts,
+        instructions,
+        server.timeout_secs,
+    ))
 }
 
-/// Fetch one optional capability list (`resources/list`, `prompts/list`).
-///
-/// Any failure — write error, timeout, closed stream, a JSON-RPC error such
-/// as -32601 Method not found, or no matching response within the retry
-/// budget — yields an empty item list rather than failing the connection.
-async fn optional_items(
+/// Fetch one capability list, following `nextCursor` until it stops or one of
+/// the page/item bounds is reached. Request ids are taken from `next_id`, so a
+/// caller can keep the sequence unique across several listings.
+async fn list_paginated(
     stdin: &mut ChildStdin,
+    lines: &mut tokio::io::Lines<BufReader<ChildStdout>>,
+    next_id: &mut u64,
+    method: &str,
+    result_key: &str,
+) -> std::result::Result<Vec<Value>, String> {
+    let mut items = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_LIST_PAGES {
+        let id = *next_id;
+        *next_id += 1;
+        let request = match &cursor {
+            Some(cursor) => {
+                json!({"jsonrpc": "2.0", "id": id, "method": method, "params": {"cursor": cursor}})
+            }
+            None => json!({"jsonrpc": "2.0", "id": id, "method": method}),
+        };
+        write_line(stdin, &request).await?;
+
+        let result = wait_for_result(lines, id, method).await?;
+        if let Some(page) = result.get(result_key).and_then(Value::as_array) {
+            items.extend(page.iter().cloned());
+        }
+        if items.len() >= MAX_LIST_ITEMS {
+            items.truncate(MAX_LIST_ITEMS);
+            break;
+        }
+        match next_cursor(&result) {
+            Some(next) => cursor = Some(next.to_owned()),
+            None => break,
+        }
+    }
+    Ok(items)
+}
+
+/// Read the response to one request id, skipping unrelated lines and
+/// notifications. A JSON-RPC error is returned as a failure so the caller can
+/// decide whether that capability is optional.
+async fn wait_for_result(
     lines: &mut tokio::io::Lines<BufReader<ChildStdout>>,
     id: u64,
     method: &str,
-    result_key: &str,
-) -> Vec<Value> {
-    let request = json!({"jsonrpc": "2.0", "id": id, "method": method});
-    if write_line(stdin, &request).await.is_err() {
-        return Vec::new();
-    }
+) -> std::result::Result<Value, String> {
     for _ in 0..10 {
-        let Ok(line) = read_line(lines, method).await else {
-            return Vec::new();
-        };
-        let Ok(value) = serde_json::from_str::<Value>(&line) else {
-            continue;
+        let line = read_line(lines, method).await?;
+        let value: Value = match serde_json::from_str(&line) {
+            Ok(value) => value,
+            Err(_) => continue,
         };
         if value.get("id").and_then(Value::as_u64) != Some(id) {
             continue;
         }
-        if value.get("error").is_some() {
-            return Vec::new();
+        if let Some(err) = value.get("error") {
+            return Err(format!("{method} rejected: {err}"));
         }
-        return value
-            .get("result")
-            .and_then(|r| r.get(result_key))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        return Ok(value.get("result").cloned().unwrap_or(Value::Null));
     }
-    Vec::new()
+    Err(format!("no response to {method}"))
 }
 
 /// Kill a child and await its exit so it is reaped rather than left as a zombie.
@@ -791,11 +1141,19 @@ async fn read_line(
     lines: &mut tokio::io::Lines<BufReader<ChildStdout>>,
     what: &str,
 ) -> std::result::Result<String, String> {
-    match tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await {
+    read_line_for(lines, what, PROTOCOL_TIMEOUT).await
+}
+
+async fn read_line_for(
+    lines: &mut tokio::io::Lines<BufReader<ChildStdout>>,
+    what: &str,
+    limit: Duration,
+) -> std::result::Result<String, String> {
+    match tokio::time::timeout(limit, lines.next_line()).await {
         Ok(Ok(Some(line))) => Ok(line),
         Ok(Ok(None)) => Err(format!("server closed before {what}")),
         Ok(Err(err)) => Err(format!("{what} read failed: {err}")),
-        Err(_) => Err(format!("{what} timed out")),
+        Err(_) => Err(format!("{what} timed out after {}s", limit.as_secs())),
     }
 }
 
@@ -819,6 +1177,7 @@ mod tests {
             command: "mcp-server".into(),
             args: Vec::new(),
             env: Default::default(),
+            timeout_secs: None,
         }
     }
 
@@ -922,6 +1281,7 @@ done"#,
             command: "sh".into(),
             args: vec!["-c".into(), script],
             env: Default::default(),
+            timeout_secs: None,
         }
     }
 
@@ -960,6 +1320,7 @@ done"#;
             command: "sh".into(),
             args: vec!["-c".into(), script.to_string()],
             env: Default::default(),
+            timeout_secs: None,
         }]);
         let (registry, result) = registry.connect_all().await;
         assert!(result.is_err(), "tools/list is required, not optional");
@@ -1016,5 +1377,344 @@ done"#;
         let tools = tools_from_result("srv", &result);
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "ok");
+    }
+
+    #[test]
+    fn a_result_with_is_error_is_a_failure_with_its_text() {
+        let result: Value = serde_json::from_str(
+            r#"{"content":[{"type":"text","text":"permission denied"}],"isError":true}"#,
+        )
+        .unwrap();
+        let err = render_tool_result(&result).expect_err("isError:true is not success");
+        assert_eq!(err, "tool reported an error: permission denied");
+
+        let explicit_false: Value =
+            serde_json::from_str(r#"{"content":[{"type":"text","text":"ok"}],"isError":false}"#)
+                .unwrap();
+        assert_eq!(render_tool_result(&explicit_false).unwrap(), "ok");
+
+        let absent: Value =
+            serde_json::from_str(r#"{"content":[{"type":"text","text":"ok"}]}"#).unwrap();
+        assert_eq!(render_tool_result(&absent).unwrap(), "ok");
+    }
+
+    #[test]
+    fn a_large_tool_result_is_cut_at_64_kib_on_a_utf8_boundary_and_names_its_size() {
+        // 24 000 three-byte characters: 72 000 bytes, and byte 65 536 is inside a character, so
+        // a byte truncation would split it.
+        let text = "€".repeat(24_000);
+        let original = text.len();
+        let result = json!({"content": [{"type": "text", "text": text}]});
+        let out = render_tool_result(&result).expect("text is a successful result");
+        let marker = format!(
+            "\n\n[result cut at {MAX_TOOL_RESULT_BYTES} bytes; the original was {original} bytes]"
+        );
+        assert!(out.ends_with(&marker), "the cut is named: {out:?}");
+        let body = &out[..out.len() - marker.len()];
+        assert!(body.len() <= MAX_TOOL_RESULT_BYTES, "{}", body.len());
+        assert_eq!(body.len(), 65_535, "the cut backs up to a char boundary");
+        assert!(body.chars().all(|c| c == '€'));
+        assert!(
+            std::str::from_utf8(out.as_bytes()).is_ok(),
+            "the result is still valid UTF-8"
+        );
+    }
+
+    #[test]
+    fn call_timeout_is_clamped_and_defaults_when_unset() {
+        assert_eq!(call_timeout(None), TOOL_CALL_TIMEOUT);
+        assert_eq!(call_timeout(Some(30)), Duration::from_secs(30));
+        assert_eq!(call_timeout(Some(0)), Duration::from_secs(1));
+        assert_eq!(call_timeout(Some(99_999)), Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn a_tools_changed_notification_is_recognised() {
+        let changed: Value = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#,
+        )
+        .unwrap();
+        assert!(is_tools_changed_notification(&changed));
+
+        let other_notification: Value =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","method":"notifications/message"}"#).unwrap();
+        assert!(!is_tools_changed_notification(&other_notification));
+
+        let response: Value =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","id":4,"result":{"tools":[]}}"#).unwrap();
+        assert!(
+            !is_tools_changed_notification(&response),
+            "a response is not a notification"
+        );
+    }
+
+    /// A server that announces a tools change while a `tools/call` is in flight:
+    /// the notification arrives before the response, so the client must record
+    /// it rather than silently skip it.
+    #[tokio::test]
+    async fn a_tools_changed_notification_during_a_call_is_recorded() {
+        let script = r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"fake","version":"0"}}}' ;;
+    *notifications/initialized*) : ;;
+    *'"method":"tools/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"t","description":"d","inputSchema":{"type":"object"}}]}}' ;;
+    *'"method":"resources/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"resources":[]}}' ;;
+    *'"method":"prompts/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"prompts":[]}}' ;;
+    *'"method":"tools/call"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"done"}]}}\n' "$id"
+      ;;
+  esac
+done"#;
+        let registry = McpRegistry::load(vec![ServerSpec {
+            name: "fake".into(),
+            command: "sh".into(),
+            args: vec!["-c".into(), script.to_string()],
+            env: Default::default(),
+            timeout_secs: None,
+        }]);
+        let (mut registry, result) = registry.connect_all().await;
+        assert!(result.is_ok(), "fake server connects: {result:?}");
+        assert!(
+            !registry.take_tools_dirty("fake"),
+            "nothing was announced before the call"
+        );
+
+        let out = registry
+            .call_tool("fake", "t", json!({}))
+            .await
+            .expect("a successful tool call");
+        assert_eq!(out, "done");
+        assert!(
+            registry.take_tools_dirty("fake"),
+            "the list_changed notification was recorded, not skipped"
+        );
+        assert!(
+            !registry.take_tools_dirty("fake"),
+            "taking the flag consumes it"
+        );
+        assert!(
+            !registry.take_tools_dirty("unknown"),
+            "an unknown server is never dirty"
+        );
+        let _ = registry.shutdown_all().await;
+    }
+
+    #[test]
+    fn next_cursor_is_read_from_a_result_and_empty_means_last_page() {
+        assert_eq!(next_cursor(&json!({"nextCursor": "abc"})), Some("abc"));
+        assert_eq!(
+            next_cursor(&json!({"result": {"nextCursor": "abc"}})),
+            Some("abc"),
+            "a whole response is accepted too"
+        );
+        assert_eq!(next_cursor(&json!({"tools": []})), None);
+        assert_eq!(next_cursor(&json!({"nextCursor": ""})), None);
+        assert_eq!(next_cursor(&json!({"nextCursor": 7})), None);
+        assert_eq!(next_cursor(&Value::Null), None);
+    }
+
+    #[test]
+    fn initialize_instructions_are_parsed_only_when_usable() {
+        let response = json!({
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "instructions": "Read a file before editing it."
+            }
+        });
+        assert_eq!(
+            parse_instructions(&response).as_deref(),
+            Some("Read a file before editing it.")
+        );
+        assert_eq!(
+            parse_instructions(&json!({"instructions": "bare result"})).as_deref(),
+            Some("bare result")
+        );
+        assert_eq!(parse_instructions(&json!({"result": {}})), None);
+        assert_eq!(
+            parse_instructions(&json!({"result": {"instructions": "   "}})),
+            None,
+            "whitespace is not guidance"
+        );
+    }
+
+    #[test]
+    fn schema_validation_names_a_missing_required_argument() {
+        let schema = json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": {"path": {"type": "string"}}
+        });
+        let err = validate_tool_arguments(&schema, &json!({}))
+            .expect_err("an absent required argument is rejected");
+        assert!(
+            err.contains("missing required argument `path`"),
+            "the failing path is named: {err}"
+        );
+    }
+
+    #[test]
+    fn schema_validation_names_a_wrong_property_type() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "lines": {"type": "integer"}
+            }
+        });
+        let err = validate_tool_arguments(&schema, &json!({"path": 4}))
+            .expect_err("a number is not a string");
+        assert!(
+            err.contains("`path`") && err.contains("string") && err.contains("number"),
+            "the failing path and types are named: {err}"
+        );
+        let err = validate_tool_arguments(&schema, &json!({"path": "x", "lines": 1.5}))
+            .expect_err("a float is not an integer");
+        assert!(err.contains("`lines`") && err.contains("integer"), "{err}");
+        assert!(
+            validate_tool_arguments(&schema, &json!({"path": "x", "lines": 3})).is_ok(),
+            "matching types pass"
+        );
+    }
+
+    #[test]
+    fn unsupported_schema_keywords_make_validation_permissive() {
+        let top_level = json!({
+            "type": "object",
+            "required": ["x"],
+            "anyOf": [{"required": ["x"]}]
+        });
+        assert!(
+            validate_tool_arguments(&top_level, &json!({})).is_ok(),
+            "a top-level keyword this subset does not understand skips validation"
+        );
+
+        let property_level = json!({
+            "type": "object",
+            "properties": {"x": {"type": "string", "enum": ["a"]}}
+        });
+        assert!(
+            validate_tool_arguments(&property_level, &json!({"x": 1})).is_ok(),
+            "a property keyword this subset does not understand skips that property"
+        );
+    }
+
+    #[tokio::test]
+    async fn tools_list_follows_next_cursor_across_pages() {
+        let script = r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"fake","version":"0"}}}' ;;
+    *notifications/initialized*) : ;;
+    *'"cursor":"c1"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"b"}]}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"a"}],"nextCursor":"c1"}}' ;;
+    *'"method":"resources/list"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"resources":[]}}\n' "$id"
+      ;;
+    *'"method":"prompts/list"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"prompts":[]}}\n' "$id"
+      ;;
+  esac
+done"#;
+        let registry = McpRegistry::load(vec![ServerSpec {
+            name: "fake".into(),
+            command: "sh".into(),
+            args: vec!["-c".into(), script.to_string()],
+            env: Default::default(),
+            timeout_secs: None,
+        }]);
+        let (registry, result) = registry.connect_all().await;
+        assert!(result.is_ok(), "a two-page listing connects: {result:?}");
+        assert_eq!(registry.tools_count(), 2, "both pages are collected");
+        let names: Vec<_> = registry
+            .server_tools("fake")
+            .expect("the server is connected")
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert_eq!(names, vec!["a".to_string(), "b".to_string()]);
+        let _ = registry.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn initialize_instructions_are_exposed_for_a_connected_server() {
+        let script = r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"fake","version":"0"},"instructions":"Prefer read_file over shell."}}' ;;
+    *notifications/initialized*) : ;;
+    *'"method":"tools/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"t","description":"d","inputSchema":{"type":"object"}}]}}' ;;
+    *'"method":"resources/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"resources":[]}}' ;;
+    *'"method":"prompts/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"prompts":[]}}' ;;
+  esac
+done"#;
+        let registry = McpRegistry::load(vec![ServerSpec {
+            name: "fake".into(),
+            command: "sh".into(),
+            args: vec!["-c".into(), script.to_string()],
+            env: Default::default(),
+            timeout_secs: None,
+        }]);
+        let (registry, result) = registry.connect_all().await;
+        assert!(result.is_ok(), "fake server connects: {result:?}");
+        assert_eq!(
+            registry.server_instructions("fake"),
+            Some("Prefer read_file over shell.")
+        );
+        assert_eq!(registry.server_instructions("unknown"), None);
+        let _ = registry.shutdown_all().await;
+    }
+
+    /// The server exits after answering its first `tools/call`. The next call
+    /// must detect the dead child and re-initialize before writing, never
+    /// replay a call that may already have run.
+    #[tokio::test]
+    async fn call_tool_reconnects_a_server_whose_child_exited() {
+        let script = r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"fake","version":"0"}}}' ;;
+    *notifications/initialized*) : ;;
+    *'"method":"tools/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"t","description":"d","inputSchema":{"type":"object"}}]}}' ;;
+    *'"method":"resources/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"resources":[]}}' ;;
+    *'"method":"prompts/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"prompts":[]}}' ;;
+    *'"method":"tools/call"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"done"}]}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done"#;
+        let registry = McpRegistry::load(vec![ServerSpec {
+            name: "fake".into(),
+            command: "sh".into(),
+            args: vec!["-c".into(), script.to_string()],
+            env: Default::default(),
+            timeout_secs: None,
+        }]);
+        let (mut registry, result) = registry.connect_all().await;
+        assert!(result.is_ok(), "fake server connects: {result:?}");
+        assert_eq!(
+            registry.call_tool("fake", "t", json!({})).await.unwrap(),
+            "done"
+        );
+
+        // Let the shell observe exit after it answered the first call.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(
+            registry.connected_count(),
+            1,
+            "the registry still reports the server while reconnecting on demand"
+        );
+        assert_eq!(
+            registry.call_tool("fake", "t", json!({})).await.unwrap(),
+            "done",
+            "the dead child was re-initialized before the second call was written"
+        );
+        let _ = registry.shutdown_all().await;
     }
 }

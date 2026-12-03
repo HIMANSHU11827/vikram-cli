@@ -29,10 +29,27 @@ pub struct Skill {
     pub enabled: bool,
     /// Discovery scope (user / project / compat).
     pub scope: String,
+    /// Who vouches for this skill. Untrusted content is never advertised, loaded or
+    /// auto-activated: the selector may propose it, but the runtime must refuse it.
+    pub trust: vikram_skills::TrustLevel,
+}
+
+/// A skill the runtime may advertise or load: enabled, valid, and not untrusted.
+fn admissible(summary: &SkillSummary) -> bool {
+    summary.enabled && summary.valid && summary.trust.allows_activation()
 }
 
 /// At most this many skills activate per turn: one or two, never a flood.
 const MAX_SKILL_ACTIVATIONS: usize = 2;
+
+/// One auto-activated skill, with the tools its frontmatter declared so the host
+/// can admit them into the request it is about to send.
+#[derive(Clone, Debug)]
+pub(crate) struct ActiveSkill {
+    pub name: String,
+    pub instructions: String,
+    pub allowed_tools: Vec<String>,
+}
 
 /// The selector's verdict on one turn's request text, computed once and reused by every
 /// provider step of that turn.
@@ -41,8 +58,8 @@ pub(crate) struct SkillActivation {
     /// One-line "relevant skills" hint prepended to the catalogue message for `Suggested`
     /// picks; `None` when nothing was suggested.
     pub hint: Option<String>,
-    /// `(name, instructions)` for `Auto` picks, already truncated by the loader's budget.
-    pub bodies: Vec<(String, String)>,
+    /// `Auto` picks, already truncated by the loader's budget.
+    pub bodies: Vec<ActiveSkill>,
 }
 
 /// The prompt's skill catalogue as cached on the runtime: the registry plus the fingerprint
@@ -164,7 +181,8 @@ impl SkillRegistry {
     pub fn list(&self) -> Vec<Skill> {
         self.catalog
             .list()
-            .iter()
+            .into_iter()
+            .filter(|summary| admissible(summary))
             .map(|s| self.to_skill(s, false))
             .collect()
     }
@@ -200,7 +218,12 @@ impl SkillRegistry {
 
     /// Budgeted metadata-only catalogue string for prompt injection.
     pub fn catalog_listing(&self) -> (String, bool) {
-        let summaries = self.catalog.list();
+        let summaries: Vec<&SkillSummary> = self
+            .catalog
+            .list()
+            .into_iter()
+            .filter(|summary| admissible(summary))
+            .collect();
         self.loader.catalog_listing(&summaries)
     }
 
@@ -223,14 +246,19 @@ impl SkillRegistry {
             let Some(summary) = self.catalog.resolve(pick.name.as_str()) else {
                 continue;
             };
+            if !admissible(summary) {
+                continue;
+            }
             match self.catalog.activation_policy(&pick.name) {
                 vikram_skills::ActivationPolicy::Auto => {
                     if let Ok(loaded) = self.loader.load(summary)
                         && !loaded.instructions.trim().is_empty()
                     {
-                        activation
-                            .bodies
-                            .push((pick.name.to_string(), loaded.instructions));
+                        activation.bodies.push(ActiveSkill {
+                            name: pick.name.to_string(),
+                            instructions: loaded.instructions,
+                            allowed_tools: loaded.skill.metadata.allowed_tools,
+                        });
                         activated += 1;
                     }
                 }
@@ -258,7 +286,8 @@ impl SkillRegistry {
     pub fn search(&self, query: &str) -> Vec<Skill> {
         self.catalog
             .search(query)
-            .iter()
+            .into_iter()
+            .filter(|summary| admissible(summary))
             .map(|s| self.to_skill(s, false))
             .collect()
     }
@@ -294,6 +323,7 @@ impl SkillRegistry {
             loaded: summary.valid,
             enabled: summary.enabled,
             scope: format!("{:?}", summary.scope).to_lowercase(),
+            trust: summary.trust,
         }
     }
 }

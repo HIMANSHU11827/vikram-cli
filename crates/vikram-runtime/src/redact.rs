@@ -61,11 +61,15 @@ fn is_name_char(c: char) -> bool {
 fn name_is_sensitive(name: &str) -> bool {
     let trimmed = name.to_lowercase();
     let trimmed = trimmed.trim_end_matches([':', '=']);
+    let normalized = trimmed.replace('-', "_");
     SENSITIVE_NAMES.contains(&trimmed)
-        || trimmed.ends_with("_key")
-        || trimmed.ends_with("_token")
-        || trimmed.ends_with("_secret")
-        || trimmed.ends_with("_password")
+        || SENSITIVE_NAMES.contains(&normalized.as_str())
+        || normalized.ends_with("_key")
+        || normalized.ends_with("_token")
+        || normalized.ends_with("_secret")
+        || normalized.ends_with("_password")
+        || normalized.ends_with("_apikey")
+        || normalized.ends_with("_credential")
 }
 
 /// Redact secrets in free text: `name=value`, `name: value`, `Bearer x`, and known token shapes.
@@ -247,6 +251,18 @@ mod tests {
             "api_key=[redacted] password=[redacted]"
         );
         assert_eq!(redact_secrets("token: abcdef123456"), "token: [redacted]");
+    }
+
+    #[test]
+    fn hyphenated_header_names_are_redacted_too() {
+        assert_eq!(
+            redact_secrets("X-Api-Key: abc123456"),
+            "X-Api-Key: [redacted]"
+        );
+        assert_eq!(
+            redact_secrets("--api-key=abc123456"),
+            "--api-key=[redacted]"
+        );
     }
 
     #[test]

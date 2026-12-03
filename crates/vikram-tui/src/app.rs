@@ -697,6 +697,12 @@ pub struct SessionView {
     /// Tool rows carry their payload hidden. Unlike thinking, a tool row starts closed and a
     /// click opens exactly the one that was clicked.
     pub tool_folds: HashMap<ThoughtKey, bool>,
+    /// The tool rows the fold-everything chord collapsed. A second press puts exactly these back
+    /// open; `None` means no chord is pending and the next press folds instead of restoring.
+    pub tool_folds_saved: Option<Vec<ThoughtKey>>,
+    /// The activity rows the same chord closed, by position. These are rows without a call id,
+    /// such as an `fs.edit` diff, whose expansion lives on the activity rather than in the map.
+    pub tool_activity_folds_saved: Option<Vec<usize>>,
     /// Receipts for the calls the activity rows name, keyed by call.
     pub payloads: HashMap<ToolCallId, Payload>,
     /// When the turn on screen started, so the header can count while it works. `None` means no
@@ -709,6 +715,46 @@ pub struct SessionView {
     /// session's latest one.
     pub turn_times: std::collections::HashMap<usize, u64>,
     pub unread: usize,
+}
+
+/// The body of the last closed fenced code block in `text`, with the fence lines and the language
+/// tag dropped. The tag names how to read the block, not part of the code, so a paste into an
+/// editor lands without a stray `rust` first line. An unclosed fence is not a block and is ignored.
+pub(crate) fn last_fenced_block(text: &str) -> Option<String> {
+    fn marker(trimmed: &str) -> Option<&'static str> {
+        if trimmed.starts_with("```") {
+            Some("```")
+        } else if trimmed.starts_with("~~~") {
+            Some("~~~")
+        } else {
+            None
+        }
+    }
+
+    let mut fence: Option<(&'static str, Vec<&str>)> = None;
+    let mut last: Option<String> = None;
+    for row in text.lines() {
+        let trimmed = row.trim();
+        match fence.as_mut() {
+            Some((marker_text, body)) => {
+                if trimmed.starts_with(*marker_text) {
+                    let code = body.join("\n");
+                    if !code.trim().is_empty() {
+                        last = Some(code);
+                    }
+                    fence = None;
+                } else {
+                    body.push(row);
+                }
+            }
+            None => {
+                if let Some(marker_text) = marker(trimmed) {
+                    fence = Some((marker_text, Vec::new()));
+                }
+            }
+        }
+    }
+    last
 }
 
 impl SessionView {
@@ -744,6 +790,8 @@ impl SessionView {
             expanded_thought: false,
             thought_folds: HashMap::new(),
             tool_folds: HashMap::new(),
+            tool_folds_saved: None,
+            tool_activity_folds_saved: None,
             payloads,
             turn_started_ms: None,
             turn_elapsed_ms: 0,
@@ -796,6 +844,45 @@ impl SessionView {
         self.tool_folds.insert(key, next);
     }
 
+    /// Fold every open tool row at once, remembering which ones were open. Pressing again puts
+    /// exactly that set back; rows toggled while folded keep the state the operator gave them.
+    /// Returns `true` when the rows are now folded.
+    pub fn toggle_all_tools(&mut self) -> bool {
+        match self.tool_folds_saved.take() {
+            Some(saved) => {
+                for key in saved {
+                    self.tool_folds.insert(key, true);
+                }
+                for index in self.tool_activity_folds_saved.take().unwrap_or_default() {
+                    if let Some(activity) = self.activity.get_mut(index) {
+                        activity.expanded = true;
+                    }
+                }
+                false
+            }
+            None => {
+                let saved: Vec<ThoughtKey> = self
+                    .tool_folds
+                    .iter()
+                    .filter_map(|(key, open)| open.then_some(*key))
+                    .collect();
+                self.tool_folds.clear();
+                let activity_saved: Vec<usize> = self
+                    .activity
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, activity)| activity.expanded.then_some(index))
+                    .collect();
+                for index in &activity_saved {
+                    self.activity[*index].expanded = false;
+                }
+                self.tool_folds_saved = Some(saved);
+                self.tool_activity_folds_saved = Some(activity_saved);
+                true
+            }
+        }
+    }
+
     /// The receipts for one row, if the runtime reported any.
     pub fn payload(&self, call: Option<&ToolCallId>) -> Option<&Payload> {
         call.and_then(|call| self.payloads.get(call))
@@ -836,6 +923,13 @@ impl SessionView {
                         || *second < self.activity.len()
                 })
                 .collect();
+            if let Some(saved) = &mut self.tool_activity_folds_saved {
+                *saved = saved
+                    .iter()
+                    .filter_map(|index| index.checked_sub(drop))
+                    .filter(|index| *index < self.activity.len())
+                    .collect();
+            }
             if let Some(sel) = self.selected_activity {
                 if sel < drop {
                     self.selected_activity = None;
@@ -939,6 +1033,8 @@ impl SessionView {
         self.expanded_thought = false;
         self.thought_folds.clear();
         self.tool_folds.clear();
+        self.tool_folds_saved = None;
+        self.tool_activity_folds_saved = None;
         self.turn_started_ms = None;
         self.turn_elapsed_ms = 0;
         self.turn_times.clear();
@@ -965,6 +1061,8 @@ impl SessionView {
         if !append_only {
             self.thought_folds.clear();
             self.tool_folds.clear();
+            self.tool_folds_saved = None;
+            self.tool_activity_folds_saved = None;
             self.turn_times.clear();
             self.selected_activity = None;
         }
@@ -1061,6 +1159,9 @@ pub struct App {
     /// Answers typed here and not yet handed to the runtime, as `(request_id, answer)`.
     pub pending_answers: Vec<(String, String)>,
     pub commands: Vec<UiCommand>,
+    /// Custom command files the runtime discovered, as `(name, description)`. Refreshed with each
+    /// runtime snapshot by the host; the input handlers only read it.
+    pub custom_commands: Vec<(String, String)>,
     /// The endpoint's own model list, as last reported. Empty until a listing arrives; `models_error`
     /// is what an endpoint that refused looks like, so an empty picker never means "no models".
     pub models: Vec<String>,
@@ -1152,6 +1253,7 @@ impl App {
             in_flight_question: None,
             pending_answers: Vec::new(),
             commands: Vec::new(),
+            custom_commands: Vec::new(),
             models: Vec::new(),
             models_error: None,
             models_loading: false,
@@ -1293,6 +1395,42 @@ impl App {
             format!("copied {chars} chars"),
         );
         true
+    }
+
+    /// Copy the last fenced code block of the most recent assistant reply. Returns `true` when a
+    /// block was found and handed to the clipboard.
+    pub fn copy_last_code_block(&mut self) -> bool {
+        let code = self
+            .display_session()
+            .and_then(|session| {
+                session
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == Role::Assistant)
+            })
+            .and_then(|message| {
+                message.blocks.iter().rev().find_map(|block| match block {
+                    Block::Text { text, .. } => last_fenced_block(text),
+                    _ => None,
+                })
+            });
+        match code {
+            Some(code) if !code.trim().is_empty() => {
+                let chars = code.chars().count();
+                self.clipboard = Some(code.clone());
+                crate::clipboard::copy(&code);
+                self.push_notice(NoticeLevel::Info, format!("copied {chars} chars of code"));
+                true
+            }
+            _ => {
+                self.push_notice(
+                    NoticeLevel::Info,
+                    "no fenced code block in the last assistant reply",
+                );
+                false
+            }
+        }
     }
 
     /// Read the system clipboard and fold its text into the view, mirroring `handle_paste`. Returns
@@ -1545,6 +1683,12 @@ impl App {
         self.sessions.iter_mut().find(|s| s.id == *id)
     }
 
+    /// Replace the custom-command list with what the runtime last discovered. The host calls this
+    /// beside each snapshot; input handlers never touch the filesystem.
+    pub fn set_custom_commands(&mut self, commands: Vec<(String, String)>) {
+        self.custom_commands = commands;
+    }
+
     pub fn sync_snapshot(&mut self, snapshot: StateSnapshot) {
         self.status = snapshot.status;
         self.metrics = snapshot.metrics;
@@ -1590,6 +1734,7 @@ impl App {
         match self.session_index(&id) {
             Some(index) => {
                 self.active = index;
+                self.selection = None;
                 if let Some(view) = self.sessions.get_mut(index) {
                     view.unread = 0;
                 }
@@ -1617,6 +1762,9 @@ impl App {
     pub fn remove_session(&mut self, id: &SessionId) {
         if let Some(index) = self.session_index(id) {
             self.sessions.remove(index);
+            // The tab that moves into this slot is a different transcript, so a drag highlight
+            // built from the old one stops naming anything on screen.
+            self.selection = None;
             self.active = self.active.min(self.sessions.len().saturating_sub(1));
         }
     }
@@ -1671,6 +1819,9 @@ impl App {
                             })
                         }
                     }
+                    // A delta is the fallback start: if no start event reached this view, the
+                    // clock still begins with the first word rather than with nothing.
+                    view.mark_working();
                     view.arrived();
                 }
             }
@@ -1684,6 +1835,7 @@ impl App {
                         Some(buf) => buf.push_str(&text),
                         None => view.streaming_thought = Some(text),
                     }
+                    view.mark_working();
                     view.arrived();
                 }
             }
@@ -1815,6 +1967,7 @@ impl App {
                 self.bots.retain(|a| a.profile.id != id);
                 if self.selected_bot.as_ref() == Some(&id) {
                     self.selected_bot = None;
+                    self.selection = None;
                 }
             }
             RuntimeEvent::TaskChanged(task) => {
@@ -2181,6 +2334,9 @@ impl App {
     }
 
     pub fn scroll_up(&mut self, lines: usize) {
+        // The highlight names screen cells. Once the transcript moves under it those cells are
+        // different words, so the selection is dropped rather than copied by mistake.
+        self.selection = None;
         if let Some(view) = self.display_session_mut() {
             view.scroll = view.scroll.saturating_add(lines);
             view.follow = false;
@@ -2188,6 +2344,7 @@ impl App {
     }
 
     pub fn scroll_down(&mut self, lines: usize) {
+        self.selection = None;
         if let Some(view) = self.display_session_mut() {
             view.scroll = view.scroll.saturating_sub(lines);
             if view.scroll == 0 {
@@ -2196,7 +2353,19 @@ impl App {
         }
     }
 
+    pub fn scroll_to_top(&mut self) {
+        // The transcript's height is only known while it draws, so the app cannot name the last
+        // row exactly. `usize::MAX` is the overshoot the render clamps to the oldest row, the same
+        // way the scrollable panels ask for the bottom with `usize::MAX` and clamp at draw time.
+        self.selection = None;
+        if let Some(view) = self.display_session_mut() {
+            view.scroll = usize::MAX;
+            view.follow = false;
+        }
+    }
+
     pub fn scroll_to_bottom(&mut self) {
+        self.selection = None;
         if let Some(view) = self.display_session_mut() {
             view.scroll = 0;
             view.follow = true;
@@ -2512,6 +2681,56 @@ mod tests {
         assert!(!app.copy_last_assistant_message());
         assert!(app.take_clipboard().is_none());
     }
+
+    #[test]
+    fn the_last_fenced_block_is_extracted_without_its_fence_or_language_tag() {
+        let text = "before\n```rust\nlet x = 1;\nlet y = 2;\n```\nafter";
+        assert_eq!(
+            last_fenced_block(text).as_deref(),
+            Some("let x = 1;\nlet y = 2;"),
+            "the language tag is metadata, not code, so it is dropped"
+        );
+        assert_eq!(
+            last_fenced_block("plain prose with `inline code`").as_deref(),
+            None,
+            "without a fence there is no block to copy"
+        );
+        let two = "```\nfirst\n```\ntext\n~~~sh\necho second\n~~~";
+        assert_eq!(
+            last_fenced_block(two).as_deref(),
+            Some("echo second"),
+            "the newest block wins, whichever fence it uses"
+        );
+    }
+
+    #[test]
+    fn copying_the_last_code_block_reads_only_the_newest_assistant_reply() {
+        let mut app = app_on(None);
+        app.sessions[0].messages.push(Message::text(
+            Role::Assistant,
+            "old\n```\nstale\n```",
+            vikram_contracts::Trust::Model,
+        ));
+        app.sessions[0].messages.push(Message::text(
+            Role::Assistant,
+            "new\n```py\nprint(1)\n```",
+            vikram_contracts::Trust::Model,
+        ));
+        assert!(app.copy_last_code_block());
+        assert_eq!(app.take_clipboard().as_deref(), Some("print(1)"));
+    }
+
+    #[test]
+    fn copying_the_last_code_block_says_so_when_there_is_no_fence() {
+        let mut app = app_on(None);
+        app.sessions[0].messages.push(Message::text(
+            Role::Assistant,
+            "just words",
+            vikram_contracts::Trust::Model,
+        ));
+        assert!(!app.copy_last_code_block());
+        assert!(app.take_clipboard().is_none());
+    }
 }
 
 #[cfg(test)]
@@ -2559,6 +2778,31 @@ mod selection_and_folds {
         assert!(app.selection_text().is_none());
         app.copy_selection();
         assert!(app.take_clipboard().is_none());
+    }
+
+    #[test]
+    fn a_scroll_drops_the_selection_because_the_rows_under_it_moved() {
+        let drag = Selection {
+            anchor: (0, 0),
+            cursor: (4, 0),
+        };
+        for scroll in [
+            App::scroll_up as fn(&mut App, usize),
+            App::scroll_down as fn(&mut App, usize),
+        ] {
+            let mut app = app_with_rows(&["hello world"]);
+            app.selection = Some(drag);
+            scroll(&mut app, 1);
+            assert!(
+                app.selection.is_none(),
+                "after scrolling, the highlighted cells name different words"
+            );
+        }
+
+        let mut app = app_with_rows(&["hello world"]);
+        app.selection = Some(drag);
+        app.scroll_to_bottom();
+        assert!(app.selection.is_none());
     }
 
     #[test]
@@ -2689,6 +2933,58 @@ mod selection_and_folds {
         snap.id = session.id.clone();
         session.apply_snapshot(snap);
         assert_eq!(session.thought_folds.get(&(0, 0)), Some(&false));
+    }
+
+    #[test]
+    fn the_tool_fold_chord_collapses_every_open_row_and_the_next_press_restores_them() {
+        let mut session = SessionView::from_snapshot(snapshot(Vec::new()));
+        session.tool_folds.insert((0, 1), true);
+        session.tool_folds.insert((0, 2), true);
+        session.tool_folds.insert((0, 3), false);
+        session.activity.push(Activity {
+            kind: ActivityKind::Tool,
+            text: "fs.edit".to_owned(),
+            call: None,
+            ok: Some(true),
+            expanded: true,
+        });
+        session.activity.push(Activity {
+            kind: ActivityKind::Tool,
+            text: "fs.edit other".to_owned(),
+            call: None,
+            ok: Some(true),
+            expanded: false,
+        });
+
+        assert!(session.toggle_all_tools(), "the first press folds");
+        assert!(
+            !session.tool_expanded((0, 1)) && !session.tool_expanded((0, 2)),
+            "every open row is closed"
+        );
+        assert!(
+            !session.tool_expanded((0, 3)),
+            "a row that was already closed stays closed"
+        );
+        assert!(
+            !session.activity[0].expanded && !session.activity[1].expanded,
+            "activity rows without a call id fold too"
+        );
+
+        assert!(!session.toggle_all_tools(), "the second press restores");
+        assert!(session.tool_expanded((0, 1)));
+        assert!(session.tool_expanded((0, 2)));
+        assert!(
+            !session.tool_expanded((0, 3)),
+            "only the expanded set comes back"
+        );
+        assert!(
+            session.activity[0].expanded,
+            "the activity row that was open comes back"
+        );
+        assert!(
+            !session.activity[1].expanded,
+            "an activity row that was closed stays closed"
+        );
     }
 
     #[test]
@@ -2887,5 +3183,20 @@ mod selection_and_folds {
 
         assert_eq!(app.active, 0);
         assert!(app.take_commands().is_empty());
+    }
+
+    #[test]
+    fn a_fresh_app_has_no_custom_commands_and_an_empty_list_changes_nothing() {
+        let mut app = App::new(false);
+        assert!(app.custom_commands.is_empty());
+
+        app.set_custom_commands(Vec::new());
+        assert!(app.custom_commands.is_empty());
+
+        app.set_custom_commands(vec![("deploy".to_owned(), "ship it".to_owned())]);
+        assert_eq!(
+            app.custom_commands,
+            vec![("deploy".to_owned(), "ship it".to_owned())]
+        );
     }
 }

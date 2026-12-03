@@ -78,6 +78,19 @@ pub fn clear() -> io::Result<()> {
 /// that program is alive, but it is not the sphere, and reporting it as one would make
 /// [`claim`] kill it. A pid of `0` is never a process.
 #[cfg(target_os = "linux")]
+fn is_overlay_cmdline(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    let argv0 = text.split('\0').next().unwrap_or("");
+    // Match the executable's own name, not a substring of the whole command
+    // line: a build directory named after this crate made the test binary look
+    // like the overlay, and an editor with the checkout open would too.
+    Path::new(argv0)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == PROCESS_NAME)
+}
+
+#[cfg(target_os = "linux")]
 pub fn live(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -87,7 +100,7 @@ pub fn live(pid: u32) -> bool {
         return false;
     }
     match fs::read(proc.join("cmdline")) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).contains(PROCESS_NAME),
+        Ok(bytes) => is_overlay_cmdline(&bytes),
         Err(_) => false,
     }
 }
@@ -299,18 +312,35 @@ mod tests {
             Path::new("/proc").join(ours.to_string()).exists(),
             "the test process exists"
         );
-        let cmdline = fs::read_to_string(Path::new("/proc").join(ours.to_string()).join("cmdline"))
-            .expect("the test process has a command line");
-        assert!(
-            !cmdline.contains(PROCESS_NAME),
-            "the test binary is not the overlay, got {cmdline:?}"
-        );
         assert!(
             !live(ours),
             "a live pid whose command line is not the overlay is not a sphere"
         );
         assert!(!live(0), "pid 0 is never a process");
         assert!(!live(u32::MAX), "a pid that does not exist is not live");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_overlay_is_recognised_by_its_executable_name() {
+        assert!(
+            is_overlay_cmdline(b"/usr/bin/vikram-companion-overlay\0--mode\0docked\0"),
+            "the standalone overlay is a sphere"
+        );
+        assert!(
+            !is_overlay_cmdline(
+                b"/tmp/build/vikram-companion-overlay/out/vikram_companion_overlay-hash\0"
+            ),
+            "a path that merely names the crate is not the overlay binary"
+        );
+        assert!(
+            !is_overlay_cmdline(b"/usr/bin/vikram\0companion\0--with-tui\0"),
+            "an in-process companion is not killed by pid: it shares the TUI process"
+        );
+        assert!(
+            !is_overlay_cmdline(b"/usr/bin/vikram\0chat\0companion\0"),
+            "no argument named companion makes the CLI the overlay"
+        );
     }
 
     #[test]

@@ -16,10 +16,10 @@ use crate::heartbeat::{Beat, BeatKind, Heartbeat, Policy};
 use crate::jobs::{JobManager, NewJob};
 use crate::notify;
 use crate::presence::{Liveness, Presence};
-use crate::runner::HiveRosterOrder;
+use crate::runner::{HiveRosterOrder, ScriptOptions};
 use crate::service;
-use crate::store::{JobMode, Run, RunStatus, ScheduleStore};
-use crate::time::{Zone, format_ms, humanize_ms, now_ms, parse_duration};
+use crate::store::{Job, JobMode, Run, RunStatus, ScheduleStore};
+use crate::time::{Millis, Zone, format_ms, humanize_ms, now_ms, parse_duration};
 use crate::triggers::{EmitOutcome, EventBus, QuietHours, URGENT_PRIORITY};
 
 /// Where the daemon keeps its lock, its log and its service definition.
@@ -505,12 +505,44 @@ impl Draft {
 }
 
 pub fn cron_add(name: &str, schedule: &str, draft: &Draft) -> Result<String, String> {
+    cron_add_with(name, schedule, draft, &ScriptOptions::default())
+}
+
+/// Add a script job with its repeatable `--env` entries and optional full-output file. Kept
+/// separate from [`cron_add`] so the existing call site keeps its signature while the script
+/// options ride on the job's payload envelope.
+pub fn cron_add_script(
+    name: &str,
+    schedule: &str,
+    draft: &Draft,
+    env: &[String],
+    output_file: Option<&str>,
+) -> Result<String, String> {
+    let cwd = draft.agent.as_deref().map(Path::new);
+    let options = script_options_for(env, output_file, cwd)?;
+    cron_add_with(name, schedule, draft, &options)
+}
+
+fn cron_add_with(
+    name: &str,
+    schedule: &str,
+    draft: &Draft,
+    script: &ScriptOptions,
+) -> Result<String, String> {
     let store = store()?;
     let manager = JobManager::new(store);
     let now = now_ms();
-    let mut job = manager
-        .create(draft.apply(NewJob::new(name, schedule))?, now)
-        .map_err(|err| err.to_string())?;
+    let mut new = draft.apply(NewJob::new(name, schedule))?;
+    if !script.env.is_empty() || script.output_file.is_some() {
+        if new.mode != JobMode::Script {
+            return Err(
+                "--env and --output-file are for a script job: add --job-mode script".to_string(),
+            );
+        }
+        new.env = script.env.clone();
+        new.output_file = script.output_file.clone();
+    }
+    let mut job = manager.create(new, now).map_err(|err| err.to_string())?;
     if draft.timeout.is_some() || draft.priority.is_some() || draft.enabled.is_some() {
         job.timeout_ms = match &draft.timeout {
             Some(text) => {
@@ -557,7 +589,51 @@ pub fn cron_add(name: &str, schedule: &str, draft: &Draft) -> Result<String, Str
     Ok(text)
 }
 
+/// Parse the repeatable `--env KEY=VALUE` flags and `--output-file`. The key shape is validated
+/// here, at the moment it is typed; the file rule is checked now and again when the job runs.
+pub fn script_options(env: &[String], output_file: Option<&str>) -> Result<ScriptOptions, String> {
+    script_options_for(env, output_file, None)
+}
+
+/// The same parsing, with the job's working directory so a relative `--output-file` is checked
+/// against the directory the script will actually run in.
+pub fn script_options_for(
+    env: &[String],
+    output_file: Option<&str>,
+    cwd: Option<&Path>,
+) -> Result<ScriptOptions, String> {
+    let mut pairs = Vec::with_capacity(env.len());
+    for entry in env {
+        pairs.push(crate::runner::parse_env_assignment(entry)?);
+    }
+    let output_file = match output_file {
+        Some(path) if !path.trim().is_empty() => {
+            crate::runner::check_output_path(path, cwd)?;
+            Some(path.trim().to_string())
+        }
+        Some(_) => return Err("--output-file needs a path".to_string()),
+        None => None,
+    };
+    Ok(ScriptOptions {
+        env: pairs,
+        output_file,
+    })
+}
+
 pub fn cron_show(needle: &str) -> Result<String, String> {
+    cron_show_with(needle, None)
+}
+
+/// `cron show --upcoming N`: the job and the next `N` slots, read without writing anything.
+/// `None` means the default five; a requested count is capped at [`crate::cron::UPCOMING_MAX`].
+pub fn cron_show_upcoming(needle: &str, upcoming: Option<usize>) -> Result<String, String> {
+    cron_show_with(
+        needle,
+        Some(upcoming.unwrap_or(crate::cron::UPCOMING_DEFAULT)),
+    )
+}
+
+fn cron_show_with(needle: &str, upcoming: Option<usize>) -> Result<String, String> {
     let store = store()?;
     let manager = JobManager::new(store.clone());
     let job = manager.find(needle).map_err(|err| err.to_string())?;
@@ -583,7 +659,23 @@ pub fn cron_show(needle: &str) -> Result<String, String> {
     if let Some(timeout) = job.timeout_ms {
         text.push_str(&format!("timeout: {}\n", humanize_ms(timeout)));
     }
-    text.push_str(&format!("payload: {}\n", job.payload));
+    match crate::runner::decode_script_payload(&job.payload) {
+        Ok(Some((command, options))) => {
+            text.push_str(&format!("payload: {command}\n"));
+            if !options.env.is_empty() {
+                text.push_str("env:\n");
+                for (key, value) in options.env {
+                    // The value may be a credential, so show that it is set, not what it is.
+                    let state = if value.is_empty() { "empty" } else { "set" };
+                    text.push_str(&format!("  {key} ({state})\n"));
+                }
+            }
+            if let Some(path) = options.output_file {
+                text.push_str(&format!("output-file: {path}\n"));
+            }
+        }
+        _ => text.push_str(&format!("payload: {}\n", job.payload)),
+    }
     let runs = store.runs_for(&job.id, 5).map_err(|err| err.to_string())?;
     if runs.is_empty() {
         text.push_str("last runs: none\n");
@@ -598,6 +690,29 @@ pub fn cron_show(needle: &str) -> Result<String, String> {
             ));
         }
     }
+    if let Some(requested) = upcoming {
+        let count = requested.clamp(1, crate::cron::UPCOMING_MAX);
+        let now = now_ms();
+        // `Every` schedules are anchored to the slot they were created or resumed for, and
+        // `next_run_ms` is that anchor. Starting from it keeps `cron show --upcoming` honest for
+        // a job that was resumed, retried or run early, instead of re-anchoring the period here.
+        let first = job.next_run_ms.filter(|at| *at > now);
+        let anchor = job.next_run_ms.unwrap_or(job.created_ms);
+        let schedule = manager
+            .schedule_of(&job, anchor)
+            .map_err(|err| err.to_string())?;
+        let mut slots: Vec<Millis> = first.into_iter().collect();
+        let cursor = slots.last().copied().unwrap_or(now);
+        slots.extend(schedule.upcoming_after(cursor, count.saturating_sub(slots.len())));
+        if slots.is_empty() {
+            text.push_str("upcoming: none\n");
+        } else {
+            text.push_str(&format!("upcoming: {count}\n"));
+            for at in slots {
+                text.push_str(&format!("  {}\n", format_ms(Zone::Local, at)));
+            }
+        }
+    }
     Ok(text)
 }
 
@@ -608,11 +723,28 @@ pub fn cron_edit(needle: &str, draft: &Draft) -> Result<String, String> {
     if let Some(name) = &draft.name {
         job.name = name.clone();
     }
+    let existing_script = (job.mode == JobMode::Script)
+        .then(|| {
+            crate::runner::decode_script_payload(&job.payload)
+                .ok()
+                .flatten()
+        })
+        .flatten()
+        .map(|(_, options)| options);
     if let Some(payload) = &draft.payload {
-        job.payload = payload.clone();
+        job.payload = match &existing_script {
+            Some(options) if draft.mode.unwrap_or(job.mode) == JobMode::Script => {
+                crate::runner::encode_script_payload(payload, options)
+            }
+            _ => payload.clone(),
+        };
     }
     if let Some(mode) = draft.mode {
         job.mode = mode;
+    }
+    // Leaving script mode drops the envelope but keeps the command the operator wrote.
+    if job.mode != JobMode::Script && existing_script.is_some() {
+        job.payload = crate::runner::script_command(&job.payload);
     }
     if let Some(target) = &draft.target {
         notify::Destination::parse(target).map_err(|err| err.to_string())?;
@@ -1003,6 +1135,30 @@ pub fn jobs_list(limit: usize) -> Result<String, String> {
     Ok(text)
 }
 
+/// The scheduled job as a JSON object: only fields the job record actually carries.
+fn job_value(job: &Job) -> serde_json::Value {
+    serde_json::json!({
+        "id": job.id,
+        "name": job.name,
+        "schedule": job.schedule,
+        "mode": job.mode.as_str(),
+        "enabled": job.enabled,
+        "last_run_ms": job.last_run_ms,
+        "next_run_ms": job.next_run_ms,
+        "last_status": job.last_status,
+        "retries": job.retries,
+        "target": job.target,
+    })
+}
+
+/// `vikram jobs list --json`: the scheduled jobs, newest record order preserved, capped at `limit`.
+pub fn jobs_list_json(limit: usize) -> Result<String, String> {
+    let store = store()?;
+    let jobs = store.list_jobs().map_err(|err| err.to_string())?;
+    let values: Vec<serde_json::Value> = jobs.iter().take(limit).map(job_value).collect();
+    serde_json::to_string_pretty(&values).map_err(|err| err.to_string())
+}
+
 pub fn jobs_inspect(needle: &str) -> Result<String, String> {
     let store = store()?;
     let run = resolve_run(&store, needle)?;
@@ -1280,6 +1436,68 @@ mod tests {
             .unwrap();
         assert!(job.next_run_ms.is_some());
         assert_eq!(job.mode, JobMode::Agent);
+    }
+
+    #[test]
+    fn script_options_parse_every_env_entry_and_check_the_output_path() {
+        let options = script_options(
+            &["API_URL=https://example.test".into(), "TOKEN=a=b".into()],
+            Some("target/job.log"),
+        )
+        .unwrap();
+        assert_eq!(
+            options.env,
+            vec![
+                ("API_URL".to_string(), "https://example.test".to_string()),
+                ("TOKEN".to_string(), "a=b".to_string()),
+            ]
+        );
+        assert_eq!(options.output_file.as_deref(), Some("target/job.log"));
+
+        let missing_value = script_options(&["NOVALUE".into()], None).unwrap_err();
+        assert!(missing_value.contains("KEY=VALUE"), "{missing_value}");
+        let bad_key = script_options(&["1BAD=x".into()], None).unwrap_err();
+        assert!(bad_key.contains("1BAD"), "{bad_key}");
+        let outside = script_options(&[], Some("/etc/vikram.log")).unwrap_err();
+        assert!(outside.contains("outside"), "{outside}");
+        let empty = script_options(&[], Some("   ")).unwrap_err();
+        assert!(empty.contains("needs a path"), "{empty}");
+    }
+
+    #[test]
+    fn cron_show_upcoming_lists_the_next_slots_and_writes_nothing() {
+        let _guard = crate::HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = TempDir::new().unwrap();
+        unsafe { std::env::set_var("VIKRAM_HOME", dir.path()) };
+
+        let manager = JobManager::new(store().unwrap());
+        manager
+            .create(
+                NewJob::new("upcoming", "every 1h")
+                    .timezone("UTC")
+                    .payload("check"),
+                now_ms(),
+            )
+            .unwrap();
+
+        let shown = cron_show_upcoming("upcoming", Some(3)).unwrap();
+        assert!(shown.contains("upcoming: 3"), "{shown}");
+        let listed = shown
+            .split("upcoming: 3\n")
+            .nth(1)
+            .unwrap()
+            .lines()
+            .take_while(|line| line.starts_with("  "))
+            .count();
+        assert_eq!(listed, 3, "{shown}");
+
+        // Without the flag the output is exactly what it was before.
+        assert!(!cron_show("upcoming").unwrap().contains("upcoming:"));
+        // A huge request is capped rather than printing a century.
+        let capped = cron_show_upcoming("upcoming", Some(999)).unwrap();
+        assert!(capped.contains("upcoming: 50"), "{capped}");
     }
 
     #[test]
@@ -1600,5 +1818,44 @@ mod tests {
             .unwrap();
 
         assert_eq!(webhook_hooks().unwrap(), vec!["deploy".to_string()]);
+    }
+
+    #[test]
+    fn job_json_carries_the_recorded_schedule_slots_and_retries() {
+        let job = Job {
+            id: "job-1".into(),
+            name: "nightly".into(),
+            description: "audit".into(),
+            schedule: "every 5m".into(),
+            timezone: "UTC".into(),
+            mode: JobMode::Script,
+            payload: "check".into(),
+            target: "local".into(),
+            agent: String::new(),
+            bot: String::new(),
+            timeout_ms: None,
+            retries: 2,
+            priority: 0,
+            order: "parallel".into(),
+            enabled: true,
+            created_ms: 10,
+            updated_ms: 20,
+            last_run_ms: Some(30),
+            next_run_ms: Some(40),
+            last_status: "ok".into(),
+            auto_approve: false,
+        };
+
+        let value = job_value(&job);
+        assert_eq!(value["id"], "job-1");
+        assert_eq!(value["name"], "nightly");
+        assert_eq!(value["schedule"], "every 5m");
+        assert_eq!(value["mode"], "script");
+        assert_eq!(value["enabled"], true);
+        assert_eq!(value["last_run_ms"], 30);
+        assert_eq!(value["next_run_ms"], 40);
+        assert_eq!(value["last_status"], "ok");
+        assert_eq!(value["retries"], 2);
+        assert_eq!(value["target"], "local");
     }
 }

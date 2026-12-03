@@ -22,7 +22,7 @@
 set -eu
 
 PROG=vikram
-PREFIX=${VIKRAM_PREFIX:-/usr/local}
+PREFIX=${VIKRAM_PREFIX:-}
 NO_SERVICE=0
 DRY_RUN=0
 FROM_URL=${VIKRAM_TARBALL_URL:-}
@@ -32,6 +32,12 @@ SRC=""
 OS=""
 ARCH=""
 UNIT_CHANGED=0
+REPO=${VIKRAM_REPO:-HIMANSHU11827/vikram-cli}
+TAG=${VIKRAM_VERSION:-}
+ADD_PATH=1
+UNINSTALL=0
+ENV_PREFIX=${PREFIX:-}
+TERMUX=0
 
 say() { printf '%s\n' "$*"; }
 step() { printf '\n==> %s\n' "$*"; }
@@ -45,22 +51,30 @@ VIKRAM installer for Linux servers and macOS hosts.
 Usage: sh ./install.sh [options]
 
 Options:
-  --prefix DIR      Install the binary into DIR/bin. Default /usr/local
-                    (env: VIKRAM_PREFIX)
-  --bin PATH        Install this binary instead of looking for a build.
+  (no flags)        Download the latest release for this OS/arch and install it
+                    into ~/.local/bin (or /usr/local/bin when run as root).
+  --system          Install into /usr/local -- the system-wide location.
+  --prefix DIR      Install the binary into DIR/bin. Default ~/.local for a user,
+                    /usr/local for root (env: VIKRAM_PREFIX)
+  --version TAG     Install this release tag (e.g. v0.2.0) instead of the latest.
+  --bin PATH        Install this local binary instead of downloading a release.
   --from URL        Download a .tar.gz release tarball and install the `vikram`
-                    binary inside it. {os} and {arch} are substituted, e.g.
-                    --from "https://example.net/vikram-{os}-{arch}.tar.gz"
+                    binary inside it. {os}, {arch} and {tag} are substituted.
                     (env: VIKRAM_TARBALL_URL)
+  --add-to-path     Append an idempotent PATH block to your shell rc (default).
+  --no-modify-path  Do not touch shell config files; print the PATH line only.
+  --uninstall       Remove the installed binary (and the PATH block if present).
   --no-service      Install the binary only; do not touch systemd units.
   --dry-run         Print what would happen and change nothing.
   -h, --help        This text.
+
+One-line install:
+  curl -fsSL https://raw.githubusercontent.com/HIMANSHU11827/vikram-cli/master/install.sh | sh
 
 What it does NOT do:
   * It never runs sudo. Steps that need root are printed for you to run.
   * It does not enable or start any service. It installs units and reloads systemd;
     you choose when to turn a daemon on.
-  * It does not install Rust or build VIKRAM. Build first, then run this script.
 
 After installing on Linux:
   sudo systemctl enable --now vikram.service
@@ -75,6 +89,31 @@ EOF
 
 while [ $# -gt 0 ]; do
     case $1 in
+        --system)
+            PREFIX=/usr/local
+            shift
+            ;;
+        --version)
+            [ $# -ge 2 ] || die "--version needs a release tag"
+            TAG=$2
+            shift 2
+            ;;
+        --version=*)
+            TAG=${1#*=}
+            shift
+            ;;
+        --add-to-path)
+            ADD_PATH=1
+            shift
+            ;;
+        --no-modify-path)
+            ADD_PATH=0
+            shift
+            ;;
+        --uninstall)
+            UNINSTALL=1
+            shift
+            ;;
         --prefix)
             [ $# -ge 2 ] || die "--prefix needs a directory"
             PREFIX=$2
@@ -120,10 +159,25 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+if [ -n "${TERMUX_VERSION:-}" ] || case ${ENV_PREFIX:-} in */com.termux/*) true ;; *) false ;; esac; then
+    TERMUX=1
+fi
+
+if [ -z "$PREFIX" ]; then
+    if [ "$TERMUX" = 1 ] && [ -n "$ENV_PREFIX" ]; then
+        PREFIX=$ENV_PREFIX
+    elif [ "$(id -u)" = 0 ]; then
+        PREFIX=/usr/local
+    else
+        PREFIX=$HOME/.local
+    fi
+fi
+
 case $PREFIX in
     /*) ;;
     *) die "--prefix must be an absolute path (got: $PREFIX)" ;;
 esac
+
 case $PREFIX in
     *'|'*|*'&'*|*'\'*)
         die "refusing a prefix containing | & or backslash: unit paths are rewritten with sed"
@@ -141,11 +195,79 @@ esac
 BINDIR=$PREFIX/bin
 VIKRAM_BIN=$BINDIR/vikram
 
+PATH_MARK_BEGIN='# >>> vikram installer >>>'
+PATH_MARK_END='# <<< vikram installer <<<'
+
+path_block_line() {
+    printf 'export PATH="%s:$PATH"' "$BINDIR"
+}
+
+add_to_path() {
+    case ${SHELL:-} in
+        *zsh) rc=$HOME/.zshrc ;;
+        *) rc=$HOME/.bashrc ;;
+    esac
+    [ -f "$rc" ] || rc=$HOME/.profile
+    if [ -f "$rc" ] && grep -qF "$PATH_MARK_BEGIN" "$rc"; then
+        say "    PATH block already present in $rc"
+        return 0
+    fi
+    if [ "$DRY_RUN" = 1 ]; then
+        printf '    would append to %s: %s\n' "$rc" "$(path_block_line)"
+        return 0
+    fi
+    {
+        printf '\n%s\n' "$PATH_MARK_BEGIN"
+        path_block_line
+        printf '%s\n' "$PATH_MARK_END"
+    } >> "$rc"
+    say "    added $BINDIR to PATH in $rc (restart the shell or run: $(path_block_line))"
+}
+
+remove_path_block() {
+    for rc in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile"; do
+        [ -f "$rc" ] || continue
+        grep -qF "$PATH_MARK_BEGIN" "$rc" || continue
+        if [ "$DRY_RUN" = 1 ]; then
+            say "    would remove the PATH block from $rc"
+            continue
+        fi
+        awk -v begin="$PATH_MARK_BEGIN" -v end="$PATH_MARK_END" '
+            $0 == begin { skip = 1; next }
+            $0 == end { skip = 0; next }
+            !skip { print }
+        ' "$rc" > "$rc.vikram.tmp" && mv "$rc.vikram.tmp" "$rc"
+        say "    removed the PATH block from $rc"
+    done
+}
+
+if [ "$UNINSTALL" = 1 ]; then
+    step "Uninstalling $PROG"
+    if [ -f "$VIKRAM_BIN" ]; then
+        if [ "$DRY_RUN" = 1 ]; then
+            say "    would remove $VIKRAM_BIN"
+        else
+            rm -f "$VIKRAM_BIN"
+            say "    removed $VIKRAM_BIN"
+        fi
+    else
+        say "    not installed at $VIKRAM_BIN"
+    fi
+    remove_path_block
+    say ""
+    say "State in \$VIKRAM_HOME was left untouched."
+    exit 0
+fi
+
 # ----------------------------------------------------------------- platform
 
 step "Detecting platform"
 
 UNAME_S=$(uname -s 2>/dev/null || echo unknown)
+if [ "$TERMUX" = 1 ]; then
+    OS=android
+    say "    Termux detected: installing the Android aarch64 binary inside \$PREFIX"
+else
 case $UNAME_S in
     Linux)
         OS=linux
@@ -165,6 +287,7 @@ Linux or macOS host (including WSL, which reports Linux)."
 This script targets Linux (systemd) and macOS. See docs/install.md for other platforms."
         ;;
 esac
+fi
 
 UNAME_M=$(uname -m 2>/dev/null || echo unknown)
 case $UNAME_M in
@@ -180,6 +303,19 @@ case $UNAME_M in
     *)
         ARCH=$UNAME_M
         warn "unrecognised architecture '$UNAME_M'; using it verbatim"
+        ;;
+esac
+
+# Release target used by the prebuilt archives. The installer prefers musl on
+# Linux because it is static and runs on any glibc; macOS picks the matching arch.
+case "$OS/$ARCH" in
+    linux/x86_64) TARGET=x86_64-unknown-linux-musl ;;
+    linux/aarch64) TARGET=aarch64-unknown-linux-musl ;;
+    darwin/x86_64) TARGET=x86_64-apple-darwin ;;
+    darwin/aarch64) TARGET=aarch64-apple-darwin ;;
+    android/aarch64) TARGET=aarch64-linux-android ;;
+    *)
+        TARGET=""
         ;;
 esac
 
@@ -235,7 +371,7 @@ install_file() {
 step "Locating the vikram binary"
 
 fetch_tarball() {
-    fetch_url=$(printf '%s' "$FROM_URL" | sed -e "s|{os}|$OS|g" -e "s|{arch}|$ARCH|g")
+    fetch_url=$(printf '%s' "$FROM_URL" | sed -e "s|{os}|$OS|g" -e "s|{arch}|$ARCH|g" -e "s|{tag}|$TAG|g")
     say "    source: $fetch_url"
     case $fetch_url in
         *.tar.gz|*.tgz) ;;
@@ -268,6 +404,76 @@ fetch_tarball() {
     say "    extracted: $SRC"
 }
 
+download_file() {
+    df_url=$1
+    df_out=$2
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL -o "$df_out" "$df_url"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -O "$df_out" "$df_url"
+    else
+        return 1
+    fi
+}
+
+resolve_tag() {
+    if [ -n "$TAG" ]; then
+        return 0
+    fi
+    api="https://api.github.com/repos/$REPO/releases/latest"
+    say "    resolving the latest release from $REPO"
+    body=$(download_file "$api" "$TMP/release.json" && cat "$TMP/release.json") || {
+        die "could not query $api
+
+Install a specific tag with --version vX.Y.Z, a local binary with --bin PATH,
+or build from source: cargo build --release -p vikram-cli && sh ./install.sh"
+    }
+    TAG=$(printf '%s' "$body" |
+        sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+    [ -n "$TAG" ] || die "the latest release response did not name a tag; use --version vX.Y.Z"
+}
+
+fetch_release() {
+    [ -n "$TARGET" ] ||
+        die "no prebuilt release for $OS/$ARCH.
+
+Build from source instead:
+    git clone https://github.com/$REPO.git
+    cd vikram-cli
+    cargo build --release --locked -p vikram-cli
+    sh ./install.sh --no-service"
+    resolve_tag
+    asset="vikram-$TAG-$TARGET.tar.gz"
+    url="https://github.com/$REPO/releases/download/$TAG/$asset"
+    say "    release: $TAG"
+    say "    source:  $url"
+    if [ "$DRY_RUN" = 1 ]; then
+        printf '    would download and extract %s\n' "$asset"
+        SRC=$TMP/vikram
+        return 0
+    fi
+    download_file "$url" "$TMP/vikram.tar.gz" || die "download failed: $url"
+    # Checksums are published beside the archives; verify when the tools exist.
+    if download_file "https://github.com/$REPO/releases/download/$TAG/SHA256SUMS" "$TMP/SHA256SUMS" 2>/dev/null; then
+        expected=$(awk -v a="$asset" '$2 == a || $2 == "*"a { print $1 }' "$TMP/SHA256SUMS" | head -n1)
+        if [ -n "$expected" ]; then
+            if command -v sha256sum >/dev/null 2>&1; then
+                actual=$(sha256sum "$TMP/vikram.tar.gz" | awk '{print $1}')
+            else
+                actual=$(shasum -a 256 "$TMP/vikram.tar.gz" | awk '{print $1}')
+            fi
+            [ "$actual" = "$expected" ] ||
+                die "checksum mismatch for $asset (expected $expected, got $actual)"
+            say "    checksum: verified"
+        fi
+    fi
+    mkdir -p "$TMP/x"
+    tar -xzf "$TMP/vikram.tar.gz" -C "$TMP/x" || die "could not extract $asset"
+    SRC=$(find "$TMP/x" -type f -name "$PROG" | head -n 1)
+    [ -n "$SRC" ] || die "$asset contains no file named '$PROG'"
+    chmod +x "$SRC"
+}
+
 if [ -n "$BIN_SRC" ]; then
     [ -f "$BIN_SRC" ] || die "--bin does not exist: $BIN_SRC"
     SRC=$BIN_SRC
@@ -283,18 +489,8 @@ else
         fi
     done
     if [ -z "$SRC" ]; then
-        die "no $PROG binary to install.
-
-Looked in:
-    $SCRIPT_DIR/target/release/$PROG
-    $SCRIPT_DIR/$PROG
-    $SCRIPT_DIR/bin/$PROG
-
-No prebuilt release archives are published for VIKRAM yet (see docs/install.md), so
-choose one:
-    build here, then re-run   cargo build --release --locked -p vikram-cli && sh ./install.sh
-    install a local binary    sh ./install.sh --bin /path/to/vikram
-    install a tarball         sh ./install.sh --from https://host/vikram-{os}-{arch}.tar.gz"
+        say "    no local build found; downloading a prebuilt release"
+        fetch_release
     fi
 fi
 
@@ -312,6 +508,21 @@ fi
 
 if [ "$DRY_RUN" = 0 ]; then
     "$VIKRAM_BIN" --version || die "$VIKRAM_BIN --version failed — is this the right binary?"
+fi
+
+case ":$PATH:" in
+    *":$BINDIR:"*)
+        ;;
+    *)
+        say ""
+        say "    $BINDIR is not in PATH for this shell."
+        say "    Add it with:"
+        say "        $(path_block_line)"
+        say "    or re-run with --add-to-path to write it to your shell rc."
+        ;;
+esac
+if [ "$ADD_PATH" = 1 ]; then
+    add_to_path
 fi
 
 # ----------------------------------------------------------------- systemd units
@@ -341,13 +552,37 @@ print_manual_units() {
 
 if [ "$OS" != linux ]; then
     step "Service installation"
-    say "    macOS: this script installs no service."
-    say "    Use 'vikram daemon install' as the user that should own the daemon; it writes"
-    say "    ~/Library/LaunchAgents/dev.vikram.daemon.plist"
-    say "    (crates/vikram-daemon/src/service.rs)."
+    if [ "$OS" = android ]; then
+        say "    Termux: no service. Start the daemon with 'vikram daemon' or use termux-services."
+    else
+        say "    macOS: this script installs no service."
+        say "    Use 'vikram daemon install' as the user that should own the daemon; it writes"
+        say "    ~/Library/LaunchAgents/dev.vikram.daemon.plist"
+        say "    (crates/vikram-daemon/src/service.rs)."
+    fi
     say ""
     say "Done. Binary: $VIKRAM_BIN"
     exit 0
+fi
+
+# A user-prefix install is a personal install: no service user, no system units.
+case $PREFIX in
+    "$HOME"/*)
+        if [ "$NO_SERVICE" = 0 ]; then
+            say ""
+            say "    user install ($PREFIX): skipping systemd units."
+            say "    run 'vikram daemon install' if you want a per-user service."
+        fi
+        NO_SERVICE=1
+        ;;
+esac
+# Running from a piped script has no repo checkout beside it, so the unit files
+# are not available; install the binary and say so instead of failing.
+if [ "$NO_SERVICE" = 0 ] && [ ! -d "$SCRIPT_DIR/packaging/systemd" ]; then
+    say ""
+    say "    packaging/systemd is not next to this script (piped install); skipping units."
+    say "    clone the repository and re-run ./install.sh --system to install the service."
+    NO_SERVICE=1
 fi
 
 if [ "$NO_SERVICE" = 1 ]; then

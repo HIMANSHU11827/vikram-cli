@@ -733,9 +733,15 @@ impl Tool for ToolSearch {
                 ok: false,
             });
         }
+        // Discovery buys a place in the next request, but only for the matches most likely to be
+        // called: promoting every match (up to twenty) spent the process-wide 40-tool budget on
+        // names the caller was only browsing. The rest stay one narrower search or one direct call
+        // away; `ToolRegistry::get` still makes a called tool sticky.
+        const PROMOTED: usize = 3;
+        let promoted = matches.len().min(PROMOTED);
         {
             let mut sticky = self.sticky.lock().expect("sticky lock");
-            for spec in &matches {
+            for spec in matches.iter().take(promoted) {
                 sticky.insert(spec.name.clone());
             }
         }
@@ -760,15 +766,22 @@ impl Tool for ToolSearch {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        Ok(ToolOutput {
-            content: format!(
-                "{} tool(s) are now callable for the rest of this session — call them by name; \
-                 their schemas arrive with the next request{}:\n{body}",
-                matches.len(),
-                if full { " (embedded below)" } else { "" }
-            ),
-            ok: true,
-        })
+        let mut content = format!(
+            "{promoted} tool(s) are now callable for the rest of this session — call them by name; \
+             their schemas arrive with the next request{}:\n{body}",
+            if full { " (embedded below)" } else { "" }
+        );
+        if matches.len() > promoted {
+            let rest = matches[promoted..]
+                .iter()
+                .map(|spec| spec.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            content.push_str(&format!(
+                "\nnot promoted: {rest} — a second search or a direct call by name will admit them"
+            ));
+        }
+        Ok(ToolOutput { content, ok: true })
     }
 }
 
@@ -1049,6 +1062,52 @@ mod tests {
             entries <= 8,
             "the default page is small: {entries} entries\n{}",
             output.content
+        );
+    }
+
+    #[test]
+    fn search_promotes_only_the_top_three_and_names_the_rest() {
+        let registry = registry();
+        let search = registry.searcher();
+
+        let output = search
+            .run(&json!({"query": "a"}), &ToolContext::default())
+            .expect("the search runs");
+
+        let names: Vec<String> = output
+            .content
+            .lines()
+            .filter_map(|line| line.strip_prefix("- "))
+            .map(|line| line.split(" — ").next().unwrap_or(line))
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            names.len() > 3,
+            "the fixture needs more than three matches to exercise the cap: {}",
+            output.content
+        );
+
+        let sticky = registry.sticky_names();
+        assert_eq!(
+            sticky.len(),
+            3,
+            "only the top three matches are promoted: {sticky:?}\n{}",
+            output.content
+        );
+        for name in &names[..3] {
+            assert!(sticky.contains(name), "{name} is promoted: {sticky:?}");
+        }
+        for name in &names[3..] {
+            assert!(
+                !sticky.contains(name),
+                "{name} must wait for a call or a second search: {sticky:?}"
+            );
+        }
+
+        let last = output.content.lines().last().unwrap_or_default();
+        assert!(
+            last.contains("not promoted") && last.contains(&names[3]),
+            "the answer names what it did not promote: {last}"
         );
     }
 

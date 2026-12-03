@@ -22,17 +22,21 @@ impl Tool for SearchText {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "search.text".into(),
-            description: "Search workspace files for text, ripgrep-style. Respects .gitignore, skips binary files, and prints `path:line:column: text` grouped per file (context lines use `path-line-text`, groups split by `--`).".into(),
+            description:
+                "Search files for text (ripgrep-style); respects .gitignore, skips binary files."
+                    .into(),
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Text to find, or a pattern when `is_regex` is set."},
-                    "is_regex": {"type": "boolean", "description": "Treat `query` as a regular expression instead of literal text.", "default": false},
-                    "case_sensitive": {"type": "boolean", "description": "Match case sensitively.", "default": true},
-                    "glob": {"type": "string", "description": "Only search files matching this glob, e.g. `**/*.rs`."},
-                    "context_lines": {"type": "integer", "description": "Lines of context shown around each match.", "default": 0},
-                    "max_results": {"type": "integer", "description": "Maximum matches to report (hard cap 500).", "default": 100},
-                    "path": {"type": "string", "description": "File or directory to search, relative to the workspace root.", "default": "."}
+                    "query": {"type": "string", "description": "Text, or a regex with `is_regex`."},
+                    "is_regex": {"type": "boolean", "description": "Treat `query` as a regex."},
+                    "case_sensitive": {"type": "boolean", "description": "Match case."},
+                    "glob": {"type": "string", "description": "Only files matching this glob."},
+                    "context_lines": {"type": "integer", "description": "Context lines around each match."},
+                    "max_results": {"type": "integer", "description": "Max matches (hard cap 500)."},
+                    "offset": {"type": "integer", "description": "Matches to skip (default 0)."},
+                    "files_only": {"type": "boolean", "description": "path and count"},
+                    "path": {"type": "string", "description": "File or directory to search."}
                 },
                 "required": ["query"]
             }),
@@ -66,15 +70,37 @@ impl Tool for SearchText {
             .and_then(Value::as_u64)
             .unwrap_or(DEFAULT_MAX_RESULTS as u64)
             .clamp(1, HARD_MAX_RESULTS as u64) as usize;
+        let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
         let raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
         let (root, _) = canonical_resource(&ctx.workspace_root, raw)?;
         let overrides = match args.get("glob").and_then(Value::as_str) {
             Some(glob) if !glob.is_empty() => Some(build_overrides(&root, glob)?),
             _ => None,
         };
-        let (files, overflow) =
-            gather(&root, &ctx.workspace_root, &pattern, overrides, max_results);
-        let content = render(&files, overflow, &query, context_lines);
+        let (files, overflow) = gather(
+            &root,
+            &ctx.workspace_root,
+            &pattern,
+            overrides,
+            offset.saturating_add(max_results),
+        );
+        let collected: usize = files.iter().map(|file| file.hits.len()).sum();
+        let total = collected.saturating_add(overflow);
+        let files = page(files, offset, max_results);
+        let shown: usize = files.iter().map(|file| file.hits.len()).sum();
+        let content = if flag(args, "files_only", false) {
+            render_files_only(&files, overflow, &query, offset, total, shown)
+        } else {
+            render(
+                &files,
+                overflow,
+                &query,
+                context_lines,
+                offset,
+                total,
+                shown,
+            )
+        };
         Ok(ToolOutput {
             content: carried(content, ctx),
             ok: true,
@@ -213,7 +239,99 @@ fn relative(workspace: &Path, root: &Path, path: &Path) -> String {
     tail.to_string_lossy().into_owned()
 }
 
-fn render(files: &[FileHits], overflow: usize, query: &str, context_lines: usize) -> String {
+/// The requested page of the collected hits. `offset` skips matches across file boundaries; files
+/// left with no hits on this page are dropped, so the renderer never prints an empty file header.
+fn page(files: Vec<FileHits>, offset: usize, max: usize) -> Vec<FileHits> {
+    let mut skip = offset;
+    let mut left = max;
+    let mut out = Vec::new();
+    for file in files {
+        if left == 0 {
+            break;
+        }
+        let mut hits = Vec::new();
+        for hit in file.hits {
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            if left == 0 {
+                break;
+            }
+            hits.push(hit);
+            left -= 1;
+        }
+        if !hits.is_empty() {
+            out.push(FileHits {
+                rel: file.rel,
+                text: file.text,
+                hits,
+            });
+        }
+    }
+    out
+}
+
+/// The explicit continuation footer. A page cut by the 500-match ceiling or by an offset names the
+/// span it shows and the offset that returns the next one, so a model never has to guess how much
+/// of the result it is missing.
+fn pagination_footer(offset: usize, shown: usize, total: usize) -> String {
+    let first = offset + 1;
+    let last = offset + shown;
+    format!("… showing matches {first}-{last} of {total}; continue with offset={last}")
+}
+
+/// Push the footer that matches the page that was actually built. With no offset the legacy
+/// `max_results` cut keeps its old wording (and its `more matches` count); an offset, or the hard
+/// ceiling itself, uses the paging footer because a larger `max_results` cannot recover those.
+fn push_footer(out: &mut Vec<String>, offset: usize, shown: usize, total: usize, overflow: usize) {
+    if total == 0 || shown == 0 {
+        return;
+    }
+    if offset > 0 {
+        out.push(pagination_footer(offset, shown, total));
+    } else if total > HARD_MAX_RESULTS {
+        out.push(format!(
+            "{} ({overflow} more matches; narrow the query or raise max_results)",
+            pagination_footer(offset, shown, total)
+        ));
+    } else if overflow > 0 {
+        out.push(format!(
+            "… {overflow} more matches; narrow the query or raise max_results"
+        ));
+    }
+}
+
+/// One line per file that matched: its path and how many matches it holds. The same capped hit
+/// list `render` uses feeds it, so the 500-match ceiling and its overflow footer are unchanged.
+fn render_files_only(
+    files: &[FileHits],
+    overflow: usize,
+    query: &str,
+    offset: usize,
+    total: usize,
+    shown: usize,
+) -> String {
+    if files.is_empty() {
+        return empty_page(query, offset, total);
+    }
+    let mut out: Vec<String> = files
+        .iter()
+        .map(|file| format!("{}: {}", file.rel, file.hits.len()))
+        .collect();
+    push_footer(&mut out, offset, shown, total, overflow);
+    out.join("\n")
+}
+
+fn render(
+    files: &[FileHits],
+    overflow: usize,
+    query: &str,
+    context_lines: usize,
+    offset: usize,
+    total: usize,
+    shown: usize,
+) -> String {
     let mut out: Vec<String> = Vec::new();
     for file in files {
         let lines: Vec<&str> = file.text.lines().collect();
@@ -235,14 +353,18 @@ fn render(files: &[FileHits], overflow: usize, query: &str, context_lines: usize
         }
     }
     if out.is_empty() {
-        return format!("no matches for `{query}`");
+        return empty_page(query, offset, total);
     }
-    if overflow > 0 {
-        out.push(format!(
-            "… {overflow} more matches; narrow the query or raise max_results"
-        ));
-    }
+    push_footer(&mut out, offset, shown, total, overflow);
     out.join("\n")
+}
+
+fn empty_page(query: &str, offset: usize, total: usize) -> String {
+    if offset > 0 {
+        format!("no matches for `{query}` at offset {offset} (of {total})")
+    } else {
+        format!("no matches for `{query}`")
+    }
 }
 
 #[cfg(test)]
@@ -269,6 +391,40 @@ mod tests {
         let out = SearchText.run(&args, &ctx).unwrap();
         assert!(out.ok, "{}", out.content);
         out.content
+    }
+
+    #[test]
+    fn search_files_only_lists_one_line_per_file_with_its_match_count() {
+        let workspace = tempfile::tempdir().unwrap();
+        write(workspace.path(), "a.txt", "needle\nhay\nneedle\n");
+        write(workspace.path(), "b.txt", "needle\n");
+        let content = search(
+            workspace.path(),
+            json!({"query": "needle", "files_only": true}),
+        );
+        assert_eq!(content, "a.txt: 2\nb.txt: 1");
+    }
+
+    #[test]
+    fn search_files_only_keeps_the_match_cap_and_its_footer() {
+        let workspace = tempfile::tempdir().unwrap();
+        write(workspace.path(), "a.txt", "needle\n");
+        write(workspace.path(), "b.txt", "needle\n");
+        write(workspace.path(), "c.txt", "needle\n");
+        let content = search(
+            workspace.path(),
+            json!({"query": "needle", "files_only": true, "max_results": 2}),
+        );
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 3, "two files plus the footer: {content}");
+        assert!(
+            lines[2].contains("1 more matches"),
+            "the remaining match is counted: {content}"
+        );
+        assert!(
+            lines[..2].iter().all(|line| line.ends_with(": 1")),
+            "each listed file names its kept match count: {content}"
+        );
     }
 
     #[test]
@@ -392,6 +548,67 @@ mod tests {
             content,
             "a.txt:1:1: needle 0\na.txt:2:1: needle 1\n… 3 more matches; narrow the query or raise max_results"
         );
+    }
+
+    #[test]
+    fn search_pages_with_offset_without_overlapping_matches() {
+        let workspace = tempfile::tempdir().unwrap();
+        let body: String = (0..5).map(|i| format!("needle {i}\n")).collect();
+        write(workspace.path(), "a.txt", &body);
+        let first = search(
+            workspace.path(),
+            json!({"query": "needle", "max_results": 2, "offset": 0}),
+        );
+        let second = search(
+            workspace.path(),
+            json!({"query": "needle", "max_results": 2, "offset": 2}),
+        );
+        let first_hits: Vec<&str> = first
+            .lines()
+            .filter(|line| line.contains("needle"))
+            .collect();
+        let second_hits: Vec<&str> = second
+            .lines()
+            .filter(|line| line.contains("needle"))
+            .collect();
+        assert_eq!(first_hits, ["a.txt:1:1: needle 0", "a.txt:2:1: needle 1"]);
+        assert_eq!(second_hits, ["a.txt:3:1: needle 2", "a.txt:4:1: needle 3"]);
+        assert!(
+            first_hits.iter().all(|line| !second_hits.contains(line)),
+            "pages overlap: {first}\n---\n{second}"
+        );
+        assert!(
+            second.contains("showing matches 3-4 of 5; continue with offset=4"),
+            "page two names its span and the next offset: {second}"
+        );
+    }
+
+    #[test]
+    fn search_names_the_hard_cap_page_and_the_next_offset() {
+        let workspace = tempfile::tempdir().unwrap();
+        let body: String = (0..520).map(|i| format!("needle {i}\n")).collect();
+        write(workspace.path(), "a.txt", &body);
+        let content = search(
+            workspace.path(),
+            json!({"query": "needle", "max_results": 10_000}),
+        );
+        assert!(
+            content.contains("showing matches 1-500 of 520; continue with offset=500"),
+            "the 500-match ceiling names the page it can return: {content}"
+        );
+        assert!(
+            content.contains("20 more matches"),
+            "the old remainder count stays visible: {content}"
+        );
+    }
+
+    #[test]
+    fn search_has_no_paging_footer_when_everything_fits() {
+        let workspace = tempfile::tempdir().unwrap();
+        write(workspace.path(), "a.txt", "needle\nneedle\n");
+        let content = search(workspace.path(), json!({"query": "needle"}));
+        assert!(!content.contains("showing matches"), "{content}");
+        assert!(!content.contains("more matches"), "{content}");
     }
 
     #[test]

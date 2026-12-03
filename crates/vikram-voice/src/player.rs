@@ -85,7 +85,24 @@ fn interleave_mono(pcm: &[i16], channels: usize) -> Vec<i16> {
         .collect()
 }
 
-/// Fill each callback from the precomputed frames; flip `done` when the last frame is sent.
+/// Fill one callback from the precomputed frames. Returns true once every frame
+/// has been handed to the device (the next callback is silence).
+fn fill<T>(frames: &[T], next: &mut usize, data: &mut [T]) -> bool
+where
+    T: cpal::Sample,
+{
+    let take = frames.len().saturating_sub(*next).min(data.len());
+    data[..take].copy_from_slice(&frames[*next..*next + take]);
+    *next += take;
+    for slot in &mut data[take..] {
+        *slot = T::EQUILIBRIUM;
+    }
+    *next >= frames.len()
+}
+
+/// Fill each callback from the precomputed frames; flip `done` on the callback
+/// *after* the last audio buffer, so the already-filled device quantum is played
+/// rather than cut by dropping the stream.
 fn writer<T>(
     frames: Arc<Vec<T>>,
     done: Arc<AtomicBool>,
@@ -94,16 +111,16 @@ where
     T: cpal::Sample,
 {
     let mut next = 0;
+    let mut drained = false;
     move |data, _| {
-        let take = frames.len().saturating_sub(next).min(data.len());
-        data[..take].copy_from_slice(&frames[next..next + take]);
-        next += take;
-        for slot in &mut data[take..] {
-            *slot = T::EQUILIBRIUM;
-        }
-        if next >= frames.len() {
+        if drained {
+            for slot in data.iter_mut() {
+                *slot = T::EQUILIBRIUM;
+            }
             done.store(true, Ordering::SeqCst);
+            return;
         }
+        drained = fill(&frames, &mut next, data);
     }
 }
 
@@ -284,6 +301,20 @@ mod tests {
     fn mono_expands_to_the_device_channel_count() {
         assert_eq!(interleave_mono(&[7, -7], 1), vec![7, -7]);
         assert_eq!(interleave_mono(&[7, -7], 2), vec![7, 7, -7, -7]);
+    }
+
+    #[test]
+    fn the_last_audio_buffer_is_filled_before_completion_is_signalled() {
+        let frames = [1i16, 2, 3, 4];
+        let mut next = 0;
+        let mut buffer = [0i16; 2];
+        assert!(!fill(&frames, &mut next, &mut buffer));
+        assert_eq!(buffer, [1, 2]);
+        assert!(
+            fill(&frames, &mut next, &mut buffer),
+            "the last frames are handed to the device; `writer` waits one callback before done"
+        );
+        assert_eq!(buffer, [3, 4]);
     }
 
     #[test]

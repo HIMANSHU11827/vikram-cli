@@ -46,7 +46,7 @@ it is marked `partial` and can be continued with `worker.resume`.
 
 ## Tool surface
 
-125 built-ins are registered; `specs_for_mode` decides what the model is told exists. The gate is
+160 built-ins are registered; `specs_for_mode` decides what the model is told exists. The gate is
 a posture filter (plan keeps reads plus `update_plan`; unattended drops interactive and destructive
 tools), then family admission (`tools/families.rs`): `Core` is always sent; `CodeIntelligence`,
 `Desktop`, `Plugins`, `Messaging`+`Remote` and `Media` are opened by detected facts; `Fs`, `Search`,

@@ -15,6 +15,9 @@ pub struct Editor {
     history_cursor: Option<usize>,
     /// Saved current draft when the user starts browsing history.
     stash: Option<String>,
+    /// The column a run of vertical moves is trying to keep. A short line clamps the cursor, but
+    /// this remembers where it wanted to be so the next line can restore it.
+    preferred_col: Option<usize>,
 }
 
 impl Editor {
@@ -66,6 +69,7 @@ impl Editor {
         }
         self.row = self.lines.len() - 1;
         self.col = self.current().chars().count();
+        self.preferred_col = None;
     }
 
     pub fn clear(&mut self) {
@@ -74,6 +78,7 @@ impl Editor {
         self.col = 0;
         self.history_cursor = None;
         self.stash = None;
+        self.preferred_col = None;
     }
 
     fn current(&self) -> &String {
@@ -100,23 +105,91 @@ impl Editor {
         self.current_mut().insert(idx, ch);
         self.col += 1;
         self.history_cursor = None;
+        self.preferred_col = None;
     }
 
     pub fn insert_str(&mut self, text: &str) {
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        for ch in normalized.chars() {
-            self.insert_char(ch);
+        if normalized.is_empty() {
+            return;
         }
+        let idx = Self::char_index_to_byte(self.current(), self.col);
+        let head = self.current()[..idx].to_owned();
+        let tail = self.current()[idx..].to_owned();
+        let segments: Vec<&str> = normalized.split('\n').collect();
+        let mut lines = Vec::with_capacity(segments.len());
+        lines.push(format!("{head}{}", segments[0]));
+        for segment in &segments[1..] {
+            lines.push((*segment).to_owned());
+        }
+        if let Some(last) = lines.last_mut() {
+            last.push_str(&tail);
+        }
+        // Splice once: per-character insertion called `char_indices().nth()` for
+        // every byte of a paste, which froze the event loop on real log dumps.
+        let added_lines = segments.len() - 1;
+        self.lines.splice(self.row..=self.row, lines);
+        self.row += added_lines;
+        self.col = segments.last().map_or(0, |segment| segment.chars().count());
+        self.history_cursor = None;
+        self.preferred_col = None;
     }
 
     pub fn insert_newline(&mut self) {
+        // Continuing a Markdown list is what makes Shift+Enter useful for notes: the next item
+        // inherits the indent and marker, and an empty item ends the list instead of nesting.
+        let continuation = Self::list_continuation(self.current());
         let idx = Self::char_index_to_byte(self.current(), self.col);
         let tail = self.current()[idx..].to_owned();
         self.current_mut().truncate(idx);
-        self.lines.insert(self.row + 1, tail);
+        match continuation {
+            Some(prefix) => {
+                self.col = prefix.chars().count();
+                self.lines.insert(self.row + 1, format!("{prefix}{tail}"));
+            }
+            None => {
+                self.lines.insert(self.row + 1, tail);
+                self.col = 0;
+            }
+        }
         self.row += 1;
-        self.col = 0;
         self.history_cursor = None;
+        self.preferred_col = None;
+    }
+
+    /// The prefix a newline should put in front of the next line to continue a Markdown list, or
+    /// `None` when the line is not a list item or the item is empty (an empty item ends the list).
+    fn list_continuation(line: &str) -> Option<String> {
+        let indent_chars = line
+            .chars()
+            .take_while(|ch| matches!(ch, ' ' | '\t'))
+            .count();
+        let indent: String = line.chars().take(indent_chars).collect();
+        let rest = &line[Self::char_index_to_byte(line, indent_chars)..];
+        let mut chars = rest.chars();
+        let first = chars.next()?;
+        let marker = if matches!(first, '-' | '*' | '+') {
+            first.to_string()
+        } else if first.is_ascii_digit() {
+            let digits = rest.chars().take_while(char::is_ascii_digit).count();
+            if rest.chars().nth(digits) != Some('.') {
+                return None;
+            }
+            let number: u64 = rest[..digits].parse().ok()?;
+            format!("{}.", number.saturating_add(1))
+        } else {
+            return None;
+        };
+        let marker_len = marker.chars().count();
+        let after_marker = rest.chars().nth(marker_len)?;
+        if !after_marker.is_whitespace() {
+            return None;
+        }
+        let body: String = rest.chars().skip(marker_len + 1).collect();
+        if body.trim().is_empty() {
+            return None;
+        }
+        Some(format!("{indent}{marker} "))
     }
 
     pub fn backspace(&mut self) {
@@ -131,6 +204,7 @@ impl Editor {
             self.current_mut().push_str(&tail);
         }
         self.history_cursor = None;
+        self.preferred_col = None;
     }
 
     pub fn delete(&mut self) {
@@ -143,6 +217,7 @@ impl Editor {
             self.current_mut().push_str(&tail);
         }
         self.history_cursor = None;
+        self.preferred_col = None;
     }
 
     pub fn move_left(&mut self) {
@@ -152,6 +227,7 @@ impl Editor {
             self.row -= 1;
             self.col = self.current().chars().count();
         }
+        self.preferred_col = None;
     }
 
     pub fn move_right(&mut self) {
@@ -162,40 +238,49 @@ impl Editor {
             self.row += 1;
             self.col = 0;
         }
+        self.preferred_col = None;
     }
 
     pub fn move_up(&mut self) {
         if self.row > 0 {
+            // The first vertical step remembers the column it left; later steps reuse it even when
+            // a short line could only place the cursor further left.
+            let preferred = *self.preferred_col.get_or_insert(self.col);
             self.row -= 1;
-            self.col = self.col.min(self.current().chars().count());
+            self.col = preferred.min(self.current().chars().count());
         }
     }
 
     pub fn move_down(&mut self) {
         if self.row + 1 < self.lines.len() {
+            let preferred = *self.preferred_col.get_or_insert(self.col);
             self.row += 1;
-            self.col = self.col.min(self.current().chars().count());
+            self.col = preferred.min(self.current().chars().count());
         }
     }
 
     pub fn home(&mut self) {
         self.col = 0;
+        self.preferred_col = None;
     }
 
     pub fn end(&mut self) {
         self.col = self.current().chars().count();
+        self.preferred_col = None;
     }
 
     /// Start of the whole draft, not just the line — what Ctrl+Home advertises.
     pub fn doc_home(&mut self) {
         self.row = 0;
         self.col = 0;
+        self.preferred_col = None;
     }
 
     /// End of the whole draft — what Ctrl+End advertises.
     pub fn doc_end(&mut self) {
         self.row = self.lines.len().saturating_sub(1);
         self.col = self.current().chars().count();
+        self.preferred_col = None;
     }
 
     pub fn word_left(&mut self) {
@@ -208,6 +293,7 @@ impl Editor {
             i -= 1;
         }
         self.col = i;
+        self.preferred_col = None;
     }
 
     pub fn word_right(&mut self) {
@@ -220,6 +306,7 @@ impl Editor {
             i += 1;
         }
         self.col = i;
+        self.preferred_col = None;
     }
 
     /// Delete from the cursor back to the start of the previous word.
@@ -238,6 +325,52 @@ impl Editor {
         }
         self.col = start;
         self.delete();
+    }
+
+    /// Delete the word after the cursor, taking the whitespace in front of it with the word.
+    ///
+    /// At the end of a line the key joins the next line when one exists rather than doing nothing:
+    /// there is no forward word left to delete on that line, and a key that silently stopped at a
+    /// newline would look broken. The join stops at that one newline, so a word on the next line is
+    /// never eaten by the same press.
+    pub fn delete_word_right(&mut self) {
+        let chars: Vec<char> = self.current().chars().collect();
+        if self.col >= chars.len() {
+            if self.row + 1 < self.lines.len() {
+                let tail = self.lines.remove(self.row + 1);
+                self.current_mut().push_str(&tail);
+            }
+            self.history_cursor = None;
+            self.preferred_col = None;
+            return;
+        }
+        let mut end = self.col;
+        while end < chars.len() && chars[end].is_whitespace() {
+            end += 1;
+        }
+        while end < chars.len() && !chars[end].is_whitespace() {
+            end += 1;
+        }
+        let start = Self::char_index_to_byte(self.current(), self.col);
+        let end = Self::char_index_to_byte(self.current(), end);
+        self.current_mut().replace_range(start..end, "");
+        self.history_cursor = None;
+        self.preferred_col = None;
+    }
+
+    /// Kill from the cursor to the end of the line. Pressing it again on the now-empty tail kills
+    /// the newline and joins the next line, which is how a repeated Ctrl+K flattens a paragraph.
+    pub fn kill_to_end_of_line(&mut self) {
+        let len = self.current().chars().count();
+        if self.col < len {
+            let idx = Self::char_index_to_byte(self.current(), self.col);
+            self.current_mut().truncate(idx);
+        } else if self.row + 1 < self.lines.len() {
+            let tail = self.lines.remove(self.row + 1);
+            self.current_mut().push_str(&tail);
+        }
+        self.history_cursor = None;
+        self.preferred_col = None;
     }
 
     /// Remember a submitted message for Up/Down browsing.
@@ -344,6 +477,21 @@ mod tests {
     }
 
     #[test]
+    fn a_paste_keeps_the_text_after_the_cursor_and_lands_before_it() {
+        let mut e = Editor::from_text("ab");
+        e.insert_str("c\nd");
+        assert_eq!(e.text(), "abc\nd");
+        assert_eq!(e.cursor(), (1, 1));
+
+        // A large paste is one splice, not one `String::insert` per character.
+        let mut e = Editor::new();
+        let bulk = "x".repeat(200_000);
+        e.insert_str(&bulk);
+        assert_eq!(e.text().len(), 200_000);
+        assert_eq!(e.cursor(), (0, 200_000));
+    }
+
+    #[test]
     fn history_walks_backwards_and_restores_the_draft() {
         let mut e = Editor::new();
         e.remember("first");
@@ -364,5 +512,95 @@ mod tests {
         assert_eq!(e.cursor(), (0, 6));
         e.word_left();
         assert_eq!(e.cursor(), (0, 0));
+    }
+
+    #[test]
+    fn ctrl_delete_takes_the_next_word_and_the_space_before_it() {
+        let mut e = Editor::from_text("alpha   beta gamma");
+        e.doc_home();
+        for _ in 0..5 {
+            e.move_right();
+        }
+        assert_eq!(e.cursor(), (0, 5));
+        e.delete_word_right();
+        assert_eq!(e.text(), "alpha gamma");
+        assert_eq!(e.cursor(), (0, 5));
+    }
+
+    #[test]
+    fn ctrl_delete_at_the_end_of_a_line_joins_the_next_line() {
+        let mut e = Editor::from_text("ab\ncd");
+        e.move_up();
+        e.end();
+        e.delete_word_right();
+        assert_eq!(e.text(), "abcd");
+        assert_eq!(e.cursor(), (0, 2));
+
+        // A lone line has nothing to join and stays put.
+        let mut e = Editor::from_text("solo");
+        e.delete_word_right();
+        assert_eq!(e.text(), "solo");
+    }
+
+    #[test]
+    fn ctrl_k_kills_to_the_end_then_the_next_press_joins_the_line() {
+        let mut e = Editor::from_text("hello world\nsecond");
+        e.move_up();
+        assert_eq!(e.cursor(), (0, 6));
+        e.kill_to_end_of_line();
+        assert_eq!(e.text(), "hello \nsecond");
+        assert_eq!(e.cursor(), (0, 6));
+        e.kill_to_end_of_line();
+        assert_eq!(e.text(), "hello second");
+    }
+
+    #[test]
+    fn vertical_moves_restore_the_preferred_column_through_a_short_line() {
+        let mut e = Editor::from_text("long\nx\nlong");
+        e.doc_home();
+        e.move_right();
+        e.move_right();
+        assert_eq!(e.cursor(), (0, 2));
+        e.move_down();
+        assert_eq!(e.cursor(), (1, 1), "the short line clamps the cursor");
+        e.move_down();
+        assert_eq!(
+            e.cursor(),
+            (2, 2),
+            "the column the run started in comes back"
+        );
+    }
+
+    #[test]
+    fn shift_enter_continues_an_unordered_markdown_list() {
+        let mut e = Editor::from_text("- item");
+        e.insert_newline();
+        assert_eq!(e.text(), "- item\n- ");
+        assert_eq!(e.cursor(), (1, 2));
+    }
+
+    #[test]
+    fn shift_enter_increments_an_ordered_markdown_list() {
+        let mut e = Editor::from_text("3. step");
+        e.insert_newline();
+        assert_eq!(e.text(), "3. step\n4. ");
+        assert_eq!(e.cursor(), (1, 3));
+    }
+
+    #[test]
+    fn shift_enter_keeps_a_nested_markdown_list_indented() {
+        let mut e = Editor::from_text("  * nested");
+        e.insert_newline();
+        assert_eq!(e.text(), "  * nested\n  * ");
+        assert_eq!(e.cursor(), (1, 4));
+    }
+
+    #[test]
+    fn shift_enter_on_an_empty_item_ends_the_markdown_list() {
+        let mut e = Editor::from_text("- ");
+        e.insert_newline();
+        assert_eq!(e.text(), "- \n");
+        assert_eq!(e.line(1), Some(""));
+        assert_eq!(e.cursor(), (1, 0));
     }
 }

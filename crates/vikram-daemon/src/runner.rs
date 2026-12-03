@@ -6,13 +6,13 @@
 //! script run never touches the model at all, because a job that only has to check a port should
 //! not cost a token.
 
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use std::sync::Arc;
 use vikram_contracts::{Block, BotId, Message, PermissionMode, Role, SessionId};
 use vikram_runtime::config::Config;
-use vikram_runtime::types::{RuntimeEvent, RuntimeStatus, TurnOutcome};
+use vikram_runtime::types::{RuntimeEvent, RuntimeStatus, TurnOutcome, TurnState};
 use vikram_runtime::{BotControl, Runtime, RuntimeHandle};
 
 use crate::presence::{DISK_REASON, Liveness, Presence};
@@ -27,6 +27,14 @@ const OUTPUT_CAP: usize = 64 * 1024;
 const DISK_DOZE_SHARE: f32 = 0.95;
 const DISK_WAKE_SHARE: f32 = 0.90;
 
+/// A decision the runner wants the daemon's ledger to carry. The runner opens its own runtime and
+/// has no store, so the supervisor writes these when it settles the run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunAudit {
+    pub kind: String,
+    pub detail: String,
+}
+
 /// What one execution produced, whether it was an agent turn or a script.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunOutcome {
@@ -36,6 +44,11 @@ pub struct RunOutcome {
     /// The session the turn ran in, so the operator can go and read it.
     pub session: Option<String>,
     pub error: Option<String>,
+    /// Decisions for the daemon's audit trail (`job.timed_out`, `job.question_unattended`, …).
+    pub audit: Vec<RunAudit>,
+    /// True when a deadline cut the run off but the turn could not be confirmed stopped. The run is
+    /// reported as `unknown`, not failed, because its side effects may still be landing.
+    pub unconfirmed: bool,
 }
 
 impl RunOutcome {
@@ -45,6 +58,8 @@ impl RunOutcome {
             output: clip(output.into()),
             session,
             error: None,
+            audit: Vec::new(),
+            unconfirmed: false,
         }
     }
 
@@ -54,7 +69,17 @@ impl RunOutcome {
             output: String::new(),
             session: None,
             error: Some(error.into()),
+            audit: Vec::new(),
+            unconfirmed: false,
         }
+    }
+
+    /// Add a decision record for the daemon to write once the run settles.
+    fn record(&mut self, kind: &str, detail: impl Into<String>) {
+        self.audit.push(RunAudit {
+            kind: kind.to_string(),
+            detail: detail.into(),
+        });
     }
 
     /// The one line a run history needs.
@@ -123,27 +148,208 @@ impl AgentRequest {
     }
 }
 
+/// The explicit answer a scheduled turn gets when it asks the operator something. A scheduled run
+/// has nobody at the keyboard; waiting the session's default 300 s only holds the worker slot until
+/// the prompt expires, so the question is answered at once and the model is told why.
+fn unattended_question_answer() -> &'static str {
+    "unattended: no operator is available to answer questions. Continue using your best judgement \
+     and report any decision you had to make."
+}
+
+/// The session and handle of the turn currently in flight. The timed future and the deadline path
+/// both need them, and the deadline path runs after the future has been dropped.
+#[derive(Clone)]
+struct ActiveTurn {
+    handle: RuntimeHandle,
+    session: SessionId,
+}
+
+type ActiveSlot = Arc<Mutex<Option<ActiveTurn>>>;
+
+/// How long a cancelled turn is given to report itself idle before the run is recorded `unknown`.
+const CANCEL_GRACE: Duration = Duration::from_secs(2);
+
+/// Cancels the in-flight turn if `run_agent` is dropped before it returns. Dropping the outer future
+/// is a cancellation too: nothing else would stop a turn that the caller has stopped waiting for.
+struct ActiveTurnGuard {
+    slot: ActiveSlot,
+    armed: bool,
+}
+
+impl Drop for ActiveTurnGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let active = self
+            .slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(active) = active {
+            let _ = active.handle.cancel(&active.session);
+        }
+    }
+}
+
 /// Run one agent turn in a fresh session and wait for it to settle.
 ///
 /// The turn runs under a deadline: a model that never answers must not hold a worker forever, and
-/// a cancelled turn is reported as a timeout rather than as a success with no output.
+/// a cancelled turn is reported as a timeout rather than as a success with no output. The deadline
+/// also cancels the turn itself — the runtime owns it in a separate task, so dropping the waiting
+/// future alone would leave it editing files after the job was marked timed out.
 pub async fn run_agent(config: Config, request: AgentRequest, timeout: Duration) -> RunOutcome {
     let title = request
         .title
         .clone()
         .unwrap_or_else(|| title_from(&request.prompt));
-    let work = turn(config, request, title);
+    let slot = ActiveSlot::default();
+    let mut guard = ActiveTurnGuard {
+        slot: Arc::clone(&slot),
+        armed: true,
+    };
+    let started = Instant::now();
+    let work = turn(config, request, title, Arc::clone(&slot));
 
     match tokio::time::timeout(timeout, work).await {
-        Ok(outcome) => outcome,
-        Err(_) => RunOutcome::failed(format!(
-            "timed out after {}",
-            crate::time::humanize_ms(timeout.as_millis() as i64)
-        )),
+        Ok(outcome) => {
+            guard.armed = false;
+            outcome
+        }
+        Err(_) => {
+            guard.armed = false;
+            timed_out(&slot, timeout, started.elapsed()).await
+        }
     }
 }
 
-async fn turn(config: Config, request: AgentRequest, title: String) -> RunOutcome {
+/// Close out a run whose deadline fired: cancel the turn, give it a short grace to report idle, and
+/// record what was confirmed. If the turn cannot be confirmed stopped, the outcome is flagged
+/// `unconfirmed` so the supervisor records `unknown` instead of failing a turn that may still write.
+async fn timed_out(slot: &ActiveSlot, timeout: Duration, elapsed: Duration) -> RunOutcome {
+    let active = slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let deadline = format!("timed out after {}", humanize_duration(timeout));
+    let Some(active) = active else {
+        let mut outcome = RunOutcome::failed(deadline);
+        outcome.record(
+            "job.timed_out",
+            format!(
+                "no turn had started after {}; nothing to cancel",
+                humanize_duration(elapsed)
+            ),
+        );
+        return outcome;
+    };
+
+    let cancelled = active
+        .handle
+        .cancel(&active.session)
+        .map_err(|e| e.to_string());
+    let settled = wait_for_idle(&active, CANCEL_GRACE).await;
+    timeout_outcome(
+        timeout,
+        elapsed,
+        Some(active.session.to_string()),
+        cancelled,
+        settled,
+    )
+}
+
+/// The verdict for a deadline that fired. Split from [`timed_out`] so the classification — stopped
+/// versus unconfirmed — is testable without a live runtime.
+fn timeout_outcome(
+    timeout: Duration,
+    elapsed: Duration,
+    session: Option<String>,
+    cancelled: Result<(), String>,
+    settled: bool,
+) -> RunOutcome {
+    let deadline = format!("timed out after {}", humanize_duration(timeout));
+    let Some(session) = session else {
+        let mut outcome = RunOutcome::failed(deadline);
+        outcome.record(
+            "job.timed_out",
+            format!(
+                "no turn had started after {}; nothing to cancel",
+                humanize_duration(elapsed)
+            ),
+        );
+        return outcome;
+    };
+
+    let mut outcome = RunOutcome::failed(deadline);
+    outcome.session = Some(session.clone());
+    if !settled {
+        outcome.unconfirmed = true;
+        outcome.error = Some(format!(
+            "timed out after {}; the turn did not confirm it stopped (session {session})",
+            humanize_duration(timeout)
+        ));
+    }
+    let cancel_note = match &cancelled {
+        Ok(()) => "cancel sent".to_string(),
+        Err(err) => format!("cancel failed: {err}"),
+    };
+    outcome.record(
+        "job.timed_out",
+        format!(
+            "session {session} timed out after {}; {cancel_note}; {}",
+            humanize_duration(elapsed),
+            if settled {
+                "turn stopped".to_string()
+            } else {
+                format!(
+                    "turn still running after {}; run recorded unknown",
+                    humanize_duration(CANCEL_GRACE)
+                )
+            }
+        ),
+    );
+    outcome
+}
+
+/// Wait until the session reports `Idle`, or the grace expires. `Idle` is the point after which no
+/// tool can still be writing, which is the distinction the deadline path needs.
+async fn wait_for_idle(active: &ActiveTurn, grace: Duration) -> bool {
+    let deadline = Instant::now() + grace;
+    loop {
+        if session_idle(&active.handle, &active.session) {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        tokio::time::sleep((deadline - now).min(Duration::from_millis(50))).await;
+    }
+}
+
+fn session_idle(handle: &RuntimeHandle, session: &SessionId) -> bool {
+    match handle
+        .snapshot()
+        .sessions
+        .iter()
+        .find(|snapshot| snapshot.id == *session)
+    {
+        Some(snapshot) => snapshot.turn == TurnState::Idle,
+        // A session that no longer exists cannot be running a turn.
+        None => true,
+    }
+}
+
+fn humanize_duration(duration: Duration) -> String {
+    crate::time::humanize_ms(duration.as_millis() as i64)
+}
+
+async fn turn(
+    config: Config,
+    request: AgentRequest,
+    title: String,
+    slot: ActiveSlot,
+) -> RunOutcome {
     let runtime = match Runtime::start(config).await {
         Ok(runtime) => runtime,
         Err(err) => return RunOutcome::failed(format!("could not start the runtime: {err}")),
@@ -166,6 +372,12 @@ async fn turn(config: Config, request: AgentRequest, title: String) -> RunOutcom
             Err(err) => return RunOutcome::failed(format!("could not open a session: {err}")),
         },
     };
+    // Publish the handle before anything can start a turn, so a deadline that fires during setup
+    // still has something to cancel.
+    *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ActiveTurn {
+        handle: handle.clone(),
+        session: session.clone(),
+    });
     if let Some(model) = &request.model
         && let Err(err) = handle.set_model(&session, model.clone())
     {
@@ -186,6 +398,7 @@ async fn turn(config: Config, request: AgentRequest, title: String) -> RunOutcom
     }
 
     let mut output = String::new();
+    let mut audits: Vec<RunAudit> = Vec::new();
     let mut denied = 0_usize;
     let mut failure: Option<String> = None;
     loop {
@@ -202,6 +415,30 @@ async fn turn(config: Config, request: AgentRequest, title: String) -> RunOutcom
                     )
                 });
                 let _ = handle.answer_approval(&prompt.approval, false, false);
+            }
+            Ok(RuntimeEvent::UserQuestion {
+                session: sid,
+                question,
+                request_id,
+                ..
+            }) if sid == session => {
+                let answer = unattended_question_answer();
+                let detail = match handle.answer_question(&request_id, answer.to_string()) {
+                    Ok(()) => format!(
+                        "session {session} question `{request_id}` answered automatically: \
+                         \"{answer}\" (asked: {})",
+                        clip_line(&question)
+                    ),
+                    Err(err) => format!(
+                        "session {session} question `{request_id}` could not be answered \
+                         ({err}); the turn may wait (asked: {})",
+                        clip_line(&question)
+                    ),
+                };
+                audits.push(RunAudit {
+                    kind: "job.question_unattended".to_string(),
+                    detail,
+                });
             }
             Ok(RuntimeEvent::Error { text }) => {
                 failure.get_or_insert(text);
@@ -245,6 +482,7 @@ async fn turn(config: Config, request: AgentRequest, title: String) -> RunOutcom
         let mut outcome = RunOutcome::failed(error);
         outcome.output = clip(std::mem::take(&mut output));
         outcome.session = session_id;
+        outcome.audit = audits;
         if denied > 0 {
             outcome.error = Some(format!(
                 "{} ({} request(s) refused)",
@@ -254,7 +492,9 @@ async fn turn(config: Config, request: AgentRequest, title: String) -> RunOutcom
         }
         outcome
     } else {
-        RunOutcome::finished(output, session_id)
+        let mut outcome = RunOutcome::finished(output, session_id);
+        outcome.audit = audits;
+        outcome
     }
 }
 
@@ -584,7 +824,7 @@ async fn delegated(
         HiveRosterOrder::Parallel => {
             let started = spawn_into(&handle, &agents, &prompt, &parent, &mut fanout.results);
             let children = children_of(&handle, &started, &mut fanout.results);
-            let (finished, failure, stopped) =
+            let (finished, failure, stopped, questions) =
                 wait_for(&mut events, &handle, &children, &mut denied, stop.as_ref()).await;
             pause_learning(&handle).await;
             for (sid, agent) in children {
@@ -595,8 +835,9 @@ async fn delegated(
                 let outcome = if stopped.contains(&agent) {
                     RunOutcome::failed(format!("{} was stopped by the operator", agent.as_str()))
                 } else {
-                    outcome_of(&handle, sid, state, &failure, denied)
+                    outcome_of(&handle, sid.clone(), state, &failure, denied)
                 };
+                let outcome = attach_question_audits(outcome, &sid, &questions);
                 fanout.results.push((agent, outcome));
             }
         }
@@ -628,7 +869,7 @@ async fn delegated(
                 if children.is_empty() {
                     continue;
                 }
-                let (finished, failure, stopped) =
+                let (finished, failure, stopped, questions) =
                     wait_for(&mut events, &handle, &children, &mut denied, stop.as_ref()).await;
                 for (sid, child) in children {
                     let state = finished
@@ -641,8 +882,9 @@ async fn delegated(
                             child.as_str()
                         ))
                     } else {
-                        outcome_of(&handle, sid, state, &failure, denied)
+                        outcome_of(&handle, sid.clone(), state, &failure, denied)
                     };
+                    let outcome = attach_question_audits(outcome, &sid, &questions);
                     fanout.results.push((child, outcome));
                 }
             }
@@ -713,10 +955,16 @@ async fn wait_for(
     children: &[(SessionId, BotId)],
     denied: &mut usize,
     stop: Option<&StopProbe>,
-) -> (Vec<(SessionId, TurnOutcome)>, Option<String>, Vec<BotId>) {
+) -> (
+    Vec<(SessionId, TurnOutcome)>,
+    Option<String>,
+    Vec<BotId>,
+    Vec<(SessionId, String)>,
+) {
     let mut finished: Vec<(SessionId, TurnOutcome)> = Vec::new();
     let mut failure: Option<String> = None;
     let mut stopped: Vec<BotId> = Vec::new();
+    let mut questions: Vec<(SessionId, String)> = Vec::new();
     while finished.len() < children.len() {
         // Wait for an event, but not forever: a stop request arrives through the database, not
         // through the event stream, so the loop has to surface every so often to look.
@@ -744,6 +992,23 @@ async fn wait_for(
                     let _ = handle.answer_approval(&prompt.approval, false, false);
                 }
             }
+            Ok(RuntimeEvent::UserQuestion {
+                session: sid,
+                question,
+                request_id,
+                ..
+            }) if children.iter().any(|(child, _)| *child == sid) => {
+                let answer = unattended_question_answer();
+                let _ = handle.answer_question(&request_id, answer.to_string());
+                questions.push((
+                    sid.clone(),
+                    format!(
+                        "session {sid} question `{request_id}` answered automatically: \
+                         \"{answer}\" (asked: {})",
+                        clip_line(&question)
+                    ),
+                ));
+            }
             Ok(RuntimeEvent::Error { text }) => {
                 failure.get_or_insert(text);
             }
@@ -768,7 +1033,7 @@ async fn wait_for(
             }
         }
     }
-    (finished, failure, stopped)
+    (finished, failure, stopped, questions)
 }
 
 /// Let the runtime finish whatever it learned from the turn before the process is dropped.
@@ -776,6 +1041,20 @@ async fn pause_learning(handle: &RuntimeHandle) {
     if handle.learning_busy() {
         let _ = handle.wait_for_learning(Duration::from_secs(20)).await;
     }
+}
+
+/// Attach the unattended-question records that belong to one member's session.
+fn attach_question_audits(
+    mut outcome: RunOutcome,
+    session: &SessionId,
+    questions: &[(SessionId, String)],
+) -> RunOutcome {
+    for (asked_in, detail) in questions {
+        if asked_in == session {
+            outcome.record("job.question_unattended", detail.clone());
+        }
+    }
+    outcome
 }
 
 /// What one member's turn amounts to, read back from the snapshot because the handle exposes no
@@ -1017,6 +1296,7 @@ fn maintenance(home: &Path) -> RunOutcome {
             output: clip(text),
             session: None,
             error: Some("one or more maintenance steps failed".to_string()),
+            ..RunOutcome::default()
         }
     }
 }
@@ -1076,8 +1356,290 @@ fn percent(share: f32) -> i64 {
     (share * 100.0).round() as i64
 }
 
+/// The explicit environment and output file a script job carries.
+///
+/// Only these variables are handed to the child beyond [`ENV_ALLOWLIST`]; the daemon's own
+/// environment is not inherited. `output_file`, when set, receives every byte the child writes
+/// while the run record keeps its capped copy.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScriptOptions {
+    /// `KEY=VALUE` pairs the job declares, in the order the operator typed them.
+    pub env: Vec<(String, String)>,
+    /// Where stdout and stderr are appended in full, when the job asks for a file.
+    pub output_file: Option<String>,
+}
+
+/// A script job's payload is either the bare command or this marker plus a single-line JSON
+/// envelope. The marker keeps old payloads untouched and makes the shape identifiable on read.
+pub const SCRIPT_PAYLOAD_PREFIX: &str = "vikram-script-v1\n";
+
+/// The variables a script is allowed to inherit from the daemon before its declared env is
+/// applied: just enough to find commands and a home. Everything else must be named with `--env`.
+const ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TMPDIR",
+    "PWD",
+    "TERM",
+    "TZ",
+    #[cfg(windows)]
+    "SystemRoot",
+    #[cfg(windows)]
+    "SystemDrive",
+    #[cfg(windows)]
+    "COMSPEC",
+    #[cfg(windows)]
+    "PATHEXT",
+    #[cfg(windows)]
+    "TEMP",
+    #[cfg(windows)]
+    "TMP",
+    #[cfg(windows)]
+    "USERPROFILE",
+    #[cfg(windows)]
+    "HOMEDRIVE",
+    #[cfg(windows)]
+    "HOMEPATH",
+    #[cfg(windows)]
+    "APPDATA",
+    #[cfg(windows)]
+    "LOCALAPPDATA",
+    #[cfg(windows)]
+    "WINDIR",
+];
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ScriptEnvelope {
+    command: String,
+    #[serde(default)]
+    env: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_file: Option<String>,
+}
+
+/// Encode a script command plus its options into the payload stored on the job.
+///
+/// A job with no options keeps the plain command, so nothing changes for existing scripts. The
+/// job row has no dedicated column for script options, and reusing `payload` as a small,
+/// self-describing JSON envelope needs no schema migration.
+pub fn encode_script_payload(command: &str, options: &ScriptOptions) -> String {
+    if options.env.is_empty() && options.output_file.is_none() {
+        return command.to_string();
+    }
+    let envelope = ScriptEnvelope {
+        command: command.to_string(),
+        env: options.env.iter().cloned().collect(),
+        output_file: options.output_file.clone(),
+    };
+    match serde_json::to_string(&envelope) {
+        Ok(json) => format!("{SCRIPT_PAYLOAD_PREFIX}{json}"),
+        // Serialisation of two owned strings cannot fail in practice; if it somehow does, the
+        // command is still better than dropping the job's work.
+        Err(_) => command.to_string(),
+    }
+}
+
+/// Read a payload written by [`encode_script_payload`].
+///
+/// `Ok(None)` means a plain command that predates the envelope. `Err` means the marker was
+/// present but the envelope is unreadable; that is refused rather than run as a command.
+pub fn decode_script_payload(payload: &str) -> Result<Option<(String, ScriptOptions)>, String> {
+    let Some(json) = payload.strip_prefix(SCRIPT_PAYLOAD_PREFIX) else {
+        return Ok(None);
+    };
+    let envelope: ScriptEnvelope = serde_json::from_str(json)
+        .map_err(|err| format!("the script payload is not valid JSON: {err}"))?;
+    Ok(Some((
+        envelope.command,
+        ScriptOptions {
+            env: envelope.env.into_iter().collect(),
+            output_file: envelope.output_file,
+        },
+    )))
+}
+
+/// The command a payload runs, for `cron show`, without the envelope around it.
+pub fn script_command(payload: &str) -> String {
+    match decode_script_payload(payload) {
+        Ok(Some((command, _))) => command,
+        _ => payload.to_string(),
+    }
+}
+
+/// Whether `key` is an environment variable name a shell can hand to a child.
+pub fn env_key_ok(key: &str) -> bool {
+    let mut chars = key.chars();
+    matches!(chars.next(), Some(first) if first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// Read one repeatable `--env KEY=VALUE` entry.
+pub fn parse_env_assignment(text: &str) -> Result<(String, String), String> {
+    let (key, value) = text.split_once('=').ok_or_else(|| {
+        format!("`{text}` is not KEY=VALUE: an environment entry needs a name, `=`, and a value")
+    })?;
+    let key = key.trim();
+    if key.is_empty() {
+        return Err(format!(
+            "`{text}` has no environment variable name before `=`"
+        ));
+    }
+    if !env_key_ok(key) {
+        return Err(format!(
+            "`{key}` is not an environment variable name: use letters, digits and `_`, and do not start with a digit"
+        ));
+    }
+    Ok((key.to_string(), value.to_string()))
+}
+
+/// Lexically clean a path: resolve `.` and `..` without touching the filesystem.
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// A path with symlinks resolved where it exists, and its nearest existing parent resolved where
+/// it does not. This is what the allowlist check compares, so a symlink cannot smuggle a write
+/// outside the workspace.
+fn canonicalish(path: &Path) -> PathBuf {
+    if let Ok(resolved) = std::fs::canonicalize(path) {
+        return resolved;
+    }
+    if let Some(parent) = path.parent()
+        && let Ok(resolved) = std::fs::canonicalize(parent)
+    {
+        return resolved.join(path.file_name().unwrap_or_default());
+    }
+    normalize_path(path)
+}
+
+/// Resolve a path the job wrote against the job's working directory, or the daemon's own.
+fn resolve_output_path(path: &Path, cwd: Option<&Path>) -> PathBuf {
+    if path.is_absolute() {
+        return normalize_path(path);
+    }
+    let base = cwd
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    normalize_path(&base.join(path))
+}
+
+/// The rule for `--output-file`: the file must sit inside the job's working directory, the
+/// daemon's current directory, or `$VIKRAM_HOME`. A job cannot use the flag to write anywhere
+/// else on the machine.
+fn output_path_allowed(path: &Path, cwd: Option<&Path>) -> bool {
+    let resolved = canonicalish(path);
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(cwd) = cwd {
+        roots.push(canonicalish(&resolve_output_path(cwd, None)));
+    }
+    if let Ok(dir) = std::env::current_dir() {
+        roots.push(canonicalish(&dir));
+    }
+    roots.push(canonicalish(&vikram_runtime::config::vikram_home()));
+    roots
+        .iter()
+        .any(|root| !root.as_os_str().is_empty() && resolved.starts_with(root))
+}
+
+/// Check an output path against the rule and return the resolved absolute path.
+pub fn check_output_path(path: &str, cwd: Option<&Path>) -> Result<PathBuf, String> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Err("--output-file needs a path".to_string());
+    }
+    let resolved = resolve_output_path(Path::new(path), cwd);
+    if !output_path_allowed(&resolved, cwd) {
+        return Err(format!(
+            "output file `{path}` is outside the workspace, the job's working directory and $VIKRAM_HOME; write somewhere you own"
+        ));
+    }
+    Ok(resolved)
+}
+
+/// Open the file an output-file job asks for, creating its parent directory. Every failure names
+/// the path, because an unattended job's error is all the operator will see.
+fn open_output_file(path: &Path) -> Result<std::fs::File, String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(err) = std::fs::create_dir_all(parent)
+    {
+        return Err(format!(
+            "could not create the output directory {}: {err}",
+            parent.display()
+        ));
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|err| format!("could not open output file {}: {err}", path.display()))
+}
+
+/// The shell command with an explicit environment: the allowlisted basics first, then the job's
+/// own `KEY=VALUE` pairs (which may override them).
+fn shell_command_with_env(command: &str, env: &[(String, String)]) -> tokio::process::Command {
+    let mut cmd = shell_command(command);
+    cmd.env_clear();
+    for key in ENV_ALLOWLIST {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    cmd
+}
+
+/// Run scripts with the options stored in their payload (or none at all).
 pub async fn run_script(command: &str, cwd: Option<&Path>, timeout: Duration) -> RunOutcome {
-    let mut child = shell_command(command);
+    match decode_script_payload(command) {
+        Ok(Some((command, options))) => run_script_with(&command, cwd, timeout, &options).await,
+        Ok(None) => run_script_with(command, cwd, timeout, &ScriptOptions::default()).await,
+        Err(err) => RunOutcome::failed(format!("could not read the script payload: {err}")),
+    }
+}
+
+/// Run one script with an explicit environment and optional full-output file.
+pub async fn run_script_with(
+    command: &str,
+    cwd: Option<&Path>,
+    timeout: Duration,
+    options: &ScriptOptions,
+) -> RunOutcome {
+    let output_path = match &options.output_file {
+        Some(path) => match check_output_path(path, cwd) {
+            Ok(path) => Some(path),
+            Err(err) => return RunOutcome::failed(err),
+        },
+        None => None,
+    };
+    let sink = match output_path {
+        Some(path) => match open_output_file(&path) {
+            Ok(file) => Some(Arc::new(std::sync::Mutex::new(file))),
+            Err(err) => return RunOutcome::failed(err),
+        },
+        None => None,
+    };
+
+    let mut child = shell_command_with_env(command, &options.env);
     child.kill_on_drop(true);
     child
         .stdout(std::process::Stdio::piped())
@@ -1092,20 +1654,20 @@ pub async fn run_script(command: &str, cwd: Option<&Path>, timeout: Duration) ->
 
     // `output()` buffers everything the job prints before OUTPUT_CAP ever applies, so a runaway
     // job could grow the daemon without bound. Reading the pipes directly keeps at most the cap
-    // per stream and drains the rest.
+    // per stream, drains the rest, and tees every byte to the output file when one was asked for.
     let mut stdout = child.stdout.take().expect("stdout was piped");
     let mut stderr = child.stderr.take().expect("stderr was piped");
     let finished = tokio::time::timeout(timeout, async {
         let (status, out, err) = tokio::join!(
             child.wait(),
-            read_capped(&mut stdout, OUTPUT_CAP),
-            read_capped(&mut stderr, OUTPUT_CAP),
+            read_capped_tee(&mut stdout, OUTPUT_CAP, sink.clone()),
+            read_capped_tee(&mut stderr, OUTPUT_CAP, sink.clone()),
         );
         (status, out, err)
     })
     .await;
 
-    let (status, stdout, stderr) = match finished {
+    let (status, (stdout, stdout_error), (stderr, stderr_error)) = match finished {
         Ok(inner) => inner,
         Err(_) => {
             return RunOutcome::failed(format!(
@@ -1128,6 +1690,14 @@ pub async fn run_script(command: &str, cwd: Option<&Path>, timeout: Duration) ->
         text.push_str(&stderr);
     }
 
+    // A file that could not take the stream is a failed run even if the command exited zero:
+    // the operator asked for a complete record and did not get one.
+    if let Some(err) = stdout_error.or(stderr_error) {
+        let mut outcome = RunOutcome::failed(err);
+        outcome.output = clip(text);
+        return outcome;
+    }
+
     match status.success() {
         true => RunOutcome::finished(text, None),
         false => {
@@ -1141,25 +1711,48 @@ pub async fn run_script(command: &str, cwd: Option<&Path>, timeout: Duration) ->
     }
 }
 
-/// Drain a pipe to EOF but keep at most `cap` bytes: whatever does not fit is read and dropped,
-/// so the child never blocks on a full pipe and the daemon never holds the overflow.
+/// Drain a pipe to EOF but keep at most `cap` bytes: the test seam for the reader.
+#[cfg(test)]
 async fn read_capped<R>(reader: &mut R, cap: usize) -> Vec<u8>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
+    read_capped_tee(reader, cap, None).await.0
+}
+
+/// The same drain, with an optional file that receives every byte read, including the overflow the
+/// record drops. A write failure is returned instead of swallowed, so a failed file is a failed run.
+async fn read_capped_tee<R>(
+    reader: &mut R,
+    cap: usize,
+    sink: Option<Arc<std::sync::Mutex<std::fs::File>>>,
+) -> (Vec<u8>, Option<String>)
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use std::io::Write;
     use tokio::io::AsyncReadExt;
     let mut kept = Vec::new();
+    let mut failure = None;
     let mut buf = [0u8; 16 * 1024];
     loop {
         match reader.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
+                if let Some(sink) = &sink
+                    && failure.is_none()
+                {
+                    let mut file = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Err(err) = file.write_all(&buf[..n]) {
+                        failure = Some(format!("could not write the output file: {err}"));
+                    }
+                }
                 let room = cap.saturating_sub(kept.len());
                 kept.extend_from_slice(&buf[..n.min(room)]);
             }
         }
     }
-    kept
+    (kept, failure)
 }
 
 /// A session title taken from the work itself, clipped on a word boundary.
@@ -1228,6 +1821,120 @@ mod tests {
         assert!(outcome.output.contains("checking"));
         assert!(outcome.output.contains("nothing to report"));
         assert!(outcome.session.is_none(), "a script opens no session");
+    }
+
+    #[test]
+    fn environment_entries_are_key_value_and_the_key_has_a_shell_shape() {
+        assert_eq!(
+            parse_env_assignment("API_URL=https://example.test").unwrap(),
+            ("API_URL".into(), "https://example.test".into())
+        );
+        assert_eq!(
+            parse_env_assignment("EMPTY=").unwrap(),
+            ("EMPTY".into(), String::new())
+        );
+        // The value may contain `=`; only the first one separates the pair.
+        assert_eq!(
+            parse_env_assignment("TOKEN=a=b").unwrap(),
+            ("TOKEN".into(), "a=b".into())
+        );
+
+        for bad in ["NOVALUE", "=x", "1LEADING=x", "BAD-NAME=x", "A B=x"] {
+            let err = parse_env_assignment(bad).unwrap_err();
+            assert!(err.contains(bad.split('=').next().unwrap_or(bad)), "{err}");
+        }
+        assert!(env_key_ok("_UNDER"));
+        assert!(env_key_ok("A1"));
+        assert!(!env_key_ok("1A"));
+        assert!(!env_key_ok("A-B"));
+    }
+
+    #[tokio::test]
+    async fn a_script_gets_only_the_declared_environment_and_the_allowlist() {
+        let marker = format!("VIKRAM_TEST_DAEMON_SECRET_{}", std::process::id());
+        unsafe { std::env::set_var(&marker, "leaked") };
+        let command = format!(
+            "printf '%s' \"${{VIKRAM_JOB_TOKEN:-missing}}\"; printf '|%s' \"${{{marker}:-absent}}\""
+        );
+        let options = ScriptOptions {
+            env: vec![("VIKRAM_JOB_TOKEN".into(), "visible".into())],
+            output_file: None,
+        };
+        let outcome = run_script_with(&command, None, seconds(10), &options).await;
+        unsafe { std::env::remove_var(&marker) };
+        assert!(outcome.ok, "{outcome:?}");
+        assert!(outcome.output.contains("visible"), "{outcome:?}");
+        assert!(
+            outcome.output.contains("absent"),
+            "the daemon's own environment must not leak into the child: {outcome:?}"
+        );
+        assert!(!outcome.output.contains("leaked"), "{outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn an_output_file_keeps_every_byte_while_the_record_stays_capped() {
+        std::fs::create_dir_all("target").unwrap();
+        let dir = tempfile::TempDir::new_in("target").unwrap();
+        let path = dir.path().join("job.log");
+        let options = ScriptOptions {
+            env: Vec::new(),
+            output_file: Some(path.to_string_lossy().into_owned()),
+        };
+        let outcome = run_script_with(
+            "head -c 200000 /dev/zero | tr '\\0' 'x'; printf 'done' >&2",
+            None,
+            seconds(10),
+            &options,
+        )
+        .await;
+        assert!(outcome.ok, "{outcome:?}");
+        assert!(
+            outcome.output.len() <= OUTPUT_CAP + 64,
+            "the stored result stays capped: {} bytes",
+            outcome.output.len()
+        );
+        assert!(outcome.output.contains("output clipped"));
+
+        let written = std::fs::read(&path).unwrap();
+        assert_eq!(
+            written.len(),
+            200_000 + 4,
+            "stdout and stderr both streamed to the file"
+        );
+        assert_eq!(&written[..200_000], vec![b'x'; 200_000]);
+        assert!(written.ends_with(b"done"));
+    }
+
+    #[tokio::test]
+    async fn an_output_file_outside_the_allowed_roots_is_refused() {
+        let options = ScriptOptions {
+            env: Vec::new(),
+            output_file: Some("/etc/vikram-should-not-write.log".into()),
+        };
+        let outcome = run_script_with("echo should-not-run", None, seconds(10), &options).await;
+        assert!(!outcome.ok);
+        let error = outcome.error.unwrap_or_default();
+        assert!(error.contains("outside"), "{error}");
+        assert!(error.contains("VIKRAM_HOME"), "the rule is named: {error}");
+    }
+
+    #[tokio::test]
+    async fn an_output_file_that_cannot_be_opened_says_which_file_and_why() {
+        std::fs::create_dir_all("target").unwrap();
+        let dir = tempfile::TempDir::new_in("target").unwrap();
+        // A directory cannot be opened for appending, and it is inside the allowed root.
+        let options = ScriptOptions {
+            env: Vec::new(),
+            output_file: Some(dir.path().to_string_lossy().into_owned()),
+        };
+        let outcome = run_script_with("echo should-not-run", None, seconds(10), &options).await;
+        assert!(!outcome.ok);
+        let error = outcome.error.unwrap_or_default();
+        assert!(error.contains("could not open output file"), "{error}");
+        assert!(
+            error.contains(&dir.path().display().to_string()),
+            "the error names the path: {error}"
+        );
     }
 
     #[tokio::test]
@@ -1304,6 +2011,113 @@ mod tests {
             RunOutcome::failed("exit status 1").summary(),
             "exit status 1"
         );
+    }
+
+    #[test]
+    fn a_confirmed_timeout_is_a_failure_with_the_session_and_an_audit() {
+        let outcome = timeout_outcome(
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            Some("ses-timeout".into()),
+            Ok(()),
+            true,
+        );
+        assert!(!outcome.ok);
+        assert!(!outcome.unconfirmed, "the turn confirmed it stopped");
+        assert_eq!(outcome.session.as_deref(), Some("ses-timeout"));
+        assert!(
+            outcome.error.as_deref().unwrap_or("").contains("timed out"),
+            "{outcome:?}"
+        );
+        let audit = outcome
+            .audit
+            .iter()
+            .find(|note| note.kind == "job.timed_out")
+            .expect("the deadline is audited");
+        assert!(audit.detail.contains("ses-timeout"), "{}", audit.detail);
+        assert!(audit.detail.contains("turn stopped"), "{}", audit.detail);
+    }
+
+    #[test]
+    fn a_timeout_the_turn_never_confirmed_is_unknown_not_failed() {
+        let outcome = timeout_outcome(
+            Duration::from_secs(30),
+            Duration::from_secs(31),
+            Some("ses-orphan".into()),
+            Ok(()),
+            false,
+        );
+        assert!(
+            outcome.unconfirmed,
+            "an unconfirmed stop must not be recorded as a plain failure"
+        );
+        assert!(
+            outcome
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("did not confirm"),
+            "{outcome:?}"
+        );
+        let audit = outcome
+            .audit
+            .iter()
+            .find(|note| note.kind == "job.timed_out")
+            .expect("the deadline is audited");
+        assert!(audit.detail.contains("unknown"), "{}", audit.detail);
+    }
+
+    #[test]
+    fn a_deadline_before_the_turn_started_says_there_was_nothing_to_cancel() {
+        let outcome = timeout_outcome(
+            Duration::from_secs(5),
+            Duration::from_millis(5_010),
+            None,
+            Ok(()),
+            true,
+        );
+        assert!(!outcome.ok);
+        assert_eq!(outcome.session, None);
+        let audit = outcome
+            .audit
+            .iter()
+            .find(|note| note.kind == "job.timed_out")
+            .expect("the deadline is still audited");
+        assert!(
+            audit.detail.contains("nothing to cancel"),
+            "{}",
+            audit.detail
+        );
+    }
+
+    #[test]
+    fn an_unattended_question_is_answered_without_an_operator() {
+        let answer = unattended_question_answer();
+        assert!(answer.contains("unattended"), "{answer}");
+        assert!(answer.contains("no operator is available"), "{answer}");
+    }
+
+    #[test]
+    fn question_audits_attach_only_to_the_session_that_asked() {
+        let asked = SessionId::new("ses-asked");
+        let other = SessionId::new("ses-other");
+        let questions = vec![(
+            asked.clone(),
+            format!("session {asked} question `q-1` answered automatically"),
+        )];
+        let ours = attach_question_audits(
+            RunOutcome::finished("done", Some(asked.to_string())),
+            &asked,
+            &questions,
+        );
+        assert_eq!(ours.audit.len(), 1);
+        assert_eq!(ours.audit[0].kind, "job.question_unattended");
+        let theirs = attach_question_audits(
+            RunOutcome::finished("done", Some(other.to_string())),
+            &other,
+            &questions,
+        );
+        assert!(theirs.audit.is_empty(), "{theirs:?}");
     }
 
     #[test]

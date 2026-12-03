@@ -30,16 +30,23 @@ const APPROVAL_PANEL_MAX: u16 = 32;
 /// The column a request's body starts at, so a preview reads as part of the question above it.
 const APPROVAL_INDENT: &str = "   ";
 
-const HELP_ROWS: [(&str, &str); 23] = [
+const HELP_ROWS: [(&str, &str); 30] = [
     ("Enter", "send the message"),
     ("Shift+Enter", "insert a newline"),
     ("Ctrl+N", "new session"),
     ("Ctrl+Tab", "next session"),
     ("Ctrl+B", "toggle the BOTS panel"),
     ("Ctrl+T", "show or fold the thinking"),
+    ("Ctrl+Shift+T", "fold or restore every tool payload"),
     ("Ctrl+O", "approvals"),
     ("Ctrl+J", "show or hide the desktop companion"),
     ("Ctrl+R", "reverse-search input history"),
+    ("Ctrl+P", "command palette"),
+    ("Ctrl+G", "dictation"),
+    ("Ctrl+V", "paste from the clipboard"),
+    ("Ctrl+Y", "copy the last assistant reply"),
+    ("Ctrl+Shift+C", "copy the selected text"),
+    ("Ctrl+U", "clear the input"),
     ("r", "resume the selected bot (BOTS pane focused)"),
     ("F2", "background tasks"),
     ("F3", "MCP servers"),
@@ -513,6 +520,90 @@ pub fn plan_strip(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     frame.render_widget(Paragraph::new(line), area);
 }
 
+/// Which colour band the context meter belongs in. The thresholds are display thresholds, not
+/// runtime ones: they exist so a nearly full window reads as pressure before the provider refuses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContextPressure {
+    Normal,
+    Warning,
+    Error,
+}
+
+fn context_pressure(ratio: f32) -> ContextPressure {
+    if ratio >= 0.85 {
+        ContextPressure::Error
+    } else if ratio >= 0.6 {
+        ContextPressure::Warning
+    } else {
+        ContextPressure::Normal
+    }
+}
+
+fn context_style(pressure: ContextPressure, theme: &Theme) -> Style {
+    match pressure {
+        ContextPressure::Normal => theme.status_style(StatusSegment::Value),
+        // `Theme` names its warning colour `warn`; that is the warning role the band asks for.
+        ContextPressure::Warning => Style::default().fg(theme.warn),
+        ContextPressure::Error => Style::default().fg(theme.error),
+    }
+}
+
+/// The one-line steer/queue strip that sits on the composer's spare row, immediately above the
+/// status bar. The text is clipped to the terminal width and the clip marks itself, so a long
+/// instruction can never be mistaken for the whole of one.
+fn pending_strip(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    // A status line at the very top of the screen has no composer row above it, and a budget of
+    // zero says nothing useful.
+    if area.width == 0 || area.y == 0 {
+        return;
+    }
+    let Some(session) = app.display_session() else {
+        return;
+    };
+    // The composer's height is `line_count + 2`, capped at ten. At the cap there is no spare row;
+    // drawing there would overwrite the draft's last visible line.
+    if session.editor.line_count() >= 10 {
+        return;
+    }
+    let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let steering = session
+        .steer_text
+        .as_deref()
+        .map(flat)
+        .filter(|text| !text.is_empty());
+    let queued = session
+        .queue_text
+        .as_deref()
+        .map(flat)
+        .filter(|text| !text.is_empty());
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(text) = steering {
+        parts.push(format!("steering: {text}"));
+    }
+    if let Some(text) = queued {
+        parts.push(format!("queued: {text}"));
+    }
+    if parts.is_empty() {
+        return;
+    }
+    let joined = parts.join(if theme.ascii { " | " } else { " · " });
+    let text = clip(&format!(" {joined}"), area.width as usize, theme.ascii);
+    let row = Rect::new(area.x, area.y - 1, area.width, 1);
+    let band = if app.focus == Focus::Input {
+        theme.prompt_band
+    } else {
+        theme.surface
+    };
+    frame.buffer_mut().set_style(row, Style::default().bg(band));
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            text,
+            Style::default().fg(theme.accent_dim),
+        ))),
+        row,
+    );
+}
+
 pub fn status_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -524,6 +615,11 @@ pub fn status_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     frame
         .buffer_mut()
         .set_style(area, Style::default().bg(theme.surface));
+
+    // steer/queue — drawn on the spare row inside the composer band, directly above the status
+    // line. The composer owns the rows above this one; the facts line owns the rows below, so this
+    // is where a second line can be added without moving any region or stealing the draft's row.
+    pending_strip(frame, area, app, theme);
 
     let sep = if theme.ascii { " . " } else { " · " };
     let pipe = if theme.ascii { " | " } else { " │ " };
@@ -618,15 +714,16 @@ pub fn status_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
             let pct = (f64::from(ratio) * 100.0).round() as u64;
             format!("{approx}{pct}%{assumed}")
         };
+        let pressure = context_pressure(ratio);
+        let style = context_style(pressure, theme);
+        let label_style = if pressure == ContextPressure::Normal {
+            theme.status_style(StatusSegment::Label)
+        } else {
+            style
+        };
         left.push(Span::raw(sep.to_owned()));
-        left.push(Span::styled(
-            "ctx ",
-            theme.status_style(StatusSegment::Label),
-        ));
-        left.push(Span::styled(
-            format!("[{bar}] {figure}"),
-            theme.status_style(StatusSegment::Value),
-        ));
+        left.push(Span::styled("ctx ", label_style));
+        left.push(Span::styled(format!("[{bar}] {figure}"), style));
     } else if app.metrics.context_used > 0 {
         // Nothing to fill the box with, not even an assumed window, so it is not drawn: an empty
         // frame beside a real figure would read as zero usage rather than as an unknown window.
@@ -820,6 +917,7 @@ pub fn suggestions_popup(frame: &mut Frame, anchor: Rect, app: &mut App, theme: 
     // types into reads as a surface of the interface rather than as a second, thinner vocabulary.
     let title = match items.first().map(|item| item.category.as_str()) {
         Some("shell") => " shell ",
+        Some("command") | Some("custom") => " commands ",
         _ => " files ",
     };
     let block = Block::default()
@@ -2266,6 +2364,44 @@ mod tests {
             plasma(frame, frame.area(), &app, &Theme::new(false))
         });
         assert!(rendered.contains("approval pending"), "got {rendered}");
+    }
+
+    #[test]
+    fn the_context_band_changes_colour_at_its_thresholds() {
+        assert_eq!(context_pressure(0.0), ContextPressure::Normal);
+        assert_eq!(context_pressure(0.59), ContextPressure::Normal);
+        assert_eq!(context_pressure(0.6), ContextPressure::Warning);
+        assert_eq!(context_pressure(0.84), ContextPressure::Warning);
+        assert_eq!(context_pressure(0.85), ContextPressure::Error);
+        assert_eq!(context_pressure(1.2), ContextPressure::Error);
+    }
+
+    #[test]
+    fn steer_and_queue_text_get_a_clipped_strip_above_the_status_line() {
+        let mut app = app_with_default_bots();
+        app.sessions[0].steer_text = Some("focus\non the tests".to_owned());
+        app.sessions[0].queue_text = Some("then ship it".to_owned());
+        let rendered = draw(80, 2, |frame| {
+            status_bar(frame, Rect::new(0, 1, 80, 1), &app, &Theme::new(false))
+        });
+        assert!(
+            rendered.contains("steering: focus on the tests"),
+            "the steer text must survive flattening and reach the strip: {rendered}"
+        );
+        assert!(
+            rendered.contains("queued: then ship it"),
+            "the queued text must reach the strip: {rendered}"
+        );
+
+        app.sessions[0].queue_text = None;
+        app.sessions[0].steer_text = Some("x".repeat(200));
+        let clipped = draw(40, 2, |frame| {
+            status_bar(frame, Rect::new(0, 1, 40, 1), &app, &Theme::new(false))
+        });
+        assert!(
+            clipped.contains('…'),
+            "a clipped strip has to mark the cut: {clipped}"
+        );
     }
 
     #[test]

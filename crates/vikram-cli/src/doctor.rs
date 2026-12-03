@@ -335,10 +335,11 @@ fn sandbox_check(config: &Config) -> Check {
             ),
         )
     } else {
+        let reason = sandbox.reason().unwrap_or("no armable mechanism");
         Check::new(
             Level::Warn,
             format!(
-                "sandbox: `{}` profile is NOT enforceable here (no armable mechanism) — commands \
+                "sandbox: `{}` profile is NOT enforceable here ({reason}) — commands \
                  run unsandboxed on the host; permission policy still applies",
                 settings.profile.as_str()
             ),

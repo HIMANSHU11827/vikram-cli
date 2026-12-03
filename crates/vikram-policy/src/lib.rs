@@ -304,6 +304,12 @@ impl Rule {
 /// costs a prompt — an allow rule that does not match is a rule that asks. Redirection,
 /// substitution, and grouping operators split too: `cargo test > /etc/x` is two effects, not one
 /// approved word, and `cargo test $(id)` is not the command that was saved.
+/// Word-splitting obfuscation that is cheap to undo: `${IFS}`/`$IFS` are
+/// whitespace in a shell, so `rm${IFS}-rf${IFS}/` must be read as `rm -rf /`.
+fn normalize_shell_words(command: &str) -> String {
+    command.replace("${IFS}", " ").replace("$IFS", " ")
+}
+
 fn command_segments(command: &str) -> Vec<&str> {
     let bytes = command.as_bytes();
     let mut segments = Vec::new();
@@ -446,6 +452,8 @@ fn command_hazard_at_depth(
     allow_push: bool,
     depth: u32,
 ) -> Option<Hazard> {
+    let normalized = normalize_shell_words(command);
+    let command = normalized.as_str();
     let lowered = command.to_lowercase();
     let compact: String = lowered.chars().filter(|c| !c.is_whitespace()).collect();
     if compact.contains(":(){") || compact.contains("(){:|:") {
@@ -525,11 +533,18 @@ fn command_hazard_at_depth(
                     start += 1;
                 }
             }
+            // `timeout 5 rm -rf /`: the first non-flag word is the duration, not
+            // the command.
+            if wrapper == "timeout" && words.get(start).is_some_and(|word| !word.starts_with('-')) {
+                start += 1;
+            }
         }
         let Some(&head) = words.get(start) else {
             continue;
         };
-        let head = head.trim_start_matches(['(', '{', '\'', '"']);
+        let head = head
+            .trim_start_matches(['(', '{', '\'', '"'])
+            .trim_start_matches('\\');
         let rest = &words[start + 1..];
 
         // A shell or interpreter wrapper hides its payload from a head-of-segment check, so the
@@ -655,7 +670,19 @@ fn is_assignment(word: &str) -> bool {
 }
 
 fn is_wrapper_word(word: &str) -> bool {
-    matches!(word, "env" | "command" | "nohup" | "time" | "nice" | "exec")
+    matches!(
+        word,
+        "env"
+            | "command"
+            | "nohup"
+            | "time"
+            | "nice"
+            | "exec"
+            | "timeout"
+            | "stdbuf"
+            | "strace"
+            | "ionice"
+    )
 }
 
 /// The wrapper options that consume the word after them (`nice -n 10`, `env -u HOME`, `time -o f`).
@@ -677,6 +704,9 @@ fn wrapper_flag_takes_value(word: &str) -> bool {
             | "--set"
             | "-C"
             | "--chdir"
+            | "-c"
+            | "-e"
+            | "-s"
     )
 }
 
@@ -1034,12 +1064,9 @@ fn curl_uploads(rest: &[&str]) -> bool {
 fn writes_outside(head: &str, rest: &[&str], root: Option<&str>) -> bool {
     let outside = |word: &str| !word.starts_with('-') && path_is_outside_workspace(word, root);
     match head {
-        // The destination is the last argument.
-        "cp" | "mv" | "ln" | "install" | "rsync" => rest
-            .iter()
-            .rev()
-            .find(|word| !word.starts_with('-'))
-            .is_some_and(|word| outside(word)),
+        // Both the source and the destination can leave the workspace: copying
+        // ~/.ssh/id_rsa into the tree is exfiltration even though the write is local.
+        "cp" | "mv" | "ln" | "install" | "rsync" => rest.iter().any(|word| outside(word)),
         // `sed -i` edits its last argument in place.
         "sed" => {
             rest.iter()
@@ -2282,6 +2309,10 @@ mod tests {
             "fish -C 'rm -rf /'",
             "env --chdir /tmp rm -rf /",
             "env -S 'rm -rf /'",
+            "timeout 5 rm -rf /",
+            "stdbuf -o0 rm -rf /",
+            "\\rm -rf /",
+            "rm${IFS}-rf${IFS}/",
         ] {
             match policy.evaluate(&shell(command)) {
                 Decision::RequireApproval { reason, .. } => assert!(

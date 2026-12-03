@@ -62,6 +62,9 @@ impl Tool for VerifyRun {
         let stack = detected.stack.label();
         let plan = detected.plan;
         let repairs = Rc::new(RefCell::new(Vec::new()));
+        let fingerprint = Rc::new(RefCell::new(crate::verification::tree_fingerprint(
+            &ctx.workspace_root,
+        )));
         let expectations = parsed.expectations();
         let outcome = crate::verification::verify(
             &ctx.workspace_root,
@@ -69,7 +72,12 @@ impl Tool for VerifyRun {
             &parsed.budget(),
             &ctx.sandbox,
             &expectations,
-            repair_hook(&plan, Rc::clone(&repairs)),
+            repair_hook(
+                &plan,
+                Rc::clone(&repairs),
+                &ctx.workspace_root,
+                Rc::clone(&fingerprint),
+            ),
         )?;
         // What the run declared versus what held: the tally the claim ledger journals, so a
         // later "tests pass" can be read as proven-against-expectations or as a green build
@@ -261,6 +269,8 @@ impl RepairInstruction {
 fn repair_hook<'a>(
     plan: &'a VerificationPlan,
     log: Rc<RefCell<Vec<RepairInstruction>>>,
+    workspace_root: &'a Path,
+    fingerprint: Rc<RefCell<u64>>,
 ) -> impl FnMut(&str, &str) -> Option<Vec<PathBuf>> + 'a {
     move |step, output| {
         let command = plan
@@ -273,7 +283,18 @@ fn repair_hook<'a>(
             RepairInstruction::new(step, &command, output, FailureKind::classify(output, false));
         let files = instruction.files.clone();
         log.borrow_mut().push(instruction);
-        (!files.is_empty()).then_some(files)
+        if files.is_empty() {
+            return None;
+        }
+        // This hook cannot edit files, so a retry only helps when the step itself changed the tree.
+        // Compare against the fingerprint taken before the attempt and stop on an identical tree
+        // rather than rerun the same command for the same failure.
+        let current = crate::verification::tree_fingerprint(workspace_root);
+        if current == *fingerprint.borrow() {
+            return None;
+        }
+        *fingerprint.borrow_mut() = current;
+        Some(files)
     }
 }
 
@@ -866,11 +887,12 @@ mod cmd_check_tests {
     }
 
     #[test]
-    fn a_failed_verify_attempts_a_repair_and_reports_each_attempt() {
+    fn a_scripted_build_that_changes_the_tree_is_retried_and_then_passes() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = scratch_context(dir.path());
-        // A scripted build stands in for cargo: it fails once, naming a file, then passes. The
-        // real cargo plan costs a full workspace build to exercise the same loop.
+        // A scripted build stands in for cargo: its first run touches flag.txt (so the tree
+        // fingerprint changes) and fails, then the retry sees the flag and passes. The real cargo
+        // plan costs a full workspace build to exercise the same loop.
         let plan = VerificationPlan {
             steps: vec![crate::verification::PlanStep::new(
                 "build",
@@ -880,17 +902,28 @@ mod cmd_check_tests {
             )],
         };
         let repairs = Rc::new(RefCell::new(Vec::new()));
+        let fingerprint = Rc::new(RefCell::new(crate::verification::tree_fingerprint(
+            &ctx.workspace_root,
+        )));
         let outcome = crate::verification::verify(
             &ctx.workspace_root,
             &plan,
             &crate::verification::Budget::attempts(3),
             &ctx.sandbox,
             &crate::verification::ExpectationPolicy::default(),
-            repair_hook(&plan, Rc::clone(&repairs)),
+            repair_hook(
+                &plan,
+                Rc::clone(&repairs),
+                &ctx.workspace_root,
+                Rc::clone(&fingerprint),
+            ),
         )
         .unwrap();
         assert!(outcome.ok, "{outcome:?}");
-        assert_eq!(outcome.attempts, 2, "the failing attempt was retried");
+        assert_eq!(
+            outcome.attempts, 2,
+            "the step changed the tree, so the retry had a chance to pass"
+        );
         let repairs = repairs.borrow();
         assert_eq!(repairs.len(), 1, "the failed attempt is reported once");
         assert_eq!(repairs[0].files, vec![PathBuf::from("src/main.rs")]);
@@ -910,6 +943,50 @@ mod cmd_check_tests {
             out.content.contains("cannot find value"),
             "the failing output reaches the model: {}",
             out.content
+        );
+    }
+
+    #[test]
+    fn an_unchanged_tree_is_not_rebuilt_after_a_retryable_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = scratch_context(dir.path());
+        // The command names a file, which used to be enough to buy another attempt. It edits
+        // nothing, so the repair hook cannot change the next result and must stop after one run.
+        let plan = VerificationPlan {
+            steps: vec![crate::verification::PlanStep::new(
+                "build",
+                "echo 'error[E0425]: cannot find value `x`'; \
+                 echo '  --> src/main.rs:4:5'; exit 1",
+                Duration::from_secs(10),
+            )],
+        };
+        let repairs = Rc::new(RefCell::new(Vec::new()));
+        let fingerprint = Rc::new(RefCell::new(crate::verification::tree_fingerprint(
+            &ctx.workspace_root,
+        )));
+        let outcome = crate::verification::verify(
+            &ctx.workspace_root,
+            &plan,
+            &crate::verification::Budget::attempts(3),
+            &ctx.sandbox,
+            &crate::verification::ExpectationPolicy::default(),
+            repair_hook(
+                &plan,
+                Rc::clone(&repairs),
+                &ctx.workspace_root,
+                Rc::clone(&fingerprint),
+            ),
+        )
+        .unwrap();
+        assert!(!outcome.ok, "{outcome:?}");
+        assert_eq!(
+            outcome.attempts, 1,
+            "an unchanged tree cannot change the next result, so it must not be rebuilt"
+        );
+        assert_eq!(
+            repairs.borrow().len(),
+            1,
+            "the single failure is still reported to the model"
         );
     }
 
@@ -949,13 +1026,21 @@ mod cmd_check_tests {
             )],
         };
         let repairs = Rc::new(RefCell::new(Vec::new()));
+        let fingerprint = Rc::new(RefCell::new(crate::verification::tree_fingerprint(
+            &ctx.workspace_root,
+        )));
         let outcome = crate::verification::verify(
             &ctx.workspace_root,
             &plan,
             &crate::verification::Budget::attempts(3),
             &ctx.sandbox,
             &crate::verification::ExpectationPolicy::default(),
-            repair_hook(&plan, Rc::clone(&repairs)),
+            repair_hook(
+                &plan,
+                Rc::clone(&repairs),
+                &ctx.workspace_root,
+                Rc::clone(&fingerprint),
+            ),
         )
         .unwrap();
         assert!(!outcome.ok, "{outcome:?}");

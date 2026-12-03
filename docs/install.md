@@ -1,19 +1,55 @@
 # Installing VIKRAM
 
-> Verified against `101895d` on 2026-11-27. **Status:** Partial — the source-build path and
-> `install.sh` are real and were read line by line; the Windows, macOS and Termux sections describe
-> the code's `cfg` gates and were not built on those hosts in this pass; **no prebuilt release
-> archives are published**; the committed `Dockerfile` does not build (see `docs/docker.md`).
+> Verified against `101895d` on 2026-11-27, installer revised 2026-12-03. **Status:** Partial — the
+> source-build path and `install.sh` are real and were read line by line; the Windows, macOS and
+> Termux sections describe the code's `cfg` gates and were not built on those hosts in this pass.
+> Prebuilt archives are produced by `.github/workflows/release.yml` on a `v*` tag; if a release is
+> not published yet, `install.sh` falls back to a local build or `--bin`.
 
-There are two supported ways to get a `vikram` binary, and they do different things:
+## One-line install (Linux/macOS)
 
-| Path | For | What you get |
-|---|---|---|
-| `install.sh` (repo root) | Linux servers and macOS, with or without root | the binary in `<prefix>/bin`, and on Linux as root the `vikram` service user plus systemd units |
-| `cargo build` / `cargo install` | any OS, no service | a binary you run yourself |
+```sh
+curl -fsSL https://raw.githubusercontent.com/HIMANSHU11827/vikram-cli/master/install.sh | sh
+```
 
-Neither path downloads a prebuilt VIKRAM binary: `install.sh --from URL` only works against a
-tarball **you** host, because none are published.
+The installer:
+
+- detects Linux/macOS and x86_64/aarch64;
+- downloads the latest GitHub release for that target, verifies `SHA256SUMS` when available;
+- installs to `~/.local/bin/vikram` for a user (no sudo), or `/usr/local/bin/vikram` as root;
+- prints the PATH line and, with `--add-to-path`, writes one idempotent block to your shell rc;
+- never installs a system service unless you ask with `--system` from a checkout.
+
+Useful forms:
+
+```sh
+sh install.sh --version v0.2.0          # pin a release
+sh install.sh --system                  # /usr/local + systemd units (as root)
+sh install.sh --bin ./target/release/vikram --no-service
+sh install.sh --add-to-path             # write the PATH block
+sh install.sh --uninstall               # remove the binary and PATH block
+```
+
+After installing: `vikram --version`, then `vikram doctor`.
+
+### Windows (PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/HIMANSHU11827/vikram-cli/master/install.ps1 | iex
+```
+
+Installs `vikram.exe` under `%LOCALAPPDATA%\Vikram\bin` and adds it to the user PATH.
+Options: `-Version v0.2.0`, `-Bin <path>`, `-NoPath`, `-Uninstall`.
+
+### Termux (Android)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/HIMANSHU11827/vikram-cli/master/install.sh | sh
+```
+
+The installer detects Termux (via `$TERMUX_VERSION`/`$PREFIX`) and installs the
+`aarch64-linux-android` release into Termux's `$PREFIX/bin`. No systemd service is installed.
+See [`docs/termux.md`](termux.md) for the audio/OCR packages.
 
 ## Requirements (all platforms)
 

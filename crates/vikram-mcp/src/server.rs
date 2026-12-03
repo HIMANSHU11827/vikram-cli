@@ -303,6 +303,8 @@ impl McpServer {
             "notifications/initialized" => {
                 json!({"jsonrpc": "2.0", "result": {}})
             }
+            // MCP keepalive: an empty result is the whole contract.
+            "ping" => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
             "tools/list" => {
                 let tools: Vec<Value> = self
                     .tools
@@ -790,6 +792,16 @@ mod tests {
                 .unwrap_or("")
                 .contains("timed out")
         );
+    }
+
+    #[tokio::test]
+    async fn ping_is_answered_with_an_empty_result() {
+        let (server, _) = server_with_tool();
+        let response = server
+            .handle_request(&json!({"jsonrpc": "2.0", "id": 7, "method": "ping"}))
+            .await;
+        assert_eq!(response["id"], 7);
+        assert_eq!(response["result"], json!({}));
     }
 
     #[tokio::test]

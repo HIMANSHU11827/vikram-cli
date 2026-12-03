@@ -6,13 +6,24 @@
 //! counts from local estimates.
 
 use vikram_contracts::SessionId;
-use vikram_store::{Store, UsageTotals};
+use vikram_store::{Store, UsageRow, UsageTotals};
 
 const SESSION_ROWS: usize = 20;
 
-pub fn run(session: Option<String>, limit: usize) -> Result<(), String> {
+pub fn run(session: Option<String>, limit: usize, json: bool) -> Result<(), String> {
     let store =
         Store::open(&vikram_runtime::config::database_path()).map_err(|err| err.to_string())?;
+    if json {
+        let value = match session {
+            Some(id) => session_json(&store, &SessionId::new(id), limit)?,
+            None => overview_json(&store)?,
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).map_err(|err| err.to_string())?
+        );
+        return Ok(());
+    }
     let lines = match session {
         Some(id) => session_lines(&store, &SessionId::new(id), limit)?,
         None => overview_lines(&store)?,
@@ -118,6 +129,67 @@ fn session_lines(store: &Store, id: &SessionId, limit: usize) -> Result<Vec<Stri
     Ok(out)
 }
 
+fn session_json(
+    store: &Store,
+    id: &SessionId,
+    limit: usize,
+) -> Result<Vec<serde_json::Value>, String> {
+    let Some(session) = store.get_session(id).map_err(|e| e.to_string())? else {
+        return Err(format!("no session `{id}`"));
+    };
+    let totals = store.usage_totals(id).map_err(|e| e.to_string())?;
+    if totals.requests == 0 {
+        return Ok(Vec::new());
+    }
+    let offset = totals.requests.saturating_sub(limit as u64) as usize;
+    let rows = store
+        .list_usage_page(id, Some(limit), offset)
+        .map_err(|e| e.to_string())?;
+    Ok(rows
+        .iter()
+        .map(|row| usage_row_value(&session.id, row))
+        .collect())
+}
+
+/// One ledger row as JSON: the columns the `--session` table prints, plus its timestamp.
+fn usage_row_value(session: &SessionId, row: &UsageRow) -> serde_json::Value {
+    serde_json::json!({
+        "session": session.to_string(),
+        "ts_ms": row.ts_ms,
+        "model": row.model,
+        "prompt_tokens": row.prompt_tokens,
+        "completion_tokens": row.completion_tokens,
+        "total_tokens": row.total_tokens,
+        "measured": row.measured,
+    })
+}
+
+fn overview_json(store: &Store) -> Result<Vec<serde_json::Value>, String> {
+    let sessions = store.list_sessions().map_err(|e| e.to_string())?;
+    let mut rows: Vec<(String, UsageTotals)> = Vec::new();
+    for row in &sessions {
+        let totals = store.usage_totals(&row.id).map_err(|e| e.to_string())?;
+        if totals.requests > 0 {
+            rows.push((row.title.clone(), totals));
+        }
+    }
+    rows.sort_by_key(|a| std::cmp::Reverse(a.1.total_tokens));
+    rows.truncate(SESSION_ROWS);
+    Ok(rows
+        .iter()
+        .map(|(title, totals)| {
+            serde_json::json!({
+                "session": title,
+                "requests": totals.requests,
+                "measured_requests": totals.measured_requests,
+                "prompt_tokens": totals.prompt_tokens,
+                "completion_tokens": totals.completion_tokens,
+                "total_tokens": totals.total_tokens,
+            })
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +260,18 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let err = session_lines(&store, &SessionId::new("nope"), 5).unwrap_err();
         assert!(err.contains("no session"));
+    }
+
+    #[test]
+    fn a_usage_row_becomes_the_columns_the_table_prints() {
+        let session = SessionId::new("ses-1");
+        let value = usage_row_value(&session, &usage_row(&session, 42, 10));
+        assert_eq!(value["session"], "ses-1");
+        assert_eq!(value["ts_ms"], 42);
+        assert_eq!(value["model"], "m");
+        assert_eq!(value["prompt_tokens"], 5);
+        assert_eq!(value["completion_tokens"], 5);
+        assert_eq!(value["total_tokens"], 10);
+        assert_eq!(value["measured"], true);
     }
 }

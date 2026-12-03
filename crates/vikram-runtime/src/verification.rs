@@ -439,6 +439,79 @@ fn normalize_declared_path(declared: &str, workspace_root: &Path) -> String {
     normalized
 }
 
+/// Directories whose contents are build products or caches: they change on every build, so a
+/// fingerprint that included them would claim the tree changed even when no source did.
+const FINGERPRINT_SKIP: &[&str] = &[
+    "target",
+    "node_modules",
+    ".git",
+    "dist",
+    ".venv",
+    "__pycache__",
+];
+
+/// Bound the walk so a huge dependency tree cannot turn a fingerprint into a stall.
+const FINGERPRINT_MAX_ENTRIES: usize = 5_000;
+
+/// A cheap, deterministic fingerprint of the source tree: relative path, length and mtime of every
+/// file under `root`, skipping build/cache directories and stopping after
+/// [`FINGERPRINT_MAX_ENTRIES`] files. Two calls with no edit in between return the same value;
+/// any added, removed or modified source file changes it. It is a change detector, not a secure
+/// hash.
+pub(crate) fn tree_fingerprint(root: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut directories = vec![root.to_path_buf()];
+    let mut entries = 0usize;
+    while let Some(directory) = directories.pop() {
+        let Ok(read) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        let mut children: Vec<PathBuf> = read
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .collect();
+        children.sort();
+        for path in children {
+            if entries >= FINGERPRINT_MAX_ENTRIES {
+                break;
+            }
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.is_dir() {
+                let skipped = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| FINGERPRINT_SKIP.contains(&name));
+                if !skipped {
+                    directories.push(path);
+                }
+                continue;
+            }
+            if !metadata.is_file() {
+                continue;
+            }
+            entries += 1;
+            let relative = path.strip_prefix(root).unwrap_or(&path);
+            relative.to_string_lossy().hash(&mut hasher);
+            metadata.len().hash(&mut hasher);
+            let modified = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default();
+            modified.hash(&mut hasher);
+        }
+        if entries >= FINGERPRINT_MAX_ENTRIES {
+            break;
+        }
+    }
+    entries.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// The budget: how much work the loop may do before it must report honestly.
 #[derive(Clone, Copy, Debug)]
 pub struct Budget {
@@ -1002,6 +1075,28 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(name), content).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_tree_fingerprint_changes_on_a_source_edit_but_ignores_build_dirs() {
+        let dir = workspace_with("fingerprint", "one");
+        let before = tree_fingerprint(&dir);
+        assert_eq!(before, tree_fingerprint(&dir), "an unedited tree is stable");
+
+        std::fs::create_dir_all(dir.join("target/debug")).unwrap();
+        std::fs::write(dir.join("target/debug/junk"), "build output").unwrap();
+        assert_eq!(
+            before,
+            tree_fingerprint(&dir),
+            "build products must not look like a source change"
+        );
+
+        std::fs::write(dir.join("fingerprint"), "a longer second revision").unwrap();
+        assert_ne!(
+            before,
+            tree_fingerprint(&dir),
+            "a source edit changes the fingerprint"
+        );
     }
 
     #[test]

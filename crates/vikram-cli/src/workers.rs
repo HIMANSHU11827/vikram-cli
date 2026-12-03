@@ -18,7 +18,7 @@ fn now_ms() -> u64 {
 pub fn run(action: WorkersAction, db: &Path) -> Result<(), String> {
     let store = open_existing(db)?;
     let lines = match action {
-        WorkersAction::List { status } => list(&store, status.as_deref())?,
+        WorkersAction::List { status, .. } => list(&store, status.as_deref())?,
         WorkersAction::Show { id } => show(&store, &id)?,
     };
     for line in lines {

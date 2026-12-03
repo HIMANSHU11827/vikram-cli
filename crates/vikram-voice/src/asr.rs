@@ -104,6 +104,64 @@ fn models_dir_in(home: Option<&OsStr>, user_home: Option<&OsStr>) -> PathBuf {
     }
 }
 
+/// One token of a [`SpokenTranscript`], with the time it started and the boundary where the next
+/// token starts. wavo exposes token starts alone, so `end_ms` is the next token's `start_ms`, or
+/// the clip's end for the last token; it is a boundary derived from those starts, not a separate
+/// measurement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TokenTiming {
+    text: String,
+    start_ms: u32,
+    end_ms: u32,
+}
+
+/// The transcript shape `voice transcribe --json` prints. `tokens` is `None` for a backend whose
+/// dependency exposes no token times at all (Cactus, or a cloud/provider bridge), so the JSON says
+/// text and duration only instead of inventing a token list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SpokenTranscript {
+    text: String,
+    language: Option<String>,
+    duration_ms: u64,
+    tokens: Option<Vec<TokenTiming>>,
+}
+
+/// Shape a [`SpokenTranscript`] as JSON. Kept separate from the wavo call so its contract can be
+/// tested with a fake value and no model.
+fn transcript_json(transcript: &SpokenTranscript) -> String {
+    let mut object = serde_json::Map::new();
+    object.insert(
+        "text".into(),
+        serde_json::Value::String(transcript.text.clone()),
+    );
+    object.insert(
+        "language".into(),
+        transcript
+            .language
+            .clone()
+            .map(serde_json::Value::String)
+            .unwrap_or(serde_json::Value::Null),
+    );
+    object.insert(
+        "duration_ms".into(),
+        serde_json::Value::from(transcript.duration_ms),
+    );
+    if let Some(tokens) = &transcript.tokens {
+        let tokens: Vec<serde_json::Value> = tokens
+            .iter()
+            .map(|token| {
+                serde_json::json!({
+                    "text": token.text,
+                    "start_ms": token.start_ms,
+                    "end_ms": token.end_ms,
+                })
+            })
+            .collect();
+        object.insert("tokens".into(), serde_json::Value::Array(tokens));
+    }
+    serde_json::Value::Object(object).to_string()
+}
+
 /// Where a model comes from: a file on disk, or a hub name the engine may download once.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ModelSource {
@@ -380,6 +438,45 @@ impl WavoRecognizer {
         let model = self.ensure_loaded()?;
         let transcript = model.transcribe_with(audio, &options).map_err(wavo_error)?;
         Ok(transcript.text.trim().to_owned())
+    }
+
+    /// A transcript with wavo's token starts, shaped as the `--json` object. `duration_ms` comes
+    /// from the decoded clip because wavo reports token starts, not an audio duration. A token's
+    /// `end_ms` is derived from the next token's start (or the clip end for the last one); wavo
+    /// exposes no separate end time.
+    pub fn transcribe_json(&mut self, pcm: &[i16], duration_ms: u64) -> Result<String> {
+        let audio: Vec<f32> = pcm.iter().map(|sample| *sample as f32 / 32768.0).collect();
+        let options = self.options();
+        let model = self.ensure_loaded()?;
+        let transcript = model
+            .transcribe_with(&audio, &options)
+            .map_err(wavo_error)?;
+        let clip_ms = duration_ms.min(u32::MAX as u64) as u32;
+        let tokens = transcript
+            .tokens
+            .iter()
+            .enumerate()
+            .map(|(index, token)| {
+                let end_ms = transcript
+                    .tokens
+                    .get(index + 1)
+                    .map(|next| next.start_ms)
+                    .unwrap_or(clip_ms)
+                    .max(token.start_ms);
+                TokenTiming {
+                    // `▁` is SentencePiece's word-start marker, not text.
+                    text: token.piece.replace('\u{2581}', " "),
+                    start_ms: token.start_ms,
+                    end_ms,
+                }
+            })
+            .collect();
+        Ok(transcript_json(&SpokenTranscript {
+            text: transcript.text.trim().to_owned(),
+            language: transcript.language.clone(),
+            duration_ms,
+            tokens: Some(tokens),
+        }))
     }
 
     fn transcribe_impl(&mut self, pcm: &[i16], cancel: &CancelToken) -> Result<Option<String>> {
@@ -660,6 +757,47 @@ mod tests {
         assert_eq!(
             models_dir_in(Some(OsStr::new("")), Some(OsStr::new("/home/op"))),
             PathBuf::from("/home/op/.vikram/models")
+        );
+    }
+
+    #[test]
+    fn the_json_shape_names_tokens_and_omits_them_when_the_backend_has_none() {
+        let fake = SpokenTranscript {
+            text: "hello \"world\"".into(),
+            language: Some("en".into()),
+            duration_ms: 1_234,
+            tokens: Some(vec![
+                TokenTiming {
+                    text: " hello".into(),
+                    start_ms: 0,
+                    end_ms: 480,
+                },
+                TokenTiming {
+                    text: " world".into(),
+                    start_ms: 480,
+                    end_ms: 1_234,
+                },
+            ]),
+        };
+        let value: serde_json::Value = serde_json::from_str(&transcript_json(&fake)).unwrap();
+        assert_eq!(value["text"], "hello \"world\"");
+        assert_eq!(value["language"], "en");
+        assert_eq!(value["duration_ms"], 1_234);
+        assert_eq!(value["tokens"][0]["text"], " hello");
+        assert_eq!(value["tokens"][0]["start_ms"], 0);
+        assert_eq!(value["tokens"][0]["end_ms"], 480);
+        assert_eq!(value["tokens"][1]["start_ms"], 480);
+
+        let text_only = SpokenTranscript {
+            tokens: None,
+            ..fake
+        };
+        let value: serde_json::Value = serde_json::from_str(&transcript_json(&text_only)).unwrap();
+        assert_eq!(value["text"], "hello \"world\"");
+        assert_eq!(value["duration_ms"], 1_234);
+        assert!(
+            value.get("tokens").is_none(),
+            "a backend with no timings must not invent a token list"
         );
     }
 

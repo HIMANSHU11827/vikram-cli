@@ -24,12 +24,12 @@ use crate::pipeline::{
     ResultCommitPayload, StageContext, StageError, StageFuture, StageHandler, StageOutcome,
     StagePayload, StagePoint, ToolDispatchPayload, TurnEndPayload, UserInputPayload,
 };
-use crate::provider::{CompletionRequest, ProviderEvent};
+use crate::provider::{CompletionRequest, ProviderEvent, ToolSpec};
 use crate::runtime::{PendingApproval, RuntimeInner, ServedModels};
 use crate::session::SessionRuntime;
 use crate::types::{
-    ApprovalPrompt, BotState, ContextMeter, ContextPart, NoticeLevel, RuntimeEvent, TaskState,
-    TurnOutcome, TurnState, now_ms,
+    ApprovalPrompt, BotState, CompletionEvidence, ContextMeter, ContextPart, NoticeLevel,
+    RuntimeEvent, TaskState, TurnOutcome, TurnState, now_ms,
 };
 use crate::verification::FailureKind;
 
@@ -1084,11 +1084,34 @@ impl VerifyLedger {
 pub(crate) struct SessionEvidence {
     tree: TreeCheck,
     ledger: VerifyLedger,
+    /// The last turn's own edit/check counts, kept for a headless caller that has to report the
+    /// verdict after the turn event. Cleared at the start of each turn, never carried across.
+    last_completion: Option<CompletionEvidence>,
 }
 
 fn tree_checks() -> &'static Mutex<HashMap<SessionId, SessionEvidence>> {
     static CHECKS: OnceLock<Mutex<HashMap<SessionId, SessionEvidence>>> = OnceLock::new();
     CHECKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The last turn's own completion evidence for `session`, or zeroed evidence when no turn has
+/// finished. Process-local like the ledger it is derived from: it describes work this runtime saw.
+pub fn last_completion_evidence(session: &SessionId) -> CompletionEvidence {
+    tree_checks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(session)
+        .and_then(|evidence| evidence.last_completion)
+        .unwrap_or_default()
+}
+
+fn set_last_completion_evidence(session: &SessionId, evidence: CompletionEvidence) {
+    tree_checks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(session.clone())
+        .or_default()
+        .last_completion = Some(evidence);
 }
 
 /// Tools whose success leaves the file tree different from what was last checked. A move, a copy
@@ -1122,16 +1145,198 @@ fn command_check_tool(name: &str) -> bool {
 
 /// Whether a command string reads as a check: a test, build or compile invocation rather than
 /// arbitrary shell work. Token-wise so `git checkout` cannot pass for `check`.
+///
+/// The whole line's exit status is what the runtime records, so only a line whose last command is
+/// the check counts. `cargo test || true` and `cargo test | tail` can exit zero for reasons other
+/// than the tests, and `echo hi && cargo test` lets an earlier failure be masked: those are not
+/// evidence. The one joining form accepted is a `cd ... &&` prefix chain that ends in the check.
 fn command_looks_like_check(command: &str) -> bool {
-    command
-        .to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|token| {
-            matches!(
-                token,
-                "test" | "tests" | "build" | "check" | "pytest" | "jest" | "vitest" | "make"
-            )
-        })
+    let operators = shell_control_operators(command);
+    if operators.iter().any(|operator| *operator != "&&") {
+        return false;
+    }
+    let segments = shell_segments(command);
+    let Some((last, prefix)) = segments.split_last() else {
+        return false;
+    };
+    if prefix.is_empty() {
+        return segment_looks_like_check(last);
+    }
+    prefix.iter().all(|segment| segment_is_cd(segment)) && segment_looks_like_check(last)
+}
+
+/// Whether one segment is just a directory change, the only prefix a check may be joined behind.
+fn segment_is_cd(segment: &str) -> bool {
+    let owned = shell_words(segment);
+    let words: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let mut index = 0;
+    while index < words.len() && looks_like_env_assignment(words[index]) {
+        index += 1;
+    }
+    words.get(index).is_some_and(|word| basename(word) == "cd")
+}
+
+/// The shell control operators in a command line, with quotes honoured so an operator inside a
+/// message argument is not mistaken for a join.
+fn shell_control_operators(command: &str) -> Vec<&'static str> {
+    let mut operators = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c == ';' || c == '\n' => operators.push(";"),
+            None if c == '|' => {
+                if chars.peek() == Some(&'|') {
+                    chars.next();
+                    operators.push("||");
+                } else {
+                    operators.push("|");
+                }
+            }
+            None if c == '&' => {
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                    operators.push("&&");
+                } else {
+                    operators.push("&");
+                }
+            }
+            None => {}
+        }
+    }
+    operators
+}
+
+/// Shell control operators split a command line, but only when they are not quoted. A naive
+/// split broke `RUSTFLAGS='-D warnings' cargo clippy` into two commands and hid the real program.
+fn shell_segments(command: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                current.push(c);
+                if c == q {
+                    quote = None;
+                }
+            }
+            None if c == '\'' || c == '"' => {
+                quote = Some(c);
+                current.push(c);
+            }
+            None if matches!(c, ';' | '\n' | '&' | '|') => {
+                // `&&` and `||` are operators too; consume the second character so the next
+                // segment does not start with a stray one.
+                if matches!(c, '&' | '|') && chars.peek() == Some(&c) {
+                    chars.next();
+                }
+                segments.push(std::mem::take(&mut current));
+            }
+            None => current.push(c),
+        }
+    }
+    segments.push(current);
+    segments
+}
+
+fn segment_looks_like_check(segment: &str) -> bool {
+    // Split on whitespace outside quotes, so `RUSTFLAGS='-D warnings'` is one assignment.
+    let owned = shell_words(segment);
+    let words: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let mut index = 0;
+    // Skip env assignments and transparent wrappers: `RUSTFLAGS=… cargo test`,
+    // `env FOO=1 cargo test`, `time cargo test`, `nohup ./gradlew test`.
+    loop {
+        while index < words.len() && looks_like_env_assignment(words[index]) {
+            index += 1;
+        }
+        let Some(word) = words.get(index) else {
+            return false;
+        };
+        if matches!(
+            basename(word),
+            "time" | "nohup" | "command" | "exec" | "env"
+        ) {
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    let program = basename(words[index]);
+    let args = &words[index + 1..];
+    let mentions = |names: &[&str]| args.iter().any(|arg| names.contains(arg));
+    match program {
+        // A test runner is a check by itself.
+        "pytest" | "py.test" | "jest" | "vitest" | "mocha" | "rspec" | "phpunit" | "ctest"
+        | "nextest" | "tox" | "nox" => true,
+        // Bare `make`/`ninja`/`just` build by default; with a target, the target
+        // has to name the check.
+        "make" | "ninja" | "just" | "task" => {
+            args.is_empty()
+                || mentions(&[
+                    "test", "tests", "check", "lint", "build", "all", "ci", "verify",
+                ])
+        }
+        "cargo" | "go" | "dotnet" | "swift" | "zig" | "mix" | "stack" | "cabal" | "mvn"
+        | "gradle" | "gradlew" | "bazel" | "buck" => mentions(&[
+            "test", "tests", "check", "clippy", "build", "lint", "verify", "vet", "fmt",
+        ]),
+        "npm" | "yarn" | "pnpm" | "bun" => mentions(&[
+            "test",
+            "tests",
+            "build",
+            "lint",
+            "check",
+            "typecheck",
+            "verify",
+        ]),
+        "tsc" | "eslint" | "ruff" | "mypy" | "clippy-driver" => true,
+        _ => false,
+    }
+}
+
+/// Split one command segment into words the way a shell would, honouring single and double
+/// quotes so an env value with spaces stays attached to its assignment.
+fn shell_words(segment: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for c in segment.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => current.push(c),
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c.is_whitespace() => {
+                if !current.is_empty() {
+                    words.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+fn basename(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
+}
+
+fn looks_like_env_assignment(word: &str) -> bool {
+    !word.starts_with('-')
+        && word
+            .split_once('=')
+            .is_some_and(|(name, _)| !name.is_empty() && !name.contains('/'))
 }
 
 /// Whether a call is a verification attempt at all, whatever its outcome: the named check tools,
@@ -1848,6 +2053,20 @@ pub(crate) async fn run_turn(
             .unwrap_or_else(|e| e.into_inner())
             .max_steps,
     );
+    let (hard_step_limit, strict_completion) = {
+        let config = inner.config.read().unwrap_or_else(|e| e.into_inner());
+        (
+            u64::from(config.context.hard_step_limit),
+            config.context.strict_completion,
+        )
+    };
+    // A worker already has its own hard wall (`worker_max_turns`, then the token ceiling), so the
+    // interactive/provider-round ceiling must not bind it a second time. Its completion is settled
+    // by the worker handoff and an optional `verify_command`, not by the interactive strict rule.
+    let is_worker = inner.workers.by_session(&session.id).is_some();
+    let hard_step_limit = (!is_worker && hard_step_limit > 0).then_some(hard_step_limit);
+    let strict_completion = strict_completion && !is_worker;
+    let mut provider_rounds = 0u64;
     let mut steps_used = 0u64;
     // Watches the run of failures so the model can be handed a different plan. It never blocks a
     // call: a ✗ is information, and a turn that runs out of permitted attempts answers in promises.
@@ -1881,9 +2100,16 @@ pub(crate) async fn run_turn(
     // Whether any successful edit landed this turn. The gate keys on the turn's own changes, not
     // on a session-wide mark left by an older turn.
     let mut edited_this_turn = false;
+    // How many successful edits and how many verification attempts (pass or fail) this turn made.
+    // Counts are per turn, for the completion verdict and the headless evidence line.
+    let mut edits_this_turn = 0u64;
+    let mut verify_attempts_this_turn = 0u64;
     // Whether a verification actually passed this turn — the evidence a closing claim is checked
     // against. Only a successful check counts; a failed run is an attempt, not proof.
     let mut verified_this_turn = false;
+    // A turn that fails before its normal end still reports zeroed evidence rather than whatever
+    // the previous turn left behind.
+    set_last_completion_evidence(&session.id, CompletionEvidence::default());
 
     // Stage: user_input — accept, normalize and journal the operator's message before any model
     // work begins. The `user_input` hooks run inside the builtin; a native module can replace
@@ -2208,6 +2434,57 @@ pub(crate) async fn run_turn(
                 break;
             }
         }
+
+        // The hard ceiling on completed provider rounds. `max_steps` below is deliberately only a
+        // notice: a turn still finding its way is not ended. This one is a wall, because a loop
+        // that never reaches a stop gate must not spend the operator's tokens forever. The answer
+        // held from the last veto is committed rather than dropped.
+        if let Some(limit) = hard_step_limit
+            && provider_rounds >= limit
+        {
+            if !final_text.is_empty() {
+                let held = std::mem::take(&mut final_text);
+                if commit_assistant(
+                    &inner,
+                    &session,
+                    &agent,
+                    &turn,
+                    &request_text,
+                    &growth,
+                    started,
+                    output_tokens,
+                    steps_used,
+                    &held,
+                    "",
+                    None,
+                    &[],
+                )
+                .await
+                {
+                    claim_guard.disarm();
+                    return;
+                }
+            }
+            inner.journal(
+                &session.id,
+                RecordKind::Status,
+                serde_json::json!({
+                    "turn": turn.as_str(),
+                    "hard_step_limit": limit,
+                    "provider_rounds": provider_rounds,
+                }),
+            );
+            inner.emit(RuntimeEvent::Notice {
+                level: NoticeLevel::Warn,
+                text: format!(
+                    "hard step limit reached ({limit} provider rounds) — the turn stopped where it \
+                     stands and delivered the answer it was holding"
+                ),
+            });
+            terminal = TurnOutcome::BudgetExhausted;
+            break;
+        }
+        provider_rounds += 1;
 
         // Stage: memory_recall — durable memory for this step. A native module can replace
         // retrieval wholesale; the builtin still runs the memory_recall hooks.
@@ -2878,6 +3155,11 @@ pub(crate) async fn run_turn(
                 });
                 continue;
             }
+            // Strict completion is decided before the answer is taken out of the buffer: the facts
+            // borrow it, and the verdict must describe the edit the turn actually made. In strict
+            // mode an unverified edit is not a completed turn; the answer is still committed below,
+            // but the verdict and the journal say it was not proved.
+            let completion_unverified = strict_completion && edits_are_unverified(&facts);
             // The gates let the answer through. If it goes back on something the turn owes, the
             // operator hears it once, in the turn's own words: the change was never checked, or the
             // claim has no check behind it.
@@ -2968,6 +3250,30 @@ pub(crate) async fn run_turn(
                 Some(StopSignal::Refused) => TurnOutcome::Refused,
                 None => TurnOutcome::Completed,
             };
+            if completion_unverified && terminal == TurnOutcome::Completed {
+                // A delivered answer is not a completed turn when its edits were never checked.
+                // The verifier is the only thing that can clear this, and the stop gate already
+                // spent its nudges, so the honest verdict is the non-success one.
+                inner.journal(
+                    &session.id,
+                    RecordKind::Status,
+                    serde_json::json!({
+                        "turn": turn.as_str(),
+                        "completion_unverified": true,
+                        "edits": edits_this_turn,
+                        "verify_attempts": verify_attempts_this_turn,
+                    }),
+                );
+                inner.emit(RuntimeEvent::Notice {
+                    level: NoticeLevel::Warn,
+                    text: format!(
+                        "strict completion: {} edit(s) with {} verification attempt(s) were never \
+                         proved after the last change — reported as budget_exhausted, not completed",
+                        edits_this_turn, verify_attempts_this_turn
+                    ),
+                });
+                terminal = TurnOutcome::BudgetExhausted;
+            }
             final_text = answer;
             break;
         }
@@ -3129,6 +3435,15 @@ pub(crate) async fn run_turn(
             .iter()
             .zip(&outcomes)
             .any(|(call, (_, ok))| *ok && edits_the_tree(&call.name));
+        edits_this_turn += calls
+            .iter()
+            .zip(&outcomes)
+            .filter(|(call, (_, ok))| *ok && edits_the_tree(&call.name))
+            .count() as u64;
+        verify_attempts_this_turn += calls
+            .iter()
+            .filter(|call| is_verification_call(call))
+            .count() as u64;
         // A failed edit is the contradiction a "finished" claim has to answer. A later success of
         // the same tool is the retry that clears it; anything else leaves the failure standing.
         for (call, (_, ok)) in calls.iter().zip(&outcomes) {
@@ -3375,6 +3690,17 @@ pub(crate) async fn run_turn(
 
     note_unsupported_claims(&inner, &written, &final_text);
 
+    // The headless surface reports these after the turn event, and the strict verdict was decided
+    // from the same facts. A turn with no edits has nothing to prove, so it is verified trivially.
+    set_last_completion_evidence(
+        &session.id,
+        CompletionEvidence {
+            verified: !edited_this_turn || has_evidence_since_last_edit(&session.id),
+            edits: edits_this_turn,
+            verify_attempts: verify_attempts_this_turn,
+        },
+    );
+
     session.record_usage(reported_input, reported_output.or(Some(output_tokens)));
     if let (Some(input), Some(output)) = (reported_input, reported_output) {
         // Compare what we predicted for this exact prompt with what the provider charged for it.
@@ -3433,31 +3759,47 @@ pub(crate) async fn run_turn(
 
 /// The resource a call touches, when two calls touching the same one must keep their order.
 /// `None` means the call shares nothing with any sibling and may run beside all of them.
+fn path_footprint(inner: &Arc<RuntimeInner>, call: &ToolCall) -> Vec<String> {
+    let mut paths: Vec<String> = [
+        "path",
+        "file",
+        "file_path",
+        "target",
+        "resource",
+        "output",
+        "to",
+        "destination",
+    ]
+    .iter()
+    .filter_map(|key| call.arguments.get(*key).and_then(|value| value.as_str()))
+    .map(|raw| {
+        crate::config::resolve_within(&inner.workspace_root, std::path::Path::new(raw))
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| raw.to_owned())
+    })
+    .collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
 fn conflict_key(inner: &Arc<RuntimeInner>, call: &ToolCall) -> Option<String> {
     let tool = inner.tools.get(&call.name)?;
     let action = tool.permission(&call.arguments).ok()?.action;
     match action {
-        ActionKind::Read => None,
+        ActionKind::Read => {
+            // A read is not universally conflict-free: reading the file another call
+            // in this batch is writing can observe a half-written state. Same-path
+            // calls share a lane; different files still run together.
+            let paths = path_footprint(inner, call);
+            (!paths.is_empty()).then(|| format!("path:{}", paths.join("\u{1f}")))
+        }
         ActionKind::Write => {
             // Every path-like argument feeds the key, not just the first one present: a call
             // carrying `path` and `output` touches both, and two calls that name the same files
             // under different argument names must still land in one lane. Sorted so argument
             // order cannot split what is the same footprint.
-            let mut paths: Vec<String> =
-                ["path", "file", "file_path", "target", "resource", "output"]
-                    .iter()
-                    .filter_map(|key| call.arguments.get(*key).and_then(|v| v.as_str()))
-                    .map(|raw| {
-                        crate::config::resolve_within(
-                            &inner.workspace_root,
-                            std::path::Path::new(raw),
-                        )
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| raw.to_owned())
-                    })
-                    .collect();
-            paths.sort();
-            paths.dedup();
+            let paths = path_footprint(inner, call);
             if paths.is_empty() {
                 Some(format!("write:{}", call.name))
             } else {
@@ -4287,7 +4629,11 @@ impl TurnGuard {
 
 impl Drop for TurnGuard {
     fn drop(&mut self) {
-        if !self.armed.get() || !self.session.turn_claimed() || !self.session.is_busy() {
+        // Release whenever the claim is still held — not only while `is_busy()`.
+        // `finish()` sets the session Idle before draining the follow-up; a panic
+        // in that window used to make this guard a no-op, leaving the claim held
+        // forever and every later submit queued with no turn to drain it.
+        if !self.armed.get() || !self.session.turn_claimed() {
             return;
         }
         self.session.finish_turn(TurnOutcome::Failed, now_ms());
@@ -4487,14 +4833,51 @@ fn drain_follow_up(
 ) {
     let Some(next) = session.dequeue() else {
         session.release_turn();
-        if session.queue_len() > 0 {
-            inner.emit(RuntimeEvent::Notice {
-                level: NoticeLevel::Warn,
-                text: format!("{} queued message(s) pending", session.queue_len()),
-            });
+        // The dequeue above and the release are separate steps. A submit that landed between them
+        // saw the slot still claimed, so it queued instead of spawning — and now no turn is
+        // scheduled to drain it. Look once more after the release and start whatever is waiting.
+        let Some(next) = session.dequeue() else {
+            // Still nothing. Re-check once: a submit that enqueued immediately after that second
+            // dequeue would otherwise strand its text. When the queue is empty, release the slot
+            // again only if nobody raced in and claimed it; otherwise that turn owns the release.
+            if session.queue_len() > 0 {
+                inner.emit(RuntimeEvent::Notice {
+                    level: NoticeLevel::Warn,
+                    text: format!("{} queued message(s) pending", session.queue_len()),
+                });
+            } else if !session.turn_claimed() {
+                session.release_turn();
+            }
+            return;
+        };
+        // The slot was just released, so this follow-up has to take it before it can run. If a
+        // racing submit claimed it first, hand the text back for that running turn to drain.
+        if !session.claim_turn() {
+            if session.enqueue(next).is_none() {
+                inner.emit(RuntimeEvent::Notice {
+                    level: NoticeLevel::Warn,
+                    text: format!(
+                        "the follow-up queue is full ({} waiting); the message was not queued",
+                        SessionRuntime::MAX_QUEUED_FOLLOW_UPS
+                    ),
+                });
+            }
+            return;
         }
+        spawn_follow_up(inner, session, next, agent);
         return;
     };
+    spawn_follow_up(inner, session, next, agent);
+}
+
+/// Start one dequeued follow-up. The caller holds the session's turn slot: either it was inherited
+/// from the turn that just finished, or it was reclaimed after the hand-off.
+fn spawn_follow_up(
+    inner: &Arc<RuntimeInner>,
+    session: &Arc<SessionRuntime>,
+    next: String,
+    agent: Option<&AgentRun>,
+) {
     // A queued follow-up keeps the same agent (if any) but gets its own
     // background task id so progress and completion are tracked rather than
     // being silently dropped (the previous `String::new()` lost the task).
@@ -4589,11 +4972,87 @@ fn retryable_on_transient(inner: &Arc<RuntimeInner>, call: &ToolCall) -> bool {
 }
 
 /// An error a tool raised, in the words the model reads. A refused call names the tool: "missing
-/// required argument `path`" on its own does not say which call was malformed.
-fn tool_error_text(name: &str, err: &VikramError) -> String {
+/// required argument `path`" on its own does not say which call was malformed. A malformed call
+/// also carries the schema's required arguments and a minimal example, so the next attempt can
+/// be shaped correctly instead of guessed.
+fn tool_error_text(name: &str, err: &VikramError, spec: &ToolSpec) -> String {
     match err {
-        VikramError::ToolInput(detail) => format!("the call to `{name}` was refused: {detail}"),
+        VikramError::ToolInput(detail) => match crate::tools::tool_input_hint(spec) {
+            Some(hint) => format!("the call to `{name}` was refused: {detail}. {hint}"),
+            None => format!("the call to `{name}` was refused: {detail}"),
+        },
         other => other.to_string(),
+    }
+}
+
+/// Up to three registered tool names that look like `requested`. Ranking is cheap and local: a
+/// shared leading verb (`fs.read` vs `fs.reed`) comes first, then a bounded edit distance of at
+/// most two characters. No model is consulted and no dependency is pulled in.
+fn tool_name_suggestions(requested: &str, names: &[String]) -> Vec<String> {
+    const MAX_SUGGESTIONS: usize = 3;
+    let requested_verb = leading_verb(requested);
+    let mut ranked: Vec<(u8, usize, &String)> = names
+        .iter()
+        .filter_map(|candidate| {
+            let same_verb = leading_verb(candidate) == requested_verb;
+            let distance = bounded_edit_distance(requested, candidate, 2);
+            match (same_verb, distance) {
+                (true, distance) => Some((0, distance.unwrap_or(usize::MAX), candidate)),
+                (false, Some(distance)) => Some((1, distance, candidate)),
+                (false, None) => None,
+            }
+        })
+        .collect();
+    ranked.sort();
+    ranked
+        .into_iter()
+        .take(MAX_SUGGESTIONS)
+        .map(|(_, _, name)| name.clone())
+        .collect()
+}
+
+fn leading_verb(name: &str) -> &str {
+    name.split('.').next().unwrap_or(name)
+}
+
+/// The edit distance between `a` and `b` when it is at most `max`; `None` otherwise. The current
+/// row's minimum is checked after every row, so a distant pair exits before the full table.
+fn bounded_edit_distance(a: &str, b: &str, max: usize) -> Option<usize> {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a.len().abs_diff(b.len()) > max {
+        return None;
+    }
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    for (row, a_char) in a.iter().enumerate() {
+        let mut current = vec![row + 1; b.len() + 1];
+        let mut row_min = current[0];
+        for (column, b_char) in b.iter().enumerate() {
+            let substitution = previous[column] + usize::from(a_char != b_char);
+            current[column + 1] = (previous[column + 1] + 1)
+                .min(current[column] + 1)
+                .min(substitution);
+            row_min = row_min.min(current[column + 1]);
+        }
+        if row_min > max {
+            return None;
+        }
+        previous = current;
+    }
+    (previous[b.len()] <= max).then_some(previous[b.len()])
+}
+
+fn unknown_tool_text(tools: &crate::tools::ToolRegistry, name: &str) -> String {
+    let suggestions = tool_name_suggestions(name, &tools.names());
+    if suggestions.is_empty() {
+        format!("tool `{name}` is not registered")
+    } else {
+        let names = suggestions
+            .iter()
+            .map(|suggestion| format!("`{suggestion}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("tool `{name}` is not registered; did you mean: {names}?")
     }
 }
 
@@ -4681,19 +5140,20 @@ async fn run_tool_once(
     let elapsed = move || started.elapsed().as_millis() as u64;
 
     let Some(tool) = inner.tools.get(&call.name) else {
+        let content = unknown_tool_text(&inner.tools, &call.name);
         inner.emit(RuntimeEvent::ToolFinished {
             session: session.id.clone(),
             call: call.id.clone(),
             name: call.name.clone(),
             ok: false,
             summary: "not registered".into(),
-            content: format!("tool `{}` is not registered", call.name),
+            content: content.clone(),
             resource: String::new(),
             arguments: arguments_text.clone(),
             cwd: cwd.clone(),
             duration_ms: elapsed(),
         });
-        return (format!("tool `{}` is not registered", call.name), false);
+        return (content, false);
     };
 
     if !inner.tools.is_enabled(&call.name) {
@@ -4782,7 +5242,7 @@ async fn run_tool_once(
             ..request
         },
         Err(err) => {
-            let text = tool_error_text(&call.name, &err);
+            let text = tool_error_text(&call.name, &err, &tool.spec());
             inner.emit(RuntimeEvent::ToolFinished {
                 session: session.id.clone(),
                 call: call.id.clone(),
@@ -5120,7 +5580,7 @@ async fn run_tool_once(
     inner.workers.beat(&session.id);
     let (mut content, mut ok) = match joined {
         Ok(Ok(output)) => (output.content, output.ok),
-        Ok(Err(err)) => (tool_error_text(&call.name, &err), false),
+        Ok(Err(err)) => (tool_error_text(&call.name, &err, &tool.spec()), false),
         Err(err) => (format!("tool task failed: {err}"), false),
     };
 
@@ -5457,13 +5917,20 @@ async fn assemble_context(
         text.push_str(&catalog_text);
         prefix.push(Message::text(Role::System, text, Trust::External));
     }
-    for (name, instructions) in &activation.bodies {
+    for skill in &activation.bodies {
         labels.push("active skill");
-        session.note_context_artifacts(std::iter::once(format!("skill:{name}")));
+        session.note_context_artifacts(std::iter::once(format!("skill:{}", skill.name)));
+        // A skill that declares the tools it needs gets them admitted into this
+        // request, exactly as an explicit `skill.load` does. Without this the
+        // instructions could tell the model to use a tool that is not advertised.
+        for tool in &skill.allowed_tools {
+            let _ = inner.tools.get(tool);
+        }
         prefix.push(Message::text(
             Role::System,
             format!(
-                "Skill `{name}` applies to this request; follow its instructions.\n\n{instructions}"
+                "Skill `{}` applies to this request; follow its instructions.\n\n{}",
+                skill.name, skill.instructions
             ),
             Trust::External,
         ));
@@ -6525,12 +6992,88 @@ mod tests {
     use crate::tools::{Tool, ToolContext, ToolOutput};
     use std::collections::VecDeque;
     use std::path::Path;
+
+    #[test]
+    fn only_a_real_check_runner_counts_as_verification() {
+        assert!(command_looks_like_check("cargo test --workspace"));
+        assert!(command_looks_like_check("cd crates/core && cargo test"));
+        assert!(command_looks_like_check(
+            "RUSTFLAGS='-D warnings' cargo clippy --all-targets"
+        ));
+        assert!(command_looks_like_check("npm test"));
+        assert!(command_looks_like_check("pytest -q"));
+        assert!(command_looks_like_check("./gradlew test"));
+        assert!(command_looks_like_check("make check"));
+        assert!(!command_looks_like_check("echo test"));
+        assert!(!command_looks_like_check("git commit -m 'fix tests'"));
+        assert!(!command_looks_like_check("ls build"));
+    }
+
+    /// The recorded exit status is the whole line's, so a check that is not the last command is
+    /// never evidence: `|| true` and a pipe can make a failed test exit zero, and an earlier
+    /// non-`cd` command can mask or replace it. Only `cd ... && check` is accepted.
+    #[test]
+    fn a_check_must_be_the_last_command_and_not_masked() {
+        assert!(command_looks_like_check("cargo test"));
+        assert!(command_looks_like_check("cd crates/x && cargo test"));
+        assert!(command_looks_like_check("pytest -q"));
+        assert!(!command_looks_like_check("cargo test || true"));
+        assert!(!command_looks_like_check("cargo test | tail"));
+        assert!(!command_looks_like_check("echo hi && cargo test"));
+        assert!(!command_looks_like_check("cargo test && echo done"));
+        assert!(!command_looks_like_check("cargo test; echo done"));
+        assert!(!command_looks_like_check("cargo test &"));
+        assert!(!command_looks_like_check("echo test"));
+    }
     use std::sync::Mutex;
     use tokio::sync::broadcast;
     use vikram_contracts::{ActionKind, PermissionRequest, SessionId, SideEffect, VikramError};
 
     fn call(name: &str, arguments: serde_json::Value) -> ToolCall {
         ToolCall::new(name, arguments)
+    }
+
+    #[test]
+    fn an_unknown_tool_call_suggests_real_names_from_the_registry() {
+        let registry = crate::tools::ToolRegistry::with_builtins_ignoring_home();
+        let suggestions = tool_name_suggestions("fs.reed", &registry.names());
+        assert_eq!(
+            suggestions.first().map(String::as_str),
+            Some("fs.read"),
+            "the closest same-verb name leads: {suggestions:?}"
+        );
+        assert!(
+            suggestions.len() <= 3,
+            "at most three suggestions: {suggestions:?}"
+        );
+        let registered = registry.names();
+        assert!(
+            suggestions.iter().all(|name| registered.contains(name)),
+            "every suggestion is a live registry name: {suggestions:?}"
+        );
+
+        let text = unknown_tool_text(&registry, "fs.reed");
+        assert!(
+            text.starts_with("tool `fs.reed` is not registered; did you mean:"),
+            "{text}"
+        );
+        assert!(text.contains("`fs.read`"), "{text}");
+    }
+
+    #[test]
+    fn a_tool_input_error_carries_the_expected_arguments_and_example() {
+        let registry = crate::tools::ToolRegistry::with_builtins_ignoring_home();
+        let tool = registry.get("fs.read").expect("fs.read is registered");
+        let err = VikramError::ToolInput("missing required argument `path`".into());
+        let text = tool_error_text("fs.read", &err, &tool.spec());
+        assert!(
+            text.contains(r#"required: ["path"]"#),
+            "the expected shape is named: {text}"
+        );
+        assert!(
+            text.contains(r#"{"path":"<string>"}"#),
+            "a minimal example is shown: {text}"
+        );
     }
 
     #[test]
@@ -8590,9 +9133,18 @@ mod tests {
             .inner
             .spool_output(&session_id, "call-7", body.clone());
         assert!(digested.chars().count() < body.chars().count());
+        let first = digested.lines().next().unwrap_or_default();
         assert!(
-            digested.starts_with("HEAD"),
-            "the front of the result survives"
+            first.starts_with("[output cut:") && first.contains("output.read(id=\"call-7\""),
+            "the continuation marker leads and names the spool handle: {digested}"
+        );
+        assert!(
+            first.contains("offset=") && first.contains("limit="),
+            "the marker names how to page the omitted span: {digested}"
+        );
+        assert!(
+            digested.contains("HEAD"),
+            "the front of the result survives: {digested}"
         );
         assert!(
             digested.contains("TAIL"),
@@ -9754,6 +10306,33 @@ mod tests {
         assert!(!live.is_busy());
     }
 
+    /// An empty queue still owes the slot back: the drain releases the claim and leaves nothing
+    /// pending. The race the second dequeue closes cannot be scheduled deterministically (it is a
+    /// window between two calls, not an observable state), so this pins the invariant around it.
+    #[tokio::test]
+    async fn an_empty_follow_up_queue_releases_the_slot() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let runtime = Runtime::start_with_provider(
+            config_for(dir.path()),
+            Arc::new(ScriptedProvider::new(vec![])),
+        )
+        .await
+        .expect("runtime starts");
+        let handle = runtime.handle();
+        let session = named_session(&handle);
+        let live = handle.inner.session(&session).expect("live session");
+        live.claim_turn();
+
+        drain_follow_up(&handle.inner, &live, None);
+
+        assert!(
+            !live.turn_claimed(),
+            "an empty queue must hand the slot back"
+        );
+        assert_eq!(live.queue_len(), 0, "nothing was waiting");
+    }
+
     /// A panicked turn still owes the queue its drain: the follow-up the operator already sent
     /// must run, not sit behind a turn that no longer exists. The provider panics every time, so
     /// the drained follow-up ends the same way — what matters is that it ran and freed the slot.
@@ -9844,6 +10423,20 @@ mod tests {
         assert_eq!(
             key(serde_json::json!({"content": "x"})),
             Some("write:fs.write".to_owned()),
+        );
+        // A read and a write of the same file must not run together: the read would
+        // observe a half-written file.
+        assert_eq!(
+            conflict_key(
+                &inner,
+                &call("fs.read", serde_json::json!({"path": "out/report.txt"}))
+            ),
+            key(serde_json::json!({"path": "out/report.txt"})),
+        );
+        // A move's destination is part of its footprint, not only its source.
+        assert_ne!(
+            key(serde_json::json!({"path": "out/a.txt", "to": "out/b.txt"})),
+            key(serde_json::json!({"path": "out/a.txt"})),
         );
     }
 
@@ -11880,8 +12473,17 @@ mod tests {
         tools: Vec<Box<dyn Tool>>,
         requests: &[&str],
     ) -> (crate::runtime::RuntimeHandle, Vec<Vec<Message>>) {
+        run_turns_with(config_for(dir), provider, tools, requests).await
+    }
+
+    async fn run_turns_with(
+        config: Config,
+        provider: Arc<ScriptedProvider>,
+        tools: Vec<Box<dyn Tool>>,
+        requests: &[&str],
+    ) -> (crate::runtime::RuntimeHandle, Vec<Vec<Message>>) {
         let model: Arc<dyn Provider> = provider.clone();
-        let runtime = Runtime::start_with_provider(config_for(dir), model)
+        let runtime = Runtime::start_with_provider(config, model)
             .await
             .expect("runtime starts");
         let handle = runtime.handle();
@@ -13084,8 +13686,10 @@ mod tests {
                 finished(),
             ],
         ]));
-        let (handle, requests) = run_turns(
-            dir.path(),
+        let mut config = config_for(dir.path());
+        config.context.strict_completion = false;
+        let (handle, requests) = run_turns_with(
+            config,
             provider,
             vec![Box::new(NamedProbeTool("fs.write"))],
             &["write the parser"],
@@ -13167,8 +13771,10 @@ mod tests {
                 finished(),
             ],
         ]));
-        let (handle, requests) = run_turns(
-            dir.path(),
+        let mut config = config_for(dir.path());
+        config.context.strict_completion = false;
+        let (handle, requests) = run_turns_with(
+            config,
             provider,
             vec![Box::new(NamedProbeTool("fs.write"))],
             &["write the parser"],
@@ -13185,6 +13791,108 @@ mod tests {
             assistant_texts(&handle, &requests_first_session(&handle)),
             vec!["fourth stop".to_owned()],
             "the collected final answer is delivered after the budget"
+        );
+    }
+
+    /// Strict completion: the answer is still committed, but a turn whose edit was never checked
+    /// is not reported as completed. The journal carries the counts a script can act on.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn strict_completion_refuses_an_unverified_answer() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let write = ToolCall::new("fs.write", serde_json::json!({"path": "src/lib.rs"}));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ProviderEvent::ToolCall(write), finished()],
+            vec![
+                ProviderEvent::TextDelta("wrote it, nothing checked".into()),
+                finished(),
+            ],
+        ]));
+        let mut config = config_for(dir.path());
+        config.context.strict_completion = true;
+        config.verification_nudge_limit = 0;
+        let (handle, requests) = run_turns_with(
+            config,
+            provider,
+            vec![Box::new(NamedProbeTool("fs.write"))],
+            &["write the parser"],
+        )
+        .await;
+
+        assert_eq!(requests.len(), 2, "the edit, then the answer");
+        let session = requests_first_session(&handle);
+        assert_eq!(
+            assistant_texts(&handle, &session),
+            vec!["wrote it, nothing checked".to_owned()],
+            "the answer is committed rather than dropped"
+        );
+        assert_eq!(
+            handle
+                .inner
+                .session(&session)
+                .expect("session")
+                .last_outcome(),
+            Some(TurnOutcome::BudgetExhausted),
+            "an unverified edit is not a completed turn"
+        );
+        let records: Vec<_> = journaled(&handle, &session, RecordKind::Status)
+            .into_iter()
+            .filter(|payload| payload.get("completion_unverified").is_some())
+            .collect();
+        assert_eq!(records.len(), 1, "one verdict record: {records:?}");
+        assert_eq!(records[0]["edits"], 1);
+        assert_eq!(records[0]["verify_attempts"], 0);
+        let evidence = last_completion_evidence(&session);
+        assert!(!evidence.verified);
+        assert_eq!(evidence.edits, 1);
+        assert_eq!(evidence.verify_attempts, 0);
+    }
+
+    /// The hard ceiling is a wall, not the soft `max_steps` notice: once enough provider rounds
+    /// have completed, the turn stops before sending another one and keeps the answer it held.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_hard_step_limit_stops_a_runaway_turn() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let write = ToolCall::new("fs.write", serde_json::json!({"path": "src/lib.rs"}));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ProviderEvent::ToolCall(write.clone()), finished()],
+            vec![ProviderEvent::ToolCall(write), finished()],
+            vec![
+                ProviderEvent::TextDelta("a third round that must never be sent".into()),
+                finished(),
+            ],
+        ]));
+        let mut config = config_for(dir.path());
+        config.context.hard_step_limit = 2;
+        let (handle, requests, notices) = run_one_turn_with(
+            config,
+            provider,
+            vec![Box::new(NamedProbeTool("fs.write"))],
+            "write the parser",
+        )
+        .await;
+
+        assert_eq!(
+            requests.len(),
+            2,
+            "two completed provider rounds, then the wall"
+        );
+        assert_eq!(
+            handle
+                .inner
+                .session(&requests_first_session(&handle))
+                .expect("session")
+                .last_outcome(),
+            Some(TurnOutcome::BudgetExhausted)
+        );
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.contains("hard step limit reached (2 provider rounds)")),
+            "the notice names the limit: {notices:?}"
         );
     }
 

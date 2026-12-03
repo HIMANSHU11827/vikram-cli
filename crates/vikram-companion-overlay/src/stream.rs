@@ -145,7 +145,7 @@ impl Stream {
                     return;
                 }
                 self.begin(session.as_str(), "");
-                self.commit(&committed_text(message));
+                self.commit(&committed_text(message), event.ts_ms);
             }
             EventKind::PlanUpdated { session, plan } => match PlanCard::from_plan(plan) {
                 Some(card) => {
@@ -268,23 +268,33 @@ impl Stream {
 
     /// The committed form of the answer. The deltas have usually already shown it, so it is only
     /// folded in when it says something the bubble does not.
-    fn commit(&mut self, committed: &str) {
+    ///
+    /// A commit is a source of text like a delta: when the typing head had caught up, the new
+    /// characters are scheduled from `ts_ms`, so an answer whose only source is `MessageCommitted`
+    /// still types at the documented rate instead of landing in one frame.
+    fn commit(&mut self, committed: &str, ts_ms: u64) {
         let committed = committed.trim();
         if committed.is_empty() || self.text.ends_with(committed) {
             return;
         }
+        // The head is at the end of the text exactly when every character so far has been typed.
+        // Measure before the text grows, the same as `append`.
+        let caught_up = self.head_at == self.text.len();
         if committed.starts_with(self.text.as_str()) {
             // The fuller form of what is on screen: the prefix — and the typing head inside it —
             // are unchanged, so only the tail is new.
             self.text.clear();
             self.text.push_str(committed);
-            self.trim_tail();
-            return;
+        } else {
+            if !self.text.is_empty() {
+                self.text.push('\n');
+            }
+            self.text.push_str(committed);
         }
-        if !self.text.is_empty() {
-            self.text.push('\n');
+        if caught_up {
+            let due = ts_ms.saturating_mul(1_000).saturating_add(MICROS_PER_CHAR);
+            self.at_us = self.at_us.max(due);
         }
-        self.text.push_str(committed);
         self.trim_tail();
     }
 
@@ -524,6 +534,68 @@ mod tests {
             start + 20,
         ));
         assert_eq!(stream.text, "the answer\nand the second half");
+    }
+
+    #[test]
+    fn a_commit_that_is_the_only_source_still_types_at_the_documented_rate() {
+        let mut stream = Stream::new();
+        let start = 2_000;
+        let text = "a".repeat(PROSE_CHARS_PER_SEC as usize * 2);
+        stream.absorb(&timed(
+            RuntimeEvent::MessageCommitted {
+                session: session(),
+                message: Message::text(Role::Assistant, text, vikram_contracts::Trust::Model),
+            },
+            start,
+        ));
+
+        assert_eq!(
+            stream
+                .view(start)
+                .expect("a commit opens a bubble")
+                .visible_chars,
+            0,
+            "the committed answer does not land whole in one frame"
+        );
+        assert_eq!(
+            stream.view(start + 1_000).unwrap().visible_chars as u64,
+            PROSE_CHARS_PER_SEC,
+            "a commit types at the same rate a delta does"
+        );
+    }
+
+    #[test]
+    fn a_longer_commit_types_the_new_tail_instead_of_showing_it_at_once() {
+        let mut stream = Stream::new();
+        let start = 5_000;
+        stream.absorb(&timed(
+            RuntimeEvent::StreamDelta {
+                session: session(),
+                turn: turn(),
+                text: "abc".into(),
+            },
+            start,
+        ));
+        // The deltas have caught up: all three characters are out.
+        assert_eq!(stream.view(start + 100).expect("a bubble").visible_chars, 3);
+
+        stream.absorb(&timed(
+            RuntimeEvent::MessageCommitted {
+                session: session(),
+                message: Message::text(Role::Assistant, "abcdef", vikram_contracts::Trust::Model),
+            },
+            start + 200,
+        ));
+        assert_eq!(
+            stream.view(start + 200).unwrap().visible_chars,
+            3,
+            "the longer commit's tail waits its turn"
+        );
+        assert_eq!(
+            stream.view(start + 1_200).unwrap().visible_chars,
+            6,
+            "and then it types out from the old head"
+        );
     }
 
     #[test]

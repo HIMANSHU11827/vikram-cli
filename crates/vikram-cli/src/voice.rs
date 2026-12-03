@@ -15,8 +15,8 @@ use vikram_contracts::SessionId;
 use vikram_runtime::config::Config;
 use vikram_voice::{
     AsrBackend, AsrEngineChoice, Hub, OPENAI_PATH, Quant, Recognizer, SttProvider, TtsProvider,
-    VoiceConfig, VoiceError, VoiceRecognizer, VoiceSession, probe, stt_endpoint_of, stt_model_of,
-    tts_base_of, tts_model_of, tts_voice_of,
+    VoiceConfig, VoiceError, VoiceRecognizer, VoiceSession, WavoRecognizer, probe, stt_endpoint_of,
+    stt_model_of, tts_base_of, tts_model_of, tts_voice_of,
 };
 
 use crate::chat;
@@ -49,6 +49,10 @@ pub enum VoiceAction {
         /// saved — use `voice config set stt_provider` to keep it.
         #[arg(long, value_name = "BACKEND")]
         backend: Option<String>,
+        /// Print one JSON object instead of prose: the text, the detected language when the
+        /// engine names it, the clip's duration, and token timings when the engine exposes them.
+        #[arg(long)]
+        json: bool,
     },
     /// Record one utterance locally and print its transcript.
     Listen {
@@ -106,10 +110,13 @@ pub enum VoiceAction {
         #[command(flatten)]
         overrides: OverrideArgs,
     },
-    /// List the audio input and output devices this machine offers; the first of each list is
-    /// the system default. Names are what `voice config set voice.input_device` /
-    /// `voice.output_device` accept.
-    Devices,
+    /// List the audio input and output devices this machine offers. Names are what
+    /// `voice config set voice.input_device` / `voice.output_device` accept.
+    Devices {
+        /// Print `{"inputs":[...],"outputs":[...]}` instead of the text listing.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show or change the saved voice configuration.
     Config {
         #[command(subcommand)]
@@ -1001,21 +1008,13 @@ pub async fn chat(runtime_config: Config, action: VoiceAction) -> Result<(), Str
 
 pub fn run(action: VoiceAction) -> Result<(), String> {
     match action {
-        VoiceAction::Devices => {
-            for (label, devices) in [
-                ("input", vikram_voice::input_devices()),
-                ("output", vikram_voice::output_devices()),
-            ] {
-                println!("{label}:");
-                match devices {
-                    Ok(names) if names.is_empty() => println!("  (none)"),
-                    Ok(names) => {
-                        for (index, name) in names.iter().enumerate() {
-                            let tag = if index == 0 { " (default)" } else { "" };
-                            println!("  {name}{tag}");
-                        }
-                    }
-                    Err(err) => println!("  unavailable: {err}"),
+        VoiceAction::Devices { json } => {
+            let devices = vikram_voice::devices();
+            if json {
+                println!("{}", devices.to_json());
+            } else {
+                for line in devices.lines() {
+                    println!("{line}");
                 }
             }
             Ok(())
@@ -1053,6 +1052,7 @@ pub fn run(action: VoiceAction) -> Result<(), String> {
             asr_model,
             repeat,
             backend,
+            json,
         } => {
             let base = VoiceConfig::load().map_err(|err| err.to_string())?;
             let mut config = config(&base, true, asr_model, None, None, &OverrideArgs::default());
@@ -1068,6 +1068,45 @@ pub fn run(action: VoiceAction) -> Result<(), String> {
             }
             let bytes = std::fs::read(&file).map_err(|err| format!("{}: {err}", file.display()))?;
             let pcm = wav_pcm(&bytes)?;
+            // The clip's length in milliseconds at the 16 kHz wav_pcm has already required.
+            let duration_ms = pcm.len() as u64 * 1000 / 16_000;
+            // wavo is the one local engine that hands back token starts. Cactus, webspeech and
+            // the cloud providers return text only, so their --json has no token list rather than
+            // timings this layer would have to invent.
+            let wavo_timings = json
+                && SttProvider::parse(&config.stt_provider) == Some(SttProvider::Local)
+                && config.asr_engine == AsrEngineChoice::Wavo;
+            if wavo_timings {
+                if !config.stt_enabled {
+                    return Err(VoiceError::SttDisabled.to_string());
+                }
+                let mut recognizer =
+                    WavoRecognizer::from_config(&config).map_err(|err| err.to_string())?;
+                for run in 1..=repeat.max(1) {
+                    let started = std::time::Instant::now();
+                    let shaped = recognizer
+                        .transcribe_json(&pcm, duration_ms)
+                        .map_err(|err| err.to_string())?;
+                    let elapsed = started.elapsed();
+                    println!("{shaped}");
+                    eprintln!(
+                        "run {run}: {} samples in {:.0} ms",
+                        pcm.len(),
+                        elapsed.as_secs_f64() * 1000.0
+                    );
+                }
+                return Ok(());
+            }
+            if json {
+                eprintln!(
+                    "voice: {} exposes no token timings; --json has text and duration only",
+                    if SttProvider::parse(&config.stt_provider) == Some(SttProvider::Local) {
+                        config.asr_engine.as_str()
+                    } else {
+                        config.stt_provider.trim()
+                    }
+                );
+            }
             let mut engine = VoiceRecognizer::new(&config);
             for run in 1..=repeat.max(1) {
                 let started = std::time::Instant::now();
@@ -1083,9 +1122,21 @@ pub fn run(action: VoiceAction) -> Result<(), String> {
                     }
                 };
                 let elapsed = started.elapsed();
-                match text {
-                    Some(text) => println!("{text}"),
-                    None => println!("(no speech)"),
+                if json {
+                    let text = text.as_deref().unwrap_or("");
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "text": text,
+                            "language": serde_json::Value::Null,
+                            "duration_ms": duration_ms,
+                        })
+                    );
+                } else {
+                    match text {
+                        Some(text) => println!("{text}"),
+                        None => println!("(no speech)"),
+                    }
                 }
                 eprintln!(
                     "run {run}: {} samples in {:.0} ms",

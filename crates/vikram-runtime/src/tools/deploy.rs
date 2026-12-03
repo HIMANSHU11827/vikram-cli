@@ -119,6 +119,17 @@ impl Tool for DeployRun {
                  as shell.run, which asks for approval of exactly that command"
             )));
         }
+        // Every step is a command the operator did not type. Judge each one through
+        // the same scoped policy path `shell.run` uses before running any of them:
+        // the declaration's path is not the effect, and a worker's file scope must
+        // still bound the commands its declarations can execute.
+        for step in declaration.steps.iter().chain(declaration.rollback.iter()) {
+            if let Some(reason) = command_refused_by_policy(step, ctx) {
+                return Ok(refused(format!(
+                    "deploy step `{step}` was refused by policy: {reason}"
+                )));
+            }
+        }
 
         let total = declaration.steps.len();
         let cwd_display = cwd.display();
@@ -261,6 +272,33 @@ struct StepOutcome {
 /// One step, run the way `shell.run` runs a command: through the host shell, wrapped by the OS
 /// sandbox, on a deadline that kills the process group, with its output bounded before it joins
 /// the report.
+/// The policy verdict for one declared step, or `None` when there is no live
+/// runtime to ask (a direct tool call). A step that requires approval is refused:
+/// a tool cannot prompt mid-deploy, and running it unasked is the bypass.
+fn command_refused_by_policy(step: &str, ctx: &ToolContext) -> Option<String> {
+    let runtime = ctx.runtime.as_ref()?;
+    let session = ctx.session.as_ref().and_then(|id| runtime.session(id));
+    let scope = session
+        .as_ref()
+        .map(|session| session.capability_scope())
+        .unwrap_or_default();
+    let depth = session.as_ref().map(|session| session.depth()).unwrap_or(0);
+    let request = PermissionRequest::new(
+        ActionKind::Execute,
+        "shell.run",
+        step.to_owned(),
+        SideEffect::ExternalChange,
+        Trust::Model,
+    );
+    match runtime.judge_scoped(&request, &scope, depth) {
+        vikram_contracts::Decision::Allow => None,
+        vikram_contracts::Decision::Deny { reason } => Some(reason),
+        vikram_contracts::Decision::RequireApproval { reason, .. } => Some(format!(
+            "{reason} (deploy.run cannot ask; run the step as shell.run)"
+        )),
+    }
+}
+
 fn run_step(command: &str, cwd: &Path, ctx: &ToolContext) -> StepOutcome {
     let (program, args) = shell_invocation(command);
     let mut cmd = std::process::Command::new(&program);

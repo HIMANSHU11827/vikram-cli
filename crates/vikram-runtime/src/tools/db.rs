@@ -56,11 +56,12 @@ impl Tool for DbBackup {
     }
 
     fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
-        let path = arg_str(args, "path")?;
+        // The backup is written at `to`; the source is only read.
+        let to = arg_str(args, "to")?;
         Ok(PermissionRequest::new(
             ActionKind::Write,
             "db.backup",
-            path,
+            to,
             SideEffect::LocalMutation,
             Trust::Model,
         ))
@@ -402,7 +403,10 @@ mod tests {
         assert_eq!(request.action, ActionKind::Write);
         assert_eq!(request.side_effect, SideEffect::LocalMutation);
         assert_eq!(request.verb, "db.backup");
-        assert_eq!(request.resource, "app.db");
+        assert_eq!(
+            request.resource, "backups",
+            "the permission names the path that is written, not the source"
+        );
     }
 
     #[test]

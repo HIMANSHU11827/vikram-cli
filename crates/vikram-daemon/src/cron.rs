@@ -20,6 +20,11 @@ use std::fmt;
 use crate::time::{self, Civil, Millis, Zone};
 use crate::triggers::Trigger;
 
+/// How many upcoming slots `cron show --upcoming` prints when no count is given.
+pub const UPCOMING_DEFAULT: usize = 5;
+/// The most slots one `cron show --upcoming` may ask for, so a typo cannot print a century.
+pub const UPCOMING_MAX: usize = 50;
+
 /// Why a schedule string could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScheduleError {
@@ -199,6 +204,25 @@ impl Schedule {
             // An event has no next slot: it fires when the event does, or not at all.
             Schedule::Event { .. } => None,
         }
+    }
+
+    /// The next `count` runs strictly after `after`, in order and without writing anything.
+    ///
+    /// This is the same calculation `next_after` uses, applied repeatedly with the previous slot
+    /// as the new cursor. A one-time schedule therefore yields one slot and an event subscription
+    /// yields none, rather than pretending to know when an event will arrive. Callers cap `count`
+    /// themselves; [`UPCOMING_MAX`] is the ceiling the CLI uses.
+    pub fn upcoming_after(&self, after: Millis, count: usize) -> Vec<Millis> {
+        let mut slots = Vec::with_capacity(count.min(UPCOMING_MAX));
+        let mut cursor = after;
+        for _ in 0..count {
+            let Some(at) = self.next_after(cursor) else {
+                break;
+            };
+            slots.push(at);
+            cursor = at;
+        }
+        slots
     }
 
     /// What this schedule means, in words, for `cron list` and `cron show`.
@@ -721,6 +745,63 @@ mod tests {
         ] {
             assert_eq!(Schedule::parse(spec, Zone::Utc, now).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn upcoming_slots_for_a_fixed_period_are_each_next_hour() {
+        let now = at(2026, 11, 3, 21, 7);
+        let schedule = Schedule::parse("every 1h", Zone::Utc, now).unwrap();
+        let slots = schedule.upcoming_after(now, 5);
+        assert_eq!(
+            slots,
+            vec![
+                at(2026, 11, 3, 22, 7),
+                at(2026, 11, 3, 23, 7),
+                at(2026, 11, 4, 0, 7),
+                at(2026, 11, 4, 1, 7),
+                at(2026, 11, 4, 2, 7),
+            ],
+            "every 1h keeps its anchor and rolls past midnight"
+        );
+        assert_eq!(slots.len(), UPCOMING_DEFAULT, "the default is five slots");
+        assert_eq!(UPCOMING_MAX, 50);
+    }
+
+    #[test]
+    fn upcoming_slots_for_a_cron_expression_are_the_next_matching_minutes() {
+        let now = at(2026, 11, 3, 21, 7);
+        let schedule = Schedule::parse("0 9 * * *", Zone::Utc, now).unwrap();
+        let slots = schedule.upcoming_after(now, 5);
+        assert_eq!(
+            slots,
+            vec![
+                at(2026, 11, 4, 9, 0),
+                at(2026, 11, 5, 9, 0),
+                at(2026, 11, 6, 9, 0),
+                at(2026, 11, 7, 9, 0),
+                at(2026, 11, 8, 9, 0),
+            ],
+            "the next five daily nine-o'clock runs"
+        );
+
+        let every_ten = Schedule::parse("*/10 * * * *", Zone::Utc, now).unwrap();
+        assert_eq!(
+            every_ten.upcoming_after(now, 3),
+            vec![
+                at(2026, 11, 3, 21, 10),
+                at(2026, 11, 3, 21, 20),
+                at(2026, 11, 3, 21, 30),
+            ]
+        );
+    }
+
+    #[test]
+    fn upcoming_slots_stop_when_there_is_nothing_left_to_run() {
+        let now = at(2026, 11, 3, 21, 7);
+        let once = Schedule::parse("in 30m", Zone::Utc, now).unwrap();
+        assert_eq!(once.upcoming_after(now, 5), vec![now + 1_800_000]);
+        let event = Schedule::parse("on postbox", Zone::Utc, now).unwrap();
+        assert!(event.upcoming_after(now, 5).is_empty());
     }
 
     #[test]

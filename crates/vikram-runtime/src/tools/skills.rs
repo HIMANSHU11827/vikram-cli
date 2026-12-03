@@ -111,6 +111,21 @@ impl Tool for SkillLoad {
                 content: format!("skill `{name}` is disabled"),
                 ok: false,
             }),
+            Some(skill) if !skill.trust.allows_activation() => Ok(ToolOutput {
+                content: format!(
+                    "skill `{name}` is untrusted ({}) and cannot be loaded",
+                    skill.trust.label()
+                ),
+                ok: false,
+            }),
+            Some(skill) if !skill.loaded || skill.instructions.trim().is_empty() => {
+                Ok(ToolOutput {
+                    content: format!(
+                        "skill `{name}` could not be loaded (invalid frontmatter or empty instructions)"
+                    ),
+                    ok: false,
+                })
+            }
             Some(skill) => {
                 let tools = ctx.runtime.as_ref().map(|runtime| &runtime.tools);
                 let admitted = admit_declared(tools, &skill.allowed_tools);
@@ -289,6 +304,24 @@ impl Tool for SkillRead {
         let name = arg_str(args, "name")?;
         let rel = arg_str(args, "path")?;
         let reg = registry(ctx);
+        match reg.get(&name) {
+            None => {
+                return Ok(ToolOutput {
+                    content: format!("skill not found: {name}"),
+                    ok: false,
+                });
+            }
+            Some(skill) if !skill.trust.allows_activation() => {
+                return Ok(ToolOutput {
+                    content: format!(
+                        "skill `{name}` is untrusted ({}) and its resources cannot be read",
+                        skill.trust.label()
+                    ),
+                    ok: false,
+                });
+            }
+            Some(_) => {}
+        }
         match reg.read_resource(&name, &rel) {
             Ok(content) => Ok(ToolOutput {
                 content: carried(content, ctx),

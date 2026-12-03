@@ -1,6 +1,8 @@
-//! The command line: five flags, hand-parsed so the parse errors are ours.
+//! The command line: the flags, hand-parsed so the parse errors are ours.
 
 use std::fmt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::bridge;
@@ -34,7 +36,7 @@ vikram-companion-overlay — the Vikram companion as a click-through desktop sph
 
 usage: vikram-companion-overlay [--mode cursor|docked] [--connect [URL]] [--exit-after-secs N]
                              [--entrance materialize|crt|drop|none] [--size PX] [--unit U]
-                             [--reset-pin]
+                             [--dump-frame PATH.ppm] [--reset-pin] [--reduce-motion]
 
   --mode cursor|docked   where the sphere lives (default: cursor; set at launch)
   --connect [URL]        follow the event stream of a running `vikram link serve`
@@ -45,9 +47,13 @@ usage: vikram-companion-overlay [--mode cursor|docked] [--connect [URL]] [--exit
                          (default: materialize; none is the static start)
   --size PX              side of the square window in logical pixels (32..4096)
   --unit U               renderer unit, which sets the sphere radius (64..2000, default: 340)
+  --dump-frame PATH.ppm  render one default frame at the --unit/--size dimensions and write it
+                         as a binary PPM, then exit without opening a Wayland surface
   --reset-pin            ignore and delete the saved pin, docking bottom-right
   --auto-hide            fade the sphere away after a while with nothing happening
                          (default: it stays where it is)
+  --reduce-motion        freeze spin, ripple, breath and the thinking scan; keep the colour and
+                         the heart (default: full motion; VIKRAM_REDUCED_MOTION=1 does the same)
   -h, --help             print this text and exit
 ";
 
@@ -64,11 +70,15 @@ pub struct Args {
     /// An explicit window side, in logical pixels.
     pub size: Option<u32>,
     pub unit: f32,
+    /// Write one default frame to this PPM path and exit, before any Wayland surface is opened.
+    pub dump_frame: Option<PathBuf>,
     /// Forget the saved pin: the sphere docks bottom-right, and the file is deleted.
     pub reset_pin: bool,
     /// Fade away when nothing has happened for a while. Off by default: a companion that was
     /// turned on is meant to stay visible.
     pub auto_hide: bool,
+    /// Freeze the animated terms: spin, ripple, breath and the thinking scan.
+    pub reduced_motion: bool,
     pub help: bool,
 }
 
@@ -81,8 +91,10 @@ impl Default for Args {
             entrance: Entrance::default(),
             size: None,
             unit: DEFAULT_UNIT,
+            dump_frame: None,
             reset_pin: false,
             auto_hide: false,
+            reduced_motion: false,
             help: false,
         }
     }
@@ -160,8 +172,12 @@ where
         index += 1;
         match argument.as_str() {
             "-h" | "--help" => parsed.help = true,
+            "--dump-frame" => {
+                parsed.dump_frame = Some(PathBuf::from(value(&args, &mut index, "--dump-frame")?));
+            }
             "--reset-pin" => parsed.reset_pin = true,
             "--auto-hide" => parsed.auto_hide = true,
+            "--reduce-motion" => parsed.reduced_motion = true,
             "--mode" => {
                 let value = value(&args, &mut index, "--mode")?;
                 parsed.mode = Mode::parse(&value).ok_or(UnknownMode(value))?;
@@ -244,7 +260,36 @@ where
             other => return Err(ArgError::UnknownFlag(other.to_string())),
         }
     }
+    set_reduced_motion(parsed.reduced_motion);
     Ok(parsed)
+}
+
+/// The environment variable that asks for reduced motion when the flag is absent.
+pub const REDUCED_MOTION_ENV: &str = "VIKRAM_REDUCED_MOTION";
+
+/// Whether reduced motion was asked for: the flag wins, and `VIKRAM_REDUCED_MOTION=1` enables it
+/// when no flag was given. Any other environment value, or no value, leaves full motion on.
+pub fn reduced_motion_enabled(flag: bool, env: Option<&str>) -> bool {
+    flag || env.is_some_and(|value| value.trim() == "1")
+}
+
+/// The launch flag, recorded by [`parse`] and by `vikram companion`. It lives for the process
+/// because the surface has no other channel from the command line: the overlay binary's `main`
+/// builds its `Spec` from the parsed flags, and this is the one setting the surface reads itself.
+static LAUNCH_REDUCED_MOTION: AtomicBool = AtomicBool::new(false);
+
+/// Record the launch flag for the surface. Called once per process, before `surface::run`.
+pub fn set_reduced_motion(on: bool) {
+    LAUNCH_REDUCED_MOTION.store(on, Ordering::Relaxed);
+}
+
+/// The setting the surface should draw with: the recorded flag, or the environment when the flag
+/// was absent. Read once at start-up, so a frame never consults mutable state.
+pub fn requested_reduced_motion() -> bool {
+    reduced_motion_enabled(
+        LAUNCH_REDUCED_MOTION.load(Ordering::Relaxed),
+        std::env::var(REDUCED_MOTION_ENV).ok().as_deref(),
+    )
 }
 
 /// The value a flag needs, or the flag's name when it has none.
@@ -270,6 +315,8 @@ mod tests {
         assert_eq!(args.entrance, Entrance::Materialize, "the default entrance");
         assert_eq!(args.size, None);
         assert_eq!(args.unit, DEFAULT_UNIT);
+        assert_eq!(args.dump_frame, None, "no frame is written unless asked");
+        assert!(!args.reduced_motion, "motion is on unless asked for");
         assert!(!args.help);
     }
 
@@ -445,6 +492,17 @@ mod tests {
     }
 
     #[test]
+    fn a_dump_frame_path_is_parsed_and_needs_a_value() {
+        let args = parse(["--dump-frame", "/tmp/frame.ppm"]).unwrap();
+        assert_eq!(args.dump_frame, Some(PathBuf::from("/tmp/frame.ppm")));
+        assert_eq!(
+            parse(["--dump-frame"]).unwrap_err(),
+            ArgError::MissingValue("--dump-frame")
+        );
+        assert!(USAGE.contains("--dump-frame PATH.ppm"));
+    }
+
+    #[test]
     fn the_reset_pin_flag_is_off_by_default_and_turns_on_when_given() {
         assert!(!parse(Vec::<String>::new()).unwrap().reset_pin);
         assert!(parse(["--reset-pin"]).unwrap().reset_pin);
@@ -464,5 +522,46 @@ mod tests {
             parse(["--unit", "0"]).unwrap_err(),
             ArgError::BadNumber { .. }
         ));
+    }
+
+    #[test]
+    fn the_reduce_motion_flag_is_off_by_default_and_turns_on_when_given() {
+        assert!(!parse(Vec::<String>::new()).unwrap().reduced_motion);
+        assert!(parse(["--reduce-motion"]).unwrap().reduced_motion);
+        assert!(
+            USAGE.contains("--reduce-motion"),
+            "the usage text names the flag"
+        );
+        assert!(
+            !parse(["--reduce-motion"]).unwrap().help,
+            "--reduce-motion is not swallowed as a help flag"
+        );
+    }
+
+    #[test]
+    fn reduced_motion_is_the_flag_or_the_environment_one() {
+        assert!(!reduced_motion_enabled(false, None), "nothing asked for");
+        assert!(
+            reduced_motion_enabled(true, None),
+            "the flag alone is enough"
+        );
+        assert!(
+            reduced_motion_enabled(false, Some("1")),
+            "VIKRAM_REDUCED_MOTION=1 enables it without the flag"
+        );
+        assert!(
+            reduced_motion_enabled(false, Some(" 1 ")),
+            "the environment value is trimmed"
+        );
+        for off in ["0", "", "true", "yes", "2"] {
+            assert!(
+                !reduced_motion_enabled(false, Some(off)),
+                "{off:?} is not the documented 1"
+            );
+        }
+        assert!(
+            reduced_motion_enabled(true, Some("0")),
+            "the flag is not turned off by the environment"
+        );
     }
 }

@@ -9,7 +9,6 @@ description = "Messaging platform gateways for VIKRAM — ingress from chat plat
 
 [dependencies]
 vikram-contracts = { workspace = true }
-vikram-policy = { workspace = true }
 # vikram-runtime and vikram-store are NOT dependencies yet: the vikram-runtime
 # lib is mid-rewrite in the user's uncommitted WIP and does not compile.
 # The gateway foundation (event model, adapter trait, registry, access control,

@@ -223,6 +223,16 @@ pub struct Run {
     pub delivery_note: String,
 }
 
+impl Run {
+    /// How long the attempt took, when it finished and the clock did not go backwards. A running
+    /// attempt has no duration yet, and a finish before the start is not a negative span — it is
+    /// missing data, so both answer `None`.
+    pub fn duration_ms(&self) -> Option<u64> {
+        let elapsed = self.finished_ms?.checked_sub(self.started_ms)?;
+        u64::try_from(elapsed).ok()
+    }
+}
+
 /// The scheduler's database. Owns its own connection so the daemon can hold it for its whole life
 /// without contending with the TUI's store handle.
 #[derive(Clone, Debug)]
@@ -607,6 +617,24 @@ impl ScheduleStore {
 
     /// Finish a run and write what it means for the job — its status, a moved slot, or the
     /// switch going off — in one commit, so a crash cannot leave half of a settlement behind.
+    /// Failed runs since the last run that did not fail (ok or cancelled). This is
+    /// the retry chain length: retries occupy their own slots, so the number of
+    /// attempts cannot be read from one slot's `attempt` counter.
+    pub fn consecutive_failures(&self, job_id: &str) -> Result<u32, StoreError> {
+        let conn = self.lock();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM daemon_runs
+             WHERE job_id = ?1 AND status = 'failed'
+               AND rowid > COALESCE(
+                   (SELECT MAX(rowid) FROM daemon_runs
+                    WHERE job_id = ?1 AND status IN ('ok', 'cancelled')),
+                   0)",
+            params![job_id],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as u32)
+    }
+
     /// `next_run` moves the slot (a retry coming back sooner), `enabled` flips the switch; either
     /// may be absent when the job keeps what it had.
     #[allow(clippy::too_many_arguments)]
@@ -665,6 +693,7 @@ impl ScheduleStore {
         job_id: &str,
         error: &str,
         next: Option<Millis>,
+        disable_when_exhausted: bool,
         now: Millis,
     ) -> Result<(), StoreError> {
         let mut conn = self.lock();
@@ -678,7 +707,7 @@ impl ScheduleStore {
             "UPDATE daemon_jobs SET next_run_ms = ?2, updated_ms = ?3, last_status = 'skipped' WHERE id = ?1",
             params![job_id, next, now],
         )?;
-        if next.is_none() {
+        if next.is_none() && disable_when_exhausted {
             tx.execute(
                 "UPDATE daemon_jobs SET enabled = 0, updated_ms = ?2 WHERE id = ?1",
                 params![job_id, now],
@@ -1431,6 +1460,51 @@ mod tests {
                 .unwrap()
         );
     }
+    #[test]
+    fn a_run_reports_its_duration_only_when_it_finished_in_order() {
+        fn run(started_ms: Millis, finished_ms: Option<Millis>) -> Run {
+            Run {
+                id: "run_1".into(),
+                job_id: "job_1".into(),
+                slot_ms: started_ms,
+                attempt: 1,
+                started_ms,
+                finished_ms,
+                status: if finished_ms.is_some() {
+                    RunStatus::Ok
+                } else {
+                    RunStatus::Running
+                },
+                session: None,
+                output: String::new(),
+                error: String::new(),
+                delivery: Delivery::None,
+                delivery_note: String::new(),
+            }
+        }
+
+        assert_eq!(
+            run(1_000, None).duration_ms(),
+            None,
+            "a running attempt has no duration yet"
+        );
+        assert_eq!(
+            run(1_000, Some(4_500)).duration_ms(),
+            Some(3_500),
+            "a completed attempt lasts from start to finish"
+        );
+        assert_eq!(
+            run(1_000, Some(500)).duration_ms(),
+            None,
+            "a finish before the start is missing data, not a negative span"
+        );
+        assert_eq!(
+            run(1_000, Some(1_000)).duration_ms(),
+            Some(0),
+            "an instant finish is a duration of zero"
+        );
+    }
+
     #[test]
     fn a_column_added_later_is_given_to_a_home_written_before_it() {
         let dir = tempfile::TempDir::new().expect("temp dir");

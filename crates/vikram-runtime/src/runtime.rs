@@ -651,6 +651,38 @@ pub(crate) struct LearningState {
     pub evolution: std::sync::Mutex<vikram_evolution::EvolutionEngine>,
 }
 
+/// How much of one tool result the transcript may carry.
+///
+/// The configured ceiling is tuned for chatty tools, but `fs.read`, search,
+/// diffs and verification output are the evidence an edit is made from: cutting
+/// a 2,000-line read to ~75 head + ~75 tail leaves the model editing text it
+/// never saw. Those tools keep at least their own advertised budget.
+fn result_ceiling(call: &str, configured: usize) -> usize {
+    const EVIDENCE_CEILING: usize = 20_000;
+    if matches!(call, "fs.read" | "git.diff" | "verify" | "code.review")
+        || call.starts_with("search.")
+    {
+        configured.max(EVIDENCE_CEILING)
+    } else {
+        configured
+    }
+}
+
+#[cfg(test)]
+mod result_ceiling_tests {
+    use super::result_ceiling;
+
+    #[test]
+    fn evidence_tools_keep_their_own_budget() {
+        assert_eq!(result_ceiling("fs.read", 6_000), 20_000);
+        assert_eq!(result_ceiling("search.text", 6_000), 20_000);
+        assert_eq!(result_ceiling("git.diff", 6_000), 20_000);
+        assert_eq!(result_ceiling("verify", 6_000), 20_000);
+        assert_eq!(result_ceiling("shell.run", 6_000), 6_000);
+        assert_eq!(result_ceiling("fs.read", 30_000), 30_000);
+    }
+}
+
 pub(crate) struct RuntimeInner {
     pub config: std::sync::RwLock<Config>,
     pub store: Store,
@@ -2655,26 +2687,26 @@ impl RuntimeInner {
     /// The ceiling is `context.tool_output_ceiling`, so the operator's budget knob decides when a
     /// result is too big; the spooled text is what `output.read` serves back.
     pub fn spool_output(&self, session: &SessionId, call: &str, content: String) -> String {
-        use crate::compaction::digest_tool_output;
-        let ceiling = self
+        use crate::compaction::{digest_spooled_output, digest_tool_output};
+        let configured = self
             .config
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .context
             .tool_output_ceiling as usize;
+        let ceiling = result_ceiling(call, configured);
         let chars = content.chars().count();
         if chars <= ceiling {
             return content;
         }
-        let digested = digest_tool_output(&content, ceiling);
+        // Persist first: the handle is part of the digest's *first* line, and a marker that names
+        // an unwritten copy would be a promise with nothing behind it.
         match crate::spill::Spill::for_session(self.workspace.home(), session).write(call, &content)
         {
-            Some(handle) => format!(
-                "{digested}{}",
-                crate::spill::pointer(&handle, chars - ceiling)
-            ),
+            Some(handle) => digest_spooled_output(&content, ceiling, &handle),
             None => format!(
-                "{digested}\n\n[{} characters elided; no spool was available for this session]",
+                "{}\n\n[{} characters elided; no spool was available for this session]",
+                digest_tool_output(&content, ceiling),
                 chars - ceiling
             ),
         }
@@ -4661,6 +4693,21 @@ impl RuntimeHandle {
         self.submit_message(session, Message::user(text))
     }
 
+    /// Custom slash commands visible to this runtime: project `.vikram/commands/*.md` over user
+    /// `$VIKRAM_HOME/commands/*.md`.
+    pub fn custom_commands(&self) -> Vec<crate::custom_commands::CustomCommand> {
+        crate::custom_commands::discover(&self.inner.workspace_root, &crate::config::vikram_home())
+    }
+
+    /// Expand `/<name> <args>` into the prompt it stands for, or `None` when no such command
+    /// exists. The caller submits the result through the same path as a typed message.
+    pub fn expand_custom_command(&self, name: &str, args: &str) -> Option<String> {
+        self.custom_commands()
+            .into_iter()
+            .find(|command| command.name == name)
+            .map(|command| crate::custom_commands::expand(&command, args))
+    }
+
     /// Submit a turn the caller has already built, which is the only way an image reaches a model:
     /// [`Self::submit`] can only carry text.
     ///
@@ -5687,6 +5734,15 @@ impl RuntimeHandle {
         agent_session.set_bot(Some(profile.clone()), now_ms());
         agent_session.set_parent(Some(parent.id.clone()));
         agent_session.set_depth(depth);
+        // A delegated agent inherits the parent's capability envelope. Without this a
+        // worker whose brief permits `bot.run`/`hive.delegate` spawned an unrestricted
+        // child (all tools, whole-workspace file scope), widening the parent's scope
+        // through delegation. `None` stays `None`: an unscoped operator session was
+        // never narrowed to begin with.
+        let inherited_scope = parent.capability_scope();
+        if !inherited_scope.is_unrestricted() {
+            agent_session.set_capability_scope(Some(inherited_scope));
+        }
         let _ = self
             .inner
             .store

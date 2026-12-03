@@ -337,6 +337,10 @@ fn default_verification_nudge_limit() -> u32 {
     3
 }
 
+fn default_hard_step_limit() -> u32 {
+    120
+}
+
 /// A minute of silence from a model endpoint is already the wrong experience; ten is a hang.
 fn default_stream_silence_secs() -> u64 {
     60
@@ -594,6 +598,20 @@ pub struct ContextConfig {
     /// stops where it stands and is left partial and resumable, the same wall `max_turns` is.
     /// `0` disables the ceiling.
     pub worker_budget_tokens: u64,
+    /// Hard ceiling on completed provider rounds in one turn. Unlike the soft `max_steps`
+    /// notice, reaching this stops the turn with `budget_exhausted` and commits the answer it was
+    /// holding. Worker sessions are exempt because their own turn and token walls already bound
+    /// them. Defaults to 120.
+    #[serde(default = "default_hard_step_limit")]
+    pub hard_step_limit: u32,
+    /// Whether a turn that edited files must finish with passing evidence after the last edit.
+    /// A turn that cannot prove its change ends as `budget_exhausted` and journals
+    /// `completion_unverified`, instead of reporting `completed`. Defaults to true for headless
+    /// runs; worker sessions are exempt because their handoff and optional `verify_command` settle
+    /// completion, and interactive surfaces (`chat --interactive`) turn it off before starting the
+    /// runtime, because a human can see the warning and accept the unverified change knowingly.
+    #[serde(default = "default_true")]
+    pub strict_completion: bool,
     /// Vikram-native dialectic user modelling: heuristic, local derivation of preferences,
     /// habits and goals from conversation turns.
     #[serde(default)]
@@ -618,6 +636,8 @@ impl Default for ContextConfig {
             // A full 24-step worker turn with a large prompt is a few hundred thousand tokens;
             // half a million leaves that room and still catches a loop long before it is expensive.
             worker_budget_tokens: 500_000,
+            hard_step_limit: default_hard_step_limit(),
+            strict_completion: true,
             dialectic: crate::dialectic::DialecticConfig::default(),
         }
     }
@@ -947,6 +967,10 @@ pub struct McpServerConfig {
     /// the runtime, doctor and `mcp status` all agree it is off.
     #[serde(default = "mcp_server_enabled_default")]
     pub enabled: bool,
+    /// Deadline for one `tools/call` on this server, in seconds. Clamped to
+    /// 1..=3600 by the client; unset uses the client's 120 s default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
 }
 
 fn mcp_server_enabled_default() -> bool {
@@ -1017,6 +1041,7 @@ impl McpConfig {
                 command: server.command,
                 args: server.args,
                 env: server.env,
+                timeout_secs: server.timeout_secs,
             })
             .collect()
     }

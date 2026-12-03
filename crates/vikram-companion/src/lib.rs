@@ -181,6 +181,10 @@ pub struct CompanionState {
     pub mood_changed_at: f32,
     /// The mood the stamped change came from.
     pub prev_mood: Mood,
+    /// Freeze spin, ripple, breath and the thinking scan while keeping the palette, the heart's
+    /// explicit blink and the mood's colour and shape. A plain `bool` defaulting to `false`, so a
+    /// serializer that meets a state from before this field existed can leave it unset.
+    pub reduced_motion: bool,
 }
 
 impl Default for CompanionState {
@@ -201,6 +205,7 @@ impl Default for CompanionState {
             emote_t: 0.0,
             mood_changed_at: f32::NEG_INFINITY,
             prev_mood: Mood::Neutral,
+            reduced_motion: false,
         }
     }
 }
@@ -320,6 +325,11 @@ impl Scene {
         let thinking = state.thinking || state.mood == Mood::Thinking;
         let talking = state.speaking > 0.0;
         let listening = !talking && state.listening > 0.0;
+        // Reduced motion freezes the animation clock, not the state: mood, voice, blink and
+        // entrance are read exactly as before, but every term that would move with time sees
+        // `t = 0`. Mood blending still uses the caller's real `t`, so a stamped change keeps the
+        // same starting point it would have had at full motion.
+        let animation_t = if state.reduced_motion { 0.0 } else { t };
 
         // The voice level: the real envelope while talking, the heard level while listening, a
         // flat 0.25 while thinking and a slow breath otherwise.
@@ -330,7 +340,7 @@ impl Scene {
         } else if thinking {
             0.25
         } else {
-            0.12 + 0.05 * (t * 1.4).sin()
+            0.12 + 0.05 * (animation_t * 1.4).sin()
         };
 
         // Spin: slow at rest, 1.6 thinking, 3 while hyped, all but stopped asleep.
@@ -344,7 +354,9 @@ impl Scene {
             0.32
         };
 
-        let wavy = if talking || listening {
+        let wavy = if state.reduced_motion {
+            0.0
+        } else if talking || listening {
             level
         } else {
             tweaks.wavy
@@ -365,16 +377,20 @@ impl Scene {
             / cell as f32;
 
         // Dizzy is a wobble in the pitch, not a faster spin.
-        let pitch = if tweaks.wobble == 0.0 {
+        let pitch = if tweaks.wobble == 0.0 || state.reduced_motion {
             sphere::PITCH
         } else {
-            sphere::PITCH + (t * 9.0).sin() * tweaks.wobble
+            sphere::PITCH + (animation_t * 9.0).sin() * tweaks.wobble
         };
 
         Self {
-            t,
+            t: animation_t,
             radius,
-            spin: rate * t,
+            spin: if state.reduced_motion {
+                0.0
+            } else {
+                rate * animation_t
+            },
             pitch,
             wavy,
             ripple_speed: if talking { 9.0 } else { 3.0 },
@@ -383,7 +399,11 @@ impl Scene {
             talking,
             listening,
             blink_t,
-            breath: tweaks.breath,
+            breath: if state.reduced_motion {
+                0.0
+            } else {
+                tweaks.breath
+            },
             entrance: state.entrance,
             entrance_t: state.entrance_t,
             emote: state.emote,

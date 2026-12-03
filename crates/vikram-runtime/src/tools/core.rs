@@ -112,13 +112,14 @@ impl Tool for OutputRead {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "output.read".into(),
-            description: "Read a slice of a spooled tool result by its handle.".into(),
+            description: "Read a spooled result, or grep it with `find`.".into(),
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "id": {"type": "string", "description": "the handle named in the elided-output marker"},
-                    "offset": {"type": "integer", "description": "character offset to read from"},
-                    "limit": {"type": "integer", "description": "characters to return"}
+                    "id": {"type": "string", "description": "spool handle"},
+                    "offset": {"type": "integer", "description": "character offset; not with `find`"},
+                    "limit": {"type": "integer", "description": "characters; not with `find`"},
+                    "find": {"type": "string", "description": "matching lines with two lines of context"}
                 },
                 "required": ["id"]
             }),
@@ -142,6 +143,36 @@ impl Tool for OutputRead {
 
     fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         let id = arg_str(args, "id")?;
+        let find = match args.get("find") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(text.clone()),
+            Some(other) => {
+                return Err(VikramError::ToolInput(format!(
+                    "argument `find` must be a string, not {}",
+                    json_kind(other)
+                )));
+            }
+        };
+        if let Some(find) = find {
+            if matches!(args.get("offset"), Some(value) if !value.is_null())
+                || matches!(args.get("limit"), Some(value) if !value.is_null())
+            {
+                return Ok(ToolOutput {
+                    content: "`find` and `offset`/`limit` are mutually exclusive: `find` returns \
+                              matching lines with context, so it has no page to offset"
+                        .into(),
+                    ok: false,
+                });
+            }
+            let read = ctx.spill.find(&id, &find);
+            return Ok(match read {
+                Ok(content) => ToolOutput { content, ok: true },
+                Err(error) => ToolOutput {
+                    content: error,
+                    ok: false,
+                },
+            });
+        }
         let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
         let limit = args
             .get("limit")
@@ -150,6 +181,60 @@ impl Tool for OutputRead {
         let read = ctx.spill.read(&id, offset, limit);
         Ok(match read {
             Ok(content) => ToolOutput { content, ok: true },
+            Err(error) => ToolOutput {
+                content: error,
+                ok: false,
+            },
+        })
+    }
+}
+
+/// Enumerate the handles this session has spooled, so a model can find a result it remembers
+/// seeing without the original marker.
+pub(crate) struct OutputList;
+
+impl Tool for OutputList {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "output.list".into(),
+            description: "List this session's spooled output handles with their size.".into(),
+            schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn permission(&self, _args: &Value) -> Result<PermissionRequest, VikramError> {
+        Ok(PermissionRequest::new(
+            ActionKind::Read,
+            "output.list",
+            "spool",
+            SideEffect::None,
+            Trust::Model,
+        ))
+    }
+
+    fn run(&self, _args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+        Ok(match ctx.spill.list() {
+            Ok(entries) if entries.is_empty() => ToolOutput {
+                content: "no spooled output in this session".into(),
+                ok: true,
+            },
+            Ok(entries) => ToolOutput {
+                content: entries
+                    .iter()
+                    .map(|entry| {
+                        format!(
+                            "{}: {} bytes, {} characters written",
+                            entry.id, entry.bytes, entry.characters
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                ok: true,
+            },
             Err(error) => ToolOutput {
                 content: error,
                 ok: false,
@@ -386,6 +471,7 @@ impl ToolRegistry {
             Arc::clone(&registry.sticky),
         )));
         registry.register(Box::new(ReadFile));
+        registry.register(Box::new(StatEntry));
         registry.register(Box::new(ListDir));
         registry.register(Box::new(DocRead));
         registry.register(Box::new(DbBackup));
@@ -530,6 +616,7 @@ impl ToolRegistry {
         registry.register(Box::new(PluginDeps));
         registry.register(Box::new(TerminalTool));
         registry.register(Box::new(OutputRead));
+        registry.register(Box::new(OutputList));
         crate::computer::register(&registry);
         for factory in extensions().lock().expect("extensions lock").iter() {
             factory(&registry);
@@ -847,6 +934,59 @@ pub(crate) fn arg_array(args: &Value, key: &str) -> Result<Vec<Value>, VikramErr
     }
 }
 
+/// One short line for a refused call: the schema's required arguments and a minimal example
+/// object with placeholder values. `None` when the tool has no required arguments, because an
+/// empty hint would cost context without telling the model what to add.
+pub(crate) fn tool_input_hint(spec: &ToolSpec) -> Option<String> {
+    let required: Vec<&str> = spec
+        .schema
+        .get("required")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    if required.is_empty() {
+        return None;
+    }
+    let properties = spec.schema.get("properties").and_then(Value::as_object);
+    let mut example = serde_json::Map::new();
+    for name in &required {
+        let value = properties
+            .and_then(|properties| properties.get(*name))
+            .and_then(placeholder_for)
+            .unwrap_or_else(|| Value::String("<value>".into()));
+        example.insert((*name).to_owned(), value);
+    }
+    let list = serde_json::to_string(&required).unwrap_or_else(|_| "[]".into());
+    Some(clip_chars(
+        &format!("required: {list}; example {}", Value::Object(example)),
+        200,
+    ))
+}
+
+/// The value a schema's `type` suggests for an example object, so the model sees the shape rather
+/// than a string where an integer belongs.
+fn placeholder_for(schema: &Value) -> Option<Value> {
+    match schema.get("type").and_then(Value::as_str)? {
+        "string" => Some(Value::String("<string>".into())),
+        "integer" => Some(Value::from(1)),
+        "number" => Some(Value::from(1.0)),
+        "boolean" => Some(Value::Bool(false)),
+        "array" => Some(Value::Array(Vec::new())),
+        "object" => Some(Value::Object(Default::default())),
+        _ => Some(Value::String("<value>".into())),
+    }
+}
+
+fn clip_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let mut clipped: String = text.chars().take(max.saturating_sub(1)).collect();
+    clipped.push('…');
+    clipped
+}
+
 /// What a value is, in words, for an error that says what arrived instead of what was wanted.
 fn json_kind(value: &Value) -> &'static str {
     match value {
@@ -1076,13 +1216,13 @@ mod gate_tests {
         assert_eq!(
             counts,
             vec![
-                ("ask", 159),
-                ("accept edit", 159),
-                ("allow list", 159),
-                ("auto", 159),
-                ("unattended", 148),
-                ("bypass", 159),
-                ("plan", 71),
+                ("ask", 161),
+                ("accept edit", 161),
+                ("allow list", 161),
+                ("auto", 161),
+                ("unattended", 150),
+                ("bypass", 161),
+                ("plan", 73),
             ]
         );
     }
@@ -1097,7 +1237,7 @@ mod gate_tests {
         assert!(unknown.is_empty(), "unclassified tools: {unknown:?}");
         assert_eq!(
             names.len(),
-            159,
+            161,
             "the builtin tool surface changed; classify the new tool in `gate_for` and update this \
              number only when the change is deliberate"
         );
@@ -1428,6 +1568,19 @@ mod argument_tests {
         assert!(err.to_string().contains("`steps`"), "{err}");
         assert!(err.to_string().contains("string"), "{err}");
     }
+
+    #[test]
+    fn a_tool_input_hint_names_required_arguments_and_a_usable_example() {
+        let registry = ToolRegistry::with_builtins_ignoring_home();
+        let tool = registry.get("fs.read").expect("fs.read is registered");
+        let hint = tool_input_hint(&tool.spec()).expect("fs.read requires `path`");
+        assert!(hint.contains(r#"required: ["path"]"#), "{hint}");
+        assert!(hint.contains(r#"{"path":"<string>"}"#), "{hint}");
+        assert!(
+            hint.chars().count() <= 200,
+            "the hint stays one short line: {hint}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1535,5 +1688,52 @@ mod carried_tests {
         let small = "a normal result".to_string();
         assert_eq!(carried(small.clone(), &ctx), small);
         assert_eq!(carried(small.clone(), &ToolContext::default()), small);
+    }
+
+    #[test]
+    fn output_read_find_greps_a_spooled_log_with_context() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = ctx_with(home.path());
+        let path = ctx.spill.store_path("log").expect("a store exists");
+        std::fs::write(&path, "head\nbefore\nBUILD FAILED: boom\nafter\ntail\n").unwrap();
+
+        let out = OutputRead
+            .run(&json!({"id": "log", "find": "BUILD FAILED"}), &ctx)
+            .unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert!(
+            out.content.contains("3: BUILD FAILED: boom"),
+            "{}",
+            out.content
+        );
+        assert!(out.content.contains("2- before"), "{}", out.content);
+        assert!(out.content.contains("4- after"), "{}", out.content);
+
+        let conflict = OutputRead
+            .run(&json!({"id": "log", "find": "BUILD", "offset": 0}), &ctx)
+            .unwrap();
+        assert!(!conflict.ok, "{}", conflict.content);
+        assert!(
+            conflict.content.contains("mutually exclusive"),
+            "{}",
+            conflict.content
+        );
+    }
+
+    #[test]
+    fn output_list_names_the_session_spool_or_says_it_is_empty() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = ctx_with(home.path());
+        let empty = OutputList.run(&json!({}), &ctx).unwrap();
+        assert_eq!(empty.content, "no spooled output in this session");
+
+        ctx.spill.write("call-1", "hello").unwrap();
+        let listed = OutputList.run(&json!({}), &ctx).unwrap();
+        assert!(listed.ok, "{}", listed.content);
+        assert!(
+            listed.content.contains("call-1: 5 bytes"),
+            "{}",
+            listed.content
+        );
     }
 }

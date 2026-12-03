@@ -26,6 +26,7 @@ vikram-bench = { path = "../vikram-bench" }
 vikram-voice.workspace = true
 vikram-link = { path = "../vikram-link" }
 clap.workspace = true
+clap_complete.workspace = true
 tokio.workspace = true
 futures-util.workspace = true
 crossterm.workspace = true

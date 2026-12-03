@@ -50,6 +50,7 @@ pub use webspeech::{
     WebSpeechTransport, probe_webspeech,
 };
 
+use cpal::traits::HostTrait;
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use thiserror::Error;
@@ -700,9 +701,153 @@ impl VoiceStatus {
     }
 }
 
+/// The audio devices the default host reports, by name. Enumeration never opens a stream, so an
+/// operator can list devices without opting in to voice I/O.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Devices {
+    pub inputs: Vec<String>,
+    pub outputs: Vec<String>,
+}
+
+impl Devices {
+    /// Build a report from raw device names, sorting and deduplicating each side.
+    pub fn new(
+        inputs: impl IntoIterator<Item = String>,
+        outputs: impl IntoIterator<Item = String>,
+    ) -> Self {
+        Self {
+            inputs: sorted_unique(inputs),
+            outputs: sorted_unique(outputs),
+        }
+    }
+
+    /// The operator-facing block: a heading per direction, then one indented name per line, or
+    /// `none` so an empty machine is stated rather than looking like a truncated list.
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = Vec::with_capacity(2 + self.inputs.len() + self.outputs.len());
+        push_device_lines(&mut lines, "input", &self.inputs);
+        push_device_lines(&mut lines, "output", &self.outputs);
+        lines
+    }
+
+    /// The `--json` shape: `{"inputs":[...],"outputs":[...]}`. Serializing strings cannot fail,
+    /// but an empty report is returned rather than a panic if it ever does.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| r#"{"inputs":[],"outputs":[]}"#.to_string())
+    }
+}
+
+/// Every input and output device on the default host. A host that cannot be created, or an
+/// enumeration that fails, yields empty vectors; the caller prints them as `none`.
+pub fn devices() -> Devices {
+    Devices::new(default_host_input_names(), default_host_output_names())
+}
+
+/// cpal's default host, without the `expect` panic in `cpal::default_host`. The available hosts
+/// are tried in cpal's own preference order, so the first one that constructs is the default;
+/// when none does, there is no host and every list is empty.
+fn default_host() -> Option<cpal::Host> {
+    cpal::available_hosts()
+        .into_iter()
+        .find_map(|id| cpal::host_from_id(id).ok())
+}
+
+fn default_host_input_names() -> Vec<String> {
+    let Some(host) = default_host() else {
+        return Vec::new();
+    };
+    match host.input_devices() {
+        Ok(devices) => devices
+            .map(|device| capture::device_name(&device))
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn default_host_output_names() -> Vec<String> {
+    let Some(host) = default_host() else {
+        return Vec::new();
+    };
+    match host.output_devices() {
+        Ok(devices) => devices
+            .map(|device| capture::device_name(&device))
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Sort names and collapse exact duplicates, keeping each device's own spelling.
+fn sorted_unique(names: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut names: Vec<String> = names.into_iter().filter(|name| !name.is_empty()).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn push_device_lines(lines: &mut Vec<String>, label: &str, names: &[String]) {
+    lines.push(format!("{label} devices:"));
+    if names.is_empty() {
+        lines.push("  none".to_string());
+    } else {
+        lines.extend(names.iter().map(|name| format!("  {name}")));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn devices_sort_and_deduplicate_their_names() {
+        let devices = Devices::new(
+            ["USB Mic", "Built-in Mic", "USB Mic", "HDMI"].map(str::to_string),
+            ["Speakers", "Headphones", "Speakers"].map(str::to_string),
+        );
+        assert_eq!(devices.inputs, ["Built-in Mic", "HDMI", "USB Mic"]);
+        assert_eq!(devices.outputs, ["Headphones", "Speakers"]);
+    }
+
+    #[test]
+    fn an_empty_device_list_prints_none() {
+        let devices = Devices::default();
+        assert!(devices.inputs.is_empty());
+        assert!(devices.outputs.is_empty());
+        assert_eq!(
+            devices.lines(),
+            ["input devices:", "  none", "output devices:", "  none"]
+        );
+    }
+
+    #[test]
+    fn devices_print_one_indented_name_per_line() {
+        let devices = Devices::new(["Mic B", "Mic A"].map(str::to_string), Vec::<String>::new());
+        assert_eq!(
+            devices.lines(),
+            [
+                "input devices:",
+                "  Mic A",
+                "  Mic B",
+                "output devices:",
+                "  none"
+            ]
+        );
+    }
+
+    #[test]
+    fn devices_json_is_the_documented_shape() {
+        let devices = Devices::new(
+            ["Mic"].map(str::to_string),
+            ["Speakers", "Headphones"].map(str::to_string),
+        );
+        assert_eq!(
+            devices.to_json(),
+            r#"{"inputs":["Mic"],"outputs":["Headphones","Speakers"]}"#
+        );
+        assert_eq!(
+            Devices::default().to_json(),
+            r#"{"inputs":[],"outputs":[]}"#
+        );
+    }
 
     #[test]
     fn defaults_are_off_until_the_operator_opts_in() {

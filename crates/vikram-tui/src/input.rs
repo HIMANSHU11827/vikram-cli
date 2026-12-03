@@ -12,6 +12,7 @@ use crate::app::{
     SuggestionPopup, UiCommand,
 };
 use crate::commands;
+use crate::layout::BOTS_MIN_WIDTH;
 use crate::widgets::{Picker, PickerItem, PickerKind};
 
 pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
@@ -33,7 +34,10 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         return true;
     }
     if key.code == KeyCode::Esc && app.selected_bot.is_some() {
+        // Leaving a bot's chat puts another transcript on screen, so a drag selection built from
+        // the old rows no longer names anything the operator can see.
         app.selected_bot = None;
+        app.selection = None;
         app.focus = Focus::Input;
         return true;
     }
@@ -57,17 +61,6 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
                 "drag to select text first",
             );
         }
-        return true;
-    }
-
-    // Copy the current selection before falling through to stop/quit: a drag on screen is
-    // something the operator wants to keep, not a reason to abandon the turn.
-    if app.overlay.is_none()
-        && ctrl
-        && app.selection.is_some_and(|s| !s.is_click())
-        && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
-    {
-        app.copy_selection();
         return true;
     }
 
@@ -136,6 +129,14 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             return true;
         }
         KeyCode::Char('b') if ctrl => {
+            // Turning the pane on is what needs an answer: a state that draws nothing is the
+            // silence the notice exists to break. Turning it off is always meaningful.
+            if !app.show_bots
+                && let Some(reason) = bots_pane_blocked(app)
+            {
+                app.push_notice(vikram_runtime::types::NoticeLevel::Info, reason);
+                return true;
+            }
             app.show_bots = !app.show_bots;
             return true;
         }
@@ -150,11 +151,8 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         // the transcript was its only keyboard road. A bare Alt chord is delivered as an ESC
         // prefix by every terminal, so it needs no enhancement flags to work.
         KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::ALT) && !ctrl => {
-            if app.bots.is_empty() {
-                app.push_notice(
-                    vikram_runtime::types::NoticeLevel::Info,
-                    "no bots exist yet; spawn one with `vikram bots`",
-                );
+            if let Some(reason) = bots_pane_blocked(app) {
+                app.push_notice(vikram_runtime::types::NoticeLevel::Info, reason);
                 return true;
             }
             app.show_bots = true;
@@ -162,7 +160,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             return true;
         }
         KeyCode::Char('p') if ctrl => {
-            app.overlay = Some(Overlay::Help { scroll: 0 });
+            open_palette(app);
             return true;
         }
         KeyCode::Char('l') if ctrl => {
@@ -185,6 +183,25 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             // Push-to-talk: the host owns the microphone, so the interface only asks for one
             // utterance and shows what came back.
             app.commands.push(UiCommand::VoiceDictate);
+            return true;
+        }
+        KeyCode::Char('t') | KeyCode::Char('T') if ctrl && shift => {
+            // One chord for the whole transcript: fold every open tool payload, and press again
+            // to put back exactly the rows that were open. Per-row clicks keep working either
+            // way, because they write their own key into the same map.
+            let Some(session) = app.display_session_mut() else {
+                app.push_notice(
+                    vikram_runtime::types::NoticeLevel::Info,
+                    "no session to fold tool rows in",
+                );
+                return true;
+            };
+            let state = if session.toggle_all_tools() {
+                "tool payloads folded"
+            } else {
+                "tool payloads restored"
+            };
+            app.push_notice(vikram_runtime::types::NoticeLevel::Info, state);
             return true;
         }
         KeyCode::Char('t') if ctrl => {
@@ -336,6 +353,27 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
     handled
 }
 
+/// Why the BOTS pane cannot be drawn, if it cannot: no bots to list, or a window too narrow for
+/// the split. Shared by Ctrl+B and Alt+B so one key can never answer in silence while the other
+/// explains — a hidden pane is fine, a pane that claims to be on and draws nothing is not.
+///
+/// The last frame is the source of truth for the width: `conversation_rect` spans the whole main
+/// area while the panel is collapsed. Before the first draw there is nothing measured yet, so the
+/// key is allowed through rather than refusing on a guess.
+fn bots_pane_blocked(app: &App) -> Option<String> {
+    if app.bots.is_empty() {
+        return Some("no bots exist yet; spawn one with `vikram bots`".to_owned());
+    }
+    // Already drawn (a resize may not have reached the layout yet): the pane is available.
+    if app.bots_rect.is_some() {
+        return None;
+    }
+    let width = app.conversation_rect?.2;
+    (width < BOTS_MIN_WIDTH).then(|| {
+        format!("the window is too narrow for the bots pane ({width} columns; it needs {BOTS_MIN_WIDTH})")
+    })
+}
+
 /// The question prompt is a one-line text field: characters edit it, Enter hands the answer to
 /// [`App::submit_answer`], and Esc drops the prompt. Every key is consumed here so nothing leaks
 /// into the draft while the runtime is blocked on an answer.
@@ -439,7 +477,11 @@ fn handle_input(app: &mut App, key: KeyEvent) -> bool {
         }
         KeyCode::Delete => {
             if let Some(session) = app.display_session_mut() {
-                session.editor.delete();
+                if ctrl {
+                    session.editor.delete_word_right();
+                } else {
+                    session.editor.delete();
+                }
             }
             true
         }
@@ -532,6 +574,12 @@ fn handle_input(app: &mut App, key: KeyEvent) -> bool {
             }
             true
         }
+        KeyCode::Char('k') if ctrl => {
+            if let Some(session) = app.display_session_mut() {
+                session.editor.kill_to_end_of_line();
+            }
+            true
+        }
         // `/` on an empty line is the command palette, not text: it opens the same searchable
         // picker `/model` uses, and the following keys filter it instead of being typed into the
         // draft. A `/` anywhere else is still an ordinary character.
@@ -599,6 +647,10 @@ fn handle_conversation(app: &mut App, key: KeyEvent) -> bool {
         KeyCode::PageDown => {
             let page = app.page_lines();
             app.scroll_down(page);
+            true
+        }
+        KeyCode::Home => {
+            app.scroll_to_top();
             true
         }
         KeyCode::End => {
@@ -836,12 +888,31 @@ fn refresh_suggestions(app: &mut App) {
     let query = token.query.to_lowercase();
     let mut items: Vec<Suggestion> = Vec::new();
     match token.kind {
-        // Commands are the picker's job: typing `/` opens the searchable palette, so there is no
-        // second, thinner list to keep in step with it. Only inline completions (`@`, `!`) still
-        // ride above the input, because they fill a token inside a sentence rather than replace it.
+        // On an empty line `/` opens the full searchable palette; a slash token that already sits
+        // in the composer still gets this inline list, because it is filling a word the operator
+        // started rather than opening a panel.
         PrefixKind::Slash => {
-            app.suggestions = None;
-            return;
+            // Built-ins keep their table order, then the command files the runtime discovered.
+            for entry in commands::starting_with_any(&query, &app.custom_commands) {
+                let description = if entry.custom {
+                    if entry.description.is_empty() {
+                        "custom".to_owned()
+                    } else {
+                        format!("{} (custom)", entry.description)
+                    }
+                } else {
+                    entry.description
+                };
+                items.push(Suggestion {
+                    text: format!("/{}", entry.name),
+                    description,
+                    category: if entry.custom {
+                        "custom".to_owned()
+                    } else {
+                        "command".to_owned()
+                    },
+                });
+            }
         }
         PrefixKind::Shell => {
             // Recent `!` commands from this session's input history first, then common commands.
@@ -1124,25 +1195,33 @@ fn submit(app: &mut App) {
     }
 }
 
-/// The palette: every command, in the table's order, with what it does. Choosing a row is the same
-/// instruction as typing `/name`, so there is only one thing to learn.
+/// The palette: the built-in table in its order, then the command files the runtime discovered.
+/// A built-in row still runs on Enter; a custom row fills the composer so its arguments can be
+/// typed before the command is expanded.
 pub fn open_palette(app: &mut App) {
-    let items: Vec<PickerItem> = commands::COMMANDS
-        .iter()
-        .map(|command| {
-            PickerItem::new(
-                format!("/{}", command.name),
-                command.description,
-                command.name,
-            )
+    let items: Vec<PickerItem> = commands::entries(&app.custom_commands)
+        .into_iter()
+        .map(|entry| {
+            let detail = if entry.custom {
+                if entry.description.is_empty() {
+                    "custom command file".to_owned()
+                } else {
+                    format!("{} (custom)", entry.description)
+                }
+            } else {
+                entry.description.clone()
+            };
             // Aliases and the description are searchable but never printed: `/resume` has to find
             // `/sessions`, and someone who remembers "conversation" but not the command name has
-            // to find it too.
-            .with_keywords(format!(
-                "{} {}",
-                command.aliases.join(" "),
-                command.description
-            ))
+            // to find it too. A custom row is searchable by its name and description.
+            let keywords = if entry.custom {
+                format!("custom {} {}", entry.name, entry.description)
+            } else {
+                commands::find(&entry.name)
+                    .map(|command| format!("{} {}", command.aliases.join(" "), command.description))
+                    .unwrap_or_default()
+            };
+            PickerItem::new(format!("/{}", entry.name), detail, entry.name).with_keywords(keywords)
         })
         .collect();
     app.open_picker(Picker::new(PickerKind::Command, "Commands", items));
@@ -1196,7 +1275,15 @@ fn handle_picker_overlay(app: &mut App, mut picker: Picker, key: KeyEvent) -> bo
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
         KeyCode::Esc => {
-            app.overlay = None;
+            if picker.query.is_empty() {
+                app.overlay = None;
+            } else {
+                // Esc means "undo the filter" before it means "leave": the first press clears
+                // the search, the second closes a panel that is already unfiltered.
+                picker.query.clear();
+                picker.selected = 0;
+                app.overlay = Some(Overlay::Picker(picker));
+            }
             true
         }
         KeyCode::Enter => {
@@ -1292,13 +1379,25 @@ fn handle_picker_overlay(app: &mut App, mut picker: Picker, key: KeyEvent) -> bo
 fn commit_verb(app: &mut App, picker: &Picker, verb: crate::widgets::Verb) {
     // A command row is an instruction to run, with the tail of the filter as its argument. That is
     // exactly what typing the command would have sent, so the palette and the dispatcher cannot
-    // disagree about what `/model gpt-5.2` means.
+    // disagree about what `/model gpt-5.2` means. A command file is the one row Enter does not run:
+    // it usually wants arguments, so it fills the line first.
     if picker.kind == PickerKind::Command && verb == crate::widgets::Verb::Choose {
         let Some(item) = picker.selected_item() else {
             // No match is already explained by the panel's own "nothing matches" line; a notice on
             // top of it would just say the same thing twice.
             return;
         };
+        // A command file is a prompt that usually takes arguments, so choosing it fills the line
+        // instead of submitting it with none. The built-ins keep their Enter-runs-it behaviour.
+        if commands::find(&item.value).is_none() {
+            let text = format!("/{} ", item.value);
+            if let Some(session) = app.display_session_mut() {
+                session.editor.set_text(&text);
+            }
+            app.overlay = None;
+            app.focus = Focus::Input;
+            return;
+        }
         let Some(session) = app.display_session() else {
             return;
         };
@@ -1717,6 +1816,14 @@ fn handle_overlay(app: &mut App, key: KeyEvent) -> bool {
                     });
                     true
                 }
+                // Ctrl+V is a paste, not a character: the field on screen is the one that receives
+                // it, exactly as `handle_paste` does for a bracketed paste.
+                KeyCode::Char('v') | KeyCode::Char('V')
+                    if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    let _ = app.paste_from_clipboard();
+                    true
+                }
                 KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     editor.insert_str(&c.to_string());
                     app.overlay = Some(Overlay::Prompt {
@@ -1816,7 +1923,16 @@ fn handle_overlay(app: &mut App, key: KeyEvent) -> bool {
             let selected = selected.min(matches.len().saturating_sub(1));
             match key.code {
                 KeyCode::Esc => {
-                    app.overlay = None;
+                    if query.is_empty() {
+                        app.overlay = None;
+                    } else {
+                        // Same rule as the picker: clear the filter first, close on the next Esc.
+                        app.overlay = Some(Overlay::HistorySearch {
+                            query: String::new(),
+                            selected: 0,
+                            scroll: 0,
+                        });
+                    }
                     true
                 }
                 KeyCode::Enter => {
@@ -1878,6 +1994,14 @@ fn handle_overlay(app: &mut App, key: KeyEvent) -> bool {
                         selected: 0,
                         scroll: 0,
                     });
+                    true
+                }
+                // Pasting into the search field is a filter edit like typing, and lands in the
+                // query rather than the composer behind the panel.
+                KeyCode::Char('v') | KeyCode::Char('V')
+                    if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    let _ = app.paste_from_clipboard();
                     true
                 }
                 KeyCode::Char(ch)
@@ -1960,6 +2084,14 @@ fn handle_overlay(app: &mut App, key: KeyEvent) -> bool {
                     session: rename_target.clone(),
                     editor,
                 });
+                true
+            }
+            // Ctrl+V pastes into the title field. Without this arm the overlay dispatch returned
+            // before the global paste branch, so the chord was dead inside the dialog.
+            KeyCode::Char('v') | KeyCode::Char('V')
+                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                let _ = app.paste_from_clipboard();
                 true
             }
             KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -2640,6 +2772,71 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_delete_removes_the_word_after_the_caret() {
+        let mut app = app_with_session();
+        for ch in "one two".chars() {
+            handle_key(&mut app, key(KeyCode::Char(ch)));
+        }
+        for _ in 0..4 {
+            handle_key(&mut app, key(KeyCode::Left));
+        }
+        handle_key(&mut app, ctrl(KeyCode::Delete));
+        assert_eq!(app.display_session().unwrap().editor.text(), "one");
+        assert!(app.take_commands().is_empty());
+    }
+
+    #[test]
+    fn ctrl_k_kills_to_the_end_then_joins_the_next_line() {
+        let mut app = app_with_session();
+        {
+            let view = app.display_session_mut().unwrap();
+            view.editor.set_text("keep\ndrop");
+            view.editor.doc_home();
+        }
+        handle_key(&mut app, ctrl(KeyCode::Char('k')));
+        assert_eq!(app.display_session().unwrap().editor.text(), "\ndrop");
+        handle_key(&mut app, ctrl(KeyCode::Char('k')));
+        assert_eq!(app.display_session().unwrap().editor.text(), "drop");
+        assert!(app.take_commands().is_empty());
+    }
+
+    #[test]
+    fn home_in_the_focused_transcript_jumps_to_the_oldest_row() {
+        let mut app = app_with_session();
+        app.focus = Focus::Conversation;
+        {
+            let view = app.display_session_mut().unwrap();
+            view.scroll = 4;
+            view.follow = true;
+        }
+        assert!(handle_key(&mut app, key(KeyCode::Home)));
+        let view = app.display_session().unwrap();
+        assert_eq!(
+            view.scroll,
+            usize::MAX,
+            "the render clamps this overshoot to the oldest row"
+        );
+        assert!(!view.follow);
+    }
+
+    #[test]
+    fn home_in_the_draft_moves_the_caret_and_leaves_the_transcript_alone() {
+        let mut app = app_with_session();
+        for ch in "ab".chars() {
+            handle_key(&mut app, key(KeyCode::Char(ch)));
+        }
+        {
+            let view = app.display_session_mut().unwrap();
+            view.scroll = 3;
+            view.follow = false;
+        }
+        handle_key(&mut app, key(KeyCode::Home));
+        let view = app.display_session().unwrap();
+        assert_eq!(view.editor.cursor(), (0, 0));
+        assert_eq!(view.scroll, 3);
+    }
+
+    #[test]
     fn tab_toggles_send_mode_without_sending_the_draft() {
         let mut app = app_with_session();
         handle_key(&mut app, key(KeyCode::Char('x')));
@@ -2666,7 +2863,7 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_c_with_a_selection_copies_instead_of_quitting() {
+    fn ctrl_c_stops_even_when_a_selection_exists() {
         let mut app = app_with_session();
         app.screen = vec!["hello world".to_owned()];
         app.selection = Some(crate::app::Selection {
@@ -2674,6 +2871,41 @@ mod tests {
             cursor: (10, 0),
         });
         handle_key(&mut app, ctrl(KeyCode::Char('c')));
+        assert!(
+            app.should_quit,
+            "Ctrl+C is the advertised stop, selection or not"
+        );
+        assert_eq!(app.take_clipboard(), None);
+    }
+
+    #[test]
+    fn escape_out_of_a_bot_chat_drops_the_selection_built_from_its_rows() {
+        let mut app = app_with_session();
+        app.selected_bot = Some(BotId::generate());
+        app.selection = Some(crate::app::Selection::new((1, 1)));
+        handle_key(&mut app, key(KeyCode::Esc));
+        assert!(app.selected_bot.is_none());
+        assert!(
+            app.selection.is_none(),
+            "the transcript that replaces the bot's chat does not own those cells"
+        );
+    }
+
+    #[test]
+    fn ctrl_shift_c_copies_a_selection_without_stopping() {
+        let mut app = app_with_session();
+        app.screen = vec!["hello world".to_owned()];
+        app.selection = Some(crate::app::Selection {
+            anchor: (6, 0),
+            cursor: (10, 0),
+        });
+        handle_key(
+            &mut app,
+            KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+        );
         assert!(!app.should_quit);
         assert_eq!(app.take_clipboard().as_deref(), Some("world"));
     }
@@ -2691,6 +2923,72 @@ mod tests {
         assert!(app.show_bots);
         handle_key(&mut app, ctrl(KeyCode::Char('b')));
         assert!(!app.show_bots);
+    }
+
+    #[test]
+    fn ctrl_b_with_no_bots_says_why_instead_of_toggling_a_pane_that_cannot_draw() {
+        let mut app = app_with_session();
+        app.show_bots = false;
+        handle_key(&mut app, ctrl(KeyCode::Char('b')));
+        assert!(
+            !app.show_bots,
+            "turning the pane on with nothing to list draws nothing"
+        );
+        assert!(
+            app.notices
+                .iter()
+                .any(|notice| notice.text.contains("no bots")),
+            "the chord has to name the reason, like Alt+B does"
+        );
+    }
+
+    #[test]
+    fn ctrl_b_on_a_narrow_window_explains_the_width_it_needs() {
+        let mut app = app_with_session();
+        app.show_bots = false;
+        app.bots.push(bot_snapshot());
+        app.conversation_rect = Some((0, 1, 80, 20));
+        handle_key(&mut app, ctrl(KeyCode::Char('b')));
+        assert!(!app.show_bots);
+        assert!(
+            app.notices
+                .iter()
+                .any(|notice| notice.text.contains("too narrow") && notice.text.contains("88")),
+            "a hidden pane owes the operator the number it cannot fit: {:?}",
+            app.notices
+        );
+    }
+
+    #[test]
+    fn ctrl_b_still_opens_the_pane_when_it_can_be_drawn() {
+        let mut app = app_with_session();
+        app.show_bots = false;
+        app.bots.push(bot_snapshot());
+        app.conversation_rect = Some((0, 1, 120, 30));
+        handle_key(&mut app, ctrl(KeyCode::Char('b')));
+        assert!(app.show_bots, "a window wide enough gets its pane");
+    }
+
+    #[test]
+    fn alt_b_on_a_narrow_window_explains_instead_of_focusing_a_hidden_pane() {
+        let mut app = app_with_session();
+        app.bots.push(bot_snapshot());
+        app.conversation_rect = Some((0, 1, 80, 20));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT),
+        );
+        assert_eq!(
+            app.focus,
+            Focus::Input,
+            "focusing a pane that is not on screen points at nothing"
+        );
+        assert!(
+            app.notices
+                .iter()
+                .any(|notice| notice.text.contains("too narrow")),
+            "Alt+B answers with the same reason as Ctrl+B"
+        );
     }
 
     #[test]
@@ -2790,6 +3088,89 @@ mod tests {
             Some("src/main.rs")
         );
         assert!(app.display_session().unwrap().editor.is_empty());
+    }
+
+    fn overlay_text(app: &App) -> String {
+        match app.overlay.as_ref() {
+            Some(Overlay::Prompt { editor, .. }) | Some(Overlay::RenameSession { editor, .. }) => {
+                editor.text()
+            }
+            Some(Overlay::HistorySearch { query, .. }) => query.clone(),
+            other => panic!("expected a text field, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ctrl_v_pastes_into_the_prompt_overlay_and_a_bare_v_still_types() {
+        let mut app = app_with_session();
+        app.overlay = Some(Overlay::Prompt {
+            title: "Name".into(),
+            hint: String::new(),
+            editor: crate::editor::Editor::from_text(""),
+            action: PromptAction::CreateHiveRoster,
+        });
+        assert!(
+            handle_key(&mut app, ctrl(KeyCode::Char('v'))),
+            "the chord must be consumed by the field, not fall through the dialog"
+        );
+        assert!(
+            matches!(app.overlay, Some(Overlay::Prompt { .. })),
+            "a paste never closes the dialog it was typed into"
+        );
+        assert!(
+            app.display_session().unwrap().editor.is_empty(),
+            "the composer behind the dialog is not the field on screen"
+        );
+
+        handle_paste(&mut app, "pasted");
+        assert!(overlay_text(&app).contains("pasted"));
+        assert!(app.display_session().unwrap().editor.is_empty());
+
+        handle_key(&mut app, key(KeyCode::Char('v')));
+        assert!(
+            overlay_text(&app).contains('v'),
+            "typing `v` without Ctrl is still the letter"
+        );
+    }
+
+    #[test]
+    fn ctrl_v_pastes_into_the_rename_session_overlay_and_a_bare_v_still_types() {
+        let mut app = app_with_session();
+        let id = app.sessions[0].id.clone();
+        app.overlay = Some(Overlay::RenameSession {
+            session: id,
+            editor: crate::editor::Editor::from_text(""),
+        });
+        assert!(handle_key(&mut app, ctrl(KeyCode::Char('v'))));
+        assert!(matches!(app.overlay, Some(Overlay::RenameSession { .. })));
+        assert!(app.display_session().unwrap().editor.is_empty());
+
+        handle_paste(&mut app, "renamed");
+        assert!(overlay_text(&app).contains("renamed"));
+        assert!(app.display_session().unwrap().editor.is_empty());
+
+        handle_key(&mut app, key(KeyCode::Char('v')));
+        assert!(overlay_text(&app).contains('v'));
+    }
+
+    #[test]
+    fn ctrl_v_pastes_into_the_history_search_overlay_and_a_bare_v_still_types() {
+        let mut app = app_with_session();
+        app.overlay = Some(Overlay::HistorySearch {
+            query: String::new(),
+            selected: 0,
+            scroll: 0,
+        });
+        assert!(handle_key(&mut app, ctrl(KeyCode::Char('v'))));
+        assert!(matches!(app.overlay, Some(Overlay::HistorySearch { .. })));
+        assert!(app.display_session().unwrap().editor.is_empty());
+
+        handle_paste(&mut app, "filter");
+        assert!(overlay_text(&app).contains("filter"));
+        assert!(app.display_session().unwrap().editor.is_empty());
+
+        handle_key(&mut app, key(KeyCode::Char('v')));
+        assert!(overlay_text(&app).contains('v'));
     }
 
     #[test]
@@ -2966,11 +3347,17 @@ mod tests {
     }
 
     #[test]
-    fn escape_closes_the_palette_without_running_anything() {
+    fn escape_clears_the_palette_filter_before_it_closes_without_running_anything() {
         let mut app = app_with_session();
         handle_key(&mut app, key(KeyCode::Char('/')));
         handle_key(&mut app, key(KeyCode::Char('m')));
         assert!(matches!(app.overlay, Some(Overlay::Picker(_))));
+        handle_key(&mut app, key(KeyCode::Esc));
+        assert!(
+            matches!(app.overlay, Some(Overlay::Picker(_))),
+            "the first Esc clears the filter rather than closing"
+        );
+        assert_eq!(picker_of(&app).query, "");
         handle_key(&mut app, key(KeyCode::Esc));
         assert!(app.overlay.is_none());
         assert!(app.take_commands().is_empty());
@@ -3003,6 +3390,94 @@ mod tests {
     }
 
     #[test]
+    fn the_palette_lists_custom_commands_after_the_builtins_and_labels_them() {
+        let mut app = app_with_session();
+        app.set_custom_commands(vec![
+            ("model".to_owned(), "must lose to the built-in".to_owned()),
+            ("deploy".to_owned(), "Ship the build".to_owned()),
+        ]);
+        handle_key(&mut app, key(KeyCode::Char('/')));
+        let picker = picker_of(&app);
+        assert_eq!(picker.items.len(), commands::COMMANDS.len() + 1);
+        assert!(
+            picker.items[..commands::COMMANDS.len()]
+                .iter()
+                .all(|item| item.value != "deploy"),
+            "custom rows follow every built-in"
+        );
+        let custom = picker.items.last().expect("the custom row");
+        assert_eq!(custom.value, "deploy");
+        assert_eq!(custom.label, "/deploy");
+        assert!(custom.detail.contains("Ship the build"));
+        assert!(custom.detail.contains("(custom)"));
+    }
+
+    #[test]
+    fn the_command_popup_filters_custom_names_and_choosing_one_fills_the_editor() {
+        let mut app = app_with_session();
+        app.set_custom_commands(vec![("deploy".to_owned(), "Ship the build".to_owned())]);
+        app.display_session_mut().unwrap().editor.set_text("/dep");
+        refresh_suggestions(&mut app);
+
+        let popup = app.suggestions.as_ref().expect("a command popup");
+        assert_eq!(popup.items.len(), 1, "the custom name is the only match");
+        assert_eq!(popup.items[0].text, "/deploy");
+        assert!(popup.items[0].description.contains("(custom)"));
+
+        accept_suggestion_at(&mut app, 0);
+        assert_eq!(
+            app.display_session().unwrap().editor.text(),
+            "/deploy ",
+            "choosing a command file leaves room for its arguments"
+        );
+        assert!(
+            app.take_commands().is_empty(),
+            "choosing a command file must not run it with no arguments"
+        );
+    }
+
+    #[test]
+    fn choosing_a_custom_command_in_the_palette_fills_the_line_instead_of_running_it() {
+        let mut app = app_with_session();
+        app.set_custom_commands(vec![("deploy".to_owned(), "Ship the build".to_owned())]);
+        handle_key(&mut app, key(KeyCode::Char('/')));
+        for ch in "deploy".chars() {
+            handle_key(&mut app, key(KeyCode::Char(ch)));
+        }
+        assert_eq!(picker_of(&app).selected_item().unwrap().value, "deploy");
+
+        handle_key(&mut app, key(KeyCode::Enter));
+        assert!(app.overlay.is_none());
+        assert_eq!(
+            app.display_session().unwrap().editor.text(),
+            "/deploy ",
+            "a command file is chosen with room for its arguments"
+        );
+        assert!(
+            app.take_commands().is_empty(),
+            "the built-in rows still run on Enter; the custom row does not"
+        );
+    }
+
+    #[test]
+    fn ctrl_p_opens_the_command_palette_with_the_custom_rows_too() {
+        let mut app = app_with_session();
+        app.set_custom_commands(vec![("deploy".to_owned(), "Ship the build".to_owned())]);
+        handle_key(&mut app, ctrl(KeyCode::Char('p')));
+        let picker = picker_of(&app);
+        assert_eq!(picker.kind, PickerKind::Command);
+        assert_eq!(picker.items.last().unwrap().value, "deploy");
+    }
+
+    #[test]
+    fn a_palette_without_custom_commands_is_still_exactly_the_builtin_table() {
+        let mut app = app_with_session();
+        app.set_custom_commands(Vec::new());
+        handle_key(&mut app, key(KeyCode::Char('/')));
+        assert_eq!(picker_of(&app).items.len(), commands::COMMANDS.len());
+    }
+
+    #[test]
     fn typing_in_the_palette_filters_and_enter_emits_the_choice_not_the_text() {
         let mut app = app_with_session();
         handle_key(&mut app, key(KeyCode::Char('/')));
@@ -3027,6 +3502,25 @@ mod tests {
         handle_key(&mut app, key(KeyCode::Esc));
         assert!(app.overlay.is_none());
         assert!(app.take_commands().is_empty());
+    }
+
+    #[test]
+    fn escape_clears_a_picker_filter_before_it_closes_the_panel() {
+        let mut app = app_with_session();
+        handle_key(&mut app, key(KeyCode::Char('/')));
+        for ch in "mdl".chars() {
+            handle_key(&mut app, key(KeyCode::Char(ch)));
+        }
+        assert_eq!(picker_of(&app).query, "mdl");
+
+        handle_key(&mut app, key(KeyCode::Esc));
+        assert!(matches!(app.overlay, Some(Overlay::Picker(_))));
+        assert_eq!(picker_of(&app).query, "");
+        assert_eq!(picker_of(&app).selected, 0);
+        assert!(app.take_commands().is_empty());
+
+        handle_key(&mut app, key(KeyCode::Esc));
+        assert!(app.overlay.is_none(), "the second Esc closes it");
     }
 
     #[test]

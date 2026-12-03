@@ -15,6 +15,11 @@ use vikram_contracts::SessionId;
 /// Most characters one read returns, so paging through a log cannot itself blow the budget.
 pub const SPILL_READ_LIMIT: usize = 12_000;
 
+/// Lines of context around each `find` hit, and the most hits one search reports. A log can hold
+/// more matches than a transcript should carry, so the cut is named rather than quietly made.
+const SPILL_FIND_CONTEXT: usize = 2;
+const SPILL_FIND_MAX_MATCHES: usize = 40;
+
 /// The phrase a result carries where a middle was dropped. `tools::truncated` writes it, and this
 /// store reads it: a copy containing it is not the original, and saying so is the difference
 /// between a recoverable middle and a confident lie.
@@ -40,6 +45,15 @@ fn content_id(text: &str) -> String {
 #[derive(Clone, Debug, Default)]
 pub struct Spill {
     dir: Option<PathBuf>,
+}
+
+/// One handle in a session's spool, as `output.list` reports it: the id, the bytes on disk, and the
+/// character count the body holds (which differs from bytes for non-ASCII output).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpoolEntry {
+    pub id: String,
+    pub bytes: u64,
+    pub characters: usize,
 }
 
 impl Spill {
@@ -109,15 +123,20 @@ impl Spill {
         Some(dir.join(name))
     }
 
-    /// A character slice of a spooled output, addressed by the handle in its digest.
-    pub fn read(&self, id: &str, offset: usize, limit: usize) -> Result<String, String> {
+    /// Read and return one spooled body, naming the handle rather than a path when it is absent.
+    fn load(&self, id: &str) -> Result<String, String> {
         let dir = self
             .dir
             .as_ref()
             .ok_or("no spillover store for this session")?;
         let name = Self::file_name(id).ok_or("not a valid output handle")?;
-        let text = std::fs::read_to_string(dir.join(&name))
-            .map_err(|_| format!("no spooled output under `{id}`"))?;
+        std::fs::read_to_string(dir.join(&name))
+            .map_err(|_| format!("no spooled output under `{id}`"))
+    }
+
+    /// A character slice of a spooled output, addressed by the handle in its digest.
+    pub fn read(&self, id: &str, offset: usize, limit: usize) -> Result<String, String> {
+        let text = self.load(id)?;
         let total = text.chars().count();
         let take = limit.clamp(1, SPILL_READ_LIMIT);
         let window: String = text.chars().skip(offset).take(take).collect();
@@ -138,6 +157,99 @@ impl Spill {
         Ok(format!(
             "output {id}: characters {offset}..{end} of {total}\n{window}{note}"
         ))
+    }
+
+    /// Grep a spooled body: the matching lines with [`SPILL_FIND_CONTEXT`] lines around each,
+    /// numbered and grouped, capped at [`SPILL_FIND_MAX_MATCHES`] hits. This is the read a model
+    /// needs for a log whose interesting line is in the middle, without paging through it.
+    pub fn find(&self, id: &str, needle: &str) -> Result<String, String> {
+        if needle.is_empty() {
+            return Err("`find` needs a non-empty string".to_owned());
+        }
+        let text = self.load(id)?;
+        let lines: Vec<&str> = text.lines().collect();
+        let matches: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.contains(needle))
+            .map(|(index, _)| index)
+            .collect();
+        if matches.is_empty() {
+            return Ok(format!("no lines matching `{needle}` in output {id}"));
+        }
+        let shown = &matches[..matches.len().min(SPILL_FIND_MAX_MATCHES)];
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for &index in shown {
+            let start = index.saturating_sub(SPILL_FIND_CONTEXT);
+            let end = (index + SPILL_FIND_CONTEXT).min(lines.len().saturating_sub(1));
+            match ranges.last_mut() {
+                Some(last) if start <= last.1.saturating_add(1) => {
+                    last.1 = last.1.max(end);
+                }
+                _ => ranges.push((start, end)),
+            }
+        }
+        let mut out: Vec<String> = Vec::new();
+        for (group, &(start, end)) in ranges.iter().enumerate() {
+            if group > 0 {
+                out.push("--".to_owned());
+            }
+            for index in start..=end {
+                if shown.contains(&index) {
+                    out.push(format!("{}: {}", index + 1, lines[index]));
+                } else {
+                    out.push(format!("{}- {}", index + 1, lines[index]));
+                }
+            }
+        }
+        if matches.len() > shown.len() {
+            out.push(format!(
+                "… showing {} of {} matches; narrow `find`",
+                shown.len(),
+                matches.len()
+            ));
+        }
+        Ok(format!(
+            "output {id}: {} matches for `{needle}`\n{}",
+            matches.len(),
+            out.join("\n")
+        ))
+    }
+
+    /// Every handle in this session's spool, sorted by id. A disabled store has nothing to list.
+    pub fn list(&self) -> Result<Vec<SpoolEntry>, String> {
+        let Some(dir) = self.dir.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(format!("cannot list spooled output: {error}")),
+        };
+        let mut output = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Some(id) = name.strip_suffix(".txt") else {
+                continue;
+            };
+            if Self::file_name(id).as_deref() != Some(name) {
+                continue;
+            }
+            let bytes = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+            let characters = std::fs::read_to_string(&path)
+                .map(|text| text.chars().count())
+                .unwrap_or(0);
+            output.push(SpoolEntry {
+                id: id.to_owned(),
+                bytes,
+                characters,
+            });
+        }
+        output.sort_by(|left, right| left.id.cmp(&right.id));
+        Ok(output)
     }
 }
 
@@ -295,6 +407,69 @@ mod tests {
         let read = spill.read("bg-1", 0, 100).unwrap();
         assert!(read.contains("building"), "{read}");
         assert!(read.contains("[background] exit 0"), "{read}");
+    }
+
+    #[test]
+    fn find_returns_matching_lines_with_two_lines_of_context() {
+        let home = tempfile::tempdir().unwrap();
+        let spill = Spill::for_session(home.path(), &session());
+        let path = spill.store_path("log").expect("a store exists");
+        std::fs::write(
+            &path,
+            "one\ntwo\nthree\nERROR: boom\nfive\nsix\nseven\neight\nnine\nten\nERROR: again\neleven\n",
+        )
+        .unwrap();
+        let found = spill.find("log", "ERROR").unwrap();
+        assert!(found.contains("3- three"), "context before a hit: {found}");
+        assert!(found.contains("4: ERROR: boom"), "numbered hit: {found}");
+        assert!(found.contains("5- five"), "context after a hit: {found}");
+        assert!(
+            found.contains("10- ten"),
+            "context before the second hit: {found}"
+        );
+        assert!(
+            found.contains("11: ERROR: again"),
+            "second numbered hit: {found}"
+        );
+        assert!(
+            found.contains("12- eleven"),
+            "context after the second hit: {found}"
+        );
+        assert!(
+            found.contains("--"),
+            "disjoint groups are separated: {found}"
+        );
+    }
+
+    #[test]
+    fn find_bounds_the_number_of_reported_matches() {
+        let home = tempfile::tempdir().unwrap();
+        let spill = Spill::for_session(home.path(), &session());
+        let path = spill.store_path("noisy").expect("a store exists");
+        let body: String = (0..100).map(|i| format!("match {i}\n")).collect();
+        std::fs::write(&path, body).unwrap();
+        let found = spill.find("noisy", "match").unwrap();
+        let hit_lines = found
+            .lines()
+            .filter(|line| line.contains(": match "))
+            .count();
+        assert_eq!(hit_lines, SPILL_FIND_MAX_MATCHES, "{found}");
+        assert!(found.contains("showing 40 of 100 matches"), "{found}");
+    }
+
+    #[test]
+    fn list_reports_each_handle_with_its_bytes_and_characters() {
+        let home = tempfile::tempdir().unwrap();
+        let spill = Spill::for_session(home.path(), &session());
+        spill.write("call-b", "hello").unwrap();
+        spill.write("call-a", "héllo").unwrap();
+        let entries = spill.list().unwrap();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[0].id, "call-a");
+        assert_eq!(entries[0].bytes, "héllo".len() as u64);
+        assert_eq!(entries[0].characters, 5);
+        assert_eq!(entries[1].id, "call-b");
+        assert_eq!(entries[1].characters, 5);
     }
 
     #[test]

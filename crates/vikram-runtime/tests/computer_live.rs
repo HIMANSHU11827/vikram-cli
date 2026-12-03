@@ -136,6 +136,18 @@ fn be_u32(bytes: &[u8], at: usize) -> u32 {
 
 /// Assert `path` is a PNG and return the `IHDR` dimensions, so "a file appeared" cannot pass for
 /// "an image was captured".
+/// The first font file ImageMagick can use, if the host exposes any.
+fn first_font_file() -> Option<PathBuf> {
+    let output = Command::new("convert")
+        .args(["-list", "font"])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("glyphs: ").map(PathBuf::from))
+        .filter(|path| path.is_file())
+}
+
 fn png_dimensions(path: &Path) -> (u32, u32) {
     let bytes = std::fs::read(path).expect("read the captured PNG");
     assert!(
@@ -356,8 +368,17 @@ fn ocr_reads_text_from_an_image_rendered_by_imagemagick() {
 
     let scratch = Scratch::new("ocr");
     let image = scratch.join("text.png");
+    // ImageMagick 7 has no built-in font: without `-font` the annotate step fails
+    // with "unable to read font (null)". Use the first font fontconfig exposes,
+    // and skip honestly when the host has none.
+    let Some(font) = first_font_file() else {
+        eprintln!("skipping live OCR test: ImageMagick exposes no font file");
+        return;
+    };
     let rendered = Command::new("convert")
         .args([
+            "-font",
+            font.to_str().expect("a UTF-8 font path"),
             "-size",
             "600x120",
             "xc:white",

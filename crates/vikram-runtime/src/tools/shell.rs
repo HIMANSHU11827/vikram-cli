@@ -567,7 +567,24 @@ impl Tool for TerminalTool {
         Ok(PermissionRequest::new(
             ActionKind::Execute,
             "terminal",
-            format!("terminal.{action}"),
+            // The effect is the keystrokes, not the word "write": naming the
+            // payload lets the hazard scan see `rm -rf` and the approval show
+            // exactly what will be typed into the shell.
+            match action {
+                "write" => args
+                    .get("input")
+                    .and_then(Value::as_str)
+                    .unwrap_or("terminal.write")
+                    .to_owned(),
+                "open" => {
+                    let shell = args
+                        .get("shell")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    format!("terminal.open {shell}").trim_end().to_owned()
+                }
+                _ => format!("terminal.{action}"),
+            },
             side_effect,
             Trust::Model,
         ))

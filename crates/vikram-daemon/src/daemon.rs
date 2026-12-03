@@ -62,6 +62,20 @@ pub const KANBAN_STALE_MS: Millis = DEFAULT_JOB_TIMEOUT_MS + 5 * 60_000;
 /// Claims a card may burn before the sweep stops requeueing it and leaves it `failed`.
 pub const KANBAN_MAX_ATTEMPTS: u32 = 3;
 
+/// Extra consecutive failures a job is allowed past its retry budget before it pauses.
+pub const MAX_CONSECUTIVE_FAILURES: u32 = 3;
+
+/// Consecutive failures after which a job pauses itself: the retry budget plus
+/// [`MAX_CONSECUTIVE_FAILURES`].
+///
+/// `job.retries` bounds the retry ladder; this leaves two further scheduled slots after the ladder
+/// is spent (`retries + 3` failures in the chain), so a clock job that fails every slot stops
+/// instead of burning forever. The retry ladder itself is unchanged — this only turns the switch
+/// off once the chain reaches the cap.
+pub fn max_consecutive_failures(retries: u32) -> u32 {
+    retries.saturating_add(MAX_CONSECUTIVE_FAILURES)
+}
+
 /// The work a dispatch hands to the pool: one boxed future that owns everything it needs.
 type Work = Pin<Box<dyn Future<Output = RunOutcome> + Send>>;
 
@@ -437,6 +451,13 @@ impl Daemon {
                 None
             };
             if let Some(reason) = held {
+                // An event-driven job's slot is the event itself: `next_slot` is
+                // `None`, so skipping it would consume the fire and lose the
+                // webhook/postbox message. Leave it due; it runs when the hold
+                // ends. Clock jobs advance exactly like a stale slot.
+                if self.jobs.event_driven(&job) {
+                    continue;
+                }
                 let next = self.jobs.next_slot(&job, now);
                 self.store.skip_slot(&job.id, next, now)?;
                 self.store.audit("job.suppress", &job.id, &reason, now)?;
@@ -668,6 +689,9 @@ impl Daemon {
             return Ok(());
         };
         let id = KanbanCardId::new(done.id.clone());
+        for note in &done.outcome.audit {
+            self.store.audit(&note.kind, &done.id, &note.detail, now)?;
+        }
         if let Some(session) = &done.outcome.session {
             let _ = board.set_kanban_card_session(&id, Some(&SessionId::new(session)));
         }
@@ -990,12 +1014,48 @@ impl Daemon {
                 // `skip_run` also switches the job off when it has no next slot — a one-time job
                 // whose dispatch was refused would otherwise sit enabled forever, never firing.
                 let next = self.jobs.next_slot(&job, now);
-                self.store
-                    .skip_run(&run.id, &job.id, &format!("not started: {err}"), next, now)?;
+                // Only a clock job with no next slot is exhausted. An event-driven
+                // job rests with no next slot and must stay armed: a Busy pool for
+                // one tick is not a reason to unsubscribe it from its trigger.
+                let exhausted = next.is_none() && !self.jobs.event_driven(&job);
+                self.store.skip_run(
+                    &run.id,
+                    &job.id,
+                    &format!("not started: {err}"),
+                    next,
+                    exhausted,
+                    now,
+                )?;
                 report.refused.push(format!("{}: {err}", job.id));
                 Ok(())
             }
         }
+    }
+
+    /// Stop a job whose failure chain reached [`max_consecutive_failures`], recording the count
+    /// once. The job is re-read after settle so an already-disabled job (a one-time job whose slot
+    /// was exhausted) is not paused a second time, and a second in-flight run cannot emit a
+    /// duplicate `job.paused` row.
+    fn pause_after_repeated_failure(&self, job: &Job, now: Millis) -> Result<(), StoreError> {
+        let cap = max_consecutive_failures(job.retries);
+        let failures = self.store.consecutive_failures(&job.id)?;
+        if failures < cap {
+            return Ok(());
+        }
+        let Some(current) = self.store.get_job(&job.id)? else {
+            return Ok(());
+        };
+        if !current.enabled {
+            return Ok(());
+        }
+        self.store.set_enabled(&job.id, false, now)?;
+        self.store.audit(
+            "job.paused",
+            &job.id,
+            &format!("{failures} consecutive failures (cap {cap})"),
+            now,
+        )?;
+        Ok(())
     }
 
     async fn collect(&mut self, report: &mut TickReport, now: Millis) -> Result<(), StoreError> {
@@ -1033,6 +1093,13 @@ impl Daemon {
         let Ok(Some(run)) = self.store.get_run(&running.run_id) else {
             return Ok(());
         };
+        // Decisions the runner made where it had no store of its own: a deadline, or a question
+        // answered on the operator's behalf. Written before the outcome is classified so the
+        // ledger carries them even when the run is `unknown`.
+        for note in &done.outcome.audit {
+            self.store
+                .audit(&note.kind, &running.job_id, &note.detail, now)?;
+        }
         let ok = done.outcome.ok && !done.cancelled;
         let error = if done.cancelled {
             "cancelled".to_string()
@@ -1041,6 +1108,8 @@ impl Daemon {
         };
         let status = if done.cancelled {
             RunStatus::Cancelled
+        } else if done.outcome.unconfirmed {
+            RunStatus::Unknown
         } else if ok {
             RunStatus::Ok
         } else {
@@ -1054,10 +1123,39 @@ impl Daemon {
             self.emit(TriggerKind::JobSettled, &job.id, "cancelled", now)?;
             return Ok(());
         }
+        if done.outcome.unconfirmed {
+            // The deadline fired, but the turn never confirmed it stopped. Calling this a failure
+            // would claim knowledge of side effects nobody has; `unknown` is the honest record and
+            // earns no retry and no delivery, like the other unknown rows.
+            let event_driven = self.jobs.event_driven(&job);
+            let disabled = job.next_run_ms.is_none() && !event_driven;
+            self.store.settle_run(
+                &run.id,
+                RunStatus::Unknown,
+                &done.outcome.output,
+                &error,
+                Delivery::None,
+                &job.id,
+                None,
+                disabled.then_some(false),
+                now,
+            )?;
+            self.emit(
+                TriggerKind::JobSettled,
+                &job.id,
+                RunStatus::Unknown.as_str(),
+                now,
+            )?;
+            return Ok(());
+        }
         // `settle` decides what the job's next slot is, including a retry that comes back sooner
-        // than the schedule would have said.
+        // than the schedule would have said. The retry ladder is untouched; a chain that reaches
+        // the pause cap turns the job off instead.
         self.jobs
             .settle(&job, &run, ok, &done.outcome.output, &error, now)?;
+        if !ok {
+            self.pause_after_repeated_failure(&job, now)?;
+        }
         // The state change is itself a signal: jobs subscribed to `on job.settled` wake on it.
         self.emit(TriggerKind::JobSettled, &job.id, status.as_str(), now)?;
         // Bound history: without this every run row (with its output blob) is kept forever.
@@ -2024,6 +2122,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quiet_hours_leave_an_event_job_armed_instead_of_consuming_the_fire() {
+        let store = store();
+        let manager = JobManager::new(store.clone());
+        let now = time::now_ms();
+        let job = manager
+            .create(
+                NewJob::new("on mail", "on postbox")
+                    .mode(JobMode::Script)
+                    .payload("echo held")
+                    .target("none"),
+                now,
+            )
+            .unwrap();
+        quiet_covering(now).apply(&store, now).unwrap();
+        let dir = home();
+        let mut daemon = Daemon::new(store.clone(), dir.path()).with_tick_ms(50);
+        daemon.bus().emit("postbox", "job-1", "held", now).unwrap();
+
+        let held = daemon.tick(time::now_ms()).await.unwrap();
+        // The trigger itself is recorded as fired (and its notification suppressed);
+        // what must not happen is the run being consumed by the slot skip.
+        let armed = store.get_job(&job.id).unwrap().expect("the job exists");
+        assert!(armed.enabled, "the subscription is not switched off");
+        assert!(
+            armed.next_run_ms.is_some(),
+            "the fire is still due when the hold ends"
+        );
+        assert!(store.runs_for(&job.id, 5).unwrap().is_empty());
+        assert!(
+            held.triggered.iter().any(|id| id == &job.id),
+            "the trigger was observed, not lost: {:?}",
+            held.triggered
+        );
+
+        QuietHours {
+            enabled: false,
+            ..quiet_covering(now)
+        }
+        .apply(&store, now)
+        .unwrap();
+        daemon.tick(time::now_ms()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        daemon.tick(time::now_ms()).await.unwrap();
+        assert_eq!(
+            store.runs_for(&job.id, 5).unwrap().len(),
+            1,
+            "the deferred fire runs once, after the hold"
+        );
+    }
+
+    #[tokio::test]
     async fn trigger_fire_emits_audit_and_notification() {
         let store = store();
         let manager = JobManager::new(store.clone());
@@ -2447,6 +2596,71 @@ mod tests {
         let runs = store.runs_for(&listener.id, 5).unwrap();
         assert_eq!(runs.len(), 1, "the listener ran once for the settlement");
         assert_eq!(runs[0].status, RunStatus::Ok);
+    }
+
+    #[tokio::test]
+    async fn three_failed_settles_pause_the_job_once() {
+        let store = store();
+        let manager = JobManager::new(store.clone());
+        let now = time::now_ms();
+        let job = manager
+            .create(
+                NewJob::new("always fails", "every 1h")
+                    .mode(JobMode::Script)
+                    .payload("exit 1")
+                    .target("none"),
+                now,
+            )
+            .unwrap();
+        assert_eq!(job.retries, 0);
+        let cap = max_consecutive_failures(job.retries);
+        assert_eq!(cap, 3);
+
+        let dir = home();
+        let mut daemon = Daemon::new(store.clone(), dir.path()).with_tick_ms(50);
+        let mut report = TickReport::default();
+        for attempt in 0..cap {
+            let at = now + (attempt as i64 + 1) * 60_000;
+            let run = store.begin_run(&job, at, None).unwrap();
+            let running = Running {
+                job_id: job.id.clone(),
+                run_id: run.id.clone(),
+            };
+            let done = Finished {
+                id: run.id,
+                class: TaskClass::Script,
+                outcome: RunOutcome::failed("exit 1"),
+                cancelled: false,
+                started_ms: at,
+                elapsed_ms: 1,
+            };
+            daemon
+                .settle(&running, &done, at, &mut report)
+                .await
+                .unwrap();
+            if attempt + 1 < cap {
+                assert!(
+                    store.get_job(&job.id).unwrap().unwrap().enabled,
+                    "the job stays armed until the chain reaches the cap"
+                );
+            }
+        }
+
+        let after = store.get_job(&job.id).unwrap().unwrap();
+        assert!(!after.enabled, "a job at the failure cap pauses itself");
+        let paused: Vec<_> = store
+            .audit_trail(50)
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.kind == "job.paused")
+            .collect();
+        assert_eq!(paused.len(), 1, "one pause is one audit row: {paused:?}");
+        assert_eq!(paused[0].subject, job.id);
+        assert!(
+            paused[0].detail.contains(&cap.to_string()),
+            "the row names the count: {}",
+            paused[0].detail
+        );
     }
 
     #[tokio::test]

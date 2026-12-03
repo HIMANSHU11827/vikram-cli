@@ -200,6 +200,7 @@ fn every_builtin_declares_a_permission_shape() {
                 json!({"path": "a.rs", "line": 0, "column": 0})
             }
             "lsp.symbols" | "lsp.diagnostics" => json!({"path": "a.rs"}),
+            "fs.move" | "fs.copy" | "db.backup" => json!({"path": ".", "to": "."}),
             _ => json!({"path": "."}),
         };
         let req = tool.permission(&sample).unwrap();

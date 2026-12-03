@@ -107,23 +107,20 @@ pub struct SessionFacts {
 ///
 /// The token figure is measured through the one estimator that prices schema blocks at all
 /// ([`crate::context_engine::tool_schema_tokens`], pinned at the top of its calibration clamp), not
-/// guessed. The core set is 21 tools at 10,650 tokens; core plus code intelligence is 29 tools at
-/// ~13,550; core plus fs is 27 tools at ~13,350. A 4,000 ceiling admitted no inferred family and
+/// guessed. The core set is 22 tools at ~11,000 tokens; core plus code intelligence is 30 tools at
+/// ~14,400; core plus fs is 27 tools at ~13,700. A 4,000 ceiling admitted no inferred family and
 /// quietly turned every fact into decoration — a source workspace asked for symbol tools and got the
 /// same eighteen back — and 5,000 did the same once the ceiling and the budget priced schemas with
-/// one estimator instead of two. 13,700 is the smallest value that admits the default surface and
-/// one whole inferred family with a little room for a sticky discovery; the next family still does
-/// not fit, and on a flood of unclassified names [`MAX_TOOLS`] binds first, so this ceiling stays a
-/// backstop rather than the only limit.
+/// one estimator instead of two. 14,800 is the smallest value that admits the default surface and
+/// one whole inferred family with room for a sticky discovery; the next family still does not fit,
+/// and on a flood of unclassified names [`MAX_TOOLS`] binds first, so this ceiling stays a backstop
+/// rather than the only limit.
 ///
-/// 13,700 is an exact fit plus slack, not a round number: it is the measured price of the
-/// twenty-one core declarations plus the eight code-intelligence ones (~13,550), byte for byte as
-/// `catalogue.rs` writes their prose, plus ~150 tokens of headroom. Editing a description in
-/// `catalogue.rs`, or adding a property to a tool's schema, moves that price — re-measure with the
-/// `surface_tests` prints in `core.rs` and update this constant (and the core-set figure above) in
-/// the same change, or admission starts trimming a family to pay for a sentence.
+/// 14,800 is a measured fit plus slack, not a round number: re-measure with the `surface_tests`
+/// prints in `core.rs` when a schema changes and update this constant (and the figures above) in the
+/// same change, or admission starts trimming a family to pay for a sentence.
 pub const MAX_TOOLS: usize = 40;
-pub const MAX_SCHEMA_TOKENS: u64 = 13_700;
+pub const MAX_SCHEMA_TOKENS: u64 = 14_800;
 
 /// The families a session with these facts is sent. Pure: the same facts always give the same set,
 /// which is what makes the policy testable without a machine attached.
@@ -199,9 +196,11 @@ const CATALOGUE: &[Class] = &[
             "fs.glob",
             "fs.list",
             "fs.read",
+            "fs.stat",
             "git",
             "memory.search",
             "output.read",
+            "output.list",
             "search.text",
             "skill.load",
             "tools.search",
@@ -1029,6 +1028,7 @@ mod tests {
             ("fs.edit", ToolFamily::Core),
             ("fs.patch", ToolFamily::Core),
             ("fs.list", ToolFamily::Core),
+            ("fs.stat", ToolFamily::Core),
             ("search.text", ToolFamily::Core),
             ("shell.run", ToolFamily::Core),
             ("update_plan", ToolFamily::Core),
@@ -1037,6 +1037,7 @@ mod tests {
             ("git", ToolFamily::Core),
             ("tools.search", ToolFamily::Core),
             ("output.read", ToolFamily::Core),
+            ("output.list", ToolFamily::Core),
             ("skill.load", ToolFamily::Core),
             ("fs.delete", ToolFamily::Fs),
             ("doc.read", ToolFamily::Fs),

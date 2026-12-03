@@ -13,9 +13,10 @@
 //!   which is the honest record; re-running the same slot under the same key would hide the failure.
 
 use crate::cron::{Schedule, ScheduleError};
+use crate::runner::{self, ScriptOptions};
 use crate::store::{Delivery, Job, JobMode, Run, RunStatus, ScheduleStore, StoreError};
 use crate::time::{Millis, Zone};
-use crate::triggers::Trigger;
+use crate::triggers::{EVENT_DEDUP_MS, Trigger, TriggerKind};
 
 /// A job as the operator describes it, before it has an id or a next wake-up.
 #[derive(Debug, Clone, Default)]
@@ -37,6 +38,10 @@ pub struct NewJob {
     pub enabled: bool,
     /// Whether a trigger may start this job's agent turn without an approval step.
     pub auto_approve: bool,
+    /// Explicit environment for a script job, as `KEY=VALUE` pairs.
+    pub env: Vec<(String, String)>,
+    /// Where a script job's full stdout and stderr are appended, when it asks for a file.
+    pub output_file: Option<String>,
 }
 
 impl NewJob {
@@ -119,6 +124,18 @@ impl NewJob {
         self.auto_approve = auto_approve;
         self
     }
+
+    /// Add an explicit environment entry for a script job.
+    pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.push((key.into(), value.into()));
+        self
+    }
+
+    /// Append a script job's full output to `path` while keeping the capped run record.
+    pub fn output_file(mut self, path: impl Into<String>) -> Self {
+        self.output_file = Some(path.into());
+        self
+    }
 }
 
 /// What settling a run changed, so the daemon can say it out loud instead of guessing.
@@ -136,6 +153,8 @@ pub enum ManagerError {
     Store(#[from] StoreError),
     #[error("schedule: {0}")]
     Schedule(#[from] ScheduleError),
+    #[error("script: {0}")]
+    Script(String),
     #[error("no job matches `{0}`")]
     Missing(String),
     #[error("`{0}` matches more than one job: {1}")]
@@ -220,6 +239,35 @@ impl JobManager {
         };
         job.enabled = draft.enabled;
         job.auto_approve = draft.auto_approve;
+        // Script-only options live in the payload envelope: the job row has no column for them,
+        // and this needs no migration. Refuse them on other modes rather than silently ignore.
+        if job.mode == JobMode::Script {
+            if !draft.env.is_empty() || draft.output_file.is_some() {
+                for (key, _) in &draft.env {
+                    if !runner::env_key_ok(key) {
+                        return Err(ManagerError::Script(format!(
+                            "`{key}` is not an environment variable name"
+                        )));
+                    }
+                }
+                if let Some(path) = &draft.output_file {
+                    let cwd =
+                        (!job.agent.trim().is_empty()).then(|| std::path::Path::new(&job.agent));
+                    runner::check_output_path(path, cwd).map_err(ManagerError::Script)?;
+                }
+                job.payload = runner::encode_script_payload(
+                    &job.payload,
+                    &ScriptOptions {
+                        env: draft.env.clone(),
+                        output_file: draft.output_file.clone(),
+                    },
+                );
+            }
+        } else if !draft.env.is_empty() || draft.output_file.is_some() {
+            return Err(ManagerError::Script(
+                "only a script job takes --env or --output-file".to_string(),
+            ));
+        }
         job.created_ms = now;
         job.updated_ms = now;
 
@@ -353,8 +401,19 @@ impl JobManager {
         let status = if ok { RunStatus::Ok } else { RunStatus::Failed };
         // A retry is a new slot, not a replay: the run rows keep the failed attempt and the
         // retry both. It comes back sooner than the schedule says, on its own backoff.
-        let retry_at = if !ok && run.attempt <= job.retries {
-            Some(now + retry_delay_ms(run.attempt))
+        //
+        // The retry budget is a property of the failure chain, not of one slot: a
+        // retry lands in a new slot, so `run.attempt` is 1 for every retry and
+        // `run.attempt <= job.retries` retried forever at the first step of the
+        // ladder. Count the failures since the last run that did not fail.
+        let failures = if ok {
+            0
+        } else {
+            // The chain so far, plus the failure this settle is recording.
+            self.store.consecutive_failures(&job.id)? + 1
+        };
+        let retry_at = if !ok && failures <= job.retries {
+            Some(now + retry_delay_ms(failures))
         } else {
             None
         };
@@ -374,6 +433,19 @@ impl JobManager {
             disabled.then_some(false),
             now,
         )?;
+        // A failure is a signal in its own right, so `on job.failed:<name>` can wake exactly
+        // then — not on an ok run and not on an operator cancellation. The row goes through the
+        // same store and the same dedup window every other trigger uses; it is picked up by the
+        // daemon's next event drain.
+        if !ok {
+            self.store.emit_event(
+                TriggerKind::JobFailed.as_str(),
+                &job.id,
+                "failed",
+                EVENT_DEDUP_MS,
+                now,
+            )?;
+        }
         Ok(Settled { retry_at, disabled })
     }
 
@@ -433,6 +505,111 @@ pub fn retry_delay_ms(attempt: u32) -> Millis {
         3 => 300_000,
         4 => 900_000,
         _ => 3_600_000,
+    }
+}
+
+/// Explain a schedule in one short sentence, or `None` when it is not a valid schedule.
+///
+/// Pure and deterministic: relative shapes are anchored at the epoch and absolute instants are
+/// read in UTC, so the same text always explains itself the same way. The parser is the only
+/// authority on what is valid — this function never accepts anything it would refuse.
+pub fn explain_schedule(spec: &str) -> Option<String> {
+    let spec = spec.trim();
+    let schedule = Schedule::parse(spec, Zone::Utc, 0).ok()?;
+    Some(match schedule {
+        Schedule::Every { period, .. } => format!("every {}", human_period(period)),
+        Schedule::Once { at } => {
+            let lower = spec.to_ascii_lowercase();
+            let relative = lower
+                .strip_prefix("in ")
+                .or_else(|| lower.strip_prefix("once "));
+            match relative {
+                Some(delay) => {
+                    let period = crate::time::parse_duration(delay)?;
+                    format!("once, {} from creation", human_period(period))
+                }
+                None => format!("once, at {}", crate::time::format_ms(Zone::Utc, at)),
+            }
+        }
+        Schedule::Cron { fields, .. } => {
+            let source = fields.source();
+            match cron_explanation(source) {
+                Some(detail) => format!("cron {source} ({detail})"),
+                None => format!("cron {source}"),
+            }
+        }
+        Schedule::Event { trigger } => format!("when {} fires", trigger.describe()),
+    })
+}
+
+/// A span in the words a sentence needs: `10 minutes`, `1 hour 30 minutes`, `2 days`.
+fn human_period(ms: Millis) -> String {
+    const SECOND: Millis = 1_000;
+    const MINUTE: Millis = 60 * SECOND;
+    const HOUR: Millis = 60 * MINUTE;
+    const DAY: Millis = 24 * HOUR;
+    const WEEK: Millis = 7 * DAY;
+
+    let mut left = ms.max(0);
+    let mut parts = Vec::new();
+    for (unit_ms, singular, plural) in [
+        (WEEK, "week", "weeks"),
+        (DAY, "day", "days"),
+        (HOUR, "hour", "hours"),
+        (MINUTE, "minute", "minutes"),
+        (SECOND, "second", "seconds"),
+    ] {
+        if left >= unit_ms {
+            let count = left / unit_ms;
+            left %= unit_ms;
+            let unit = if count == 1 { singular } else { plural };
+            parts.push(format!("{count} {unit}"));
+        }
+    }
+    if parts.is_empty() {
+        "0 seconds".to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
+/// The parenthesis for a cron expression, only for the shapes that can be said without guessing.
+fn cron_explanation(source: &str) -> Option<String> {
+    let fields: Vec<&str> = source.split_whitespace().collect();
+    if fields.len() != 5 {
+        return None;
+    }
+    let (minute, hour, day, month, weekday) =
+        (fields[0], fields[1], fields[2], fields[3], fields[4]);
+
+    // `*/N * * * *` is only "every N minutes" when N divides the hour; otherwise the last gap is
+    // shorter than the others and the sentence would be a lie.
+    if let Some(step) = minute.strip_prefix("*/")
+        && [hour, day, month, weekday] == ["*", "*", "*", "*"]
+        && let Ok(step) = step.parse::<u32>()
+        && step > 0
+        && step < 60
+        && 60 % step == 0
+    {
+        return Some(if step == 1 {
+            "every minute".to_string()
+        } else {
+            format!("every {step} minutes")
+        });
+    }
+
+    let minute: u32 = minute.parse().ok()?;
+    let hour: u32 = hour.parse().ok()?;
+    if day != "*" || month != "*" {
+        return None;
+    }
+    let clock = format!("{hour:02}:{minute:02}");
+    if weekday == "*" {
+        Some(format!("{clock} daily"))
+    } else if matches!(weekday.to_ascii_lowercase().as_str(), "1-5" | "mon-fri") {
+        Some(format!("{clock} weekdays"))
+    } else {
+        None
     }
 }
 
@@ -504,6 +681,74 @@ mod tests {
     }
 
     #[test]
+    fn a_script_job_carries_its_environment_and_output_file_in_the_payload() {
+        let jobs = manager();
+        let job = jobs
+            .create(
+                NewJob::new("scripted", "every 1h")
+                    .mode(JobMode::Script)
+                    .payload("echo hi")
+                    .env("TOKEN", "abc")
+                    .env("EMPTY", "")
+                    .output_file("target/daemon-test-output.log"),
+                at(8, 0),
+            )
+            .unwrap();
+        let (command, options) = runner::decode_script_payload(&job.payload)
+            .unwrap()
+            .expect("a script with options is an envelope");
+        assert_eq!(command, "echo hi");
+        let mut env = options.env;
+        env.sort();
+        assert_eq!(
+            env,
+            vec![
+                ("EMPTY".to_string(), String::new()),
+                ("TOKEN".to_string(), "abc".to_string()),
+            ],
+            "the envelope keeps every declared entry (the JSON object sorts them)"
+        );
+        assert_eq!(
+            options.output_file.as_deref(),
+            Some("target/daemon-test-output.log")
+        );
+        assert_eq!(
+            jobs.find("scripted").unwrap().payload,
+            job.payload,
+            "the envelope is persisted, not just returned"
+        );
+    }
+
+    #[test]
+    fn script_options_are_refused_on_other_modes_and_bad_env_names_are_caught() {
+        let jobs = manager();
+        let wrong_mode = jobs
+            .create(
+                NewJob::new("agent job", "every 1h")
+                    .payload("check")
+                    .env("TOKEN", "abc"),
+                at(8, 0),
+            )
+            .unwrap_err();
+        assert!(
+            wrong_mode.to_string().contains("only a script job"),
+            "{wrong_mode}"
+        );
+
+        let bad_key = jobs
+            .create(
+                NewJob::new("bad env", "every 1h")
+                    .mode(JobMode::Script)
+                    .payload("true")
+                    .env("1BAD", "x"),
+                at(8, 0),
+            )
+            .unwrap_err();
+        assert!(bad_key.to_string().contains("1BAD"), "{bad_key}");
+        assert!(jobs.list().unwrap().is_empty());
+    }
+
+    #[test]
     fn a_typo_in_a_schedule_is_refused_at_creation() {
         let jobs = manager();
         let err = jobs
@@ -544,6 +789,105 @@ mod tests {
         let stored = jobs.find("flaky").unwrap();
         assert_eq!(stored.next_run_ms, settled.retry_at);
         assert!(stored.enabled, "a job with retries left stays armed");
+    }
+
+    #[test]
+    fn only_a_failed_settle_emits_the_job_failed_signal() {
+        let jobs = manager();
+        let job = jobs
+            .create(NewJob::new("source", "every 1h").payload("check"), at(8, 0))
+            .unwrap();
+
+        // An ok run is not a failure.
+        let slot = job.next_run_ms.unwrap();
+        let ok = jobs.claim(&job, slot, at(8, 1)).unwrap().unwrap();
+        jobs.settle(&ok.job, &ok.run, true, "fine", "", at(8, 2))
+            .unwrap();
+        assert!(
+            !jobs
+                .store()
+                .events_after(0)
+                .unwrap()
+                .iter()
+                .any(|row| row.kind == "job.failed"),
+            "an ok settle must not wake `on job.failed`"
+        );
+
+        // A failed settle is one, named by the job id the subscription uses.
+        let job = jobs.find("source").unwrap();
+        let slot = job.next_run_ms.unwrap();
+        let bad = jobs.claim(&job, slot, at(9, 0)).unwrap().unwrap();
+        jobs.settle(&bad.job, &bad.run, false, "", "boom", at(9, 1))
+            .unwrap();
+        let events = jobs.store().events_after(0).unwrap();
+        let failed: Vec<_> = events
+            .iter()
+            .filter(|row| row.kind == "job.failed")
+            .collect();
+        assert_eq!(failed.len(), 1, "{events:?}");
+        assert_eq!(failed[0].subject, bad.job.id);
+
+        // Cancellation is an operator decision, not a failure, so it stays silent too.
+        let other = jobs
+            .create(NewJob::new("other", "every 1h").payload("check"), at(8, 0))
+            .unwrap();
+        let slot = other.next_run_ms.unwrap();
+        let cancelled = jobs.claim(&other, slot, at(9, 0)).unwrap().unwrap();
+        jobs.settle_cancelled(&cancelled.job, &cancelled.run, "", "cancelled", at(9, 1))
+            .unwrap();
+        assert!(
+            !jobs
+                .store()
+                .events_after(0)
+                .unwrap()
+                .iter()
+                .any(|row| row.kind == "job.failed" && row.subject == other.id)
+        );
+    }
+
+    #[test]
+    fn retries_climb_the_backoff_ladder_and_stop_after_the_budget() {
+        let jobs = manager();
+        let job = jobs
+            .create(
+                NewJob::new("ladder", "every 1h")
+                    .payload("check")
+                    .retries(2),
+                at(8, 0),
+            )
+            .unwrap();
+        let slot = job.next_run_ms.unwrap();
+        let first = jobs.claim(&job, slot, at(8, 1)).unwrap().unwrap();
+        let first = jobs
+            .settle(&first.job, &first.run, false, "", "boom", at(8, 2))
+            .unwrap();
+        assert_eq!(first.retry_at, Some(at(8, 2) + 30_000));
+
+        // A retry is a new slot, so it must be claimed as the retry slot rather
+        // than the original one; the attempt budget still has to advance.
+        let retry_job = jobs.find("ladder").unwrap();
+        let second = jobs
+            .claim(&retry_job, first.retry_at.unwrap(), at(8, 3))
+            .unwrap()
+            .unwrap();
+        let second = jobs
+            .settle(&second.job, &second.run, false, "", "boom", at(8, 4))
+            .unwrap();
+        assert_eq!(
+            second.retry_at,
+            Some(at(8, 4) + 60_000),
+            "the second retry waits longer instead of the first step forever"
+        );
+
+        let retry_job = jobs.find("ladder").unwrap();
+        let third = jobs
+            .claim(&retry_job, second.retry_at.unwrap(), at(8, 5))
+            .unwrap()
+            .unwrap();
+        let third = jobs
+            .settle(&third.job, &third.run, false, "", "boom", at(8, 6))
+            .unwrap();
+        assert_eq!(third.retry_at, None, "the retry budget is spent");
     }
 
     #[test]
@@ -625,6 +969,47 @@ mod tests {
         let after = jobs.find(&job.id).unwrap();
         assert!(after.enabled, "an event job is never done waiting");
         assert!(after.next_run_ms.is_none());
+    }
+
+    #[test]
+    fn a_schedule_explains_itself_in_one_sentence() {
+        for (spec, expected) in [
+            ("every 10m", "every 10 minutes"),
+            ("every 90m", "every 1 hour 30 minutes"),
+            ("in 30m", "once, 30 minutes from creation"),
+            ("once 2h", "once, 2 hours from creation"),
+            ("at 2026-11-05 09:00", "once, at 2026-11-05 09:00"),
+            ("0 9 * * *", "cron 0 9 * * * (09:00 daily)"),
+            ("*/15 * * * *", "cron */15 * * * * (every 15 minutes)"),
+            ("0 9 * * 1-5", "cron 0 9 * * 1-5 (09:00 weekdays)"),
+            ("0 9 * * mon-fri", "cron 0 9 * * mon-fri (09:00 weekdays)"),
+            ("0 9 1 * *", "cron 0 9 1 * *"),
+            ("*/7 * * * *", "cron */7 * * * *"),
+            ("on postbox", "when postbox fires"),
+            (
+                "on file.changed:/tmp/Notes.TXT",
+                "when file.changed:/tmp/Notes.TXT fires",
+            ),
+        ] {
+            assert_eq!(
+                explain_schedule(spec),
+                Some(expected.to_string()),
+                "explaining `{spec}`"
+            );
+        }
+
+        for spec in [
+            "",
+            "every 0m",
+            "in 0m",
+            "0 25 * * *",
+            "* * *",
+            "at next tuesday",
+            "on smoke-signal",
+            "*/10 * * * * *",
+        ] {
+            assert_eq!(explain_schedule(spec), None, "`{spec}` is not a schedule");
+        }
     }
 
     fn store_run_and_settle(jobs: &JobManager, job: &crate::store::Job) {

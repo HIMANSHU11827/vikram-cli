@@ -303,6 +303,18 @@ impl TurnOutcome {
     }
 }
 
+/// What a finished turn's own changes and checks amounted to, for a caller that has to report the
+/// verdict rather than only the prose. Counts are for this turn alone, never the session's history.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletionEvidence {
+    /// True when the turn left no edit, or when a passing check covered its last edit.
+    pub verified: bool,
+    /// Successful tree-editing tool calls made this turn.
+    pub edits: u64,
+    /// Verification attempts made this turn, pass or fail.
+    pub verify_attempts: u64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionSnapshot {
     pub id: SessionId,

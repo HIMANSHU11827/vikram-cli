@@ -176,21 +176,40 @@ pub fn codeindex_context(root: &Path, query: &str) -> String {
     }
 }
 
+/// Optional token budget for `repo_map`. `budget` is the documented name;
+/// `budget_tokens` stays accepted so older callers keep working. A present but
+/// invalid value is rejected instead of silently falling back to the default.
+fn repo_map_budget(args: &Value) -> Result<usize, VikramError> {
+    let Some(value) = args.get("budget").or_else(|| args.get("budget_tokens")) else {
+        return Ok(2000);
+    };
+    let tokens = value
+        .as_u64()
+        .filter(|tokens| *tokens >= 1)
+        .ok_or_else(|| {
+            VikramError::ToolInput(
+                "argument `budget` must be a positive integer (tokens)".to_string(),
+            )
+        })?;
+    Ok(tokens as usize)
+}
+
 pub(crate) struct CodeIndexTool;
 
 impl Tool for CodeIndexTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "codeindex".into(),
-            description: "Structural repository intelligence: index, search symbols, repo map."
+            description: "Structural repository intelligence: index, search symbols, definitions, counted references, and a budgeted repo map."
                 .into(),
             schema: json!({
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["index", "search", "repo_map", "symbols", "definitions", "references"]},
-                    "query": {"type": "string"},
-                    "path": {"type": "string"},
-                    "budget_tokens": {"type": "integer"}
+                    "query": {"type": "string", "description": "symbol name or search text"},
+                    "path": {"type": "string", "description": "file or directory prefix for `symbols`"},
+                    "budget": {"type": "integer", "minimum": 1, "description": "repo_map token budget (default 2000)"},
+                    "budget_tokens": {"type": "integer", "minimum": 1, "description": "alias for `budget`, kept for compatibility"}
                 },
                 "required": ["action"]
             }),
@@ -317,12 +336,15 @@ impl Tool for CodeIndexTool {
                             }
                             "references" => {
                                 let refs = idx
-                                    .references_of(q)
+                                    .reference_counts(q)
                                     .map_err(|e| VikramError::ProviderRejected(e.to_string()))?;
                                 if refs.is_empty() {
                                     format!("no indexed references to `{q}`")
                                 } else {
-                                    refs.join("\n")
+                                    refs.iter()
+                                        .map(|(file, count)| format!("{file} ({count})"))
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
                                 }
                             }
                             _ => unreachable!("matched arm only admits definitions|references"),
@@ -339,10 +361,7 @@ impl Tool for CodeIndexTool {
                 }
             }
             "repo_map" => {
-                let budget = args
-                    .get("budget_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(2000) as usize;
+                let budget = repo_map_budget(args)?;
                 match open_existing(&ctx.workspace_root) {
                     Some(idx) => {
                         let m = idx

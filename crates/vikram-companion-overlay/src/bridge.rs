@@ -58,7 +58,8 @@ pub const BACKOFF_START_MS: u64 = 500;
 /// The longest wait between two attempts.
 pub const BACKOFF_CAP_MS: u64 = 15_000;
 
-/// Attempts before the bridge stops trying and says so: about half a minute in total.
+/// Attempts before the bridge says it is retrying at the cap: about half a minute in total. It
+/// keeps trying after this — a link server started later is still worth reaching.
 pub const MAX_ATTEMPTS: u32 = 6;
 
 /// How long one TCP connect may take before it counts as a failed attempt.
@@ -279,20 +280,21 @@ pub fn state_for(event: &WireEvent, prev: &BridgeState) -> CompanionState {
     companion(&absorb(prev, event), event.ts_ms, 0.0)
 }
 
-/// The reconnect schedule: 0.5 s, 1 s, 2 s, 4 s, 8 s, then the 15 s cap, then no more attempts.
+/// The reconnect schedule: 0.5 s, 1 s, 2 s, 4 s, 8 s, then the 15 s cap for as long as the link
+/// stays down. It never stops: a server restarted later is worth reaching.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Backoff {
     attempts: u32,
 }
 
 impl Backoff {
-    /// The wait before the next attempt, or `None` once the budget is spent.
+    /// The wait before the next attempt. Always `Some`: past [`MAX_ATTEMPTS`] every wait is the
+    /// cap, and the bridge keeps retrying instead of ending, because a link server started later
+    /// can still answer. The `Option` is kept so callers written against the old schedule still
+    /// compile; `None` is no longer produced.
     pub fn next_delay(&mut self) -> Option<Duration> {
-        if self.attempts >= MAX_ATTEMPTS {
-            return None;
-        }
         let doubled = BACKOFF_START_MS.saturating_mul(1 << self.attempts.min(16));
-        self.attempts += 1;
+        self.attempts = self.attempts.saturating_add(1);
         Some(Duration::from_millis(doubled.min(BACKOFF_CAP_MS)))
     }
 
@@ -315,16 +317,19 @@ impl Backoff {
 /// A server that accepts a connection and closes it at once used to be retried at 500 ms forever,
 /// with a line of stderr for each — one lost fact repeated as noise. Only a session that lived
 /// [`STABLE_SESSION`] counts as a working server: it refreshes the schedule and makes the next drop
-/// news. A flapping server walks the schedule to its end and is then given up on, out loud once.
+/// news. A flapping server walks the schedule to its cap and is then retried quietly at that cap;
+/// the fact that the budget ran out is said once per burst, not once per retry.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Sessions {
     backoff: Backoff,
     /// Whether this burst of drops has already been said out loud.
     lost_said: bool,
+    /// Whether this burst has already said it is past the budget and retrying at the cap.
+    gave_said: bool,
 }
 
 impl Sessions {
-    /// The wait before the next attempt, or `None` once the budget is spent.
+    /// The wait before the next attempt. Never `None`: past the budget it is the cap.
     pub fn next_delay(&mut self) -> Option<Duration> {
         self.backoff.next_delay()
     }
@@ -334,11 +339,23 @@ impl Sessions {
         if lived >= STABLE_SESSION {
             self.backoff.connected();
             self.lost_said = false;
+            self.gave_said = false;
         }
         if self.lost_said {
             return false;
         }
         self.lost_said = true;
+        true
+    }
+
+    /// Whether the schedule has just run past [`MAX_ATTEMPTS`], which is the one moment the
+    /// "gave up for now; retrying at the cap" note is news. Said once per burst of failures; a
+    /// stable session clears it so the next burst can say it again.
+    pub fn gave_up(&mut self) -> bool {
+        if self.gave_said || self.backoff.attempts() < MAX_ATTEMPTS {
+            return false;
+        }
+        self.gave_said = true;
         true
     }
 
@@ -361,7 +378,7 @@ pub enum LinkEvent {
     Lost(String),
     /// A connect failed and the server has not been reached yet.
     Unreachable(String),
-    /// The attempt budget is spent; the bridge has stopped.
+    /// The attempt budget is spent; the bridge is now retrying at the cap. Said once per burst.
     Gave(String),
 }
 
@@ -382,9 +399,10 @@ impl LinkEvent {
                 "vikram link: the event stream at {url} ended ({reason}); reconnecting"
             )),
             LinkEvent::Gave(reason) => Some(format!(
-                "vikram link: gave up on {url} after {MAX_ATTEMPTS} attempts ({reason}); the sphere \
-                 keeps idling without a live feed — start `vikram link serve`, then pass --connect \
-                 again"
+                "vikram link: gave up on {url} for now after {MAX_ATTEMPTS} attempts ({reason}); the \
+                 sphere keeps idling while the bridge retries every {}s — start `vikram link \
+                 serve` and it reconnects on its own",
+                BACKOFF_CAP_MS / 1_000
             )),
             LinkEvent::Unreadable(error) => Some(format!(
                 "vikram link: ignoring a line this build cannot decode ({error})"
@@ -430,17 +448,18 @@ impl Drop for Link {
     }
 }
 
-/// Connect, read until the stream ends, back off, repeat — a bounded number of times.
+/// Connect, read until the stream ends, back off, repeat. It never stops retrying: a server
+/// restarted after the budget ran out is still reached when it comes back.
 fn follow(url: &str, out: &Sender<LinkEvent>, stop: &AtomicBool) {
     let mut sessions = Sessions::default();
     // The first failure of a burst is said out loud; the next five are the same fact.
     let mut said = false;
-    let mut last = String::new();
     loop {
-        let Some(delay) = sessions.next_delay() else {
-            let _ = out.send(LinkEvent::Gave(last));
-            return;
-        };
+        // Never terminal: past the budget the schedule keeps handing out the cap. The `unwrap_or`
+        // is not a fallback the schedule reaches; it keeps the loop's delay non-optional.
+        let delay = sessions
+            .next_delay()
+            .unwrap_or(Duration::from_millis(BACKOFF_CAP_MS));
         if wait(stop, delay) {
             return;
         }
@@ -453,7 +472,10 @@ fn follow(url: &str, out: &Sender<LinkEvent>, stop: &AtomicBool) {
                         return;
                     }
                 }
-                last = error;
+                // The budget running out is one fact, not one per retry.
+                if sessions.gave_up() && out.send(LinkEvent::Gave(error)).is_err() {
+                    return;
+                }
                 continue;
             }
         };
@@ -469,10 +491,13 @@ fn follow(url: &str, out: &Sender<LinkEvent>, stop: &AtomicBool) {
         if stop.load(Ordering::Relaxed) {
             return;
         }
-        last = reason.clone();
         // Only a session that lived is a working server: a socket the server closes at once must
         // not reset the schedule, and must not print the same loss on every retry.
-        if sessions.lost(opened.elapsed()) && out.send(LinkEvent::Lost(reason)).is_err() {
+        if sessions.lost(opened.elapsed()) && out.send(LinkEvent::Lost(reason.clone())).is_err() {
+            return;
+        }
+        // The budget ran out during this burst: say once that the bridge is still trying.
+        if sessions.gave_up() && out.send(LinkEvent::Gave(reason)).is_err() {
             return;
         }
     }
@@ -850,30 +875,52 @@ mod tests {
     }
 
     #[test]
-    fn the_backoff_doubles_reaches_the_cap_and_then_stops() {
+    fn the_backoff_doubles_reaches_the_cap_and_then_keeps_retrying() {
         let mut backoff = Backoff::default();
-        let mut waits = Vec::new();
-        while let Some(delay) = backoff.next_delay() {
-            waits.push(delay.as_millis() as u64);
-        }
+        let waits: Vec<u64> = (0..8)
+            .map(|_| {
+                backoff
+                    .next_delay()
+                    .expect("the schedule always has a next attempt")
+                    .as_millis() as u64
+            })
+            .collect();
         assert_eq!(
             waits,
-            vec![500, 1_000, 2_000, 4_000, 8_000, 15_000],
-            "the schedule is bounded at both ends"
+            vec![500, 1_000, 2_000, 4_000, 8_000, 15_000, 15_000, 15_000],
+            "the schedule is bounded below, and the cap is where it stays"
         );
-        assert_eq!(backoff.attempts(), MAX_ATTEMPTS);
+        assert_eq!(backoff.attempts(), 8);
         assert_eq!(
             backoff.next_delay(),
-            None,
-            "the budget is spent, not renewed"
+            Some(Duration::from_millis(BACKOFF_CAP_MS)),
+            "past the budget it retries at the cap instead of ending"
         );
+    }
+
+    #[test]
+    fn past_the_attempt_budget_the_bridge_still_gets_a_retry() {
+        let mut backoff = Backoff::default();
+        for _ in 0..MAX_ATTEMPTS {
+            assert!(backoff.next_delay().is_some());
+        }
+        assert_eq!(backoff.attempts(), MAX_ATTEMPTS);
+        for _ in 0..3 {
+            assert_eq!(
+                backoff.next_delay(),
+                Some(Duration::from_millis(BACKOFF_CAP_MS)),
+                "an attempt at or past the budget is a retry, not a terminal state"
+            );
+        }
     }
 
     #[test]
     fn a_connection_restarts_the_schedule_instead_of_ending_it() {
         let mut backoff = Backoff::default();
-        while backoff.next_delay().is_some() {}
-        assert_eq!(backoff.next_delay(), None);
+        for _ in 0..(MAX_ATTEMPTS + 2) {
+            let _ = backoff.next_delay();
+        }
+        assert_eq!(backoff.attempts(), MAX_ATTEMPTS + 2);
         backoff.connected();
         assert_eq!(backoff.attempts(), 0);
         assert_eq!(
@@ -895,7 +942,12 @@ mod tests {
         let gave = LinkEvent::Gave("cannot connect".into());
         let note = gave.note(DEFAULT_URL).unwrap();
         assert!(note.contains("gave up"), "{note}");
-        assert!(note.contains("vikram link serve"), "{note}");
+        assert!(note.contains("for now"), "{note}");
+        assert!(note.contains("retries every"), "{note}");
+        assert!(
+            note.contains("vikram link serve"),
+            "the operator is still told how to bring the server up: {note}"
+        );
 
         assert_eq!(
             LinkEvent::Event(Box::new(started())).note(DEFAULT_URL),
@@ -973,7 +1025,7 @@ mod tests {
             waits.push(
                 sessions
                     .next_delay()
-                    .expect("within the budget")
+                    .expect("the schedule always has a next attempt")
                     .as_millis() as u64,
             );
             if sessions.lost(instantly_closed) {
@@ -994,6 +1046,33 @@ mod tests {
             sessions.next_delay(),
             Some(Duration::from_millis(BACKOFF_START_MS))
         );
+    }
+
+    #[test]
+    fn running_past_the_budget_is_said_once_per_burst() {
+        let mut sessions = Sessions::default();
+        let mut notes = 0;
+        for _ in 0..(MAX_ATTEMPTS + 3) {
+            let _ = sessions.next_delay();
+            if sessions.gave_up() {
+                notes += 1;
+            }
+        }
+        assert_eq!(
+            notes, 1,
+            "the exhausted budget is news once, not once per capped retry"
+        );
+
+        // A stable session starts a new burst, so the note is news again after the next climb.
+        assert!(sessions.lost(STABLE_SESSION));
+        let mut again = 0;
+        for _ in 0..(MAX_ATTEMPTS + 3) {
+            let _ = sessions.next_delay();
+            if sessions.gave_up() {
+                again += 1;
+            }
+        }
+        assert_eq!(again, 1, "a new burst earns its own one note");
     }
 
     #[test]

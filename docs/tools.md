@@ -7,7 +7,7 @@ permission request, run. Built-ins plus MCP-provided tools are registered in `To
 
 ## Two numbers, both true
 
-- **125 built-in tools are registered** (`every_builtin_tool_is_classified_and_the_count_is_pinned`
+- **160 built-in tools are registered** (`every_builtin_tool_is_classified_and_the_count_is_pinned`
   in `crates/vikram-runtime/src/tools/core.rs` asserts the number).
 - **A request carries 13 by default.** `ToolFamily::Core` is the only family always sent:
   `fs.read`, `fs.write`, `fs.edit`, `fs.list`, `search.text`, `shell.run`, `update_plan`,

@@ -11,7 +11,9 @@ use vikram_contracts::{ImageSource, Message, PermissionMode, SessionId, TokenMet
 use vikram_runtime::Runtime;
 use vikram_runtime::RuntimeHandle;
 use vikram_runtime::config::Config;
-use vikram_runtime::types::{ApprovalPrompt, NoticeLevel, RuntimeEvent, TurnOutcome};
+use vikram_runtime::types::{
+    ApprovalPrompt, CompletionEvidence, NoticeLevel, RuntimeEvent, TurnOutcome,
+};
 
 /// How a turn ended: the runtime's own [`TurnOutcome`], plus the one case it cannot report — a
 /// stream that ended before the turn published an outcome at all. A truncated answer, a refusal
@@ -195,6 +197,9 @@ async fn run_prepared(
     }
     let outcome =
         stream_turn_with(&handle, &session, &mut events, surface.as_mut(), capture).await?;
+    // The runtime recorded what this turn's edits and checks amounted to before it published the
+    // terminal event. A headless caller gets that verdict, not only the prose.
+    let evidence = vikram_runtime::turn::last_completion_evidence(&session);
 
     if sink == Sink::Json {
         let usage = handle
@@ -209,8 +214,17 @@ async fn run_prepared(
             capture,
             usage.as_ref(),
             started.elapsed().as_millis() as u64,
+            evidence,
         );
         write_json(&mut std::io::stdout(), &line);
+    } else {
+        eprintln!(
+            "[vikram] outcome={} verified={} edits={} verify_attempts={}",
+            outcome.as_str(),
+            evidence.verified,
+            evidence.edits,
+            evidence.verify_attempts
+        );
     }
 
     settle_learning(&handle).await;
@@ -281,12 +295,17 @@ fn base64(bytes: &[u8]) -> String {
 /// This is the interactive counterpart to [`run`]; it uses the same runtime and the same turn loop,
 /// so the two paths cannot diverge. Blank lines are ignored and never become turns.
 pub async fn run_interactive(
-    config: Config,
+    mut config: Config,
     first: Option<String>,
     fresh: bool,
     session: Option<SessionId>,
 ) -> Result<(), String> {
     use tokio::io::{AsyncBufReadExt, BufReader};
+
+    // A human is watching this surface and can see the unverified-edit warning, so it may accept
+    // an answer the headless path refuses. Strict completion stays on for every non-interactive
+    // entry point, which is where no one is present to judge the change.
+    config.context.strict_completion = false;
 
     // Resolved before the config moves into the runtime: presence routing is an interactive
     // surface behaviour, so `--fresh` and an explicit `--session` never consult it
@@ -899,6 +918,7 @@ fn json_result(
     text: &str,
     usage: Option<&TokenMeter>,
     elapsed_ms: u64,
+    evidence: CompletionEvidence,
 ) -> serde_json::Value {
     let usage = usage.map(|meter| {
         serde_json::json!({
@@ -913,6 +933,9 @@ fn json_result(
         "session": session,
         "outcome": outcome.as_str(),
         "text": text,
+        "verified": evidence.verified,
+        "edits": evidence.edits,
+        "verify_attempts": evidence.verify_attempts,
         "usage": usage,
         "elapsed_ms": elapsed_ms,
     })
@@ -1011,7 +1034,9 @@ mod tests {
         refusal_lines,
     };
     use vikram_contracts::{ApprovalId, ImageSource, SessionId, TokenMeter};
-    use vikram_runtime::types::{ApprovalPreview, ApprovalPrompt, NoticeLevel, TurnOutcome};
+    use vikram_runtime::types::{
+        ApprovalPreview, ApprovalPrompt, CompletionEvidence, NoticeLevel, TurnOutcome,
+    };
 
     fn approval(preview: Option<ApprovalPreview>) -> ApprovalPrompt {
         ApprovalPrompt {
@@ -1330,6 +1355,11 @@ mod tests {
                 "done",
                 None,
                 12,
+                CompletionEvidence {
+                    verified: true,
+                    edits: 2,
+                    verify_attempts: 1,
+                },
             ),
         ];
         let expected = [
@@ -1357,6 +1387,9 @@ mod tests {
         assert_eq!(lines[6]["decision"], "denied");
         assert_eq!(lines[8]["outcome"], "completed");
         assert_eq!(lines[8]["text"], "done");
+        assert_eq!(lines[8]["verified"], true);
+        assert_eq!(lines[8]["edits"], 2);
+        assert_eq!(lines[8]["verify_attempts"], 1);
     }
 
     #[test]
@@ -1381,6 +1414,7 @@ mod tests {
             "hi",
             Some(&meter),
             5,
+            CompletionEvidence::default(),
         );
         assert_eq!(line["usage"]["input_tokens"], 90);
         assert_eq!(line["usage"]["output_tokens"], 18);
@@ -1404,6 +1438,7 @@ mod tests {
             "",
             Some(&meter),
             5,
+            CompletionEvidence::default(),
         );
         assert_eq!(line["usage"]["input_tokens"], 100);
         assert_eq!(line["usage"]["output_tokens"], 20);
@@ -1413,7 +1448,14 @@ mod tests {
 
     #[test]
     fn the_result_line_omits_usage_it_does_not_have_rather_than_inventing_zeros() {
-        let line = json_result("ses-1", Outcome::Incomplete, "", None, 0);
+        let line = json_result(
+            "ses-1",
+            Outcome::Incomplete,
+            "",
+            None,
+            0,
+            CompletionEvidence::default(),
+        );
         assert_eq!(line["usage"], serde_json::Value::Null);
         assert_eq!(line["outcome"], "incomplete");
     }

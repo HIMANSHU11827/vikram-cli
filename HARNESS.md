@@ -87,7 +87,7 @@ writes ask. `security.ask_for_every_command` restores ask-before-any-command;
 
 ## Tools
 
-125 tools are registered; a request carries 13 by default (`ToolFamily::Core`). Families are
+160 tools are registered; a request carries 13 by default (`ToolFamily::Core`). Families are
 admitted by cheap session facts and capped at 40 tools / 4000 schema tokens; everything else is
 reachable through `tools.search`, and a tool that gets called becomes sticky.
 

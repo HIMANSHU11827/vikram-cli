@@ -54,9 +54,9 @@
 //!
 //! One thing this adapter has that hermes' does not: [`QqBotAdapter::verify_webhook`], which checks
 //! the Ed25519 signature QQ's HTTP webhook mode puts on every delivery, keyed by the bot's
-//! `client_secret` (see that method for the scheme). Verification is separate from parsing —
-//! [`QqBotAdapter::parse_webhook`] stays a pure frame parser — and replay windows / frame
-//! deduplication remain the host's job.
+//! `client_secret` (see that method for the scheme), plus a ±5-minute freshness window over the
+//! signed timestamp. Verification is separate from parsing — [`QqBotAdapter::parse_webhook`] stays
+//! a pure frame parser — and frame deduplication remains the host's job.
 
 use async_trait::async_trait;
 use ring::signature::{self, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
@@ -150,6 +150,11 @@ const ED25519_ORDER_L: [u8; ED25519_HALF_LEN] = [
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
 ];
 
+/// How far a webhook timestamp may be from the local clock, in either direction. QQ's header is
+/// Unix seconds; the window is what stops a captured `timestamp | body | signature` tuple from
+/// verifying forever.
+const WEBHOOK_MAX_SKEW_SECS: i64 = 300;
+
 /// One app access token plus the instant it stops being usable.
 #[derive(Debug, Clone)]
 pub struct CachedToken {
@@ -192,6 +197,14 @@ impl ChatKind {
             _ => None,
         }
     }
+}
+
+/// The local wall clock in Unix seconds; a clock before the epoch is treated as `0`.
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 /// QQ Bot Open Platform adapter.
@@ -304,6 +317,8 @@ impl QqBotAdapter {
     /// Every rejection is a refusal, never a repair — a verifier that "fixed" any of these would
     /// accept signatures the platform never issued:
     ///
+    /// - a timestamp that is not Unix seconds, or is more than 300 seconds away from the local
+    ///   clock. Without this window a captured request would verify forever;
     /// - a `client_secret` that is not exactly 32 bytes. Zero-padding a short secret (or
     ///   truncating a long one) would silently derive a *different* key: every genuine frame would
     ///   fail, and the adapter would be checking QQ's frames against a key nobody registered — so
@@ -315,6 +330,14 @@ impl QqBotAdapter {
     ///
     /// Nothing here unwraps, indexes or slices on wire data: every failure path returns `false`.
     pub fn verify_webhook(&self, timestamp: &str, signature_hex: &str, body: &[u8]) -> bool {
+        let Ok(ts) = timestamp.parse::<i64>() else {
+            return false;
+        };
+        // `abs_diff` rather than `now - ts`: the subtraction overflows for the extremes a hostile
+        // header can carry, and this check must reject them, not panic.
+        if now_unix_secs().abs_diff(ts) > WEBHOOK_MAX_SKEW_SECS as u64 {
+            return false;
+        }
         // No padding: see the doc comment — a non-32-byte secret is a configuration error, and
         // inventing a key for it would hide that.
         let Ok(seed) = <&[u8; ED25519_SEED_LEN]>::try_from(self.client_secret.as_bytes()) else {
@@ -2634,8 +2657,13 @@ mod tests {
     /// A second secret of the same shape, to prove the key decides the answer.
     const OTHER_SECRET: &str = "fedcba9876543210fedcba9876543210";
 
-    /// The `X-Signature-Timestamp` value used by these tests.
-    const WEBHOOK_TIMESTAMP: &str = "1700000000";
+    /// The `X-Signature-Timestamp` value used by these tests: the current Unix second, so every
+    /// signed frame is inside the replay window. Cached once because signatures are built and
+    /// verified in separate calls and must use the same second.
+    fn webhook_timestamp() -> &'static str {
+        static TIMESTAMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        TIMESTAMP.get_or_init(|| now_unix_secs().to_string())
+    }
 
     /// The raw request body that gets signed.
     const WEBHOOK_BODY: &[u8] = br#"{"op":0,"t":"AT_MESSAGE_CREATE","d":{"id":"m-1"}}"#;
@@ -2762,35 +2790,35 @@ mod tests {
     fn verify_webhook_accepts_a_signature_over_timestamp_and_body() {
         let adapter = webhook_adapter(WEBHOOK_SECRET);
         assert!(adapter.has_webhook_secret());
-        let signature = sign(&webhook_seed(), WEBHOOK_TIMESTAMP, WEBHOOK_BODY);
+        let signature = sign(&webhook_seed(), webhook_timestamp(), WEBHOOK_BODY);
 
-        assert!(adapter.verify_webhook(WEBHOOK_TIMESTAMP, &signature, WEBHOOK_BODY));
+        assert!(adapter.verify_webhook(webhook_timestamp(), &signature, WEBHOOK_BODY));
         // Hex case carries no meaning, and surrounding whitespace is not signature material.
         assert!(adapter.verify_webhook(
-            WEBHOOK_TIMESTAMP,
+            webhook_timestamp(),
             &format!("  {}\n", signature.to_uppercase()),
             WEBHOOK_BODY
         ));
         // An empty body is a legal message: the signature then covers `timestamp` alone.
-        let empty = sign(&webhook_seed(), WEBHOOK_TIMESTAMP, b"");
-        assert!(adapter.verify_webhook(WEBHOOK_TIMESTAMP, &empty, b""));
+        let empty = sign(&webhook_seed(), webhook_timestamp(), b"");
+        assert!(adapter.verify_webhook(webhook_timestamp(), &empty, b""));
     }
 
     #[test]
     fn verify_webhook_rejects_a_tampered_body() {
         let adapter = webhook_adapter(WEBHOOK_SECRET);
-        let signature = sign(&webhook_seed(), WEBHOOK_TIMESTAMP, WEBHOOK_BODY);
+        let signature = sign(&webhook_seed(), webhook_timestamp(), WEBHOOK_BODY);
         let tampered = String::from_utf8_lossy(WEBHOOK_BODY).replace("\"m-1\"", "\"m-2\"");
         assert_ne!(tampered.as_bytes(), WEBHOOK_BODY);
-        assert!(!adapter.verify_webhook(WEBHOOK_TIMESTAMP, &signature, tampered.as_bytes()));
+        assert!(!adapter.verify_webhook(webhook_timestamp(), &signature, tampered.as_bytes()));
 
         // Appending to the body is a change too, even though the JSON still parses.
         let mut extended = WEBHOOK_BODY.to_vec();
         extended.push(b' ');
-        assert!(!adapter.verify_webhook(WEBHOOK_TIMESTAMP, &signature, &extended));
+        assert!(!adapter.verify_webhook(webhook_timestamp(), &signature, &extended));
         // …and so is truncating it.
         assert!(!adapter.verify_webhook(
-            WEBHOOK_TIMESTAMP,
+            webhook_timestamp(),
             &signature,
             &WEBHOOK_BODY[..WEBHOOK_BODY.len() - 1]
         ));
@@ -2799,11 +2827,11 @@ mod tests {
     #[test]
     fn verify_webhook_rejects_a_tampered_signature() {
         let adapter = webhook_adapter(WEBHOOK_SECRET);
-        let signature = sign(&webhook_seed(), WEBHOOK_TIMESTAMP, WEBHOOK_BODY);
+        let signature = sign(&webhook_seed(), webhook_timestamp(), WEBHOOK_BODY);
 
         // One bit in `R`…
         assert!(!adapter.verify_webhook(
-            WEBHOOK_TIMESTAMP,
+            webhook_timestamp(),
             &with_bit_flipped(&signature, 0, 1),
             WEBHOOK_BODY
         ));
@@ -2816,38 +2844,76 @@ mod tests {
             scalar_is_canonical(&s),
             "the flipped S must stay a range-valid scalar"
         );
-        assert!(!adapter.verify_webhook(WEBHOOK_TIMESTAMP, &flipped_s, WEBHOOK_BODY));
+        assert!(!adapter.verify_webhook(webhook_timestamp(), &flipped_s, WEBHOOK_BODY));
         // An all-zero "signature" must never be mistaken for one.
-        assert!(!adapter.verify_webhook(WEBHOOK_TIMESTAMP, &"00".repeat(64), WEBHOOK_BODY));
+        assert!(!adapter.verify_webhook(webhook_timestamp(), &"00".repeat(64), WEBHOOK_BODY));
     }
 
     #[test]
     fn verify_webhook_binds_the_timestamp() {
         let adapter = webhook_adapter(WEBHOOK_SECRET);
-        let signature = sign(&webhook_seed(), WEBHOOK_TIMESTAMP, WEBHOOK_BODY);
+        let timestamp = webhook_timestamp();
+        let signature = sign(&webhook_seed(), timestamp, WEBHOOK_BODY);
+        let next = (now_unix_secs() + 1).to_string();
 
-        assert!(!adapter.verify_webhook("1700000001", &signature, WEBHOOK_BODY));
+        assert!(!adapter.verify_webhook(&next, &signature, WEBHOOK_BODY));
         // The timestamp is signed as raw bytes, so a re-spelled instant fails.
-        assert!(!adapter.verify_webhook("1700000000.0", &signature, WEBHOOK_BODY));
-        assert!(!adapter.verify_webhook(" 1700000000", &signature, WEBHOOK_BODY));
+        let respelled = format!("{timestamp}.0");
+        assert!(!adapter.verify_webhook(&respelled, &signature, WEBHOOK_BODY));
+        let padded = format!(" {timestamp}");
+        assert!(!adapter.verify_webhook(&padded, &signature, WEBHOOK_BODY));
         // A signature made over a different timestamp does not verify against this one.
-        let other = sign(&webhook_seed(), "1700000001", WEBHOOK_BODY);
-        assert!(!adapter.verify_webhook(WEBHOOK_TIMESTAMP, &other, WEBHOOK_BODY));
+        let other = sign(&webhook_seed(), &next, WEBHOOK_BODY);
+        assert!(!adapter.verify_webhook(timestamp, &other, WEBHOOK_BODY));
+    }
+
+    #[test]
+    fn verify_webhook_enforces_a_timestamp_replay_window() {
+        let adapter = webhook_adapter(WEBHOOK_SECRET);
+        let now = now_unix_secs();
+
+        // A signature that is cryptographically perfect is still refused when the signed instant
+        // is old enough for a captured request to be replayed.
+        let stale = (now - 600).to_string();
+        let stale_signature = sign(&webhook_seed(), &stale, WEBHOOK_BODY);
+        assert!(!adapter.verify_webhook(&stale, &stale_signature, WEBHOOK_BODY));
+
+        // The same signature at the current instant is genuine.
+        let fresh = now.to_string();
+        let fresh_signature = sign(&webhook_seed(), &fresh, WEBHOOK_BODY);
+        assert!(adapter.verify_webhook(&fresh, &fresh_signature, WEBHOOK_BODY));
+
+        // Skew is tolerated in both directions, but only inside the window.
+        let future = (now + 100).to_string();
+        let future_signature = sign(&webhook_seed(), &future, WEBHOOK_BODY);
+        assert!(adapter.verify_webhook(&future, &future_signature, WEBHOOK_BODY));
+        let distant_future = (now + 600).to_string();
+        let distant_signature = sign(&webhook_seed(), &distant_future, WEBHOOK_BODY);
+        assert!(!adapter.verify_webhook(&distant_future, &distant_signature, WEBHOOK_BODY));
+
+        // An unparsable timestamp is a rejection even with a signature made over those bytes.
+        for bad in ["", "not-a-number", "1700000000.0", " 1700000000"] {
+            let signature = sign(&webhook_seed(), bad, WEBHOOK_BODY);
+            assert!(
+                !adapter.verify_webhook(bad, &signature, WEBHOOK_BODY),
+                "{bad:?} must not verify"
+            );
+        }
     }
 
     #[test]
     fn verify_webhook_rejects_a_signature_from_another_secret() {
         // Signed by the other key, presented to this adapter.
-        let foreign = sign(&seed_of(OTHER_SECRET), WEBHOOK_TIMESTAMP, WEBHOOK_BODY);
+        let foreign = sign(&seed_of(OTHER_SECRET), webhook_timestamp(), WEBHOOK_BODY);
         assert!(!webhook_adapter(WEBHOOK_SECRET).verify_webhook(
-            WEBHOOK_TIMESTAMP,
+            webhook_timestamp(),
             &foreign,
             WEBHOOK_BODY
         ));
         // The genuine frame, presented to an adapter configured with the other secret.
-        let genuine = sign(&webhook_seed(), WEBHOOK_TIMESTAMP, WEBHOOK_BODY);
+        let genuine = sign(&webhook_seed(), webhook_timestamp(), WEBHOOK_BODY);
         assert!(!webhook_adapter(OTHER_SECRET).verify_webhook(
-            WEBHOOK_TIMESTAMP,
+            webhook_timestamp(),
             &genuine,
             WEBHOOK_BODY
         ));
@@ -2856,7 +2922,7 @@ mod tests {
     #[test]
     fn verify_webhook_rejects_malformed_hex() {
         let adapter = webhook_adapter(WEBHOOK_SECRET);
-        let signature = sign(&webhook_seed(), WEBHOOK_TIMESTAMP, WEBHOOK_BODY);
+        let signature = sign(&webhook_seed(), webhook_timestamp(), WEBHOOK_BODY);
         // Right length, one character that is not a hex digit.
         let mut poisoned = signature.clone();
         poisoned.replace_range(0..1, "g");
@@ -2869,7 +2935,7 @@ mod tests {
             signature[..127].to_string(),
         ] {
             assert!(
-                !adapter.verify_webhook(WEBHOOK_TIMESTAMP, &bad, WEBHOOK_BODY),
+                !adapter.verify_webhook(webhook_timestamp(), &bad, WEBHOOK_BODY),
                 "{bad:?} must not verify"
             );
         }
@@ -2878,7 +2944,7 @@ mod tests {
     #[test]
     fn verify_webhook_rejects_a_wrong_length_signature() {
         let adapter = webhook_adapter(WEBHOOK_SECRET);
-        let signature = sign(&webhook_seed(), WEBHOOK_TIMESTAMP, WEBHOOK_BODY);
+        let signature = sign(&webhook_seed(), webhook_timestamp(), WEBHOOK_BODY);
         assert_eq!(signature.len(), 2 * ED25519_SIGNATURE_LEN);
         for bad in [
             // `R` alone: 32 bytes, the length of a point, not of a signature.
@@ -2891,7 +2957,7 @@ mod tests {
             "00".repeat(2 * ED25519_SIGNATURE_LEN),
         ] {
             assert!(
-                !adapter.verify_webhook(WEBHOOK_TIMESTAMP, &bad, WEBHOOK_BODY),
+                !adapter.verify_webhook(webhook_timestamp(), &bad, WEBHOOK_BODY),
                 "{} hex chars must not verify",
                 bad.len()
             );
@@ -2900,7 +2966,7 @@ mod tests {
 
     #[test]
     fn verify_webhook_rejects_a_secret_that_is_not_a_32_byte_seed() {
-        let signature = sign(&webhook_seed(), WEBHOOK_TIMESTAMP, WEBHOOK_BODY);
+        let signature = sign(&webhook_seed(), webhook_timestamp(), WEBHOOK_BODY);
         let mut extended = String::from(WEBHOOK_SECRET);
         extended.push('x');
         // No zero padding and no truncation: a secret that is not exactly 32 bytes is not a seed,
@@ -2913,7 +2979,7 @@ mod tests {
         ] {
             let adapter = webhook_adapter(&secret);
             assert!(!adapter.has_webhook_secret(), "{secret:?} is not a seed");
-            assert!(!adapter.verify_webhook(WEBHOOK_TIMESTAMP, &signature, WEBHOOK_BODY));
+            assert!(!adapter.verify_webhook(webhook_timestamp(), &signature, WEBHOOK_BODY));
         }
         assert!(webhook_adapter(WEBHOOK_SECRET).has_webhook_secret());
     }
@@ -2921,11 +2987,11 @@ mod tests {
     #[test]
     fn verify_webhook_rejects_a_non_canonical_scalar() {
         let adapter = webhook_adapter(WEBHOOK_SECRET);
-        let signature = sign(&webhook_seed(), WEBHOOK_TIMESTAMP, WEBHOOK_BODY);
+        let signature = sign(&webhook_seed(), webhook_timestamp(), WEBHOOK_BODY);
         let forged = with_non_canonical_scalar(&signature);
 
         // `S + L ≡ S (mod L)`: only the range check distinguishes the forgery from the original.
-        assert!(!adapter.verify_webhook(WEBHOOK_TIMESTAMP, &forged, WEBHOOK_BODY));
+        assert!(!adapter.verify_webhook(webhook_timestamp(), &forged, WEBHOOK_BODY));
         let mut s = [0u8; ED25519_HALF_LEN];
         s.copy_from_slice(&decode_hex_bytes(&forged).expect("hex")[ED25519_HALF_LEN..]);
         assert!(!scalar_is_canonical(&s), "S + L is out of range");
@@ -2941,17 +3007,17 @@ mod tests {
     #[test]
     fn verify_webhook_rejects_invalid_points_without_panicking() {
         let adapter = webhook_adapter(WEBHOOK_SECRET);
-        let signature = sign(&webhook_seed(), WEBHOOK_TIMESTAMP, WEBHOOK_BODY);
+        let signature = sign(&webhook_seed(), webhook_timestamp(), WEBHOOK_BODY);
         // `y = p` in little-endian: not a reduced field element, so not a point.
         let mut field_prime = [0xffu8; ED25519_HALF_LEN];
         field_prime[0] = 0xed;
         field_prime[31] = 0x7f;
         for r in [[0xffu8; ED25519_HALF_LEN], field_prime] {
             let bad = with_r(&signature, r);
-            assert!(!adapter.verify_webhook(WEBHOOK_TIMESTAMP, &bad, WEBHOOK_BODY));
+            assert!(!adapter.verify_webhook(webhook_timestamp(), &bad, WEBHOOK_BODY));
         }
         // All `0xff`: an undecodable `R` *and* a non-canonical `S` — refused, never a panic.
-        assert!(!adapter.verify_webhook(WEBHOOK_TIMESTAMP, &"ff".repeat(64), WEBHOOK_BODY));
+        assert!(!adapter.verify_webhook(webhook_timestamp(), &"ff".repeat(64), WEBHOOK_BODY));
     }
 
     /// The load-bearing check: QQ's documented derivation (`h = SHA-512(seed)`, clamp,
@@ -2986,28 +3052,33 @@ mod tests {
     fn verify_webhook_agrees_with_the_reference_ed25519_math() {
         let adapter = webhook_adapter(WEBHOOK_SECRET);
         let seed = webhook_seed();
-        let genuine = sign(&seed, WEBHOOK_TIMESTAMP, WEBHOOK_BODY);
+        let timestamp = webhook_timestamp();
+        // Every timestamp below is inside the replay window, so the adapter and the reference
+        // differ only on signature math (the freshness gate is not part of RFC 8032).
+        let other_timestamp = (now_unix_secs() + 1).to_string();
+        let other_timestamp = other_timestamp.as_str();
+        let genuine = sign(&seed, timestamp, WEBHOOK_BODY);
         let mut flipped = decode_hex_bytes(&genuine).expect("hex");
         flipped[3] ^= 0x08;
         let cases = [
-            (WEBHOOK_TIMESTAMP, WEBHOOK_BODY.to_vec(), genuine.clone()),
-            (WEBHOOK_TIMESTAMP, b"{\"op\":0}".to_vec(), genuine.clone()),
-            ("1700000001", WEBHOOK_BODY.to_vec(), genuine.clone()),
-            (WEBHOOK_TIMESTAMP, WEBHOOK_BODY.to_vec(), hex_of(&flipped)),
+            (timestamp, WEBHOOK_BODY.to_vec(), genuine.clone()),
+            (timestamp, b"{\"op\":0}".to_vec(), genuine.clone()),
+            (other_timestamp, WEBHOOK_BODY.to_vec(), genuine.clone()),
+            (timestamp, WEBHOOK_BODY.to_vec(), hex_of(&flipped)),
             (
-                WEBHOOK_TIMESTAMP,
+                timestamp,
                 WEBHOOK_BODY.to_vec(),
                 with_non_canonical_scalar(&genuine),
             ),
             (
-                WEBHOOK_TIMESTAMP,
+                timestamp,
                 WEBHOOK_BODY.to_vec(),
                 with_r(&genuine, [0xff; ED25519_HALF_LEN]),
             ),
             (
-                WEBHOOK_TIMESTAMP,
+                timestamp,
                 WEBHOOK_BODY.to_vec(),
-                sign(&seed_of(OTHER_SECRET), WEBHOOK_TIMESTAMP, WEBHOOK_BODY),
+                sign(&seed_of(OTHER_SECRET), timestamp, WEBHOOK_BODY),
             ),
         ];
         let reference_accepts = |(timestamp, body, signature): &(&str, Vec<u8>, String)| {

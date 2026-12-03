@@ -38,6 +38,9 @@ pub enum TriggerKind {
     FileChanged,
     /// A job's run settled — succeeded, failed, was cancelled or skipped.
     JobSettled,
+    /// A named job's run failed. Unlike [`TriggerKind::JobSettled`], this fires only when the
+    /// settle recorded a failure: an ok run and an operator cancellation are not failures.
+    JobFailed,
     /// A notification was delivered (or attempted) for a finished run.
     Notify,
     /// An external system fired a hook through the link API (`POST /triggers/<name>`). The
@@ -52,6 +55,7 @@ impl TriggerKind {
             Self::Postbox => "postbox",
             Self::FileChanged => "file.changed",
             Self::JobSettled => "job.settled",
+            Self::JobFailed => "job.failed",
             Self::Notify => "notify",
             Self::Webhook => "webhook",
         }
@@ -64,6 +68,7 @@ impl TriggerKind {
             "postbox" => Ok(Self::Postbox),
             "file.changed" => Ok(Self::FileChanged),
             "job.settled" => Ok(Self::JobSettled),
+            "job.failed" => Ok(Self::JobFailed),
             "notify" => Ok(Self::Notify),
             "webhook" => Ok(Self::Webhook),
             other => Err(TriggerError::UnknownTrigger(other.to_string())),
@@ -74,8 +79,9 @@ impl TriggerKind {
 /// What a job subscribes to: a kind, plus an optional subject it only fires for.
 ///
 /// `on job.settled` fires for every settled job; `on job.settled:nightly-report` fires only when
-/// that job settles. A subject that matches nothing simply never fires — subscription is the
-/// grant, and there is no wildcard.
+/// that job settles. `on job.failed:<name>` is the narrower subscription: it fires only for a
+/// failed settle of that named job, never for an ok run or an operator cancellation. A subject
+/// that matches nothing simply never fires — subscription is the grant, and there is no wildcard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Trigger {
     pub kind: TriggerKind,
@@ -90,6 +96,11 @@ impl Trigger {
             None => (text, None),
         };
         let kind = TriggerKind::parse(kind)?;
+        // `job.failed` without a name would be a subscription to every job's failures, which is
+        // what `job.settled` already says; requiring the name keeps the two triggers distinct.
+        if kind == TriggerKind::JobFailed && subject.is_none() {
+            return Err(TriggerError::EmptySubject(text.to_string()));
+        }
         let subject = match subject {
             None => None,
             Some("") => return Err(TriggerError::EmptySubject(text.to_string())),
@@ -118,7 +129,7 @@ impl Trigger {
 #[derive(Debug, thiserror::Error)]
 pub enum TriggerError {
     #[error(
-        "unknown trigger `{0}`: use `on postbox`, `on file.changed`, `on job.settled`, `on notify` or `on webhook:<name>`"
+        "unknown trigger `{0}`: use `on postbox`, `on file.changed`, `on job.settled`, `on job.failed:<name>`, `on notify` or `on webhook:<name>`"
     )]
     UnknownTrigger(String),
     #[error("trigger `{0}` names a kind but no subject; write `kind:subject` or just `kind`")]
@@ -354,6 +365,27 @@ mod tests {
         let one = Trigger::parse("job.settled:nightly").unwrap();
         assert!(one.matches(TriggerKind::JobSettled, "nightly"));
         assert!(!one.matches(TriggerKind::JobSettled, "other"));
+    }
+
+    #[test]
+    fn a_job_failed_subscription_names_one_job_and_never_matches_other_settles() {
+        let failed = Trigger::parse("job.failed:nightly").unwrap();
+        assert_eq!(failed.kind, TriggerKind::JobFailed);
+        assert_eq!(failed.subject.as_deref(), Some("nightly"));
+        assert_eq!(failed.describe(), "job.failed:nightly");
+        assert!(failed.matches(TriggerKind::JobFailed, "nightly"));
+        assert!(!failed.matches(TriggerKind::JobFailed, "other"));
+        // A failure subscription is not a general settle subscription, and vice versa.
+        assert!(!failed.matches(TriggerKind::JobSettled, "nightly"));
+        assert!(
+            !Trigger::parse("job.settled:nightly")
+                .unwrap()
+                .matches(TriggerKind::JobFailed, "nightly")
+        );
+
+        // A bare `job.failed` would mean every job's failures; the name is the whole point.
+        let bare = Trigger::parse("job.failed").unwrap_err();
+        assert!(bare.to_string().contains("no subject"), "{bare}");
     }
 
     #[test]

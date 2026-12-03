@@ -4,7 +4,7 @@
 //! / `bots` are the metadata an interface lists. Journal appends and their idempotency marker are
 //! written in one transaction, which is what makes crash recovery safe.
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,6 +31,8 @@ pub enum StoreError {
     Vikram(#[from] VikramError),
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("invalid state: {0}")]
+    InvalidState(String),
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
@@ -216,6 +218,22 @@ fn relation_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RelationRow> {
     })
 }
 
+/// Normalize a tag list into the stored form: every entry may itself be comma-separated, and the
+/// result is trimmed, lowercased, empties dropped and duplicates removed in first-seen order.
+fn normalize_session_tags(tags: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    tags.iter()
+        .flat_map(|tag| tag.split(','))
+        .map(|tag| tag.trim().to_lowercase())
+        .filter(|tag| !tag.is_empty() && seen.insert(tag.clone()))
+        .collect()
+}
+
+/// Read the comma-separated `sessions.tags` column back as a normalized list.
+fn split_session_tags(raw: &str) -> Vec<String> {
+    normalize_session_tags(&[raw.to_owned()])
+}
+
 fn humanize_age(now_ms: u64, then_ms: u64) -> String {
     let seconds = now_ms.saturating_sub(then_ms) / 1000;
     match seconds {
@@ -258,6 +276,15 @@ pub struct ArtifactRow {
     pub source: Option<String>,
     pub created_ms: u64,
     pub updated_ms: u64,
+}
+
+/// One artifact that no longer matches the filesystem: the path vanished, or its size changed
+/// since the row was recorded. `reason` is operator-readable and names the mismatch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactIssue {
+    pub artifact_id: String,
+    pub path: PathBuf,
+    pub reason: String,
 }
 
 /// One tracked filesystem change made during a session, with an optional checkpoint to restore.
@@ -637,6 +664,11 @@ pub struct WorkerRow {
 /// prune: it removes rows no session can reach, plus prefixes a compaction marker covers.
 pub const RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
+/// Largest serialized journal payload an append accepts. The journal keeps whole tool results and
+/// model messages, so this bounds one record rather than the table; overflow is a caller bug and is
+/// refused instead of silently writing a multi-megabyte row.
+pub const MAX_JOURNAL_PAYLOAD_BYTES: usize = 1_048_576;
+
 /// What [`Store::prune_journal`] removed and what it deliberately kept.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JournalPruneReport {
@@ -677,6 +709,18 @@ impl Store {
         Self::from_connection(Connection::open_in_memory()?)
     }
 
+    /// Open an existing database for reporting only. No schema migration, no retention pruning and
+    /// no create: a missing file is an error, and every write fails with SQLite's read-only error.
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.pragma_update(None, "busy_timeout", 5_000).ok();
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        let _ = conn.execute_batch("PRAGMA optimize;");
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
     fn from_connection(conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "journal_mode", "WAL").ok();
         // Two vikram processes share this file: a TUI left open in one terminal and a command in
@@ -686,6 +730,8 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         migrate(&conn)?;
+        // Best-effort statistics refresh after migrations have settled the schema.
+        let _ = conn.execute_batch("PRAGMA optimize;");
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
         };
@@ -793,6 +839,62 @@ impl Store {
             )));
         }
         Ok(())
+    }
+
+    /// Replace a session's tags. Tags are normalized before storage: each entry is trimmed and
+    /// lowercased, empty entries and duplicates are dropped, and the result is stored as one
+    /// comma-separated list. `NotFound` when the session does not exist.
+    pub fn set_session_tags(&self, id: &SessionId, tags: &[String], now_ms: u64) -> Result<()> {
+        let normalized = normalize_session_tags(tags);
+        let changed = self.lock().execute(
+            "UPDATE sessions SET tags = ?2, updated_ms = ?3 WHERE id = ?1",
+            params![id.as_str(), normalized.join(","), now_ms as i64],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!("session {}", id.as_str())));
+        }
+        Ok(())
+    }
+
+    /// A session's normalized tags, in stored order. Empty when it has none; `NotFound`
+    /// when the session does not exist. Tags stay out of [`SessionRow`] on purpose: external
+    /// crates construct that struct literally, and adding a field here would break every one of
+    /// those constructors for a value only the tag-aware views need.
+    pub fn session_tags(&self, id: &SessionId) -> Result<Vec<String>> {
+        let stored: Option<String> = self
+            .lock()
+            .query_row(
+                "SELECT tags FROM sessions WHERE id = ?1",
+                params![id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match stored {
+            Some(raw) => Ok(split_session_tags(&raw)),
+            None => Err(StoreError::NotFound(format!("session {}", id.as_str()))),
+        }
+    }
+
+    /// Every session carrying `tag`, newest activity first. The match is an exact,
+    /// case-insensitive tag comparison — `rust` never matches `trust`.
+    pub fn list_sessions_with_tag(&self, tag: &str) -> Result<Vec<SessionRow>> {
+        let tag = tag.trim().to_lowercase();
+        if tag.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock();
+        // Delimiting both sides makes this an exact-tag membership test without LIKE's
+        // wildcard semantics; stored tags never contain commas because normalization splits them.
+        let sql = format!(
+            "SELECT {SESSION_COLS} FROM sessions \
+             WHERE instr(',' || tags || ',', ',' || ?1 || ',') > 0 \
+             ORDER BY updated_ms DESC, created_ms DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![tag], map_session_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     /// Record the session that delegated this one, and how deep the chain goes. Depth is stored
@@ -1192,8 +1294,8 @@ impl Store {
             forked_from: src.forked_from.clone(),
         };
         self.lock().execute(
-            "INSERT INTO sessions (id, title, cwd, model, bot_id, created_ms, updated_ms, status, project_id, title_source, title_status, parent_session, forked_from)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, ?9, ?10, ?11, ?12)",
+            "INSERT INTO sessions (id, title, cwd, model, bot_id, created_ms, updated_ms, status, project_id, title_source, title_status, parent_session, forked_from, user_id, profile_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, ?9, ?10, ?11, ?12, (SELECT user_id FROM sessions WHERE id = ?13), (SELECT profile_id FROM sessions WHERE id = ?13))",
             params![
                 copy.id.as_str(),
                 copy.title,
@@ -1207,6 +1309,7 @@ impl Store {
                 copy.title_status,
                 copy.parent_session.as_ref().map(|p| p.as_str().to_owned()),
                 copy.forked_from.as_ref().map(|p| p.as_str().to_owned()),
+                src.id.as_str(),
             ],
         )?;
         Ok(Some(copy))
@@ -1240,8 +1343,8 @@ impl Store {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         tx.execute(
-            "INSERT INTO sessions (id, title, cwd, model, bot_id, created_ms, updated_ms, status, project_id, title_source, title_status, parent_session, forked_from)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, ?9, ?10, ?11, ?12)",
+            "INSERT INTO sessions (id, title, cwd, model, bot_id, created_ms, updated_ms, status, project_id, title_source, title_status, parent_session, forked_from, user_id, profile_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, ?9, ?10, ?11, ?12, (SELECT user_id FROM sessions WHERE id = ?13), (SELECT profile_id FROM sessions WHERE id = ?13))",
             params![
                 fork.id.as_str(),
                 fork.title,
@@ -1255,6 +1358,7 @@ impl Store {
                 fork.title_status,
                 fork.parent_session.as_ref().map(|p| p.as_str().to_owned()),
                 fork.forked_from.as_ref().map(|p| p.as_str().to_owned()),
+                id.as_str(),
             ],
         )?;
         // Copy the journal verbatim: same seq, same effect ids, same payloads. Effect ids
@@ -2275,8 +2379,43 @@ impl Store {
 
     // ---- artifacts ------------------------------------------------------
 
-    pub fn register_artifact(&self, row: &ArtifactRow) -> Result<()> {
-        self.lock().execute(
+    /// Register an artifact and return the row id that now holds it. A session that already has an
+    /// artifact with the same checksum and kind is updated in place, so a worker that reports the
+    /// same result twice does not create a second index entry. A `None` checksum never dedupes:
+    /// unknown content must not collapse unrelated files together.
+    pub fn register_artifact(&self, row: &ArtifactRow) -> Result<String> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<String> = match row.checksum.as_deref() {
+            Some(checksum) => tx
+                .query_row(
+                    "SELECT id FROM artifacts WHERE session = ?1 AND checksum = ?2 AND kind = ?3 LIMIT 1",
+                    params![row.session.as_str(), checksum, row.kind],
+                    |r| r.get(0),
+                )
+                .optional()?,
+            None => None,
+        };
+        if let Some(id) = existing {
+            tx.execute(
+                "UPDATE artifacts SET project_id = ?2, bot_id = ?3, name = ?4, path = ?5,
+                   mime = ?6, size = ?7, source = ?8, updated_ms = ?9 WHERE id = ?1",
+                params![
+                    id,
+                    row.project_id.as_ref().map(|p| p.as_str().to_owned()),
+                    row.bot.as_ref().map(|b| b.as_str().to_owned()),
+                    row.name,
+                    row.path.to_string_lossy(),
+                    row.mime,
+                    row.size as i64,
+                    row.source,
+                    row.updated_ms as i64,
+                ],
+            )?;
+            tx.commit()?;
+            return Ok(id);
+        }
+        tx.execute(
             "INSERT INTO artifacts (id, session, project_id, bot_id, name, path, kind, mime, size, checksum, source, created_ms, updated_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(path, session) DO UPDATE SET name = excluded.name,
@@ -2298,7 +2437,15 @@ impl Store {
                 row.updated_ms as i64,
             ],
         )?;
-        Ok(())
+        // A path conflict updates the row already at that path, so the id to return is the one the
+        // database holds rather than the id the caller proposed.
+        let id: String = tx.query_row(
+            "SELECT id FROM artifacts WHERE path = ?1 AND session = ?2",
+            params![row.path.to_string_lossy(), row.session.as_str()],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(id)
     }
 
     /// List artifacts; `session` filters to one session, `None` lists across all sessions.
@@ -2358,6 +2505,32 @@ impl Store {
         )
         .optional()
         .map_err(Into::into)
+    }
+
+    /// Compare a session's artifact rows with the filesystem. Only a cheap `metadata` call is made:
+    /// a vanished path is reported as missing, a size mismatch as changed, and a file is never
+    /// opened, so verifying a large artifact index stays cheap.
+    pub fn verify_artifacts(&self, session: &SessionId) -> Result<Vec<ArtifactIssue>> {
+        let mut issues = Vec::new();
+        for row in self.list_artifacts(Some(session))? {
+            let reason = match std::fs::metadata(&row.path) {
+                Ok(meta) => {
+                    let size = meta.len();
+                    if size == row.size {
+                        continue;
+                    }
+                    format!("size changed: recorded {}, found {size}", row.size)
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => "missing".to_owned(),
+                Err(err) => format!("unreadable: {err}"),
+            };
+            issues.push(ArtifactIssue {
+                artifact_id: row.id,
+                path: row.path,
+                reason,
+            });
+        }
+        Ok(issues)
     }
 
     // ---- file changes ---------------------------------------------------
@@ -2719,6 +2892,10 @@ impl Store {
                     params![sid],
                 )?;
                 tx.execute("DELETE FROM sessions WHERE id = ?1", params![sid])?;
+                tx.execute(
+                    "DELETE FROM workers WHERE session = ?1 OR parent = ?1",
+                    params![sid],
+                )?;
             }
             // Cascade hive sessions belonging to this profile.
             let prof_hive_ids: Vec<String> = {
@@ -2739,9 +2916,17 @@ impl Store {
                 tx.execute("DELETE FROM hive_sessions WHERE id = ?1", params![hid])?;
             }
             tx.execute(
-                "UPDATE entities SET profile_id = NULL WHERE profile_id = ?1",
+                // Private entities die with their profile. Nulling the owner promoted
+                // them to machine-wide rows, so another profile inherited the deleted
+                // user's agents (soul text, model, role).
+                "DELETE FROM entities WHERE profile_id = ?1",
                 params![pid],
             )?;
+            tx.execute(
+                "DELETE FROM relation_facts WHERE relation IN (SELECT id FROM relations WHERE profile = ?1)",
+                params![pid],
+            )?;
+            tx.execute("DELETE FROM relations WHERE profile = ?1", params![pid])?;
             tx.execute(
                 "UPDATE active_identity SET profile_id = NULL WHERE profile_id = ?1",
                 params![pid],
@@ -2987,8 +3172,17 @@ impl Store {
             )?;
             tx.execute("DELETE FROM sessions WHERE id = ?1", params![sid])?;
         }
+        // Private entities die with their profile rather than becoming shared rows.
         tx.execute(
-            "UPDATE entities SET profile_id = NULL WHERE profile_id = ?1",
+            "DELETE FROM entities WHERE profile_id = ?1",
+            params![id.as_str()],
+        )?;
+        tx.execute(
+            "DELETE FROM relation_facts WHERE relation IN (SELECT id FROM relations WHERE profile = ?1)",
+            params![id.as_str()],
+        )?;
+        tx.execute(
+            "DELETE FROM relations WHERE profile = ?1",
             params![id.as_str()],
         )?;
         tx.execute(
@@ -5357,6 +5551,9 @@ fn migrate(conn: &Connection) -> Result<()> {
     // one is checked against the live schema instead of being folded into the batch above.
     ensure_column(conn, "sessions", "user_id", "TEXT")?;
     ensure_column(conn, "sessions", "profile_id", "TEXT")?;
+    // Operator tags: a comma-separated normalized list (trimmed, lowercased, deduplicated,
+    // no empty entries). The default keeps every pre-tag row readable as untagged.
+    ensure_column(conn, "sessions", "tags", "TEXT NOT NULL DEFAULT ''")?;
     ensure_column(conn, "sessions", "status", "TEXT NOT NULL DEFAULT 'active'")?;
     ensure_column(conn, "sessions", "project_id", "TEXT")?;
     // Delegation lineage: which session spawned this one, and how far from the operator it sits.
@@ -5424,6 +5621,13 @@ fn migrate(conn: &Connection) -> Result<()> {
         mark_title_migration_done(conn)?;
         let _ = classify_legacy_titles(conn);
     }
+
+    // Both columns are guaranteed by the `ensure_column` calls above. Recent-session listings order
+    // by `updated_ms`; status-filtered ones add `status` before the same ordering.
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS sessions_updated ON sessions(updated_ms DESC);
+         CREATE INDEX IF NOT EXISTS sessions_status_updated ON sessions(status, updated_ms DESC);",
+    )?;
 
     // FTS5 session message search (Hermes-shaped). Best-effort: if FTS5 is unavailable the table
     // simply isn't created and callers fall back to LIKE.
@@ -5792,8 +5996,23 @@ impl JournalSink for SqliteJournal {
     }
 
     fn append(&self, record: &NewRecord) -> ContractResult<Appended> {
+        let payload = serde_json::to_string(&record.payload).map_err(storage)?;
+        if payload.len() > MAX_JOURNAL_PAYLOAD_BYTES {
+            return Err(storage(StoreError::InvalidState(format!(
+                "journal payload for session {} is {} bytes, over the {} byte cap",
+                record.session.as_str(),
+                payload.len(),
+                MAX_JOURNAL_PAYLOAD_BYTES
+            ))));
+        }
         let mut conn = self.lock();
-        let tx = conn.transaction().map_err(storage)?;
+        // The seq comes from `MAX(seq)` inside this transaction. A deferred
+        // transaction takes the read lock first, so two processes can both read
+        // the same max and one then fails (or loses the record) at insert. Take
+        // the write lock up front.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
 
         if let Some(effect) = &record.effect {
             let existing: Option<i64> = tx
@@ -5826,7 +6045,7 @@ impl JournalSink for SqliteJournal {
                 record.ts_ms as i64,
                 kind_to_str(record.kind),
                 record.effect.as_ref().map(|e| e.as_str().to_owned()),
-                serde_json::to_string(&record.payload).map_err(storage)?,
+                payload,
             ],
         )
         .map_err(storage)?;
@@ -6226,6 +6445,29 @@ mod tests {
 
         let stored = store.get_entity(&row.id).unwrap().expect("the row exists");
         assert_eq!(stored.profile_id, Some(profile));
+    }
+
+    #[test]
+    fn deleting_a_profile_deletes_its_private_entities() {
+        let store = Store::open_in_memory().unwrap();
+        let user = store.create_user("U", 1).unwrap();
+        let profile = store.create_profile(&user.id, "p", 1).unwrap();
+        let row = entity_row("rudra", Some(profile.id.clone()));
+        store.save_entity(&row).unwrap();
+
+        store.delete_profile(&profile.id).unwrap();
+
+        assert!(
+            store.get_entity(&row.id).unwrap().is_none(),
+            "a private agent must not survive its profile"
+        );
+        assert!(
+            store
+                .list_entities_for_profile(&profile.id)
+                .unwrap()
+                .is_empty(),
+            "it must not be re-owned as a shared entity either"
+        );
     }
 
     #[test]
@@ -7214,6 +7456,166 @@ mod tests {
     }
 
     #[test]
+    fn verify_artifacts_reports_missing_and_resized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let session = store
+            .create_session("artifacts", Path::new("/work"), None, 1)
+            .unwrap();
+        let ok_path = dir.path().join("ok.txt");
+        let missing_path = dir.path().join("missing.txt");
+        let resized_path = dir.path().join("resized.txt");
+        std::fs::write(&ok_path, "hello").unwrap();
+        std::fs::write(&missing_path, "hello").unwrap();
+        std::fs::write(&resized_path, "hello").unwrap();
+
+        for (id, path, size) in [
+            ("art-ok", &ok_path, 5),
+            ("art-missing", &missing_path, 5),
+            ("art-resized", &resized_path, 5),
+        ] {
+            let mut row = artifact_row(id, &session.id, &path.to_string_lossy());
+            row.size = size;
+            store.register_artifact(&row).unwrap();
+        }
+        std::fs::remove_file(&missing_path).unwrap();
+        std::fs::write(&resized_path, "hello world").unwrap();
+
+        let issues = store.verify_artifacts(&session.id).unwrap();
+        assert_eq!(issues.len(), 2, "the unchanged artifact is not reported");
+        let missing = issues
+            .iter()
+            .find(|i| i.artifact_id == "art-missing")
+            .expect("the removed file is reported");
+        assert_eq!(missing.reason, "missing");
+        let resized = issues
+            .iter()
+            .find(|i| i.artifact_id == "art-resized")
+            .expect("the changed file is reported");
+        assert!(
+            resized.reason.contains("size changed") && resized.reason.contains("11"),
+            "{}",
+            resized.reason
+        );
+        assert!(
+            store
+                .verify_artifacts(&SessionId::new("ses-unknown"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn re_registering_the_same_checksum_and_kind_updates_one_row() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store
+            .create_session("dedupe", Path::new("/work"), None, 1)
+            .unwrap();
+        let mut first = artifact_row("art-1", &session.id, "/work/a.md");
+        first.checksum = Some("same".into());
+        first.kind = "document".into();
+        let mut second = artifact_row("art-2", &session.id, "/work/b.md");
+        second.checksum = Some("same".into());
+        second.kind = "document".into();
+        second.updated_ms = 9;
+
+        let id = store.register_artifact(&first).unwrap();
+        assert_eq!(id, "art-1");
+        let id = store.register_artifact(&second).unwrap();
+        assert_eq!(id, "art-1", "the existing row and id are kept");
+
+        let rows = store.list_artifacts(Some(&session.id)).unwrap();
+        assert_eq!(rows.len(), 1, "the duplicate did not add a row");
+        assert_eq!(rows[0].path, PathBuf::from("/work/b.md"));
+        assert_eq!(rows[0].updated_ms, 9);
+    }
+
+    #[test]
+    fn read_only_store_reports_but_refuses_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vikram.db");
+        let created = {
+            let store = Store::open(&path).unwrap();
+            store
+                .create_session("reports", Path::new("/work"), None, 7)
+                .unwrap()
+        };
+
+        let store = Store::open_read_only(&path).unwrap();
+        assert_eq!(store.get_session(&created.id).unwrap(), Some(created));
+        assert_eq!(store.list_sessions().unwrap().len(), 1);
+
+        assert!(
+            store
+                .create_session("write", Path::new("/work"), None, 8)
+                .is_err(),
+            "a read-only store must refuse a write"
+        );
+        assert_eq!(
+            store.list_sessions().unwrap().len(),
+            1,
+            "the refused write left no row behind"
+        );
+    }
+
+    #[test]
+    fn an_oversized_journal_payload_is_refused() {
+        let store = Store::open_in_memory().unwrap();
+        let session = SessionId::generate();
+        let journal = store.journal();
+
+        let big = NewRecord::new(
+            session.clone(),
+            RecordKind::ToolResult,
+            serde_json::json!({ "text": "x".repeat(MAX_JOURNAL_PAYLOAD_BYTES) }),
+        );
+        let err = journal
+            .append(&big)
+            .expect_err("the payload exceeds the cap");
+        let text = err.to_string();
+        assert!(
+            text.contains(session.as_str()) && text.contains("1048576"),
+            "names the session and cap: {text}"
+        );
+        assert_eq!(
+            journal.last_seq(&session).unwrap(),
+            None,
+            "the refused record was not inserted"
+        );
+
+        let normal = NewRecord::new(
+            session.clone(),
+            RecordKind::Message,
+            serde_json::json!({ "text": "within the cap" }),
+        );
+        assert_eq!(journal.append(&normal).unwrap(), Appended::Written(1));
+        assert_eq!(journal.last_seq(&session).unwrap(), Some(1));
+    }
+
+    #[test]
+    fn a_recent_session_query_uses_the_updated_index() {
+        let store = Store::open_in_memory().unwrap();
+        let conn = store.lock();
+        let mut stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT id FROM sessions WHERE status = 'active'
+                 ORDER BY updated_ms DESC LIMIT 10",
+            )
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let plan = plan.join("\n");
+        assert!(
+            plan.contains("USING INDEX") || plan.contains("USING COVERING INDEX"),
+            "the recent-session query must not scan the table: {plan}"
+        );
+    }
+
+    #[test]
     fn prune_journal_on_an_empty_store_is_a_noop() {
         let store = Store::open_in_memory().unwrap();
         let report = store.prune_journal(1_000_000, RETENTION_MS).unwrap();
@@ -7465,9 +7867,9 @@ mod tests {
         let row = store
             .create_session("Session 1", Path::new("/work"), None, 10)
             .unwrap();
-        // 3 MiB of zero bytes → 4 MiB of base64: big enough that an honest export must still
-        // fit on one readable line instead of inlining the payload.
-        let big = "A".repeat(4 * 1024 * 1024);
+        // 900 KiB of base64: under the journal payload cap, but still too large for an honest
+        // markdown export to inline instead of naming the image.
+        let big = "A".repeat(900 * 1024);
         let message = vikram_contracts::Message::user_with_images(
             "look",
             vec![
@@ -7502,7 +7904,7 @@ mod tests {
             .export_session_text(&row.id, ExportFormat::Markdown, 20)
             .unwrap()
             .unwrap();
-        assert!(markdown.contains("image/png · 3.0MiB"), "{markdown}");
+        assert!(markdown.contains("image/png · 675.0KiB"), "{markdown}");
         assert!(
             markdown.contains("image/png · unreadable data"),
             "{markdown}"
@@ -8362,5 +8764,139 @@ mod tests {
         assert_eq!(rows[0].entity, ent_a.id);
         assert_eq!(rows[1].hive, hive_b.id);
         assert_eq!(store.list_hive_participants(&hive_a.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn session_tags_round_trip_normalized_and_deduplicated() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store
+            .create_session("tagged", Path::new("/work"), None, 1)
+            .unwrap();
+
+        store
+            .set_session_tags(
+                &session.id,
+                &[
+                    "  Rust ".into(),
+                    "rust".into(),
+                    "".into(),
+                    "   ".into(),
+                    "Work, rust".into(),
+                    "WORK".into(),
+                ],
+                2,
+            )
+            .unwrap();
+
+        assert_eq!(
+            store.session_tags(&session.id).unwrap(),
+            vec!["rust".to_owned(), "work".to_owned()],
+            "trimmed, lowercased, comma-split, empties and duplicates dropped"
+        );
+
+        // Replacing with an empty list clears the tags rather than keeping stale ones.
+        store.set_session_tags(&session.id, &[], 3).unwrap();
+        assert!(store.session_tags(&session.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn session_tags_report_not_found_for_missing_sessions() {
+        let store = Store::open_in_memory().unwrap();
+        let missing = SessionId::generate();
+
+        assert!(matches!(
+            store.session_tags(&missing),
+            Err(StoreError::NotFound(_))
+        ));
+        assert!(matches!(
+            store.set_session_tags(&missing, &["rust".into()], 1),
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn list_sessions_with_tag_matches_only_the_exact_tag() {
+        let store = Store::open_in_memory().unwrap();
+        let rust = store
+            .create_session("rust", Path::new("/work"), None, 10)
+            .unwrap();
+        let trust = store
+            .create_session("trust", Path::new("/work"), None, 20)
+            .unwrap();
+        let both = store
+            .create_session("both", Path::new("/work"), None, 30)
+            .unwrap();
+        store
+            .set_session_tags(&rust.id, &["rust".into()], 10)
+            .unwrap();
+        store
+            .set_session_tags(&trust.id, &["trust".into()], 20)
+            .unwrap();
+        store
+            .set_session_tags(&both.id, &["rust".into(), "ops".into()], 30)
+            .unwrap();
+
+        let hits = store.list_sessions_with_tag("RUST").unwrap();
+        assert_eq!(
+            hits.iter().map(|s| s.id.clone()).collect::<Vec<_>>(),
+            vec![both.id.clone(), rust.id.clone()],
+            "case-insensitive exact match, newest activity first"
+        );
+        assert!(
+            hits.iter().all(|s| s.id != trust.id),
+            "`rust` must not match `trust`"
+        );
+
+        assert!(store.list_sessions_with_tag("rus").unwrap().is_empty());
+        assert!(store.list_sessions_with_tag("").unwrap().is_empty());
+        assert_eq!(store.list_sessions_with_tag("ops").unwrap()[0].id, both.id);
+    }
+
+    #[test]
+    fn a_database_from_before_the_tags_column_reads_tags_as_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vikram.db");
+        let legacy_id = SessionId::new("legacy-session");
+        {
+            // The sessions schema as it stood before `tags`: `migrate`'s ensure_column calls
+            // add every later column, including the tag list.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (
+                    id           TEXT PRIMARY KEY,
+                    title        TEXT NOT NULL,
+                    cwd          TEXT NOT NULL,
+                    model        TEXT,
+                    bot_id       TEXT,
+                    created_ms   INTEGER NOT NULL,
+                    updated_ms   INTEGER NOT NULL,
+                    title_source TEXT NOT NULL DEFAULT 'manual',
+                    title_status TEXT NOT NULL DEFAULT 'ready'
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sessions (id, title, cwd, model, bot_id, created_ms, updated_ms, title_source, title_status)
+                 VALUES (?1, 'old session', '/work', NULL, NULL, 1, 1, 'manual', 'ready')",
+                params![legacy_id.as_str()],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            store.session_tags(&legacy_id).unwrap(),
+            Vec::<String>::new(),
+            "a pre-tag row migrates to the empty list"
+        );
+
+        // The migrated row is writable like any other.
+        store
+            .set_session_tags(&legacy_id, &["migrated".into()], 2)
+            .unwrap();
+        assert_eq!(
+            store.session_tags(&legacy_id).unwrap(),
+            vec!["migrated".to_owned()]
+        );
     }
 }

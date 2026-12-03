@@ -55,6 +55,9 @@ pub enum GatewayAction {
     Check {
         /// Check only this platform; omit to check every configured one.
         platform: Option<String>,
+        /// Emit the results as a JSON array instead of a table.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -494,7 +497,7 @@ pub fn run(action: GatewayAction) -> Result<(), String> {
         GatewayAction::Enable { platform } => set_flag(&platform, true),
         GatewayAction::Disable { platform } => set_flag(&platform, false),
         GatewayAction::Add { platform, yes } => add(&platform, yes),
-        GatewayAction::Check { platform } => check(platform.as_deref()),
+        GatewayAction::Check { platform, json } => check(platform.as_deref(), json),
     }
 }
 
@@ -1440,7 +1443,25 @@ fn credentials_configured(spec: &PlatformSpec) -> bool {
     spec.required.iter().all(|var| env(var).is_some())
 }
 
-fn check(platform: Option<&str>) -> Result<(), String> {
+/// One row of `vikram gateway check`, shaped once so the table and the JSON agree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CheckRow {
+    platform: &'static str,
+    status: &'static str,
+    detail: String,
+}
+
+impl CheckRow {
+    fn to_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "platform": self.platform,
+            "status": self.status,
+            "detail": self.detail,
+        })
+    }
+}
+
+fn check(platform: Option<&str>, json: bool) -> Result<(), String> {
     let specs: Vec<&PlatformSpec> = match platform {
         Some(name) => vec![find_spec(name).ok_or_else(|| unknown_platform(name))?],
         None => platform_specs().iter().collect(),
@@ -1449,15 +1470,15 @@ fn check(platform: Option<&str>) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|err| format!("could not start runtime: {err}"))?;
-    runtime.block_on(async move {
+    let (failed, rows) = runtime.block_on(async move {
         let transport = match ReqwestTransport::new() {
             Ok(transport) => transport.into_shared(),
             Err(err) => {
-                eprintln!("vikram: could not build the HTTP transport: {err}");
-                return;
+                return Err(format!("could not build the HTTP transport: {err}"));
             }
         };
-        println!("{:<16} {:<11} DETAIL", "PLATFORM", "STATUS");
+        let mut failed = false;
+        let mut rows = Vec::with_capacity(specs.len());
         for spec in specs {
             if !credentials_configured(spec) {
                 let missing: Vec<&str> = spec
@@ -1466,23 +1487,43 @@ fn check(platform: Option<&str>) -> Result<(), String> {
                     .copied()
                     .filter(|var| env(var).is_none())
                     .collect();
-                println!(
-                    "{:<16} {:<11} not configured; missing {}",
-                    spec.name,
-                    "-",
-                    missing.join(", ")
-                );
+                rows.push(CheckRow {
+                    platform: spec.name,
+                    status: "-",
+                    detail: format!("not configured; missing {}", missing.join(", ")),
+                });
                 continue;
             }
             let result = verify(spec, &transport).await;
-            println!(
-                "{:<16} {:<11} {}",
-                spec.name,
-                result.status.label(),
-                result.detail
-            );
+            if matches!(
+                result.status,
+                VerifyStatus::Failed | VerifyStatus::Unreachable
+            ) {
+                failed = true;
+            }
+            rows.push(CheckRow {
+                platform: spec.name,
+                status: result.status.label(),
+                detail: result.detail,
+            });
         }
-    });
+        Ok::<(bool, Vec<CheckRow>), String>((failed, rows))
+    })?;
+    if json {
+        let values: Vec<serde_json::Value> = rows.iter().map(CheckRow::to_value).collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&values).map_err(|err| err.to_string())?
+        );
+    } else {
+        println!("{:<16} {:<11} DETAIL", "PLATFORM", "STATUS");
+        for row in &rows {
+            println!("{:<16} {:<11} {}", row.platform, row.status, row.detail);
+        }
+    }
+    if failed {
+        return Err("one or more configured gateway platforms failed verification".into());
+    }
     Ok(())
 }
 
@@ -2090,5 +2131,25 @@ mod tests {
         assert_eq!(load().unwrap().toggle("mychat"), Some(true));
         set_flag("mychat", false).unwrap();
         assert!(load().unwrap().is_disabled("mychat"));
+    }
+
+    #[test]
+    fn a_check_row_shapes_the_same_name_status_and_detail_the_table_prints() {
+        let row = CheckRow {
+            platform: "telegram",
+            status: "ok",
+            detail: "credentials accepted".into(),
+        };
+        let value = row.to_value();
+        assert_eq!(value["platform"], "telegram");
+        assert_eq!(value["status"], "ok");
+        assert_eq!(value["detail"], "credentials accepted");
+
+        let missing = CheckRow {
+            platform: "discord",
+            status: "-",
+            detail: "not configured; missing DISCORD_BOT_TOKEN".into(),
+        };
+        assert_eq!(missing.to_value()["status"], "-");
     }
 }

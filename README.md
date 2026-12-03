@@ -37,7 +37,7 @@ what is still missing.
   WhatsApp bridge + Cloud API, email, IRC, Matrix, Mattermost, Signal and more) behind
   per-sender authorization. A daemon runs cron- and event-triggered agent jobs with retries,
   delivery targets, and heartbeats.
-- **A tool surface that admits what it costs** — 154 built-in tools are registered, but a request
+- **A tool surface that admits what it costs** — 160 built-in tools are registered, but a request
   carries **13** by default (`fs.read/write/edit/list`, `search.text`, `shell.run`, `update_plan`,
   `ask_user`, `verify`, `git`, `tools.search`, `output.read`, `skill.load`). Optional families are
   admitted by detected facts (a code index, a display, installed plugins, an enabled gateway, a
@@ -49,12 +49,28 @@ what is still missing.
 ## Quick start
 
 ```sh
-cargo build --release
-./target/release/vikram
+curl -fsSL https://raw.githubusercontent.com/HIMANSHU11827/vikram-cli/master/install.sh | sh
+vikram --version
+vikram doctor
 ```
 
-Requires **Rust 1.89+**. SQLite is bundled (`rusqlite/bundled`) — no system dependencies.
-Full per-OS install guide (Linux, macOS, Windows, Termux): [`docs/install.md`](docs/install.md)
+The installer downloads the latest release for Linux/macOS (x86_64/aarch64), verifies its
+SHA-256 when `SHA256SUMS` is published, and installs into `~/.local/bin` without sudo. Add
+`--add-to-path` to write the PATH line to your shell rc, or `--system` from a checkout for
+`/usr/local` plus systemd units.
+
+Prefer to build from source:
+
+```sh
+git clone https://github.com/HIMANSHU11827/vikram-cli.git
+cd vikram-cli
+cargo build --release --locked -p vikram-cli
+sh install.sh --bin target/release/vikram --no-service
+```
+
+Requires **Rust 1.89+** for the source build. SQLite is bundled (`rusqlite/bundled`) — no system
+dependencies. Full per-OS install guide (Linux, macOS, Windows, Termux):
+[`docs/install.md`](docs/install.md)
 
 ```sh
 vikram                    # interactive TUI

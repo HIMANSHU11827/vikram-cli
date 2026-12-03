@@ -812,18 +812,61 @@ fn digest_is_smaller(estimator: &TokenEstimator, original: &str, digested: &str)
     estimator.estimate_text(digested) < estimator.estimate_text(original)
 }
 
+/// The seam between the kept head and tail of a digest. Charged to the ceiling like the notice.
+const DIGEST_SEAM: &str = "\n…\n";
+
+/// The first line of a cut result. It leads, so a model reading the top of the result learns it
+/// was cut before it reads a single character that survived. When the original is on the spool the
+/// line names the exact `output.read` call, offset and limit that pages the omitted span back.
+fn digest_notice(handle: Option<&str>, omitted: usize, total: usize, offset: usize) -> String {
+    match handle {
+        Some(id) => format!(
+            "[output cut: {omitted} of {total} characters to hold context were elided; continue \
+             with output.read(id=\"{id}\", offset={offset}, limit={})]",
+            omitted.min(crate::spill::SPILL_READ_LIMIT)
+        ),
+        None => format!(
+            "[output cut: {omitted} of {total} characters to hold context were elided; the middle \
+             is not in this transcript]"
+        ),
+    }
+}
+
 /// In-place digest for a kept tool result that is too large to carry but too recent to fold.
 pub fn digest_tool_output(content: &str, ceiling: usize) -> String {
+    digest(content, ceiling, None)
+}
+
+/// The same digest for a result that was just written to the session's spool. The handle is only
+/// known after [`crate::spill::Spill::write`], so the caller writes first and builds this second;
+/// the leading cut line can then name the copy instead of pointing at nothing.
+pub(crate) fn digest_spooled_output(content: &str, ceiling: usize, handle: &str) -> String {
+    digest(content, ceiling, Some(handle))
+}
+
+fn digest(content: &str, ceiling: usize, handle: Option<&str>) -> String {
     let chars: Vec<char> = content.chars().collect();
-    if chars.len() <= ceiling {
+    let total = chars.len();
+    if total <= ceiling {
         return content.to_string();
     }
-    let omitted = chars.len() - ceiling;
-    let marker = format!("\n\n<elided {omitted} characters to hold context>\n\n");
-    // The marker is paid for out of the ceiling rather than added on top of it. A digest that is
-    // still larger than the ceiling is not a digest: pruning would keep choosing the same result
-    // and never finish.
-    let keep = ceiling.saturating_sub(marker.chars().count());
+    // The notice and the seam are paid for out of the ceiling rather than added on top of it. A
+    // digest that is still larger than the ceiling is not a digest: pruning would keep choosing
+    // the same result and never finish. Two spare characters absorb a digit changing under the
+    // fixed-point pass below when the retained span crosses a power of ten.
+    let mut keep = ceiling;
+    let mut notice = String::new();
+    for _ in 0..8 {
+        let head_len = keep / 2;
+        let omitted = total - keep;
+        notice = digest_notice(handle, omitted, total, head_len);
+        let overhead = notice.chars().count() + 1 + DIGEST_SEAM.chars().count() + 2;
+        let next = ceiling.saturating_sub(overhead);
+        if next == keep {
+            break;
+        }
+        keep = next;
+    }
     if keep <= 2 {
         return chars[..ceiling].iter().collect();
     }
@@ -831,7 +874,7 @@ pub fn digest_tool_output(content: &str, ceiling: usize) -> String {
     let tail_len = keep - head_len;
     let head: String = chars[..head_len].iter().collect();
     let tail: String = chars[chars.len() - tail_len..].iter().collect();
-    format!("{head}{marker}{tail}")
+    format!("{notice}\n{head}{DIGEST_SEAM}{tail}")
 }
 
 /// The bounded brief a delegated agent starts with: the parent's live instruction verbatim, plus
@@ -1768,12 +1811,38 @@ mod tests {
     fn digest_keeps_head_and_tail_and_says_what_was_dropped() {
         let big = format!("START {}\nMIDDLE\n{}", "x".repeat(4000), "END OF OUTPUT");
         let out = digest_tool_output(&big, 200);
-        assert!(out.starts_with("START"));
+        let first = out.lines().next().unwrap_or_default();
+        assert!(
+            first.starts_with("[output cut:") && first.contains("characters to hold context"),
+            "the cut is the first line, before any surviving text: {out}"
+        );
+        assert!(first.contains("not in this transcript"));
+        assert!(out.contains("START"));
         assert!(out.ends_with("END OF OUTPUT"));
         assert!(out.contains("elided"));
         assert!(out.chars().count() < big.chars().count());
         // Small output is returned untouched: no digest marker, no lost characters.
         assert_eq!(digest_tool_output("short", 200), "short");
+    }
+
+    #[test]
+    fn a_spooled_digest_names_the_handle_on_its_first_line() {
+        let big = format!("START {}\nMIDDLE\n{}", "x".repeat(4000), "END OF OUTPUT");
+        let out = digest_spooled_output(&big, 400, "call-7");
+        let first = out.lines().next().unwrap_or_default();
+        assert!(
+            first.starts_with("[output cut:") && first.contains("output.read(id=\"call-7\""),
+            "the continuation is the first line and names the spool handle: {out}"
+        );
+        assert!(
+            first.contains("offset=") && first.contains("limit="),
+            "the continuation names how to page the omitted span: {out}"
+        );
+        assert!(
+            out.chars().count() <= 400,
+            "the notice stays inside the ceiling: {}",
+            out.chars().count()
+        );
     }
 
     #[test]

@@ -11,7 +11,8 @@ pub mod server;
 pub mod visibility;
 
 pub use client::{
-    McpRegistry, PromptInfo, ResourceInfo, ServerSpec, ServerState, ToolInfo, parse_tools_response,
+    McpRegistry, PromptInfo, ResourceInfo, ServerSpec, ServerState, ToolInfo, next_cursor,
+    parse_instructions, parse_tools_response, validate_tool_arguments,
 };
 pub use server::{McpServer, McpServerConfig as ServerConfig};
 pub use visibility::{Visibility, VisibilityManager};

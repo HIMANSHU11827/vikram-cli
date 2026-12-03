@@ -13,6 +13,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::gateway_config::{self, env};
 use vikram_contracts::{Block, ImageSource, Message, PermissionMode, Role, ToolCallId};
@@ -192,6 +193,236 @@ fn platform_gate(
         return PlatformGate::Disabled;
     }
     PlatformGate::Unconfigured
+}
+
+/// Platforms retry a delivery they did not see answered in time (Slack's Events API repeats an
+/// `event_id`, Feishu and WhatsApp Cloud redeliver webhooks, Matrix `/sync` replays a timeline
+/// event). Re-dispatching a retry runs the same turn — and its tool side effects — again, so every
+/// accepted delivery is remembered for this long.
+const INBOUND_DEDUP_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// Upper bound on remembered deliveries; the oldest entry is evicted past this.
+const INBOUND_DEDUP_CAP: usize = 1024;
+
+/// A bounded, time-limited set of inbound delivery keys, shared by every webhook/polling platform
+/// that can redeliver.
+struct InboundDedup {
+    entries: Mutex<HashMap<String, Instant>>,
+    ttl: Duration,
+    cap: usize,
+}
+
+impl InboundDedup {
+    fn new(cap: usize, ttl: Duration) -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            ttl,
+            cap,
+        }
+    }
+
+    /// `true` the first time `key` is seen inside the TTL, `false` for a retry.
+    fn first_seen(&self, key: &str) -> bool {
+        self.first_seen_at(key, Instant::now())
+    }
+
+    fn first_seen_at(&self, key: &str, now: Instant) -> bool {
+        if self.cap == 0 {
+            return false;
+        }
+        let mut entries = match self.entries.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        // Drop expired keys before deciding: an old delivery must not suppress a new one, and
+        // stale entries must not consume the cap.
+        entries.retain(|_, seen| now.saturating_duration_since(*seen) < self.ttl);
+        if entries.contains_key(key) {
+            return false;
+        }
+        if entries.len() >= self.cap
+            && let Some(oldest) = entries
+                .iter()
+                .min_by_key(|(_, seen)| **seen)
+                .map(|(key, _)| key.clone())
+        {
+            entries.remove(&oldest);
+        }
+        entries.insert(key.to_string(), now);
+        true
+    }
+}
+
+/// Slack's stable delivery key: the envelope `event_id`, or the `event.client_msg_id` inside an
+/// `event_callback` envelope when the id is absent. `None` when neither exists, so unusual
+/// payloads (the `url_verification` handshake, malformed shapes) are never suppressed.
+fn slack_event_key(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    if let Some(id) = value
+        .get("event_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty())
+    {
+        return Some(format!("event_id:{id}"));
+    }
+    if value.get("type").and_then(serde_json::Value::as_str) != Some("event_callback") {
+        return None;
+    }
+    value
+        .get("event")
+        .and_then(|event| event.get("client_msg_id"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(|id| format!("client_msg_id:{id}"))
+}
+
+/// Feishu's delivery key: the v2 envelope `header.event_id`, or the v1 `header.event.id` when the
+/// envelope id is absent. `None` for the `url_verification` challenge and keyless payloads, so
+/// neither is ever suppressed.
+fn feishu_event_key(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    if value.get("type").and_then(serde_json::Value::as_str) == Some("url_verification") {
+        return None;
+    }
+    let header = value.get("header");
+    if let Some(id) = header
+        .and_then(|header| header.get("event_id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        return Some(format!("event_id:{id}"));
+    }
+    header
+        .and_then(|header| header.get("event"))
+        .and_then(|event| event.get("id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(|id| format!("event.id:{id}"))
+}
+
+/// WhatsApp Cloud's delivery key: the first message id in the first change of the first entry.
+/// Status/error callbacks carry no message id, so they stay keyless and are never suppressed.
+fn whatsapp_cloud_event_key(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    value
+        .get("entry")?
+        .as_array()?
+        .first()?
+        .get("changes")?
+        .as_array()?
+        .first()?
+        .get("value")?
+        .get("messages")?
+        .as_array()?
+        .first()?
+        .get("id")?
+        .as_str()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(|id| format!("message_id:{id}"))
+}
+
+/// LINE's delivery key: the first `events[i].webhookEventId` in the payload. LINE retries a
+/// webhook it did not see answered, repeating the whole event list, so the first id identifies
+/// the delivery. `deliveryContext.isRedelivery` is only a hint that the event is a repeat, not an
+/// identity, so an event without a `webhookEventId` stays keyless and is never suppressed.
+fn line_event_key(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    value
+        .get("events")?
+        .as_array()?
+        .iter()
+        .find_map(|event| {
+            event
+                .get("webhookEventId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+        })
+        .map(|id| format!("webhook_event_id:{id}"))
+}
+
+/// Google Chat's delivery key: the message resource name when the payload carries one, else the
+/// thread name plus the message's `createTime` (the pair that identifies one message inside a
+/// thread when `message.name` is absent). Keyless payloads are never suppressed.
+fn google_chat_message_key(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let message = value.get("message")?;
+    if let Some(name) = message
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        return Some(format!("message.name:{name}"));
+    }
+    let thread = message
+        .get("thread")
+        .and_then(|thread| thread.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())?;
+    let created = message
+        .get("createTime")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|stamp| !stamp.is_empty())?;
+    Some(format!("thread:{thread}:{created}"))
+}
+
+/// Teams' delivery key: the activity id, either nested as `activity.id` or at the top level
+/// (Bot Framework posts the activity object itself). Blank and absent ids stay keyless.
+fn teams_activity_key(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let nested = value
+        .get("activity")
+        .and_then(|activity| activity.get("id"))
+        .and_then(serde_json::Value::as_str);
+    let top_level = value.get("id").and_then(serde_json::Value::as_str);
+    nested
+        .or(top_level)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(|id| format!("activity_id:{id}"))
+}
+
+/// A Matrix delivery key from a room id and the event's top-level `event_id`. The id alone is
+/// already globally unique; the room prefix keeps the key self-describing when one is available.
+fn matrix_key(room_id: &str, event_id: &str) -> Option<String> {
+    let event_id = event_id.trim();
+    if event_id.is_empty() {
+        return None;
+    }
+    let room_id = room_id.trim();
+    Some(if room_id.is_empty() {
+        format!("event_id:{event_id}")
+    } else {
+        format!("{room_id}:{event_id}")
+    })
+}
+
+/// Matrix's delivery key from a raw event payload: the top-level `event_id`, qualified by
+/// `room_id` when the payload carries one. `None` for malformed shapes and empty ids.
+#[cfg(test)]
+fn matrix_event_key(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let event_id = value.get("event_id").and_then(serde_json::Value::as_str)?;
+    let room_id = value
+        .get("room_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    matrix_key(room_id, event_id)
+}
+
+/// The normalized Matrix event keeps both identities the sync payload carried: the room is the
+/// source `chat_id` and the event id is `message_id`.
+fn matrix_message_key(event: &MessageEvent) -> Option<String> {
+    matrix_key(
+        &event.source.chat_id,
+        event.message_id.as_deref().unwrap_or_default(),
+    )
 }
 
 pub async fn run(config: Config) -> Result<(), String> {
@@ -993,7 +1224,10 @@ pub async fn run(config: Config) -> Result<(), String> {
                         let presented = query_value(&query, "password")
                             .map(str::to_string)
                             .or_else(|| request.header("x-password").map(str::to_string));
-                        if presented.as_deref() != Some(password.as_str()) {
+                        let matches = presented.as_deref().is_some_and(|given| {
+                            constant_time_eq(given.as_bytes(), password.as_bytes())
+                        });
+                        if !matches {
                             return (403, "bad password".to_string());
                         }
                         let Ok(text) = request.body_text() else {
@@ -1040,11 +1274,13 @@ pub async fn run(config: Config) -> Result<(), String> {
             let platform = WebhookPlatform::new("whatsapp_cloud", adapter.clone());
             let sender = platform.sender();
             let route_adapter = Arc::clone(&adapter);
+            let dedup = Arc::new(InboundDedup::new(INBOUND_DEDUP_CAP, INBOUND_DEDUP_TTL));
             webhook_hub = webhook_hub.route(
                 "/whatsapp_cloud",
                 event_route(move |request| {
                     let adapter = Arc::clone(&route_adapter);
                     let sender = sender.clone();
+                    let dedup = Arc::clone(&dedup);
                     Box::pin(async move {
                         let query = parse_query(&request.path);
                         match request.method.as_str() {
@@ -1071,6 +1307,14 @@ pub async fn run(config: Config) -> Result<(), String> {
                                 };
                                 match adapter.parse_webhook(text) {
                                     Ok(events) => {
+                                        // Meta redelivers a webhook without a delivery receipt.
+                                        // Ack the repeat without running its messages again;
+                                        // statuses and errors carry no message id and stay keyless.
+                                        if let Some(key) = whatsapp_cloud_event_key(text)
+                                            && !dedup.first_seen(&key)
+                                        {
+                                            return (200, "ok".to_string());
+                                        }
                                         for event in events {
                                             let _ = sender.send(event).await;
                                         }
@@ -1263,11 +1507,13 @@ pub async fn run(config: Config) -> Result<(), String> {
                 let platform = WebhookPlatform::new("feishu", adapter.clone());
                 let sender = platform.sender();
                 let route_adapter = Arc::clone(&adapter);
+                let dedup = Arc::new(InboundDedup::new(INBOUND_DEDUP_CAP, INBOUND_DEDUP_TTL));
                 webhook_hub = webhook_hub.route(
                     "/feishu",
                     event_route(move |request| {
                         let adapter = Arc::clone(&route_adapter);
                         let sender = sender.clone();
+                        let dedup = Arc::clone(&dedup);
                         Box::pin(async move {
                             let Ok(text) = request.body_text() else {
                                 return (400, "body is not utf-8".to_string());
@@ -1291,6 +1537,14 @@ pub async fn run(config: Config) -> Result<(), String> {
                             }
                             match adapter.parse_webhook(text) {
                                 Ok(events) => {
+                                    // Feishu redelivers an event it did not see acknowledged. Ack
+                                    // the repeat without dispatching it again; the challenge
+                                    // already returned.
+                                    if let Some(key) = feishu_event_key(text)
+                                        && !dedup.first_seen(&key)
+                                    {
+                                        return (200, "ok".to_string());
+                                    }
                                     for event in events {
                                         let _ = sender.send(event).await;
                                     }
@@ -1319,11 +1573,13 @@ pub async fn run(config: Config) -> Result<(), String> {
                 let platform = WebhookPlatform::new("line", adapter.clone());
                 let sender = platform.sender();
                 let route_adapter = Arc::clone(&adapter);
+                let dedup = Arc::new(InboundDedup::new(INBOUND_DEDUP_CAP, INBOUND_DEDUP_TTL));
                 webhook_hub = webhook_hub.route(
                     "/line",
                     event_route(move |request| {
                         let adapter = Arc::clone(&route_adapter);
                         let sender = sender.clone();
+                        let dedup = Arc::clone(&dedup);
                         Box::pin(async move {
                             let signature = request
                                 .header("X-Line-Signature")
@@ -1337,6 +1593,13 @@ pub async fn run(config: Config) -> Result<(), String> {
                             };
                             match adapter.parse_webhook(text) {
                                 Ok(events) => {
+                                    // LINE retries a delivery it did not see acknowledged.
+                                    // Ack the repeat without running the same events again.
+                                    if let Some(key) = line_event_key(text)
+                                        && !dedup.first_seen(&key)
+                                    {
+                                        return (200, "ok".to_string());
+                                    }
                                     for event in events {
                                         let _ = sender.send(event).await;
                                     }
@@ -1372,19 +1635,17 @@ pub async fn run(config: Config) -> Result<(), String> {
                 let platform = WebhookPlatform::new("slack", adapter.clone());
                 let sender = platform.sender();
                 let route_adapter = Arc::clone(&adapter);
+                let dedup = Arc::new(InboundDedup::new(INBOUND_DEDUP_CAP, INBOUND_DEDUP_TTL));
                 webhook_hub = webhook_hub.route(
                     "/slack",
                     event_route(move |request| {
                         let adapter = Arc::clone(&route_adapter);
                         let sender = sender.clone();
+                        let dedup = Arc::clone(&dedup);
                         Box::pin(async move {
                             let Ok(text) = request.body_text() else {
                                 return (400, "body is not utf-8".to_string());
                             };
-                            // Slack's endpoint handshake carries no signature.
-                            if let Some(challenge) = adapter.webhook_challenge(text) {
-                                return (200, challenge);
-                            }
                             let timestamp = request
                                 .header("X-Slack-Request-Timestamp")
                                 .unwrap_or_default()
@@ -1393,11 +1654,24 @@ pub async fn run(config: Config) -> Result<(), String> {
                                 .header("X-Slack-Signature")
                                 .unwrap_or_default()
                                 .to_string();
+                            // Slack signs the url_verification handshake too. Verify
+                            // before reflecting the challenge: an unsigned request
+                            // must not make this endpoint answer anything.
                             if !adapter.verify_webhook(&request.body, &timestamp, &signature) {
                                 return (403, "bad signature".to_string());
                             }
+                            if let Some(challenge) = adapter.webhook_challenge(text) {
+                                return (200, challenge);
+                            }
                             match adapter.parse_webhook(text) {
                                 Ok(events) => {
+                                    // Slack retries a delivery it did not see answered in time.
+                                    // Ack the repeat without running the turn again.
+                                    if let Some(key) = slack_event_key(text)
+                                        && !dedup.first_seen(&key)
+                                    {
+                                        return (200, "ok".to_string());
+                                    }
                                     for event in events {
                                         let _ = sender.send(event).await;
                                     }
@@ -1537,11 +1811,13 @@ pub async fn run(config: Config) -> Result<(), String> {
                 let platform = WebhookPlatform::new("google_chat", adapter.clone());
                 let sender = platform.sender();
                 let route_adapter = Arc::clone(&adapter);
+                let dedup = Arc::new(InboundDedup::new(INBOUND_DEDUP_CAP, INBOUND_DEDUP_TTL));
                 webhook_hub = webhook_hub.route(
                     "/google_chat",
                     event_route(move |request| {
                         let adapter = Arc::clone(&route_adapter);
                         let sender = sender.clone();
+                        let dedup = Arc::clone(&dedup);
                         Box::pin(async move {
                             let authorization = request
                                 .header("Authorization")
@@ -1555,6 +1831,13 @@ pub async fn run(config: Config) -> Result<(), String> {
                             };
                             match adapter.parse_webhook(text) {
                                 Ok(events) => {
+                                    // Google Chat can redeliver a message; ack the repeat
+                                    // without running its turn again.
+                                    if let Some(key) = google_chat_message_key(text)
+                                        && !dedup.first_seen(&key)
+                                    {
+                                        return (200, "ok".to_string());
+                                    }
                                     for event in events {
                                         let _ = sender.send(event).await;
                                     }
@@ -1592,11 +1875,13 @@ pub async fn run(config: Config) -> Result<(), String> {
                 let platform = WebhookPlatform::new("teams", adapter.clone());
                 let sender = platform.sender();
                 let route_adapter = Arc::clone(&adapter);
+                let dedup = Arc::new(InboundDedup::new(INBOUND_DEDUP_CAP, INBOUND_DEDUP_TTL));
                 webhook_hub = webhook_hub.route(
                     "/teams",
                     event_route(move |request| {
                         let adapter = Arc::clone(&route_adapter);
                         let sender = sender.clone();
+                        let dedup = Arc::clone(&dedup);
                         Box::pin(async move {
                             let authorization = request
                                 .header("Authorization")
@@ -1610,6 +1895,13 @@ pub async fn run(config: Config) -> Result<(), String> {
                             };
                             match adapter.parse_webhook(text) {
                                 Ok(events) => {
+                                    // Bot Framework can redeliver an activity it did not see
+                                    // acknowledged. Ack the repeat without running it again.
+                                    if let Some(key) = teams_activity_key(text)
+                                        && !dedup.first_seen(&key)
+                                    {
+                                        return (200, "ok".to_string());
+                                    }
                                     for event in events {
                                         let _ = sender.send(event).await;
                                     }
@@ -1910,11 +2202,22 @@ pub async fn run(config: Config) -> Result<(), String> {
         let auth = Arc::clone(&auth);
         let ledger = ledger.clone();
         let spec = auth_spec(platform.name());
+        // Matrix `/sync` can replay a timeline event after a reconnect. Its transport has already
+        // authenticated the sync, so drop a repeat at dispatch instead of starting the same turn —
+        // and its tool side effects — twice.
+        let dedup_matrix = platform.name() == "matrix";
+        let matrix_dedup = Arc::new(InboundDedup::new(INBOUND_DEDUP_CAP, INBOUND_DEDUP_TTL));
         let outbound = Outbound {
             platform: Arc::clone(&platform),
             ledger: ledger.clone(),
         };
         let handler: vikram_gateway::host::ReplyHandler = Arc::new(move |event| {
+            if dedup_matrix
+                && let Some(key) = matrix_message_key(&event)
+                && !matrix_dedup.first_seen(&key)
+            {
+                return Box::pin(async { None::<String> });
+            }
             turn(
                 handle.clone(),
                 routes.clone(),
@@ -2883,6 +3186,234 @@ mod tests {
     fn configuration_names_are_read_from_the_environment() {
         // The helper trims and rejects empty values; exercising it avoids depending on process env.
         assert_eq!(env("VIKRAM_GATEWAY_TEST_UNSET_VARIABLE"), None);
+    }
+
+    #[test]
+    fn inbound_dedup_dispatches_the_first_delivery_and_drops_the_retry() {
+        let dedup = InboundDedup::new(8, Duration::from_secs(600));
+        let now = Instant::now();
+        assert!(dedup.first_seen_at("event_id:Ev1", now));
+        assert!(!dedup.first_seen_at("event_id:Ev1", now));
+    }
+
+    #[test]
+    fn inbound_dedup_keys_are_independent() {
+        let dedup = InboundDedup::new(8, Duration::from_secs(600));
+        let now = Instant::now();
+        assert!(dedup.first_seen_at("event_id:Ev1", now));
+        assert!(!dedup.first_seen_at("event_id:Ev1", now));
+        assert!(dedup.first_seen_at("event_id:Ev2", now));
+        assert!(dedup.first_seen_at("client_msg_id:m1", now));
+        assert!(!dedup.first_seen_at("client_msg_id:m1", now));
+    }
+
+    #[test]
+    fn inbound_dedup_cap_evicts_the_oldest_key() {
+        let dedup = InboundDedup::new(2, Duration::from_secs(600));
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(1);
+        let t2 = t0 + Duration::from_millis(2);
+        let t3 = t0 + Duration::from_millis(3);
+        assert!(dedup.first_seen_at("a", t0));
+        assert!(dedup.first_seen_at("b", t1));
+        // The third insert evicts "a", the oldest.
+        assert!(dedup.first_seen_at("c", t2));
+        // "a" is gone, so it is new again; the newer "c" is still remembered.
+        assert!(dedup.first_seen_at("a", t3));
+        assert!(!dedup.first_seen_at("c", t3));
+    }
+
+    #[test]
+    fn inbound_dedup_forgets_entries_after_the_ttl() {
+        let dedup = InboundDedup::new(8, Duration::from_secs(10));
+        let now = Instant::now();
+        assert!(dedup.first_seen_at("event_id:Ev1", now));
+        assert!(!dedup.first_seen_at("event_id:Ev1", now + Duration::from_secs(9)));
+        assert!(dedup.first_seen_at("event_id:Ev1", now + Duration::from_secs(11)));
+    }
+
+    #[test]
+    fn slack_event_keys_prefer_event_id_and_fall_back_to_client_msg_id() {
+        let with_event =
+            r#"{"type":"event_callback","event_id":"Ev123","event":{"client_msg_id":"m1"}}"#;
+        assert_eq!(
+            slack_event_key(with_event).as_deref(),
+            Some("event_id:Ev123")
+        );
+
+        let without_event_id = r#"{"type":"event_callback","event":{"client_msg_id":"m1"}}"#;
+        assert_eq!(
+            slack_event_key(without_event_id).as_deref(),
+            Some("client_msg_id:m1")
+        );
+
+        assert_eq!(
+            slack_event_key(r#"{"type":"event_callback","event":{}}"#),
+            None
+        );
+        assert_eq!(slack_event_key("not json"), None);
+        // The handshake is not an event delivery and must not be suppressed.
+        assert_eq!(
+            slack_event_key(r#"{"type":"url_verification","challenge":"c"}"#),
+            None
+        );
+        // An empty id falls back instead of colliding with every other empty id.
+        let empty_event_id =
+            r#"{"type":"event_callback","event_id":"","event":{"client_msg_id":"m2"}}"#;
+        assert_eq!(
+            slack_event_key(empty_event_id).as_deref(),
+            Some("client_msg_id:m2")
+        );
+    }
+
+    #[test]
+    fn feishu_event_keys_prefer_the_header_id_and_fall_back_to_the_event_id() {
+        let with_header = r#"{"header":{"event_id":"ev_1","event":{"id":"ev_legacy"}},"event":{}}"#;
+        assert_eq!(
+            feishu_event_key(with_header).as_deref(),
+            Some("event_id:ev_1")
+        );
+
+        let without_header_id = r#"{"header":{"event":{"id":"ev_legacy"}},"event":{}}"#;
+        assert_eq!(
+            feishu_event_key(without_header_id).as_deref(),
+            Some("event.id:ev_legacy")
+        );
+
+        assert_eq!(feishu_event_key(r#"{"header":{},"event":{}}"#), None);
+        assert_eq!(feishu_event_key("not json"), None);
+        // The handshake is not an event delivery and must not be suppressed.
+        assert_eq!(
+            feishu_event_key(r#"{"type":"url_verification","challenge":"c"}"#),
+            None
+        );
+        // An empty id falls back instead of colliding with every other empty id.
+        let empty_event_id = r#"{"header":{"event_id":"","event":{"id":"ev_legacy"}},"event":{}}"#;
+        assert_eq!(
+            feishu_event_key(empty_event_id).as_deref(),
+            Some("event.id:ev_legacy")
+        );
+    }
+
+    #[test]
+    fn whatsapp_cloud_event_keys_use_the_first_message_id_and_reject_keyless_payloads() {
+        let message = r#"{"entry":[{"changes":[{"value":{"messages":[{"id":"wamid.1"}]}}]}]}"#;
+        assert_eq!(
+            whatsapp_cloud_event_key(message).as_deref(),
+            Some("message_id:wamid.1")
+        );
+
+        // Status callbacks carry no message id: they stay keyless and are not suppressed.
+        let status = r#"{"entry":[{"changes":[{"value":{"statuses":[{"id":"wamid.1"}]}}]}]}"#;
+        assert_eq!(whatsapp_cloud_event_key(status), None);
+        assert_eq!(
+            whatsapp_cloud_event_key(r#"{"entry":[{"changes":[{"value":{"messages":[]}}]}]}"#),
+            None
+        );
+        assert_eq!(whatsapp_cloud_event_key("not json"), None);
+        // An empty id must not collide with every other empty id.
+        let empty_id = r#"{"entry":[{"changes":[{"value":{"messages":[{"id":""}]}}]}]}"#;
+        assert_eq!(whatsapp_cloud_event_key(empty_id), None);
+    }
+
+    #[test]
+    fn line_event_keys_use_the_webhook_event_id_and_reject_keyless_payloads() {
+        let with_id = r#"{"events":[{"type":"message","webhookEventId":"01H1","deliveryContext":{"isRedelivery":false}},{"type":"message","webhookEventId":"01H2"}]}"#;
+        assert_eq!(
+            line_event_key(with_id).as_deref(),
+            Some("webhook_event_id:01H1")
+        );
+
+        // `isRedelivery` is a hint, not an identity: without an id the payload stays keyless.
+        let redelivery_without_id =
+            r#"{"events":[{"type":"message","deliveryContext":{"isRedelivery":true}}]}"#;
+        assert_eq!(line_event_key(redelivery_without_id), None);
+        assert_eq!(line_event_key(r#"{"events":[]}"#), None);
+        assert_eq!(
+            line_event_key(r#"{"events":[{"webhookEventId":""}]}"#),
+            None
+        );
+        assert_eq!(line_event_key("not json"), None);
+    }
+
+    #[test]
+    fn google_chat_message_keys_prefer_the_name_and_fall_back_to_thread_and_create_time() {
+        let with_name = r#"{"type":"MESSAGE","message":{"name":"spaces/X/messages/M1","thread":{"name":"spaces/X/threads/T"},"createTime":"1700000000"}}"#;
+        assert_eq!(
+            google_chat_message_key(with_name).as_deref(),
+            Some("message.name:spaces/X/messages/M1")
+        );
+
+        let without_name = r#"{"type":"MESSAGE","message":{"thread":{"name":"spaces/X/threads/T"},"createTime":"1700000000"}}"#;
+        assert_eq!(
+            google_chat_message_key(without_name).as_deref(),
+            Some("thread:spaces/X/threads/T:1700000000")
+        );
+
+        assert_eq!(
+            google_chat_message_key(r#"{"type":"MESSAGE","message":{"thread":{}}}"#),
+            None
+        );
+        assert_eq!(google_chat_message_key(r#"{"message":{"name":""}}"#), None);
+        assert_eq!(google_chat_message_key("not json"), None);
+    }
+
+    #[test]
+    fn teams_activity_keys_use_the_activity_id_nested_or_at_the_top_level() {
+        let nested = r#"{"activity":{"type":"message","id":"a-1"}}"#;
+        assert_eq!(
+            teams_activity_key(nested).as_deref(),
+            Some("activity_id:a-1")
+        );
+
+        let top_level = r#"{"type":"message","id":"a-2"}"#;
+        assert_eq!(
+            teams_activity_key(top_level).as_deref(),
+            Some("activity_id:a-2")
+        );
+
+        // A nested activity without an id falls back to the top-level one.
+        let fallback = r#"{"activity":{"type":"message"},"id":"a-3"}"#;
+        assert_eq!(
+            teams_activity_key(fallback).as_deref(),
+            Some("activity_id:a-3")
+        );
+
+        assert_eq!(teams_activity_key(r#"{"type":"message"}"#), None);
+        assert_eq!(teams_activity_key(r#"{"id":"  "}"#), None);
+        assert_eq!(teams_activity_key("not json"), None);
+    }
+
+    #[test]
+    fn inbound_dedup_suppresses_a_redelivery_through_the_shared_helper() {
+        let body = r#"{"events":[{"type":"message","webhookEventId":"01H1"}]}"#;
+        let key = line_event_key(body).expect("the delivery carries an id");
+        let dedup = InboundDedup::new(8, Duration::from_secs(600));
+        let now = Instant::now();
+        assert!(dedup.first_seen_at(&key, now));
+        assert!(
+            !dedup.first_seen_at(&key, now),
+            "the same delivery key must be suppressed"
+        );
+    }
+
+    #[test]
+    fn matrix_event_keys_use_event_id_qualified_by_the_room() {
+        let with_room = r#"{"event_id":"$ev1","room_id":"!room:example.org"}"#;
+        assert_eq!(
+            matrix_event_key(with_room).as_deref(),
+            Some("!room:example.org:$ev1")
+        );
+
+        let without_room = r#"{"event_id":"$ev1"}"#;
+        assert_eq!(
+            matrix_event_key(without_room).as_deref(),
+            Some("event_id:$ev1")
+        );
+
+        assert_eq!(matrix_event_key(r#"{"room_id":"!room"}"#), None);
+        assert_eq!(matrix_event_key(r#"{"event_id":""}"#), None);
+        assert_eq!(matrix_event_key("not json"), None);
     }
 
     /// The production authorization path: `auth_spec` derives the env names and

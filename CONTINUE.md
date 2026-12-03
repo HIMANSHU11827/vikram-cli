@@ -22,7 +22,7 @@ from the source tree, not from a test run, so treat pass/fail as unverified.
 - **Store**: pagination on the hot lists, journal deep-prune, interrupted-session scan,
   keyed mutators returning `StoreError::NotFound` on zero rows (45 call sites), memory-table
   consolidation, session FTS5 index with a LIKE fallback.
-- **Tools**: 125 built-ins with a 13-tool default request surface, family admission
+- **Tools**: 160 built-ins with a 13-tool default request surface, family admission
   (40 tools / 4000 schema tokens), `tools.search` discovery and sticky activation.
 - **Verification**: the turn stop is vetoed when files were edited with no passing evidence after
   the last edit, bounded by `verification_nudge_limit` (3); `verify` is stack-aware

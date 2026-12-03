@@ -485,6 +485,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "clap_complete"
+version = "4.6.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a35200383f20018d41c14d1ab19c1727c697f544492143f7d93aa39f0187848"
+dependencies = [
+ "clap",
+]
+
+[[package]]
 name = "clap_derive"
 version = "4.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4479,12 +4488,10 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "vikram-acp"
 version = "0.2.0"
 dependencies = [
- "futures-util",
  "portable-pty",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tokio",
 ]
 
 [[package]]
@@ -4528,6 +4535,7 @@ version = "0.2.0"
 dependencies = [
  "async-trait",
  "clap",
+ "clap_complete",
  "crossterm",
  "ed25519-dalek",
  "futures-util",
@@ -4560,7 +4568,6 @@ version = "0.2.0"
 dependencies = [
  "rusqlite",
  "serde",
- "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tree-sitter",
@@ -4652,7 +4659,6 @@ dependencies = [
  "tokio-rustls",
  "tungstenite",
  "vikram-contracts",
- "vikram-policy",
  "webpki-roots 1.0.11",
 ]
 
@@ -4687,7 +4693,6 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
- "vikram-contracts",
 ]
 
 [[package]]
@@ -4741,8 +4746,6 @@ name = "vikram-sandbox"
 version = "0.2.0"
 dependencies = [
  "serde",
- "serde_json",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4774,7 +4777,6 @@ version = "0.2.0"
 dependencies = [
  "async-trait",
  "serde",
- "serde_json",
  "thiserror 2.0.21",
  "tokio",
 ]

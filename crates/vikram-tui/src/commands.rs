@@ -14,6 +14,7 @@
 //! Nothing in this file performs an action or reads the runtime; the host does that. That keeps the
 //! table assertable in a test without a terminal.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::widgets::PickerKind;
@@ -177,6 +178,24 @@ pub const COMMANDS: &[Command] = &[
         outcome: Outcome::Action,
     },
     Command {
+        name: "retry",
+        aliases: &["again"],
+        description: "Send the last user message again as a new turn",
+        outcome: Outcome::Action,
+    },
+    Command {
+        name: "commands",
+        aliases: &["custom"],
+        description: "List custom commands from .vikram/commands",
+        outcome: Outcome::Action,
+    },
+    Command {
+        name: "export",
+        aliases: &["save"],
+        description: "Write this session as Markdown under $VIKRAM_HOME/exports",
+        outcome: Outcome::Action,
+    },
+    Command {
         name: "feedback",
         aliases: &[],
         description: "Tell the runtime what was wrong or right about the last turn",
@@ -285,6 +304,12 @@ pub const COMMANDS: &[Command] = &[
         outcome: Outcome::Action,
     },
     Command {
+        name: "copy-code",
+        aliases: &["code"],
+        description: "Copy the last fenced code block from the assistant's reply",
+        outcome: Outcome::Action,
+    },
+    Command {
         name: "voice",
         aliases: &["dictate", "mic"],
         description: "Talk hands-free: speak, hear the answer (Ctrl+G dictates once)",
@@ -297,6 +322,59 @@ pub const COMMANDS: &[Command] = &[
         outcome: Outcome::Action,
     },
 ];
+
+/// A command as one of the listing surfaces shows it: a built-in from [`COMMANDS`] or a custom
+/// command file. Keeping `custom` on the entry lets a surface label it and choose what selecting it
+/// means without asking the runtime again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandEntry {
+    pub name: String,
+    pub description: String,
+    pub custom: bool,
+}
+
+/// The full command list: built-ins in table order, then custom commands in the order the runtime
+/// discovered them. A word the built-in table already answers — a name or an alias — wins, so a
+/// command file can never shadow a command this runtime actually implements. Duplicate custom
+/// names keep the first one.
+pub fn entries(custom: &[(String, String)]) -> Vec<CommandEntry> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<CommandEntry> = Vec::with_capacity(COMMANDS.len() + custom.len());
+    for command in COMMANDS {
+        seen.insert(command.name.to_owned());
+        for alias in command.aliases {
+            seen.insert((*alias).to_owned());
+        }
+        out.push(CommandEntry {
+            name: command.name.to_owned(),
+            description: command.description.to_owned(),
+            custom: false,
+        });
+    }
+    for (name, description) in custom {
+        let name = name.trim().trim_start_matches('/').trim();
+        let key = name.to_ascii_lowercase();
+        if key.is_empty() || !seen.insert(key) {
+            continue;
+        }
+        out.push(CommandEntry {
+            name: name.to_owned(),
+            description: description.trim().to_owned(),
+            custom: true,
+        });
+    }
+    out
+}
+
+/// The entries whose name starts with `prefix`, in the same order as [`entries`]. Used by the
+/// inline `/` popup, which has to offer custom names beside the table's.
+pub fn starting_with_any(prefix: &str, custom: &[(String, String)]) -> Vec<CommandEntry> {
+    let prefix = prefix.trim().trim_start_matches('/').to_lowercase();
+    entries(custom)
+        .into_iter()
+        .filter(|entry| entry.name.to_lowercase().starts_with(&prefix))
+        .collect()
+}
 
 /// Look a command up by the word typed after `/`. Aliases resolve to the command they name.
 pub fn find(word: &str) -> Option<&'static Command> {
@@ -463,5 +541,57 @@ mod tests {
             .filter(|c| matches!(c.outcome, Outcome::Picker(_)))
             .count();
         assert!(pickers >= 6, "the choosers are the point of the table");
+    }
+
+    #[test]
+    fn custom_commands_follow_the_table_in_order_and_a_builtin_wins_a_name_clash() {
+        let custom = vec![
+            ("model".to_owned(), "shadowed by /model".to_owned()),
+            (
+                "resume".to_owned(),
+                "shadowed by the /sessions alias".to_owned(),
+            ),
+            ("deploy".to_owned(), "ship the build".to_owned()),
+            (
+                "deploy".to_owned(),
+                "a duplicate that must not appear".to_owned(),
+            ),
+            ("review".to_owned(), "review a change".to_owned()),
+        ];
+        let entries = entries(&custom);
+
+        assert_eq!(entries.len(), COMMANDS.len() + 2);
+        for (index, command) in COMMANDS.iter().enumerate() {
+            assert_eq!(entries[index].name, command.name);
+            assert!(!entries[index].custom, "built-ins keep their order");
+        }
+        let names: Vec<&str> = entries[COMMANDS.len()..]
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["deploy", "review"]);
+        assert_eq!(entries[COMMANDS.len()].description, "ship the build");
+        assert!(entries[COMMANDS.len()..].iter().all(|entry| entry.custom));
+    }
+
+    #[test]
+    fn the_popup_prefix_reaches_custom_names_and_still_never_an_alias() {
+        let custom = vec![
+            ("deploy".to_owned(), "ship the build".to_owned()),
+            ("draft".to_owned(), "write a draft".to_owned()),
+        ];
+        let found = starting_with_any("/de", &custom);
+        let names: Vec<&str> = found.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, vec!["deploy"]);
+
+        let all = starting_with_any("", &custom);
+        assert!(
+            all.iter()
+                .any(|entry| entry.name == "deploy" && entry.custom)
+        );
+        assert!(
+            starting_with_any("resume", &custom).is_empty(),
+            "a built-in alias is not also offered as a custom prefix"
+        );
     }
 }

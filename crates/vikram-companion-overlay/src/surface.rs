@@ -194,8 +194,15 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
     let side = window_side(spec.unit, spec.size);
     let panel_size = panel::panel_size(side);
     let config = layout_for(spec.unit, spec.size);
-    let stride = buffer::stride_for(panel_size.0);
-    let pool = SlotPool::new(stride * panel_size.1 as usize * BUFFER_RING, &shm)
+    // Checked: a panel whose buffers do not fit in a `usize` is refused, not wrapped around into a
+    // tiny allocation that the compositor would then be asked to display.
+    let bytes = pool_bytes(panel_size).ok_or_else(|| {
+        OverlayError::Shm(format!(
+            "the {}x{} panel is too large for the shared-memory pool",
+            panel_size.0, panel_size.1
+        ))
+    })?;
+    let pool = SlotPool::new(bytes, &shm)
         .map_err(|error| OverlayError::Shm(format!("cannot create the buffer pool: {error}")))?;
 
     // One sphere: claiming the record stops an overlay another launch path left running, and the
@@ -271,6 +278,7 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
         unit: spec.unit,
         radius: sphere_radius(spec.unit),
         config,
+        reduced_motion: crate::args::requested_reduced_motion(),
         mode: spec.mode,
         exit_after: spec.exit_after,
         started: now,
@@ -418,6 +426,9 @@ struct Overlay {
     unit: f32,
     radius: f64,
     config: Config,
+    /// Freeze spin, ripple, breath and the thinking scan. Read once at start-up from the flag or
+    /// `VIKRAM_REDUCED_MOTION`, so every frame draws from the same value.
+    reduced_motion: bool,
     mode: Mode,
     exit_after: Option<Duration>,
     started: Instant,
@@ -713,11 +724,10 @@ impl Overlay {
         let panel_rect = layout::anchored_at(sphere_rect, self.panel, screen);
         self.window = panel_rect;
 
-        let left = panel_rect.x.round() as i32;
-        let top = panel_rect.y.round() as i32;
-        // The panel is placed by margins, and a resting panel has the same margins every frame: the
-        // compositor only hears about a move, not about the 59 frames a second that stay put.
-        let wanted = (top.max(0), left.max(0));
+        // Layer-shell margins are relative to the output's own edge, not to the
+        // global layout: on a second monitor at x=1920, sending the global x
+        // placed the panel 1920 px to the right of where it belongs.
+        let wanted = margins_for(panel_rect, screen);
         if takes_margins(&mut self.last_margins, wanted) {
             self.layer.set_margin(wanted.0, 0, 0, wanted.1);
         }
@@ -739,6 +749,7 @@ impl Overlay {
         }
         state.entrance = self.presence.entrance().render();
         state.entrance_t = presence.entrance_t;
+        state.reduced_motion = self.reduced_motion;
         let sphere: Frame =
             vikram_companion::render(&state, self.sphere_side, self.sphere_side, self.unit);
 
@@ -807,7 +818,12 @@ impl Overlay {
 
     fn ensure_buffers(&mut self) -> Result<(), String> {
         let stride = buffer::stride_for(self.panel.0) as i32;
-        let needed = stride as usize * self.panel.1 as usize * BUFFER_RING;
+        let needed = pool_bytes(self.panel).ok_or_else(|| {
+            format!(
+                "the {}x{} panel is too large for the shared-memory pool",
+                self.panel.0, self.panel.1
+            )
+        })?;
         if self.pool.len() < needed {
             self.pool
                 .resize(needed)
@@ -930,8 +946,9 @@ impl Overlay {
                     presence::Reaction::None => {}
                 }
             }
-            // The stream ended, or the budget is spent: there is no feed, so the face stops
-            // claiming one and the bubble stops showing words from a stream that is gone.
+            // The stream ended, or the budget is spent and the bridge is retrying at the cap:
+            // there is no feed right now, so the face stops claiming one and the bubble stops
+            // showing words from a stream that is gone. A later `Ready` claims a feed again.
             bridge::LinkEvent::Lost(_) | bridge::LinkEvent::Gave(_) => {
                 feed_closed(&mut self.link_state, &mut self.stream);
             }
@@ -1008,6 +1025,24 @@ impl Drop for Bus {
             let _ = worker.join();
         }
     }
+}
+
+/// Top/left layer-shell margins for a global panel rect on `screen`. Margins are
+/// output-relative; a global coordinate on a non-zero-origin output is off by the
+/// output's origin.
+fn margins_for(panel: Rect, screen: Rect) -> (i32, i32) {
+    let top = (panel.y - screen.y).round() as i32;
+    let left = (panel.x - screen.x).round() as i32;
+    (top.max(0), left.max(0))
+}
+
+/// The bytes a buffer pool needs for `panel`, or `None` when the product does not fit in a
+/// `usize`. Checked so a huge side cannot wrap into a small allocation the compositor is then
+/// asked to display.
+fn pool_bytes(panel: (u32, u32)) -> Option<usize> {
+    buffer::stride_for(panel.0)
+        .checked_mul(panel.1 as usize)
+        .and_then(|bytes| bytes.checked_mul(BUFFER_RING))
 }
 
 /// Whether the compositor needs a new margin request: only when the numbers changed. The cache is
@@ -1445,6 +1480,33 @@ mod tests {
             !feed_closed(&mut state, &mut stream),
             "a second close is the same fact, not a second note"
         );
+    }
+
+    #[test]
+    fn a_panel_too_large_for_memory_is_refused_instead_of_overflowing_the_pool() {
+        assert_eq!(
+            pool_bytes((64, 64)),
+            Some(64 * 4 * 64 * BUFFER_RING),
+            "an ordinary panel has a pool"
+        );
+        assert_eq!(
+            pool_bytes((u32::MAX, u32::MAX)),
+            None,
+            "the product is checked, not wrapped around into a small allocation"
+        );
+    }
+
+    #[test]
+    fn margins_are_measured_from_the_output_origin() {
+        let panel = Rect::new(1980.0, 740.0, 560.0, 420.0);
+        let screen = Rect::new(1920.0, 0.0, 1920.0, 1080.0);
+        assert_eq!(margins_for(panel, screen), (740, 60));
+
+        let primary = margins_for(
+            Rect::new(24.0, 24.0, 10.0, 10.0),
+            Rect::new(0.0, 0.0, 1920.0, 1080.0),
+        );
+        assert_eq!(primary, (24, 24));
     }
 
     #[test]
