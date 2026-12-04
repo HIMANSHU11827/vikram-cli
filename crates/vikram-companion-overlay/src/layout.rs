@@ -217,16 +217,17 @@ pub fn docked_rect(screen: Rect, config: Config) -> Rect {
 ///
 /// The sphere's corner is the anchor because it is the point `place` has always pinned — docked,
 /// the sphere keeps exactly the corner it had when the surface was its own square.
-pub fn anchored_at(sphere: Rect, panel: (u32, u32), screen: Rect) -> Rect {
+pub fn anchored_at(sphere: Rect, panel: (u32, u32), _screen: Rect) -> Rect {
     let width = f64::from(panel.0);
     let height = f64::from(panel.1);
+    // Only the sphere has to stay on screen. The bubble/card panel may extend past the edge and be
+    // clipped there; clamping the panel would stop the sphere short of the top and left edges.
     Rect::new(
         sphere.right() - width,
         sphere.bottom() - height,
         width,
         height,
     )
-    .clamped_within(screen)
     .rounded()
 }
 
@@ -400,10 +401,12 @@ mod tests {
     }
 
     #[test]
-    fn a_panel_that_would_leave_the_output_is_pulled_back_inside() {
+    fn the_panel_may_leave_the_output_so_the_sphere_can_reach_the_corner() {
         let sphere = Rect::new(10.0, 20.0, 134.0, 134.0);
         let panel = anchored_at(sphere, (560, 420), screen());
-        assert_eq!((panel.x, panel.y), (0.0, 0.0));
-        assert!(panel.fits_within(screen()));
+        assert_eq!(panel.right(), sphere.right());
+        assert_eq!(panel.bottom(), sphere.bottom());
+        assert!(panel.x < 0.0, "the panel is allowed to clip on the left");
+        assert!(panel.y < 0.0, "the panel is allowed to clip on the top");
     }
 }

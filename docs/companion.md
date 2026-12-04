@@ -59,7 +59,9 @@ vikram companion [--mode docked|cursor] [--entrance materialize|crt|drop|none]
 The overlay **binary** (`vikram-companion-overlay`) is still runnable on its own, which is how you
 work on the surface in isolation. The same command is built into `vikram` behind the hidden
 `companion-overlay` subcommand, so a single-binary install needs no sibling file; when a
-`vikram-companion-overlay` sits next to `vikram`, that one is used instead. Its flags differ in two
+`vikram-companion-overlay` sits next to `vikram`, that one is used instead. The sphere is the part
+kept on screen: the bubble/card panel may extend past the top or left edge and be clipped there, so
+dragging the sphere to the far edge no longer stops it short. Its flags differ in two
 places: it defaults to **`cursor`** mode,
 and it alone accepts `--auto-hide`. `vikram companion` hard-codes `auto_hide: false`
 (`crates/vikram-cli/src/companion.rs:482`), so the auto-hide described below is reachable only from

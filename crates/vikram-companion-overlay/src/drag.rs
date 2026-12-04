@@ -123,9 +123,12 @@ fn panel_of(centre: Point, window: f64, panel_size: (u32, u32)) -> Rect {
 ///
 /// A saved pin outlives the output it was made on: when the monitors change, the pinned centre is
 /// pulled back until the panel is fully on screen rather than left hanging off the edge.
-pub fn clamp_centre(centre: Point, window: f64, panel_size: (u32, u32), screen: Rect) -> Point {
-    let clamped = panel_of(centre, window, panel_size).clamped_within(screen);
-    centre_of(clamped, window)
+pub fn clamp_centre(centre: Point, window: f64, _panel_size: (u32, u32), screen: Rect) -> Point {
+    // The sphere is the visible, draggable thing; the panel may hang off the edge and be clipped.
+    // Clamping the panel here is what used to stop the sphere 420 px short of the top edge.
+    Rect::centred(centre, window)
+        .clamped_within(screen)
+        .centre()
 }
 
 /// Where the pointer was when the drag started: the offset from the sphere's centre that is kept
@@ -182,7 +185,7 @@ impl Drag {
     /// The panel follows the pointer by exactly the distance the pointer travelled from where it
     /// was grabbed, so the point grabbed stays under the hand, and the result is clamped so the
     /// panel stays wholly on `screen`.
-    pub fn follow(&mut self, current: Rect, pointer: Point, screen: Rect) -> Rect {
+    pub fn follow(&mut self, current: Rect, pointer: Point, screen: Rect, window: f64) -> Rect {
         let dx = pointer.x - self.grab.at.x;
         let dy = pointer.y - self.grab.at.y;
         self.travel = self.travel.max(dx.hypot(dy));
@@ -190,7 +193,9 @@ impl Drag {
             self.moved = true;
         }
         let wanted = Rect::new(current.x + dx, current.y + dy, current.w, current.h);
-        wanted.clamped_within(screen).rounded()
+        let panel = (wanted.w.round() as u32, wanted.h.round() as u32);
+        let centre = clamp_centre(centre_of(wanted, window), window, panel, screen);
+        panel_of(centre, window, panel).rounded()
     }
 }
 
@@ -394,7 +399,7 @@ mod tests {
     fn a_drag_moves_the_panel_by_the_distance_the_pointer_travelled() {
         let mut drag = Drag::start(Point::new(480.0, 340.0));
         let current = Rect::new(1360.0, 660.0, 560.0, 420.0);
-        let moved = drag.follow(current, Point::new(460.0, 330.0), screen());
+        let moved = drag.follow(current, Point::new(460.0, 330.0), screen(), 134.0);
         assert_eq!((moved.x, moved.y), (1340.0, 650.0));
         assert!(drag.moved(), "20 px is a drag");
         assert_eq!(
@@ -417,9 +422,9 @@ mod tests {
         // creep another step for it.
         let mut drag = Drag::start(Point::new(480.0, 340.0));
         let settled = Rect::new(1340.0, 650.0, 560.0, 420.0);
-        let again = drag.follow(settled, Point::new(480.0, 340.0), screen());
+        let again = drag.follow(settled, Point::new(480.0, 340.0), screen(), 134.0);
         assert_eq!(again, settled, "no movement is no movement");
-        let further = drag.follow(settled, Point::new(500.0, 340.0), screen());
+        let further = drag.follow(settled, Point::new(500.0, 340.0), screen(), 134.0);
         assert_eq!(
             further.x,
             settled.x + 20.0,
@@ -431,14 +436,14 @@ mod tests {
     fn a_drag_of_one_or_two_pixels_is_still_a_click() {
         let mut drag = Drag::start(Point::new(480.0, 340.0));
         let current = Rect::new(1360.0, 660.0, 560.0, 420.0);
-        drag.follow(current, Point::new(481.0, 341.0), screen());
+        drag.follow(current, Point::new(481.0, 341.0), screen(), 134.0);
         assert!(!drag.moved(), "a wobble is not a drag");
-        drag.follow(current, Point::new(482.0, 342.0), screen());
+        drag.follow(current, Point::new(482.0, 342.0), screen(), 134.0);
         assert!(
             !drag.moved(),
             "two pixels of travel is still under the slop"
         );
-        drag.follow(current, Point::new(484.0, 342.0), screen());
+        drag.follow(current, Point::new(484.0, 342.0), screen(), 134.0);
         assert!(drag.moved(), "four pixels is a drag");
     }
 
@@ -446,38 +451,48 @@ mod tests {
     fn a_drag_is_clamped_at_all_four_edges_of_the_output() {
         let current = Rect::new(1360.0, 660.0, 560.0, 420.0);
         let start = Point::new(480.0, 340.0);
+        let sphere = |panel: Rect| Rect::centred(centre_of(panel, 134.0), 134.0);
 
         let mut left = Drag::start(start);
-        let far_left = left.follow(current, Point::new(-5000.0, 340.0), screen());
-        assert_eq!(far_left.x, 0.0, "the left edge");
-        assert!(far_left.fits_within(screen()));
+        let far_left = left.follow(current, Point::new(-5000.0, 340.0), screen(), 134.0);
+        let left_sphere = sphere(far_left);
+        assert_eq!(left_sphere.x, 0.0, "the sphere's left edge");
+        assert!(left_sphere.fits_within(screen()));
 
         let mut up = Drag::start(start);
-        let far_up = up.follow(current, Point::new(480.0, -5000.0), screen());
-        assert_eq!(far_up.y, 0.0, "the top edge");
-        assert!(far_up.fits_within(screen()));
+        let far_up = up.follow(current, Point::new(480.0, -5000.0), screen(), 134.0);
+        let up_sphere = sphere(far_up);
+        assert_eq!(up_sphere.y, 0.0, "the sphere's top edge");
+        assert!(up_sphere.fits_within(screen()));
+        assert!(
+            far_up.y < 0.0,
+            "the panel is allowed to clip above the output"
+        );
 
         let mut right = Drag::start(start);
-        let far_right = right.follow(current, Point::new(5000.0, 340.0), screen());
-        assert_eq!(far_right.right(), 1920.0, "the right edge");
-        assert!(far_right.fits_within(screen()));
+        let far_right = right.follow(current, Point::new(5000.0, 340.0), screen(), 134.0);
+        let right_sphere = sphere(far_right);
+        assert_eq!(right_sphere.right(), 1920.0, "the sphere's right edge");
+        assert!(right_sphere.fits_within(screen()));
 
         let mut down = Drag::start(start);
-        let far_down = down.follow(current, Point::new(480.0, 5000.0), screen());
-        assert_eq!(far_down.bottom(), 1080.0, "the bottom edge");
-        assert!(far_down.fits_within(screen()));
+        let far_down = down.follow(current, Point::new(480.0, 5000.0), screen(), 134.0);
+        let down_sphere = sphere(far_down);
+        assert_eq!(down_sphere.bottom(), 1080.0, "the sphere's bottom edge");
+        assert!(down_sphere.fits_within(screen()));
     }
 
     #[test]
     fn a_drag_stopped_at_an_edge_moves_again_when_the_hand_comes_back() {
         let mut drag = Drag::start(Point::new(480.0, 340.0));
         let current = Rect::new(1360.0, 660.0, 560.0, 420.0);
-        let pinned = drag.follow(current, Point::new(550.0, 340.0), screen());
+        let pinned = drag.follow(current, Point::new(550.0, 340.0), screen(), 134.0);
         assert_eq!(pinned.right(), 1920.0, "the right edge stopped it");
         let back = drag.follow(
             Rect::new(pinned.x, pinned.y, 560.0, 420.0),
             Point::new(470.0, 340.0),
             screen(),
+            134.0,
         );
         assert_eq!(
             back.x,
@@ -491,8 +506,13 @@ mod tests {
         let tiny = Rect::new(0.0, 0.0, 100.0, 100.0);
         let mut drag = Drag::start(Point::new(10.0, 10.0));
         let current = Rect::new(0.0, 0.0, 560.0, 420.0);
-        let moved = drag.follow(current, Point::new(400.0, 400.0), tiny);
-        assert_eq!((moved.x, moved.y), (0.0, 0.0));
+        let moved = drag.follow(current, Point::new(400.0, 400.0), tiny, 134.0);
+        let sphere = Rect::centred(centre_of(moved, 134.0), 134.0);
+        assert_eq!(
+            (sphere.x, sphere.y),
+            (0.0, 0.0),
+            "the sphere is pinned to the origin"
+        );
     }
     #[test]
     fn the_sphere_centre_and_the_panel_corner_convert_both_ways() {
@@ -509,13 +529,17 @@ mod tests {
         let window = 134.0;
         let off = Point::new(5000.0, -400.0);
         let clamped = clamp_centre(off, window, PANEL, screen());
-        let panel = panel_of(clamped, window, PANEL);
+        let sphere = Rect::centred(clamped, window);
         assert!(
-            panel.fits_within(screen()),
-            "{panel:?} should lie inside the output"
+            sphere.fits_within(screen()),
+            "{sphere:?} should lie inside the output"
         );
-        assert_eq!(panel.right(), 1920.0);
-        assert_eq!(panel.y, 0.0);
+        assert_eq!(sphere.right(), 1920.0);
+        assert_eq!(sphere.y, 0.0);
+        assert!(
+            panel_of(clamped, window, PANEL).y < 0.0,
+            "the panel may clip above the output"
+        );
 
         let on_screen = Point::new(900.0, 500.0);
         assert_eq!(

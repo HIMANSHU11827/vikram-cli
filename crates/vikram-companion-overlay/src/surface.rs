@@ -708,7 +708,7 @@ impl Overlay {
         };
         // A slow drag is still a hand on the sphere: the idle clock must not fade it out midway.
         self.presence.activity(Instant::now());
-        let panel = drag.follow(self.window, local, screen);
+        let panel = drag.follow(self.window, local, screen, self.config.window);
         if drag.moved() {
             // A press that travelled is a drag, not half of a double click.
             self.clicks.cancel();
@@ -1415,9 +1415,11 @@ impl Drop for Bus {
 /// output-relative; a global coordinate on a non-zero-origin output is off by the
 /// output's origin.
 fn margins_for(panel: Rect, screen: Rect) -> (i32, i32) {
+    // Signed: the panel may extend past the output so the sphere can reach the top and left edges.
+    // Layer-shell takes i32 margins; a negative one moves the surface off-screen to be clipped.
     let top = (panel.y - screen.y).round() as i32;
     let left = (panel.x - screen.x).round() as i32;
-    (top.max(0), left.max(0))
+    (top, left)
 }
 
 /// The bytes a buffer pool needs for `panel`, or `None` when the product does not fit in a
