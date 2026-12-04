@@ -275,14 +275,19 @@ fn render_empty(frame: &mut Frame, area: Rect, theme: &Theme) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-/// One line, capped: the title is a label, not a transcript.
-fn preview(text: &str) -> String {
-    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() > 48 {
-        format!("{}…", flat.chars().take(47).collect::<String>())
-    } else {
-        flat
+fn send_tag(app: &App, session: &crate::app::SessionView) -> Option<String> {
+    if session.steer_text.is_some() {
+        return Some("steer".to_owned());
     }
+    if !session.is_busy() {
+        return None;
+    }
+    let pending = session.queue.len().max(session.queued);
+    Some(if pending > 0 {
+        format!("{} {pending}", app.send_mode.label())
+    } else {
+        app.send_mode.label().to_owned()
+    })
 }
 
 fn render_input(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
@@ -325,20 +330,9 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let prefix: u16 = 3;
     let visible_rows = (area.height as usize).saturating_sub(2).max(1);
 
-    // A queued or steered follow-up is the one thing the operator must not lose sight of while
-    // typing, so it takes the right margin ahead of everything else.
-    let tag = if let Some(text) = &session.steer_text {
-        Some(format!("steer {}", preview(text)))
-    } else if session.queued > 0 {
-        let msg = session
-            .queue_text
-            .as_deref()
-            .map(preview)
-            .unwrap_or_else(|| format!("{} pending", session.queued));
-        Some(format!("queue {msg}"))
-    } else {
-        None
-    };
+    // The transcript owns the queued/steer text. The composer only says what Enter will do right
+    // now: the mode and how many follow-ups are waiting behind the turn.
+    let tag = send_tag(app, session);
 
     let mut lines: Vec<Line> = Vec::new();
     let mut cursor_row: u16 = 0;
@@ -398,10 +392,7 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
                 text.to_owned(),
                 Style::default().fg(theme.text),
             ));
-            if opener {
-                let right = tag
-                    .clone()
-                    .unwrap_or_else(|| app.send_mode.label().to_owned());
+            if opener && let Some(right) = tag.clone() {
                 let used = prefix as usize + UnicodeWidthStr::width(text);
                 let pad = (text_area.width as usize)
                     .saturating_sub(used + UnicodeWidthStr::width(right.as_str()) + 2);
@@ -649,5 +640,38 @@ mod tests {
             text.contains("Permissions 1"),
             "the panel title must be drawn"
         );
+    }
+
+    fn app_with_tag_session() -> App {
+        let mut app = App::new(false);
+        app.sessions
+            .push(crate::app::SessionView::from_snapshot(snapshot(
+                "Tag", "hello",
+            )));
+        app
+    }
+
+    #[test]
+    fn the_composer_tag_is_quiet_while_idle() {
+        let app = app_with_tag_session();
+        assert_eq!(send_tag(&app, &app.sessions[0]), None);
+    }
+
+    #[test]
+    fn the_composer_tag_names_the_queue_count_while_busy() {
+        let mut app = app_with_tag_session();
+        app.sessions[0].turn = TurnState::Streaming;
+        app.sessions[0].queue.push("later".to_owned());
+        app.sessions[0].queued = 1;
+        app.send_mode = crate::app::SendMode::Queue;
+        assert_eq!(send_tag(&app, &app.sessions[0]).as_deref(), Some("queue 1"));
+    }
+
+    #[test]
+    fn the_composer_tag_names_a_steer() {
+        let mut app = app_with_tag_session();
+        app.sessions[0].turn = TurnState::Streaming;
+        app.sessions[0].steer_text = Some("focus".to_owned());
+        assert_eq!(send_tag(&app, &app.sessions[0]).as_deref(), Some("steer"));
     }
 }

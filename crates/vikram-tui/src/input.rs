@@ -431,11 +431,21 @@ fn handle_input(app: &mut App, key: KeyEvent) -> bool {
             true
         }
         KeyCode::Enter if ctrl => {
-            steer(app);
+            if app
+                .display_session()
+                .is_some_and(|session| session.is_busy())
+            {
+                steer(app);
+            } else {
+                submit(app);
+            }
             true
         }
         KeyCode::Enter => {
-            if app.send_mode == crate::app::SendMode::Steer {
+            let busy = app
+                .display_session()
+                .is_some_and(|session| session.is_busy());
+            if app.send_mode == crate::app::SendMode::Steer && busy {
                 steer(app);
             } else {
                 submit(app);
@@ -2748,6 +2758,48 @@ mod tests {
     }
 
     #[test]
+    fn enter_in_steer_mode_submits_when_the_session_is_idle() {
+        let mut app = app_with_session();
+        app.send_mode = crate::app::SendMode::Steer;
+        for ch in "hello".chars() {
+            handle_key(&mut app, key(KeyCode::Char(ch)));
+        }
+        handle_key(&mut app, key(KeyCode::Enter));
+        assert!(
+            matches!(app.take_commands().as_slice(), [UiCommand::Submit { .. }]),
+            "an idle session has nothing to steer; Enter must submit"
+        );
+    }
+
+    #[test]
+    fn enter_in_steer_mode_steers_while_a_turn_runs() {
+        let mut app = app_with_session();
+        app.sessions[0].turn = vikram_runtime::types::TurnState::Streaming;
+        app.send_mode = crate::app::SendMode::Steer;
+        for ch in "focus".chars() {
+            handle_key(&mut app, key(KeyCode::Char(ch)));
+        }
+        handle_key(&mut app, key(KeyCode::Enter));
+        assert!(
+            matches!(app.take_commands().as_slice(), [UiCommand::Steer { .. }]),
+            "a running turn is where steer belongs"
+        );
+    }
+
+    #[test]
+    fn ctrl_enter_submits_when_nothing_is_running() {
+        let mut app = app_with_session();
+        for ch in "hello".chars() {
+            handle_key(&mut app, key(KeyCode::Char(ch)));
+        }
+        handle_key(&mut app, ctrl(KeyCode::Enter));
+        assert!(
+            matches!(app.take_commands().as_slice(), [UiCommand::Submit { .. }]),
+            "Ctrl+Enter cannot steer an idle session"
+        );
+    }
+
+    #[test]
     fn tab_flips_the_send_mode_and_typing_still_reaches_the_input() {
         let mut app = app_with_session();
         assert_eq!(app.send_mode, crate::app::SendMode::Queue);
@@ -2765,6 +2817,7 @@ mod tests {
     #[test]
     fn enter_sends_steer_when_the_mode_is_armed() {
         let mut app = app_with_session();
+        app.sessions[0].turn = vikram_runtime::types::TurnState::Streaming;
         app.send_mode = crate::app::SendMode::Steer;
         handle_key(&mut app, key(KeyCode::Char('x')));
         handle_key(&mut app, key(KeyCode::Enter));

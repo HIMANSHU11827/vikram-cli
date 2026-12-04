@@ -551,59 +551,6 @@ fn context_style(pressure: ContextPressure, theme: &Theme) -> Style {
 /// The one-line steer/queue strip that sits on the composer's spare row, immediately above the
 /// status bar. The text is clipped to the terminal width and the clip marks itself, so a long
 /// instruction can never be mistaken for the whole of one.
-fn pending_strip(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
-    // A status line at the very top of the screen has no composer row above it, and a budget of
-    // zero says nothing useful.
-    if area.width == 0 || area.y == 0 {
-        return;
-    }
-    let Some(session) = app.display_session() else {
-        return;
-    };
-    // The composer's height is `line_count + 2`, capped at ten. At the cap there is no spare row;
-    // drawing there would overwrite the draft's last visible line.
-    if session.editor.line_count() >= 10 {
-        return;
-    }
-    let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let steering = session
-        .steer_text
-        .as_deref()
-        .map(flat)
-        .filter(|text| !text.is_empty());
-    let queued = session
-        .queue_text
-        .as_deref()
-        .map(flat)
-        .filter(|text| !text.is_empty());
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(text) = steering {
-        parts.push(format!("steering: {text}"));
-    }
-    if let Some(text) = queued {
-        parts.push(format!("queued: {text}"));
-    }
-    if parts.is_empty() {
-        return;
-    }
-    let joined = parts.join(if theme.ascii { " | " } else { " · " });
-    let text = clip(&format!(" {joined}"), area.width as usize, theme.ascii);
-    let row = Rect::new(area.x, area.y - 1, area.width, 1);
-    let band = if app.focus == Focus::Input {
-        theme.prompt_band
-    } else {
-        theme.surface
-    };
-    frame.buffer_mut().set_style(row, Style::default().bg(band));
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            text,
-            Style::default().fg(theme.accent_dim),
-        ))),
-        row,
-    );
-}
-
 pub fn status_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -615,11 +562,6 @@ pub fn status_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     frame
         .buffer_mut()
         .set_style(area, Style::default().bg(theme.surface));
-
-    // steer/queue — drawn on the spare row inside the composer band, directly above the status
-    // line. The composer owns the rows above this one; the facts line owns the rows below, so this
-    // is where a second line can be added without moving any region or stealing the draft's row.
-    pending_strip(frame, area, app, theme);
 
     let sep = if theme.ascii { " . " } else { " · " };
     let pipe = if theme.ascii { " | " } else { " │ " };
@@ -1042,14 +984,22 @@ pub fn shortcuts(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         .buffer_mut()
         .set_style(area, Style::default().bg(theme.surface));
 
+    let busy = app
+        .display_session()
+        .is_some_and(|session| session.is_busy());
+    let enter = if busy { app.send_mode.label() } else { "send" };
+    let tab = if busy {
+        app.send_mode.other().label()
+    } else {
+        "queue/steer"
+    };
     let hints: &[(&str, &str)] = if app.overlay.is_some() {
         &[("Esc", "close"), ("Enter", "confirm")]
     } else {
         &[
-            ("Enter", "send"),
-            // Tab flips between queue and steer, so the hint names both. Printing one of them
-            // promised a switch in that direction, which the key never does.
-            ("Tab", "queue/steer"),
+            ("Enter", enter),
+            // While a turn runs the footer names what Enter does now and what Tab switches to.
+            ("Tab", tab),
             ("Esc", "interrupt"),
             ("Ctrl+C", "stop"),
         ]
@@ -2410,34 +2360,6 @@ mod tests {
     }
 
     #[test]
-    fn steer_and_queue_text_get_a_clipped_strip_above_the_status_line() {
-        let mut app = app_with_default_bots();
-        app.sessions[0].steer_text = Some("focus\non the tests".to_owned());
-        app.sessions[0].queue_text = Some("then ship it".to_owned());
-        let rendered = draw(80, 2, |frame| {
-            status_bar(frame, Rect::new(0, 1, 80, 1), &app, &Theme::new(false))
-        });
-        assert!(
-            rendered.contains("steering: focus on the tests"),
-            "the steer text must survive flattening and reach the strip: {rendered}"
-        );
-        assert!(
-            rendered.contains("queued: then ship it"),
-            "the queued text must reach the strip: {rendered}"
-        );
-
-        app.sessions[0].queue_text = None;
-        app.sessions[0].steer_text = Some("x".repeat(200));
-        let clipped = draw(40, 2, |frame| {
-            status_bar(frame, Rect::new(0, 1, 40, 1), &app, &Theme::new(false))
-        });
-        assert!(
-            clipped.contains('…'),
-            "a clipped strip has to mark the cut: {clipped}"
-        );
-    }
-
-    #[test]
     fn status_bar_labels_the_permission_method_in_force() {
         let mut app = app_with_default_bots();
         app.mode = vikram_contracts::PermissionMode::Ask;
@@ -2606,6 +2528,25 @@ mod tests {
                 "missing `{action}` in {rendered}"
             );
         }
+    }
+
+    #[test]
+    fn the_footer_names_the_mode_while_a_turn_runs() {
+        let mut app = app_with_default_bots();
+        app.sessions[0].turn = vikram_runtime::types::TurnState::Streaming;
+        app.send_mode = crate::app::SendMode::Queue;
+        let queue = draw(80, 1, |frame| {
+            shortcuts(frame, frame.area(), &app, &Theme::new(false))
+        });
+        assert!(queue.contains("queue"), "{queue}");
+        assert!(queue.contains("steer"), "{queue}");
+
+        app.send_mode = crate::app::SendMode::Steer;
+        let steer = draw(80, 1, |frame| {
+            shortcuts(frame, frame.area(), &app, &Theme::new(false))
+        });
+        assert!(steer.contains("steer"), "{steer}");
+        assert!(steer.contains("queue"), "{steer}");
     }
 
     #[test]
