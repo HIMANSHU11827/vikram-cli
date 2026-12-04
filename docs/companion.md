@@ -57,7 +57,10 @@ vikram companion [--mode docked|cursor] [--entrance materialize|crt|drop|none]
 | `--exit-after-secs N` | Stop after N seconds — a smoke run that proves the surface came up. |
 
 The overlay **binary** (`vikram-companion-overlay`) is still runnable on its own, which is how you
-work on the surface in isolation. Its flags differ in two places: it defaults to **`cursor`** mode,
+work on the surface in isolation. The same command is built into `vikram` behind the hidden
+`companion-overlay` subcommand, so a single-binary install needs no sibling file; when a
+`vikram-companion-overlay` sits next to `vikram`, that one is used instead. Its flags differ in two
+places: it defaults to **`cursor`** mode,
 and it alone accepts `--auto-hide`. `vikram companion` hard-codes `auto_hide: false`
 (`crates/vikram-cli/src/companion.rs:482`), so the auto-hide described below is reachable only from
 the standalone binary or from a host that passes it.
@@ -67,8 +70,9 @@ the standalone binary or from a host that passes it.
 `/settings` in the TUI is the hub. Its `companion` row cycles **off → docked → cursor → off**
 (`crates/vikram-runtime/src/config.rs:192`) and does the whole job: it mints a link token, binds a
 `vikram link serve` on an ephemeral loopback port against the runtime the terminal is already on,
-and spawns `vikram-companion-overlay --mode <mode> --connect ws://127.0.0.1:<port>/events` with the
-token in the child's environment only — never in the command line, never printed
+and spawns the overlay (`vikram companion-overlay --mode <mode> --connect
+ws://127.0.0.1:<port>/events`, or a sibling binary when present) with the token in the child's
+environment only — never in the command line, never printed
 (`crates/vikram-cli/src/settings.rs:782-860`). Turning it back to `off` stops that child and its
 server. The choice is saved as `companion` in `config.json`, so the next `vikram` brings it back on
 its own; a launch that cannot start it says why in one line and leaves the setting `off`.

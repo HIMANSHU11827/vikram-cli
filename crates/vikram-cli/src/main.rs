@@ -1346,6 +1346,12 @@ enum McpAction {
 }
 
 fn main() -> std::process::ExitCode {
+    // The desktop overlay shares this binary: `/companion` spawns it as `vikram companion-overlay`.
+    // Handled before clap so the hidden route never appears in `--help`.
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some("companion-overlay") {
+        return vikram_companion_overlay::run(std::env::args().skip(2));
+    }
     // The scheduler's tools live in the daemon crate, which the runtime cannot depend on, so the
     // host installs the family once before any runtime is built — the TUI, `chat`, and a daemon
     // worker all get it from here.

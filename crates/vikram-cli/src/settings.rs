@@ -708,8 +708,23 @@ pub fn connect_url(port: u16) -> String {
 
 /// The command line for one overlay. Pure, so the argv and the environment can be asserted on
 /// without starting a process on somebody's desktop.
-fn overlay_command(program: &Path, mode: CompanionMode, url: &str, token: &str) -> Command {
-    let mut command = Command::new(program);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompanionProgram {
+    pub path: PathBuf,
+    /// True when `path` is this `vikram`, which hosts the overlay behind a hidden subcommand.
+    pub subcommand: bool,
+}
+
+fn overlay_command(
+    program: &CompanionProgram,
+    mode: CompanionMode,
+    url: &str,
+    token: &str,
+) -> Command {
+    let mut command = Command::new(&program.path);
+    if program.subcommand {
+        command.arg("companion-overlay");
+    }
     command
         .arg("--mode")
         .arg(mode.as_str())
@@ -743,13 +758,23 @@ fn overlay_binary_in(directory: &Path) -> Result<PathBuf, String> {
 }
 
 /// The overlay belonging to this build, or the reason there is none.
-pub fn companion_binary() -> Result<PathBuf, String> {
+pub fn companion_binary() -> Result<CompanionProgram, String> {
     let exe = std::env::current_exe()
         .map_err(|err| format!("cannot tell where this vikram lives: {err}"))?;
     let directory = exe
         .parent()
         .ok_or_else(|| format!("{} has no directory", exe.display()))?;
-    overlay_binary_in(directory)
+    match overlay_binary_in(directory) {
+        Ok(path) => Ok(CompanionProgram {
+            path,
+            subcommand: false,
+        }),
+        // One binary install: the same executable answers `companion-overlay`.
+        Err(_) => Ok(CompanionProgram {
+            path: exe,
+            subcommand: true,
+        }),
+    }
 }
 
 /// An overlay this process started: the child, the server feeding it, and where it connects.
@@ -958,7 +983,7 @@ pub fn activate(
         Ok(child) => child,
         Err(err) => {
             shutdown.stop();
-            return Err(format!("cannot start {}: {err}", program.display()));
+            return Err(format!("cannot start {}: {err}", program.path.display()));
         }
     };
     // A binary that exists but cannot open a window — no Wayland socket, no seat — exits within
@@ -971,7 +996,7 @@ pub fn activate(
                 shutdown.stop();
                 return Err(format!(
                     "{} exited at once ({status}), so nothing was started",
-                    program.display()
+                    program.path.display()
                 ));
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
@@ -1368,7 +1393,10 @@ mod tests {
         let token = "vlink_0123456789abcdef";
         let url = connect_url(4711);
         let command = overlay_command(
-            Path::new("/opt/vikram/vikram-companion-overlay"),
+            &CompanionProgram {
+                path: PathBuf::from("/opt/vikram/vikram-companion-overlay"),
+                subcommand: false,
+            },
             CompanionMode::Cursor,
             &url,
             token,
@@ -1415,6 +1443,29 @@ mod tests {
             vec![format!("VIKRAM_LINK_TOKEN={token}")],
             "the secret rides in the child's environment, which is the only place it is written"
         );
+    }
+
+    #[test]
+    fn a_single_binary_spawns_itself_with_the_overlay_subcommand() {
+        let command = overlay_command(
+            &CompanionProgram {
+                path: PathBuf::from("/opt/vikram/vikram"),
+                subcommand: true,
+            },
+            CompanionMode::Docked,
+            "ws://127.0.0.1:4711/events",
+            "secret",
+        );
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args.first().map(String::as_str),
+            Some("companion-overlay"),
+            "the same binary answers the hidden subcommand"
+        );
+        assert_eq!(args.get(1).map(String::as_str), Some("--mode"));
     }
 
     #[test]

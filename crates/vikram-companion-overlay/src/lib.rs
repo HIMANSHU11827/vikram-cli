@@ -116,6 +116,11 @@ pub mod voice;
 #[cfg(target_os = "linux")]
 pub mod surface;
 
+#[cfg(target_os = "linux")]
+mod run;
+#[cfg(target_os = "linux")]
+pub use run::run;
+
 use layout::Config;
 
 /// The renderer's sphere radius for a UI `unit`.

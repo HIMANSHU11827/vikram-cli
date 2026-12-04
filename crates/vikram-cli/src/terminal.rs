@@ -1583,7 +1583,7 @@ fn discard_starter_session(handle: &RuntimeHandle, app: &mut App, session: Sessi
         .sessions
         .iter()
         .find(|view| view.id == session)
-        .map_or(true, |view| {
+        .is_none_or(|view| {
             view.messages.is_empty() && vikram_runtime::titling::is_placeholder(&view.title)
         });
     if !still_disposable {

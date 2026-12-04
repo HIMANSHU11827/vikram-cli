@@ -661,7 +661,10 @@ fn toggle() -> Result<(), String> {
         return Ok(());
     }
     let program = crate::settings::companion_binary()?;
-    let mut command = std::process::Command::new(&program);
+    let mut command = std::process::Command::new(&program.path);
+    if program.subcommand {
+        command.arg("companion-overlay");
+    }
     command
         .arg("--mode")
         .arg(vikram_runtime::config::CompanionMode::Docked.as_str())
@@ -676,7 +679,7 @@ fn toggle() -> Result<(), String> {
     }
     let mut child = command
         .spawn()
-        .map_err(|error| format!("cannot start {}: {error}", program.display()))?;
+        .map_err(|error| format!("cannot start {}: {error}", program.path.display()))?;
     // A binary that exists but cannot open a window exits within milliseconds; saying "on" about a
     // sphere that never appeared is the one thing this switch must not do.
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
@@ -685,7 +688,7 @@ fn toggle() -> Result<(), String> {
             Ok(Some(status)) => {
                 return Err(format!(
                     "{} exited at once ({status}), so nothing was started",
-                    program.display()
+                    program.path.display()
                 ));
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
