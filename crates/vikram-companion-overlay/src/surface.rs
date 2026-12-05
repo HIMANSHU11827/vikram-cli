@@ -604,14 +604,23 @@ impl Overlay {
         let mut rects = Vec::new();
         let mut key = Vec::new();
         // No pointer is no interaction: an empty region keeps the whole panel click-through.
-        if self.pointer.is_some() && sphere.w >= 1.0 && sphere.h >= 1.0 {
-            rects.push(sphere);
-            key.push((
-                sphere.x.round() as i32,
-                sphere.y.round() as i32,
-                sphere.w.round() as i32,
-                sphere.h.round() as i32,
-            ));
+        if self.pointer.is_some() {
+            if self.drag.is_some() {
+                // A drag owns the whole panel until release. The hand leaves the sphere's small rect
+                // on the first few pixels; a compositor that routes motion by input region would
+                // otherwise stop sending it and the sphere would stall short of the edge.
+                let panel = Rect::new(0.0, 0.0, f64::from(self.panel.0), f64::from(self.panel.1));
+                rects.push(panel);
+                key.push((0, 0, self.panel.0 as i32, self.panel.1 as i32));
+            } else if sphere.w >= 1.0 && sphere.h >= 1.0 {
+                rects.push(sphere);
+                key.push((
+                    sphere.x.round() as i32,
+                    sphere.y.round() as i32,
+                    sphere.w.round() as i32,
+                    sphere.h.round() as i32,
+                ));
+            }
         }
         if self.menu_visible {
             for row in self.hits.menu_rows.iter().flatten() {
@@ -696,6 +705,11 @@ impl Overlay {
             return;
         }
         self.drag = Some(Drag::start(local));
+        // Widen the input region now, not on the next frame: the first motion already leaves the
+        // sphere's small rect.
+        if let Err(error) = self.apply_input_region() {
+            eprintln!("vikram-companion-overlay: {error}");
+        }
     }
 
     /// The pointer moved while it is on the surface.
