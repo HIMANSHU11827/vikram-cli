@@ -31,6 +31,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tungstenite::client::IntoClientRequest;
 use vikram_contracts::{ApprovalId, Message, SessionId};
 use vikram_runtime::RuntimeHandle;
+use vikram_runtime::types::{ApprovalPrompt, NoticeLevel, RuntimeEvent, StateSnapshot};
 
 /// The file a surface reads to find the live runtime on this machine.
 pub fn hub_path() -> PathBuf {
@@ -621,6 +622,282 @@ impl Client {
     }
 }
 
+/// One event from a bridged hub feed: a runtime event, or the gap where some were dropped
+/// (the same signal the in-process bus gives a lagging reader, answered by a resync).
+#[derive(Clone, Debug)]
+pub enum BridgeEvent {
+    Event(RuntimeEvent),
+    Lagged(u64),
+}
+
+/// Project one wire event back into the runtime event a local consumer would have received
+/// in process. Lossless kinds copy field for field. The three summarised kinds
+/// (`SessionCreated`/`SessionUpdated`/`BotChanged`) resolve against `snapshot` — the caller
+/// fetches it fresh for those — and are dropped (`None`) when the snapshot does not carry
+/// the row, rather than fabricating a partial snapshot the consumer would trust. `Lagged`
+/// also maps to `None`; the bridge surfaces it as [`BridgeEvent::Lagged`] instead.
+pub fn runtime_event(wire: &WireEvent, snapshot: Option<&StateSnapshot>) -> Option<RuntimeEvent> {
+    use crate::wire::{EventKind, WireLevel};
+
+    let event = match &wire.event {
+        EventKind::Status { status } => RuntimeEvent::Status(status.clone()),
+        EventKind::Metrics { metrics } => RuntimeEvent::Metrics(metrics.clone()),
+        EventKind::SessionCreated(row) => RuntimeEvent::SessionCreated(
+            snapshot?
+                .sessions
+                .iter()
+                .find(|session| session.id == row.session)?
+                .clone(),
+        ),
+        EventKind::SessionUpdated(row) => RuntimeEvent::SessionUpdated(
+            snapshot?
+                .sessions
+                .iter()
+                .find(|session| session.id == row.session)?
+                .clone(),
+        ),
+        EventKind::SessionClosed { session } => RuntimeEvent::SessionClosed(session.clone()),
+        EventKind::UserMessage {
+            session,
+            turn,
+            text,
+        } => RuntimeEvent::UserMessage {
+            session: session.clone(),
+            turn: turn.clone(),
+            text: text.clone(),
+        },
+        EventKind::StreamStarted { session, turn } => RuntimeEvent::StreamStarted {
+            session: session.clone(),
+            turn: turn.clone(),
+        },
+        EventKind::StreamDelta {
+            session,
+            turn,
+            text,
+        } => RuntimeEvent::StreamDelta {
+            session: session.clone(),
+            turn: turn.clone(),
+            text: text.clone(),
+        },
+        EventKind::StreamThinkingDelta {
+            session,
+            turn,
+            text,
+        } => RuntimeEvent::StreamThinkingDelta {
+            session: session.clone(),
+            turn: turn.clone(),
+            text: text.clone(),
+        },
+        EventKind::StreamReset { session, turn } => RuntimeEvent::StreamReset {
+            session: session.clone(),
+            turn: turn.clone(),
+        },
+        EventKind::MessageCommitted { session, message } => RuntimeEvent::MessageCommitted {
+            session: session.clone(),
+            message: message.clone(),
+        },
+        EventKind::ToolStarted {
+            session,
+            call,
+            name,
+            summary,
+            resource,
+            arguments,
+            cwd,
+        } => RuntimeEvent::ToolStarted {
+            session: session.clone(),
+            call: call.clone(),
+            name: name.clone(),
+            summary: summary.clone(),
+            resource: resource.clone(),
+            arguments: arguments.clone(),
+            cwd: cwd.clone(),
+        },
+        EventKind::ToolFinished {
+            session,
+            call,
+            name,
+            ok,
+            summary,
+            content,
+            resource,
+            arguments,
+            cwd,
+            duration_ms,
+        } => RuntimeEvent::ToolFinished {
+            session: session.clone(),
+            call: call.clone(),
+            name: name.clone(),
+            ok: *ok,
+            summary: summary.clone(),
+            content: content.clone(),
+            resource: resource.clone(),
+            arguments: arguments.clone(),
+            cwd: cwd.clone(),
+            duration_ms: *duration_ms,
+        },
+        EventKind::TurnFinished {
+            session,
+            turn,
+            state,
+            outcome,
+        } => RuntimeEvent::TurnFinished {
+            session: session.clone(),
+            turn: turn.clone(),
+            state: *state,
+            outcome: *outcome,
+        },
+        EventKind::BotChanged(row) => RuntimeEvent::BotChanged(
+            snapshot?
+                .bots
+                .iter()
+                .find(|bot| bot.profile.id == row.bot)?
+                .clone(),
+        ),
+        EventKind::AgentRemoved { bot } => RuntimeEvent::AgentRemoved(bot.clone()),
+        EventKind::HiveRosterChanged { team } => RuntimeEvent::HiveRosterChanged(team.clone()),
+        EventKind::TeamRemoved { team } => RuntimeEvent::TeamRemoved(team.clone()),
+        EventKind::TaskChanged { task } => RuntimeEvent::TaskChanged(task.clone()),
+        EventKind::ApprovalRequested(row) => RuntimeEvent::ApprovalRequested(ApprovalPrompt {
+            approval: row.approval.clone(),
+            session: row.session.clone(),
+            verb: row.verb.clone(),
+            resource: row.resource.clone(),
+            reason: row.reason.clone(),
+            amendment: row.amendment.clone(),
+            preview: row.preview.clone(),
+        }),
+        EventKind::ModeChanged {
+            session,
+            previous,
+            mode,
+        } => RuntimeEvent::ModeChanged {
+            session: session.clone(),
+            previous: *previous,
+            mode: *mode,
+        },
+        EventKind::ApprovalResolved { approval, allowed } => RuntimeEvent::ApprovalResolved {
+            approval: approval.clone(),
+            allowed: *allowed,
+        },
+        EventKind::UserQuestion {
+            session,
+            question,
+            choices,
+            request_id,
+        } => RuntimeEvent::UserQuestion {
+            session: session.clone(),
+            question: question.clone(),
+            choices: choices.clone(),
+            request_id: request_id.clone(),
+        },
+        EventKind::UserAnswerResolved { request_id, answer } => RuntimeEvent::UserAnswerResolved {
+            request_id: request_id.clone(),
+            answer: answer.clone(),
+        },
+        EventKind::McpChanged {
+            configured,
+            connected,
+            tools,
+        } => RuntimeEvent::McpChanged {
+            configured: *configured,
+            connected: *connected,
+            tools: *tools,
+        },
+        EventKind::PluginsChanged { installed, loaded } => RuntimeEvent::PluginsChanged {
+            installed: *installed,
+            loaded: *loaded,
+        },
+        EventKind::SkillsChanged { discovered, loaded } => RuntimeEvent::SkillsChanged {
+            discovered: *discovered,
+            loaded: *loaded,
+        },
+        EventKind::ContextCompacted {
+            session,
+            folded,
+            kept,
+            before_tokens,
+            after_tokens,
+            through_seq,
+        } => RuntimeEvent::ContextCompacted {
+            session: session.clone(),
+            folded: *folded,
+            kept: *kept,
+            before_tokens: *before_tokens,
+            after_tokens: *after_tokens,
+            through_seq: *through_seq,
+        },
+        EventKind::ContextPruned {
+            session,
+            replaced,
+            saved_tokens,
+        } => RuntimeEvent::ContextPruned {
+            session: session.clone(),
+            replaced: *replaced,
+            saved_tokens: *saved_tokens,
+        },
+        EventKind::ContextMetered { session, meter } => RuntimeEvent::ContextMetered {
+            session: session.clone(),
+            meter: meter.clone(),
+        },
+        EventKind::ModelsListed { models, error } => RuntimeEvent::ModelsListed {
+            models: models.clone(),
+            error: error.clone(),
+        },
+        EventKind::Notice { level, text } => RuntimeEvent::Notice {
+            level: match level {
+                WireLevel::Info => NoticeLevel::Info,
+                WireLevel::Warn => NoticeLevel::Warn,
+                WireLevel::Error => NoticeLevel::Error,
+            },
+            text: text.clone(),
+        },
+        EventKind::PlanUpdated { session, plan } => RuntimeEvent::PlanUpdated {
+            session: session.clone(),
+            plan: plan.clone(),
+        },
+        EventKind::Error { text } => RuntimeEvent::Error { text: text.clone() },
+        EventKind::Shutdown => RuntimeEvent::Shutdown,
+        EventKind::Activity { activity } => RuntimeEvent::Activity(activity.clone()),
+        EventKind::Lagged { .. } => return None,
+    };
+    Some(event)
+}
+
+/// The hub's event stream as runtime events, refetching the snapshot only for the summarised
+/// kinds. The refetch runs on this bridge thread, never on the consumer's: a snapshot is an
+/// HTTP round-trip a frame loop must not pay inline.
+pub fn runtime_bridge(client: &Client) -> Result<tokio::sync::mpsc::Receiver<BridgeEvent>, String> {
+    use crate::wire::EventKind;
+
+    let (sender, receiver) = tokio::sync::mpsc::channel(512);
+    let wire_events = client.events()?;
+    let client = client.clone();
+    std::thread::Builder::new()
+        .name("vikram-hub-runtime-bridge".to_owned())
+        .spawn(move || {
+            while let Ok(wire) = wire_events.recv() {
+                let mapped = match &wire.event {
+                    EventKind::Lagged { missed } => Some(BridgeEvent::Lagged(*missed)),
+                    EventKind::SessionCreated(_)
+                    | EventKind::SessionUpdated(_)
+                    | EventKind::BotChanged(_) => {
+                        let snapshot = client.snapshot().ok();
+                        runtime_event(&wire, snapshot.as_ref()).map(BridgeEvent::Event)
+                    }
+                    _ => runtime_event(&wire, None).map(BridgeEvent::Event),
+                };
+                if let Some(mapped) = mapped
+                    && sender.blocking_send(mapped).is_err()
+                {
+                    return;
+                }
+            }
+        })
+        .map_err(|e| format!("cannot start the hub bridge thread: {e}"))?;
+    Ok(receiver)
+}
+
 fn connect(addr: &str) -> Result<TcpStream, String> {
     let addrs: Vec<SocketAddr> = addr
         .to_socket_addrs()
@@ -889,6 +1166,145 @@ mod tests {
             "and the replacement answers a ping"
         );
         hub.stop();
+    }
+
+    fn session_snapshot(id: &str) -> vikram_runtime::types::SessionSnapshot {
+        use vikram_runtime::types::{SessionSnapshot, TurnState};
+        SessionSnapshot {
+            id: SessionId::new(id),
+            title: "t".to_owned(),
+            cwd: PathBuf::from("/tmp"),
+            model: None,
+            messages: Vec::new(),
+            turn: TurnState::Idle,
+            outcome: None,
+            tokens: Default::default(),
+            created_ms: 1,
+            updated_ms: 2,
+            bot: None,
+            queued: 0,
+            queue: Vec::new(),
+            steer_text: None,
+            queue_text: None,
+            project_id: None,
+            status: "active".to_owned(),
+            title_source: "generic".to_owned(),
+            title_status: "ready".to_owned(),
+            turn_times: Vec::new(),
+        }
+    }
+
+    fn state_snapshot(
+        sessions: Vec<vikram_runtime::types::SessionSnapshot>,
+    ) -> vikram_runtime::types::StateSnapshot {
+        use vikram_contracts::PermissionMode;
+        use vikram_runtime::types::{Metrics, RuntimeStatus, StateSnapshot};
+        StateSnapshot {
+            status: RuntimeStatus::Idle,
+            metrics: Metrics::default(),
+            sessions,
+            bots: Vec::new(),
+            rosters: Vec::new(),
+            tasks: Vec::new(),
+            workers: Vec::new(),
+            approvals: Vec::new(),
+            skills: Vec::new(),
+            workspace_root: PathBuf::from("/tmp"),
+            mode: PermissionMode::AcceptEdits,
+        }
+    }
+
+    #[test]
+    fn wire_events_project_back_to_runtime_events() {
+        use vikram_contracts::{ApprovalId, TurnId};
+        use crate::wire::{ApprovalRow, EventKind, SessionRow, WireEvent};
+        use vikram_runtime::types::ApprovalPreview;
+        use vikram_runtime::types::{RuntimeEvent, TurnState};
+
+        let session = SessionId::new("ses-1");
+        let turn = TurnId::new("turn-1");
+        let ts = 7;
+
+        // Lossless kinds need no snapshot.
+        let delta = WireEvent {
+            event: EventKind::StreamDelta {
+                session: session.clone(),
+                turn: turn.clone(),
+                text: "hi".to_owned(),
+            },
+            ts_ms: ts,
+        };
+        assert!(matches!(
+            runtime_event(&delta, None),
+            Some(RuntimeEvent::StreamDelta { ref text, .. }) if text == "hi"
+        ));
+
+        // Summarised kinds resolve only against a snapshot carrying the row.
+        let row = SessionRow {
+            session: session.clone(),
+            title: "t".to_owned(),
+            cwd: "/tmp".to_owned(),
+            model: None,
+            bot: None,
+            turn: TurnState::Idle,
+            status: "active".to_owned(),
+            messages: 0,
+            queued: 0,
+            created_ms: 1,
+            updated_ms: 2,
+        };
+        let updated = WireEvent {
+            event: EventKind::SessionUpdated(row),
+            ts_ms: ts,
+        };
+        assert!(
+            runtime_event(&updated, None).is_none(),
+            "no snapshot, no fabrication"
+        );
+        let snapshot = state_snapshot(vec![session_snapshot("ses-1")]);
+        assert!(matches!(
+            runtime_event(&updated, Some(&snapshot)),
+            Some(RuntimeEvent::SessionUpdated(found)) if found.id == session && found.title == "t"
+        ));
+        let other = state_snapshot(vec![session_snapshot("ses-2")]);
+        assert!(runtime_event(&updated, Some(&other)).is_none());
+
+        // Approvals carry their preview across.
+        let approval = WireEvent {
+            event: EventKind::ApprovalRequested(ApprovalRow {
+                approval: ApprovalId::new("ap-1"),
+                session: session.clone(),
+                verb: "shell.run".to_owned(),
+                resource: "cargo test".to_owned(),
+                reason: "runs a process".to_owned(),
+                amendment: None,
+                preview: Some(ApprovalPreview::Command {
+                    program: "cargo".to_owned(),
+                    args: vec!["test".to_owned()],
+                    cwd: "/work".to_owned(),
+                }),
+            }),
+            ts_ms: ts,
+        };
+        assert!(matches!(
+            runtime_event(&approval, None),
+            Some(RuntimeEvent::ApprovalRequested(prompt))
+                if prompt.preview
+                    == Some(vikram_runtime::types::ApprovalPreview::Command {
+                        program: "cargo".to_owned(),
+                        args: vec!["test".to_owned()],
+                        cwd: "/work".to_owned(),
+                    })
+        ));
+
+        let lagged = WireEvent {
+            event: EventKind::Lagged { missed: 3 },
+            ts_ms: ts,
+        };
+        assert!(
+            runtime_event(&lagged, None).is_none(),
+            "the bridge owns lagged"
+        );
     }
 
     /// A world-readable file is refused before it is parsed: the token is the credential.

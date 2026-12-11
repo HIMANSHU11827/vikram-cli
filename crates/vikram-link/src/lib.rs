@@ -32,7 +32,7 @@ pub mod token;
 pub mod wire;
 
 pub use audit::{Audit, AuditEntry};
-pub use local::{Client, Hosted, Hub, HubFile};
+pub use local::{BridgeEvent, Client, Hosted, Hub, HubFile, runtime_bridge, runtime_event};
 pub use policy::{Action, Denial, Target, authorize};
 pub use server::{Server, ServerConfig, Shutdown, TriggerSink};
 pub use tier::{SessionOwner, TIER_LIST, Tier, TierError};
