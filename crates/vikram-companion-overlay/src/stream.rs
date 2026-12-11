@@ -98,6 +98,11 @@ pub struct Stream {
     session: Option<String>,
     turn: Option<String>,
     done_at: Option<u64>,
+    /// Whether the post-finish hold has been restarted at the moment the typing head caught
+    /// up with the finished text. The hold always runs from that catch-up, never from the
+    /// finish itself: a long answer types out slower than it arrived, and expiring at
+    /// finish+`HOLD_MS` would cut its last words off mid-sentence.
+    hold_restarted: bool,
     plan: Option<PlanCard>,
     /// The session the live plan belongs to. The bubble is one session's words; a plan from
     /// another session is not its card, however recently it arrived.
@@ -210,14 +215,21 @@ impl Stream {
         if self.voice > 0.0 && self.done_at.is_some() {
             self.done_at = Some(now_ms);
         }
-        if self.is_done(now_ms) {
-            self.clear();
-            return None;
-        }
         if self.text.is_empty() {
             return None;
         }
         self.advance(now_ms);
+        // The hold runs from when the last word was both said and shown: a backlog of
+        // untyped text keeps the bubble open past the finish, and when the head catches
+        // up the deadline restarts from that moment, once.
+        if self.done_at.is_some() && self.head_at >= self.text.len() && !self.hold_restarted {
+            self.done_at = Some(now_ms);
+            self.hold_restarted = true;
+        }
+        if self.is_done(now_ms) {
+            self.clear();
+            return None;
+        }
         Some(View {
             text: &self.text,
             visible_chars: self.visible,
@@ -234,13 +246,16 @@ impl Stream {
     }
 
     /// Whether the hold after the turn's last word has run out. While speech is still playing, the
-    /// bubble stays open until silence returns and the post-speech hold elapses.
+    /// bubble stays open until silence returns and the post-speech hold elapses; and while
+    /// untyped text remains, the hold has not started yet (see `hold_restarted`).
     fn is_done(&self, now_ms: u64) -> bool {
         if self.voice > 0.0 {
             return false;
         }
-        self.done_at
-            .is_some_and(|done| now_ms >= done.saturating_add(HOLD_MS))
+        self.head_at >= self.text.len()
+            && self
+                .done_at
+                .is_some_and(|done| now_ms >= done.saturating_add(HOLD_MS))
     }
 
     /// The voice envelope the bubble's equalizer draws, 0..1. Called once per frame by the host
@@ -271,6 +286,7 @@ impl Stream {
         self.session = None;
         self.turn = None;
         self.done_at = None;
+        self.hold_restarted = false;
         self.plan = None;
         self.plan_session = None;
     }
@@ -290,6 +306,7 @@ impl Stream {
             self.turn = Some(turn.to_string());
         }
         self.done_at = None;
+        self.hold_restarted = false;
     }
 
     fn append(&mut self, text: &str, ts_ms: u64) {
@@ -510,6 +527,51 @@ mod tests {
             "and then the bubble closes"
         );
         assert_eq!(stream.view(start + 5_000), None, "nothing is left to draw");
+    }
+
+    #[test]
+    fn a_long_answer_types_out_past_the_finish_before_the_hold_runs() {
+        // 200 characters at ~38cps take over five seconds to type; the hold measured from
+        // the finish would have closed the bubble at finish+1.2s with most of the answer
+        // still untyped.
+        let mut stream = Stream::new();
+        let start = 10_000;
+        stream.absorb(&timed(
+            RuntimeEvent::StreamDelta {
+                session: session(),
+                turn: turn(),
+                text: "a".repeat(200),
+            },
+            start,
+        ));
+        stream.absorb(&timed(
+            RuntimeEvent::TurnFinished {
+                session: session(),
+                turn: turn(),
+                state: vikram_runtime::types::TurnState::Idle,
+                outcome: vikram_runtime::types::TurnOutcome::Completed,
+            },
+            start + 100,
+        ));
+
+        let mid = stream
+            .view(start + 100 + HOLD_MS + 500)
+            .expect("the bubble is still typing, past finish+hold");
+        assert!(
+            mid.visible_chars > 0 && mid.visible_chars < 200,
+            "partly typed: {}",
+            mid.visible_chars
+        );
+
+        let caught_up = start + 60_000;
+        let whole = stream
+            .view(caught_up)
+            .expect("the full answer shows before the hold runs out");
+        assert_eq!(whole.visible_chars, 200);
+        assert!(
+            stream.view(caught_up + HOLD_MS).is_none(),
+            "and only then does the bubble close"
+        );
     }
 
     #[test]

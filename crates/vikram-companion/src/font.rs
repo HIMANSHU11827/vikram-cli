@@ -21,7 +21,8 @@ const FONT: [[u8; GLYPH_H as usize]; 95] = [
     // and cropped to the union ink box (7x13). Regenerate with ImageMagick:
     // magick -size 10x14 xc:black -font JetBrainsMonoNerdFont-Regular.ttf
     // -pointsize 12 -fill white -annotate +1+11 <char> -depth 8 pgm:-
-    // then crop x=1..8, y=0..13 and pack bit (GLYPH_W-1-col) per pixel.
+    // then crop x=1..8, y=0..13 and pack bit (GLYPH_W-1-col) per pixel. A literal
+    // backslash must be passed doubled: the annotate escape eats a single one.
     [
         0b0000000, 0b0000000, 0b0000000, 0b0000000, 0b0000000, 0b0000000, 0b0000000, 0b0000000,
         0b0000000, 0b0000000, 0b0000000, 0b0000000, 0b0000000,
@@ -263,8 +264,8 @@ const FONT: [[u8; GLYPH_H as usize]; 95] = [
         0b0011000, 0b0011000, 0b0011000, 0b0011100, 0b0000000,
     ], // [ (0x5b)
     [
-        0b0000000, 0b0000000, 0b0000000, 0b0000000, 0b0000000, 0b0000000, 0b0000000, 0b0000000,
-        0b0000000, 0b0000000, 0b0000000, 0b0000000, 0b0000000,
+        0b0100000, 0b0110000, 0b0010000, 0b0010000, 0b0011000, 0b0001000, 0b0001000, 0b0000100,
+        0b0000100, 0b0000100, 0b0000010, 0b0000010, 0b0000000,
     ], // \\ (0x5c)
     [
         0b0011100, 0b0000100, 0b0000100, 0b0000100, 0b0000100, 0b0000100, 0b0000100, 0b0000100,
