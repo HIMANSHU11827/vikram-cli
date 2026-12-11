@@ -371,12 +371,19 @@ const SPEAKING_LEVEL: f32 = 1.0;
 /// `voice` is the surface's speaking envelope: raised for the length of each `speak` — the honest
 /// start/stop fact, since the session plays the whole clip before it returns — and lowered again
 /// on every exit from it, so a cancelled or failed reply never leaves the sphere mid-word.
+/// The speaker session's cancel token, shared with the controller so its Stop can hush a
+/// reply still being read aloud — the gesture barge-in a tap on the sphere can honestly
+/// offer, since the microphone cannot tell the operator from the reply's own echo.
+#[cfg(target_os = "linux")]
+type SpeechCancel = Arc<std::sync::Mutex<Option<vikram_voice::CancelToken>>>;
+
 #[cfg(target_os = "linux")]
 pub fn speaker(
     handle: &vikram_runtime::RuntimeHandle,
     voice: Arc<VoiceLevels>,
+    speech_cancel: SpeechCancel,
 ) -> Result<std::thread::JoinHandle<()>, String> {
-    speaker_thread(direct(handle)?, voice)
+    speaker_thread(direct(handle)?, voice, speech_cancel)
 }
 
 /// The hub-fed speaker: its own event-stream subscription, like [`direct`]'s second bus
@@ -385,14 +392,16 @@ pub fn speaker(
 fn speaker_hub(
     client: &HubClient,
     voice: Arc<VoiceLevels>,
+    speech_cancel: SpeechCancel,
 ) -> Result<std::thread::JoinHandle<()>, String> {
-    speaker_thread(client.events()?, voice)
+    speaker_thread(client.events()?, voice, speech_cancel)
 }
 
 #[cfg(target_os = "linux")]
 fn speaker_thread(
     events: Receiver<WireEvent>,
     voice: Arc<VoiceLevels>,
+    speech_cancel: SpeechCancel,
 ) -> Result<std::thread::JoinHandle<()>, String> {
     std::thread::Builder::new()
         .name("vikram-companion-voice".to_owned())
@@ -415,6 +424,7 @@ fn speaker_thread(
                     return;
                 }
             };
+            *speech_cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(session.cancel_token());
             while let Ok(wire) = events.recv() {
                 let EventKind::MessageCommitted { message, .. } = wire.event else {
                     continue;
@@ -431,8 +441,11 @@ fn speaker_thread(
                 voice.set_speaking(SPEAKING_LEVEL);
                 let spoke = session.speak(&spoken);
                 voice.set_speaking(0.0);
-                if let Err(error) = spoke {
-                    eprintln!("companion: speech skipped ({error})");
+                match spoke {
+                    Ok(()) => {}
+                    // Asked for by the operator's Stop: not a fault, and not worth a line.
+                    Err(vikram_voice::VoiceError::Cancelled) => {}
+                    Err(error) => eprintln!("companion: speech skipped ({error})"),
                 }
             }
         })
@@ -835,13 +848,14 @@ fn attached(
     client: HubClient,
 ) -> Result<(), String> {
     let source = Source::Channel(client.events()?);
-    if let Err(error) = speaker_hub(&client, Arc::clone(&voice)) {
+    let speech_cancel: SpeechCancel = Arc::new(std::sync::Mutex::new(None));
+    if let Err(error) = speaker_hub(&client, Arc::clone(&voice), speech_cancel.clone()) {
         eprintln!("companion: {error}");
     }
     if let Err(error) = ears_hub(&client, &config, voice.clone()) {
         eprintln!("companion: {error}");
     }
-    let control = match controller_hub(&client, &config) {
+    let control = match controller_hub(&client, &config, speech_cancel) {
         Ok(control) => Some(control),
         Err(error) => {
             eprintln!("companion: {error}");
@@ -878,13 +892,14 @@ fn standalone(
     let _hub = crate::hub::host(runtime.handle(), tokio.handle().clone(), "companion");
 
     let source = source_for(&Wiring::InProcess, Some(&runtime.handle()))?;
-    if let Err(error) = speaker(&runtime.handle(), Arc::clone(&voice)) {
+    let speech_cancel: SpeechCancel = Arc::new(std::sync::Mutex::new(None));
+    if let Err(error) = speaker(&runtime.handle(), Arc::clone(&voice), speech_cancel.clone()) {
         eprintln!("companion: {error}");
     }
     if let Err(error) = ears(&runtime.handle(), voice.clone()) {
         eprintln!("companion: {error}");
     }
-    let control = match controller(&runtime.handle()) {
+    let control = match controller(&runtime.handle(), speech_cancel) {
         Ok(control) => Some(control),
         Err(error) => {
             eprintln!("companion: {error}");
@@ -924,7 +939,8 @@ fn shared(
 
     println!("{ONE_RUNTIME}");
 
-    let control = match controller(&runtime.handle()) {
+    let speech_cancel: SpeechCancel = Arc::new(std::sync::Mutex::new(None));
+    let control = match controller(&runtime.handle(), speech_cancel.clone()) {
         Ok(control) => Some(control),
         Err(error) => {
             eprintln!("companion: {error}");
@@ -939,7 +955,7 @@ fn shared(
         control,
         capture,
     );
-    if let Err(error) = speaker(&runtime.handle(), voice) {
+    if let Err(error) = speaker(&runtime.handle(), voice, speech_cancel) {
         eprintln!("companion: {error}");
     }
     let (report, reported) = std::sync::mpsc::channel();
@@ -1013,10 +1029,12 @@ fn look_at_screen(backend: &SessionBackend, session: &SessionId) -> Result<(), S
 #[cfg(target_os = "linux")]
 pub fn controller(
     handle: &vikram_runtime::RuntimeHandle,
+    speech_cancel: SpeechCancel,
 ) -> Result<std::sync::mpsc::Sender<Control>, String> {
     controller_backend(
         SessionBackend::Runtime(handle.clone()),
         presence_for(&handle.config()),
+        speech_cancel,
     )
 }
 
@@ -1024,14 +1042,20 @@ pub fn controller(
 fn controller_hub(
     client: &HubClient,
     config: &Config,
+    speech_cancel: SpeechCancel,
 ) -> Result<std::sync::mpsc::Sender<Control>, String> {
-    controller_backend(SessionBackend::Hub(client.clone()), presence_for(config))
+    controller_backend(
+        SessionBackend::Hub(client.clone()),
+        presence_for(config),
+        speech_cancel,
+    )
 }
 
 #[cfg(target_os = "linux")]
 fn controller_backend(
     backend: SessionBackend,
     presence: Option<crate::presence::Presence>,
+    speech_cancel: SpeechCancel,
 ) -> Result<std::sync::mpsc::Sender<Control>, String> {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::Builder::new()
@@ -1052,6 +1076,16 @@ fn controller_backend(
                         None => eprintln!("companion: no session for the typed turn"),
                     },
                     Control::Stop => {
+                        // Stop means stop: the turn, and any reply still being read aloud
+                        // from it. Cancelling speech first is what makes the tap a barge-in
+                        // rather than a request the ears then have to wait out.
+                        if let Some(token) = speech_cancel
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone()
+                        {
+                            token.cancel();
+                        }
                         if let Some(id) = session.as_ref()
                             && let Err(error) = backend.cancel(id)
                         {

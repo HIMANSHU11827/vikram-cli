@@ -82,14 +82,28 @@ const BUS_POLL: Duration = Duration::from_millis(100);
 
 /// The proximity menu: two honest actions. Approval rows join it when an approval is pending.
 const MENU_ROWS: [&str; 2] = ["Type a message", "Stop turn"];
+/// While a reply is being read aloud the stop row says so: Stop then also hushes the speech,
+/// which is the barge-in a tap on the sphere can honestly offer (the microphone cannot tell
+/// the operator's voice from the reply echoing off the room).
+const MENU_ROWS_SPEAKING: [&str; 2] = ["Type a message", "Stop turn & speech"];
 
 /// The rows for the current state. Three at most, because the panel's card budget is three
 /// bullets; an approval replaces the ordinary actions rather than growing past the card.
-fn menu_rows_for(pending: bool, capture: bool) -> &'static [&'static str] {
+fn menu_rows_for(pending: bool, capture: bool, speaking: bool) -> &'static [&'static str] {
     if pending {
-        &["Allow", "Deny", "Stop turn"]
+        if speaking {
+            &["Allow", "Deny", "Stop turn & speech"]
+        } else {
+            &["Allow", "Deny", "Stop turn"]
+        }
     } else if capture {
-        &["Type a message", "Look at screen", "Stop turn"]
+        if speaking {
+            &["Type a message", "Look at screen", "Stop turn & speech"]
+        } else {
+            &["Type a message", "Look at screen", "Stop turn"]
+        }
+    } else if speaking {
+        &MENU_ROWS_SPEAKING
     } else {
         &MENU_ROWS
     }
@@ -1029,7 +1043,13 @@ impl Overlay {
 
     /// The rows the menu shows now: two ordinary actions, or Allow/Deny plus them.
     fn menu_rows(&self) -> &'static [&'static str] {
-        menu_rows_for(self.pending_approval.is_some(), self.capture)
+        menu_rows_for(
+            self.pending_approval.is_some(),
+            self.capture,
+            self.voice
+                .as_ref()
+                .is_some_and(|voice| voice.speaking() > 0.0),
+        )
     }
 
     fn menu_title(&self) -> String {
@@ -2238,15 +2258,25 @@ mod tests {
     #[test]
     fn the_menu_rows_follow_the_capabilities() {
         assert_eq!(
-            menu_rows_for(false, false),
+            menu_rows_for(false, false, false),
             &["Type a message", "Stop turn"]
         );
         assert_eq!(
-            menu_rows_for(false, true),
+            menu_rows_for(false, true, false),
             &["Type a message", "Look at screen", "Stop turn"]
         );
-        assert_eq!(menu_rows_for(true, true), &["Allow", "Deny", "Stop turn"]);
-        assert!(menu_rows_for(true, false).len() <= 3);
+        assert_eq!(
+            menu_rows_for(true, true, false),
+            &["Allow", "Deny", "Stop turn"]
+        );
+        assert!(menu_rows_for(true, false, false).len() <= 3);
+        // While a reply is being read aloud the stop row promises the hush too.
+        assert_eq!(
+            menu_rows_for(false, false, true),
+            &["Type a message", "Stop turn & speech"]
+        );
+        assert_eq!(menu_rows_for(false, true, true)[2], "Stop turn & speech");
+        assert_eq!(menu_rows_for(true, false, true)[2], "Stop turn & speech");
     }
 
     #[test]
