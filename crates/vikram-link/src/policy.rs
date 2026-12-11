@@ -10,8 +10,14 @@ use std::fmt;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     ListSessions,
+    /// Open a new root session. The creator is not a linked device acting on an existing
+    /// conversation, so this is the root assistant's (and the owner's) act.
+    CreateSession,
     ReadEvents,
     Submit,
+    /// Stop the turn running in a session. It is the same reach as submitting one: whoever may
+    /// steer a conversation may also halt it.
+    Cancel,
     ListApprovals,
     /// Answering an approval. `persist` is the difference between one decision and a durable rule.
     AnswerApproval {
@@ -32,8 +38,10 @@ impl Action {
     pub fn as_str(&self) -> &'static str {
         match self {
             Action::ListSessions => "sessions",
+            Action::CreateSession => "create-session",
             Action::ReadEvents => "events",
             Action::Submit => "submit",
+            Action::Cancel => "cancel",
             Action::ListApprovals => "approvals",
             Action::AnswerApproval { persist: false } => "answer-approval",
             Action::AnswerApproval { persist: true } => "keep-approval",
@@ -49,8 +57,10 @@ impl Action {
     fn phrase(&self) -> &'static str {
         match self {
             Action::ListSessions => "list sessions",
+            Action::CreateSession => "open a session",
             Action::ReadEvents => "read the event stream",
             Action::Submit => "submit a turn",
+            Action::Cancel => "stop a turn",
             Action::ListApprovals => "list approvals",
             Action::AnswerApproval { persist: false } => "answer an approval",
             Action::AnswerApproval { persist: true } => "keep an approval as a durable rule",
@@ -105,7 +115,15 @@ pub fn authorize(
 ) -> Result<(), Denial> {
     match action {
         Action::ListSessions | Action::ReadEvents => Ok(()),
-        Action::Submit => {
+        Action::CreateSession => match tier {
+            Tier::Admin | Tier::Main => Ok(()),
+            _ => Err(forbidden(
+                tier,
+                action,
+                "opening sessions belongs to the owner and the root assistant",
+            )),
+        },
+        Action::Submit | Action::Cancel => {
             let Some(target) = target else {
                 return Err(forbidden(tier, action, "no session was named"));
             };
@@ -115,7 +133,7 @@ pub fn authorize(
                 Err(forbidden(
                     tier,
                     action,
-                    "a read token receives events and submits nothing",
+                    "a read token receives events and acts on nothing",
                 ))
             } else {
                 Err(forbidden(
@@ -223,6 +241,36 @@ mod tests {
             !can("read", Action::Submit, Some(&bot())),
             "read never writes"
         );
+    }
+
+    #[test]
+    fn opening_a_session_belongs_to_the_root_assistant() {
+        assert!(can("admin", Action::CreateSession, None));
+        assert!(can("main", Action::CreateSession, None));
+        for tier in ["bots", "bot:alpha", "team", "team:alpha", "read"] {
+            assert!(
+                !can(tier, Action::CreateSession, None),
+                "`{tier}` may not create a session"
+            );
+        }
+    }
+
+    #[test]
+    fn stopping_a_turn_has_the_same_reach_as_submitting_one() {
+        for (tier, target) in [
+            ("admin", root()),
+            ("main", root()),
+            ("bots", bot()),
+            ("team", team()),
+        ] {
+            assert!(
+                can(tier, Action::Cancel, Some(&target)),
+                "`{tier}` may stop what it may submit"
+            );
+        }
+        assert!(!can("bots", Action::Cancel, Some(&root())));
+        assert!(!can("read", Action::Cancel, Some(&root())));
+        assert!(!can("admin", Action::Cancel, None), "a session is named");
     }
 
     #[test]

@@ -1,0 +1,703 @@
+//! The local hub: one live runtime on this machine, discovered through a file, reached over
+//! loopback.
+//!
+//! A surface that already owns a runtime (the terminal, a companion) can serve it instead of
+//! keeping it to itself. The server is the same [`crate::Server`] a linked device reaches, bound
+//! to a kernel-chosen loopback port, with a secret minted for this run and written to
+//! `$VIKRAM_HOME/hub.json` (mode 0600) together with the address. A second surface reads that file,
+//! proves the secret with `GET /link/ping`, and attaches: one runtime, one journal, one live turn.
+//!
+//! Three rules hold here:
+//!
+//! * the file is the only discovery mechanism, and a file that cannot be read, is readable by
+//!   anyone else, or does not answer a ping is treated as absent, never as a hub;
+//! * the secret is this run's, not the operator's: minting a hub never writes a token into the
+//!   link token store, and the hub's audit lines go to `hub/audit.jsonl` so the remote-access log
+//!   stays about remote access;
+//! * a hub that exits removes its own file, so a crash is the only way a stale one survives — and
+//!   a stale file fails the same ping a live one passes.
+
+use crate::server::{Server, ServerConfig, Shutdown};
+use crate::token::new_secret;
+use crate::wire::{ApprovalRow, WireEvent};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, sync_channel};
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tungstenite::client::IntoClientRequest;
+use vikram_contracts::{ApprovalId, SessionId};
+use vikram_runtime::RuntimeHandle;
+
+/// The file a surface reads to find the live runtime on this machine.
+pub fn hub_path() -> PathBuf {
+    vikram_runtime::config::vikram_home().join("hub.json")
+}
+
+const VERSION: u32 = 1;
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(400);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_READ_TICK: Duration = Duration::from_millis(100);
+
+/// What `hub.json` says. It is small on purpose: address, secret, and enough identity to tell a
+/// live hub from a file left by a process that died.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubFile {
+    pub version: u32,
+    pub pid: u32,
+    /// `127.0.0.1:41234`, the kernel's choice.
+    pub addr: String,
+    /// The secret this run minted. Never in the link token store.
+    pub token: String,
+    /// What kind of surface owns the runtime, for an honest `vikram connections` line.
+    pub surface: String,
+    pub started_ms: u64,
+}
+
+impl HubFile {
+    /// Read the discovery file. A missing, unreadable, malformed, foreign-version or group/world
+    /// readable file is `None`: only a file this crate wrote for this version is a hub.
+    pub fn read() -> Option<HubFile> {
+        let path = hub_path();
+        if !permissions_are_private(&path) {
+            return None;
+        }
+        let bytes = std::fs::read(&path).ok()?;
+        let file: HubFile = serde_json::from_slice(&bytes).ok()?;
+        (file.version == VERSION && !file.addr.trim().is_empty()).then_some(file)
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+}
+
+#[cfg(unix)]
+fn permissions_are_private(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::metadata(path) {
+        Ok(meta) => meta.permissions().mode() & 0o077 == 0,
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn permissions_are_private(path: &Path) -> bool {
+    path.exists()
+}
+
+/// The host side: a bound server plus its discovery file and the thread serving it.
+pub struct Hub {
+    shutdown: Shutdown,
+    thread: Option<JoinHandle<()>>,
+    addr: SocketAddr,
+    token: String,
+}
+
+/// What [`Hub::start`] found.
+pub enum Hosted {
+    /// This call bound a port and wrote the discovery file.
+    Started(Hub),
+    /// A live hub was already serving this home; nothing was started.
+    AlreadyLive(HubFile),
+}
+
+impl Hub {
+    /// Serve `handle` on loopback and make it discoverable, unless a live hub already is.
+    ///
+    /// The port is chosen by the kernel. The discovery file is claimed with `create_new` so two
+    /// surfaces starting at the same moment cannot both believe they own the machine; the loser
+    /// reads the winner's file and reports it as live.
+    pub fn start(
+        handle: RuntimeHandle,
+        tokio: tokio::runtime::Handle,
+        surface: &str,
+    ) -> Result<Hosted, String> {
+        if let Some(live) = HubFile::read()
+            && Client::from_file(live.clone()).ping()
+        {
+            return Ok(Hosted::AlreadyLive(live));
+        }
+        let token = new_secret()?;
+        let dir = hub_path()
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| "the hub file has no directory".to_owned())?;
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        let audit = dir.join("hub").join("audit.jsonl");
+        let server = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            tls_cert: None,
+            tls_key: None,
+            env_token: Some(token.clone()),
+        })?
+        .with_audit(audit)?;
+        let addr = server.local_addr();
+        let file = HubFile {
+            version: VERSION,
+            pid: std::process::id(),
+            addr: addr.to_string(),
+            token: token.clone(),
+            surface: surface.to_owned(),
+            started_ms: now_ms(),
+        };
+        match claim(&file) {
+            Ok(()) => {}
+            // The loser of a simultaneous start reads the winner's file. The winner writes the
+            // file immediately after claiming it, so a short wait is enough; if it never answers,
+            // this surface still runs its own runtime and the next start discovers the winner.
+            Err(Claim::Taken) => {
+                let mut live = HubFile::read();
+                for _ in 0..10 {
+                    if live.is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                    live = HubFile::read();
+                }
+                let live = live.ok_or_else(|| {
+                    "another hub claimed the file but did not write it; this surface runs its own \
+                     runtime"
+                        .to_owned()
+                })?;
+                return Ok(Hosted::AlreadyLive(live));
+            }
+            Err(Claim::Failed(err)) => return Err(err),
+        }
+        let shutdown = server.shutdown();
+        let stop = shutdown.clone();
+        let thread = match std::thread::Builder::new()
+            .name("vikram-hub".to_owned())
+            .spawn(move || {
+                if let Err(err) = server.serve_until(handle, tokio, stop) {
+                    eprintln!("vikram hub: {err}");
+                }
+            }) {
+            Ok(thread) => thread,
+            Err(err) => {
+                let _ = std::fs::remove_file(hub_path());
+                return Err(format!("cannot start the hub thread: {err}"));
+            }
+        };
+        Ok(Hosted::Started(Hub {
+            shutdown,
+            thread: Some(thread),
+            addr,
+            token,
+        }))
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    /// A client aimed at this hub, for a surface that started one and wants to use the same door
+    /// every other surface does.
+    pub fn client(&self) -> Client {
+        Client {
+            base: self.url(),
+            token: self.token.clone(),
+        }
+    }
+
+    /// Stop the accept loop and wait for its thread. The discovery file is removed first, so a
+    /// surface that starts while this one is going down does not try a port that is closing.
+    pub fn stop(mut self) {
+        remove_if_ours(&self.addr);
+        self.shutdown.stop();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Hub {
+    fn drop(&mut self) {
+        remove_if_ours(&self.addr);
+        self.shutdown.stop();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn remove_if_ours(addr: &SocketAddr) {
+    let Some(file) = HubFile::read() else {
+        return;
+    };
+    if file.pid == std::process::id() && file.addr == addr.to_string() {
+        let _ = std::fs::remove_file(hub_path());
+    }
+}
+
+enum Claim {
+    Taken,
+    Failed(String),
+}
+
+/// Write the discovery file if nobody else has. `create_new` is the claim: the write after it is
+/// short, and a crash in between leaves a file that fails [`HubFile::read`] or the ping and is
+/// therefore replaceable.
+fn claim(file: &HubFile) -> Result<(), Claim> {
+    let path = hub_path();
+    let body = serde_json::to_vec_pretty(file)
+        .map_err(|e| Claim::Failed(format!("cannot encode the hub file: {e}")))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(&path) {
+        Ok(mut handle) => {
+            handle
+                .write_all(&body)
+                .and_then(|()| handle.flush())
+                .map_err(|e| {
+                    let _ = std::fs::remove_file(&path);
+                    Claim::Failed(format!("cannot write {}: {e}", path.display()))
+                })?;
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(Claim::Taken),
+        Err(err) => Err(Claim::Failed(format!(
+            "cannot claim {}: {err}",
+            path.display()
+        ))),
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// One row of `GET /sessions`: the catalogue fields a surface needs to pick a conversation. The
+/// session's transcript is not here — a surface reads what it needs from the event stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionBrief {
+    pub id: SessionId,
+    pub title: String,
+    pub model: Option<String>,
+    /// `root`, `bot` or `team`.
+    pub kind: String,
+    /// The bot or team name, when the kind has one.
+    pub entity: Option<String>,
+    pub status: String,
+    pub messages: usize,
+    pub queued: usize,
+    pub updated_ms: u64,
+}
+
+/// The client side: the same apex a linked device reaches, with this machine's secret.
+#[derive(Clone, Debug)]
+pub struct Client {
+    base: String,
+    token: String,
+}
+
+impl Client {
+    /// The live hub on this machine, if there is one. Discovery includes a ping, so a stale file, a
+    /// port now used by something else, or a hub whose secret changed is `None`.
+    pub fn discover() -> Option<Client> {
+        let file = HubFile::read()?;
+        let client = Client::from_file(file);
+        client.ping().then_some(client)
+    }
+
+    pub fn from_file(file: HubFile) -> Client {
+        Client {
+            base: file.url(),
+            token: file.token,
+        }
+    }
+
+    pub fn url(&self) -> &str {
+        &self.base
+    }
+
+    /// Whether the hub answers an authenticated request. This is the only liveness test: a bound
+    /// port alone is not a hub, and a wrong secret is not this machine's hub.
+    pub fn ping(&self) -> bool {
+        self.request("GET", "/link/ping", None).is_ok()
+    }
+
+    pub fn sessions(&self) -> Result<Vec<SessionBrief>, String> {
+        let body = self.request("GET", "/sessions", None)?;
+        let rows = body
+            .get("sessions")
+            .cloned()
+            .ok_or_else(|| "the hub's /sessions reply has no `sessions`".to_owned())?;
+        serde_json::from_value(rows).map_err(|e| format!("cannot read the session list: {e}"))
+    }
+
+    pub fn create_session(&self, title: Option<&str>) -> Result<SessionId, String> {
+        let body = json!({ "title": title });
+        let reply = self.request("POST", "/sessions", Some(&body))?;
+        reply
+            .get("session")
+            .cloned()
+            .ok_or_else(|| "the hub's session reply has no `session`".to_owned())
+            .and_then(|id| {
+                serde_json::from_value(id).map_err(|e| format!("cannot read the new session: {e}"))
+            })
+    }
+
+    pub fn submit(&self, session: &SessionId, text: &str) -> Result<(), String> {
+        let body = json!({ "text": text });
+        self.request("POST", &format!("/sessions/{session}/submit"), Some(&body))?;
+        Ok(())
+    }
+
+    pub fn cancel(&self, session: &SessionId) -> Result<(), String> {
+        self.request("POST", &format!("/sessions/{session}/cancel"), None)?;
+        Ok(())
+    }
+
+    pub fn approvals(&self) -> Result<Vec<ApprovalRow>, String> {
+        let body = self.request("GET", "/link/approvals", None)?;
+        let rows = body
+            .get("approvals")
+            .cloned()
+            .ok_or_else(|| "the hub's approval reply has no `approvals`".to_owned())?;
+        serde_json::from_value(rows).map_err(|e| format!("cannot read the approvals: {e}"))
+    }
+
+    pub fn answer_approval(
+        &self,
+        approval: &ApprovalId,
+        allow: bool,
+        persist: bool,
+    ) -> Result<(), String> {
+        let body = json!({ "allow": allow, "persist": persist });
+        self.request("POST", &format!("/link/approvals/{approval}"), Some(&body))?;
+        Ok(())
+    }
+
+    /// The live event stream. The thread ends when the stream closes, the hub goes away, or the
+    /// receiver is dropped. A full queue parks the reader and lets the server's own lag accounting
+    /// report the gap, exactly as the in-process feed does.
+    pub fn events(&self) -> Result<Receiver<WireEvent>, String> {
+        let (sender, receiver) = sync_channel(1024);
+        let url = format!("ws://{}/events?token={}", self.addr(), self.token);
+        std::thread::Builder::new()
+            .name("vikram-hub-events".to_owned())
+            .spawn(move || {
+                let mut socket = match open(&url) {
+                    Ok(socket) => socket,
+                    Err(err) => {
+                        eprintln!("vikram hub: {err}");
+                        return;
+                    }
+                };
+                let _ = socket.get_mut().set_read_timeout(Some(WS_READ_TICK));
+                loop {
+                    match socket.read() {
+                        Ok(tungstenite::Message::Text(text)) => {
+                            let event = match serde_json::from_str::<WireEvent>(text.as_str()) {
+                                Ok(event) => event,
+                                Err(err) => {
+                                    eprintln!("vikram hub: skipping an unreadable event ({err})");
+                                    continue;
+                                }
+                            };
+                            if sender.send(event).is_err() {
+                                return;
+                            }
+                        }
+                        Ok(tungstenite::Message::Close(_)) => return,
+                        Ok(_) => {}
+                        Err(tungstenite::Error::Io(err))
+                            if matches!(
+                                err.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) => {}
+                        Err(
+                            tungstenite::Error::ConnectionClosed
+                            | tungstenite::Error::AlreadyClosed,
+                        ) => return,
+                        Err(err) => {
+                            eprintln!("vikram hub: the event stream ended ({err})");
+                            return;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("cannot start the hub event thread: {e}"))?;
+        Ok(receiver)
+    }
+
+    fn addr(&self) -> &str {
+        self.base.trim_start_matches("http://")
+    }
+
+    /// One request, one reply. The body is JSON in and JSON out; a non-2xx answer is an `Err` that
+    /// carries the server's own reason rather than a status a caller has to decode.
+    fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
+        let payload = match body {
+            Some(value) => {
+                serde_json::to_vec(value).map_err(|e| format!("cannot encode the request: {e}"))?
+            }
+            None => Vec::new(),
+        };
+        let mut stream = connect(self.addr())?;
+        let head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            self.addr(),
+            self.token,
+            payload.len()
+        );
+        stream
+            .write_all(head.as_bytes())
+            .and_then(|()| stream.write_all(&payload))
+            .and_then(|()| stream.flush())
+            .map_err(|e| format!("cannot send to the hub: {e}"))?;
+        let raw = read_to_end(&mut stream)?;
+        let text = String::from_utf8_lossy(&raw);
+        let (status, body) = split_response(&text)?;
+        let value: Value = serde_json::from_str(body.trim()).unwrap_or_else(|_| json!({}));
+        if (200..300).contains(&status) {
+            return Ok(value);
+        }
+        let reason = value
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| body.trim().to_owned());
+        Err(format!("the hub answered {status}: {reason}"))
+    }
+}
+
+fn connect(addr: &str) -> Result<TcpStream, String> {
+    let addrs: Vec<SocketAddr> = addr
+        .to_socket_addrs()
+        .map_err(|e| format!("cannot resolve {addr}: {e}"))?
+        .collect();
+    let mut last = format!("{addr} resolved to no address");
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                let _ = stream.set_read_timeout(Some(REQUEST_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(REQUEST_TIMEOUT));
+                return Ok(stream);
+            }
+            Err(err) => last = format!("cannot connect to {addr}: {err}"),
+        }
+    }
+    Err(last)
+}
+
+fn read_to_end(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("cannot read the hub's reply: {e}"))?;
+    Ok(raw)
+}
+
+/// Split `HTTP/1.1 <status> ...` from the body. Header lines are skipped; nothing here reads one.
+fn split_response(text: &str) -> Result<(u16, &str), String> {
+    let (head, body) = match text.split_once("\r\n\r\n") {
+        Some(split) => split,
+        None => match text.split_once("\n\n") {
+            Some(split) => split,
+            None => return Err("the hub's reply has no body".to_owned()),
+        },
+    };
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| "the hub's reply has no status line".to_owned())?;
+    Ok((status, body))
+}
+
+fn open(url: &str) -> Result<tungstenite::WebSocket<TcpStream>, String> {
+    let uri: tungstenite::http::Uri = url
+        .parse()
+        .map_err(|e| format!("the hub's event address is not a URL: {e}"))?;
+    let host = uri
+        .host()
+        .ok_or_else(|| "the hub's event address names no host".to_owned())?;
+    let port = uri.port_u16().unwrap_or(80);
+    let addr: SocketAddr = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("cannot resolve the hub: {e}"))?
+        .next()
+        .ok_or_else(|| "the hub's event address resolved to no address".to_owned())?;
+    let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
+        .map_err(|e| format!("cannot connect to the hub at {addr}: {e}"))?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(CONNECT_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CONNECT_TIMEOUT));
+    let request = uri
+        .into_client_request()
+        .map_err(|e| format!("cannot build the upgrade request: {e}"))?;
+    match tungstenite::client::client(request, stream) {
+        Ok((socket, response)) if response.status().as_u16() == 101 => Ok(socket),
+        Ok((_, response)) => Err(format!(
+            "the hub refused the event stream ({})",
+            response.status()
+        )),
+        Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Http(response))) => Err(
+            format!("the hub refused the event stream ({})", response.status()),
+        ),
+        Err(tungstenite::HandshakeError::Failure(error)) => {
+            Err(format!("the event stream's upgrade failed: {error}"))
+        }
+        Err(tungstenite::HandshakeError::Interrupted(_)) => {
+            Err("the event stream's upgrade was interrupted".to_owned())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::EventKind;
+    use vikram_runtime::Config;
+
+    fn boot(dir: &Path) -> (tokio::runtime::Runtime, vikram_runtime::Runtime) {
+        let tokio = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio");
+        let runtime = tokio
+            .block_on(vikram_runtime::Runtime::start(Config {
+                model: "test-model".into(),
+                workspace_root: Some(dir.to_path_buf()),
+                ..Config::default()
+            }))
+            .expect("runtime starts");
+        (tokio, runtime)
+    }
+
+    /// The file is the discovery mechansim, the ping is the proof, and every surface reaches the
+    /// runtime through the same routes a linked device uses.
+    #[test]
+    fn a_hub_is_discoverable_and_serves_its_runtime_through_the_link_routes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _guard = vikram_runtime::config::lock_security_env();
+        unsafe { std::env::set_var("VIKRAM_HOME", dir.path().join("home")) };
+        let (tokio, runtime) = boot(dir.path());
+        let hub = match Hub::start(runtime.handle(), tokio.handle().clone(), "test").expect("hub") {
+            Hosted::Started(hub) => hub,
+            Hosted::AlreadyLive(_) => panic!("a fresh home had a hub"),
+        };
+
+        let file = HubFile::read().expect("the hub file is written");
+        assert_eq!(file.pid, std::process::id());
+        assert_eq!(file.addr, hub.addr().to_string());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(hub_path())
+                .expect("the file exists")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o077, 0, "only this user can read the hub's secret");
+        }
+        assert!(
+            std::fs::metadata(dir.path().join("home/hub/audit.jsonl")).is_ok(),
+            "the hub's audit lives beside it, not in link/audit.jsonl"
+        );
+
+        let client = Client::discover().expect("the hub answers an authenticated ping");
+        let events = client.events().expect("the event stream opens");
+        let created = client
+            .create_session(Some("Hub probe"))
+            .expect("a session is opened through the hub");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let seen = events.recv_timeout(Duration::from_millis(200));
+            match seen {
+                Ok(event) => {
+                    if matches!(&event.event, EventKind::SessionCreated(row) if row.session == created)
+                    {
+                        break;
+                    }
+                }
+                Err(_) if std::time::Instant::now() < deadline => {}
+                Err(err) => panic!("no SessionCreated for the hub's new session: {err}"),
+            }
+        }
+        let sessions = client.sessions().expect("the list answers");
+        assert!(
+            sessions.iter().any(|row| row.id == created),
+            "the session the hub opened is in its list: {sessions:?}"
+        );
+
+        hub.stop();
+        assert!(
+            HubFile::read().is_none(),
+            "a hub that stops takes its discovery file with it"
+        );
+        assert!(
+            Client::discover().is_none(),
+            "and nothing answers after it is gone"
+        );
+    }
+
+    /// A file left by a process that died is not a hub: discovery pings it and refuses.
+    #[test]
+    fn a_stale_discovery_file_is_not_a_hub() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _guard = vikram_runtime::config::lock_security_env();
+        unsafe { std::env::set_var("VIKRAM_HOME", dir.path().join("home")) };
+        std::fs::create_dir_all(hub_path().parent().expect("parent")).expect("home");
+        let file = HubFile {
+            version: VERSION,
+            pid: 999_999,
+            // A port nobody is listening on: the connect fails, which is the whole point.
+            addr: "127.0.0.1:1".into(),
+            token: "vlink_stale".into(),
+            surface: "test".into(),
+            started_ms: 0,
+        };
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        use std::io::Write as _;
+        options
+            .open(hub_path())
+            .expect("file")
+            .write_all(&serde_json::to_vec(&file).unwrap())
+            .expect("write");
+        assert!(HubFile::read().is_some(), "the file parses");
+        assert!(Client::discover().is_none(), "but it is not a live hub");
+    }
+
+    /// A world-readable file is refused before it is parsed: the token is the credential.
+    #[cfg(unix)]
+    #[test]
+    fn a_hub_file_anyone_can_read_is_not_a_hub() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _guard = vikram_runtime::config::lock_security_env();
+        unsafe { std::env::set_var("VIKRAM_HOME", dir.path().join("home")) };
+        std::fs::create_dir_all(hub_path().parent().expect("parent")).expect("home");
+        std::fs::write(hub_path(), br#"{"version":1,"pid":1,"addr":"127.0.0.1:1","token":"vlink_x","surface":"test","started_ms":0}"#).expect("file");
+        std::fs::set_permissions(hub_path(), std::fs::Permissions::from_mode(0o644)).expect("mode");
+        assert!(
+            HubFile::read().is_none(),
+            "a secret the whole machine can read is not a secret"
+        );
+    }
+}

@@ -23,6 +23,7 @@
 
 pub mod audit;
 pub mod http;
+pub mod local;
 pub mod policy;
 pub mod server;
 pub mod tier;
@@ -31,6 +32,7 @@ pub mod token;
 pub mod wire;
 
 pub use audit::{Audit, AuditEntry};
+pub use local::{Client, Hosted, Hub, HubFile};
 pub use policy::{Action, Denial, Target, authorize};
 pub use server::{Server, ServerConfig, Shutdown, TriggerSink};
 pub use tier::{SessionOwner, TIER_LIST, Tier, TierError};

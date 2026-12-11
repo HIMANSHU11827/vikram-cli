@@ -189,6 +189,13 @@ impl Server {
         })
     }
 
+    /// Put the audit lines somewhere else. `vikram link serve` never calls this; an embedded
+    /// local hub does, so `link/audit.jsonl` stays about remote access.
+    pub fn with_audit(mut self, path: impl Into<PathBuf>) -> Result<Server, String> {
+        self.audit = Arc::new(Audit::open(path)?);
+        Ok(self)
+    }
+
     /// Attach the trigger surface (`POST /triggers/<name>`, `GET /triggers`). Without one those
     /// routes answer 503 — the API shape is stable, the backend is the embedder's choice.
     pub fn with_triggers(mut self, sink: Arc<dyn TriggerSink>) -> Self {
@@ -332,6 +339,8 @@ fn route_reads_body(method: &str, segments: &[&str]) -> bool {
     matches!(
         (method, segments),
         ("POST", ["sessions", _, "submit"])
+            | ("POST", ["sessions"])
+            | ("POST", ["sessions", _, "cancel"])
             | ("POST", ["triggers", _])
             | ("POST", ["link", "tokens"])
             | ("POST", ["link", "approvals", _])
@@ -507,7 +516,9 @@ fn route(request: &Request, shared: &Shared) -> Response {
             "sessions",
             || list_sessions(&auth, shared),
         ),
+        ("POST", ["sessions"]) => create_session(shared, &auth, request),
         ("POST", ["sessions", id, "submit"]) => submit(shared, &auth, id, request),
+        ("POST", ["sessions", id, "cancel"]) => cancel(shared, &auth, id),
         ("GET", ["triggers"]) => guarded(
             shared,
             &auth,
@@ -772,6 +783,67 @@ fn list_sessions(auth: &Auth, shared: &Shared) -> Response {
     Response::json(
         200,
         json!({"tier": auth.tier.to_string(), "sessions": rows}),
+    )
+}
+
+#[derive(Deserialize)]
+struct CreateBody {
+    #[serde(default)]
+    title: Option<String>,
+}
+
+/// `POST /sessions` — open a session in the runtime that owns this hub. The caller is handed the
+/// id and reads the rest from the event stream, exactly as a local surface does.
+fn create_session(shared: &Shared, auth: &Auth, request: &Request) -> Response {
+    guarded(
+        shared,
+        auth,
+        Action::CreateSession,
+        None,
+        "sessions",
+        || {
+            let body: CreateBody = if request.body.is_empty() {
+                CreateBody { title: None }
+            } else {
+                match request.json() {
+                    Ok(body) => body,
+                    Err(err) => {
+                        return Response::json(
+                            400,
+                            json!({"error": err, "expected": {"title": "optional session name"}}),
+                        );
+                    }
+                }
+            };
+            match shared.handle.create_session(body.title) {
+                Ok(id) => Response::json(201, json!({"session": id})),
+                Err(err) => Response::json(409, json!({"error": err.to_string()})),
+            }
+        },
+    )
+}
+
+/// `POST /sessions/<id>/cancel` — stop the turn that is running. Cancelling an idle session is the
+/// runtime's decision, not an error this route invents.
+fn cancel(shared: &Shared, auth: &Auth, id: &str) -> Response {
+    let snapshot = shared.handle.snapshot();
+    let Some(session) = snapshot.sessions.iter().find(|s| s.id.as_str() == id) else {
+        return Response::json(404, json!({"error": format!("no session `{id}`")}));
+    };
+    let target = Target {
+        id: id.to_owned(),
+        owner: owner_of(&session_owners(shared), session.id.as_str()),
+    };
+    guarded(
+        shared,
+        auth,
+        Action::Cancel,
+        Some(&target),
+        id,
+        || match shared.handle.cancel(&SessionId::new(id)) {
+            Ok(()) => Response::json(202, json!({"cancelled": true, "session": id})),
+            Err(err) => Response::json(409, json!({"error": err.to_string()})),
+        },
     )
 }
 
@@ -1268,8 +1340,10 @@ mod tests {
     }
 
     #[test]
-    fn routes_that_read_a_body_are_the_four_post_endpoints() {
+    fn routes_that_read_a_body_are_the_post_endpoints() {
+        assert!(route_reads_body("POST", &["sessions"]));
         assert!(route_reads_body("POST", &["sessions", "ses_1", "submit"]));
+        assert!(route_reads_body("POST", &["sessions", "ses_1", "cancel"]));
         assert!(route_reads_body("POST", &["triggers", "deploy"]));
         assert!(route_reads_body("POST", &["link", "tokens"]));
         assert!(route_reads_body("POST", &["link", "approvals", "apr_1"]));
