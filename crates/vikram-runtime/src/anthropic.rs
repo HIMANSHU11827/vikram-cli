@@ -2408,7 +2408,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_rate_limited_reply_is_retried_then_becomes_a_rejection_over_the_wire() {
+    async fn a_rate_limited_reply_is_retried_then_becomes_a_transient_over_the_wire() {
         let (port, _recorded) = loopback_server(
             "429 Too Many Requests",
             "application/json",
@@ -2439,12 +2439,14 @@ mod tests {
                 other => panic!("a retried 429 must announce itself first, got {other:?}"),
             }
         }
+        // Exhausted retries stay transient, not rejected: a 429 is the endpoint's word for
+        // "try elsewhere", and the endpoint chain fails over only on ProviderTransient.
         match &events[2] {
-            Err(VikramError::ProviderRejected(text)) => {
+            Err(VikramError::ProviderTransient(text)) => {
                 assert!(text.contains("429"), "{text}");
                 assert!(text.contains("slow down"), "{text}");
             }
-            other => panic!("expected a final refusal, got {other:?}"),
+            other => panic!("expected a transient rate-limit error, got {other:?}"),
         }
     }
 
