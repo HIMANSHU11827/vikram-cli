@@ -48,14 +48,14 @@ pub const PANEL_HEIGHT: u32 = 420;
 /// the width is taken from the renderer so the two cannot drift.
 pub const BUBBLE_CELLS: u16 = 74;
 
-/// The card's width in cells: wide enough for 18 glyph columns of a plan step.
+/// The card's width in cells: wide enough for 14 glyph columns of a plan step.
 pub const CARD_CELLS: u16 = 120;
 
 /// The most text rows a bubble ever shows.
 pub const MAX_BUBBLE_ROWS: usize = 6;
 
-/// Glyph columns inside the bubble's padding: `(74 − 2·4) / 6`.
-pub const BUBBLE_COLUMNS: usize = 11;
+/// Glyph columns inside the bubble's padding: `(74 − 2·4) / 8`.
+pub const BUBBLE_COLUMNS: usize = 8;
 
 /// How many plan steps one card may show before it counts the rest.
 pub const MAX_BULLETS: usize = 3;
@@ -63,8 +63,8 @@ pub const MAX_BULLETS: usize = 3;
 /// Cells a bubble spends on its border, padding, equalizer band and tail, above the text rows.
 const BUBBLE_CHROME_CELLS: u32 = 16;
 
-/// Cells per text row in a bubble: the 7-cell glyph plus its gap.
-const BUBBLE_ROW_CELLS: u32 = 8;
+/// Cells per text row in a bubble: the 13-cell glyph plus its gap.
+const BUBBLE_ROW_CELLS: u32 = 14;
 
 /// Cells the bubble's three-dot tail takes below the body.
 const TAIL_CELLS: u32 = 3;
@@ -76,10 +76,10 @@ pub const GAP: u32 = 8;
 pub const TAIL_REACH: u32 = 12;
 
 /// The card's rows above its text: title bar, separator and padding.
-const CARD_HEAD_CELLS: u32 = 16;
+const CARD_HEAD_CELLS: u32 = 22;
 
 /// Cells per card body row.
-const CARD_ROW_CELLS: u32 = 8;
+const CARD_ROW_CELLS: u32 = 14;
 
 /// One bubble's worth of input, already windowed by [`window`].
 pub struct Content<'a> {
@@ -576,7 +576,24 @@ mod tests {
     #[test]
     fn a_plan_draws_one_card_of_bullets_above_the_bubble() {
         let steps = plan(&["read the wire", "compose the panel", "run the tests"]);
-        let composed = composed("running", 7, Some(&steps));
+        // A taller panel than the default: at the current glyph size a three-bullet card
+        // plus the bubble does not fit the default height, and compose would (correctly)
+        // shrink the card instead of placing all three steps this test is about.
+        let sphere = sphere(340.0);
+        let composed = compose(
+            (PANEL_WIDTH, PANEL_HEIGHT * 2),
+            &Content {
+                sphere: &sphere,
+                sphere_lift: 0,
+                text: "running",
+                visible_chars: 7,
+                level: 0.0,
+                plan: Some(Plan {
+                    title: "PLAN 1/3",
+                    steps: &steps,
+                }),
+            },
+        );
         let (cx, cy) = composed.placement.card.expect("a plan draws a card");
         let (_, by) = composed
             .placement
@@ -774,8 +791,10 @@ mod tests {
 
     #[test]
     fn the_bubble_row_budget_follows_the_room_above_the_sphere() {
-        assert_eq!(bubble_rows(298), MAX_BUBBLE_ROWS);
-        assert_eq!(bubble_rows(130), 2);
+        // CELL is 4px: 400px is 100 cells, (100 − 16) / 14 = 6 rows, the cap.
+        assert_eq!(bubble_rows(400), MAX_BUBBLE_ROWS);
+        assert_eq!(bubble_rows(298), 4);
+        assert_eq!(bubble_rows(130), 1);
         assert_eq!(bubble_rows(20), 1);
     }
 
