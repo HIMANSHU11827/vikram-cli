@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tungstenite::protocol::{Role, WebSocket, WebSocketConfig};
-use vikram_contracts::{ApprovalId, PermissionMode, SessionId};
+use vikram_contracts::{ApprovalId, Message, PermissionMode, SessionId};
 use vikram_runtime::RuntimeHandle;
 
 /// How long a request may take before the connection is dropped.
@@ -339,6 +339,7 @@ fn route_reads_body(method: &str, segments: &[&str]) -> bool {
     matches!(
         (method, segments),
         ("POST", ["sessions", _, "submit"])
+            | ("POST", ["sessions", _, "message"])
             | ("POST", ["sessions"])
             | ("POST", ["sessions", _, "cancel"])
             | ("POST", ["sessions", _, "mode"])
@@ -521,6 +522,7 @@ fn route(request: &Request, shared: &Shared) -> Response {
         ),
         ("POST", ["sessions"]) => create_session(shared, &auth, request),
         ("POST", ["sessions", id, "submit"]) => submit(shared, &auth, id, request),
+        ("POST", ["sessions", id, "message"]) => submit_message(shared, &auth, id, request),
         ("POST", ["sessions", id, "cancel"]) => cancel(shared, &auth, id),
         ("GET", ["link", "mode"]) => guarded(shared, &auth, Action::ReadMode, None, "mode", || {
             read_mode(shared)
@@ -1043,6 +1045,46 @@ fn submit(shared: &Shared, auth: &Auth, id: &str, request: &Request) -> Response
             Err(err) => Response::json(409, json!({"error": err.to_string()})),
         }
     })
+}
+
+#[derive(Deserialize)]
+struct MessageBody {
+    message: Message,
+}
+
+/// `POST /sessions/<id>/message` — submit a whole message, image blocks included, exactly as
+/// an in-process caller hands one to `submit_message`. The request-body ceiling is the only
+/// attachment limit here; a larger payload is a 413, not a silent drop of the images.
+fn submit_message(shared: &Shared, auth: &Auth, id: &str, request: &Request) -> Response {
+    let target = match target_for(shared, id) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    guarded(
+        shared,
+        auth,
+        Action::SubmitMessage,
+        Some(&target),
+        id,
+        || {
+            let body: MessageBody = match request.json() {
+                Ok(body) => body,
+                Err(err) => {
+                    return Response::json(
+                        400,
+                        json!({"error": err, "expected": {"message": "the turn to run, as a Message"}}),
+                    );
+                }
+            };
+            match shared
+                .handle
+                .submit_message(&SessionId::new(id), body.message)
+            {
+                Ok(()) => Response::json(202, json!({"accepted": true, "session": id})),
+                Err(err) => Response::json(409, json!({"error": err.to_string()})),
+            }
+        },
+    )
 }
 
 /// `GET /triggers`: the hook names something subscribes to. No sink wired means the route exists

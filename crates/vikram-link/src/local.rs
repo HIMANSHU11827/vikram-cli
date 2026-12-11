@@ -29,7 +29,7 @@ use std::sync::mpsc::{Receiver, sync_channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tungstenite::client::IntoClientRequest;
-use vikram_contracts::{ApprovalId, SessionId};
+use vikram_contracts::{ApprovalId, Message, SessionId};
 use vikram_runtime::RuntimeHandle;
 
 /// The file a surface reads to find the live runtime on this machine.
@@ -375,6 +375,14 @@ impl Client {
     pub fn submit(&self, session: &SessionId, text: &str) -> Result<(), String> {
         let body = json!({ "text": text });
         self.request("POST", &format!("/sessions/{session}/submit"), Some(&body))?;
+        Ok(())
+    }
+
+    /// Submit a whole message — image blocks included — exactly as an in-process caller
+    /// hands one to `submit_message`.
+    pub fn submit_message(&self, session: &SessionId, message: &Message) -> Result<(), String> {
+        let body = json!({ "message": message });
+        self.request("POST", &format!("/sessions/{session}/message"), Some(&body))?;
         Ok(())
     }
 

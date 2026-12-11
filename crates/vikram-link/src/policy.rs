@@ -26,6 +26,9 @@ pub enum Action {
     /// Annotate the last turn's recorded experience. Same reach as [`Action::Submit`].
     Feedback,
     Submit,
+    /// Submit a whole message, attachments included. The same reach as [`Action::Submit`];
+    /// a distinct action so the audit can tell a text turn from an image-bearing one.
+    SubmitMessage,
     /// Stop the turn running in a session. It is the same reach as submitting one: whoever may
     /// steer a conversation may also halt it.
     Cancel,
@@ -56,6 +59,7 @@ impl Action {
             Action::SetVerify => "verify",
             Action::Feedback => "feedback",
             Action::Submit => "submit",
+            Action::SubmitMessage => "submit-message",
             Action::Cancel => "cancel",
             Action::ListApprovals => "approvals",
             Action::AnswerApproval { persist: false } => "answer-approval",
@@ -79,6 +83,7 @@ impl Action {
             Action::SetVerify => "set a session's acceptance check",
             Action::Feedback => "annotate a turn's experience",
             Action::Submit => "submit a turn",
+            Action::SubmitMessage => "submit a turn with attachments",
             Action::Cancel => "stop a turn",
             Action::ListApprovals => "list approvals",
             Action::AnswerApproval { persist: false } => "answer an approval",
@@ -151,7 +156,11 @@ pub fn authorize(
                 "opening sessions belongs to the owner and the root assistant",
             )),
         },
-        Action::Submit | Action::Cancel | Action::SetVerify | Action::Feedback => {
+        Action::Submit
+        | Action::SubmitMessage
+        | Action::Cancel
+        | Action::SetVerify
+        | Action::Feedback => {
             let Some(target) = target else {
                 return Err(forbidden(tier, action, "no session was named"));
             };
@@ -320,7 +329,7 @@ mod tests {
 
     #[test]
     fn verify_and_feedback_have_the_same_reach_as_submitting() {
-        for action in [Action::SetVerify, Action::Feedback] {
+        for action in [Action::SetVerify, Action::Feedback, Action::SubmitMessage] {
             assert!(can("admin", action, Some(&root())));
             assert!(can("bots", action, Some(&bot())));
             assert!(!can("bots", action, Some(&root())));
