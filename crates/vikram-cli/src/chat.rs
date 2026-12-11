@@ -179,13 +179,22 @@ async fn run_prepared(
 ) -> Result<Outcome, String> {
     let started = Instant::now();
     // A live hub on this machine owns the runtime this turn belongs to, so the turn goes there
-    // instead of booting a second one. Attachments and a named verify command have no link
-    // route yet, so those stay in process.
+    // instead of booting a second one. Attachments have no link route yet, so those stay in
+    // process.
     if sources.is_empty()
-        && verify_command.is_none()
         && let Some(client) = crate::hub::attach()
     {
-        return run_attached(client, message, fresh, session, sink, capture, started).await;
+        return run_attached(
+            client,
+            message,
+            fresh,
+            session,
+            sink,
+            capture,
+            started,
+            verify_command,
+        )
+        .await;
     }
     let runtime = Runtime::start(config)
         .await
@@ -327,6 +336,24 @@ pub(crate) fn hub_event_bridge(
 /// human this surface does not have; the verify evidence is the host's to know, so an attached
 /// turn reports the empty counts rather than inventing a verdict.
 #[allow(clippy::too_many_arguments)]
+/// Declare the session's acceptance check on the hosting runtime, with [`apply_verify_command`]'s
+/// semantics: `None` leaves the session's declaration alone, an empty value clears it.
+async fn apply_verify_hub(
+    client: &Client,
+    session: &SessionId,
+    command: &Option<String>,
+) -> Result<(), String> {
+    let Some(command) = command else {
+        return Ok(());
+    };
+    let command = (!command.trim().is_empty()).then(|| command.clone());
+    let session = session.clone();
+    hub_call(client.clone(), move |client| {
+        client.set_verify_command(&session, command.as_deref())
+    })
+    .await
+}
+
 async fn run_attached(
     client: Client,
     message: String,
@@ -335,6 +362,7 @@ async fn run_attached(
     sink: Sink,
     capture: &mut String,
     started: Instant,
+    verify_command: Option<String>,
 ) -> Result<Outcome, String> {
     let session = open_hub_session(
         &client,
@@ -344,6 +372,7 @@ async fn run_attached(
         fresh,
     )
     .await?;
+    apply_verify_hub(&client, &session, &verify_command).await?;
     let mut events = hub_event_bridge(&client)?;
     let mut surface: Box<dyn TurnSurface> = match sink {
         Sink::Plain => Box::new(PlainSurface::stdio()),
@@ -572,12 +601,17 @@ pub async fn run_interactive(
         None
     };
     // Attached, this prompt drives the hub's runtime: same session rules, same streaming, and
-    // no second runtime beside the hosting surface's. A named verify command has no link route
-    // yet, so that combination stays in process.
-    if verify_command.is_none()
-        && let Some(client) = crate::hub::attach()
-    {
-        return run_interactive_attached(client, first, fresh, session, presence.as_ref()).await;
+    // no second runtime beside the hosting surface's.
+    if let Some(client) = crate::hub::attach() {
+        return run_interactive_attached(
+            client,
+            first,
+            fresh,
+            session,
+            presence.as_ref(),
+            verify_command,
+        )
+        .await;
     }
     let runtime = Runtime::start(config)
         .await
@@ -682,9 +716,8 @@ pub async fn run_interactive(
     Ok(())
 }
 
-/// The interactive prompt against a hub-owned runtime. `/new` and `/session` go through the
-/// hub; `/permissions` and `/feedback` have no link route yet and say so instead of pretending,
-/// because the hosting surface owns the mode and the learning loop. One event bridge serves
+/// The interactive prompt against a hub-owned runtime: session picks, `/new`, `/permissions`,
+/// `/feedback`, the verify command and every turn go through the hub. One event bridge serves
 /// every turn of the prompt: subscribing per turn would drop whatever was published between.
 async fn run_interactive_attached(
     client: Client,
@@ -692,6 +725,7 @@ async fn run_interactive_attached(
     fresh: bool,
     session: Option<SessionId>,
     presence: Option<&Presence>,
+    verify_command: Option<String>,
 ) -> Result<(), String> {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -704,6 +738,7 @@ async fn run_interactive_attached(
         fresh,
     )
     .await?;
+    apply_verify_hub(&client, &session, &verify_command).await?;
     let mut events = hub_event_bridge(&client)?;
     let mut surface = PlainSurface::stdio();
 
@@ -749,13 +784,16 @@ async fn run_interactive_attached(
                 eprintln!(
                     "/new            start a fresh session\n\
                      /session <id>   continue an existing session\n\
-                     /permissions <name>  change the approval posture (hosting surface)\n\
-                     /feedback <text>  annotate the last turn's recorded experience (hosting surface)\n\
+                     /permissions <name>  change the approval posture\n\
+                     /feedback <text>  annotate the last turn's recorded experience\n\
                      /exit           leave (same as Ctrl+D)"
                 );
             }
             Some(Slash::New) => {
                 session = hub_call(client.clone(), |client| client.create_session(None)).await?;
+                // The flag named a check for this chat, not only its first session: `/new`
+                // opens a session of the same conversation, so it inherits the declaration.
+                apply_verify_hub(&client, &session, &verify_command).await?;
                 eprintln!("[vikram] new session {session}");
             }
             Some(Slash::Switch(id)) => {
@@ -769,19 +807,32 @@ async fn run_interactive_attached(
                 }
             }
             Some(Slash::Mode(name)) => match PermissionMode::parse(&name) {
-                Some(_) => {
-                    eprintln!(
-                        "[vikram] attached to the hub runtime; set the permission method in the \
-                         hosting surface"
-                    );
+                Some(mode) => {
+                    let target = session.clone();
+                    let spelling = mode.as_str().to_owned();
+                    match hub_call(client.clone(), move |client| {
+                        client.set_mode(&target, &spelling)
+                    })
+                    .await
+                    {
+                        Ok(()) => {
+                            eprintln!("[vikram] permission method is now {}", mode.label());
+                        }
+                        Err(err) => eprintln!("[vikram] {err}"),
+                    }
                 }
                 None => eprintln!("[vikram] unknown permission method `{name}`"),
             },
-            Some(Slash::Feedback(_)) => {
-                eprintln!(
-                    "[vikram] attached to the hub runtime; feedback is recorded in the hosting \
-                     surface"
-                );
+            Some(Slash::Feedback(text)) => {
+                let target = session.clone();
+                match hub_call(client.clone(), move |client| {
+                    client.record_feedback(&target, &text)
+                })
+                .await
+                {
+                    Ok(note) => eprintln!("[vikram] {note}"),
+                    Err(err) => eprintln!("[vikram] {err}"),
+                }
             }
             Some(Slash::Unknown(name)) => eprintln!("[vikram] unknown command `/{name}`"),
             None => {
