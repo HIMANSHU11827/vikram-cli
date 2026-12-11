@@ -267,7 +267,7 @@ fn hub_choice(sessions: &[SessionBrief], explicit: Option<SessionId>) -> Result<
 
 /// One blocking hub request on a worker thread: the client is synchronous, and a turn here must
 /// not park the async runtime it is being streamed from.
-async fn hub_call<T, F>(client: Client, call: F) -> Result<T, String>
+pub(crate) async fn hub_call<T, F>(client: Client, call: F) -> Result<T, String>
 where
     T: Send + 'static,
     F: FnOnce(Client) -> Result<T, String> + Send + 'static,
@@ -306,7 +306,9 @@ async fn open_hub_session(
 /// The hub's event stream bridged onto an async channel. Subscribe before submitting: deltas
 /// published before the stream opens are gone, and the bridge thread owns the read side because
 /// the client stream is blocking.
-fn hub_event_bridge(client: &Client) -> Result<tokio::sync::mpsc::Receiver<WireEvent>, String> {
+pub(crate) fn hub_event_bridge(
+    client: &Client,
+) -> Result<tokio::sync::mpsc::Receiver<WireEvent>, String> {
     let (sender, receiver) = tokio::sync::mpsc::channel::<WireEvent>(256);
     let wire_events = client.events()?;
     tokio::task::spawn_blocking(move || {

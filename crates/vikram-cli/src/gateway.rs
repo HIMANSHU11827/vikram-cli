@@ -16,7 +16,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::gateway_config::{self, env};
-use vikram_contracts::{Block, ImageSource, Message, PermissionMode, Role, ToolCallId};
+use vikram_contracts::{
+    ApprovalId, Block, ImageSource, Message, PermissionMode, Role, SessionId, ToolCallId,
+};
 use vikram_gateway::access::{
     AuthzInput, EnvLookup, PairingVerdict, PlatformAuthSpec, authorize_source,
 };
@@ -70,6 +72,8 @@ use vikram_gateway::socket::{
     SharedLineSocket, TcpLineSocket, TlsLineSocket, WsBinarySocket, WsSocket,
 };
 use vikram_gateway::transport::{ReqwestTransport, SharedTransport};
+use vikram_link::local::Client as HubClient;
+use vikram_link::wire::{EventKind, WireEvent};
 use vikram_runtime::config::{Config, vikram_home};
 use vikram_runtime::types::RuntimeEvent;
 use vikram_runtime::{Runtime, RuntimeHandle};
@@ -435,10 +439,22 @@ pub async fn run(config: Config) -> Result<(), String> {
     } else {
         None
     };
-    let runtime = Runtime::start(config)
-        .await
-        .map_err(|err| format!("could not start runtime: {err}"))?;
-    let handle = runtime.handle();
+    // Attached when a hub is live on this machine: the gateway then steers the hosting
+    // surface's runtime and boots none of its own. Otherwise it boots one, as before, and
+    // the guard keeps it alive for the whole run.
+    let (backend, _runtime) = match crate::hub::attach() {
+        Some(client) => {
+            eprintln!("[gateway] attached to the hub runtime; this run boots none of its own");
+            (GatewayBackend::Hub(client), None)
+        }
+        None => {
+            let runtime = Runtime::start(config)
+                .await
+                .map_err(|err| format!("could not start runtime: {err}"))?;
+            let backend = GatewayBackend::Runtime(runtime.handle());
+            (backend, Some(runtime))
+        }
+    };
 
     let mut platforms: Vec<Arc<dyn GatewayPlatform>> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
@@ -2127,14 +2143,22 @@ pub async fn run(config: Config) -> Result<(), String> {
         eprintln!("[gateway] {name} disabled (vikram gateway enable {name} re-enables)");
     }
 
-    // A pipe has no human at it: approvals are refused, never auto-granted.
-    if handle.mode() == PermissionMode::Ask {
-        if let Some(session) = handle.snapshot().sessions.first().map(|s| s.id.clone()) {
-            handle
-                .set_mode_ephemeral(&session, PermissionMode::Unattended)
-                .map_err(|err| err.to_string())?;
+    // A pipe has no human at it: approvals are refused, never auto-granted. In process that
+    // is the unattended posture on the first session; attached, there is no mode to set, so
+    // the turn loop refuses each approval the hub announces instead.
+    match &backend {
+        GatewayBackend::Runtime(handle) if handle.mode() == PermissionMode::Ask => {
+            if let Some(session) = handle.snapshot().sessions.first().map(|s| s.id.clone()) {
+                handle
+                    .set_mode_ephemeral(&session, PermissionMode::Unattended)
+                    .map_err(|err| err.to_string())?;
+            }
+            eprintln!("[gateway] running unattended; anything needing approval is refused");
         }
-        eprintln!("[gateway] running unattended; anything needing approval is refused");
+        GatewayBackend::Hub(_) => {
+            eprintln!("[gateway] running unattended; anything needing approval is refused");
+        }
+        GatewayBackend::Runtime(_) => {}
     }
 
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -2196,7 +2220,7 @@ pub async fn run(config: Config) -> Result<(), String> {
         }
     };
     for platform in platforms {
-        let handle = handle.clone();
+        let backend = backend.clone();
         let routes = routes.clone();
         let media = Arc::clone(&media_transport);
         let auth = Arc::clone(&auth);
@@ -2219,7 +2243,7 @@ pub async fn run(config: Config) -> Result<(), String> {
                 return Box::pin(async { None::<String> });
             }
             turn(
-                handle.clone(),
+                backend.clone(),
                 routes.clone(),
                 media.clone(),
                 Arc::clone(&auth),
@@ -2873,6 +2897,168 @@ struct SessionRoutes {
     presence: Option<Arc<crate::presence::Presence>>,
 }
 
+/// The runtime a gateway turn runs on: this process's own, or the hub's when one is live on
+/// this machine. The hub arm has no image route, so an attachment turn degrades to text-only
+/// there (the same degradation the busy-session path already takes), and approvals seen on
+/// the wire are refused rather than left waiting on a human this pipe does not have.
+#[derive(Clone)]
+enum GatewayBackend {
+    Runtime(RuntimeHandle),
+    Hub(HubClient),
+}
+
+impl GatewayBackend {
+    async fn create_session(&self, title: String) -> Option<SessionId> {
+        match self {
+            Self::Runtime(handle) => handle.create_session(Some(title)).ok(),
+            Self::Hub(client) => crate::chat::hub_call(client.clone(), move |client| {
+                client.create_session(Some(&title))
+            })
+            .await
+            .ok(),
+        }
+    }
+
+    async fn open_session(&self, id: &SessionId) -> Option<SessionId> {
+        match self {
+            Self::Runtime(handle) => handle.open_session(id).ok(),
+            // The hub's submit route opens a durable row it has not loaded, and the presence
+            // resolver only hands out rows the shared store holds, so the id is submittable
+            // as-is; a vanished row fails at submit and the turn is dropped, never rerouted.
+            Self::Hub(_) => Some(id.clone()),
+        }
+    }
+
+    /// Submit the turn's whole message. `fallback` is the caption text alone, for the arms
+    /// that cannot carry the images.
+    async fn submit_turn(
+        &self,
+        session: &SessionId,
+        message: Message,
+        fallback: String,
+        carried_images: bool,
+    ) -> Result<(), String> {
+        match self {
+            Self::Runtime(handle) => handle
+                .submit_message(session, message)
+                .map_err(|err| err.to_string()),
+            Self::Hub(client) => {
+                if carried_images {
+                    return Err("the hub has no image route".to_owned());
+                }
+                let session = session.clone();
+                crate::chat::hub_call(client.clone(), move |client| {
+                    client.submit(&session, &fallback)
+                })
+                .await
+            }
+        }
+    }
+
+    async fn submit_text(&self, session: &SessionId, text: String) -> Result<(), String> {
+        match self {
+            Self::Runtime(handle) => handle.submit(session, text).map_err(|err| err.to_string()),
+            Self::Hub(client) => {
+                let session = session.clone();
+                crate::chat::hub_call(client.clone(), move |client| client.submit(&session, &text))
+                    .await
+            }
+        }
+    }
+
+    /// Refuse an approval the hub announced. Only the hub arm produces these; the in-process
+    /// arm's posture was already settled unattended at boot.
+    async fn refuse_approval(&self, approval: ApprovalId) {
+        if let Self::Hub(client) = self {
+            let _ = crate::chat::hub_call(client.clone(), move |client| {
+                client.answer_approval(&approval, false, false)
+            })
+            .await;
+        }
+    }
+
+    fn turn_events(&self) -> Result<TurnEvents, String> {
+        match self {
+            Self::Runtime(handle) => Ok(TurnEvents::Runtime(handle.events())),
+            Self::Hub(client) => Ok(TurnEvents::Hub(crate::chat::hub_event_bridge(client)?)),
+        }
+    }
+}
+
+/// One turn-relevant observation, normalised across the in-process bus and the hub stream so
+/// the reply loop below exists once.
+enum TurnEvent {
+    Delta(String),
+    Reset,
+    Committed(Message),
+    Finished(vikram_runtime::types::TurnOutcome),
+    Approval(ApprovalId),
+    Lagged,
+    Closed,
+    Other,
+}
+
+enum TurnEvents {
+    Runtime(tokio::sync::broadcast::Receiver<RuntimeEvent>),
+    Hub(tokio::sync::mpsc::Receiver<WireEvent>),
+}
+
+impl TurnEvents {
+    async fn next(&mut self, session: &SessionId) -> TurnEvent {
+        match self {
+            Self::Runtime(events) => match events.recv().await {
+                Ok(RuntimeEvent::StreamDelta {
+                    session: sid, text, ..
+                }) if sid == *session => TurnEvent::Delta(text),
+                Ok(RuntimeEvent::StreamReset { session: sid, .. }) if sid == *session => {
+                    TurnEvent::Reset
+                }
+                Ok(RuntimeEvent::MessageCommitted {
+                    session: sid,
+                    message,
+                }) if sid == *session => TurnEvent::Committed(message),
+                Ok(RuntimeEvent::TurnFinished {
+                    session: sid,
+                    outcome,
+                    ..
+                }) if sid == *session => TurnEvent::Finished(outcome),
+                Ok(RuntimeEvent::Shutdown) => TurnEvent::Closed,
+                Ok(_) => TurnEvent::Other,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => TurnEvent::Lagged,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => TurnEvent::Closed,
+            },
+            Self::Hub(events) => {
+                let Some(wire) = events.recv().await else {
+                    return TurnEvent::Closed;
+                };
+                match wire.event {
+                    EventKind::StreamDelta {
+                        session: sid, text, ..
+                    } if sid == *session => TurnEvent::Delta(text),
+                    EventKind::StreamReset { session: sid, .. } if sid == *session => {
+                        TurnEvent::Reset
+                    }
+                    EventKind::MessageCommitted {
+                        session: sid,
+                        message,
+                    } if sid == *session => TurnEvent::Committed(message),
+                    EventKind::TurnFinished {
+                        session: sid,
+                        outcome,
+                        ..
+                    } if sid == *session => TurnEvent::Finished(outcome),
+                    EventKind::ApprovalRequested(row) if row.session == *session => {
+                        TurnEvent::Approval(row.approval)
+                    }
+                    EventKind::Lagged { .. } => TurnEvent::Lagged,
+                    EventKind::Shutdown => TurnEvent::Closed,
+                    _ => TurnEvent::Other,
+                }
+            }
+        }
+    }
+}
+
 /// One inbound event → one runtime turn → the turn's text.
 ///
 /// Authorization runs first: `access::authorize_source` decides whether this sender may talk to
@@ -2880,7 +3066,7 @@ struct SessionRoutes {
 /// attachment is fetched. Synthetic `internal` events (the raft wake bridge) are exempt — they are
 /// produced inside this process, not by a chat peer.
 fn turn(
-    handle: RuntimeHandle,
+    backend: GatewayBackend,
     routes: SessionRoutes,
     media_transport: SharedTransport,
     auth: Arc<IngressAuth>,
@@ -2935,11 +3121,14 @@ fn turn(
                 // open failure degrades to the per-key session rather than dropping the message.
                 let presence_session =
                     if event.source.chat_type == "dm" && event.source.detached_route.is_none() {
-                        routes
+                        match routes
                             .presence
                             .as_deref()
                             .and_then(|presence| presence.session())
-                            .and_then(|id| handle.open_session(&id).ok())
+                        {
+                            Some(id) => backend.open_session(&id).await,
+                            None => None,
+                        }
                     } else {
                         None
                     };
@@ -2947,7 +3136,7 @@ fn turn(
                     Some(session) => session,
                     None => {
                         let title = format!("{} · {}", event.source.platform, chat);
-                        handle.create_session(Some(title)).ok()?
+                        backend.create_session(title).await?
                     }
                 };
                 if let Ok(mut map) = routes.sessions.lock() {
@@ -2982,11 +3171,26 @@ fn turn(
         }
         let carried_images = !images.is_empty();
         let message = message_for_event(&event.text, images);
-        let mut events = handle.events();
-        if let Err(err) = handle.submit_message(&session, message) {
+        // Subscribed before the submit, on either backend: deltas published before the stream
+        // opens are gone.
+        let mut events = match backend.turn_events() {
+            Ok(events) => events,
+            Err(err) => {
+                eprintln!(
+                    "[gateway:{}] could not subscribe to the event stream ({err})",
+                    event.source.platform
+                );
+                return None;
+            }
+        };
+        if let Err(err) = backend
+            .submit_turn(&session, message, event.text.clone(), carried_images)
+            .await
+        {
             // The runtime refuses an attachment behind a busy session rather than running a turn
-            // without it. The gateway has a better option than dropping the turn: send the text
-            // on its own, which is exactly what it did before attachments existed.
+            // without it, and the hub cannot carry one at all. The gateway has a better option
+            // than dropping the turn: send the text on its own, which is exactly what it did
+            // before attachments existed.
             if !carried_images {
                 return None;
             }
@@ -2994,7 +3198,11 @@ fn turn(
                 "[gateway:{}] attachment could not be submitted ({err}); sending the text only",
                 event.source.platform
             );
-            if handle.submit(&session, event.text.clone()).is_err() {
+            if backend
+                .submit_text(&session, event.text.clone())
+                .await
+                .is_err()
+            {
                 return None;
             }
         }
@@ -3012,32 +3220,29 @@ fn turn(
         let mut incomplete = false;
         let mut lags = 0u32;
         loop {
-            match events.recv().await {
-                Ok(RuntimeEvent::StreamDelta {
-                    session: sid, text, ..
-                }) if sid == session => {
+            match events.next(&session).await {
+                TurnEvent::Delta(text) => {
                     reply.push_str(&text);
                     lags = 0;
                 }
-                Ok(RuntimeEvent::StreamReset { session: sid, .. }) if sid == session => {
-                    // A stop gate withdrew what was streamed; the replacement answer must not read
-                    // as a continuation of it.
+                // A stop gate withdrew what was streamed; the replacement answer must not read
+                // as a continuation of it.
+                TurnEvent::Reset => {
                     reply.clear();
                     lags = 0;
                 }
-                Ok(RuntimeEvent::MessageCommitted {
-                    session: sid,
-                    message,
-                }) if sid == session => {
+                TurnEvent::Committed(message) => {
                     reply_media.extend(assistant_media(&message));
                     turn_markers.observe(&message);
                     lags = 0;
                 }
-                Ok(RuntimeEvent::TurnFinished {
-                    session: sid,
-                    outcome,
-                    ..
-                }) if sid == session => {
+                // Hub-attached only: a pipe has no human to ask, so the approval is refused
+                // through the hub instead of stalling the turn.
+                TurnEvent::Approval(approval) => {
+                    backend.refuse_approval(approval).await;
+                    lags = 0;
+                }
+                TurnEvent::Finished(outcome) => {
                     // The verdict, not the activity: a failed turn has nothing to say, and a turn
                     // whose effect nobody could establish must not be spoken for either.
                     if matches!(
@@ -3050,11 +3255,8 @@ fn turn(
                     }
                     break;
                 }
-                Ok(RuntimeEvent::Shutdown) => break,
-                Ok(_) => {
-                    lags = 0;
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                TurnEvent::Closed => break,
+                TurnEvent::Lagged => {
                     incomplete = true;
                     lags += 1;
                     if lags > 32 {
@@ -3065,7 +3267,9 @@ fn turn(
                         return None;
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                TurnEvent::Other => {
+                    lags = 0;
+                }
             }
         }
         if incomplete {
@@ -3186,7 +3390,74 @@ fn query_value<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vikram_contracts::{ToolCall, Trust};
+    use vikram_contracts::{ToolCall, Trust, TurnId};
+
+    #[tokio::test]
+    async fn hub_wire_events_map_onto_the_turn_vocabulary() {
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let mut events = TurnEvents::Hub(rx);
+        let session = SessionId::new("ses-1");
+        let turn = TurnId::new("turn-1");
+        let wire = |event: EventKind| WireEvent { event, ts_ms: 0 };
+        tx.send(wire(EventKind::StreamDelta {
+            session: SessionId::new("ses-other"),
+            turn: turn.clone(),
+            text: "no".to_owned(),
+        }))
+        .await
+        .unwrap();
+        tx.send(wire(EventKind::StreamDelta {
+            session: session.clone(),
+            turn: turn.clone(),
+            text: "yes".to_owned(),
+        }))
+        .await
+        .unwrap();
+        tx.send(wire(EventKind::StreamReset {
+            session: session.clone(),
+            turn: turn.clone(),
+        }))
+        .await
+        .unwrap();
+        tx.send(wire(EventKind::Lagged { missed: 3 }))
+            .await
+            .unwrap();
+        tx.send(wire(EventKind::ApprovalRequested(
+            vikram_link::wire::ApprovalRow {
+                approval: ApprovalId::new("ap-1"),
+                session: session.clone(),
+                verb: "shell.run".to_owned(),
+                resource: "ls".to_owned(),
+                reason: "because".to_owned(),
+                amendment: None,
+            },
+        )))
+        .await
+        .unwrap();
+        tx.send(wire(EventKind::TurnFinished {
+            session: session.clone(),
+            turn,
+            state: vikram_runtime::types::TurnState::Idle,
+            outcome: vikram_runtime::types::TurnOutcome::Completed,
+        }))
+        .await
+        .unwrap();
+
+        assert!(
+            matches!(events.next(&session).await, TurnEvent::Other),
+            "another session's delta is not this turn's"
+        );
+        assert!(matches!(events.next(&session).await, TurnEvent::Delta(ref text) if text == "yes"));
+        assert!(matches!(events.next(&session).await, TurnEvent::Reset));
+        assert!(matches!(events.next(&session).await, TurnEvent::Lagged));
+        assert!(
+            matches!(events.next(&session).await, TurnEvent::Approval(ref id) if id.as_str() == "ap-1")
+        );
+        assert!(matches!(
+            events.next(&session).await,
+            TurnEvent::Finished(vikram_runtime::types::TurnOutcome::Completed)
+        ));
+    }
 
     #[test]
     fn configuration_names_are_read_from_the_environment() {
