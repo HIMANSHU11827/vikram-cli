@@ -179,14 +179,18 @@ async fn run_prepared(
 ) -> Result<Outcome, String> {
     let started = Instant::now();
     // A live hub on this machine owns the runtime this turn belongs to, so the turn goes there
-    // instead of booting a second one. Attachments have no link route yet, so those stay in
-    // process.
-    if sources.is_empty()
-        && let Some(client) = crate::hub::attach()
-    {
+    // instead of booting a second one.
+    if let Some(client) = crate::hub::attach() {
+        let title_text = message.clone();
+        let full = if sources.is_empty() {
+            Message::user(message)
+        } else {
+            Message::user_with_images(message, sources)
+        };
         return run_attached(
             client,
-            message,
+            title_text,
+            full,
             fresh,
             session,
             sink,
@@ -356,7 +360,8 @@ async fn apply_verify_hub(
 #[allow(clippy::too_many_arguments)]
 async fn run_attached(
     client: Client,
-    message: String,
+    title_text: String,
+    message: Message,
     fresh: bool,
     session: Option<SessionId>,
     sink: Sink,
@@ -366,7 +371,7 @@ async fn run_attached(
 ) -> Result<Outcome, String> {
     let session = open_hub_session(
         &client,
-        Some(&session_title(&message)),
+        Some(&session_title(&title_text)),
         session,
         None,
         fresh,
@@ -378,9 +383,11 @@ async fn run_attached(
         Sink::Plain => Box::new(PlainSurface::stdio()),
         Sink::Json => Box::new(JsonSurface::stdout(session.as_str(), None)),
     };
-    let text = message.clone();
     let target = session.clone();
-    hub_call(client.clone(), move |client| client.submit(&target, &text)).await?;
+    hub_call(client.clone(), move |client| {
+        client.submit_message(&target, &message)
+    })
+    .await?;
     let outcome = stream_turn_hub(client, &session, &mut events, surface.as_mut(), capture).await?;
     let evidence = CompletionEvidence::default();
     if sink == Sink::Json {

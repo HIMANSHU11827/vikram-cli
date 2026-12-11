@@ -2898,9 +2898,9 @@ struct SessionRoutes {
 }
 
 /// The runtime a gateway turn runs on: this process's own, or the hub's when one is live on
-/// this machine. The hub arm has no image route, so an attachment turn degrades to text-only
-/// there (the same degradation the busy-session path already takes), and approvals seen on
-/// the wire are refused rather than left waiting on a human this pipe does not have.
+/// this machine. The hub arm carries the whole message, image blocks included (within the
+/// link's request-body ceiling), and approvals seen on the wire are refused rather than left
+/// waiting on a human this pipe does not have.
 #[derive(Clone)]
 enum GatewayBackend {
     Runtime(RuntimeHandle),
@@ -2935,20 +2935,17 @@ impl GatewayBackend {
         &self,
         session: &SessionId,
         message: Message,
-        fallback: String,
-        carried_images: bool,
+        _fallback: String,
+        _carried_images: bool,
     ) -> Result<(), String> {
         match self {
             Self::Runtime(handle) => handle
                 .submit_message(session, message)
                 .map_err(|err| err.to_string()),
             Self::Hub(client) => {
-                if carried_images {
-                    return Err("the hub has no image route".to_owned());
-                }
                 let session = session.clone();
                 crate::chat::hub_call(client.clone(), move |client| {
-                    client.submit(&session, &fallback)
+                    client.submit_message(&session, &message)
                 })
                 .await
             }

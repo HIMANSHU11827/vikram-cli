@@ -21,7 +21,7 @@
 //! * Hub attached — a terminal (or standalone companion) is already serving this home:
 //!   no runtime is booted here, the overlay is fed over the hub's event stream, and typed
 //!   turns, voice, Stop and approvals go back through the hub client into the presence
-//!   session. Screen-capture Look has no hub route yet and stays in-process only.
+//!   session, screen capture included.
 //! * TUI companion toggle (`/companion`, the settings row) — `settings::activate` in this crate
 //!   still uses the older topology: it binds a loopback `vikram_link::Server` with a per-run
 //!   secret and spawns the overlay binary with `--connect`. It predates [`direct`] and was left
@@ -459,6 +459,15 @@ impl SessionBackend {
         }
     }
 
+    fn submit_message(&self, id: &SessionId, message: &Message) -> Result<(), String> {
+        match self {
+            Self::Runtime(handle) => handle
+                .submit_message(id, message.clone())
+                .map_err(|error| error.to_string()),
+            Self::Hub(client) => client.submit_message(id, message),
+        }
+    }
+
     fn cancel(&self, id: &SessionId) -> Result<(), String> {
         match self {
             Self::Runtime(handle) => handle.cancel(id).map_err(|error| error.to_string()),
@@ -716,7 +725,7 @@ pub fn run(config: Config, args: CompanionArgs) -> Result<(), String> {
         // second one beside the hosting surface's. `standalone` hosts a hub of its own when
         // none is live, which is the fallback below.
         if let Some(client) = crate::hub::attach() {
-            return attached(config, args, mode, voice, client);
+            return attached(config, args, mode, voice, capture, client);
         }
         standalone(config, args, mode, voice, capture)
     }
@@ -822,6 +831,7 @@ fn attached(
     args: CompanionArgs,
     mode: CompanionMode,
     voice: Arc<VoiceLevels>,
+    capture: bool,
     client: HubClient,
 ) -> Result<(), String> {
     let source = Source::Channel(client.events()?);
@@ -839,8 +849,7 @@ fn attached(
         }
     };
     println!("vikram companion: attached to the hub runtime; this run boots none of its own");
-    // No capture: Look submits an image turn, and the hub has no image route yet.
-    present(&args, mode, source, voice, control, false)
+    present(&args, mode, source, voice, control, capture)
 }
 
 /// `vikram companion` with no `--with-tui`: the runtime on a tokio runtime of its own, the overlay on
@@ -974,10 +983,7 @@ fn on_path(name: &str) -> bool {
 /// block (the runtime's own image path), and the turn asks for a description. Nothing is written
 /// to disk, and the capture happens only when the operator presses the row.
 #[cfg(target_os = "linux")]
-fn look_at_screen(
-    handle: &vikram_runtime::RuntimeHandle,
-    session: &SessionId,
-) -> Result<(), String> {
+fn look_at_screen(backend: &SessionBackend, session: &SessionId) -> Result<(), String> {
     use base64::Engine;
     let output = std::process::Command::new("grim")
         // 0.75 keeps a 4K capture inside the runtime's attachment limit without making text
@@ -999,9 +1005,7 @@ fn look_at_screen(
         "This is my screen. Tell me what you see, and ask before acting on it.",
         vec![ImageSource::data("image/png", encoded)],
     );
-    handle
-        .submit_message(session, message)
-        .map_err(|error| error.to_string())
+    backend.submit_message(session, &message)
 }
 
 /// The way back from the sphere: typed text and Stop, applied to the same presence session the
@@ -1054,21 +1058,13 @@ fn controller_backend(
                             eprintln!("companion: could not stop the turn ({error})");
                         }
                     }
-                    Control::Look => match (&backend, session.as_ref()) {
-                        (SessionBackend::Runtime(handle), Some(id)) => {
-                            if let Err(error) = look_at_screen(handle, id) {
+                    Control::Look => match session.as_ref() {
+                        Some(id) => {
+                            if let Err(error) = look_at_screen(&backend, id) {
                                 eprintln!("companion: look failed ({error})");
                             }
                         }
-                        // A screen capture is an image turn, and the link has no image
-                        // route yet; the attached sphere hides the button instead.
-                        (SessionBackend::Hub(_), Some(_)) => {
-                            eprintln!(
-                                "companion: look needs the in-process runtime; the hub has \
-                                 no image route yet"
-                            );
-                        }
-                        _ => eprintln!("companion: no session to look from"),
+                        None => eprintln!("companion: no session to look from"),
                     },
                     Control::Approval { id, allow } => {
                         if let Err(error) =
