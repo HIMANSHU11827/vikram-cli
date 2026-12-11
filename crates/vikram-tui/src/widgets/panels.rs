@@ -12,11 +12,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-use vikram_runtime::types::{BotState, NoticeLevel, TaskState};
+use vikram_runtime::types::{BotState, TaskState};
 
-use crate::app::{
-    ActivityKind, App, BotClick, Focus, InspectorKind, Overlay, Selection, SessionView, TabHit,
-};
+use crate::app::{App, BotClick, Focus, InspectorKind, Overlay, Selection, SessionView, TabHit};
 use crate::theme::{StatusSegment, Theme};
 
 use super::preview;
@@ -420,66 +418,39 @@ pub fn bots_panel(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-pub fn plasma(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
-    if area.height == 0 || area.width == 0 {
+/// A warning or an error as a compact toast at the right edge, the way OpenCode surfaces a
+/// failure: a short box, not a full-width banner. The rest of the row stays quiet, so the message
+/// reads as an interruption rather than as chrome. It ages out on `Notice::TTL` like every notice;
+/// the full record stays in the history.
+pub fn notice_toast(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    if area.height == 0 || area.width < 20 {
         return;
     }
-
-    let width = area.width as usize;
-    let busy = app.sessions.iter().any(|session| session.is_busy());
-    let pulse = if busy {
-        format!(" {} ", app.plasma_frame())
-    } else {
-        format!(" {} ", theme.separator())
+    let Some(notice) = app.live_notice() else {
+        return;
     };
-    let pulse_style = if busy {
-        Style::default().fg(theme.accent)
-    } else {
-        theme.frame()
+    let style = theme.notice_style(notice.level);
+    let glyph = if theme.ascii { "!" } else { "▲" };
+    let room = area.width.saturating_sub(8) as usize;
+    let text = clip(&notice.text, room, theme.ascii);
+    let width = (UnicodeWidthStr::width(text.as_str()) + 5).min(area.width as usize) as u16;
+    let rect = Rect {
+        x: area.x + area.width - width,
+        y: area.y,
+        width,
+        height: 1,
     };
-
-    let running_tool = app.display_session().and_then(|session| {
-        session
-            .activity
-            .iter()
-            .rev()
-            .find(|activity| activity.kind == ActivityKind::Tool && activity.ok.is_none())
-    });
-
-    let (text, style) = if let Some(tool) = running_tool {
-        (tool.text.clone(), Style::default().fg(theme.tool))
-    } else if let Some(notice) = app
-        .live_notice()
-        .filter(|notice| matches!(notice.level, NoticeLevel::Warn | NoticeLevel::Error))
-    {
-        // A warning or an error outranks the stream: "retrying in 2.0s" and "rate limited" are the
-        // answer to why the clock is moving with nothing in the pane, and burying them under
-        // "receiving" leaves the operator with no explanation at all.
-        (notice.text.clone(), theme.notice_style(notice.level))
-    } else if app.display_session().is_some_and(|s| s.streaming.is_some()) {
-        (
-            format!("{} receiving", app.thinking_frame()),
-            Style::default().fg(theme.accent),
-        )
-    } else if let Some(notice) = app.live_notice() {
-        (notice.text.clone(), theme.notice_style(notice.level))
-    } else {
-        ("ready".to_owned(), theme.muted())
-    };
-
-    let budget = width.saturating_sub(pulse.width() + 2);
-    let text = clip(&text, budget, theme.ascii);
-    let filler = width.saturating_sub(pulse.width() + text.width());
-
-    let mut spans = vec![Span::styled(pulse, pulse_style), Span::styled(text, style)];
-    if filler > 1 {
-        spans.push(Span::styled(
-            format!(" {}", theme.separator().repeat(filler - 1)),
-            theme.frame(),
-        ));
-    }
-
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    frame
+        .buffer_mut()
+        .set_style(rect, Style::default().bg(theme.panel));
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(format!(" {glyph} "), style),
+            Span::styled(text, style),
+        ]))
+        .style(Style::default().bg(theme.panel)),
+        rect,
+    );
 }
 
 /// The plan, as one row: what the agent says it is doing right now. `None` when the session has no
@@ -548,289 +519,209 @@ fn context_style(pressure: ContextPressure, theme: &Theme) -> Style {
     }
 }
 
-/// The one-line steer/queue strip that sits on the composer's spare row, immediately above the
-/// status bar. The text is clipped to the terminal width and the clip marks itself, so a long
-/// instruction can never be mistaken for the whole of one.
+/// The one-line status row under the composer, shaped like OpenCode's: the plasma pulse leads the
+/// left group, followed by the working directory (or the interrupt key while a turn runs); the
+/// subagent count, the context figure, and the command palette sit on the right. The pulse alone
+/// carries busy/rest; counters and clocks live in the transcript's message headers or the sidebar,
+/// so nothing here is a total.
 pub fn status_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     if area.height == 0 || area.width == 0 {
         return;
     }
 
-    // The status line is the top row of the bottom bar, so it wears the bar's surface rather than
-    // the app background. Without this the composer, the facts and the hints stack as three tones
-    // and the bottom of the screen reads as three separate strips.
     frame
         .buffer_mut()
         .set_style(area, Style::default().bg(theme.surface));
 
     let sep = if theme.ascii { " . " } else { " · " };
-    let pipe = if theme.ascii { " | " } else { " │ " };
+    let busy = app
+        .display_session()
+        .is_some_and(|session| session.is_busy());
 
-    // Left group: model/runtime metrics.
-    let mut left: Vec<Span> = Vec::new();
-
-    // ☤ Active model
-    let model_glyph = if theme.ascii { "@" } else { "☤" };
-    let model = app
-        .metrics
-        .model
-        .clone()
-        .or_else(|| app.display_session().and_then(|s| s.model.clone()))
-        .unwrap_or_else(|| "unset".to_owned());
-    // The whole identifier is shown wherever it fits: `nvidia/nemotron-3.5` is not the name of
-    // anything, and the vendor prefix is the first thing an operator reads. The line as a whole is
-    // still clipped to the terminal below, so a narrow window drops segments instead of wrapping.
-    left.push(Span::styled(
-        format!("{model_glyph} {}", clip(&model, 40, theme.ascii)),
-        theme.status_style(StatusSegment::Value),
-    ));
-
-    // Voice mode is a standing state, not an event: an operator glancing at the bar must be able
-    // to tell whether the microphone is open. Nothing is drawn when it is off.
-    if app.voice_mode {
-        let mic = if theme.ascii { "mic" } else { "◉" };
-        left.push(Span::raw(sep.to_owned()));
+    // Left: the plasma pulse first (the only busy word this row needs), then while a turn runs the
+    // one key that stops it, or where this session lives at rest.
+    let pulse = if busy {
+        app.plasma_frame()
+    } else {
+        theme.separator()
+    };
+    let pulse_style = if busy {
+        Style::default().fg(theme.accent)
+    } else {
+        theme.frame()
+    };
+    let mut left: Vec<Span> = vec![Span::styled(pulse.to_owned(), pulse_style)];
+    left.push(Span::raw(" "));
+    if app.overlay.is_some() {
         left.push(Span::styled(
-            format!("{mic} voice"),
-            theme.status_style(StatusSegment::Label),
+            "esc ",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
         ));
+        left.push(Span::styled("close", theme.muted()));
+    } else if busy {
+        left.push(Span::styled(
+            "esc ",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+        left.push(Span::styled("interrupt", theme.muted()));
+    } else {
+        let cwd = app
+            .display_session()
+            .map(|session| session.cwd.clone())
+            .unwrap_or_else(|| app.workspace_root.clone());
+        left.push(Span::styled(short_cwd(&cwd), theme.muted()));
     }
 
-    // Sleep is drawn for the same reason and for a sharper one: a quiet assistant and a broken one
-    // look identical from the outside, so the bar has to say which of the two this is. Awake draws
-    // nothing — the absence of the segment is the normal state, not a missing signal.
-    if let Some(state) = app.presence.as_deref() {
-        let (glyph, word) = match state {
-            "asleep" if theme.ascii => ("zzz", "asleep"),
-            "asleep" => ("◌", "asleep"),
-            "dozing" if theme.ascii => ("nap", "dozing"),
-            "dozing" => ("◐", "dozing"),
-            _ => ("", ""),
-        };
-        if !glyph.is_empty() {
-            left.push(Span::raw(sep.to_owned()));
-            left.push(Span::styled(
-                format!("{glyph} {word}"),
-                theme.status_style(StatusSegment::Label),
-            ));
-        }
-    }
+    // Right: only the standing facts that change a decision. Separators sit between items, never
+    // at the head of the group. `working`/`idle` is not printed at all; the pulse says which.
+    let mut right: Vec<Span> = Vec::new();
 
-    // A worker still holding work is the one thing the bar must show: its turn can end and its
-    // report arrive later, so the panel is not where an operator would notice it first. Finished
-    // workers draw nothing.
     let busy_workers = app
         .workers
         .iter()
         .filter(|worker| worker.status == "running" || worker.status == "partial")
         .count();
     if busy_workers > 0 {
-        let glyph = if theme.ascii { "w" } else { "⚙" };
-        left.push(Span::raw(sep.to_owned()));
-        left.push(Span::styled(
-            format!("{glyph} {busy_workers} worker"),
-            theme.status_style(StatusSegment::Label),
+        if !right.is_empty() {
+            right.push(Span::styled(sep.to_owned(), theme.frame()));
+        }
+        right.push(Span::styled(
+            format!(
+                "{} {busy_workers} subagent",
+                if theme.ascii { "v" } else { "↓" }
+            ),
+            theme.muted(),
         ));
     }
 
-    // ctx — the boxed meter is drawn in every state, because the shape is what an operator reads at
-    // a glance: how full, and how close to full. What changes behind it is the figure. A window the
-    // provider reported gets a percentage; a window nobody reported gets the measured count instead,
-    // since a share of an invented denominator would be a number with no meaning. A tilde says the
-    // count is the estimator's, an asterisk says the window itself was assumed.
-    // A fresh session has no transcript of its own; its "context" is the static tool/system
-    // baseline, and showing 14k tokens before the operator has typed anything reads as waste.
-    // The meter appears with the first message (or a running turn).
+    if app.voice_mode {
+        if !right.is_empty() {
+            right.push(Span::styled(sep.to_owned(), theme.frame()));
+        }
+        right.push(Span::styled(
+            format!("{} voice", if theme.ascii { "mic" } else { "◉" }),
+            theme.muted(),
+        ));
+    }
+    if let Some(state) = app.presence.as_deref() {
+        let word = match state {
+            "asleep" => Some(if theme.ascii {
+                "zzz asleep"
+            } else {
+                "◌ asleep"
+            }),
+            "dozing" => Some(if theme.ascii {
+                "nap dozing"
+            } else {
+                "◐ dozing"
+            }),
+            _ => None,
+        };
+        if let Some(word) = word {
+            if !right.is_empty() {
+                right.push(Span::styled(sep.to_owned(), theme.frame()));
+            }
+            right.push(Span::styled(word, theme.muted()));
+        }
+    }
+
+    // The context figure appears with the first message (or a running turn); before that the static
+    // tool baseline would read as waste. OpenCode prints `14,800 (87%)`; `~` marks an estimated
+    // count and `*` an assumed window.
     let show_context = app
         .display_session()
         .is_some_and(|session| !session.messages.is_empty())
         || app.metrics.turn_elapsed_ms.is_some();
+    if !right.is_empty() {
+        right.push(Span::styled(sep.to_owned(), theme.frame()));
+    }
     if show_context {
-        if let Some(ratio) = app.metrics.context_ratio() {
-            let bar = context_bar(ratio, 10, theme);
-            let approx = if app.metrics.context_measured {
-                ""
-            } else {
-                "~"
-            };
-            let assumed = if app.metrics.context_limit_assumed {
-                "*"
-            } else {
-                ""
-            };
-            let figure = if app.metrics.context_limit_assumed {
-                format!("{}{assumed}", human(app.metrics.context_used))
-            } else {
-                let pct = (f64::from(ratio) * 100.0).round() as u64;
-                format!("{approx}{pct}%{assumed}")
-            };
-            let pressure = context_pressure(ratio);
-            let style = context_style(pressure, theme);
-            let label_style = if pressure == ContextPressure::Normal {
-                theme.status_style(StatusSegment::Label)
-            } else {
-                style
-            };
-            left.push(Span::raw(sep.to_owned()));
-            left.push(Span::styled("ctx ", label_style));
-            left.push(Span::styled(format!("[{bar}] {figure}"), style));
-        } else if app.metrics.context_used > 0 {
-            // Nothing to fill the box with, not even an assumed window, so it is not drawn: an empty
-            // frame beside a real figure would read as zero usage rather than as an unknown window.
-            left.push(Span::raw(sep.to_owned()));
-            left.push(Span::styled(
-                "ctx ",
-                theme.status_style(StatusSegment::Label),
-            ));
-            left.push(Span::styled(
-                format!("{} tok", human(app.metrics.context_used)),
-                theme.status_style(StatusSegment::Value),
-            ));
-        }
-    }
-
-    // ◷ the turn timer. It exists only while a turn is running, and that is the point: a second
-    // clock beside it that also ran between turns would make two numbers move at once and neither
-    // would say which question it answers.
-    if let Some(turn) = app.metrics.turn_elapsed_ms {
-        let turn_glyph = if theme.ascii { "o" } else { "◷" };
-        left.push(Span::raw(sep.to_owned()));
-        left.push(Span::styled(
-            format!("{turn_glyph} {}", duration(turn)),
-            theme.status_style(StatusSegment::Value),
+        right.push(Span::styled(
+            "ctx ",
+            theme.status_style(StatusSegment::Label),
         ));
-    }
-
-    // ⏱ the session clock — drawn in every state, because a segment that appears and disappears
-    // makes the whole line jump and an operator cannot tell at a glance whether the machine is idle
-    // or the number is missing. It measures the session, not the turn, so it never resets on send.
-    left.push(Span::raw(sep.to_owned()));
-    let t_glyph = if theme.ascii { "T" } else { "⏱" };
-    left.push(Span::styled(
-        format!("{t_glyph} {}", duration(app.metrics.elapsed_ms)),
-        theme.status_style(StatusSegment::Value),
-    ));
-
-    // ↑ throughput — same rule. Before a turn has produced a rate the segment says so instead of
-    // leaving a gap, so the line keeps its shape and the figure is never invented.
-    left.push(Span::raw(sep.to_owned()));
-    let up_glyph = if theme.ascii { "^" } else { "↑" };
-    let rate = app
-        .metrics
-        .tokens_per_sec
-        .map(|rate| format!("{up_glyph} {rate:.0} t/s"))
-        .unwrap_or_else(|| format!("{up_glyph} -- t/s"));
-    left.push(Span::styled(rate, theme.status_style(StatusSegment::Value)));
-
-    // Everything above this line is the sentence about this session and it is not negotiable: a
-    // clock that vanishes when the terminal narrows is worse than no clock, because the operator
-    // reads its absence as stillness. What gives way is the totals column on the right, which
-    // survives in the status bar's other forms and is the one thing nobody reads mid-turn.
-
-    // Right group: system counts.
-    let mut right: Vec<Span> = Vec::new();
-    let bg_glyph = if theme.ascii { ">" } else { "⏵" };
-    right.push(Span::styled(
-        format!("{bg_glyph} Background {}", app.active_task_count()),
-        theme.status_style(StatusSegment::Value),
-    ));
-    right.push(Span::raw(sep.to_owned()));
-    let mcp_glyph = if theme.ascii { "#" } else { "⌘" };
-    right.push(Span::styled(
-        format!("{mcp_glyph} MCP {}", app.metrics.mcp_connected),
-        theme.status_style(StatusSegment::Value),
-    ));
-    right.push(Span::raw(sep.to_owned()));
-    let plug_glyph = if theme.ascii { "+" } else { "⧉" };
-    right.push(Span::styled(
-        format!("{plug_glyph} Plugins {}", app.metrics.plugins_loaded),
-        theme.status_style(StatusSegment::Value),
-    ));
-    right.push(Span::raw(sep.to_owned()));
-    // The bot count wears the same marker the panel does. `◇` was a borrowed diamond: it said
-    // nothing about bots, and it changed shape the moment one existed versus none. The turning set
-    // is the mark this app uses for its own work, so the status bar and the panel agree.
-    let agent_glyph = app.bot_mark();
-    right.push(Span::styled(
-        format!("{agent_glyph} Bots {}", app.bots.len()),
-        theme.status_style(StatusSegment::Value),
-    ));
-
-    // The line opens with the posture and never with a message. A notice sat here for a while and
-    // every segment after it shifted whenever one arrived — a status line that changes shape is one
-    // the eye has to find again on each frame, and the message outranked the facts the row exists to
-    // report. Notices are still recorded; they are simply not this row's business.
-    let mut spans: Vec<Span> = Vec::new();
-    // The permission method, early in the line so a narrow terminal still shows it: an operator must
-    // be able to see that something is approving without asking. The label is the readable name; the
-    // config spelling stays inside `as_str` where the settings file and journal keep it.
-    let shield = if theme.ascii { "!" } else { "⛨" };
-    spans.push(Span::styled(
-        format!("{shield} {}", app.mode.label()),
-        theme.status_style(if app.mode.auto_approves() {
-            StatusSegment::Accent
+        let approx = if app.metrics.context_measured {
+            ""
         } else {
-            StatusSegment::Value
-        }),
-    ));
-    // Counts give way before the sentence does. The column stays when there is room for it, and
-    // when there is not, whole segments drop from the right end rather than letting the sentence
-    // that describes the session be cut in the middle.
-    let fixed_w: usize = spans.iter().map(|span| span.content.width()).sum::<usize>() + sep.width();
-    let left_w: usize = left.iter().map(|span| span.content.width()).sum();
-    while !right.is_empty() {
-        let right_w: usize = right.iter().map(|span| span.content.width()).sum();
-        if fixed_w + left_w + right_w + 3 <= area.width as usize {
-            break;
+            "~"
+        };
+        let assumed = if app.metrics.context_limit_assumed {
+            "*"
+        } else {
+            ""
+        };
+        let tokens = format!("{approx}{}", grouped(app.metrics.context_used));
+        match app.metrics.context_ratio() {
+            Some(ratio) => {
+                let pct = (f64::from(ratio) * 100.0).round() as u64;
+                right.push(Span::styled(
+                    format!("{tokens} ({pct}%){assumed}"),
+                    context_style(context_pressure(ratio), theme),
+                ));
+            }
+            None => right.push(Span::styled(
+                format!("{tokens}{assumed}"),
+                theme.status_style(StatusSegment::Value),
+            )),
         }
-        right.truncate(right.len().saturating_sub(2));
+    } else {
+        right.push(Span::styled("ctx --", theme.muted()));
     }
-    let right_w: usize = right.iter().map(|span| span.content.width()).sum();
 
-    spans.push(Span::raw(sep.to_owned()));
+    if !right.is_empty() {
+        right.push(Span::styled(sep.to_owned(), theme.frame()));
+    }
+    right.push(Span::styled("ctrl+p commands", theme.muted()));
+
+    let left_text: String = left.iter().map(|span| span.content.as_ref()).collect();
+    let right_text: String = right.iter().map(|span| span.content.as_ref()).collect();
+    let left_w = left_text.width();
+    let right_w = right_text.width();
+    let width = area.width as usize;
+
+    // Left margin, then the right group flush to the far edge. On a narrow row the right group is
+    // clipped from its left end last: the palette hint and the context figure are the facts that
+    // survive longest.
+    let mut spans: Vec<Span> = vec![Span::raw(" ")];
     spans.extend(left);
-    // The counts belong on the right margin: they are totals, not part of the sentence about what
-    // this session is doing. Pinned to the edge they land in the same place on every frame, so the
-    // eye stops having to hunt for them. When the line is too narrow to give them their own column,
-    // they follow the sentence behind a pipe instead.
-    let lead_w: usize = spans.iter().map(|span| span.content.width()).sum();
-    let pad = (area.width as usize)
-        .saturating_sub(lead_w)
-        .saturating_sub(right_w);
-    if pad >= 3 {
-        spans.push(Span::raw(" ".repeat(pad)));
+    let used = 1 + left_w;
+    if used + right_w < width {
+        spans.push(Span::raw(" ".repeat(width - used - right_w)));
+        spans.extend(right);
+    } else if used + 1 < width {
+        spans.push(Span::raw(" ".repeat(width - used - 1)));
         spans.extend(right);
     } else {
-        spans.push(Span::styled(pipe, theme.frame()));
         spans.extend(right);
     }
 
-    // Clip to width (single logical line).
     let mut used = 0usize;
     let mut out: Vec<Span> = Vec::new();
     for span in spans {
-        let w = span.content.width();
-        if used + w > area.width as usize {
+        let span_w = span.content.width();
+        if used + span_w > width {
             break;
         }
-        used += w;
+        used += span_w;
         out.push(span);
     }
     frame.render_widget(Paragraph::new(Line::from(out)), area);
 }
 
-fn context_bar(ratio: f32, width: usize, theme: &Theme) -> String {
-    let filled = ((ratio.clamp(0.0, 1.0) * width as f32).round() as usize).min(width);
-    let (full, empty) = if theme.ascii {
-        ('#', '-')
-    } else {
-        ('█', '░')
-    };
-    let mut out = String::with_capacity(width);
-    for index in 0..width {
-        out.push(if index < filled { full } else { empty });
+/// A path with the home directory folded to `~`. OpenCode shows the working directory in the same
+/// corner; the full path is still one `/status` away.
+fn short_cwd(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy();
+    if let Ok(home) = std::env::var("HOME")
+        && let Some(rest) = text.strip_prefix(&home)
+    {
+        return format!("~{rest}");
     }
-    out
+    text.into_owned()
 }
 
 pub fn suggestions_popup(frame: &mut Frame, anchor: Rect, app: &mut App, theme: &Theme) {
@@ -1116,19 +1007,12 @@ pub fn overlay(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     }
 
     if let Overlay::Picker(picker) = &current {
-        // A chooser is a full-width sheet above the composer, the way OpenCode draws one: a title,
-        // the filter with its count, the rows, and the keys. No frame and no fixed width: a model
-        // name and its detail get the columns they need instead of being clipped to a dialog.
-        let title = match picker.kind {
-            crate::widgets::PickerKind::Model => "Search models",
-            crate::widgets::PickerKind::Command => "Commands",
-            crate::widgets::PickerKind::Provider => "Search providers",
-            crate::widgets::PickerKind::Mcp => "Search integrations",
-            _ => picker.title.as_str(),
-        };
+        // The chooser is a sheet attached to the composer, not a dialog floating mid-screen: its
+        // bottom edge is the top of the typing bar, so the list and the field it fills read as one
+        // surface. The search lives in the header; the status row underneath still says the state.
         let width = area.width;
         let body = crate::widgets::picker_body(picker, theme, width);
-        let height = (body.lines.len() as u16 + 1).min(area.height);
+        let height = (body.lines.len() as u16).min(area.height);
         let rect = Rect {
             x: area.x,
             y: area.y + area.height.saturating_sub(height),
@@ -1139,20 +1023,7 @@ pub fn overlay(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
         frame
             .buffer_mut()
             .set_style(rect, Style::default().bg(theme.surface));
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                format!(" {title}"),
-                Style::default()
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD),
-            ))),
-            Rect { height: 1, ..rect },
-        );
-        let inner = Rect {
-            y: rect.y + 1,
-            height: rect.height.saturating_sub(1),
-            ..rect
-        };
+        let inner = Rect { y: rect.y, ..rect };
         frame.render_widget(Paragraph::new(body.lines), inner);
 
         // The rows, so a click can name one. `first_row` is the only thing that knows where the
@@ -1998,6 +1869,20 @@ fn ratio_bar(ratio: f32, width: usize, theme: &Theme) -> String {
     out
 }
 
+/// `14_800` → `14,800`. The context figure is exact, so it is grouped rather than abbreviated —
+/// the same shape OpenCode prints in its footer.
+fn grouped(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn human(value: u64) -> String {
     if value < 1_000 {
         return value.to_string();
@@ -2006,21 +1891,6 @@ fn human(value: u64) -> String {
         return format!("{:.1}k", value as f64 / 1_000.0);
     }
     format!("{:.1}M", value as f64 / 1_000_000.0)
-}
-
-/// A span of time at the resolution a status line can use: seconds under a minute, then minutes
-/// and seconds, then hours and minutes. The unit is always named, because `5` beside a box tells
-/// nobody whether the machine has been up for five seconds or five hours.
-fn duration(ms: u64) -> String {
-    let total = ms / 1000;
-    let (hours, minutes, seconds) = (total / 3600, (total % 3600) / 60, total % 60);
-    if hours > 0 {
-        format!("{hours}h{minutes:02}m")
-    } else if minutes > 0 {
-        format!("{minutes}m{seconds:02}s")
-    } else {
-        format!("{seconds}s")
-    }
 }
 
 fn indent(line: Line<'static>, prefix: &str) -> Line<'static> {
@@ -2121,7 +1991,6 @@ pub fn selection_overlay(frame: &mut Frame, selection: Selection) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::Activity;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use vikram_contracts::{ApprovalId, BotId, Message, SessionId};
@@ -2321,32 +2190,20 @@ mod tests {
     }
 
     #[test]
-    fn plasma_reports_the_running_tool_then_falls_back() {
+    fn a_warning_wears_a_compact_toast_at_the_right_edge() {
         let mut app = app_with_default_bots();
-        app.sessions[0].activity.push(Activity {
-            kind: ActivityKind::Tool,
-            text: "shell · cargo test".to_owned(),
-            call: None,
-            ok: None,
-            expanded: false,
-        });
-        let theme = Theme::new(false);
-        let rendered = draw(50, 1, |frame| plasma(frame, frame.area(), &app, &theme));
-        assert!(rendered.contains("cargo test"), "got {rendered}");
-
-        app.sessions[0].activity[0].ok = Some(true);
-        let rendered = draw(50, 1, |frame| plasma(frame, frame.area(), &app, &theme));
-        assert!(rendered.contains("ready"), "got {rendered}");
-    }
-
-    #[test]
-    fn plasma_surfaces_the_latest_notice() {
-        let mut app = app_with_default_bots();
-        app.push_notice(NoticeLevel::Warn, "approval pending");
+        app.push_notice(NoticeLevel::Warn, "runtime health unhealthy");
         let rendered = draw(50, 1, |frame| {
-            plasma(frame, frame.area(), &app, &Theme::new(false))
+            notice_toast(frame, frame.area(), &app, &Theme::new(false))
         });
-        assert!(rendered.contains("approval pending"), "got {rendered}");
+        assert!(
+            rendered.contains("runtime health unhealthy"),
+            "the toast must name the failure: {rendered}"
+        );
+        assert!(
+            rendered.starts_with("  "),
+            "a toast starts at the right edge, not as a full-width banner: {rendered:?}"
+        );
     }
 
     #[test]
@@ -2360,34 +2217,62 @@ mod tests {
     }
 
     #[test]
-    fn status_bar_labels_the_permission_method_in_force() {
+    fn the_status_bar_opens_with_the_working_directory_at_rest() {
         let mut app = app_with_default_bots();
-        app.mode = vikram_contracts::PermissionMode::Ask;
-        let asked = draw(130, 1, |frame| {
+        let idle = draw(130, 1, |frame| {
             status_bar(frame, frame.area(), &app, &Theme::new(false))
         });
         assert!(
-            asked.contains("Ask"),
-            "the row must name the readable method, not the config spelling: {asked}"
+            !idle.contains("idle") && !idle.contains("working"),
+            "the state word is gone; the pulse carries it: {idle}"
         );
-        app.mode = vikram_contracts::PermissionMode::Bypass;
-        let bypassed = draw(130, 1, |frame| {
+        // The resting mark leads the left group, ahead of the directory, and the right group opens
+        // with a fact rather than a separator dangling at its head.
+        let mark = idle
+            .find(Theme::new(false).separator())
+            .expect("the resting mark is missing");
+        let cwd = idle.find("/work").expect("the directory is missing");
+        assert!(mark < cwd, "the mark must lead the row: {idle}");
+        assert!(
+            !idle.contains("· ctx"),
+            "the context figure carries no leading separator: {idle}"
+        );
+        assert!(
+            idle.contains("ctrl+p commands"),
+            "the palette hint is missing: {idle}"
+        );
+        assert!(
+            !idle.contains("enter send"),
+            "the key legend is gone; the composer is the only place Enter is described: {idle}"
+        );
+        assert!(
+            !idle.contains("Accept edit"),
+            "the posture lives in the composer now, not the bar: {idle}"
+        );
+
+        app.sessions[0].turn = vikram_runtime::types::TurnState::Streaming;
+        let busy = draw(130, 1, |frame| {
             status_bar(frame, frame.area(), &app, &Theme::new(false))
         });
         assert!(
-            bypassed.contains("Bypass"),
-            "a method that approves without asking is still labelled: {bypassed}"
+            busy.contains("esc interrupt"),
+            "busy action missing: {busy}"
         );
-        // Narrow enough that segments are dropped: the permission method is one of the things that
-        // survives.
-        let tight = draw(46, 1, |frame| {
-            status_bar(frame, frame.area(), &app, &Theme::new(false))
-        });
-        assert!(tight.contains("Bypass"), "got {tight}");
+        assert!(
+            !busy.contains("working"),
+            "the busy state is the pulse, not a word: {busy}"
+        );
+        let pulse = busy
+            .find(['░', '▒', '▓', '█'])
+            .expect("the busy pulse is missing");
+        let hint = busy
+            .find("esc interrupt")
+            .expect("the interrupt hint is gone");
+        assert!(pulse < hint, "the pulse must lead the row: {busy}");
     }
 
     #[test]
-    fn status_bar_reports_the_model_context_and_bot_count() {
+    fn status_bar_reports_the_context_and_the_command_hint() {
         let mut app = app_with_default_bots();
         app.status = RuntimeStatus::Active;
         app.metrics = Metrics {
@@ -2400,43 +2285,29 @@ mod tests {
             plugins_installed: 1,
             ..Metrics::default()
         };
-        // 150 columns, not a narrow terminal: the totals column yields to the session sentence when
-        // the line runs out, so a width that cannot hold both would test the yielding rather than
-        // the reporting this test is named for.
         let rendered = draw(150, 1, |frame| {
             status_bar(frame, frame.area(), &app, &Theme::new(false))
         });
-        // The row opens with the permission method and carries no runtime label and no notice: a
-        // leading message shifted every segment after it, so the line no longer has one.
-        assert!(
-            rendered.starts_with("⛨ Accept edit"),
-            "the line opens with the permission method: {rendered}"
-        );
-        assert!(
-            !rendered.contains("Runtime"),
-            "the runtime label left this row: {rendered}"
-        );
-        assert!(rendered.contains("gpt-5-codex"), "got {rendered}");
-        assert!(rendered.contains("50%"), "got {rendered}");
-        assert!(rendered.contains("Background"), "got {rendered}");
-        assert!(rendered.contains("MCP"), "got {rendered}");
-        assert!(rendered.contains("Plugins"), "got {rendered}");
-        assert!(rendered.contains("Bots"), "got {rendered}");
+        assert!(rendered.contains("ctx ~60,000 (50%)"), "got {rendered}");
+        assert!(rendered.contains("ctrl+p commands"), "got {rendered}");
+        // The counters moved to the sidebar; a zero or a total is not part of the live row.
+        for gone in ["Background", "MCP", "Plugins", "Bots", "gpt-5-codex"] {
+            assert!(
+                !rendered.contains(gone),
+                "`{gone}` belongs elsewhere: {rendered}"
+            );
+        }
     }
 
     #[test]
-    fn the_status_bar_names_the_whole_model_identifier_when_it_fits() {
-        let mut app = app_with_default_bots();
-        app.metrics = Metrics {
-            model: Some("nvidia/nemotron-3.5-super-vl:free".to_owned()),
-            ..Metrics::default()
-        };
+    fn the_command_hint_survives_a_wide_row() {
+        let app = app_with_default_bots();
         let rendered = draw(160, 1, |frame| {
             status_bar(frame, frame.area(), &app, &Theme::new(false))
         });
         assert!(
-            rendered.contains("nvidia/nemotron-3.5-super-vl:free"),
-            "a clipped model name does not say which model is running: {rendered}"
+            rendered.contains("ctrl+p commands"),
+            "the palette door is always present: {rendered}"
         );
     }
 
@@ -2456,7 +2327,7 @@ mod tests {
     }
 
     #[test]
-    fn status_bar_keeps_the_clock_and_throughput_segments_when_idle() {
+    fn status_bar_keeps_the_context_without_a_session_clock_when_idle() {
         let mut app = app_with_default_bots();
         app.metrics = Metrics {
             model: Some("gpt-5-codex".to_owned()),
@@ -2467,21 +2338,22 @@ mod tests {
             status_bar(frame, frame.area(), &app, &Theme::new(false))
         });
         assert!(
-            rendered.contains("1m05s"),
-            "the session clock is missing: {rendered}"
+            rendered.contains("ctx"),
+            "context is the middle figure: {rendered}"
         );
         assert!(
-            rendered.contains("↑ -- t/s"),
-            "an unmeasured rate has to say so rather than vanish: {rendered}"
+            !rendered.contains("1m05s"),
+            "the session clock left this row: {rendered}"
         );
         assert!(
             !rendered.contains('◷'),
             "the turn timer belongs to a running turn only: {rendered}"
         );
+        assert!(rendered.contains("ctrl+p commands"), "got {rendered}");
     }
 
     #[test]
-    fn the_turn_timer_appears_beside_the_session_clock_only_while_a_turn_runs() {
+    fn the_status_row_keeps_clocks_and_rates_out_of_the_bar() {
         let mut app = app_with_default_bots();
         app.metrics = Metrics {
             model: Some("gpt-5-codex".to_owned()),
@@ -2493,19 +2365,15 @@ mod tests {
         let rendered = draw(140, 1, |frame| {
             status_bar(frame, frame.area(), &app, &Theme::new(false))
         });
-        assert!(rendered.contains("◷ 9s"), "turn timer missing: {rendered}");
-        assert!(
-            rendered.contains("⏱ 1m05s"),
-            "session clock missing: {rendered}"
-        );
-        assert!(rendered.contains("↑ 13 t/s"), "rate missing: {rendered}");
-    }
-
-    #[test]
-    fn duration_names_its_unit() {
-        assert_eq!(duration(5_000), "5s");
-        assert_eq!(duration(65_000), "1m05s");
-        assert_eq!(duration(3_720_000), "1h02m");
+        // OpenCode puts per-turn metadata above the answer, not in the status row.
+        for gone in ["◷", "↑", "1m05s", "9s", "13 t/s"] {
+            assert!(
+                !rendered.contains(gone),
+                "`{gone}` belongs to the message: {rendered}"
+            );
+        }
+        assert!(rendered.contains("ctx"), "got {rendered}");
+        assert!(rendered.contains("ctrl+p commands"), "got {rendered}");
     }
 
     #[test]
@@ -2788,7 +2656,7 @@ mod tests {
     }
 
     #[test]
-    fn status_bar_draws_the_context_meter_in_every_state() {
+    fn status_bar_reports_the_context_figure_in_every_state() {
         let mut app = app_with_default_bots();
         app.metrics = Metrics {
             context_used: 50_000,
@@ -2800,30 +2668,21 @@ mod tests {
         let assumed = draw(130, 1, |frame| {
             status_bar(frame, frame.area(), &app, &Theme::new(false))
         });
-        // The box is the signal; only the figure behind it changes. An assumed window keeps its
-        // meter but reports the measured count, because a share of an invented number says nothing.
-        assert!(assumed.contains("ctx ["), "got {assumed}");
-        assert!(assumed.contains("50.0k*"), "got {assumed}");
-        assert!(
-            !assumed.contains('%'),
-            "an assumed window carries no percentage: {assumed}"
-        );
+        // An assumed window is still a window: the share is shown, with `*` marking the window
+        // (and `~` the count) as estimates rather than measurements.
+        assert!(assumed.contains("ctx ~50,000 (50%)*"), "got {assumed}");
         app.metrics.context_limit_assumed = false;
         let estimated = draw(130, 1, |frame| {
             status_bar(frame, frame.area(), &app, &Theme::new(false))
         });
-        assert!(estimated.contains("ctx ["), "got {estimated}");
-        assert!(estimated.contains("~50%"), "got {estimated}");
+        assert!(estimated.contains("ctx ~50,000 (50%)"), "got {estimated}");
         app.metrics.context_measured = true;
         let measured = draw(130, 1, |frame| {
             status_bar(frame, frame.area(), &app, &Theme::new(false))
         });
+        assert!(measured.contains("ctx 50,000 (50%)"), "got {measured}");
         assert!(
-            measured.contains("[") && measured.contains("50%"),
-            "got {measured}"
-        );
-        assert!(
-            !measured.contains("~50%"),
+            !measured.contains("~50,000"),
             "a measured figure carries no approximation mark: {measured}"
         );
     }
@@ -2879,6 +2738,15 @@ mod tests {
         assert_eq!(human(999), "999");
         assert_eq!(human(1_500), "1.5k");
         assert_eq!(human(2_400_000), "2.4M");
+    }
+
+    #[test]
+    fn grouped_numbers_carry_thousands_separators() {
+        assert_eq!(grouped(0), "0");
+        assert_eq!(grouped(999), "999");
+        assert_eq!(grouped(1_000), "1,000");
+        assert_eq!(grouped(14_800), "14,800");
+        assert_eq!(grouped(1_234_567), "1,234,567");
     }
 
     #[test]

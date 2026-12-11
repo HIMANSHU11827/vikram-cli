@@ -19,6 +19,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// What a sandboxed command is allowed to reach. Named profiles are the only supported way to
 /// pick a policy: `Off`, `Build`, `Strict`.
@@ -908,8 +910,8 @@ pub struct Sandbox {
     /// Set when an enforcing mechanism fails at wrap time (e.g. the Seatbelt profile
     /// cannot be written): the command then runs on the host and must say so. Shared
     /// across clones because an escalated copy faces the same wrap path.
-    degraded: std::sync::Arc<std::sync::Mutex<Option<String>>>,
-    profile_path: Option<PathBuf>,
+    degraded: Arc<std::sync::Mutex<Option<String>>>,
+    profile_dir: Option<Arc<SeatbeltProfileDir>>,
 }
 
 impl Sandbox {
@@ -937,15 +939,16 @@ impl Sandbox {
                 extra_read_only: Vec::new(),
                 grants: Vec::new(),
                 passthrough_reason: Some("sandbox disabled by profile (off)".into()),
-                degraded: std::sync::Arc::new(std::sync::Mutex::new(None)),
-                profile_path: None,
+                degraded: Arc::new(std::sync::Mutex::new(None)),
+                profile_dir: None,
             };
         }
 
         let (mechanism, passthrough_reason) = detect_mechanism();
-        let profile_path = (mechanism == SandboxMechanism::Seatbelt)
-            .then(seatbelt_profile_file)
-            .flatten();
+        let profile_dir = (mechanism == SandboxMechanism::Seatbelt)
+            .then(SeatbeltProfileDir::create)
+            .flatten()
+            .map(Arc::new);
 
         Self {
             profile,
@@ -955,8 +958,8 @@ impl Sandbox {
             extra_read_only,
             grants: Vec::new(),
             passthrough_reason,
-            degraded: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            profile_path,
+            degraded: Arc::new(std::sync::Mutex::new(None)),
+            profile_dir,
         }
     }
 
@@ -969,8 +972,8 @@ impl Sandbox {
             extra_read_only: Vec::new(),
             grants: Vec::new(),
             passthrough_reason: Some(reason.into()),
-            degraded: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            profile_path: None,
+            degraded: Arc::new(std::sync::Mutex::new(None)),
+            profile_dir: None,
         }
     }
 
@@ -1204,13 +1207,9 @@ impl Sandbox {
         let rules = self.rules_for(workspace_root);
         match self.mechanism {
             SandboxMechanism::Bubblewrap => self.wrap_bubblewrap(cmd, &rules),
-            SandboxMechanism::Seatbelt => {
-                let profile = self.profile_path.clone();
-                let written = profile
-                    .as_ref()
-                    .is_some_and(|path| self.write_seatbelt_profile(&rules, path).is_ok());
-                match (profile, written) {
-                    (Some(profile), true) => rewrap(
+            SandboxMechanism::Seatbelt => match &self.profile_dir {
+                Some(dir) => match self.write_seatbelt_profile(&rules, dir) {
+                    Ok(profile) => rewrap(
                         cmd,
                         "/usr/bin/sandbox-exec",
                         vec!["-f".to_string(), profile.display().to_string()],
@@ -1218,12 +1217,12 @@ impl Sandbox {
                     // Failing open here would run the command with full host access
                     // while `mechanism` still claims Seatbelt — record the degradation
                     // so `is_enforced`/`enforcement_notice` report it honestly.
-                    (Some(_), false) => {
+                    Err(_) => {
                         self.mark_degraded("seatbelt profile could not be written; running on host")
                     }
-                    (None, _) => self.mark_degraded("no seatbelt profile path; running on host"),
-                }
-            }
+                },
+                None => self.mark_degraded("no seatbelt profile path; running on host"),
+            },
             SandboxMechanism::Landlock => {
                 // Landlock is applied from inside a wrapper binary that this crate does not ship.
                 // Falling through runs on the host, and `describe`/`enforcement_notice` say so.
@@ -1240,8 +1239,12 @@ impl Sandbox {
         rewrap(cmd, "bwrap", rules.bwrap_args());
     }
 
-    fn write_seatbelt_profile(&self, rules: &SandboxRules, path: &Path) -> std::io::Result<()> {
-        std::fs::write(path, self.seatbelt_profile_text(rules))
+    fn write_seatbelt_profile(
+        &self,
+        rules: &SandboxRules,
+        dir: &SeatbeltProfileDir,
+    ) -> std::io::Result<PathBuf> {
+        dir.write_profile(&self.seatbelt_profile_text(rules))
     }
 
     /// The SBPL document for these rules. `file-read*` is allowed globally so
@@ -1785,17 +1788,100 @@ fn sandbox_exec_available() -> bool {
     Path::new("/usr/bin/sandbox-exec").exists()
 }
 
-fn seatbelt_profile_file() -> Option<PathBuf> {
-    let name = format!("vikram-seatbelt-{}.sb", std::process::id());
-    Some(std::env::temp_dir().join(name))
+static SEATBELT_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug)]
+struct SeatbeltProfileDir {
+    path: PathBuf,
+    next_file: AtomicU64,
 }
 
-impl Drop for Sandbox {
+impl SeatbeltProfileDir {
+    fn create() -> Option<Self> {
+        Self::create_in(&std::env::temp_dir()).ok()
+    }
+
+    fn create_in(base: &Path) -> std::io::Result<Self> {
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let seq = SEATBELT_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nonce = unique_nonce();
+            let candidate = base.join(format!("vikram-seatbelt-{pid}-{seq}-{nonce:016x}"));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => {
+                    return Ok(Self {
+                        path: candidate,
+                        next_file: AtomicU64::new(0),
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to create unique seatbelt profile directory",
+        ))
+    }
+
+    fn write_profile(&self, content: &str) -> std::io::Result<PathBuf> {
+        use std::io::Write;
+        for _ in 0..64 {
+            let seq = self.next_file.fetch_add(1, Ordering::Relaxed);
+            let path = self.path.join(format!("profile-{seq}.sb"));
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&path) {
+                Ok(mut file) => {
+                    file.write_all(content.as_bytes())?;
+                    return Ok(path);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to create unique seatbelt profile file",
+        ))
+    }
+}
+
+impl Drop for SeatbeltProfileDir {
     fn drop(&mut self) {
-        if let Some(path) = &self.profile_path {
-            let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn unique_nonce() -> u64 {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let mut bytes = [0u8; 8];
+        if let Ok(mut file) = std::fs::File::open("/dev/urandom")
+            && file.read_exact(&mut bytes).is_ok()
+        {
+            return u64::from_ne_bytes(bytes);
         }
     }
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    if let Ok(elapsed) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        hasher.write_u128(elapsed.as_nanos());
+    }
+    hasher.write_u32(std::process::id());
+    hasher.finish()
 }
 
 #[cfg(test)]
@@ -2216,8 +2302,8 @@ mod tests {
             extra_read_only: Vec::new(),
             grants: Vec::new(),
             passthrough_reason: None,
-            degraded: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            profile_path: None,
+            degraded: Arc::new(std::sync::Mutex::new(None)),
+            profile_dir: None,
         }
     }
 
@@ -2312,8 +2398,8 @@ mod tests {
             extra_read_only: Vec::new(),
             grants: Vec::new(),
             passthrough_reason: Some("bubblewrap not installed".into()),
-            degraded: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            profile_path: None,
+            degraded: Arc::new(std::sync::Mutex::new(None)),
+            profile_dir: None,
         };
         let notice = sandbox.enforcement_notice().expect("a degradation notice");
         assert!(notice.contains("sandbox unavailable"));
@@ -2621,5 +2707,106 @@ mod tests {
         let capability = probe_bwrap_help(&help);
         assert!(capability.is_ok(), "{:?}", capability.detail());
         assert_eq!(capability.detail(), None);
+    }
+
+    #[test]
+    fn seatbelt_profile_dir_is_private_unique_and_cleaned_up_on_drop() {
+        let dir_a = SeatbeltProfileDir::create().expect("create first seatbelt dir");
+        let dir_b = SeatbeltProfileDir::create().expect("create second seatbelt dir");
+        assert_ne!(dir_a.path, dir_b.path);
+        assert!(dir_a.path.is_dir());
+        assert!(dir_b.path.is_dir());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&dir_a.path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "private dir must be mode 0700");
+        }
+
+        let file_0 = dir_a.write_profile("(version 1)\n").expect("write first");
+        let file_1 = dir_a
+            .write_profile("(version 1)\n(deny default)\n")
+            .expect("write second");
+        assert_ne!(file_0, file_1);
+        assert_eq!(file_0.parent(), Some(dir_a.path.as_path()));
+        assert_eq!(file_1.parent(), Some(dir_a.path.as_path()));
+        assert_eq!(std::fs::read_to_string(&file_0).unwrap(), "(version 1)\n");
+        assert_eq!(
+            std::fs::read_to_string(&file_1).unwrap(),
+            "(version 1)\n(deny default)\n"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(&file_0).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600, "profile file must be mode 0600");
+        }
+
+        let path_a = dir_a.path.clone();
+        let path_b = dir_b.path.clone();
+        drop(dir_a);
+        drop(dir_b);
+        assert!(!path_a.exists(), "dir_a must be removed on drop");
+        assert!(!path_b.exists(), "dir_b must be removed on drop");
+    }
+
+    #[test]
+    fn seatbelt_profile_dir_survives_dropping_a_cloned_sandbox() {
+        let mut sandbox = seatbelt_sandbox(Path::new("/home/dev"));
+        let dir = Arc::new(SeatbeltProfileDir::create().expect("create seatbelt dir"));
+        let dir_path = dir.path.clone();
+        sandbox.profile_dir = Some(dir);
+
+        let escalated = sandbox.escalate(SandboxGrant::Network);
+        let mut cmd_a = Command::new("true");
+        let mut cmd_b = Command::new("true");
+        sandbox.wrap_command(&mut cmd_a, Path::new("/work/project"));
+        escalated.wrap_command(&mut cmd_b, Path::new("/work/project"));
+
+        let args_a: Vec<String> = cmd_a
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let args_b: Vec<String> = cmd_b
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(cmd_a.get_program(), "/usr/bin/sandbox-exec");
+        assert_eq!(cmd_b.get_program(), "/usr/bin/sandbox-exec");
+        assert_ne!(
+            args_a[1], args_b[1],
+            "each wrap must write its own unique profile file"
+        );
+        assert!(Path::new(&args_a[1]).is_file());
+        assert!(Path::new(&args_b[1]).is_file());
+
+        drop(escalated);
+        assert!(
+            dir_path.is_dir(),
+            "dropping a clone must not delete the shared profile dir"
+        );
+        let mut cmd_c = Command::new("true");
+        sandbox.wrap_command(&mut cmd_c, Path::new("/work/project"));
+        assert!(sandbox.is_enforced(), "original sandbox remains usable");
+
+        drop(sandbox);
+        assert!(
+            !dir_path.exists(),
+            "profile dir must be cleaned up once the last owner drops"
+        );
+    }
+
+    #[test]
+    fn seatbelt_profile_write_skips_preexisting_target_via_create_new() {
+        let dir = SeatbeltProfileDir::create().expect("create seatbelt dir");
+        let decoy = dir.path.join("profile-0.sb");
+        std::fs::write(&decoy, "untouched").unwrap();
+
+        let written = dir.write_profile("(version 1)\n").expect("write profile");
+        assert_ne!(written, decoy);
+        assert_eq!(std::fs::read_to_string(&decoy).unwrap(), "untouched");
+        assert_eq!(std::fs::read_to_string(&written).unwrap(), "(version 1)\n");
     }
 }

@@ -93,7 +93,7 @@ impl ModelLimits {
         } else if let Some(window) = advertised {
             (window, LimitsSource::Provider)
         } else if let Some(limits) = registry {
-            return limits;
+            (limits.context_window, limits.source)
         } else {
             (ASSUMED_CONTEXT_WINDOW, LimitsSource::Assumed)
         };
@@ -175,14 +175,17 @@ impl Default for ModelLimits {
 
 /// A measured baseline: what the provider said the request cost, and how many messages that
 /// covered. Everything appended after it is estimated on top of the figure, never instead of it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The model is part of the baseline: a different model tokenizes differently, so a figure the
+/// old model reported says nothing about what the new one will be sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContextAnchor {
     pub input_total: u64,
     pub messages: usize,
+    pub model: String,
 }
 
 /// What one request is allowed to contain, and why.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContextBudget {
     pub limits: ModelLimits,
     /// System prompt, tool schemas, agent identity: the fixed overhead of a request.
@@ -603,5 +606,22 @@ mod tests {
         assert_eq!(budget.usable_input(), 0);
         let status = ContextStatus::new(&budget, 0, false);
         assert_eq!(status.ratio, 1.0);
+    }
+
+    #[test]
+    fn resolve_with_margin_applies_custom_margin_on_registry_hit() {
+        let default_limits = ModelLimits::resolve("gpt-4o", None, None);
+        let custom_limits = ModelLimits::resolve_with_margin("gpt-4o", None, None, 20);
+        assert_eq!(custom_limits.source, LimitsSource::Registry);
+        assert_eq!(custom_limits.context_window, default_limits.context_window);
+        assert_eq!(
+            custom_limits.max_output_tokens,
+            default_limits.max_output_tokens
+        );
+        assert_eq!(
+            custom_limits.safety_margin,
+            custom_limits.context_window * 20 / 100
+        );
+        assert_ne!(custom_limits.safety_margin, default_limits.safety_margin);
     }
 }

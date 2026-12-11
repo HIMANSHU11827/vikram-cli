@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// the time the microphone is open — and read once per frame. Both default to silence.
 #[derive(Debug, Default)]
 pub struct VoiceLevels {
-    speaking: AtomicU32,
+    speaking: Arc<AtomicU32>,
     listening: AtomicU32,
 }
 
@@ -29,6 +29,12 @@ impl VoiceLevels {
     /// A fresh pair of silent envelopes, ready to be shared with a [`crate::surface::Spec`].
     pub fn shared() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Raw atomic backing the speaking envelope (`f32::to_bits`, 0..=1), so an audio playback
+    /// callback can write live per-frame RMS levels directly without polling.
+    pub fn speaking_handle(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.speaking)
     }
 
     /// Raise or lower the "the sphere is talking" envelope.
@@ -43,7 +49,12 @@ impl VoiceLevels {
 
     /// The speaking envelope as the renderer wants it: 0..1, silence on anything unreadable.
     pub fn speaking(&self) -> f32 {
-        f32::from_bits(self.speaking.load(Ordering::Relaxed))
+        let value = f32::from_bits(self.speaking.load(Ordering::Relaxed));
+        if value.is_finite() {
+            value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
     }
 
     /// The listening envelope, same contract as [`Self::speaking`].
@@ -96,5 +107,17 @@ mod tests {
             0.0,
             "a NaN is silence, not a stuck level"
         );
+    }
+
+    #[test]
+    fn speaking_handle_shares_live_levels_and_clamps_invalid_bits() {
+        let levels = VoiceLevels::shared();
+        let handle = levels.speaking_handle();
+        handle.store(0.42f32.to_bits(), Ordering::Relaxed);
+        assert!((levels.speaking() - 0.42).abs() < 1e-6);
+        handle.store(f32::NAN.to_bits(), Ordering::Relaxed);
+        assert_eq!(levels.speaking(), 0.0);
+        handle.store(2.5f32.to_bits(), Ordering::Relaxed);
+        assert_eq!(levels.speaking(), 1.0);
     }
 }

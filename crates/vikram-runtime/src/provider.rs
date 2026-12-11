@@ -1417,4 +1417,89 @@ mod tests {
             "an unreported completion stays unknown through the wrapper"
         );
     }
+
+    async fn serve_once(status: &str, headers: &str, body: &str) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        let response = format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn endpoint_chain_fails_over_on_429_rate_limit_but_not_401_or_400() {
+        let sse_ok = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"backup\"}}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1}}\n\n",
+            "data: [DONE]\n\n",
+        );
+
+        let port_429 = serve_once(
+            "429 Too Many Requests",
+            "Content-Type: application/json\r\nRetry-After: 60\r\n",
+            r#"{"error":{"message":"slow down"}}"#,
+        )
+        .await;
+        let port_ok = serve_once("200 OK", "Content-Type: text/event-stream\r\n", sse_ok).await;
+        let primary_429: Arc<dyn Provider> = Arc::new(crate::openai::OpenAiProvider::new(
+            format!("http://127.0.0.1:{port_429}/v1"),
+            "primary-m",
+            "k",
+            None,
+        ));
+        let backup_ok: Arc<dyn Provider> = Arc::new(crate::openai::OpenAiProvider::new(
+            format!("http://127.0.0.1:{port_ok}/v1"),
+            "backup-m",
+            "k",
+            None,
+        ));
+        let chain = EndpointChainProvider::new(vec![primary_429, backup_ok]);
+        let events: Vec<_> = chain.stream(request()).collect::<Vec<_>>().await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Ok(ProviderEvent::TextDelta(t)) if t == "backup")),
+            "429 rate limit must fail over to backup endpoint: {events:?}"
+        );
+
+        for (status, body) in [
+            ("401 Unauthorized", r#"{"error":{"message":"bad key"}}"#),
+            ("400 Bad Request", r#"{"error":{"message":"invalid prompt"}}"#),
+        ] {
+            let port_err = serve_once(status, "Content-Type: application/json\r\n", body).await;
+            let primary_err: Arc<dyn Provider> = Arc::new(crate::openai::OpenAiProvider::new(
+                format!("http://127.0.0.1:{port_err}/v1"),
+                "primary-m",
+                "k",
+                None,
+            ));
+            let backup_mock = Arc::new(MockProvider::new(
+                "backup-m",
+                vec![Ok(ProviderEvent::TextDelta("should not run".into()))],
+            ));
+            let chain = EndpointChainProvider::new(vec![primary_err, backup_mock.clone()]);
+            let events: Vec<_> = chain.stream(request()).collect::<Vec<_>>().await;
+            assert!(
+                matches!(events.last(), Some(Err(VikramError::ProviderRejected(_)))),
+                "{status} must fail as ProviderRejected: {events:?}"
+            );
+            assert!(
+                backup_mock.seen_model.lock().unwrap().is_empty(),
+                "{status} must not fail over to backup endpoint"
+            );
+        }
+    }
 }

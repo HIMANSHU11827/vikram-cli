@@ -119,6 +119,9 @@ const UNHEALTHY_FAILURE_RATE: f32 = 0.5;
 const DEGRADED_FAILURE_RATE: f32 = 0.25;
 /// Error share at or above which the experience pipeline is `Degraded`.
 const DEGRADED_ERROR_RATE: f32 = 0.5;
+/// Minimum sample size before a failure, error, or rejection rate may mark a
+/// subsystem `Degraded` (5 samples reporting 40% is noise, not a trend).
+pub const DEGRADED_MIN_SAMPLE: usize = 10;
 /// Pending `record_issue` proposals at or above which issue tracking is
 /// `Unhealthy` (below it, any such proposal is `Degraded`).
 const UNRESOLVED_ISSUES_UNHEALTHY: usize = 3;
@@ -558,9 +561,12 @@ pub struct ProviderStatus {
     /// `false` when there is no sample to judge availability by, or when the
     /// recorded failure rate is at/above [`UNHEALTHY_FAILURE_RATE`].
     pub available: bool,
-    /// Mean recorded experience duration (else mean reflection-job latency);
-    /// `0` when no duration was ever recorded — see `notes`.
+    /// Mean recorded experience duration; `0` when no experience recorded a
+    /// duration — check [`Self::latency_known`] and `notes`.
     pub latency_ms: u64,
+    /// `true` only when `latency_ms` came from recorded experience durations.
+    #[serde(default)]
+    pub latency_known: bool,
     /// Share of the sampled experiences that failed.
     pub error_rate: f32,
     /// How many experiences the rate was computed from.
@@ -1643,12 +1649,14 @@ impl MapekLoop {
             });
         }
 
-        if data.provider_status.error_rate > 0.1 && data.provider_status.sample_count > 0 {
+        if data.provider_status.error_rate > 0.1
+            && data.provider_status.sample_count >= DEGRADED_MIN_SAMPLE
+        {
             issues.push(Issue {
                 severity: IssueSeverity::Medium,
-                component: "provider".to_string(),
+                component: "experience_pipeline".to_string(),
                 description: format!(
-                    "Provider error rate elevated: {:.0}% of {} sampled experience(s) failed",
+                    "Experience failure rate elevated: {:.0}% of {} sampled experience(s) failed (outcomes carry no provider id)",
                     data.provider_status.error_rate * 100.0,
                     data.provider_status.sample_count
                 ),
@@ -1920,23 +1928,54 @@ impl MapekLoop {
             Some(sample) => {
                 let failure = sample.failure_rate().unwrap_or(0.0);
                 let errors = sample.error_rate().unwrap_or(0.0);
-                let status = if failure >= UNHEALTHY_FAILURE_RATE {
-                    HealthStatus::Unhealthy
+                if failure >= UNHEALTHY_FAILURE_RATE {
+                    (
+                        HealthStatus::Unhealthy,
+                        format!(
+                            "{} experience(s) sampled: failure {:.0}%, errors {:.0}%, {} succeeded",
+                            sample.total,
+                            failure * 100.0,
+                            errors * 100.0,
+                            sample.success
+                        ),
+                    )
                 } else if failure >= DEGRADED_FAILURE_RATE || errors >= DEGRADED_ERROR_RATE {
-                    HealthStatus::Degraded
+                    if sample.total >= DEGRADED_MIN_SAMPLE {
+                        (
+                            HealthStatus::Degraded,
+                            format!(
+                                "{} experience(s) sampled: failure {:.0}%, errors {:.0}%, {} succeeded",
+                                sample.total,
+                                failure * 100.0,
+                                errors * 100.0,
+                                sample.success
+                            ),
+                        )
+                    } else {
+                        (
+                            HealthStatus::Unknown,
+                            format!(
+                                "{} experience(s) sampled: failure {:.0}%, errors {:.0}%, {} succeeded (need {} samples before failure rate marks Degraded)",
+                                sample.total,
+                                failure * 100.0,
+                                errors * 100.0,
+                                sample.success,
+                                DEGRADED_MIN_SAMPLE
+                            ),
+                        )
+                    }
                 } else {
-                    HealthStatus::Healthy
-                };
-                (
-                    status,
-                    format!(
-                        "{} experience(s) sampled: failure {:.0}%, errors {:.0}%, {} succeeded",
-                        sample.total,
-                        failure * 100.0,
-                        errors * 100.0,
-                        sample.success
-                    ),
-                )
+                    (
+                        HealthStatus::Healthy,
+                        format!(
+                            "{} experience(s) sampled: failure {:.0}%, errors {:.0}%, {} succeeded",
+                            sample.total,
+                            failure * 100.0,
+                            errors * 100.0,
+                            sample.success
+                        ),
+                    )
+                }
             }
         };
         subsystems.push(SubsystemHealth {
@@ -2051,7 +2090,8 @@ impl MapekLoop {
                     proposals.pending
                 ),
             )
-        } else if proposals.total >= metrics::MIN_SAMPLE
+        } else if (proposals.approved + proposals.applied + proposals.rejected)
+            >= DEGRADED_MIN_SAMPLE
             && proposals
                 .rejection_rate()
                 .is_some_and(|rate| rate >= REJECTION_RATE_DEGRADED)
@@ -2112,14 +2152,15 @@ impl MapekLoop {
             .map(|s| s.status)
             .max_by_key(|s| s.severity_rank());
 
+        let pipeline_unknown = subsystems
+            .iter()
+            .any(|s| s.name == "experience_pipeline" && s.status == HealthStatus::Unknown);
         let overall_status = match worst {
             // Nothing in the store is backed by evidence.
             None => HealthStatus::Unknown,
-            // `Healthy` is only claimed once the experience sample is large
-            // enough to support it; a handful of rows is still unverified.
-            Some(HealthStatus::Healthy) if experiences.authoritative_sample().is_none() => {
-                HealthStatus::Unknown
-            }
+            // `Healthy` is only claimed once the experience pipeline itself is
+            // rated (not unverified due to a small sample).
+            Some(HealthStatus::Healthy) if pipeline_unknown => HealthStatus::Unknown,
             Some(status) => status,
         };
 
@@ -2287,22 +2328,22 @@ impl MapekLoop {
         })
     }
 
-    /// Monitor: provider health as measured from recorded experiences.
+    /// Monitor: global experience outcome rates as measured from recorded
+    /// experiences.
     ///
-    /// The store does not attribute outcomes to a provider or model, so the
-    /// rate is the failure share of the sampled experiences and `notes` says
-    /// so. With no sample the status is explicitly unavailable instead of
-    /// optimistic.
+    /// Outcomes carry no provider id, so `notes` says explicitly that this is
+    /// an unattributed experience rate rather than a provider probe, and
+    /// `latency_ms` is reported only when experiences recorded durations
+    /// (reflection-job latency is never borrowed).
     fn collect_provider_status(&self) -> Result<ProviderStatus> {
         let experiences = self.store.experience_stats(WINDOW_MS)?;
-        let reflection = self.store.reflection_stats()?;
         let mut notes = Vec::new();
 
         let (error_rate, available, sample_count) = match experiences.authoritative_sample() {
             Some(sample) => {
                 let rate = sample.failure_rate().unwrap_or(0.0);
                 notes.push(format!(
-                    "error_rate: {:.0}% of {} sampled experience(s) failed (outcomes are not attributed to a provider)",
+                    "error_rate: {:.0}% of {} sampled experience(s) failed (outcomes carry no provider id; not attributed to a provider)",
                     rate * 100.0,
                     sample.total
                 ));
@@ -2318,33 +2359,25 @@ impl MapekLoop {
             }
         };
 
-        let latency_ms = match experiences.avg_duration_ms() {
+        let (latency_ms, latency_known) = match experiences.avg_duration_ms() {
             Some(ms) => {
                 notes.push(format!(
                     "latency_ms: mean recorded experience duration ({ms}ms)"
                 ));
-                ms
+                (ms, true)
             }
-            None => match reflection.avg_latency_ms {
-                Some(ms) => {
-                    notes.push(format!(
-                        "latency_ms: no experience recorded a duration; using mean reflection-job latency ({ms}ms)"
-                    ));
-                    ms
-                }
-                None => {
-                    notes.push(
-                        "latency_ms: no duration recorded in experiences or reflection jobs; 0"
-                            .to_string(),
-                    );
-                    0
-                }
-            },
+            None => {
+                notes.push(
+                    "latency_ms: no duration recorded on experiences; not measured".to_string(),
+                );
+                (0, false)
+            }
         };
 
         Ok(ProviderStatus {
             available,
             latency_ms,
+            latency_known,
             error_rate,
             sample_count,
             notes,

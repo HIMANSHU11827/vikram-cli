@@ -11,6 +11,10 @@
 
 pub use crate::tools::core::*;
 
+/// The admission ceiling and the family a name belongs to are part of the public story the docs
+/// tell, so the docs-truth test can measure them without reaching into a private module.
+pub use crate::tools::families::{MAX_SCHEMA_TOKENS, MAX_TOOLS, ToolFamily, family_of};
+
 pub use crate::tools::browser::*;
 pub(crate) use crate::tools::catalogue::*;
 pub(crate) use crate::tools::codeindex::*;

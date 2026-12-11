@@ -8,15 +8,24 @@
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::layout::Point;
 
-/// How often the fallback poll asks Hyprland for the pointer: 8 ms, ~125 Hz.
+/// How often the fallback poll asks Hyprland for the pointer while it is moving: 8 ms, ~125 Hz.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(8);
+
+/// How often the tracker polls when only hover proximity needs the pointer (docked with menu):
+/// 100 ms, 10 Hz.
+pub const HOVER_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Slowest poll cadence in active cursor mode once the pointer has come to rest: 100 ms, 10 Hz.
+pub const STATIONARY_MAX_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Consecutive identical polls before active cursor mode steps down from 125 Hz.
+pub const STATIONARY_THRESHOLD: u32 = 15;
 
 /// Consecutive failed polls after which the tracker stops claiming a pointer and says why. It keeps
 /// retrying — the socket may come back — but slowly, and it says so once.
@@ -119,16 +128,105 @@ pub fn parse_cursorpos(reply: &str) -> Option<Point> {
     (x.is_finite() && y.is_finite()).then_some(Point::new(x, y))
 }
 
+/// Ambient desktop context parsed from Hyprland's `.socket2.sock` event stream.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AmbientDesktopState {
+    pub active_class: Option<String>,
+    pub active_title: Option<String>,
+    pub workspace: Option<String>,
+    pub fullscreen: bool,
+}
+
+/// One decoded Hyprland `.socket2.sock` event line.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HyprEvent {
+    MouseMove(Point),
+    ActiveWindow {
+        class: Option<String>,
+        title: Option<String>,
+    },
+    Workspace(String),
+    Fullscreen(bool),
+}
+
+impl AmbientDesktopState {
+    /// Fold one event into the ambient snapshot. Returns whether the snapshot changed.
+    pub fn apply(&mut self, event: &HyprEvent) -> bool {
+        match event {
+            HyprEvent::MouseMove(_) => false,
+            HyprEvent::ActiveWindow { class, title } => {
+                let changed = self.active_class != *class || self.active_title != *title;
+                if changed {
+                    self.active_class = class.clone();
+                    self.active_title = title.clone();
+                }
+                changed
+            }
+            HyprEvent::Workspace(name) => {
+                let next = (!name.is_empty()).then(|| name.clone());
+                let changed = self.workspace != next;
+                if changed {
+                    self.workspace = next;
+                }
+                changed
+            }
+            HyprEvent::Fullscreen(on) => {
+                let changed = self.fullscreen != *on;
+                self.fullscreen = *on;
+                changed
+            }
+        }
+    }
+}
+
+/// Parse one `.socket2.sock` line into a typed Hyprland event.
+pub fn parse_hypr_event(line: &str) -> Option<HyprEvent> {
+    let (name, payload) = line.trim_end().split_once(">>")?;
+    if name.eq_ignore_ascii_case("mousemove") {
+        return parse_cursorpos(payload).map(HyprEvent::MouseMove);
+    }
+    if name.eq_ignore_ascii_case("activewindow") {
+        let (class, title) = payload.split_once(',')?;
+        let class = class.trim();
+        let title = title.trim();
+        return Some(HyprEvent::ActiveWindow {
+            class: (!class.is_empty()).then(|| class.to_owned()),
+            title: (!title.is_empty()).then(|| title.to_owned()),
+        });
+    }
+    if name.eq_ignore_ascii_case("workspace") {
+        let workspace = payload.trim();
+        return (!workspace.is_empty()).then(|| HyprEvent::Workspace(workspace.to_owned()));
+    }
+    if name.eq_ignore_ascii_case("workspacev2") {
+        let (id, ws_name) = payload.split_once(',')?;
+        let ws_name = ws_name.trim();
+        let chosen = if !ws_name.is_empty() {
+            ws_name
+        } else {
+            id.trim()
+        };
+        return (!chosen.is_empty()).then(|| HyprEvent::Workspace(chosen.to_owned()));
+    }
+    if name.eq_ignore_ascii_case("fullscreen") {
+        return match payload.trim() {
+            "1" | "true" => Some(HyprEvent::Fullscreen(true)),
+            "0" | "false" => Some(HyprEvent::Fullscreen(false)),
+            _ => None,
+        };
+    }
+    None
+}
+
 /// Parse one socket2 line, returning the position of a pointer-motion event.
 ///
 /// Hyprland has spelled this event both `mousemove` and `mouseMove` across versions, so both are
 /// accepted; every other event is ignored.
 pub fn parse_event_line(line: &str) -> Option<Point> {
-    let (name, payload) = line.trim_end().split_once(">>")?;
-    if !name.eq_ignore_ascii_case("mousemove") {
-        return None;
+    match parse_hypr_event(line) {
+        Some(HyprEvent::MouseMove(point)) => Some(point),
+        _ => None,
     }
-    parse_cursorpos(payload)
 }
 
 /// Ask Hyprland for the pointer position over the command socket.
@@ -151,6 +249,7 @@ pub fn query_cursorpos(socket: &Path) -> io::Result<Point> {
 struct Tracked {
     position: Option<Point>,
     availability: Availability,
+    ambient: AmbientDesktopState,
 }
 
 /// The poll schedule after a failed `cursorpos`, pure so a socket that comes back can be tested
@@ -197,10 +296,88 @@ impl Retry {
     }
 }
 
+/// How urgently the overlay needs cursor updates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TrackingMode {
+    /// Cursor-following mode: 125 Hz while moving, stepping back while stationary.
+    #[default]
+    Active,
+    /// Proximity hover only (docked/pinned with menu): 10 Hz.
+    Hover,
+    /// Pointer is not needed (hidden, or docked without hover control): zero polling.
+    Paused,
+}
+
+/// Pure poll-cadence controller: skips `cursorpos` while `.socket2.sock` is live and delivering
+/// `mousemove` events, steps down when the pointer is stationary, and snaps back to 125 Hz on
+/// motion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PollCadence {
+    last_point: Option<(u64, u64)>,
+    stationary_polls: u32,
+    event_driven: bool,
+}
+
+impl PollCadence {
+    pub(crate) fn record_event(&mut self, point: Point) {
+        self.event_driven = true;
+        self.last_point = Some(point_bits(point));
+        self.stationary_polls = 0;
+    }
+
+    pub(crate) fn on_event_stream_closed(&mut self) {
+        self.event_driven = false;
+    }
+
+    pub(crate) fn should_poll_command(&self, mode: TrackingMode, events_connected: bool) -> bool {
+        match mode {
+            TrackingMode::Paused => false,
+            TrackingMode::Active | TrackingMode::Hover => !(events_connected && self.event_driven),
+        }
+    }
+
+    pub(crate) fn record_poll(&mut self, point: Point) {
+        let bits = point_bits(point);
+        if self.last_point == Some(bits) {
+            self.stationary_polls = self.stationary_polls.saturating_add(1);
+        } else {
+            self.last_point = Some(bits);
+            self.stationary_polls = 0;
+        }
+    }
+
+    pub(crate) fn delay(&self, mode: TrackingMode, events_connected: bool) -> Duration {
+        match mode {
+            TrackingMode::Paused | TrackingMode::Hover => HOVER_POLL_INTERVAL,
+            TrackingMode::Active => {
+                if events_connected && self.event_driven {
+                    return POLL_INTERVAL;
+                }
+                if self.stationary_polls < STATIONARY_THRESHOLD {
+                    return POLL_INTERVAL;
+                }
+                let shift = (self.stationary_polls - STATIONARY_THRESHOLD).min(4);
+                POLL_INTERVAL
+                    .saturating_mul(1 << shift)
+                    .min(STATIONARY_MAX_INTERVAL)
+            }
+        }
+    }
+}
+
+fn point_bits(point: Point) -> (u64, u64) {
+    (point.x.to_bits(), point.y.to_bits())
+}
+
+struct TrackerControl {
+    mode: TrackingMode,
+    stop: bool,
+}
+
 /// A background reader that keeps the latest pointer position.
 pub struct CursorTracker {
     shared: Arc<Mutex<Tracked>>,
-    stop: Arc<AtomicBool>,
+    control: Arc<(Mutex<TrackerControl>, Condvar)>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -208,20 +385,39 @@ impl CursorTracker {
     /// Start tracking. This never fails: a missing socket surfaces through [`Self::availability`]
     /// after a few failed polls, which is what makes the degrade path honest rather than silent.
     pub fn spawn(hyprland: Hyprland) -> Self {
+        Self::spawn_in_mode(hyprland, TrackingMode::Active)
+    }
+
+    /// Start tracking in a specific [`TrackingMode`].
+    pub fn spawn_in_mode(hyprland: Hyprland, mode: TrackingMode) -> Self {
         let shared = Arc::new(Mutex::new(Tracked::default()));
-        let stop = Arc::new(AtomicBool::new(false));
+        let control = Arc::new((
+            Mutex::new(TrackerControl { mode, stop: false }),
+            Condvar::new(),
+        ));
         let worker = {
             let shared = Arc::clone(&shared);
-            let stop = Arc::clone(&stop);
+            let control = Arc::clone(&control);
             thread::Builder::new()
                 .name("vikram-cursor".to_string())
-                .spawn(move || track(hyprland, &shared, &stop))
+                .spawn(move || track(hyprland, &shared, &control))
                 .ok()
         };
         Self {
             shared,
-            stop,
+            control,
             worker,
+        }
+    }
+
+    /// Adjust the tracker's polling cadence without restarting the worker thread.
+    pub fn set_mode(&self, mode: TrackingMode) {
+        let (lock, wake) = &*self.control;
+        if let Ok(mut guard) = lock.lock()
+            && guard.mode != mode
+        {
+            guard.mode = mode;
+            wake.notify_one();
         }
     }
 
@@ -237,55 +433,123 @@ impl CursorTracker {
             .map(|shared| shared.availability.clone())
             .unwrap_or(Availability::Waiting)
     }
+
+    /// The latest ambient desktop snapshot from `.socket2.sock` (active window, workspace,
+    /// fullscreen state).
+    pub fn ambient(&self) -> AmbientDesktopState {
+        self.shared
+            .lock()
+            .map(|shared| shared.ambient.clone())
+            .unwrap_or_default()
+    }
 }
 
 impl Drop for CursorTracker {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        let (lock, wake) = &*self.control;
+        if let Ok(mut guard) = lock.lock() {
+            guard.stop = true;
+            wake.notify_one();
+        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
     }
 }
 
-fn track(hyprland: Hyprland, shared: &Arc<Mutex<Tracked>>, stop: &Arc<AtomicBool>) {
+fn wait_for_active(control: &(Mutex<TrackerControl>, Condvar)) -> Option<TrackingMode> {
+    let (lock, wake) = control;
+    let mut guard = lock.lock().ok()?;
+    while !guard.stop && guard.mode == TrackingMode::Paused {
+        guard = wake.wait(guard).ok()?;
+    }
+    (!guard.stop).then_some(guard.mode)
+}
+
+fn sleep_or_wake(
+    control: &(Mutex<TrackerControl>, Condvar),
+    duration: Duration,
+    current_mode: TrackingMode,
+) -> bool {
+    let (lock, wake) = control;
+    let Ok(guard) = lock.lock() else {
+        return false;
+    };
+    if guard.stop {
+        return false;
+    }
+    if guard.mode != current_mode {
+        return true;
+    }
+    let Ok((guard, _)) =
+        wake.wait_timeout_while(guard, duration, |c| !c.stop && c.mode == current_mode)
+    else {
+        return false;
+    };
+    !guard.stop
+}
+
+fn track(
+    hyprland: Hyprland,
+    shared: &Arc<Mutex<Tracked>>,
+    control: &Arc<(Mutex<TrackerControl>, Condvar)>,
+) {
     let command = hyprland.command_socket();
     let mut events = UnixStream::connect(hyprland.event_socket()).ok();
     if let Some(stream) = events.as_ref() {
         let _ = stream.set_nonblocking(true);
     }
     let mut pending = String::new();
+    let mut ambient = AmbientDesktopState::default();
     let mut retry = Retry::default();
-    // The unavailability of the pointer is one fact, not one line per retry.
+    let mut cadence = PollCadence::default();
     let mut reported = false;
 
-    while !stop.load(Ordering::Relaxed) {
-        if let Some(point) = drain_events(&mut events, &mut pending) {
+    while let Some(mode) = wait_for_active(control) {
+        let (point, ambient_changed) = drain_events(&mut events, &mut pending, &mut ambient);
+        if ambient_changed {
+            publish_ambient(shared, &ambient);
+        }
+        if let Some(point) = point {
             retry.answered();
             reported = false;
+            cadence.record_event(point);
             publish(shared, Some(point), Availability::Live(Source::Event));
         } else {
-            match query_cursorpos(&command) {
-                Ok(point) => {
-                    retry.answered();
-                    reported = false;
-                    publish(shared, Some(point), Availability::Live(Source::Poll));
+            if events.is_none() {
+                cadence.on_event_stream_closed();
+                if ambient.fullscreen {
+                    ambient.fullscreen = false;
+                    publish_ambient(shared, &ambient);
                 }
-                Err(error) => {
-                    let wait = retry.failed();
-                    if retry.exhausted() && !reported {
-                        // Said once, then retried: a socket that comes back is picked up again
-                        // instead of leaving the pointer permanently unknown.
-                        reported = true;
-                        let reason = format!("{}: {error}", command.display());
-                        publish(shared, None, Availability::Unavailable(reason));
+            }
+            if cadence.should_poll_command(mode, events.is_some()) {
+                match query_cursorpos(&command) {
+                    Ok(point) => {
+                        retry.answered();
+                        reported = false;
+                        cadence.record_poll(point);
+                        publish(shared, Some(point), Availability::Live(Source::Poll));
                     }
-                    thread::sleep(wait);
-                    continue;
+                    Err(error) => {
+                        let wait = retry.failed();
+                        if retry.exhausted() && !reported {
+                            reported = true;
+                            let reason = format!("{}: {error}", command.display());
+                            publish(shared, None, Availability::Unavailable(reason));
+                        }
+                        if !sleep_or_wake(control, wait, mode) {
+                            break;
+                        }
+                        continue;
+                    }
                 }
             }
         }
-        thread::sleep(POLL_INTERVAL);
+        let wait = cadence.delay(mode, events.is_some());
+        if !sleep_or_wake(control, wait, mode) {
+            break;
+        }
     }
 }
 
@@ -298,62 +562,85 @@ fn publish(shared: &Arc<Mutex<Tracked>>, position: Option<Point>, availability: 
     }
 }
 
+fn publish_ambient(shared: &Arc<Mutex<Tracked>>, ambient: &AmbientDesktopState) {
+    if let Ok(mut shared) = shared.lock() {
+        shared.ambient = ambient.clone();
+    }
+}
+
 /// The longest the event socket's pending bytes may grow before they are drained or dropped.
 ///
 /// A `mousemove` line is a few dozen bytes and every other event is ignored, so anything past
 /// this is a flood or a line that never ends — either way the buffer is bounded, not grown.
 const MAX_PENDING_BYTES: usize = 16 * 1024;
 
-/// Read whatever the event socket has buffered and return the newest pointer motion in it.
-fn drain_events(stream: &mut Option<UnixStream>, pending: &mut String) -> Option<Point> {
+/// Read whatever the event socket has buffered, folding ambient events into `ambient` and
+/// returning the newest pointer motion plus whether `ambient` changed.
+fn drain_events(
+    stream: &mut Option<UnixStream>,
+    pending: &mut String,
+    ambient: &mut AmbientDesktopState,
+) -> (Option<Point>, bool) {
     let mut chunk = [0u8; 4096];
     let mut latest = None;
+    let mut changed = false;
     loop {
         let outcome = {
             let Some(stream) = stream.as_mut() else {
-                return latest_in(pending).or(latest);
+                let (point, more) = latest_in(pending, ambient);
+                return (point.or(latest), changed || more);
             };
             stream.read(&mut chunk)
         };
         match outcome {
             Ok(0) => {
                 *stream = None;
-                return latest_in(pending).or(latest);
+                let (point, more) = latest_in(pending, ambient);
+                return (point.or(latest), changed || more);
             }
             Ok(read) => {
                 pending.push_str(&String::from_utf8_lossy(&chunk[..read]));
                 if pending.len() > MAX_PENDING_BYTES {
                     // A flood of whole lines is drained for its newest motion; a partial line
                     // too long to be one is dropped outright.
-                    if let Some(point) = latest_in(pending) {
+                    let (point, more) = latest_in(pending, ambient);
+                    if let Some(point) = point {
                         latest = Some(point);
                     }
+                    changed |= more;
                     if pending.len() > MAX_PENDING_BYTES {
                         pending.clear();
                     }
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                return latest_in(pending).or(latest);
+                let (point, more) = latest_in(pending, ambient);
+                return (point.or(latest), changed || more);
             }
             Err(_) => {
                 *stream = None;
-                return latest_in(pending).or(latest);
+                let (point, more) = latest_in(pending, ambient);
+                return (point.or(latest), changed || more);
             }
         }
     }
 }
 
-/// Consume whole lines from `pending`, keeping the newest pointer motion.
-fn latest_in(pending: &mut String) -> Option<Point> {
+/// Consume whole lines from `pending`, keeping the newest pointer motion and applying ambient
+/// desktop events.
+fn latest_in(pending: &mut String, ambient: &mut AmbientDesktopState) -> (Option<Point>, bool) {
     let mut latest = None;
+    let mut changed = false;
     while let Some(end) = pending.find('\n') {
         let line: String = pending.drain(..=end).collect();
-        if let Some(point) = parse_event_line(&line) {
-            latest = Some(point);
+        if let Some(event) = parse_hypr_event(&line) {
+            match event {
+                HyprEvent::MouseMove(point) => latest = Some(point),
+                other => changed |= ambient.apply(&other),
+            }
         }
     }
-    latest
+    (latest, changed)
 }
 
 #[cfg(test)]
@@ -433,16 +720,81 @@ mod tests {
     #[test]
     fn the_newest_motion_in_a_batch_wins() {
         let mut pending = String::from("mousemove>>1,2\nworkspace>>2\nmousemove>>9,8\n");
-        assert_eq!(latest_in(&mut pending), Some(Point::new(9.0, 8.0)));
+        let mut ambient = AmbientDesktopState::default();
+        let (point, changed) = latest_in(&mut pending, &mut ambient);
+        assert_eq!(point, Some(Point::new(9.0, 8.0)));
+        assert!(changed);
+        assert_eq!(ambient.workspace.as_deref(), Some("2"));
         assert!(pending.is_empty());
     }
 
     #[test]
     fn a_partial_line_is_kept_until_it_completes() {
         let mut pending = String::from("mousemove>>1");
-        assert_eq!(latest_in(&mut pending), None);
+        let mut ambient = AmbientDesktopState::default();
+        assert_eq!(latest_in(&mut pending, &mut ambient).0, None);
         pending.push_str("0,20\n");
-        assert_eq!(latest_in(&mut pending), Some(Point::new(10.0, 20.0)));
+        assert_eq!(
+            latest_in(&mut pending, &mut ambient).0,
+            Some(Point::new(10.0, 20.0))
+        );
+    }
+
+    #[test]
+    fn ambient_events_parse_activewindow_workspace_and_fullscreen() {
+        assert_eq!(
+            parse_hypr_event("activewindow>>firefox,YouTube - Watch, Live\n"),
+            Some(HyprEvent::ActiveWindow {
+                class: Some("firefox".into()),
+                title: Some("YouTube - Watch, Live".into()),
+            })
+        );
+        assert_eq!(
+            parse_hypr_event("activewindow>>,\n"),
+            Some(HyprEvent::ActiveWindow {
+                class: None,
+                title: None,
+            })
+        );
+        assert_eq!(
+            parse_hypr_event("workspace>>3\n"),
+            Some(HyprEvent::Workspace("3".into()))
+        );
+        assert_eq!(
+            parse_hypr_event("workspacev2>>4,code\n"),
+            Some(HyprEvent::Workspace("code".into()))
+        );
+        assert_eq!(
+            parse_hypr_event("fullscreen>>1\n"),
+            Some(HyprEvent::Fullscreen(true))
+        );
+        assert_eq!(
+            parse_hypr_event("fullscreen>>0\n"),
+            Some(HyprEvent::Fullscreen(false))
+        );
+        assert_eq!(parse_hypr_event("fullscreen>>maybe\n"), None);
+
+        let mut ambient = AmbientDesktopState::default();
+        let mut pending = String::from(
+            "workspace>>2\nactivewindow>>mpv,Movie Night, Part 1\nfullscreen>>1\n",
+        );
+        let (point, changed) = latest_in(&mut pending, &mut ambient);
+        assert_eq!(point, None);
+        assert!(changed);
+        assert_eq!(
+            ambient,
+            AmbientDesktopState {
+                active_class: Some("mpv".into()),
+                active_title: Some("Movie Night, Part 1".into()),
+                workspace: Some("2".into()),
+                fullscreen: true,
+            }
+        );
+
+        let mut off = String::from("fullscreen>>0\n");
+        let (_, changed) = latest_in(&mut off, &mut ambient);
+        assert!(changed);
+        assert!(!ambient.fullscreen);
     }
 
     /// Drain `stream` until `writer` has finished, then once more for the tail it left behind.
@@ -453,15 +805,16 @@ mod tests {
         writer: JoinHandle<()>,
     ) -> Option<Point> {
         let mut latest = None;
+        let mut ambient = AmbientDesktopState::default();
         while !writer.is_finished() {
-            if let Some(point) = drain_events(stream, pending) {
+            if let Some(point) = drain_events(stream, pending, &mut ambient).0 {
                 latest = Some(point);
             }
             thread::sleep(Duration::from_millis(1));
         }
         writer.join().unwrap();
         // The writer is gone, so the socket ends: this read takes the rest and sees the close.
-        drain_events(stream, pending).or(latest)
+        drain_events(stream, pending, &mut ambient).0.or(latest)
     }
 
     #[test]
@@ -566,5 +919,216 @@ mod tests {
         assert_eq!(retry.failures(), 0);
         assert!(!retry.exhausted());
         assert_eq!(retry.delay(), POLL_INTERVAL);
+    }
+
+    #[test]
+    fn poll_cadence_backs_off_when_stationary_and_snaps_back_on_motion() {
+        let mut cadence = PollCadence::default();
+        let rest = Point::new(100.0, 200.0);
+
+        for _ in 0..STATIONARY_THRESHOLD {
+            cadence.record_poll(rest);
+            assert_eq!(cadence.delay(TrackingMode::Active, false), POLL_INTERVAL);
+        }
+
+        // Past the threshold, stationary polls back off smoothly to STATIONARY_MAX_INTERVAL.
+        let mut last = POLL_INTERVAL;
+        for _ in 0..8 {
+            cadence.record_poll(rest);
+            let next = cadence.delay(TrackingMode::Active, false);
+            assert!(next >= last);
+            assert!(next <= STATIONARY_MAX_INTERVAL);
+            last = next;
+        }
+        assert_eq!(last, STATIONARY_MAX_INTERVAL);
+
+        // Moving one pixel snaps straight back to 125 Hz.
+        cadence.record_poll(Point::new(101.0, 200.0));
+        assert_eq!(cadence.delay(TrackingMode::Active, false), POLL_INTERVAL);
+    }
+
+    #[test]
+    fn poll_cadence_skips_command_polls_while_event_socket_is_delivering() {
+        let mut cadence = PollCadence::default();
+        assert!(cadence.should_poll_command(TrackingMode::Active, true));
+        assert!(!cadence.should_poll_command(TrackingMode::Paused, true));
+
+        cadence.record_event(Point::new(50.0, 60.0));
+        assert!(
+            !cadence.should_poll_command(TrackingMode::Active, true),
+            "live mousemove events make cursorpos polling redundant"
+        );
+        assert!(
+            !cadence.should_poll_command(TrackingMode::Hover, true),
+            "hover mode also skips cursorpos while events flow"
+        );
+
+        // If the event stream drops, polling resumes immediately.
+        cadence.on_event_stream_closed();
+        assert!(cadence.should_poll_command(TrackingMode::Active, false));
+    }
+
+    #[test]
+    fn hover_mode_never_polls_at_125_hz() {
+        let mut cadence = PollCadence::default();
+        cadence.record_poll(Point::new(1.0, 2.0));
+        cadence.record_poll(Point::new(3.0, 4.0));
+        assert_eq!(
+            cadence.delay(TrackingMode::Hover, false),
+            HOVER_POLL_INTERVAL
+        );
+    }
+
+    #[test]
+    fn a_paused_tracker_makes_no_cursorpos_requests_and_wakes_on_mode_change() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let runtime_dir =
+            std::env::temp_dir().join(format!("vikram-hypr-pause-{}-{stamp}", std::process::id()));
+        let sig = "test_sig".to_string();
+        let hypr = Hyprland::from_env(Some(runtime_dir.to_string_lossy().into_owned()), Some(sig))
+            .unwrap();
+        std::fs::create_dir_all(hypr.socket_dir()).unwrap();
+        let listener = UnixListener::bind(hypr.command_socket()).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop_server = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_hits = Arc::clone(&hits);
+        let server_stop = Arc::clone(&stop_server);
+        let server = thread::spawn(move || {
+            while !server_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut client, _)) => {
+                        server_hits.fetch_add(1, Ordering::SeqCst);
+                        let mut buf = [0u8; 16];
+                        let _ = client.read(&mut buf);
+                        let _ = client.write_all(b"320, 240");
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let tracker = CursorTracker::spawn_in_mode(hypr, TrackingMode::Paused);
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "paused tracker must not open the command socket"
+        );
+
+        tracker.set_mode(TrackingMode::Active);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while tracker.sample().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(tracker.sample(), Some(Point::new(320.0, 240.0)));
+        assert!(hits.load(Ordering::SeqCst) >= 1);
+
+        let drop_start = Instant::now();
+        drop(tracker);
+        assert!(
+            drop_start.elapsed() < Duration::from_millis(200),
+            "dropping a sleeping tracker must wake promptly"
+        );
+
+        stop_server.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&runtime_dir);
+    }
+
+    #[test]
+    fn live_event_socket_suppresses_command_polls_until_it_closes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let runtime_dir =
+            std::env::temp_dir().join(format!("vikram-hypr-events-{}-{stamp}", std::process::id()));
+        let hypr = Hyprland::from_env(
+            Some(runtime_dir.to_string_lossy().into_owned()),
+            Some("test_sig".to_string()),
+        )
+        .unwrap();
+        std::fs::create_dir_all(hypr.socket_dir()).unwrap();
+
+        let cmd_listener = UnixListener::bind(hypr.command_socket()).unwrap();
+        cmd_listener.set_nonblocking(true).unwrap();
+        let evt_listener = UnixListener::bind(hypr.event_socket()).unwrap();
+
+        let cmd_hits = Arc::new(AtomicUsize::new(0));
+        let stop_server = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cmd_hits_bg = Arc::clone(&cmd_hits);
+        let stop_bg = Arc::clone(&stop_server);
+        let cmd_server = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match cmd_listener.accept() {
+                    Ok((mut client, _)) => {
+                        cmd_hits_bg.fetch_add(1, Ordering::SeqCst);
+                        let mut buf = [0u8; 16];
+                        let _ = client.read(&mut buf);
+                        let _ = client.write_all(b"900, 800");
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let (close_tx, close_rx) = std::sync::mpsc::channel::<()>();
+        let evt_server = thread::spawn(move || {
+            let (mut client, _) = evt_listener.accept().unwrap();
+            client.write_all(b"mousemove>>111, 222\n").unwrap();
+            let _ = close_rx.recv();
+        });
+
+        let tracker = CursorTracker::spawn_in_mode(hypr, TrackingMode::Active);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while tracker.availability() != Availability::Live(Source::Event)
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(tracker.availability(), Availability::Live(Source::Event));
+        assert_eq!(tracker.sample(), Some(Point::new(111.0, 222.0)));
+
+        let hits_while_event_driven = cmd_hits.load(Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            cmd_hits.load(Ordering::SeqCst),
+            hits_while_event_driven,
+            "live socket2 mousemove events must prevent redundant cursorpos polls"
+        );
+
+        let _ = close_tx.send(());
+        evt_server.join().unwrap();
+
+        let fallback_deadline = Instant::now() + Duration::from_secs(1);
+        while tracker.availability() != Availability::Live(Source::Poll)
+            && Instant::now() < fallback_deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(tracker.availability(), Availability::Live(Source::Poll));
+        assert_eq!(tracker.sample(), Some(Point::new(900.0, 800.0)));
+
+        drop(tracker);
+        stop_server.store(true, Ordering::Relaxed);
+        cmd_server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&runtime_dir);
     }
 }

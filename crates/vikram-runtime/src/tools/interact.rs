@@ -38,7 +38,7 @@ impl Tool for AskUser {
         ))
     }
 
-    fn run(&self, args: &Value, _ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
+    fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         let question = arg_str(args, "question")?;
         let choices = args
             .get("choices")
@@ -51,6 +51,25 @@ impl Tool for AskUser {
         let request_id = format!("ask-{}-{}", crate::types::now_ms(), seq);
 
         let choices_json = serde_json::to_string(&choices).unwrap_or_else(|_| "[]".to_string());
+        if let Some(runtime) = ctx.runtime.as_ref() {
+            let unattended = runtime.mode() == vikram_contracts::PermissionMode::Unattended;
+            let headless = runtime.bus.subscriber_count() == 0;
+            if unattended || headless {
+                let reason = if unattended {
+                    "unattended mode"
+                } else {
+                    "headless mode (no interactive operator attached)"
+                };
+                let content = format!(
+                    "QUESTION:{request_id}\n{question}\nChoices: {choices_json}\n\
+                     Status: unavailable — {reason} has no interactive operator to answer. \
+                     Proceed using your best judgement, state any assumptions clearly, and do not \
+                     stall waiting for user input."
+                );
+                return Ok(ToolOutput { content, ok: false });
+            }
+        }
+
         let content = format!(
             "QUESTION:{request_id}\n{question}\nChoices: {choices_json}\nStatus: awaiting_user_response"
         );
@@ -143,3 +162,73 @@ impl Tool for PermissionCheck {
 // Aliases for compatibility with alternate naming.
 pub type PermissionManager = PermissionCheck;
 pub type Permission = PermissionCheck;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::provider::Provider;
+    use crate::runtime::Runtime;
+    use std::sync::Arc;
+    use vikram_contracts::PermissionMode;
+
+    struct NoopProvider;
+
+    impl Provider for NoopProvider {
+        fn name(&self) -> &str {
+            "noop"
+        }
+        fn model(&self) -> &str {
+            "noop"
+        }
+        fn context_window(&self) -> Option<u64> {
+            None
+        }
+        fn stream(
+            &self,
+            _req: crate::provider::CompletionRequest,
+        ) -> crate::provider::ProviderStream {
+            Box::pin(futures_util::stream::empty())
+        }
+    }
+
+    #[tokio::test]
+    async fn ask_user_returns_immediately_in_unattended_mode() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let config = Config {
+            workspace_root: Some(dir.path().to_path_buf()),
+            mode: PermissionMode::Unattended,
+            model: "noop".into(),
+            ..Config::default()
+        };
+        let runtime = Runtime::start_with_provider(config, Arc::new(NoopProvider))
+            .await
+            .expect("runtime starts");
+        let handle = runtime.handle();
+        let _events = handle.events();
+        let ctx = ToolContext {
+            workspace_root: dir.path().to_path_buf(),
+            runtime: Some(Arc::clone(&handle.inner)),
+            ..ToolContext::default()
+        };
+
+        let started = std::time::Instant::now();
+        let out = AskUser
+            .run(
+                &json!({"question": "Which database?", "choices": ["sqlite", "postgres"]}),
+                &ctx,
+            )
+            .expect("ask_user returns structured ToolOutput");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "unattended ask_user must return immediately"
+        );
+        assert!(!out.ok, "unattended ask_user must report ok=false");
+        assert!(
+            out.content.contains("unattended mode")
+                && out.content.contains("no interactive operator"),
+            "unexpected output: {}",
+            out.content
+        );
+    }
+}

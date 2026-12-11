@@ -50,7 +50,8 @@ pub struct Config {
     pub context: ContextConfig,
     /// Root that writes are confined to. Defaults to the process working directory.
     pub workspace_root: Option<PathBuf>,
-    /// Hard cap on tool/step iterations inside one turn.
+    /// Soft step-budget notice threshold inside one turn. The hard ceiling is
+    /// `context.hard_step_limit`.
     pub max_steps: u32,
     /// Cap on generated tokens per completion request.
     pub max_output_tokens: Option<u32>,
@@ -473,8 +474,10 @@ fn default_verify_repair_limit() -> u32 {
     3
 }
 
+pub const DEFAULT_HARD_STEP_LIMIT: u32 = 120;
+
 fn default_hard_step_limit() -> u32 {
-    120
+    DEFAULT_HARD_STEP_LIMIT
 }
 
 /// A minute of silence from a model endpoint is already the wrong experience; ten is a hang.
@@ -898,10 +901,10 @@ impl Default for LayoutConfig {
     fn default() -> Self {
         Self {
             preset: "classic".into(),
-            panels: "right".into(),
+            panels: "hidden".into(),
             tabs: true,
             status: true,
-            shortcuts: true,
+            shortcuts: false,
             density: "comfortable".into(),
         }
     }

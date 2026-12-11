@@ -33,7 +33,8 @@ pub fn bots_width(total: u16) -> u16 {
     (total / 3).clamp(24, 40)
 }
 
-/// Operator layout preferences. The defaults are the classic screen.
+/// Operator layout preferences. The defaults are the focus screen: one column, the way a
+/// conversation is read.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LayoutPrefs {
     pub preset: String,
@@ -49,11 +50,14 @@ pub struct LayoutPrefs {
 impl Default for LayoutPrefs {
     fn default() -> Self {
         Self {
-            preset: "classic".into(),
-            panels: "right".into(),
+            preset: "focus".into(),
+            // Single column by default, the way OpenCode draws a session: the transcript and the
+            // composer own the screen, and the details panel is one `/layout` away. A permanent
+            // sidebar on a 120-column terminal costs a third of every answer.
+            panels: "hidden".into(),
             tabs: true,
             status: true,
-            shortcuts: true,
+            shortcuts: false,
             density: "comfortable".into(),
         }
     }
@@ -69,7 +73,7 @@ impl LayoutPrefs {
             ..Self::default()
         };
         match name {
-            "classic" => {}
+            "classic" => prefs.panels = "right".into(),
             "focus" => prefs.panels = "hidden".into(),
             "left" => prefs.panels = "left".into(),
             "minimal" => {
@@ -140,11 +144,18 @@ pub fn layout_with_details(
     show_notice: bool,
 ) -> Regions {
     let compact = area.height < BOTS_COLLAPSE_HEIGHT;
-    let max_input = if prefs.compact() { 5 } else { 10 };
-    let input_height = ((input_lines.max(1) as u16) + 2).clamp(3, max_input);
+    let max_input = if prefs.compact() { 8 } else { 14 };
+    let input_height = ((input_lines.max(1) as u16) + 3).clamp(4, max_input);
     let tabs_height: u16 = u16::from(prefs.tabs);
-    let shortcuts_height: u16 = if compact || !prefs.shortcuts { 0 } else { 1 };
-    let status_height: u16 = u16::from(prefs.status);
+    // The hint row is gone: the one action that matters is drawn in the status row. The pref is
+    // kept for config compatibility, but a saved `shortcuts = true` no longer resurrects the row.
+    let shortcuts_height: u16 = 0;
+    let mut status_height: u16 = u16::from(prefs.status);
+    // Very short terminals drop the status row before they drop the last conversation row: the
+    // transcript is content, the bar is decoration.
+    if area.height < tabs_height + input_height + status_height + shortcuts_height + 1 {
+        status_height = 0;
+    }
     let fixed = tabs_height + input_height + status_height + shortcuts_height;
 
     // The notice line is owed whenever the app has something to say, but it must never cost the
@@ -266,7 +277,7 @@ mod tests {
     fn a_wide_terminal_shows_the_bots_panel() {
         let regions = layout(
             Rect::new(0, 0, 120, 40),
-            &LayoutPrefs::default(),
+            &LayoutPrefs::for_preset("classic").unwrap(),
             true,
             true,
             1,
@@ -283,7 +294,7 @@ mod tests {
     fn a_wide_session_gets_the_details_column() {
         let regions = layout_with_details(
             Rect::new(0, 0, 120, 40),
-            &LayoutPrefs::default(),
+            &LayoutPrefs::for_preset("classic").unwrap(),
             false,
             false,
             true,
@@ -423,8 +434,8 @@ mod tests {
         )
         .input
         .height;
-        assert_eq!(one, 3);
-        assert_eq!(five, 7);
-        assert_eq!(fifty, 10);
+        assert_eq!(one, 4);
+        assert_eq!(five, 8);
+        assert_eq!(fifty, 14);
     }
 }

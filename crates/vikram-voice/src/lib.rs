@@ -16,6 +16,7 @@ mod cloud_stt;
 mod cloud_tts;
 mod engines;
 mod helpers;
+mod piper;
 mod player;
 mod session;
 mod vad;

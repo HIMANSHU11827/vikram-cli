@@ -1497,12 +1497,21 @@ impl Tool for CodeReview {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "code.review".into(),
-            description: "Collect code changes for review.".into(),
+            description: "Collect git worktree diff and diffstat (`staged`, `unstaged`, or `all` \
+                          against `base`, default `HEAD`) for review."
+                .into(),
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "base": {"type": "string"},
-                    "scope": {"type": "string", "enum": ["staged", "unstaged", "all"]}
+                    "base": {
+                        "type": "string",
+                        "description": "git ref to diff against (default `HEAD`); ignored when `scope` is `unstaged`"
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["staged", "unstaged", "all"],
+                        "description": "which git worktree changes to include (default `all`)"
+                    }
                 }
             }),
         }

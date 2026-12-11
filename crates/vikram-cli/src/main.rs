@@ -3545,159 +3545,254 @@ fn tickets(action: TicketsAction) -> std::process::ExitCode {
     exit(result)
 }
 
+fn sync_evolution_proposal_status(
+    home: &std::path::Path,
+    evolution_id: &str,
+    status: vikram_evolution::ProposalStatus,
+) -> Result<(), String> {
+    let db = home.join("evolution.db");
+    if !db.exists() {
+        return Ok(());
+    }
+    let store = vikram_evolution::EvolutionStore::open(&db).map_err(|e| e.to_string())?;
+    if let Some(mut prop) = store
+        .get_proposal(evolution_id)
+        .map_err(|e| e.to_string())?
+    {
+        prop.status = status;
+        store.save_proposal(&prop).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn find_evolution_proposal(
+    home: &std::path::Path,
+    id: &str,
+) -> Result<Option<vikram_evolution::LearningProposal>, String> {
+    let db = home.join("evolution.db");
+    if !db.exists() {
+        return Ok(None);
+    }
+    let store = vikram_evolution::EvolutionStore::open(&db).map_err(|e| e.to_string())?;
+    store.get_proposal(id).map_err(|e| e.to_string())
+}
+
 fn learning(action: LearningAction) -> std::process::ExitCode {
-    let result = (|| -> Result<(), String> {
-        let path = vikram_runtime::config::vikram_home().join("learning.json");
-        let mgr = vikram_runtime::LearningManager::open(Some(path.clone()));
-        match action {
-            LearningAction::Status => {
-                println!("memory policy: {}", mgr.policy_memory().as_str());
-                println!("skill policy: {}", mgr.policy_skill().as_str());
-                println!("pending proposals: {}", mgr.pending_proposals().len());
-                println!("audit entries: {}", mgr.audit_log().len());
+    let home = vikram_runtime::config::vikram_home();
+    let result = learning_at(action, &home).map(|lines| {
+        for line in lines {
+            println!("{line}");
+        }
+    });
+    exit(result)
+}
+
+fn learning_at(action: LearningAction, home: &std::path::Path) -> Result<Vec<String>, String> {
+    let path = home.join("learning.json");
+    let mgr = vikram_runtime::LearningManager::open(Some(path));
+    let mut out = Vec::new();
+    match action {
+        LearningAction::Status => {
+            out.push(format!("memory policy: {}", mgr.policy_memory().as_str()));
+            out.push(format!("skill policy: {}", mgr.policy_skill().as_str()));
+            out.push(format!(
+                "pending proposals: {}",
+                mgr.pending_proposals().len()
+            ));
+            out.push(format!("audit entries: {}", mgr.audit_log().len()));
+        }
+        LearningAction::Pending => {
+            let props = mgr.pending_proposals();
+            if props.is_empty() {
+                out.push("no pending proposals".to_owned());
             }
-            LearningAction::Pending => {
-                let props = mgr.pending_proposals();
-                if props.is_empty() {
-                    println!("no pending proposals");
+            for p in props {
+                out.push(format!("{}  {}  {}  {}", p.id, p.kind, p.target, p.action));
+                if let Some(evo_id) = p.evolution_id() {
+                    out.push(format!("  store_id: {evo_id}"));
                 }
-                for p in props {
-                    println!("{}  {}  {}  {}", p.id, p.kind, p.target, p.action);
-                    println!("  reason: {}", p.reason);
-                    println!("  content: {}", p.content);
-                }
-            }
-            LearningAction::Show { id } => match mgr.find_proposal(&id) {
-                Some(p) => println!("{}", serde_json::to_string_pretty(&p).unwrap_or_default()),
-                None => return Err(format!("proposal `{id}` not found")),
-            },
-            LearningAction::Approve { id } => {
-                if let Some(p) = mgr.find_proposal(&id) {
-                    if p.status != "pending" {
-                        return Err(format!(
-                            "proposal `{id}` is {} — only pending proposals can be approved",
-                            p.status
-                        ));
-                    }
-                    if p.kind == "memory" {
-                        let mem = vikram_runtime::MemoryStore::open(
-                            vikram_runtime::config::database_path(),
-                        )
-                        .map_err(|e| e.to_string())?;
-                        // Where the runtime would have written it: the session's shared
-                        // `user:`/`project:` shelves when it was bound to them, else the session
-                        // scope. An approval must not land somewhere a later session cannot read.
-                        let (user, project) = mem
-                            .session_scopes(p.session.as_str())
-                            .map_err(|e| e.to_string())?;
-                        let scope = match p.target.as_str() {
-                            "user" => user,
-                            "project" => project,
-                            _ => None,
-                        }
-                        .unwrap_or_else(|| {
-                            vikram_runtime::learning::scope_of(&p.target, &p.session)
-                        });
-                        mem.save(&p.key, &p.content, &scope)
-                            .map_err(|e| e.to_string())?;
-                    } else if p.kind == "skill" {
-                        // Same gate the auto-apply path runs: `skill_proposal_gate` in
-                        // config.json, on by default and on when the config cannot be read.
-                        let gate = vikram_runtime::Config::load()
-                            .map(|config| config.skill_proposal_gate)
-                            .unwrap_or(true);
-                        if let Err(err) =
-                            vikram_runtime::learning::apply_skill_proposal_gated(&p, gate)
-                        {
-                            // A refused skill must not stay "pending" looking approvable:
-                            // the same proposal would fail the same gate on every retry.
-                            mgr.set_proposal_status(&id, "failed");
-                            mgr.audit(vikram_runtime::LearningAuditEntry {
-                                ts_ms: vikram_runtime::types::now_ms(),
-                                session: p.session.clone(),
-                                kind: p.kind.clone(),
-                                action: p.action.clone(),
-                                target: p.target.clone(),
-                                outcome: "failed".to_owned(),
-                                detail: format!("skill proposal refused: {err}"),
-                            });
-                            mgr.save();
-                            return Err(format!("proposal `{id}` failed: {err}"));
-                        }
-                    }
-                    mgr.set_proposal_status(&id, "applied");
-                    mgr.audit(vikram_runtime::LearningAuditEntry {
-                        ts_ms: vikram_runtime::types::now_ms(),
-                        session: p.session.clone(),
-                        kind: p.kind.clone(),
-                        action: p.action.clone(),
-                        target: p.target.clone(),
-                        outcome: "applied".to_owned(),
-                        detail: "approved via cli".to_owned(),
-                    });
-                    mgr.save();
-                    println!("approved and applied {id}");
-                } else {
-                    return Err("proposal not found".to_owned());
-                }
-            }
-            LearningAction::Reject { id } => {
-                // `set_proposal_status` silently no-ops on an unknown id; saying "rejected" for a
-                // proposal that never existed is a lie the audit log would repeat.
-                match mgr.find_proposal(&id) {
-                    None => return Err(format!("proposal `{id}` not found")),
-                    Some(p) if p.status != "pending" => {
-                        return Err(format!(
-                            "proposal `{id}` is {} — only pending proposals can be rejected",
-                            p.status
-                        ));
-                    }
-                    Some(_) => {}
-                }
-                mgr.set_proposal_status(&id, "rejected");
-                mgr.save();
-                println!("rejected {id}");
-            }
-            LearningAction::Undo { id } => {
-                let mem =
-                    vikram_runtime::MemoryStore::open(vikram_runtime::config::database_path())
-                        .map_err(|e| e.to_string())?;
-                println!(
-                    "{}",
-                    vikram_runtime::learning::undo_applied(&mgr, &mem, &id)?
-                );
-            }
-            LearningAction::History => {
-                let entries = mgr.audit_log();
-                if entries.is_empty() {
-                    println!("no learning events yet");
-                }
-                for e in entries {
-                    println!(
-                        "{}  {}  {}  {}  {}",
-                        e.ts_ms, e.kind, e.action, e.target, e.outcome
-                    );
-                }
-            }
-            LearningAction::SetPolicy { kind, policy } => {
-                let pol = vikram_runtime::LearningPolicy::parse(&policy);
-                match kind.as_str() {
-                    "memory" => mgr.set_policy_memory(pol),
-                    "skill" => mgr.set_policy_skill(pol),
-                    _ => return Err(format!("unknown kind {kind}")),
-                }
-                mgr.save();
-                println!("set {kind} policy to {}", pol.as_str());
-            }
-            LearningAction::Forget { id, dry_run } => {
-                for line in evolution::forget(&id, dry_run)? {
-                    println!("{line}");
-                }
+                out.push(format!("  reason: {}", p.reason));
+                out.push(format!("  content: {}", p.content));
             }
         }
-        Ok(())
-    })();
-    exit(result)
+        LearningAction::Show { id } => {
+            if let Some(p) = mgr.find_proposal(&id) {
+                out.push(serde_json::to_string_pretty(&p).unwrap_or_default());
+            } else if let Some(ep) = find_evolution_proposal(home, &id)? {
+                out.push(serde_json::to_string_pretty(&ep).unwrap_or_default());
+            } else {
+                return Err(format!("proposal `{id}` not found"));
+            }
+        }
+        LearningAction::Approve { id } => {
+            let (p, from_surface, evolution_id) = if let Some(p) = mgr.find_proposal(&id) {
+                if p.status != "pending" {
+                    return Err(format!(
+                        "proposal `{id}` is {} — only pending proposals can be approved",
+                        p.status
+                    ));
+                }
+                let evo_id = p.evolution_id().map(str::to_owned);
+                (p, true, evo_id)
+            } else if let Some(ep) = find_evolution_proposal(home, &id)? {
+                if ep.status != vikram_evolution::ProposalStatus::Pending {
+                    return Err(format!(
+                        "proposal `{id}` is {} — only pending proposals can be approved",
+                        ep.status.as_str()
+                    ));
+                }
+                let session = vikram_contracts::SessionId::new("cli");
+                let mapped = vikram_runtime::learning::proposal_from_evolution(&ep, &session)
+                    .ok_or_else(|| {
+                        format!(
+                            "proposal `{id}` (kind `{}`) cannot be applied via `vikram learning approve`",
+                            ep.kind.as_str()
+                        )
+                    })?;
+                (mapped, false, Some(ep.id))
+            } else {
+                return Err(format!("proposal `{id}` not found"));
+            };
+
+            if p.kind == "memory" {
+                let db_path = home.join("vikram.db");
+                let mem = vikram_runtime::MemoryStore::open(db_path).map_err(|e| e.to_string())?;
+                // Where the runtime would have written it: the session's shared
+                // `user:`/`project:` shelves when it was bound to them, else the session
+                // scope. An approval must not land somewhere a later session cannot read.
+                let (user, project) = mem
+                    .session_scopes(p.session.as_str())
+                    .map_err(|e| e.to_string())?;
+                let scope = match p.target.as_str() {
+                    "user" => user,
+                    "project" => project,
+                    _ => None,
+                }
+                .unwrap_or_else(|| vikram_runtime::learning::scope_of(&p.target, &p.session));
+                mem.save(&p.key, &p.content, &scope)
+                    .map_err(|e| e.to_string())?;
+            } else if p.kind == "skill" {
+                // Same gate the auto-apply path runs: `skill_proposal_gate` in
+                // config.json, on by default and on when the config cannot be read.
+                let gate = vikram_runtime::Config::load()
+                    .map(|config| config.skill_proposal_gate)
+                    .unwrap_or(true);
+                if let Err(err) = vikram_runtime::learning::apply_skill_proposal_gated(&p, gate) {
+                    if from_surface {
+                        // A refused skill must not stay "pending" looking approvable:
+                        // the same proposal would fail the same gate on every retry.
+                        mgr.set_proposal_status(&p.id, "failed");
+                        mgr.audit(vikram_runtime::LearningAuditEntry {
+                            ts_ms: vikram_runtime::types::now_ms(),
+                            session: p.session.clone(),
+                            kind: p.kind.clone(),
+                            action: p.action.clone(),
+                            target: p.target.clone(),
+                            outcome: "failed".to_owned(),
+                            detail: format!("skill proposal refused: {err}"),
+                        });
+                        mgr.save();
+                    }
+                    if let Some(evo_id) = evolution_id.as_deref() {
+                        sync_evolution_proposal_status(
+                            home,
+                            evo_id,
+                            vikram_evolution::ProposalStatus::Rejected,
+                        )?;
+                    }
+                    return Err(format!("proposal `{id}` failed: {err}"));
+                }
+            }
+            if from_surface {
+                mgr.set_proposal_status(&p.id, "applied");
+                mgr.audit(vikram_runtime::LearningAuditEntry {
+                    ts_ms: vikram_runtime::types::now_ms(),
+                    session: p.session.clone(),
+                    kind: p.kind.clone(),
+                    action: p.action.clone(),
+                    target: p.target.clone(),
+                    outcome: "applied".to_owned(),
+                    detail: "approved via cli".to_owned(),
+                });
+                mgr.save();
+            }
+            if let Some(evo_id) = evolution_id.as_deref() {
+                sync_evolution_proposal_status(
+                    home,
+                    evo_id,
+                    vikram_evolution::ProposalStatus::Applied,
+                )?;
+            }
+            out.push(format!("approved and applied {id}"));
+        }
+        LearningAction::Reject { id } => {
+            // `set_proposal_status` silently no-ops on an unknown id; saying "rejected" for a
+            // proposal that never existed is a lie the audit log would repeat.
+            if let Some(p) = mgr.find_proposal(&id) {
+                if p.status != "pending" {
+                    return Err(format!(
+                        "proposal `{id}` is {} — only pending proposals can be rejected",
+                        p.status
+                    ));
+                }
+                mgr.set_proposal_status(&p.id, "rejected");
+                mgr.save();
+                if let Some(evo_id) = p.evolution_id() {
+                    sync_evolution_proposal_status(
+                        home,
+                        evo_id,
+                        vikram_evolution::ProposalStatus::Rejected,
+                    )?;
+                }
+                out.push(format!("rejected {id}"));
+            } else if let Some(mut ep) = find_evolution_proposal(home, &id)? {
+                if ep.status != vikram_evolution::ProposalStatus::Pending {
+                    return Err(format!(
+                        "proposal `{id}` is {} — only pending proposals can be rejected",
+                        ep.status.as_str()
+                    ));
+                }
+                ep.status = vikram_evolution::ProposalStatus::Rejected;
+                let store = vikram_evolution::EvolutionStore::open(home.join("evolution.db"))
+                    .map_err(|e| e.to_string())?;
+                store.save_proposal(&ep).map_err(|e| e.to_string())?;
+                out.push(format!("rejected {id}"));
+            } else {
+                return Err(format!("proposal `{id}` not found"));
+            }
+        }
+        LearningAction::Undo { id } => {
+            let mem = vikram_runtime::MemoryStore::open(home.join("vikram.db"))
+                .map_err(|e| e.to_string())?;
+            out.push(vikram_runtime::learning::undo_applied(&mgr, &mem, &id)?);
+        }
+        LearningAction::History => {
+            let entries = mgr.audit_log();
+            if entries.is_empty() {
+                out.push("no learning events yet".to_owned());
+            }
+            for e in entries {
+                out.push(format!(
+                    "{}  {}  {}  {}  {}",
+                    e.ts_ms, e.kind, e.action, e.target, e.outcome
+                ));
+            }
+        }
+        LearningAction::SetPolicy { kind, policy } => {
+            let pol = vikram_runtime::LearningPolicy::parse(&policy);
+            match kind.as_str() {
+                "memory" => mgr.set_policy_memory(pol),
+                "skill" => mgr.set_policy_skill(pol),
+                _ => return Err(format!("unknown kind {kind}")),
+            }
+            mgr.save();
+            out.push(format!("set {kind} policy to {}", pol.as_str()));
+        }
+        LearningAction::Forget { id, dry_run } => {
+            out.extend(evolution::forget(&id, dry_run)?);
+        }
+    }
+    Ok(out)
 }
 
 async fn mcp(action: McpAction) -> Result<(), String> {
@@ -5046,6 +5141,114 @@ mod tests {
             }) => assert_eq!(id, "lrn-1"),
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn learning_reject_and_approve_accept_both_display_and_store_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let store = vikram_evolution::EvolutionStore::open(home.join("evolution.db")).unwrap();
+
+        let mk_evo =
+            |id: &str, kind: vikram_evolution::ProposalKind, details: serde_json::Value| {
+                vikram_evolution::LearningProposal {
+                    id: id.to_owned(),
+                    experience_id: None,
+                    agent_id: "main".to_owned(),
+                    kind,
+                    summary: format!("summary-{id}"),
+                    details,
+                    confidence: 0.8,
+                    requires_approval: true,
+                    created_ms: 100,
+                    status: vikram_evolution::ProposalStatus::Pending,
+                }
+            };
+
+        let evo_a = mk_evo(
+            "prop-exp-1-0",
+            vikram_evolution::ProposalKind::CreateSkill,
+            serde_json::json!({"category": "code", "tools": ["fs.read"]}),
+        );
+        let evo_b = mk_evo(
+            "prop-exp-2-0",
+            vikram_evolution::ProposalKind::CreateSkill,
+            serde_json::json!({"category": "test", "tools": ["verify"]}),
+        );
+        let evo_only = mk_evo(
+            "prop-exp-3-0",
+            vikram_evolution::ProposalKind::AddMemory,
+            serde_json::json!({"layer": "user", "content": "prefer pnpm"}),
+        );
+        store.save_proposal(&evo_a).unwrap();
+        store.save_proposal(&evo_b).unwrap();
+        store.save_proposal(&evo_only).unwrap();
+
+        let mgr = vikram_runtime::LearningManager::open(Some(home.join("learning.json")));
+        let session = vikram_contracts::SessionId::new("ses-1");
+        let staged_a = vikram_runtime::learning::proposal_from_evolution(&evo_a, &session).unwrap();
+        let staged_b = vikram_runtime::learning::proposal_from_evolution(&evo_b, &session).unwrap();
+        let lrn_a = staged_a.id.clone();
+        let lrn_b = staged_b.id.clone();
+        mgr.stage_proposal(staged_a);
+        mgr.stage_proposal(staged_b);
+        mgr.save();
+
+        // Pending prints `lrn-...` ids and their linked `prop-...` store ids.
+        let pending_lines = learning_at(LearningAction::Pending, home).unwrap();
+        assert!(pending_lines.iter().any(|l| l.starts_with(&lrn_a)));
+        assert!(pending_lines.iter().any(|l| l.contains("prop-exp-1-0")));
+
+        // 1) Reject using the `lrn-...` id printed by `vikram learning pending`: updates BOTH
+        //    learning.json and evolution.db.
+        let out = learning_at(LearningAction::Reject { id: lrn_a.clone() }, home).unwrap();
+        assert_eq!(out, vec![format!("rejected {lrn_a}")]);
+        assert_eq!(
+            store.get_proposal("prop-exp-1-0").unwrap().unwrap().status,
+            vikram_evolution::ProposalStatus::Rejected
+        );
+
+        // 2) Reject using the `prop-...` store id directly: updates BOTH learning.json and
+        //    evolution.db.
+        let out = learning_at(
+            LearningAction::Reject {
+                id: "prop-exp-2-0".to_owned(),
+            },
+            home,
+        )
+        .unwrap();
+        assert_eq!(out, vec!["rejected prop-exp-2-0".to_owned()]);
+        let reopened = vikram_runtime::LearningManager::open(Some(home.join("learning.json")));
+        assert_eq!(reopened.find_proposal(&lrn_b).unwrap().status, "rejected");
+        assert_eq!(
+            store.get_proposal("prop-exp-2-0").unwrap().unwrap().status,
+            vikram_evolution::ProposalStatus::Rejected
+        );
+
+        // 3) Show and approve a `prop-...` proposal that exists only in evolution.db.
+        let shown = learning_at(
+            LearningAction::Show {
+                id: "prop-exp-3-0".to_owned(),
+            },
+            home,
+        )
+        .unwrap();
+        assert!(shown.join("\n").contains("prop-exp-3-0"));
+        let approved = learning_at(
+            LearningAction::Approve {
+                id: "prop-exp-3-0".to_owned(),
+            },
+            home,
+        )
+        .unwrap();
+        assert_eq!(
+            approved,
+            vec!["approved and applied prop-exp-3-0".to_owned()]
+        );
+        assert_eq!(
+            store.get_proposal("prop-exp-3-0").unwrap().unwrap().status,
+            vikram_evolution::ProposalStatus::Applied
+        );
     }
 
     #[test]

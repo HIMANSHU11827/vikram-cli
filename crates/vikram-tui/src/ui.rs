@@ -52,7 +52,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         .unwrap_or(1);
     // A notice is feedback the operator asked for by pressing something. It gets a row of its own
     // directly above the input so it can never be confused with the transcript or the status line.
-    let show_notice = app.live_notice().is_some();
+    // Only warnings and errors arrive here; informational notes live in the transcript.
+    let has_notice = app.live_notice().is_some();
+    // The plasma pulse already lives in the status row under the composer. Repeating the same
+    // "receiving" state in a second row above the composer reads as two competing status lines.
+    let show_notice = has_notice;
     let welcome_state = widgets::welcome::is_welcome(app);
     let show_details = app
         .display_session()
@@ -172,7 +176,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 
     if let Some(notice_area) = regions.notice {
-        widgets::plasma(frame, notice_area, app, &theme);
+        widgets::notice_toast(frame, notice_area, app, &theme);
     }
 
     if !welcome {
@@ -185,12 +189,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         widgets::welcome::status(frame, regions.status, app, &theme);
     } else {
         widgets::status_bar(frame, regions.status, app, &theme);
-    }
-
-    if let Some(shortcuts_area) = regions.shortcuts
-        && !welcome
-    {
-        widgets::shortcuts(frame, shortcuts_area, app, &theme);
     }
 
     if app.overlay.is_some() {
@@ -291,7 +289,7 @@ fn send_tag(app: &App, session: &crate::app::SessionView) -> Option<String> {
 }
 
 fn render_input(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
-    if area.width < 2 || area.height == 0 {
+    if area.width < 2 || area.height < 4 {
         return;
     }
     let focused = app.focus == Focus::Input;
@@ -309,10 +307,12 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     };
     let editor = &session.editor;
 
-    let bar = if theme.ascii { "|" } else { "┃" };
+    // The accent stripe is the composer's only heavy edge; the top and bottom rules are quiet, so
+    // the surface reads as one panel instead of a stack of bands.
+    let stripe = if theme.ascii { "|" } else { "▌" };
     for y in area.y..area.y + area.height {
         if let Some(cell) = frame.buffer_mut().cell_mut((area.x, y)) {
-            cell.set_symbol(bar);
+            cell.set_symbol(stripe);
             cell.set_style(
                 Style::default()
                     .fg(theme.accent)
@@ -321,29 +321,31 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
             );
         }
     }
+    let rule = theme.separator();
+    for y in [area.y, area.y + area.height - 1] {
+        for x in area.x + 1..area.x + area.width {
+            if let Some(cell) = frame.buffer_mut().cell_mut((x, y)) {
+                cell.set_symbol(rule);
+                cell.set_style(Style::default().fg(theme.border).bg(band));
+            }
+        }
+    }
+
     let text_area = Rect {
         x: area.x + 1,
-        y: area.y,
+        y: area.y + 1,
         width: area.width - 1,
-        height: area.height,
+        height: area.height.saturating_sub(3),
     };
     let prefix: u16 = 3;
-    let visible_rows = (area.height as usize).saturating_sub(2).max(1);
+    let visible_rows = text_area.height.max(1) as usize;
 
-    // The transcript owns the queued/steer text. The composer only says what Enter will do right
-    // now: the mode and how many follow-ups are waiting behind the turn.
     let tag = send_tag(app, session);
-
     let mut lines: Vec<Line> = Vec::new();
     let mut cursor_row: u16 = 0;
     let mut hscroll = 0usize;
 
     if editor.is_empty() {
-        let hint = if theme.ascii {
-            "/ commands | @ files | ! shell"
-        } else {
-            "/ commands · @ files · ! shell"
-        };
         let placeholder = "Type your message...";
         let mut spans = vec![
             Span::styled(
@@ -354,17 +356,17 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
             ),
             Span::styled(placeholder, Style::default().fg(theme.faint)),
         ];
-        let (right, right_style) = match &tag {
-            Some(tag) => (tag.as_str(), Style::default().fg(theme.accent_dim)),
-            None => (hint, theme.muted()),
-        };
-        let used = prefix as usize + UnicodeWidthStr::width(placeholder);
-        let pad =
-            (text_area.width as usize).saturating_sub(used + UnicodeWidthStr::width(right) + 2);
-        if pad >= 1 {
-            spans.push(Span::raw(" ".repeat(pad)));
-            spans.push(Span::styled(right.to_owned(), right_style));
-            spans.push(Span::raw(" "));
+        if let Some(tag) = &tag {
+            let used = prefix as usize + placeholder.width();
+            let pad = (text_area.width as usize).saturating_sub(used + tag.width() + 2);
+            if pad >= 1 {
+                spans.push(Span::raw(" ".repeat(pad)));
+                spans.push(Span::styled(
+                    tag.clone(),
+                    Style::default().fg(theme.accent_dim),
+                ));
+                spans.push(Span::raw(" "));
+            }
         }
         lines.push(Line::from(spans));
     } else {
@@ -393,9 +395,8 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
                 Style::default().fg(theme.text),
             ));
             if opener && let Some(right) = tag.clone() {
-                let used = prefix as usize + UnicodeWidthStr::width(text);
-                let pad = (text_area.width as usize)
-                    .saturating_sub(used + UnicodeWidthStr::width(right.as_str()) + 2);
+                let used = prefix as usize + text.width();
+                let pad = (text_area.width as usize).saturating_sub(used + right.width() + 2);
                 if pad >= 1 {
                     spans.push(Span::raw(" ".repeat(pad)));
                     spans.push(Span::styled(right, Style::default().fg(theme.faint)));
@@ -414,6 +415,8 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         text_area,
     );
 
+    // Identity line inside the composer, OpenCode-style: the posture that governs the turn, then
+    // the model and the provider that will answer it.
     let provider = app.metrics.provider.as_deref().unwrap_or("unset");
     let model = app
         .metrics
@@ -424,32 +427,47 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
                 .and_then(|session| session.model.as_deref())
         })
         .unwrap_or("unset");
-    let meta = if provider == "unset" && model == "unset" {
-        format!("   {} · model unset", app.mode.label())
-    } else {
-        format!("   {} · {} {}", app.mode.label(), provider, model)
-    };
+    let shield = if theme.ascii { "!" } else { "⛨" };
+    let mut meta = vec![
+        Span::raw("  "),
+        Span::styled(
+            format!("{shield} {}", app.mode.label()),
+            if app.mode.auto_approves() {
+                Style::default().fg(theme.accent)
+            } else {
+                Style::default().fg(theme.text)
+            },
+        ),
+        Span::styled(" · ", theme.frame()),
+        Span::styled(model.to_owned(), Style::default().fg(theme.text)),
+    ];
+    if provider != "unset" {
+        meta.push(Span::styled(" · ", theme.frame()));
+        meta.push(Span::styled(provider.to_owned(), theme.muted()));
+    }
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(meta, theme.muted()))),
+        Paragraph::new(Line::from(meta)),
         Rect {
             x: text_area.x,
-            y: area.y + area.height.saturating_sub(2),
+            y: area.y + area.height - 2,
             width: text_area.width,
             height: 1,
         },
     );
 
+    let last_text_row = area.y + area.height.saturating_sub(3);
     let y = area
         .y
+        .saturating_add(1)
         .saturating_add(cursor_row)
-        .min(area.y + area.height.saturating_sub(2));
+        .min(last_text_row);
     if focused && !editor.is_empty() {
         let x = (text_area.x as usize + prefix as usize + editor.cursor_x())
             .saturating_sub(hscroll)
             .min(area.x as usize + area.width as usize - 1) as u16;
         frame.set_cursor_position((x, y));
     } else if focused {
-        frame.set_cursor_position((text_area.x + prefix, area.y));
+        frame.set_cursor_position((text_area.x + prefix, area.y + 1));
     }
 }
 
@@ -526,6 +544,26 @@ mod tests {
     }
 
     #[test]
+    fn the_composer_carries_the_posture_model_and_provider() {
+        let mut app = App::new(false);
+        app.sessions
+            .push(crate::app::SessionView::from_snapshot(snapshot(
+                "Presence", "hello",
+            )));
+        app.metrics.model = Some("glm-5.3-flash".to_owned());
+        app.metrics.provider = Some("OpenCode Go".to_owned());
+        let text = drawn(&mut app, 100, 30);
+        assert!(
+            text.contains("Accept edit · glm-5.3-flash · OpenCode Go"),
+            "the identity line belongs inside the composer: {text}"
+        );
+        assert!(
+            !text.contains("☤ glm-5.3-flash"),
+            "the status row must not repeat the model: {text}"
+        );
+    }
+
+    #[test]
     fn the_plan_strip_names_the_current_step_above_the_composer() {
         let mut app = app_with_plan(false);
         let text = drawn(&mut app, 100, 30);
@@ -536,7 +574,7 @@ mod tests {
         );
         assert_eq!(
             app.conversation_rect,
-            Some((0, 1, 100 - layout::bots_width(100), 23)),
+            Some((0, 1, 100, 23)),
             "the strip takes one transcript row and nothing else"
         );
     }
@@ -568,7 +606,7 @@ mod tests {
         );
         assert_eq!(
             app.conversation_rect,
-            Some((0, 1, 100 - layout::bots_width(100), 24)),
+            Some((0, 1, 100, 24)),
             "a session that never planned renders exactly as it did before"
         );
     }

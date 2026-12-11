@@ -117,6 +117,30 @@ pub trait GatewayPlatform: Send + Sync {
             ),
         }
     }
+
+    /// Send one outbound verb, resuming from `skip_chunks` when a previous attempt already
+    /// delivered an initial prefix (`partial_overflow`).
+    ///
+    /// When `skip_chunks == 0`, this dispatches identically to [`send_verb`](Self::send_verb).
+    /// When `skip_chunks > 0` on a text verb, adapter-backed platforms forward
+    /// `{"skip_chunks": skip_chunks}` in `metadata` and omit `reply_to` (only the opening chunk
+    /// carries the reply anchor), so adapters honoring `skip_chunks` send only the tail while
+    /// adapters that ignore `metadata` fall back to resending the full body.
+    async fn send_verb_from(
+        &self,
+        chat_id: &str,
+        verb: &OutboundVerb,
+        reply_to: Option<&str>,
+        skip_chunks: u32,
+    ) -> SendResult {
+        if skip_chunks == 0 {
+            return self.send_verb(chat_id, verb, reply_to).await;
+        }
+        if let Some(adapter) = self.adapter() {
+            return send_verb_on_adapter_from(adapter, chat_id, verb, reply_to, skip_chunks).await;
+        }
+        self.send_verb(chat_id, verb, reply_to).await
+    }
 }
 
 /// Dispatch one verb onto a wrapped [`PlatformAdapter`]. Reactions report through [`SendResult`]
@@ -127,8 +151,28 @@ async fn send_verb_on_adapter(
     verb: &OutboundVerb,
     reply_to: Option<&str>,
 ) -> SendResult {
+    send_verb_on_adapter_from(adapter, chat_id, verb, reply_to, 0).await
+}
+
+async fn send_verb_on_adapter_from(
+    adapter: &dyn PlatformAdapter,
+    chat_id: &str,
+    verb: &OutboundVerb,
+    reply_to: Option<&str>,
+    skip_chunks: u32,
+) -> SendResult {
     match verb {
-        OutboundVerb::Text { body } => adapter.send(chat_id, body, reply_to, None).await,
+        OutboundVerb::Text { body } => {
+            let (reply_to, metadata) = if skip_chunks > 0 {
+                (
+                    None,
+                    Some(serde_json::json!({ "skip_chunks": skip_chunks })),
+                )
+            } else {
+                (reply_to, None)
+            };
+            adapter.send(chat_id, body, reply_to, metadata).await
+        }
         OutboundVerb::Media { media } => adapter.send_media(chat_id, media, reply_to).await,
         OutboundVerb::Reaction {
             message_id,
@@ -436,8 +480,10 @@ async fn deliver_verb_inner(
         return Some(platform.send_verb(chat_id, verb, reply_to).await);
     }
     match ledger.claim(ledger_id, now) {
-        Ok(Some(_)) => {
-            let result = platform.send_verb(chat_id, verb, reply_to).await;
+        Ok(Some(entry)) => {
+            let result = platform
+                .send_verb_from(chat_id, verb, reply_to, entry.delivered_chunks)
+                .await;
             if let Err(err) = ledger.record_send_result(ledger_id, &result, now_unix()) {
                 eprintln!(
                     "[gateway:{}] delivery ledger record failed for {ledger_id}: {err}",
@@ -506,10 +552,11 @@ fn spawn_ledger_sweep(
 
 /// One sweep pass. `now` is explicit so tests are deterministic.
 ///
-/// Resumed rows resend their whole body: `GatewayPlatform::send` takes the full text and the
-/// chunk boundaries that produced a `partial_overflow` live inside the adapter, so the ledger's
-/// delivered-chunk bookkeeping is recorded faithfully even though a tail-only resend is not yet
-/// expressible at this layer.
+/// Resumed rows forward `entry.delivered_chunks` through [`GatewayPlatform::send_verb_from`]
+/// (carrying `{"skip_chunks": delivered_chunks}` in adapter metadata and dropping `reply_to`
+/// when `delivered_chunks > 0`). Adapters that honor `skip_chunks` resend only the undelivered
+/// tail; adapters whose `send` currently ignores metadata still resend the full body because
+/// chunk boundaries live inside each adapter.
 async fn sweep_once(platform: &Arc<dyn GatewayPlatform>, ledger: &DeliveryLedger, now: i64) {
     if let Err(err) = ledger.reclaim_stale(now) {
         eprintln!("[gateway:{}] ledger reclaim failed: {err}", platform.name());
@@ -523,7 +570,12 @@ async fn sweep_once(platform: &Arc<dyn GatewayPlatform>, ledger: &DeliveryLedger
     };
     for entry in claimed {
         let result = platform
-            .send_verb(&entry.chat_id, &entry.verb, entry.reply_to.as_deref())
+            .send_verb_from(
+                &entry.chat_id,
+                &entry.verb,
+                entry.reply_to.as_deref(),
+                entry.delivered_chunks,
+            )
             .await;
         if let Err(err) = ledger.record_send_result(&entry.ledger_id, &result, now_unix()) {
             eprintln!(
@@ -624,6 +676,18 @@ impl GatewayPlatform for ReconnectablePlatform {
         reply_to: Option<&str>,
     ) -> SendResult {
         self.current().send_verb(chat_id, verb, reply_to).await
+    }
+
+    async fn send_verb_from(
+        &self,
+        chat_id: &str,
+        verb: &OutboundVerb,
+        reply_to: Option<&str>,
+        skip_chunks: u32,
+    ) -> SendResult {
+        self.current()
+            .send_verb_from(chat_id, verb, reply_to, skip_chunks)
+            .await
     }
 
     async fn reconnect(&self) -> Result<(), String> {
@@ -2258,5 +2322,127 @@ mod tests {
         );
         // The inner platform is untouched, so polling resumes on the old transport.
         assert_eq!(supervised.name(), "fake");
+    }
+
+    struct ChunkingAdapter {
+        fail_after: usize,
+        delivered: Mutex<Vec<String>>,
+        calls: Mutex<Vec<(Option<String>, Option<serde_json::Value>)>>,
+    }
+
+    #[async_trait]
+    impl PlatformAdapter for ChunkingAdapter {
+        async fn connect(&mut self, _is_reconnect: bool) -> bool {
+            true
+        }
+        async fn disconnect(&mut self) {}
+        async fn send(
+            &self,
+            _chat_id: &str,
+            content: &str,
+            reply_to: Option<&str>,
+            metadata: Option<serde_json::Value>,
+        ) -> SendResult {
+            let skip = metadata
+                .as_ref()
+                .and_then(|value| value.get("skip_chunks"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0) as usize;
+            self.calls
+                .lock()
+                .unwrap()
+                .push((reply_to.map(str::to_string), metadata));
+
+            let chunks: Vec<&str> = content.split('|').collect();
+            let total = chunks.len();
+            let mut sent_now = Vec::new();
+            for chunk in chunks.iter().skip(skip) {
+                sent_now.push((*chunk).to_string());
+                self.delivered.lock().unwrap().push((*chunk).to_string());
+                if skip == 0 && sent_now.len() == self.fail_after {
+                    let count = (skip + sent_now.len()) as u32;
+                    return SendResult::ok_split(sent_now.last().unwrap().clone(), sent_now)
+                        .with_partial_overflow(count, total as u32);
+                }
+            }
+            SendResult::ok(sent_now.last().cloned().unwrap_or_default())
+        }
+        async fn get_chat_info(&self, chat_id: &str) -> crate::platform::ChatInfo {
+            crate::platform::ChatInfo {
+                name: chat_id.to_string(),
+                chat_type: "dm".to_string(),
+            }
+        }
+    }
+
+    struct ChunkingPlatform {
+        adapter: ChunkingAdapter,
+    }
+
+    #[async_trait]
+    impl GatewayPlatform for ChunkingPlatform {
+        fn name(&self) -> &str {
+            "chunking"
+        }
+        fn adapter(&self) -> Option<&dyn PlatformAdapter> {
+            Some(&self.adapter)
+        }
+        async fn next_events(&self) -> Result<Vec<MessageEvent>, String> {
+            Ok(Vec::new())
+        }
+        async fn send(&self, _chat_id: &str, _content: &str) -> SendResult {
+            SendResult::failed("unused", None)
+        }
+    }
+
+    #[tokio::test]
+    async fn sweep_resumes_partial_overflow_from_delivered_chunks() {
+        use crate::delivery::LedgerState;
+
+        let platform = Arc::new(ChunkingPlatform {
+            adapter: ChunkingAdapter {
+                fail_after: 2,
+                delivered: Mutex::new(Vec::new()),
+                calls: Mutex::new(Vec::new()),
+            },
+        });
+        let dyn_platform: Arc<dyn GatewayPlatform> = platform.clone();
+        let ledger = crate::delivery::DeliveryLedger::in_memory().unwrap();
+        let verb = OutboundVerb::text("c0|c1|c2|c3");
+
+        let first = deliver_verb(
+            &dyn_platform,
+            Some(&ledger),
+            "ovf-1",
+            "chat-1",
+            &verb,
+            Some("anchor-1"),
+        )
+        .await;
+        assert!(first.success);
+        assert_eq!(first.partial_overflow(), Some((2, 4)));
+
+        let partial = ledger.get("ovf-1").unwrap().expect("ledger row");
+        assert_eq!(partial.state, LedgerState::Pending);
+        assert_eq!(partial.delivered_chunks, 2);
+        assert_eq!(partial.total_chunks, 4);
+
+        sweep_once(&dyn_platform, &ledger, now_unix() + 1).await;
+
+        let done = ledger.get("ovf-1").unwrap().expect("ledger row");
+        assert_eq!(done.state, LedgerState::Delivered);
+        assert_eq!(done.delivered_chunks, 4);
+        assert_eq!(
+            platform.adapter.delivered.lock().unwrap().as_slice(),
+            &["c0", "c1", "c2", "c3"],
+            "already-delivered chunks must not be resent on partial-overflow resume"
+        );
+        let calls = platform.adapter.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0], (Some("anchor-1".to_string()), None));
+        assert_eq!(
+            calls[1],
+            (None, Some(serde_json::json!({ "skip_chunks": 2 })))
+        );
     }
 }

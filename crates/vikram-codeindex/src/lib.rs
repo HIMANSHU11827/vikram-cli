@@ -1,14 +1,15 @@
 //! Structural repository intelligence: tree-sitter parsing, symbol extraction,
 //! reference graph, PageRank-ish file ranking, persisted SQLite index, incremental updates.
 
-use rusqlite::{Connection, params};
+use ignore::WalkBuilder;
+use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use thiserror::Error;
 use tree_sitter::StreamingIterator;
-use walkdir::WalkDir;
 
 #[derive(Debug, Error)]
 pub enum IndexError {
@@ -124,18 +125,34 @@ impl CodeIndex {
     /// Index (or re-index) the repository. Only re-parses files whose mtime changed.
     pub fn index(&mut self, exclude: &[&str]) -> Result<IndexStats> {
         let mut stats = IndexStats::default();
-        let gitignore = GitignoreRules::load(&self.root);
-        // Collect current files.
-        let mut current: BTreeSet<PathBuf> = BTreeSet::new();
-        for entry in WalkDir::new(&self.root)
-            .into_iter()
-            .filter_entry(|e| {
-                e.path() == self.root.as_path()
-                    || !is_excluded(e.path(), &self.root, exclude, &gitignore)
+        let exclude_parts: Vec<Vec<String>> = exclude
+            .iter()
+            .map(|e| {
+                e.split(['/', '\\'])
+                    .filter(|part| !part.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
             })
-            .filter_map(|e| e.ok())
-        {
-            if !entry.file_type().is_file() {
+            .filter(|parts| !parts.is_empty())
+            .collect();
+        let root_for_filter = self.root.clone();
+        let mut walker = WalkBuilder::new(&self.root);
+        walker
+            .hidden(true)
+            .git_ignore(true)
+            .git_global(false)
+            .git_exclude(true)
+            .require_git(false)
+            .parents(false)
+            .filter_entry(move |entry| {
+                let path = entry.path();
+                path == root_for_filter.as_path()
+                    || !is_excluded(path, &root_for_filter, &exclude_parts)
+            });
+
+        let mut current: BTreeSet<PathBuf> = BTreeSet::new();
+        for entry in walker.build().filter_map(|e| e.ok()) {
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
                 continue;
             }
             let path = entry.path();
@@ -145,96 +162,97 @@ impl CodeIndex {
             current.insert(path.to_path_buf());
         }
 
-        // Remove deleted files.
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
         let existing: Vec<String> = {
-            let mut stmt = self.conn.prepare("SELECT path FROM files")?;
+            let mut stmt = tx.prepare("SELECT path FROM files")?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             rows.filter_map(|r| r.ok()).collect()
         };
-        for p in &existing {
-            let abs = self.root.join(p);
-            if !current.contains(&abs) {
-                self.conn
-                    .execute("DELETE FROM files WHERE path = ?1", params![p])?;
-                self.conn
-                    .execute("DELETE FROM symbols WHERE file = ?1", params![p])?;
-                self.conn
-                    .execute("DELETE FROM refs WHERE from_file = ?1", params![p])?;
-                stats.removed += 1;
+        {
+            let mut del_file = tx.prepare("DELETE FROM files WHERE path = ?1")?;
+            let mut del_syms = tx.prepare("DELETE FROM symbols WHERE file = ?1")?;
+            let mut del_refs = tx.prepare("DELETE FROM refs WHERE from_file = ?1")?;
+            for p in &existing {
+                let abs = self.root.join(p);
+                if !current.contains(&abs) {
+                    del_file.execute(params![p])?;
+                    del_syms.execute(params![p])?;
+                    del_refs.execute(params![p])?;
+                    stats.removed += 1;
+                }
             }
         }
 
-        for path in &current {
-            let meta = match fs::metadata(path) {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            let mtime_ms = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
-            let size = meta.len();
-            let rel = path
-                .strip_prefix(&self.root)
-                .unwrap_or(path)
-                .to_string_lossy()
-                .to_string();
-
-            // Check if unchanged: mtime alone misses same-mtime rewrites, so the
-            // stored size must match too.
-            let stored: Option<(i64, i64)> = self
-                .conn
-                .query_row(
-                    "SELECT mtime_ms, size FROM files WHERE path = ?1",
-                    params![rel],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .ok();
-            if stored == Some((mtime_ms, size as i64)) {
-                stats.unchanged += 1;
-                continue;
-            }
-
-            // Parse.
-            let language = language_of(path).to_string();
-            let content = match fs::read_to_string(path) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-            let symbols = extract_symbols(path, &language, &content);
-
-            // Upsert file row.
-            self.conn.execute(
+        {
+            let mut sel_file = tx.prepare("SELECT mtime_ms, size FROM files WHERE path = ?1")?;
+            let mut upsert_file = tx.prepare(
                 "INSERT INTO files(path, language, mtime_ms, size) VALUES (?1,?2,?3,?4)
                  ON CONFLICT(path) DO UPDATE SET language=excluded.language, mtime_ms=excluded.mtime_ms, size=excluded.size",
-                params![rel, language, mtime_ms, size as i64],
             )?;
-            self.conn
-                .execute("DELETE FROM symbols WHERE file = ?1", params![rel])?;
-            for s in &symbols {
-                self.conn.execute(
-                    "INSERT INTO symbols(file, name, kind, start_line, end_line, signature) VALUES (?1,?2,?3,?4,?5,?6)",
-                    params![rel, s.name, format!("{:?}", s.kind), s.start_line as i64, s.end_line as i64, s.signature],
-                )?;
+            let mut del_syms = tx.prepare("DELETE FROM symbols WHERE file = ?1")?;
+            let mut ins_sym = tx.prepare(
+                "INSERT INTO symbols(file, name, kind, start_line, end_line, signature) VALUES (?1,?2,?3,?4,?5,?6)",
+            )?;
+
+            for path in &current {
+                let meta = match fs::metadata(path) {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+                let mtime_ms = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                let size = meta.len();
+                let rel = path
+                    .strip_prefix(&self.root)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .to_string();
+
+                let stored: Option<(i64, i64)> = sel_file
+                    .query_row(params![rel], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .ok();
+                if stored == Some((mtime_ms, size as i64)) {
+                    stats.unchanged += 1;
+                    continue;
+                }
+
+                let language = language_of(path).to_string();
+                let content = match fs::read_to_string(path) {
+                    Ok(c) => c,
+                    Err(_) => continue,
+                };
+                let symbols = extract_symbols(path, &language, &content);
+
+                upsert_file.execute(params![rel, language, mtime_ms, size as i64])?;
+                del_syms.execute(params![rel])?;
+                for s in &symbols {
+                    ins_sym.execute(params![
+                        rel,
+                        s.name,
+                        format!("{:?}", s.kind),
+                        s.start_line as i64,
+                        s.end_line as i64,
+                        s.signature
+                    ])?;
+                }
+                stats.indexed += 1;
+                stats.symbols += symbols.len();
             }
-            stats.indexed += 1;
-            stats.symbols += symbols.len();
         }
 
-        // Build reference edges by token match. Each file is tokenized once and
-        // looked up in the symbol-name set, which is O(file bytes) rather than
-        // files × symbols substring scans; the transaction, edge dedup and
-        // per-symbol cap keep the refs table bounded. Files are streamed one at
-        // a time instead of holding every file's contents in memory.
         if stats.indexed > 0 || stats.removed > 0 {
             let symbol_names: BTreeSet<String> = {
-                let mut stmt = self.conn.prepare("SELECT DISTINCT name FROM symbols")?;
+                let mut stmt = tx.prepare("SELECT DISTINCT name FROM symbols")?;
                 let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
                 rows.filter_map(|r| r.ok()).collect()
             };
-            let tx = self.conn.transaction()?;
             tx.execute("DELETE FROM refs", [])?;
             let mut edges: BTreeMap<(String, String), usize> = BTreeMap::new();
             let mut per_symbol: HashMap<String, usize> = HashMap::new();
@@ -265,15 +283,15 @@ impl CodeIndex {
                     edges.insert(key, hits);
                 }
             }
+            let mut ins_ref = tx.prepare(
+                "INSERT INTO refs(from_file, to_symbol, hits) VALUES (?1,?2,?3)",
+            )?;
             for ((from_file, to_symbol), hits) in &edges {
-                tx.execute(
-                    "INSERT INTO refs(from_file, to_symbol, hits) VALUES (?1,?2,?3)",
-                    params![from_file, to_symbol, *hits as i64],
-                )?;
+                ins_ref.execute(params![from_file, to_symbol, *hits as i64])?;
             }
-            tx.commit()?;
         }
 
+        tx.commit()?;
         Ok(stats)
     }
 
@@ -374,6 +392,52 @@ impl CodeIndex {
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
+    pub fn symbols_in_path(&self, path: &str, limit: usize) -> Result<Vec<Symbol>> {
+        let trimmed = path.trim();
+        let rel = Path::new(trimmed)
+            .strip_prefix(&self.root)
+            .unwrap_or_else(|_| Path::new(trimmed));
+        let mut norm = rel.to_string_lossy().replace('\\', "/");
+        while let Some(rest) = norm.strip_prefix("./") {
+            norm = rest.to_owned();
+        }
+        let norm = norm.trim_end_matches('/');
+
+        let map_row = |r: &rusqlite::Row<'_>| {
+            Ok(Symbol {
+                file: PathBuf::from(r.get::<_, String>(0)?),
+                name: r.get(1)?,
+                kind: parse_kind(&r.get::<_, String>(2)?),
+                start_line: r.get::<_, i64>(3)? as usize,
+                end_line: r.get::<_, i64>(4)? as usize,
+                signature: r.get(5)?,
+            })
+        };
+
+        if norm.is_empty() || norm == "." {
+            let mut stmt = self.conn.prepare(
+                "SELECT file, name, kind, start_line, end_line, signature
+                 FROM symbols
+                 ORDER BY file, start_line
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit as i64], map_row)?;
+            return Ok(rows.filter_map(|r| r.ok()).collect());
+        }
+
+        let dir_start = format!("{norm}/");
+        let dir_end = format!("{norm}0");
+        let mut stmt = self.conn.prepare(
+            "SELECT file, name, kind, start_line, end_line, signature
+             FROM symbols
+             WHERE file = ?1 OR (file >= ?2 AND file < ?3)
+             ORDER BY file, start_line
+             LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(params![norm, dir_start, dir_end, limit as i64], map_row)?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
     pub fn repo_map(&self, token_budget: usize) -> Result<String> {
         // Rank files by symbol count + reference count.
         let mut file_scores: BTreeMap<String, f64> = BTreeMap::new();
@@ -450,99 +514,21 @@ pub struct IndexStats {
     pub symbols: usize,
 }
 
-/// Literal `.gitignore` rules from the repository root. No glob engine: patterns
-/// with wildcards are skipped rather than matched incorrectly, and negations are
-/// unsupported (a re-included path stays excluded). This keeps exclusion cheap
-/// and deterministic, which is all the indexer needs.
-#[derive(Debug, Default)]
-struct GitignoreRules {
-    /// Patterns without a slash; matched at any depth (gitignore's default).
-    any_depth: Vec<Vec<String>>,
-    /// Patterns anchored to the root by a leading slash or an inner slash.
-    anchored: Vec<Vec<String>>,
-}
-
-impl GitignoreRules {
-    fn load(root: &Path) -> Self {
-        let Ok(text) = fs::read_to_string(root.join(".gitignore")) else {
-            return Self::default();
-        };
-        let mut rules = Self::default();
-        for raw in text.lines() {
-            let line = raw.trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
-                continue;
-            }
-            if line.contains(['*', '?', '[']) {
-                continue;
-            }
-            let anchored = line.starts_with('/') || line.trim_end_matches('/').contains('/');
-            let parts: Vec<String> = line
-                .trim_start_matches('/')
-                .trim_end_matches('/')
-                .split(['/', '\\'])
-                .filter(|part| !part.is_empty() && *part != ".")
-                .map(str::to_string)
-                .collect();
-            if parts.is_empty() {
-                continue;
-            }
-            if anchored {
-                rules.anchored.push(parts);
-            } else {
-                rules.any_depth.push(parts);
-            }
-        }
-        rules
-    }
-
-    fn matches(&self, rel: &Path) -> bool {
-        let components: Vec<String> = rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect();
-        let starts_with = |parts: &[String]| {
-            components.len() >= parts.len() && components.iter().zip(parts).all(|(c, p)| c == p)
-        };
-        self.anchored.iter().any(|parts| starts_with(parts))
-            || self.any_depth.iter().any(|parts| {
-                components.len() >= parts.len()
-                    && components
-                        .windows(parts.len())
-                        .any(|window| window.iter().zip(parts).all(|(c, p)| c == p))
-            })
-    }
-}
-
-fn is_excluded(path: &Path, root: &Path, exclude: &[&str], gitignore: &GitignoreRules) -> bool {
-    // Exclude entries match whole path components (or component sequences for
-    // entries containing a separator), never substrings: `my-targets` is not
-    // excluded by `target`.
+fn is_excluded(path: &Path, root: &Path, exclude: &[Vec<String>]) -> bool {
     let components: Vec<String> = path
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect();
-    for e in exclude {
-        let parts: Vec<&str> = e
-            .split(['/', '\\'])
-            .filter(|part| !part.is_empty())
-            .collect();
-        if parts.is_empty() {
-            continue;
-        }
+    for parts in exclude {
         if components.len() >= parts.len()
             && components
                 .windows(parts.len())
-                .any(|window| window.iter().map(String::as_str).eq(parts.iter().copied()))
+                .any(|window| window.iter().zip(parts).all(|(c, p)| c == p))
         {
             return true;
         }
     }
     let rel = path.strip_prefix(root).unwrap_or(path);
-    if gitignore.matches(rel) {
-        return true;
-    }
-    // skip hidden dirs and common build dirs
     for comp in rel.components() {
         let c = comp.as_os_str().to_string_lossy();
         if c.starts_with('.') || c == "target" || c == "node_modules" || c == "dist" {
@@ -684,32 +670,82 @@ fn fallback_extract(content: &str, path: &Path) -> Vec<Symbol> {
 type ExtractedSymbol = (String, SymbolKind, usize, usize, Option<String>);
 type ExtractedSymbols = Vec<ExtractedSymbol>;
 
+fn rust_query() -> &'static tree_sitter::Query {
+    static QUERY: OnceLock<tree_sitter::Query> = OnceLock::new();
+    QUERY.get_or_init(|| {
+        tree_sitter::Query::new(
+            &tree_sitter_rust::LANGUAGE.into(),
+            r#"
+            (function_item name: (identifier) @name) @fn
+            (struct_item name: (type_identifier) @name) @st
+            (enum_item name: (type_identifier) @name) @en
+            (trait_item name: (type_identifier) @name) @tr
+            (impl_item (type_identifier) @name) @im
+            (const_item name: (identifier) @name) @co
+            (type_item name: (type_identifier) @name) @ty
+            "#,
+        )
+        .expect("valid rust tree-sitter query")
+    })
+}
+
+fn python_query() -> &'static tree_sitter::Query {
+    static QUERY: OnceLock<tree_sitter::Query> = OnceLock::new();
+    QUERY.get_or_init(|| {
+        tree_sitter::Query::new(
+            &tree_sitter_python::LANGUAGE.into(),
+            r#"
+            (function_definition name: (identifier) @name) @fn
+            (class_definition name: (identifier) @name) @cl
+            "#,
+        )
+        .expect("valid python tree-sitter query")
+    })
+}
+
+fn go_query() -> &'static tree_sitter::Query {
+    static QUERY: OnceLock<tree_sitter::Query> = OnceLock::new();
+    QUERY.get_or_init(|| {
+        tree_sitter::Query::new(
+            &tree_sitter_go::LANGUAGE.into(),
+            r#"
+            (function_declaration name: (identifier) @name) @fn
+            (method_declaration name: (field_identifier) @name) @me
+            (type_declaration (type_spec name: (type_identifier) @name)) @ty
+            "#,
+        )
+        .expect("valid go tree-sitter query")
+    })
+}
+
+fn ts_query() -> &'static tree_sitter::Query {
+    static QUERY: OnceLock<tree_sitter::Query> = OnceLock::new();
+    QUERY.get_or_init(|| {
+        tree_sitter::Query::new(
+            &tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            r#"
+            (function_declaration name: (identifier) @name) @fn
+            (class_declaration name: (type_identifier) @name) @cl
+            (interface_declaration name: (type_identifier) @name) @if
+            (type_alias_declaration name: (type_identifier) @name) @ty
+            "#,
+        )
+        .expect("valid typescript tree-sitter query")
+    })
+}
+
 fn ts_extract_rust(content: &str) -> Option<ExtractedSymbols> {
-    use tree_sitter::{Parser, Query, QueryCursor};
+    use tree_sitter::{Parser, QueryCursor};
     let mut parser = Parser::new();
     let lang = tree_sitter_rust::LANGUAGE;
     parser.set_language(&lang.into()).ok()?;
     let tree = parser.parse(content, None)?;
     let root = tree.root_node();
-    // Query top-level items.
-    let q = Query::new(
-        &lang.into(),
-        r#"
-        (function_item name: (identifier) @name) @fn
-        (struct_item name: (type_identifier) @name) @st
-        (enum_item name: (type_identifier) @name) @en
-        (trait_item name: (type_identifier) @name) @tr
-        (impl_item (type_identifier) @name) @im
-        (const_item name: (identifier) @name) @co
-        (type_item name: (type_identifier) @name) @ty
-        "#,
-    )
-    .ok()?;
+    let q = rust_query();
     let mut cursor = QueryCursor::new();
     let mut out = Vec::new();
-    let mut matches = cursor.matches(&q, root, content.as_bytes());
+    let mut matches = cursor.matches(q, root, content.as_bytes());
     while let Some(m) = matches.next() {
-        // find capture named "name"
         for cap in m.captures() {
             let cap_name = q.capture_names()[cap.index as usize];
             if cap_name == "name" {
@@ -737,23 +773,16 @@ fn ts_extract_rust(content: &str) -> Option<ExtractedSymbols> {
 }
 
 fn ts_extract_python(content: &str) -> Option<ExtractedSymbols> {
-    use tree_sitter::{Parser, Query, QueryCursor};
+    use tree_sitter::{Parser, QueryCursor};
     let mut parser = Parser::new();
     let lang = tree_sitter_python::LANGUAGE;
     parser.set_language(&lang.into()).ok()?;
     let tree = parser.parse(content, None)?;
     let root = tree.root_node();
-    let q = Query::new(
-        &lang.into(),
-        r#"
-        (function_definition name: (identifier) @name) @fn
-        (class_definition name: (identifier) @name) @cl
-        "#,
-    )
-    .ok()?;
+    let q = python_query();
     let mut cursor = QueryCursor::new();
     let mut out = Vec::new();
-    let mut matches = cursor.matches(&q, root, content.as_bytes());
+    let mut matches = cursor.matches(q, root, content.as_bytes());
     while let Some(m) = matches.next() {
         for cap in m.captures() {
             let cap_name = q.capture_names()[cap.index as usize];
@@ -777,24 +806,16 @@ fn ts_extract_python(content: &str) -> Option<ExtractedSymbols> {
 }
 
 fn ts_extract_go(content: &str) -> Option<ExtractedSymbols> {
-    use tree_sitter::{Parser, Query, QueryCursor};
+    use tree_sitter::{Parser, QueryCursor};
     let mut parser = Parser::new();
     let lang = tree_sitter_go::LANGUAGE;
     parser.set_language(&lang.into()).ok()?;
     let tree = parser.parse(content, None)?;
     let root = tree.root_node();
-    let q = Query::new(
-        &lang.into(),
-        r#"
-        (function_declaration name: (identifier) @name) @fn
-        (method_declaration name: (field_identifier) @name) @me
-        (type_declaration (type_spec name: (type_identifier) @name)) @ty
-        "#,
-    )
-    .ok()?;
+    let q = go_query();
     let mut cursor = QueryCursor::new();
     let mut out = Vec::new();
-    let mut matches = cursor.matches(&q, root, content.as_bytes());
+    let mut matches = cursor.matches(q, root, content.as_bytes());
     while let Some(m) = matches.next() {
         for cap in m.captures() {
             let cap_name = q.capture_names()[cap.index as usize];
@@ -819,25 +840,16 @@ fn ts_extract_go(content: &str) -> Option<ExtractedSymbols> {
 }
 
 fn ts_extract_ts(content: &str) -> Option<ExtractedSymbols> {
-    use tree_sitter::{Parser, Query, QueryCursor};
+    use tree_sitter::{Parser, QueryCursor};
     let mut parser = Parser::new();
     let lang = tree_sitter_typescript::LANGUAGE_TYPESCRIPT;
     parser.set_language(&lang.into()).ok()?;
     let tree = parser.parse(content, None)?;
     let root = tree.root_node();
-    let q = Query::new(
-        &lang.into(),
-        r#"
-        (function_declaration name: (identifier) @name) @fn
-        (class_declaration name: (type_identifier) @name) @cl
-        (interface_declaration name: (type_identifier) @name) @if
-        (type_alias_declaration name: (type_identifier) @name) @ty
-        "#,
-    )
-    .ok()?;
+    let q = ts_query();
     let mut cursor = QueryCursor::new();
     let mut out = Vec::new();
-    let mut matches = cursor.matches(&q, root, content.as_bytes());
+    let mut matches = cursor.matches(q, root, content.as_bytes());
     while let Some(m) = matches.next() {
         for cap in m.captures() {
             let cap_name = q.capture_names()[cap.index as usize];
@@ -1158,5 +1170,82 @@ mod tests {
             map.contains("small.rs"),
             "a smaller file after an oversized one still makes the map:\n{map}"
         );
+    }
+
+    #[test]
+    fn gitignore_supports_wildcards_and_negations() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join(".gitignore"),
+            "*.gen.rs\n!keep.gen.rs\nfile?.rs\nitem[0-9].rs\n",
+        )
+        .unwrap();
+        fs::write(root.join("drop.gen.rs"), "fn dropped_gen() {}\n").unwrap();
+        fs::write(root.join("keep.gen.rs"), "fn kept_gen() {}\n").unwrap();
+        fs::write(root.join("file1.rs"), "fn wildcard_q() {}\n").unwrap();
+        fs::write(root.join("item5.rs"), "fn wildcard_bracket() {}\n").unwrap();
+        fs::write(root.join("real.rs"), "fn real_fn() {}\n").unwrap();
+
+        let db = root.join("idx.db");
+        let mut idx = CodeIndex::open(root, &db).unwrap();
+        idx.index(&[]).unwrap();
+
+        assert!(idx.search_symbols("dropped_gen", 10).unwrap().is_empty());
+        assert!(!idx.search_symbols("kept_gen", 10).unwrap().is_empty());
+        assert!(idx.search_symbols("wildcard_q", 10).unwrap().is_empty());
+        assert!(
+            idx.search_symbols("wildcard_bracket", 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!idx.search_symbols("real_fn", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn tree_sitter_queries_are_cached_across_calls() {
+        assert!(std::ptr::eq(rust_query(), rust_query()));
+        assert!(std::ptr::eq(python_query(), python_query()));
+        assert!(std::ptr::eq(go_query(), go_query()));
+        assert!(std::ptr::eq(ts_query(), ts_query()));
+    }
+
+    #[test]
+    fn symbols_in_path_filters_in_sql_even_past_1000_global_symbols() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let mut big = String::new();
+        for i in 0..1_050 {
+            big.push_str(&format!("fn filler_{i:04}() {{}}\n"));
+        }
+        fs::write(root.join("aaa.rs"), big).unwrap();
+        fs::create_dir_all(root.join("zzz")).unwrap();
+        fs::write(
+            root.join("zzz/target.rs"),
+            "fn target_alpha() {}\nstruct TargetBeta {}\n",
+        )
+        .unwrap();
+        fs::write(root.join("zz_other.rs"), "fn should_not_match() {}\n").unwrap();
+
+        let db = root.join("idx.db");
+        let mut idx = CodeIndex::open(root, &db).unwrap();
+        let stats = idx.index(&[]).unwrap();
+        assert!(stats.symbols >= 1_053);
+
+        let by_file = idx.symbols_in_path("zzz/target.rs", 100).unwrap();
+        let names: Vec<&str> = by_file.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["target_alpha", "TargetBeta"]);
+
+        let by_dir = idx.symbols_in_path("zzz/", 100).unwrap();
+        let dir_names: Vec<&str> = by_dir.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(dir_names, vec!["target_alpha", "TargetBeta"]);
+
+        let by_abs = idx
+            .symbols_in_path(&root.join("zzz/target.rs").to_string_lossy(), 100)
+            .unwrap();
+        assert_eq!(by_abs.len(), 2);
+
+        let no_prefix_collision = idx.symbols_in_path("zz", 100).unwrap();
+        assert!(no_prefix_collision.is_empty(), "{no_prefix_collision:?}");
     }
 }

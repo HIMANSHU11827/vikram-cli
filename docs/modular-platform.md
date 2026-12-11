@@ -1,6 +1,6 @@
 # Modular Platform Roadmap
 
-> **Partial** — the extension machinery is real (10 stage points, 14 hook points, a working wasmi WASM tier, process plugins, a registry with no signature verification, transforms with rollback), but the platform is not yet *modular* in the promised sense: nine of the twelve `components` keys are parsed and ignored, and subsystem replacement stops at a config-selectable memory provider.
+> **Partial** — the extension machinery is real (10 stage points, 17 hook points, a working wasmi WASM tier, process plugins, a registry with no signature verification, transforms with rollback), but the platform is not yet *modular* in the promised sense: nine of the twelve `components` keys are parsed and ignored, and subsystem replacement stops at a config-selectable memory provider.
 > Verified against `101895d` on 2026-11-27.
 
 Goal: evolve Vikram into a complete, open, deeply modular, core-modifiable
@@ -95,7 +95,7 @@ through the top-level `tools` field registered by `tools/core.rs`, not through `
 
 ## Gaps vs the vision
 
-1. ~~Hook coverage~~ — **done**: 14 hook points wired across the turn and
+1. ~~Hook coverage~~ — **done**: 17 hook points wired across the turn and
    session lifecycles.
 2. **Middleware ordering** — hooks have priority ordering; transform/
    short-circuit semantics exist via hook rules and stage `Pass`, but there
@@ -134,7 +134,7 @@ through the top-level `tools` field registered by `tools/core.rs`, not through `
 - **P3 Modular core** — subsystem boundaries: Provider, MemoryProvider,
   Tool, GatewayPlatform traits exist; stage pipeline gives ContextEngine +
   Orchestrator seams.
-- **P4 Deep extension foundation** — **largely done**: 14 hook points,
+- **P4 Deep extension foundation** — **largely done**: 17 hook points,
   priority ordering, Pass-decline stage composition, process + WASM plugin
   tiers, managed transforms.
 - **P5 Real core modification** — stage handlers can wrap or replace every

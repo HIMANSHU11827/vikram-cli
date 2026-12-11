@@ -81,6 +81,37 @@ pub(crate) fn escape(
     None
 }
 
+/// The lane an `Execute` call must share with any sibling that could interfere with it, or `None`
+/// when it names nothing the batch could contend over.
+///
+/// Commands are not paths, so the batch serializer cannot see a shared resource the way it does for
+/// `fs.read`/`fs.write`. This reads the command line instead: two commands naming the same path
+/// (after resolution) share a lane, every build/test in one tree shares one (they fight over the
+/// target directory and the lockfile), and every VCS command shares one (the index and refs are a
+/// single mutable resource). A command with none of those — `sleep 3`, `curl …` — names nothing to
+/// contend over and runs beside its siblings.
+pub(crate) fn conflict_lane(command: &str, workspace_root: &Path) -> Option<String> {
+    let named = paths_in(command);
+    if !named.is_empty() {
+        let mut resolved: Vec<String> = named
+            .iter()
+            .map(|candidate| resolve(candidate, workspace_root))
+            .collect();
+        resolved.sort();
+        resolved.dedup();
+        return Some(format!("path:{}", resolved.join("\u{1f}")));
+    }
+    if builds_or_tests(command) {
+        return Some(format!("build:{}", resolve(".", workspace_root)));
+    }
+    if let Some(head) = head_word(command)
+        && matches!(head, "git" | "hg")
+    {
+        return Some(format!("vcs:{head}"));
+    }
+    None
+}
+
 /// Whether a resolved path is the workspace root or sits under it.
 fn inside_workspace(resolved: &str, workspace_root: &Path) -> bool {
     let root = resolve(".", workspace_root);
@@ -503,5 +534,74 @@ mod tests {
                 .unwrap_or_else(|| panic!("`{command}` names no path and must be refused"));
             assert!(denied.contains("file scope"), "{command}: {denied}");
         }
+    }
+
+    #[test]
+    fn commands_naming_no_shared_resource_get_no_lane() {
+        let workspace = Path::new("/ws");
+        for command in ["sleep 3", "sleep 30", "curl example.com"] {
+            assert_eq!(
+                conflict_lane(command, workspace),
+                None,
+                "`{command}` names nothing a sibling could contend over"
+            );
+        }
+    }
+
+    #[test]
+    fn commands_naming_the_same_path_share_one_lane() {
+        let workspace = Path::new("/ws");
+        let absolute = conflict_lane("rm /ws/crates/foo/out.txt", workspace)
+            .expect("a named path holds a lane");
+        let relative = conflict_lane("rm crates/foo/out.txt", workspace)
+            .expect("a relative path resolves to the same place");
+        assert_eq!(absolute, relative);
+        assert_eq!(
+            conflict_lane("ls crates/foo/src", workspace),
+            conflict_lane("rm crates/foo/src", workspace),
+            "reads and writes of one path still share a lane"
+        );
+        assert_ne!(
+            conflict_lane("rm crates/foo/a.txt", workspace),
+            conflict_lane("rm crates/bar/b.txt", workspace),
+            "different paths are independent"
+        );
+    }
+
+    #[test]
+    fn build_and_test_commands_share_one_lane_per_tree() {
+        let workspace = Path::new("/ws");
+        let test = conflict_lane("cargo test -p vikram-tui", workspace)
+            .expect("a build/test holds a lane");
+        assert_eq!(
+            conflict_lane("cargo build --release", workspace).as_deref(),
+            Some(test.as_str()),
+            "two builds in one tree contend for the target directory"
+        );
+        assert_eq!(
+            conflict_lane("env FOO=1 pytest -q", workspace).as_deref(),
+            Some(test.as_str())
+        );
+        assert_ne!(
+            conflict_lane("cargo test", Path::new("/other")).as_deref(),
+            Some(test.as_str()),
+            "a different tree has its own build lane"
+        );
+    }
+
+    #[test]
+    fn vcs_commands_share_one_lane() {
+        let workspace = Path::new("/ws");
+        let status =
+            conflict_lane("git status --short", workspace).expect("a VCS command holds a lane");
+        assert_eq!(
+            conflict_lane("git commit -m x", workspace).as_deref(),
+            Some(status.as_str()),
+            "the index and refs are one mutable resource"
+        );
+        assert_eq!(
+            conflict_lane("env git status", workspace).as_deref(),
+            Some(status.as_str())
+        );
     }
 }

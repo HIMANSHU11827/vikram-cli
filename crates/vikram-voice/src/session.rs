@@ -5,6 +5,7 @@ use crate::cloud_tts::{CloudSynth, OpenAiSynth};
 use crate::helpers::{
     Scratch, first_available, missing_tool_message, pcm_from_bytes, run_cancellable, which,
 };
+use crate::piper::{ResidentError, ResidentPiper};
 use crate::player::DevicePlayer;
 use crate::vad::{detect_speech, is_loud};
 use crate::webspeech::WebSpeechRecognizer;
@@ -14,7 +15,8 @@ use crate::{
 };
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
 /// One bounded capture. Implementations must return 16 kHz mono s16le samples.
@@ -167,6 +169,11 @@ pub struct RawProducer {
 /// Play WAV bytes.
 pub trait Player: Send {
     fn play(&mut self, wav: &[u8]) -> Result<()>;
+
+    /// Whether this player reports live output RMS levels while playing.
+    fn reports_level(&self) -> bool {
+        false
+    }
 
     /// Play with cooperative cancellation: engines that can stop mid-playback override this so
     /// a cancel lands within one poll interval instead of after the whole clip.
@@ -691,6 +698,8 @@ pub struct HelperSynth {
     rate: u32,
     volume: f32,
     notes: Mutex<Vec<String>>,
+    resident: Mutex<Option<ResidentPiper>>,
+    resident_disabled: AtomicBool,
 }
 
 impl HelperSynth {
@@ -713,6 +722,8 @@ impl HelperSynth {
             rate: config.rate,
             volume: config.volume,
             notes: Mutex::new(notes),
+            resident: Mutex::new(None),
+            resident_disabled: AtomicBool::new(false),
         }
     }
 
@@ -737,6 +748,79 @@ impl HelperSynth {
     fn espeak_amplitude(&self) -> String {
         ((self.volume.clamp(0.0, 1.0) * 200.0).round() as u32).to_string()
     }
+
+    fn synthesize_piper_oneshot(
+        &self,
+        voice: &Path,
+        text: &str,
+        cancel: &CancelToken,
+    ) -> Result<Vec<u8>> {
+        let scratch = Scratch::new()?;
+        let output = scratch.path().join("reply.wav");
+        let output_name = output.to_string_lossy();
+        let voice_name = voice.to_string_lossy();
+        let length_scale = self.length_scale();
+        let volume = format!("{:.2}", self.volume.clamp(0.0, 1.0));
+        let args = [
+            "--model",
+            &voice_name,
+            "--output_file",
+            &output_name,
+            "--length_scale",
+            &length_scale,
+            "--volume",
+            &volume,
+        ];
+        run_cancellable(&self.helper, &args, Some(text.as_bytes()), 60, cancel)?;
+        fs::read(&output).map_err(|err| VoiceError::Helper(format!("read speech: {err}")))
+    }
+
+    fn synthesize_piper(&self, voice: &Path, text: &str, cancel: &CancelToken) -> Result<Vec<u8>> {
+        if self.resident_disabled.load(Ordering::Relaxed) {
+            return self.synthesize_piper_oneshot(voice, text, cancel);
+        }
+
+        let mut guard = self.resident.lock().unwrap_or_else(|err| err.into_inner());
+        let was_warm = guard.is_some();
+        if let Some(worker) = guard.as_mut() {
+            match worker.synthesize(text, 60, cancel) {
+                Ok(wav) => return Ok(wav),
+                Err(ResidentError::Cancelled) => {
+                    *guard = None;
+                    return Err(VoiceError::Cancelled);
+                }
+                Err(ResidentError::Timeout(secs)) => {
+                    *guard = None;
+                    return Err(VoiceError::Timeout(secs));
+                }
+                Err(ResidentError::Died(_)) => {
+                    *guard = None;
+                }
+            }
+        }
+
+        let mut worker =
+            ResidentPiper::spawn(&self.helper, voice, &self.length_scale(), self.volume)?;
+        match worker.synthesize(text, 60, cancel) {
+            Ok(wav) => {
+                *guard = Some(worker);
+                Ok(wav)
+            }
+            Err(ResidentError::Cancelled) => Err(VoiceError::Cancelled),
+            Err(ResidentError::Timeout(secs)) => Err(VoiceError::Timeout(secs)),
+            Err(ResidentError::Died(detail)) => {
+                drop(worker);
+                drop(guard);
+                if !was_warm {
+                    // The helper may not support `--json-input`; fall back to one-shot.
+                    self.resident_disabled.store(true, Ordering::Relaxed);
+                    self.synthesize_piper_oneshot(voice, text, cancel)
+                } else {
+                    Err(VoiceError::Helper(detail))
+                }
+            }
+        }
+    }
 }
 
 impl Synthesizer for HelperSynth {
@@ -750,27 +834,15 @@ impl Synthesizer for HelperSynth {
         // No silent espeak-ng substitution: a fallback runs only when `tts_fallback` explicitly
         // names a tool on PATH. Default (empty) means speech fails loudly with an install hint.
         let explicit_fallback = !self.fallback.trim().is_empty() && which(&self.fallback).is_some();
-        let scratch = Scratch::new()?;
-        let output = scratch.path().join("reply.wav");
-        let output_name = output.to_string_lossy();
         if let Some(voice) = self.voice.as_deref()
             && piper
         {
-            let voice_name = voice.to_string_lossy();
-            let length_scale = self.length_scale();
-            let volume = format!("{:.2}", self.volume.clamp(0.0, 1.0));
-            let args = [
-                "--model",
-                &voice_name,
-                "--output_file",
-                &output_name,
-                "--length_scale",
-                &length_scale,
-                "--volume",
-                &volume,
-            ];
-            run_cancellable(&self.helper, &args, Some(text.as_bytes()), 60, cancel)?;
-        } else if explicit_fallback {
+            return self.synthesize_piper(voice, text, cancel);
+        }
+        let scratch = Scratch::new()?;
+        let output = scratch.path().join("reply.wav");
+        let output_name = output.to_string_lossy();
+        if explicit_fallback {
             self.note(degrade_note(piper));
             let rate = self.rate.to_string();
             let amplitude = self.espeak_amplitude();
@@ -798,10 +870,13 @@ impl Synthesizer for HelperSynth {
         fs::read(&output).map_err(|err| VoiceError::Helper(format!("read speech: {err}")))
     }
 
-    /// Piper speaking into a pipe instead of a file. `None` when piper is not on PATH or no voice
-    /// is resolved: the WAV path then says why in its own words, and the operator gets one error,
-    /// not two.
+    /// Piper speaking into a pipe instead of a file. While resident `--json-input` mode is active,
+    /// `None` keeps speech on the resident worker (no ~0.5 s model-load pre-roll per utterance);
+    /// if a binary does not support resident mode, this still offers raw streaming.
     fn raw_producer(&self) -> Option<RawProducer> {
+        if !self.resident_disabled.load(Ordering::Relaxed) {
+            return None;
+        }
         let voice = self.voice.as_deref()?;
         which(&self.helper)?;
         let sample_rate = voice_sample_rate(voice).unwrap_or_else(|| {
@@ -1240,6 +1315,12 @@ impl VoiceSession {
         Self::start_with_capture(config, false)
     }
 
+    /// Attach a shared atomic level sink (`f32::to_bits`, 0..=1) to receive live output RMS
+    /// amplitude during playback when using the built-in cpal player.
+    pub fn set_output_level(&mut self, level: Arc<AtomicU32>) {
+        self.player.set_level_sink(Some(level));
+    }
+
     fn start_with_capture(config: VoiceConfig, require_capture: bool) -> Result<Self> {
         config.validate()?;
         if !config.enabled {
@@ -1293,6 +1374,16 @@ where
     /// handler, a keypress watcher) to this session.
     pub fn cancel_token(&self) -> CancelToken {
         self.cancel.clone()
+    }
+
+    /// Replace the session's cancel token with a shared one managed by the caller.
+    pub fn set_cancel_token(&mut self, cancel: CancelToken) {
+        self.cancel = cancel;
+    }
+
+    /// Whether the underlying player reports live output RMS amplitude.
+    pub fn reports_output_level(&self) -> bool {
+        self.player.reports_level()
     }
 
     /// Where the session is right now. `Idle` after every abort, success or failure.
@@ -1546,6 +1637,9 @@ where
     /// the WAV path". A failure the operator could already have heard is `Some(Err)`: speaking
     /// the reply again from the top would be worse than reporting it.
     fn try_raw_turn(&mut self, text: &str) -> Option<Result<()>> {
+        if self.player.reports_level() {
+            return None;
+        }
         let producer = self.synth.raw_producer()?;
         // A named output device belongs to the built-in player; paplay would go to the server's
         // default sink instead, so a named device keeps the WAV path that honours it.
@@ -3532,5 +3626,96 @@ mod tests {
             .expect("a TTS helper must be installed for this test");
         assert_eq!(&wav[..4], b"RIFF");
         assert!(wav.len() > 44);
+    }
+
+    #[cfg(unix)]
+    fn write_mock_helper(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        fs::write(&path, body).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_synth_keeps_piper_resident_and_respawns_after_crash() {
+        let dir = Scratch::new().unwrap();
+        let voice = dir.path().join("voice.onnx");
+        fs::write(&voice, b"fake").unwrap();
+
+        // Exits right after serving its first utterance so the second call exercises respawn.
+        let crasher = write_mock_helper(
+            dir.path(),
+            "crash-piper.sh",
+            "#!/bin/sh\nif IFS= read -r line; then\n  out=$(printf '%s' \"$line\" | sed -n 's/.*\"output_file\":\"\\([^\"]*\\)\".*/\\1/p')\n  printf 'PID=%s' \"$$\" > \"$out\"\n  printf '%s\\n' \"$out\"\nfi\nexit 0\n",
+        );
+        let config = VoiceConfig {
+            tts_helper: crasher.to_string_lossy().into_owned(),
+            tts_voice: Some(voice.clone()),
+            ..Default::default()
+        };
+        let synth = HelperSynth::new(&config);
+        let first = String::from_utf8(synth.synthesize("one").unwrap()).unwrap();
+        let second = String::from_utf8(synth.synthesize("two").unwrap()).unwrap();
+        assert!(first.starts_with("PID="), "{first}");
+        assert!(second.starts_with("PID="), "{second}");
+        assert_ne!(
+            first, second,
+            "after EOF/crash the helper must respawn a fresh worker"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_synth_falls_back_to_oneshot_when_binary_rejects_json_input() {
+        let dir = Scratch::new().unwrap();
+        let voice = dir.path().join("voice.onnx");
+        fs::write(&voice, b"fake").unwrap();
+
+        let oneshot_only = write_mock_helper(
+            dir.path(),
+            "oneshot-piper.sh",
+            "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --json-input) echo 'unknown option --json-input' >&2; exit 2 ;;\n    --output_file) out=\"$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ntext=$(cat)\nprintf 'ONESHOT:%s' \"$text\" > \"$out\"\n",
+        );
+        let config = VoiceConfig {
+            tts_helper: oneshot_only.to_string_lossy().into_owned(),
+            tts_voice: Some(voice),
+            ..Default::default()
+        };
+        let synth = HelperSynth::new(&config);
+        let first = String::from_utf8(synth.synthesize("hello").unwrap()).unwrap();
+        let second = String::from_utf8(synth.synthesize("again").unwrap()).unwrap();
+        assert_eq!(first, "ONESHOT:hello");
+        assert_eq!(second, "ONESHOT:again");
+        assert!(
+            synth.raw_producer().is_some(),
+            "once resident mode is disabled, raw_producer fallback stays available"
+        );
+    }
+
+    #[test]
+    fn shared_cancel_token_cancels_speak_immediately() {
+        let config = VoiceConfig {
+            enabled: true,
+            tts_enabled: true,
+            ..Default::default()
+        };
+        let mut session = VoiceSession::with_parts(
+            config,
+            FakeSource(vec![]),
+            FakeRecognizer {
+                text: None,
+                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            },
+            FakeSynth(b"wav".to_vec()),
+            FakePlayer(Arc::new(Mutex::new(Vec::new()))),
+        );
+        let shared = CancelToken::new();
+        session.set_cancel_token(shared.clone());
+        shared.cancel();
+        assert!(matches!(session.speak("hello"), Err(VoiceError::Cancelled)));
     }
 }

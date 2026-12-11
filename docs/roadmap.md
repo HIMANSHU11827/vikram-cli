@@ -42,7 +42,7 @@ Guiding rules:
   `send_media` 20, `send_card` 5, `react` (reactions) 6, `send_poll` 1, `send_draft` 2. The rest
   refuse honestly through the trait defaults.
 - Runtime: OpenAI-compatible + native Anthropic providers; family-admitted tool surface
-  (13 tools by default, 125 registered); sandbox; memory with hybrid recall; code index; browser
+  (23 tools by default, 179 registered); sandbox; memory with hybrid recall; code index; browser
   (CDP) and computer-use tools.
 - Tooling: `vikram-bench` (learning + personality suites) and `docs/comparison.md` with an
   evidence legend.

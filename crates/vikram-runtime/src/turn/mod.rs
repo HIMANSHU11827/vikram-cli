@@ -35,6 +35,10 @@ use crate::types::{
 };
 use crate::verification::FailureKind;
 
+mod attachments;
+
+use attachments::*;
+
 /// How often a streaming turn republishes its live rate. Fast enough to read as real time, slow
 /// enough that building the metrics snapshot costs nothing measurable.
 const LIVE_METRIC_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
@@ -101,6 +105,7 @@ impl Origin {
 /// drift apart, and [`note_signal`] is the only code that reads them back.
 pub(crate) const TRUNCATION_MARKER: &str = "[response truncated:";
 pub(crate) const REFUSAL_MARKER: &str = "[the model declined";
+pub(crate) const WITHHELD_MARKER: &str = "[response withheld:";
 
 /// How an answer ended, when it did not end normally. `end_turn` and `tool_use` need no handling:
 /// the first breaks the loop because there is nothing left to do, the second continues it.
@@ -129,7 +134,7 @@ fn note_signal(delta: &str) -> Option<StopSignal> {
     let note = delta.trim();
     let signal = if note.starts_with(TRUNCATION_MARKER) {
         StopSignal::Truncated
-    } else if note.starts_with(REFUSAL_MARKER) {
+    } else if note.starts_with(REFUSAL_MARKER) || note.starts_with(WITHHELD_MARKER) {
         StopSignal::Refused
     } else {
         return None;
@@ -351,6 +356,16 @@ fn edits_are_unverified(facts: &StopFacts<'_>) -> bool {
 /// The notice every veto publishes: the gate that fired, then what it saw.
 fn stop_notice(kind: &str, reason: &str) -> String {
     format!("stop gate `{kind}`: {reason}")
+}
+
+/// Drop the answer a live view has already drawn for this turn. A veto, a size-limit retry or a
+/// failed verify sends the model back for different words, and nothing that replaces them may read
+/// as a continuation: the transcript only ever receives the answer that is actually committed.
+fn discard_streamed_answer(inner: &Arc<RuntimeInner>, session: &SessionId, turn: &TurnId) {
+    inner.emit(RuntimeEvent::StreamReset {
+        session: session.clone(),
+        turn: turn.clone(),
+    });
 }
 
 /// The four gates, in the order a stopping reply meets them, with the counts that bound each one.
@@ -771,10 +786,9 @@ fn claims_verification_success(reply: &str) -> bool {
         "passing verification",
         "everything passes",
         "all green",
-        "it works",
-        "works now",
-        "works correctly",
         "the fix works",
+        "it works now",
+        "now it works",
     ];
     CLAIMS.iter().any(|claim| text.contains(claim))
 }
@@ -1802,7 +1816,7 @@ fn claimed_paths(reply: &str) -> Vec<&str> {
 /// tracks tool names and outcomes, not paths, so a path comes from the call's own arguments. A move
 /// or a copy changes its destination; the source is only what it was read from.
 fn written_files(
-    inner: &Arc<RuntimeInner>,
+    root: &std::path::Path,
     calls: &[ToolCall],
     outcomes: &[(String, bool)],
 ) -> Vec<std::path::PathBuf> {
@@ -1822,8 +1836,8 @@ fn written_files(
                 .collect::<Vec<_>>()
         })
         .map(|raw| {
-            crate::config::resolve_within(&inner.workspace_root, std::path::Path::new(&raw))
-                .unwrap_or_else(|| inner.workspace_root.join(&raw))
+            crate::config::resolve_within(root, std::path::Path::new(&raw))
+                .unwrap_or_else(|| root.join(&raw))
         })
         .collect()
 }
@@ -2091,6 +2105,9 @@ pub(crate) async fn run_turn(
     let turn = TurnId::generate();
     let started = Instant::now();
     let cancel = session.cancel_handle();
+    // A `project select` from another process changes the durable row the session's root is read
+    // from; bring the live view along before the turn's first provider step or status render.
+    inner.sync_session_root(&session.id);
     // The claim was taken in `spawn_turn` before this task existed, so a panic that unwinds past
     // `finish` would strand it: the slot stays held, `is_busy` never clears, and every later
     // submit queues behind a turn that no longer exists. The guard is the unwind path `finish`
@@ -2137,7 +2154,19 @@ pub(crate) async fn run_turn(
     // interactive/provider-round ceiling must not bind it a second time. Its completion is settled
     // by the worker handoff and an optional `verify_command`, not by the interactive strict rule.
     let is_worker = inner.workers.by_session(&session.id).is_some();
-    let hard_step_limit = (!is_worker && hard_step_limit > 0).then_some(hard_step_limit);
+    let hard_step_limit = if is_worker {
+        None
+    } else if hard_step_limit > 0 {
+        Some(hard_step_limit)
+    } else if inner.mode() == PermissionMode::Unattended {
+        Some(if max_steps > 0 {
+            max_steps
+        } else {
+            u64::from(crate::config::DEFAULT_HARD_STEP_LIMIT)
+        })
+    } else {
+        None
+    };
     let strict_completion = strict_completion && !is_worker;
     let mut provider_rounds = 0u64;
     let mut steps_used = 0u64;
@@ -3043,7 +3072,8 @@ pub(crate) async fn run_turn(
                     // request would fail identically, and looping on it burns the step budget.
                     if inner.context_limit_error(&text) && over_limit_retries < 2 {
                         over_limit_retries += 1;
-                        let dropped = session.drop_oldest_for_limit(now_ms());
+                        let dropped =
+                            session.drop_oldest_for_limit_to(&estimator, &budget, now_ms());
                         if dropped > 0 {
                             inner.emit(RuntimeEvent::Notice {
                                 level: NoticeLevel::Warn,
@@ -3110,6 +3140,7 @@ pub(crate) async fn run_turn(
             text_buffer.clear();
             reasoning_buffer.clear();
             calls.clear();
+            discard_streamed_answer(&inner, &session.id, &turn);
             // The transcript just lost its oldest messages to the size limit; the retried
             // request says so once, so the model re-reads state instead of trusting what it
             // can no longer see.
@@ -3213,6 +3244,7 @@ pub(crate) async fn run_turn(
                 stop_chain.count_injection();
                 final_text = std::mem::take(&mut text_buffer);
                 reasoning_buffer.clear();
+                discard_streamed_answer(&inner, &session.id, &turn);
                 queue_instruction(
                     &session.id,
                     &turn,
@@ -3253,6 +3285,7 @@ pub(crate) async fn run_turn(
             {
                 final_text = std::mem::take(&mut text_buffer);
                 reasoning_buffer.clear();
+                discard_streamed_answer(&inner, &session.id, &turn);
                 // Turn-scoped, never persisted: a system message in the transcript would be hoisted
                 // into the provider's system prompt for the rest of the session. The instruction
                 // rides the next request only; the journal keeps a status record, which replay
@@ -3290,7 +3323,7 @@ pub(crate) async fn run_turn(
                 if edits_are_unverified(&facts) {
                     inner.emit(RuntimeEvent::Notice {
                         level: NoticeLevel::Warn,
-                        text: unverified_turn_warning(&inner.workspace_root, &written),
+                        text: unverified_turn_warning(&inner.session_root(&session.id), &written),
                     });
                 } else if !verified_this_turn && claims_verification_success(&text_buffer) {
                     // The ledger says which it was: a check that ran and failed, or no check at
@@ -3386,6 +3419,7 @@ pub(crate) async fn run_turn(
                     });
                     final_text = std::mem::take(&mut text_buffer);
                     reasoning_buffer.clear();
+                    discard_streamed_answer(&inner, &session.id, &turn);
                     let feedback = format!(
                         "verify_command `{}` exited non-zero, so the work is not accepted yet. \
                          Fix the underlying cause — not the report — then finish again.\n\n\
@@ -3682,7 +3716,8 @@ pub(crate) async fn run_turn(
         // The batch's tool names are here and gone by the time the results are committed, so the
         // tree check is recorded before the loop that consumes them.
         record_tree_work(&inner, &session, &turn, &calls, &outcomes);
-        written.extend(written_files(&inner, &calls, &outcomes));
+        let root = inner.session_root(&session.id);
+        written.extend(written_files(&root, &calls, &outcomes));
         edited_this_turn |= calls
             .iter()
             .zip(&outcomes)
@@ -4000,7 +4035,7 @@ pub(crate) async fn run_turn(
     session.record_usage(reported_input, reported_output.or(Some(output_tokens)));
     if let (Some(input), Some(output)) = (reported_input, reported_output) {
         // Compare what we predicted for this exact prompt with what the provider charged for it.
-        session.observe_reported_usage(last_estimated_input, input, output);
+        session.observe_reported_usage(&inner.model(), last_estimated_input, input, output);
     }
     // Account for the turn durably. A provider-reported pair is written as `measured`; anything
     // else is the estimator's figure and is labelled so, never passed off as a billed count.
@@ -4055,7 +4090,7 @@ pub(crate) async fn run_turn(
 
 /// The resource a call touches, when two calls touching the same one must keep their order.
 /// `None` means the call shares nothing with any sibling and may run beside all of them.
-fn path_footprint(inner: &Arc<RuntimeInner>, call: &ToolCall) -> Vec<String> {
+fn path_footprint(root: &std::path::Path, call: &ToolCall) -> Vec<String> {
     let mut paths: Vec<String> = [
         "path",
         "file",
@@ -4069,7 +4104,7 @@ fn path_footprint(inner: &Arc<RuntimeInner>, call: &ToolCall) -> Vec<String> {
     .iter()
     .filter_map(|key| call.arguments.get(*key).and_then(|value| value.as_str()))
     .map(|raw| {
-        crate::config::resolve_within(&inner.workspace_root, std::path::Path::new(raw))
+        crate::config::resolve_within(root, std::path::Path::new(raw))
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| raw.to_owned())
     })
@@ -4079,15 +4114,19 @@ fn path_footprint(inner: &Arc<RuntimeInner>, call: &ToolCall) -> Vec<String> {
     paths
 }
 
-fn conflict_key(inner: &Arc<RuntimeInner>, call: &ToolCall) -> Option<String> {
+fn conflict_key(
+    inner: &Arc<RuntimeInner>,
+    root: &std::path::Path,
+    call: &ToolCall,
+) -> Option<String> {
     let tool = inner.tools.get(&call.name)?;
-    let action = tool.permission(&call.arguments).ok()?.action;
-    match action {
+    let request = tool.permission(&call.arguments).ok()?;
+    match request.action {
         ActionKind::Read => {
             // A read is not universally conflict-free: reading the file another call
             // in this batch is writing can observe a half-written state. Same-path
             // calls share a lane; different files still run together.
-            let paths = path_footprint(inner, call);
+            let paths = path_footprint(root, call);
             (!paths.is_empty()).then(|| format!("path:{}", paths.join("\u{1f}")))
         }
         ActionKind::Write => {
@@ -4095,12 +4134,32 @@ fn conflict_key(inner: &Arc<RuntimeInner>, call: &ToolCall) -> Option<String> {
             // carrying `path` and `output` touches both, and two calls that name the same files
             // under different argument names must still land in one lane. Sorted so argument
             // order cannot split what is the same footprint.
-            let paths = path_footprint(inner, call);
+            let paths = path_footprint(root, call);
             if paths.is_empty() {
                 Some(format!("write:{}", call.name))
             } else {
                 Some(format!("path:{}", paths.join("\u{1f}")))
             }
+        }
+        ActionKind::Execute => {
+            // Session-scoped tools (terminal, browser.*, …) name the session they drive; calls
+            // on different sessions are independent and run together.
+            for key in ["session", "id", "name"] {
+                if let Some(value) = call.arguments.get(key).and_then(|v| v.as_str()) {
+                    return Some(format!("{}:{value}", call.name));
+                }
+            }
+            // A terminal `open` without a name starts a fresh PTY every time, so each one is
+            // independent.
+            if call.name == "terminal"
+                && call.arguments.get("action").and_then(|v| v.as_str()) == Some("open")
+            {
+                return Some(format!("pty-open:{}", call.id.as_str()));
+            }
+            // A shell command's resource is its command line, not a path. Hold a lane only when
+            // it names a path, runs a build/test, or touches the VCS; `sleep 3` in two calls
+            // shares nothing and runs beside its sibling.
+            crate::exec_scope::conflict_lane(&request.resource, root)
         }
         _ => {
             // Session-scoped tools (terminal, browser.*, …) name the session they drive; calls
@@ -4117,7 +4176,7 @@ fn conflict_key(inner: &Arc<RuntimeInner>, call: &ToolCall) -> Option<String> {
             {
                 return Some(format!("pty-open:{}", call.id.as_str()));
             }
-            Some(format!("exec:{}", call.name))
+            None
         }
     }
 }
@@ -4698,301 +4757,6 @@ fn commit_assistant_text(
     });
 }
 
-/// The line a media-producing tool ends its output with to name the artifact file it wrote. The
-/// host reads it back off the committed tool result; the model only ever sees it as text.
-const IMAGE_ARTIFACT_PREFIX: &str = "IMAGE:";
-
-/// Tools whose `IMAGE:` lines name real files a reply may carry. Anything else — a fetched page,
-/// a file's contents — can print the marker but is never honored.
-const IMAGE_ARTIFACT_TOOLS: &[&str] = &[
-    "browser.screenshot",
-    "computer.screenshot",
-    "computer.read_screen",
-];
-
-/// One reply carries at most this many artifacts, each at most this many bytes. A skipped image
-/// loses delivery, not the artifact: the file stays in the workspace either way.
-const MAX_IMAGE_ARTIFACTS: usize = 4;
-const MAX_IMAGE_ARTIFACT_BYTES: u64 = 4 * 1024 * 1024;
-
-const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-
-/// The images the tool results committed since the last assistant message asked the reply to
-/// carry. Scanning stops at the previous assistant or user message, so each artifact attaches to
-/// exactly one reply and a turn whose commit was refused cannot leak its artifacts into the next.
-fn pending_image_artifacts(
-    inner: &Arc<RuntimeInner>,
-    session: &Arc<SessionRuntime>,
-) -> Vec<ImageSource> {
-    let messages = session.messages();
-    let mut names: HashMap<&ToolCallId, &str> = HashMap::new();
-    for message in &messages {
-        for block in &message.blocks {
-            if let Block::ToolCall { call } = block {
-                names.insert(&call.id, call.name.as_str());
-            }
-        }
-    }
-    let mut artifacts = Vec::new();
-    let mut claimed = std::collections::HashSet::new();
-    'scan: for message in messages.iter().rev() {
-        if matches!(message.role, Role::Assistant | Role::User | Role::System) {
-            break;
-        }
-        for block in &message.blocks {
-            let Block::ToolResult {
-                call, content, ok, ..
-            } = block
-            else {
-                continue;
-            };
-            if !*ok
-                || !names
-                    .get(call)
-                    .is_some_and(|name| IMAGE_ARTIFACT_TOOLS.contains(name))
-            {
-                continue;
-            }
-            for line in content.lines() {
-                let Some(raw) = line.strip_prefix(IMAGE_ARTIFACT_PREFIX) else {
-                    continue;
-                };
-                if let Some(source) = image_artifact(inner, raw.trim(), &mut claimed) {
-                    artifacts.push(source);
-                    if artifacts.len() >= MAX_IMAGE_ARTIFACTS {
-                        break 'scan;
-                    }
-                }
-            }
-        }
-    }
-    artifacts.reverse();
-    artifacts
-}
-
-/// One `IMAGE:` path as inline image bytes, or `None` when the file is not a real, reasonably
-/// sized PNG inside the workspace. The signature check is what keeps a forged marker from
-/// turning the reply into a file reader.
-fn image_artifact(
-    inner: &Arc<RuntimeInner>,
-    raw: &str,
-    claimed: &mut std::collections::HashSet<std::path::PathBuf>,
-) -> Option<ImageSource> {
-    let resolved = crate::config::resolve_within(&inner.workspace_root, std::path::Path::new(raw))?;
-    if !claimed.insert(resolved.clone()) {
-        return None;
-    }
-    let size = std::fs::metadata(&resolved).ok()?.len();
-    if size > MAX_IMAGE_ARTIFACT_BYTES {
-        inner.emit(RuntimeEvent::Notice {
-            level: NoticeLevel::Warn,
-            text: format!(
-                "image artifact `{}` is {} bytes, over the {} byte cap; not attached",
-                resolved.display(),
-                size,
-                MAX_IMAGE_ARTIFACT_BYTES
-            ),
-        });
-        return None;
-    }
-    let bytes = std::fs::read(&resolved).ok()?;
-    if bytes.len() < PNG_SIGNATURE.len() || bytes[..PNG_SIGNATURE.len()] != *PNG_SIGNATURE {
-        return None;
-    }
-    Some(ImageSource::data("image/png", base64_encode(&bytes)))
-}
-
-/// A screenshot the previous step captured, waiting for the next request to carry it. One per
-/// session: the next request answers "what do you see?", it is not a gallery of everything ever
-/// shown. `turns_left` bounds how long an undelivered image may linger — a screenshot from three
-/// turns ago no longer describes the present.
-struct PendingScreenshot {
-    turn: TurnId,
-    text: String,
-    source: ImageSource,
-    turns_left: u8,
-}
-
-/// An undelivered screenshot expires this many turns after capture. Delivery normally happens on
-/// the very next request, so this is the guard against a screenshot that never got one.
-const SCREENSHOT_TURNS: u8 = 3;
-
-/// Pixels are the most expensive thing a request can carry, so a screenshot reaches the model only
-/// when it is small enough to be read rather than transferred.
-const MAX_REQUEST_IMAGE_BYTES: u64 = 1_536 * 1024;
-
-fn pending_screenshots() -> &'static Mutex<HashMap<SessionId, PendingScreenshot>> {
-    static SHOTS: OnceLock<Mutex<HashMap<SessionId, PendingScreenshot>>> = OnceLock::new();
-    SHOTS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Keep the most recent screenshot a successful allowlisted tool produced, replacing whatever the
-/// session was holding: only the newest picture describes the screen the model is being asked
-/// about. Bytes over the request cap are never read.
-fn remember_screenshot(
-    inner: &Arc<RuntimeInner>,
-    session: &SessionRuntime,
-    turn: &TurnId,
-    name: &str,
-    raw: &str,
-) {
-    let Some(resolved) =
-        crate::config::resolve_within(&inner.workspace_root, std::path::Path::new(raw))
-    else {
-        return;
-    };
-    let Some(size) = std::fs::metadata(&resolved).map(|meta| meta.len()).ok() else {
-        return;
-    };
-    if size > MAX_REQUEST_IMAGE_BYTES {
-        inner.emit(RuntimeEvent::Notice {
-            level: NoticeLevel::Warn,
-            text: format!(
-                "screenshot `{}` is {} bytes, over the {} byte request cap; not attached as an image",
-                resolved.display(),
-                size,
-                MAX_REQUEST_IMAGE_BYTES
-            ),
-        });
-        return;
-    }
-    let Some(source) = image_artifact(inner, raw, &mut std::collections::HashSet::new()) else {
-        return;
-    };
-    let text = format!(
-        "Screenshot captured by `{name}` on the previous step: {}",
-        resolved.display()
-    );
-    pending_screenshots()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(
-            session.id.clone(),
-            PendingScreenshot {
-                turn: turn.clone(),
-                text,
-                source,
-                turns_left: SCREENSHOT_TURNS,
-            },
-        );
-}
-
-/// Take a session's pending screenshot, if any. The image is handed over exactly once: an old
-/// picture must not keep answering questions about the present.
-fn take_pending_screenshot(session: &SessionId, turn: &TurnId) -> Option<PendingScreenshot> {
-    let mut shots = pending_screenshots()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let expired = {
-        let pending = shots.get_mut(session)?;
-        if &pending.turn != turn {
-            pending.turns_left = pending.turns_left.saturating_sub(1);
-            pending.turn = turn.clone();
-        }
-        pending.turns_left == 0
-    };
-    let pending = shots.remove(session)?;
-    (!expired).then_some(pending)
-}
-
-/// An instruction the host wants the model to read on exactly one request and then forget. It is
-/// deliberately *not* pushed into the session transcript: a persisted `Role::System` message is
-/// replayed into every later request — on Anthropic it is hoisted into the top-level `system`
-/// field — so a one-turn instruction would become permanent system context. Queued instructions
-/// ride the next `CompletionRequest` only; the turn journals a status record of the nudge, which
-/// transcript replay ignores, keeping the instruction ephemeral without losing the audit trail.
-struct PendingInstructions {
-    turn: TurnId,
-    messages: Vec<Message>,
-}
-
-fn pending_instructions() -> &'static Mutex<HashMap<SessionId, PendingInstructions>> {
-    static PENDING: OnceLock<Mutex<HashMap<SessionId, PendingInstructions>>> = OnceLock::new();
-    PENDING.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn queue_instruction(session: &SessionId, turn: &TurnId, message: Message) {
-    let mut pending = pending_instructions()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let entry = pending
-        .entry(session.clone())
-        .or_insert_with(|| PendingInstructions {
-            turn: turn.clone(),
-            messages: Vec::new(),
-        });
-    // A queue left behind by an earlier turn is stale: its forcing round is gone, so the new
-    // instruction replaces it rather than answering a question nobody is still asking.
-    if entry.turn != *turn {
-        entry.turn = turn.clone();
-        entry.messages.clear();
-    }
-    entry.messages.push(message);
-}
-
-/// Take a session's queued instructions for this turn. They are handed over exactly once; an entry
-/// stamped by a different turn belonged to a turn that is over, so it is dropped with them.
-fn take_instructions(session: &SessionId, turn: &TurnId) -> Vec<Message> {
-    let mut pending = pending_instructions()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    match pending.remove(session) {
-        Some(entry) if entry.turn == *turn => entry.messages,
-        _ => Vec::new(),
-    }
-}
-
-/// Model families documented to accept image input. Deliberately a positive list: a model not
-/// named here is assumed blind, because bytes sent to a text-only endpoint fail the whole turn
-/// while a sentence about the screenshot costs one line. Matched like
-/// [`crate::context_engine::ModelLimits::lookup`], by the last `/`-segment and as a prefix.
-fn model_sees_images(model: &str) -> bool {
-    const VISION: &[&str] = &[
-        "gpt-4o",
-        "gpt-4.1",
-        "gpt-4-turbo",
-        "gpt-4-vision",
-        "claude-3",
-        "claude-opus",
-        "claude-sonnet",
-        "claude-haiku",
-        "gemini-",
-        "llama-3.2",
-        "llama-4",
-        "gemma-3",
-    ];
-    let name = model
-        .rsplit('/')
-        .next()
-        .unwrap_or(model)
-        .trim()
-        .to_lowercase();
-    VISION.iter().any(|prefix| name.starts_with(prefix))
-}
-
-fn base64_encode(data: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let n = ((chunk[0] as u32) << 16)
-            | ((*chunk.get(1).unwrap_or(&0) as u32) << 8)
-            | (*chunk.get(2).unwrap_or(&0) as u32);
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
 /// Hands back the turn state an operator `!` borrowed while its tool ran. An idle session has no
 /// turn to own `WaitingApproval`/`Tooling`, so `run_tool_once` snapshots the state before it
 /// publishes one and this guard restores it on every exit — denial, approval timeout, cancel or
@@ -5532,12 +5296,13 @@ fn emit_tool_denial(
 /// `git add -A` runs; a call outside a turn (an operator `!`) snapshots every time. A failure is
 /// a warning, never a block — the tool still runs.
 async fn ensure_shadow_checkpoint(inner: &Arc<RuntimeInner>, session: &Arc<SessionRuntime>) {
+    let root = inner.session_root(&session.id);
     let started = *session
         .turn_started_ms
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let Some(started) = started else {
-        take_shadow_checkpoint(inner).await;
+        take_shadow_checkpoint(inner, &root).await;
         return;
     };
     {
@@ -5552,7 +5317,7 @@ async fn ensure_shadow_checkpoint(inner: &Arc<RuntimeInner>, session: &Arc<Sessi
         // An empty id marks "attempted": a failure is reported once and not retried this turn.
         *slot = Some((started, String::new()));
     }
-    if let Some(id) = take_shadow_checkpoint(inner).await {
+    if let Some(id) = take_shadow_checkpoint(inner, &root).await {
         *session
             .shadow_checkpoint
             .lock()
@@ -5562,8 +5327,11 @@ async fn ensure_shadow_checkpoint(inner: &Arc<RuntimeInner>, session: &Arc<Sessi
 
 /// Run `checkpoint::checkpoint_now` off the async executor — `git add -A` over a large tree is
 /// blocking work — and report the outcome as a notice.
-async fn take_shadow_checkpoint(inner: &Arc<RuntimeInner>) -> Option<String> {
-    let workspace = inner.workspace_root.clone();
+async fn take_shadow_checkpoint(
+    inner: &Arc<RuntimeInner>,
+    workspace: &std::path::Path,
+) -> Option<String> {
+    let workspace = workspace.to_path_buf();
     let home = inner.workspace.home().to_path_buf();
     let result =
         tokio::task::spawn_blocking(move || crate::checkpoint::checkpoint_now(&workspace, &home))
@@ -5602,7 +5370,10 @@ async fn run_tool_once(
     origin: Origin,
 ) -> (String, bool) {
     let started = std::time::Instant::now();
-    let cwd = inner.tool_context().workspace_root.display().to_string();
+    // Every path this call reports, resolves or judges is relative to the root the session works
+    // in — its selected project, else its own directory — not the runtime's boot directory.
+    let root = inner.session_root(&session.id);
+    let cwd = root.display().to_string();
     let mut arguments_text = truncate(&call.arguments.to_string(), 8_000);
     let elapsed = move || started.elapsed().as_millis() as u64;
 
@@ -5688,7 +5459,7 @@ async fn run_tool_once(
         session,
         crate::hooks::HookContext::new(crate::hooks::HookPoint::ToolCall)
             .with_session(session.id.as_str())
-            .with_workspace(inner.workspace_root.display().to_string())
+            .with_workspace(root.display().to_string())
             .with_model(inner.model())
             .with_text(call.name.clone())
             .with_tool(call.name.clone(), call.arguments.clone()),
@@ -5720,7 +5491,7 @@ async fn run_tool_once(
             session,
             crate::hooks::HookContext::new(point)
                 .with_session(session.id.as_str())
-                .with_workspace(inner.workspace_root.display().to_string())
+                .with_workspace(root.display().to_string())
                 .with_model(inner.model())
                 .with_text(call.name.clone())
                 .with_tool(call.name.clone(), call.arguments.clone()),
@@ -5770,13 +5541,11 @@ async fn run_tool_once(
 
     // Tools report workspace-relative (or arbitrary) paths; resolve them against the workspace root
     // so the policy floor and scope checks see a canonical absolute path, and escapes are refused.
-    if matches!(request.action, ActionKind::Read | ActionKind::Write) {
-        let root = &inner.workspace_root;
-        if let Some(resolved) =
-            crate::config::resolve_within(root, std::path::Path::new(&request.resource))
-        {
-            request.resource = resolved.to_string_lossy().into_owned();
-        }
+    if matches!(request.action, ActionKind::Read | ActionKind::Write)
+        && let Some(resolved) =
+            crate::config::resolve_within(&root, std::path::Path::new(&request.resource))
+    {
+        request.resource = resolved.to_string_lossy().into_owned();
     }
 
     // A delegated session is one step further from the operator, and `max_delegation_depth` is only
@@ -5786,8 +5555,9 @@ async fn run_tool_once(
     // is the only one that refuses to let a worker out of it.
     let depth = session.depth();
     let scope = session.capability_scope();
-    let raw = inner.policy().evaluate_scoped(&request, &scope, depth);
-    let decision = inner.judge_scoped(&request, &scope, depth);
+    let policy = inner.policy_for_root(&root);
+    let raw = policy.evaluate_scoped(&request, &scope, depth);
+    let decision = inner.judge_scoped_at_root(&request, &scope, depth, &root);
     let auto = PermissionMode::auto_resolved(&raw, &decision);
     inner.journal(
         &session.id,
@@ -5840,7 +5610,7 @@ async fn run_tool_once(
                 resource: request.resource.clone(),
                 reason: reason.clone(),
                 amendment,
-                preview: tool.preview(&call, &inner.tool_context()),
+                preview: tool.preview(&call, &inner.tool_context_for(&session.id)),
             };
             // Policy asked; a plugin gets the last word before the operator is interrupted. A
             // `deny` here refuses the call outright — the approval prompt never appears.
@@ -5849,7 +5619,7 @@ async fn run_tool_once(
                 session,
                 crate::hooks::HookContext::new(crate::hooks::HookPoint::ApprovalRequest)
                     .with_session(session.id.as_str())
-                    .with_workspace(inner.workspace_root.display().to_string())
+                    .with_workspace(root.display().to_string())
                     .with_model(inner.model())
                     .with_text(format!("{} {}", request.verb, request.resource))
                     .with_tool(call.name.clone(), call.arguments.clone())
@@ -6114,73 +5884,105 @@ async fn run_tool_once(
         && call.name == "ask_user"
         && let Some((request_id, question, choices)) = parse_question(&content)
     {
-        let receiver = inner.open_question(&request_id);
-        inner.emit(RuntimeEvent::UserQuestion {
-            session: session.id.clone(),
-            question,
-            choices,
-            request_id: request_id.clone(),
-        });
-        if let Some(run) = agent {
-            run.agent.set_state(BotState::Waiting);
-            inner.publish_bot(&run.agent);
-        }
-        let timeout_ms = session.prompt_timeout_ms();
-        match wait_for_answer(receiver, &call_cancel, timeout_ms).await {
-            GateAnswer::Answered(answer) => content = format!("{content}\nUser answered: {answer}"),
-            GateAnswer::Cancelled => {
-                inner.close_question(&request_id);
-                ok = false;
-                content = format!("{content}\nStatus: cancelled");
+        if inner.mode() == PermissionMode::Unattended || inner.bus.subscriber_count() == 0 {
+            let reason = if inner.mode() == PermissionMode::Unattended {
+                "unattended mode"
+            } else {
+                "headless mode (no interactive operator attached)"
+            };
+            inner.journal(
+                &session.id,
+                RecordKind::Status,
+                serde_json::json!({
+                    "question": request_id,
+                    "unattended_skipped": true,
+                    "waited_ms": 0,
+                }),
+            );
+            inner.emit(RuntimeEvent::Notice {
+                level: NoticeLevel::Warn,
+                text: format!(
+                    "the question `{request_id}` was rejected immediately because {reason} has no \
+                     interactive operator to answer"
+                ),
+            });
+            ok = false;
+            content = format!(
+                "{content}\nStatus: unavailable — {reason} has no interactive operator to answer. \
+                 Proceed using your best judgement, state any assumptions clearly, and do not \
+                 stall waiting for user input."
+            );
+        } else {
+            let receiver = inner.open_question(&request_id);
+            inner.emit(RuntimeEvent::UserQuestion {
+                session: session.id.clone(),
+                question,
+                choices,
+                request_id: request_id.clone(),
+            });
+            if let Some(run) = agent {
+                run.agent.set_state(BotState::Waiting);
+                inner.publish_bot(&run.agent);
             }
-            GateAnswer::Expired => {
-                // Same discipline as the approval gate: the question is withdrawn so a late answer
-                // resolves nothing, the expiry is durable. In an unattended posture nobody was
-                // ever going to answer, so the first expiry buys the model one best-guess retry
-                // instead of ending the turn; a second unanswered question still ends it.
-                inner.close_question(&request_id);
-                let unattended_fallback = origin == Origin::Model
-                    && inner.mode() == PermissionMode::Unattended
-                    && session.take_unattended_fallback();
-                inner.journal(
-                    &session.id,
-                    RecordKind::Status,
-                    serde_json::json!({
-                        "question": request_id,
-                        "prompt_timeout": !unattended_fallback,
-                        "unattended_fallback": unattended_fallback,
-                        "waited_ms": timeout_ms,
-                    }),
-                );
-                if unattended_fallback {
-                    inner.emit(RuntimeEvent::Notice {
-                        level: NoticeLevel::Warn,
-                        text: format!(
-                            "the question `{request_id}` went unanswered for {}s and no operator \
-                             is available: the model was told to proceed on its best judgement \
-                             — once per turn",
-                            timeout_ms / 1000
-                        ),
-                    });
-                    content = format!(
-                        "{content}\nStatus: unanswered — no operator is available. State the \
-                         assumption you are proceeding on, record it in your answer, and continue. \
-                         Do not ask again unless a different answer would change what you build."
-                    );
-                } else {
-                    inner.emit(RuntimeEvent::Notice {
-                        level: NoticeLevel::Warn,
-                        text: format!(
-                            "the question `{request_id}` went unanswered for {}s: the call failed and \
-                             the turn is ending",
-                            timeout_ms / 1000
-                        ),
-                    });
-                    if origin == Origin::Model {
-                        session.note_prompt_timeout();
-                    }
+            let timeout_ms = session.prompt_timeout_ms();
+            match wait_for_answer(receiver, &call_cancel, timeout_ms).await {
+                GateAnswer::Answered(answer) => {
+                    content = format!("{content}\nUser answered: {answer}")
+                }
+                GateAnswer::Cancelled => {
+                    inner.close_question(&request_id);
                     ok = false;
-                    content = format!("{content}\nStatus: timed out with no answer");
+                    content = format!("{content}\nStatus: cancelled");
+                }
+                GateAnswer::Expired => {
+                    // Same discipline as the approval gate: the question is withdrawn so a late answer
+                    // resolves nothing, the expiry is durable. In an unattended posture nobody was
+                    // ever going to answer, so the first expiry buys the model one best-guess retry
+                    // instead of ending the turn; a second unanswered question still ends it.
+                    inner.close_question(&request_id);
+                    let unattended_fallback = origin == Origin::Model
+                        && inner.mode() == PermissionMode::Unattended
+                        && session.take_unattended_fallback();
+                    inner.journal(
+                        &session.id,
+                        RecordKind::Status,
+                        serde_json::json!({
+                            "question": request_id,
+                            "prompt_timeout": !unattended_fallback,
+                            "unattended_fallback": unattended_fallback,
+                            "waited_ms": timeout_ms,
+                        }),
+                    );
+                    if unattended_fallback {
+                        inner.emit(RuntimeEvent::Notice {
+                            level: NoticeLevel::Warn,
+                            text: format!(
+                                "the question `{request_id}` went unanswered for {}s and no operator \
+                                 is available: the model was told to proceed on its best judgement \
+                                 — once per turn",
+                                timeout_ms / 1000
+                            ),
+                        });
+                        content = format!(
+                            "{content}\nStatus: unanswered — no operator is available. State the \
+                             assumption you are proceeding on, record it in your answer, and continue. \
+                             Do not ask again unless a different answer would change what you build."
+                        );
+                    } else {
+                        inner.emit(RuntimeEvent::Notice {
+                            level: NoticeLevel::Warn,
+                            text: format!(
+                                "the question `{request_id}` went unanswered for {}s: the call failed and \
+                                 the turn is ending",
+                                timeout_ms / 1000
+                            ),
+                        });
+                        if origin == Origin::Model {
+                            session.note_prompt_timeout();
+                        }
+                        ok = false;
+                        content = format!("{content}\nStatus: timed out with no answer");
+                    }
                 }
             }
         }
@@ -6525,8 +6327,8 @@ async fn assemble_context(
     // once per turn and is byte-identical across steps, which is what lets it close the cached
     // prefix; the clock and the dirty-tree counts, which move, are sent last (`Trust::External`)
     // so they cannot invalidate that prefix.
-    let environment =
-        crate::context::environment_block_for_turn(turn.as_str(), &inner.workspace_root);
+    let context_root = inner.session_root(&session.id);
+    let environment = crate::context::environment_block_for_turn(turn.as_str(), &context_root);
     labels.push("environment");
     prefix.push(Message::text(
         Role::System,
@@ -6573,10 +6375,10 @@ async fn assemble_context(
     {
         let q = codeindex_query(request_text);
         if !q.is_empty() {
-            crate::tools::codeindex::maybe_build_index(&inner.workspace_root);
+            crate::tools::codeindex::maybe_build_index(&context_root);
             // The fallback scan reads files, so it runs on the blocking pool: even bounded,
             // it must not hold an executor thread the stream loop and tools share.
-            let root = inner.workspace_root.clone();
+            let root = context_root.clone();
             let ctx = tokio::task::spawn_blocking(move || {
                 crate::tools::codeindex::codeindex_context(&root, &q)
             })
@@ -6604,7 +6406,7 @@ async fn assemble_context(
         crate::hooks::HookContext::new(crate::hooks::HookPoint::ContextBuild)
             .with_session(session.id.as_str())
             .with_turn(turn.as_str())
-            .with_workspace(inner.workspace_root.display().to_string())
+            .with_workspace(context_root.display().to_string())
             .with_model(inner.model())
             .with_text(request_text),
     )
@@ -6921,8 +6723,9 @@ async fn dispatch_tool_calls(
 ) -> Vec<(String, bool)> {
     let mut lanes: Vec<Vec<usize>> = Vec::new();
     let mut lane_for: HashMap<String, usize> = HashMap::new();
+    let root = inner.session_root(&session.id);
     for (index, call) in calls.iter().enumerate() {
-        match conflict_key(inner, call) {
+        match conflict_key(inner, &root, call) {
             Some(key) => match lane_for.get(&key) {
                 Some(&lane) => lanes[lane].push(index),
                 None => {
@@ -7965,6 +7768,57 @@ mod tests {
             self.active.fetch_sub(1, Ordering::SeqCst);
             Ok(ToolOutput {
                 content: "overlap: done".into(),
+                ok: true,
+            })
+        }
+    }
+
+    /// An `Execute` tool that reports how many siblings were running beside it. Its resource is
+    /// the command it was handed, exactly as `shell.run` reports one, so the batch serializer sees
+    /// what a real command would give it.
+    struct ExecuteOverlapTool {
+        active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        peak: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Tool for ExecuteOverlapTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "execute-overlap".into(),
+                description: "runs a command and observes its own concurrency".into(),
+                schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}}
+                }),
+            }
+        }
+
+        fn permission(&self, args: &serde_json::Value) -> Result<PermissionRequest, VikramError> {
+            let command = args
+                .get("command")
+                .and_then(|value| value.as_str())
+                .unwrap_or("sleep 3");
+            Ok(PermissionRequest::new(
+                ActionKind::Execute,
+                "execute-overlap.run",
+                command,
+                SideEffect::None,
+                Trust::Model,
+            ))
+        }
+
+        fn run(
+            &self,
+            _args: &serde_json::Value,
+            _ctx: &ToolContext,
+        ) -> Result<ToolOutput, VikramError> {
+            use std::sync::atomic::Ordering;
+            let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(ToolOutput {
+                content: "execute-overlap: done".into(),
                 ok: true,
             })
         }
@@ -9167,6 +9021,106 @@ mod tests {
             .filter(|m| m.role == Role::Tool)
             .count();
         assert_eq!(results, 2, "every call still gets a result message");
+    }
+
+    #[tokio::test]
+    async fn independent_execute_calls_in_one_batch_run_concurrently() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let runtime = Runtime::start_with_provider(
+            config_for(dir.path()),
+            Arc::new(ScriptedProvider::new(vec![
+                vec![
+                    ProviderEvent::ToolCall(ToolCall::new(
+                        "execute-overlap",
+                        serde_json::json!({"command": "sleep 3"}),
+                    )),
+                    ProviderEvent::ToolCall(ToolCall::new(
+                        "execute-overlap",
+                        serde_json::json!({"command": "sleep 3"}),
+                    )),
+                    finished(),
+                ],
+                vec![finished()],
+            ])),
+        )
+        .await
+        .expect("runtime starts");
+        let handle = runtime.handle();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        handle.inner.tools.register(Box::new(ExecuteOverlapTool {
+            active: Arc::clone(&active),
+            peak: Arc::clone(&peak),
+        }));
+        let mut events = handle.events();
+        let session = named_session(&handle);
+        handle
+            .submit(&session, "run both commands".into())
+            .expect("the turn is accepted");
+        run_to_end(&mut events).await;
+
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            2,
+            "commands naming no shared path must run side by side"
+        );
+        let results = handle
+            .inner
+            .session(&session)
+            .expect("session survives the turn")
+            .messages()
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .count();
+        assert_eq!(results, 2, "every call still gets a result message");
+    }
+
+    #[tokio::test]
+    async fn execute_calls_touching_the_same_path_keep_their_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let command = "rm ./out.txt";
+        let runtime = Runtime::start_with_provider(
+            config_for(dir.path()),
+            Arc::new(ScriptedProvider::new(vec![
+                vec![
+                    ProviderEvent::ToolCall(ToolCall::new(
+                        "execute-overlap",
+                        serde_json::json!({ "command": command }),
+                    )),
+                    ProviderEvent::ToolCall(ToolCall::new(
+                        "execute-overlap",
+                        serde_json::json!({ "command": command }),
+                    )),
+                    finished(),
+                ],
+                vec![finished()],
+            ])),
+        )
+        .await
+        .expect("runtime starts");
+        let handle = runtime.handle();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        handle.inner.tools.register(Box::new(ExecuteOverlapTool {
+            active: Arc::clone(&active),
+            peak: Arc::clone(&peak),
+        }));
+        let mut events = handle.events();
+        let session = named_session(&handle);
+        handle
+            .submit(&session, "touch the same file twice".into())
+            .expect("the turn is accepted");
+        run_to_end(&mut events).await;
+
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            1,
+            "two commands naming one path must not overlap"
+        );
     }
 
     #[tokio::test]
@@ -10942,7 +10896,10 @@ mod tests {
             .tools
             .register(Box::new(FailedProbeTool("fs.write")));
         let inner = Arc::clone(&handle.inner);
-        let key = |arguments: serde_json::Value| conflict_key(&inner, &call("fs.write", arguments));
+        let root = inner.workspace_root.clone();
+        let key = |arguments: serde_json::Value| {
+            conflict_key(&inner, &root, &call("fs.write", arguments))
+        };
 
         // The same two files, named under different argument names, is the same footprint.
         assert_eq!(
@@ -10970,6 +10927,7 @@ mod tests {
         assert_eq!(
             conflict_key(
                 &inner,
+                &root,
                 &call("fs.read", serde_json::json!({"path": "out/report.txt"}))
             ),
             key(serde_json::json!({"path": "out/report.txt"})),
@@ -13938,6 +13896,92 @@ mod tests {
         );
     }
 
+    #[test]
+    fn explaining_how_something_works_is_not_a_verification_claim() {
+        for reply in [
+            "AI systems learn patterns. How it works: examples go in, predictions come out.",
+            "It works by fitting parameters to examples.",
+        ] {
+            assert!(
+                !claims_verification_success(reply),
+                "ordinary prose must not be read as a claim that a check ran: {reply}"
+            );
+        }
+        assert!(claims_verification_success("all tests pass"));
+        assert!(claims_verification_success("the fix works now"));
+    }
+
+    /// The false positive that turned a plain explanation into a second answer: "How it works"
+    /// matched the old `it works` claim phrase and spent a forcing round on a chat-only reply.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_plain_answer_about_how_something_works_gets_no_nudge() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                ProviderEvent::TextDelta(
+                    "AI learns patterns. How it works: data in, predictions out.".into(),
+                ),
+                finished(),
+            ],
+            vec![
+                ProviderEvent::TextDelta("a second round that must never be sent".into()),
+                finished(),
+            ],
+        ]));
+        let (_handle, requests) = run_turns(dir.path(), provider, vec![], &["what is ai"]).await;
+
+        assert_eq!(
+            requests.len(),
+            1,
+            "explaining how something works is not a claim that a check ran: {requests:?}"
+        );
+    }
+
+    /// A vetoed answer was already streamed to the view. The reset is what stops the replacement
+    /// from being drawn as a continuation of words that will never be delivered.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_vetoed_answer_tells_live_views_to_drop_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                ProviderEvent::TextDelta("all tests pass, verified".into()),
+                finished(),
+            ],
+            vec![ProviderEvent::TextDelta("done".into()), finished()],
+        ]));
+        let model: Arc<dyn Provider> = provider;
+        let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
+            .await
+            .expect("runtime starts");
+        let handle = runtime.handle();
+        let mut events = handle.events();
+        let session = named_session(&handle);
+        handle
+            .submit(&session, "are the tests green?".into())
+            .expect("the turn is accepted");
+
+        let mut streamed = 0;
+        let mut resets = 0;
+        loop {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+                .await
+                .expect("the turn finishes")
+                .expect("the event bus stays open");
+            match event {
+                RuntimeEvent::StreamDelta { .. } => streamed += 1,
+                RuntimeEvent::StreamReset { .. } => resets += 1,
+                RuntimeEvent::TurnFinished { .. } => break,
+                _ => {}
+            }
+        }
+        assert!(streamed >= 1, "the vetoed answer did reach the view");
+        assert_eq!(resets, 1, "one veto withdraws exactly one answer");
+    }
+
     /// A reply that claims the work passes while no check ran is the same unproved claim as an
     /// unverified edit: the turn gets one forcing round carrying the claim nudge, once.
     #[tokio::test]
@@ -14780,6 +14824,53 @@ mod tests {
                 .iter()
                 .any(|notice| notice.contains("hard step limit reached (2 provider rounds)")),
             "the notice names the limit: {notices:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_unattended_turn_keeps_a_hard_step_bound_even_when_hard_step_limit_is_zero() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let write = ToolCall::new("fs.write", serde_json::json!({"path": "src/lib.rs"}));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ProviderEvent::ToolCall(write.clone()), finished()],
+            vec![ProviderEvent::ToolCall(write), finished()],
+            vec![
+                ProviderEvent::TextDelta("a third round that must never be sent".into()),
+                finished(),
+            ],
+        ]));
+        let mut config = config_for(dir.path());
+        config.mode = PermissionMode::Unattended;
+        config.context.hard_step_limit = 0;
+        config.max_steps = 2;
+        let (handle, requests, notices) = run_one_turn_with(
+            config,
+            provider,
+            vec![Box::new(NamedProbeTool("fs.write"))],
+            "write the parser",
+        )
+        .await;
+
+        assert_eq!(
+            requests.len(),
+            2,
+            "unattended turns must remain bounded even if hard_step_limit is 0"
+        );
+        assert_eq!(
+            handle
+                .inner
+                .session(&requests_first_session(&handle))
+                .expect("session")
+                .last_outcome(),
+            Some(TurnOutcome::BudgetExhausted)
+        );
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.contains("hard step limit reached (2 provider rounds)")),
+            "the notice names the fallback bound: {notices:?}"
         );
     }
 
@@ -16004,6 +16095,68 @@ mod tests {
                 .iter()
                 .any(|message| message.text_body().contains("timed out with no answer")),
             "the transcript answers the call it was asked: {messages:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn unattended_ask_user_returns_immediately_without_stalling() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let mut config = config_for(dir.path());
+        config.mode = PermissionMode::Unattended;
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                ProviderEvent::ToolCall(ToolCall::new("ask_user", serde_json::json!({}))),
+                finished(),
+            ],
+            vec![
+                ProviderEvent::TextDelta("proceeding with sqlite as the default".into()),
+                finished(),
+            ],
+        ]));
+        let model: Arc<dyn Provider> = provider.clone();
+        let runtime = Runtime::start_with_provider(config, model)
+            .await
+            .expect("runtime starts");
+        let handle = runtime.handle();
+        handle.inner.tools.register(Box::new(AskingTool));
+        let mut events = handle.events();
+        let session = named_session(&handle);
+
+        let started = Instant::now();
+        handle
+            .submit(&session, "pick a database".into())
+            .expect("the turn is accepted");
+
+        let (_state, outcome, notices) = run_to_outcome(&mut events).await;
+        wait_until_released(&handle, &session).await;
+
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "unattended ask_user must not stall for the 300s prompt timeout (took {:?})",
+            started.elapsed()
+        );
+        assert_eq!(
+            outcome,
+            TurnOutcome::Completed,
+            "turn should continue and finish instead of timing out: {notices:?}"
+        );
+        assert_eq!(
+            provider.taken().len(),
+            2,
+            "the model receives the immediate refusal and finishes the turn"
+        );
+        let messages = handle
+            .inner
+            .session(&session)
+            .expect("the session survives the turn")
+            .messages();
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.text_body().contains("no interactive operator")),
+            "transcript must record the immediate unattended refusal: {messages:?}"
         );
     }
 

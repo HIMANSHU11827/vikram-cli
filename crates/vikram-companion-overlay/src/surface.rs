@@ -43,7 +43,7 @@ use vikram_link::wire::{ApprovalRow, EventKind, WireEvent};
 
 use crate::buffer;
 use crate::drag::{self, Clicks, Drag};
-use crate::hypr::{Availability, CursorTracker, Hyprland};
+use crate::hypr::{Availability, CursorTracker, Hyprland, TrackingMode};
 use crate::instance;
 use crate::layout::{self, Config, Point, Rect, SideMemory};
 use crate::mode::Mode;
@@ -58,6 +58,15 @@ pub const NAMESPACE: &str = "vikram-companion";
 
 /// 60 fps.
 pub const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+
+/// Ambient idle cadence when the sphere is visible and settled (10 fps).
+pub const IDLE_FRAME_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Cheap cursor-change poll cadence when settled idle in cursor-follow mode (~30 Hz).
+pub const IDLE_CURSOR_POLL_INTERVAL: Duration = Duration::from_millis(33);
+
+/// Slow timer cadence while the presence is hidden and blanked (4 Hz).
+pub const HIDDEN_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Buffers in flight; enough that the compositor always has one free.
 const BUFFER_RING: usize = 3;
@@ -294,8 +303,12 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
         saved
     };
 
+    let initial_tracking = tracking_mode_for(true, spec.mode, false, spec.control.is_some());
     let (tracker, cursor_note) = match Hyprland::detect() {
-        Ok(hyprland) => (Some(CursorTracker::spawn(hyprland)), None),
+        Ok(hyprland) => (
+            Some(CursorTracker::spawn_in_mode(hyprland, initial_tracking)),
+            None,
+        ),
         Err(error) => (
             None,
             Some(format!(
@@ -312,6 +325,7 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
         pointer: None,
         compositor,
         shm,
+        qh,
         layer,
         pool,
         buffers: Vec::new(),
@@ -326,6 +340,10 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
         started: now,
         last_frame: now,
         next_frame: now + FRAME_INTERVAL,
+        pacer: FramePacer::new(),
+        last_activity: FrameActivity::Active,
+        last_menu_visible: false,
+        last_blink_active: false,
         spring: Spring::new(Point::default()),
         side_memory: SideMemory::default(),
         presence: {
@@ -431,7 +449,7 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
 
     while !overlay.exit {
         event_loop
-            .dispatch(Some(Duration::from_millis(50)), &mut overlay)
+            .dispatch(Some(HIDDEN_POLL_INTERVAL), &mut overlay)
             .map_err(|error| OverlayError::Protocol(format!("the event loop stopped: {error}")))?;
     }
     let _ = connection.flush();
@@ -460,6 +478,127 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
     })
 }
 
+/// How much visual motion the surface needs right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameActivity {
+    /// Presence is hidden and its blank frame has been committed.
+    HiddenCleared,
+    /// Visible, settled idle, and `reduced_motion` freezes ambient animation.
+    IdleStatic,
+    /// Visible and settled idle with gentle ambient spin/breath.
+    IdleAmbient,
+    /// Dragging, spring in flight, entrance/exit/reaction, blink, speech, typing, or menu/composer.
+    Active,
+}
+
+fn classify_activity(active: bool, reduced_motion: bool) -> FrameActivity {
+    if active {
+        FrameActivity::Active
+    } else if reduced_motion {
+        FrameActivity::IdleStatic
+    } else {
+        FrameActivity::IdleAmbient
+    }
+}
+
+fn tracking_mode_for(visible: bool, mode: Mode, pinned: bool, has_control: bool) -> TrackingMode {
+    if !visible {
+        TrackingMode::Paused
+    } else if mode == Mode::Cursor && !pinned {
+        TrackingMode::Active
+    } else if has_control {
+        TrackingMode::Hover
+    } else {
+        TrackingMode::Paused
+    }
+}
+
+/// Wayland `wl_surface.frame` and idle redraw pacer.
+#[derive(Clone, Copy, Debug)]
+struct FramePacer {
+    frame_pending: bool,
+    dirty: bool,
+    last_draw: Option<Instant>,
+    last_activity: FrameActivity,
+}
+
+impl FramePacer {
+    fn new() -> Self {
+        Self {
+            frame_pending: false,
+            dirty: true,
+            last_draw: None,
+            last_activity: FrameActivity::Active,
+        }
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    fn frame_pending(&self) -> bool {
+        self.frame_pending
+    }
+
+    fn on_frame_submitted(&mut self, now: Instant, activity: FrameActivity) {
+        self.frame_pending = true;
+        self.dirty = false;
+        self.last_draw = Some(now);
+        self.last_activity = activity;
+    }
+
+    fn on_frame_done(&mut self) {
+        self.frame_pending = false;
+    }
+
+    fn on_cleared(&mut self) {
+        self.frame_pending = false;
+        self.dirty = false;
+        self.last_activity = FrameActivity::HiddenCleared;
+    }
+
+    fn should_draw(&self, now: Instant, activity: FrameActivity, has_free_buffer: bool) -> bool {
+        if self.frame_pending || !has_free_buffer {
+            return false;
+        }
+        match activity {
+            FrameActivity::HiddenCleared => false,
+            FrameActivity::Active => true,
+            FrameActivity::IdleStatic => {
+                self.dirty
+                    || self.last_draw.is_none()
+                    || self.last_activity == FrameActivity::Active
+            }
+            FrameActivity::IdleAmbient => {
+                self.dirty
+                    || self.last_activity == FrameActivity::Active
+                    || match self.last_draw {
+                        None => true,
+                        Some(last) => now.saturating_duration_since(last) >= IDLE_FRAME_INTERVAL,
+                    }
+            }
+        }
+    }
+
+    fn should_draw_on_frame_callback(&self, activity: FrameActivity) -> bool {
+        self.dirty || activity == FrameActivity::Active
+    }
+
+    fn next_interval(&self, activity: FrameActivity, cursor_follow: bool) -> Duration {
+        match activity {
+            FrameActivity::HiddenCleared => HIDDEN_POLL_INTERVAL,
+            FrameActivity::Active => FRAME_INTERVAL,
+            FrameActivity::IdleStatic | FrameActivity::IdleAmbient => {
+                if cursor_follow {
+                    IDLE_CURSOR_POLL_INTERVAL
+                } else {
+                    IDLE_FRAME_INTERVAL
+                }
+            }
+        }
+    }
+}
+
 struct Overlay {
     registry_state: RegistryState,
     output_state: OutputState,
@@ -469,6 +608,7 @@ struct Overlay {
     /// Kept to mint the `wl_region` every time the input region has to be re-stated.
     compositor: CompositorState,
     shm: Shm,
+    qh: QueueHandle<Self>,
     layer: LayerSurface,
     pool: SlotPool,
     buffers: Vec<Buffer>,
@@ -487,6 +627,10 @@ struct Overlay {
     started: Instant,
     last_frame: Instant,
     next_frame: Instant,
+    pacer: FramePacer,
+    last_activity: FrameActivity,
+    last_menu_visible: bool,
+    last_blink_active: bool,
     spring: Spring,
     side_memory: SideMemory,
     /// The idle clock, the entrance and the reactions. Pure; the host only reads it per frame.
@@ -562,13 +706,7 @@ struct Overlay {
 
 impl Overlay {
     fn tick(&mut self) {
-        // A fixed schedule, not a re-armed duration: re-arming from the callback would add each
-        // frame's own cost to every interval.
-        self.next_frame += FRAME_INTERVAL;
         let now = Instant::now();
-        if self.next_frame <= now {
-            self.next_frame = now + FRAME_INTERVAL;
-        }
         if self
             .exit_after
             .is_some_and(|limit| self.started.elapsed() >= limit)
@@ -580,9 +718,51 @@ impl Overlay {
             if self.started.elapsed() > OUTPUT_GRACE {
                 self.fail("the compositor never configured the layer surface");
             }
+            self.schedule_next(now);
             return;
         }
         self.draw();
+        self.schedule_next(Instant::now());
+    }
+
+    fn schedule_next(&mut self, now: Instant) {
+        let cursor_follow = self.mode == Mode::Cursor && self.pinned.is_none();
+        let interval = self.pacer.next_interval(self.last_activity, cursor_follow);
+        let mut next = if self.last_activity == FrameActivity::Active {
+            let fixed = self.next_frame + interval;
+            if fixed <= now { now + interval } else { fixed }
+        } else {
+            now + interval
+        };
+        if let Some(limit) = self.exit_after {
+            let exit_at = self.started + limit;
+            if exit_at < next {
+                next = exit_at;
+            }
+        }
+        self.next_frame = next;
+    }
+
+    fn request_redraw(&mut self) {
+        self.pacer.mark_dirty();
+        if self.configured && !self.exit && !self.pacer.frame_pending() {
+            self.draw();
+        }
+    }
+
+    fn tracking_mode(&self, visible: bool) -> TrackingMode {
+        tracking_mode_for(
+            visible,
+            self.mode,
+            self.pinned.is_some(),
+            self.control.is_some(),
+        )
+    }
+
+    fn has_free_buffer(&mut self) -> bool {
+        self.buffers
+            .iter_mut()
+            .any(|buffer| buffer.canvas(&mut self.pool).is_some())
     }
 
     fn fail(&mut self, reason: impl Into<String>) {
@@ -710,6 +890,7 @@ impl Overlay {
         if let Err(error) = self.apply_input_region() {
             eprintln!("vikram-companion-overlay: {error}");
         }
+        self.request_redraw();
     }
 
     /// The pointer moved while it is on the surface.
@@ -729,6 +910,7 @@ impl Overlay {
         }
         self.pinned = Some(drag::centre_of(panel, self.config.window));
         self.drag = Some(drag);
+        self.request_redraw();
     }
 
     /// The left button came up, or the pointer left the surface mid-drag.
@@ -751,11 +933,13 @@ impl Overlay {
                     eprintln!("vikram-companion-overlay: {error}");
                 }
             }
+            self.request_redraw();
             return;
         }
         if let Some(centre) = self.pinned {
             self.save_pin(centre);
         }
+        self.request_redraw();
     }
 
     /// Dock the sphere at the bottom-right corner again, and delete the pin.
@@ -770,6 +954,7 @@ impl Overlay {
                 self.pin_path.display()
             );
         }
+        self.request_redraw();
     }
 
     fn save_pin(&self, centre: Point) {
@@ -873,12 +1058,14 @@ impl Overlay {
                 self.send_control(Control::Stop);
                 self.wants_keyboard(false);
                 let _ = self.apply_input_region();
+                self.request_redraw();
             }
             (None, 1) => {
                 self.menu_visible = false;
                 self.send_control(Control::Look);
                 self.wants_keyboard(false);
                 let _ = self.apply_input_region();
+                self.request_redraw();
             }
             (None, 0) => self.open_composer(),
             _ => {}
@@ -894,6 +1081,7 @@ impl Overlay {
         if let Err(error) = self.apply_input_region() {
             eprintln!("vikram-companion-overlay: {error}");
         }
+        self.request_redraw();
     }
 
     fn close_composer(&mut self) {
@@ -902,6 +1090,7 @@ impl Overlay {
         if let Err(error) = self.apply_input_region() {
             eprintln!("vikram-companion-overlay: {error}");
         }
+        self.request_redraw();
     }
 
     fn wants_keyboard(&mut self, on: bool) {
@@ -955,12 +1144,11 @@ impl Overlay {
                 }
             }
         }
+        self.request_redraw();
     }
 
     fn draw(&mut self) {
         let now = Instant::now();
-        let delta = now.duration_since(self.last_frame).as_secs_f64();
-        self.last_frame = now;
 
         let Some(screen) = self.screen_rect() else {
             if self.started.elapsed() > OUTPUT_GRACE {
@@ -984,6 +1172,10 @@ impl Overlay {
         let busy = presence::busy(self.link_state.as_ref(), self.stream.open(now_ms), now_ms);
         let presence = self.presence.observe(now, busy);
 
+        if let Some(tracker) = &self.tracker {
+            tracker.set_mode(self.tracking_mode(presence.draw()));
+        }
+
         if !presence.draw() {
             // A hidden presence has no menu and no composer: release both before the blank frame.
             if self.composer.is_some() || self.menu_visible {
@@ -1000,29 +1192,22 @@ impl Overlay {
                 match self.clear_surface() {
                     // A buffer still held by the compositor is tried again next frame; the last
                     // drawn frame is already the end of the fade.
-                    Ok(true) => self.cleared = true,
+                    Ok(true) => {
+                        self.cleared = true;
+                        self.pacer.on_cleared();
+                    }
                     Ok(false) => {}
                     Err(error) => self.fail(error),
                 }
             }
+            self.last_activity = FrameActivity::HiddenCleared;
+            self.last_frame = now;
             return;
         }
-        self.cleared = false;
-
-        // On screen, so the bubble is read now: the typing head advances and the answer's tail is
-        // windowed to the room the panel has. The equalizer's level is the host's speaking
-        // envelope — the bubble belongs to the words being read aloud, so listening does not move
-        // it — and silence (no voice feed) is the zero it always drew.
-        let speaking = self.voice.as_ref().map_or(0.0, |voice| voice.speaking());
-        self.stream.set_voice(speaking);
-        let menu_visible = self.menu_visible;
-        let menu_rows = self.menu_rows();
-        let menu_title = self.menu_title();
-        let plan = self.stream.plan().cloned();
-        let view = self.stream.view(now_ms);
-        let text = view.map(|view| view.text).unwrap_or_default();
-        let visible_chars = view.map(|view| view.visible_chars).unwrap_or(0);
-        let voice_level = view.map(|view| view.level).unwrap_or(0.0);
+        if self.cleared {
+            self.cleared = false;
+            self.pacer.mark_dirty();
+        }
 
         let placement = layout::place(
             self.mode,
@@ -1048,7 +1233,66 @@ impl Overlay {
             // so the entrance is not replayed.
             self.presence.set_mode(mode);
             self.placed_mode = mode;
+            self.pacer.mark_dirty();
         }
+
+        let t = self.started.elapsed().as_secs_f32();
+        let speaking = self.voice.as_ref().map_or(0.0, |voice| voice.speaking());
+        let listening = self.voice.as_ref().map_or(0.0, |voice| voice.listening());
+        let blink_active = presence.entrance_t >= 1.0 && blink_t(t) > 0.0;
+        if blink_active != self.last_blink_active || self.menu_visible != self.last_menu_visible {
+            self.pacer.mark_dirty();
+        }
+
+        let moving = !self.placed || self.drag.is_some() || !self.spring.is_settled(target, 0.05);
+        let mood_changed = self
+            .link_state
+            .as_ref()
+            .is_some_and(|feed| feed.mood_at(now_ms) != self.last_mood);
+        let active = moving
+            || busy
+            || presence.phase != presence::Phase::Showing
+            || presence.lift != 0
+            || presence.intensity < 1.0
+            || speaking > 0.0
+            || listening > 0.0
+            || blink_active
+            || mood_changed
+            || self.menu_visible
+            || self.composer.is_some()
+            || self.pending_approval.is_some();
+        let activity = classify_activity(active, self.reduced_motion);
+        self.last_activity = activity;
+
+        if self.pacer.frame_pending() {
+            return;
+        }
+        if !self.pacer.should_draw(now, activity, true) {
+            self.last_frame = now;
+            return;
+        }
+        if !self.has_free_buffer() {
+            self.cache_misses += 1;
+            return;
+        }
+
+        let delta = now.duration_since(self.last_frame).as_secs_f64();
+        self.last_frame = now;
+
+        // On screen, so the bubble is read now: the typing head advances and the answer's tail is
+        // windowed to the room the panel has. The equalizer's level is the host's speaking
+        // envelope — the bubble belongs to the words being read aloud, so listening does not move
+        // it — and silence (no voice feed) is the zero it always drew.
+        self.stream.set_voice(speaking);
+        let menu_visible = self.menu_visible;
+        let menu_rows = self.menu_rows();
+        let menu_title = self.menu_title();
+        let plan = self.stream.plan().cloned();
+        let view = self.stream.view(now_ms);
+        let text = view.map(|view| view.text).unwrap_or_default();
+        let visible_chars = view.map(|view| view.visible_chars).unwrap_or(0);
+        let voice_level = view.map(|view| view.level).unwrap_or(0.0);
+
         if !self.placed {
             self.spring.snap_to(target);
             self.placed = true;
@@ -1072,7 +1316,6 @@ impl Overlay {
             self.layer.set_margin(wanted.0, 0, 0, wanted.1);
         }
 
-        let t = self.started.elapsed().as_secs_f32();
         let mut state = match &self.link_state {
             Some(feed) => bridge::companion(feed, now_ms, t),
             None => CompanionState {
@@ -1093,9 +1336,9 @@ impl Overlay {
         // The voice envelopes are the host's, not the feed's: `vikram companion` raises them from
         // its speaker and ears threads, and a run with no audio leaves both at zero. Read every
         // frame so a level that drops mid-word is seen on the next one.
-        if let Some(voice) = &self.voice {
-            state.speaking = voice.speaking();
-            state.listening = voice.listening();
+        if self.voice.is_some() {
+            state.speaking = speaking;
+            state.listening = listening;
         }
         // The sphere blinks on its own clock once the entrance has settled; during the entrance
         // the lid belongs to the entrance's picture and stays open.
@@ -1131,7 +1374,12 @@ impl Overlay {
         }
         let intensity = presence.intensity * presence.alpha;
         match self.upload(&composed.frame, intensity) {
-            Ok(true) => self.frames += 1,
+            Ok(true) => {
+                self.frames += 1;
+                self.last_menu_visible = self.menu_visible;
+                self.last_blink_active = blink_active;
+                self.pacer.on_frame_submitted(now, activity);
+            }
             Ok(false) => self.cache_misses += 1,
             Err(error) => self.fail(error),
         }
@@ -1146,12 +1394,12 @@ impl Overlay {
             };
             buffer::write_at(frame, canvas, stride, intensity)
                 .map_err(|error| error.to_string())?;
+            let wl_surface = self.layer.wl_surface();
             buffer
-                .attach_to(self.layer.wl_surface())
+                .attach_to(wl_surface)
                 .map_err(|error| format!("cannot attach the buffer: {error}"))?;
-            self.layer
-                .wl_surface()
-                .damage(0, 0, self.panel.0 as i32, self.panel.1 as i32);
+            wl_surface.damage(0, 0, self.panel.0 as i32, self.panel.1 as i32);
+            wl_surface.frame(&self.qh, wl_surface.clone());
             self.layer.commit();
             return Ok(true);
         }
@@ -1323,6 +1571,7 @@ impl Overlay {
             }
             _ => {}
         }
+        self.request_redraw();
     }
 }
 
@@ -1510,6 +1759,13 @@ impl CompositorHandler for Overlay {
         _surface: &wl_surface::WlSurface,
         _time: u32,
     ) {
+        self.pacer.on_frame_done();
+        if self.configured
+            && !self.exit
+            && self.pacer.should_draw_on_frame_callback(self.last_activity)
+        {
+            self.draw();
+        }
     }
 
     fn surface_enter(
@@ -1520,6 +1776,7 @@ impl CompositorHandler for Overlay {
         output: &wl_output::WlOutput,
     ) {
         self.output = Some(output.clone());
+        self.request_redraw();
     }
 
     fn surface_leave(
@@ -1600,6 +1857,7 @@ impl LayerShellHandler for Overlay {
         }
         self.configured = true;
         self.last_frame = Instant::now();
+        self.request_redraw();
     }
 }
 
@@ -2073,5 +2331,142 @@ mod tests {
         assert!(takes_margins(&mut last, (121, 640)), "one pixel is a move");
         assert_eq!(last, Some((121, 640)));
         assert!(takes_margins(&mut last, (121, 639)));
+    }
+
+    #[test]
+    fn frame_pacer_waits_for_wayland_frame_callback_and_free_buffers() {
+        let t0 = Instant::now();
+        let mut pacer = FramePacer::new();
+
+        assert!(pacer.should_draw(t0, FrameActivity::Active, true));
+        assert!(
+            !pacer.should_draw(t0, FrameActivity::Active, false),
+            "when all shm buffers are busy, rendering is skipped"
+        );
+
+        pacer.on_frame_submitted(t0, FrameActivity::Active);
+        assert!(pacer.frame_pending());
+        assert!(
+            !pacer.should_draw(t0 + FRAME_INTERVAL, FrameActivity::Active, true),
+            "pending wl_surface.frame callback gates the next draw"
+        );
+
+        pacer.on_frame_done();
+        assert!(!pacer.frame_pending());
+        assert!(pacer.should_draw(t0 + FRAME_INTERVAL, FrameActivity::Active, true));
+        assert!(pacer.should_draw_on_frame_callback(FrameActivity::Active));
+    }
+
+    #[test]
+    fn frame_pacer_skips_redraws_when_hidden_or_static_idle() {
+        let t0 = Instant::now();
+        let mut pacer = FramePacer::new();
+
+        pacer.on_frame_submitted(t0, FrameActivity::Active);
+        pacer.on_frame_done();
+
+        // Transitioning from Active to IdleStatic draws one final settled frame...
+        assert!(pacer.should_draw(t0 + FRAME_INTERVAL, FrameActivity::IdleStatic, true));
+        pacer.on_frame_submitted(t0 + FRAME_INTERVAL, FrameActivity::IdleStatic);
+        pacer.on_frame_done();
+
+        // ...then skips all further redraws while settled static idle.
+        assert!(!pacer.should_draw(t0 + Duration::from_secs(5), FrameActivity::IdleStatic, true));
+        assert!(!pacer.should_draw_on_frame_callback(FrameActivity::IdleStatic));
+
+        // Marking dirty wakes it immediately.
+        pacer.mark_dirty();
+        assert!(pacer.should_draw(t0 + Duration::from_secs(5), FrameActivity::IdleStatic, true));
+        assert!(pacer.should_draw_on_frame_callback(FrameActivity::IdleStatic));
+
+        // Hidden and cleared never draws until woken.
+        pacer.on_cleared();
+        assert!(!pacer.frame_pending());
+        assert!(!pacer.should_draw(
+            t0 + Duration::from_secs(10),
+            FrameActivity::HiddenCleared,
+            true
+        ));
+    }
+
+    #[test]
+    fn frame_pacer_throttles_idle_ambient_frames_and_adapts_timer_intervals() {
+        let t0 = Instant::now();
+        let mut pacer = FramePacer::new();
+
+        pacer.on_frame_submitted(t0, FrameActivity::IdleAmbient);
+        pacer.on_frame_done();
+
+        // Too soon after the last ambient frame: skipped instead of rendering at 60 Hz.
+        assert!(!pacer.should_draw(t0 + FRAME_INTERVAL, FrameActivity::IdleAmbient, true));
+        assert!(!pacer.should_draw_on_frame_callback(FrameActivity::IdleAmbient));
+
+        // Once IDLE_FRAME_INTERVAL elapses, one ambient frame is allowed.
+        assert!(pacer.should_draw(t0 + IDLE_FRAME_INTERVAL, FrameActivity::IdleAmbient, true));
+
+        assert_eq!(
+            pacer.next_interval(FrameActivity::Active, false),
+            FRAME_INTERVAL
+        );
+        assert_eq!(
+            pacer.next_interval(FrameActivity::IdleAmbient, false),
+            IDLE_FRAME_INTERVAL
+        );
+        assert_eq!(
+            pacer.next_interval(FrameActivity::IdleAmbient, true),
+            IDLE_CURSOR_POLL_INTERVAL
+        );
+        assert_eq!(
+            pacer.next_interval(FrameActivity::HiddenCleared, true),
+            HIDDEN_POLL_INTERVAL
+        );
+        assert_eq!(classify_activity(true, true), FrameActivity::Active);
+        assert_eq!(classify_activity(false, true), FrameActivity::IdleStatic);
+        assert_eq!(classify_activity(false, false), FrameActivity::IdleAmbient);
+    }
+
+    #[test]
+    fn frame_pacer_defers_dirty_redraw_until_frame_callback_arrives() {
+        let t0 = Instant::now();
+        let mut pacer = FramePacer::new();
+
+        pacer.on_frame_submitted(t0, FrameActivity::IdleAmbient);
+        pacer.mark_dirty();
+        assert!(
+            !pacer.should_draw(t0 + FRAME_INTERVAL, FrameActivity::IdleAmbient, true),
+            "pending frame callback gates even a dirty redraw"
+        );
+
+        pacer.on_frame_done();
+        assert!(pacer.should_draw_on_frame_callback(FrameActivity::IdleAmbient));
+        assert!(pacer.should_draw(t0 + FRAME_INTERVAL, FrameActivity::IdleAmbient, true));
+    }
+
+    #[test]
+    fn tracking_mode_matches_visibility_pin_and_control_capabilities() {
+        assert_eq!(
+            tracking_mode_for(false, Mode::Cursor, false, true),
+            TrackingMode::Paused
+        );
+        assert_eq!(
+            tracking_mode_for(true, Mode::Cursor, false, false),
+            TrackingMode::Active
+        );
+        assert_eq!(
+            tracking_mode_for(true, Mode::Cursor, true, true),
+            TrackingMode::Hover
+        );
+        assert_eq!(
+            tracking_mode_for(true, Mode::Cursor, true, false),
+            TrackingMode::Paused
+        );
+        assert_eq!(
+            tracking_mode_for(true, Mode::Docked, false, true),
+            TrackingMode::Hover
+        );
+        assert_eq!(
+            tracking_mode_for(true, Mode::Docked, false, false),
+            TrackingMode::Paused
+        );
     }
 }

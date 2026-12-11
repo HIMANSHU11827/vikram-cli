@@ -90,6 +90,21 @@ pub enum StagePoint {
 }
 
 impl StagePoint {
+    /// Every point, in pipeline order. The list is the count plugins and the docs are measured
+    /// against, so adding a point means adding it here as well.
+    pub const ALL: [StagePoint; 10] = [
+        StagePoint::ContextBuild,
+        StagePoint::MemoryRecall,
+        StagePoint::ProviderRequest,
+        StagePoint::ToolDispatch,
+        StagePoint::ResultCommit,
+        StagePoint::UserInput,
+        StagePoint::ResponseCommit,
+        StagePoint::TurnEnd,
+        StagePoint::SessionLifecycle,
+        StagePoint::AgentLifecycle,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             StagePoint::ContextBuild => "context_build",

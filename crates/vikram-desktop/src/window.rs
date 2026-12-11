@@ -1,5 +1,7 @@
 //! The native window: draw the grid with egui and route input back to the PTY.
 
+use std::sync::Arc;
+
 use eframe::egui;
 use portable_pty::CommandBuilder;
 use rio_vt::config::colors::{AnsiColor, NamedColor};
@@ -52,6 +54,11 @@ pub fn run(
         options,
         Box::new(move |context| {
             configure_fonts(&context.egui_ctx);
+            let repaint_ctx = context.egui_ctx.clone();
+            crate::pty::set_repaint_callback(Some(Arc::new(move || {
+                repaint_ctx.request_repaint();
+            })));
+            context.egui_ctx.request_repaint();
             Ok(Box::new(DesktopApp::new(session)))
         }),
     )
@@ -124,6 +131,12 @@ struct DesktopApp {
     cell: Option<(f32, f32)>,
     size: (usize, usize),
     debug_logged: bool,
+}
+
+impl Drop for DesktopApp {
+    fn drop(&mut self) {
+        crate::pty::set_repaint_callback(None);
+    }
 }
 
 impl DesktopApp {
@@ -208,7 +221,13 @@ impl DesktopApp {
         }
     }
 
-    fn input(&mut self, ui: &mut egui::Ui, rect: egui::Rect, cell: (f32, f32)) {
+    fn input(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        cell: (f32, f32),
+        alternate_screen: bool,
+    ) {
         let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         if !response.has_focus() {
             response.request_focus();
@@ -294,13 +313,98 @@ impl DesktopApp {
         }
 
         let scroll = ui.input(|input| input.smooth_scroll_delta.y);
-        if scroll.abs() > 0.0 {
-            let steps = (scroll / 20.0).round() as i32;
-            if steps != 0 {
-                self.session.scroll_display(-steps);
-                ui.ctx().request_repaint();
+        let pointer = ui.input(|input| {
+            input
+                .pointer
+                .hover_pos()
+                .or_else(|| input.pointer.interact_pos())
+        });
+        let (wheel_line, wheel_column) = pointer
+            .map(|position| {
+                (
+                    ((position.y - rect.top()) / cell_height).max(0.0) as usize,
+                    ((position.x - rect.left()) / cell_width).max(0.0) as usize,
+                )
+            })
+            .unwrap_or((0, 0));
+        let wheel_modifiers = Modifiers {
+            shift: held.shift,
+            alt: held.alt,
+            ctrl: held.ctrl || held.command,
+        };
+        if let Some(action) = route_wheel_scroll(
+            scroll,
+            alternate_screen,
+            wheel_line,
+            wheel_column,
+            wheel_modifiers,
+        ) {
+            match action {
+                WheelAction::Scrollback(delta) => self.session.scroll_display(delta),
+                WheelAction::SgrMouse {
+                    button,
+                    count,
+                    line,
+                    column,
+                    modifiers,
+                } => {
+                    for _ in 0..count {
+                        let _ = self.session.send_mouse(
+                            button,
+                            MouseAction::Press,
+                            line,
+                            column,
+                            modifiers,
+                        );
+                    }
+                }
             }
+            ui.ctx().request_repaint();
         }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WheelAction {
+    Scrollback(i32),
+    SgrMouse {
+        button: MouseButton,
+        count: usize,
+        line: usize,
+        column: usize,
+        modifiers: Modifiers,
+    },
+}
+
+fn route_wheel_scroll(
+    scroll_y: f32,
+    alternate_screen: bool,
+    line: usize,
+    column: usize,
+    modifiers: Modifiers,
+) -> Option<WheelAction> {
+    if scroll_y.abs() <= 0.0 {
+        return None;
+    }
+    let steps = (scroll_y / 20.0).round() as i32;
+    if steps == 0 {
+        return None;
+    }
+    if alternate_screen {
+        let button = if steps > 0 {
+            MouseButton::WheelUp
+        } else {
+            MouseButton::WheelDown
+        };
+        Some(WheelAction::SgrMouse {
+            button,
+            count: steps.unsigned_abs() as usize,
+            line,
+            column,
+            modifiers,
+        })
+    } else {
+        Some(WheelAction::Scrollback(-steps))
     }
 }
 
@@ -335,7 +439,7 @@ impl eframe::App for DesktopApp {
         }
         self.draw(ui, &screen, rect, cell);
         if self.session.alive() {
-            self.input(ui, rect, cell);
+            self.input(ui, rect, cell, screen.alternate_screen);
         } else {
             ui.painter().text(
                 rect.center(),
@@ -510,4 +614,70 @@ fn dim_color(color: egui::Color32) -> egui::Color32 {
         (color.g() as f32 * 0.66) as u8,
         (color.b() as f32 * 0.66) as u8,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::encode_mouse;
+
+    #[test]
+    fn wheel_scroll_uses_scrollback_on_primary_screen() {
+        assert_eq!(
+            route_wheel_scroll(40.0, false, 3, 5, Modifiers::NONE),
+            Some(WheelAction::Scrollback(-2))
+        );
+        assert_eq!(
+            route_wheel_scroll(-20.0, false, 3, 5, Modifiers::NONE),
+            Some(WheelAction::Scrollback(1))
+        );
+        assert_eq!(route_wheel_scroll(0.0, false, 3, 5, Modifiers::NONE), None);
+    }
+
+    #[test]
+    fn wheel_scroll_forwards_sgr_sequences_on_alternate_screen() {
+        let up = route_wheel_scroll(40.0, true, 4, 9, Modifiers::NONE);
+        assert_eq!(
+            up,
+            Some(WheelAction::SgrMouse {
+                button: MouseButton::WheelUp,
+                count: 2,
+                line: 4,
+                column: 9,
+                modifiers: Modifiers::NONE,
+            })
+        );
+        assert_eq!(
+            encode_mouse(
+                MouseButton::WheelUp,
+                MouseAction::Press,
+                4,
+                9,
+                Modifiers::NONE
+            ),
+            b"\x1b[<64;10;5M"
+        );
+
+        let down = route_wheel_scroll(-20.0, true, 2, 3, Modifiers::NONE);
+        assert_eq!(
+            down,
+            Some(WheelAction::SgrMouse {
+                button: MouseButton::WheelDown,
+                count: 1,
+                line: 2,
+                column: 3,
+                modifiers: Modifiers::NONE,
+            })
+        );
+        assert_eq!(
+            encode_mouse(
+                MouseButton::WheelDown,
+                MouseAction::Press,
+                2,
+                3,
+                Modifiers::NONE
+            ),
+            b"\x1b[<65;4;3M"
+        );
+    }
 }

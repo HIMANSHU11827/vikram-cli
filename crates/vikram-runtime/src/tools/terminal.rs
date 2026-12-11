@@ -1,7 +1,8 @@
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 use vikram_contracts::{ActionKind, PermissionRequest, SideEffect, ToolCall, Trust, VikramError};
-use vikram_terminals::{DockerBackend, ExecResult, SshBackend, TerminalRegistry, TerminalSpec};
+use vikram_terminals::{DockerBackend, ExecResult, SshBackend, TerminalBackend, TerminalSpec};
 
 use crate::tools::*;
 use crate::types::ApprovalPreview;
@@ -85,21 +86,34 @@ fn target_from(args: &Value) -> Result<Target, VikramError> {
     }
 }
 
-fn registry_for(target: &Target) -> TerminalRegistry {
-    let mut registry = TerminalRegistry::new();
-    match (&target.image, &target.host) {
-        (Some(image), _) => registry.register(Box::new(DockerBackend::new(image.clone()))),
-        (_, Some(host)) => {
-            registry.register(Box::new(SshBackend::new(host.clone(), target.user.clone())))
-        }
-        _ => {}
-    }
-    registry
-}
+static DOCKER_PROBED: OnceLock<Result<(), String>> = OnceLock::new();
+static SSH_PROBED: OnceLock<Result<(), String>> = OnceLock::new();
 
-fn block_on<F: std::future::Future>(future: F) -> Result<F::Output, VikramError> {
+fn block_on<F>(future: F) -> Result<F::Output, VikramError>
+where
+    F: std::future::Future + Send,
+    F::Output: Send,
+{
     match tokio::runtime::Handle::try_current() {
-        Ok(handle) => Ok(handle.block_on(future)),
+        Ok(handle)
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+        {
+            Ok(tokio::task::block_in_place(|| handle.block_on(future)))
+        }
+        Ok(_) => std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| VikramError::EffectFailed(e.to_string()))?;
+                    Ok(runtime.block_on(future))
+                })
+                .join()
+                .map_err(|_| {
+                    VikramError::EffectFailed("terminal runtime thread panicked".into())
+                })?
+        }),
         Err(_) => {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -110,29 +124,52 @@ fn block_on<F: std::future::Future>(future: F) -> Result<F::Output, VikramError>
     }
 }
 
-fn execute(target: &Target, command: &str, timeout_ms: u64) -> Result<ExecResult, String> {
-    let registry = registry_for(target);
-    let backend = registry.get(&target.backend).ok_or_else(|| {
-        format!(
-            "`{}` backend is not configured; pass `image` for docker or `host` for ssh",
-            target.backend
-        )
-    })?;
-    let id = format!("{}-exec", target.backend);
+fn probe_backend(backend: &dyn TerminalBackend, name: &str) -> Result<(), String> {
     let spec = TerminalSpec {
-        id: id.clone(),
-        backend: target.backend.clone(),
+        id: format!("{name}-probe"),
+        backend: name.to_owned(),
         cwd: None,
         env: BTreeMap::new(),
         cols: 80,
         rows: 24,
     };
     block_on(backend.create(spec))
-        .map_err(|e| format!("terminal {} backend: {e}", target.backend))?
-        .map_err(|e| format!("terminal {} backend: {e}", target.backend))?;
+        .map_err(|e| format!("terminal {name} backend: {e}"))?
+        .map_err(|e| format!("terminal {name} backend: {e}"))?;
+    Ok(())
+}
+
+fn execute_with_probe<B: TerminalBackend>(
+    backend: &B,
+    cache: &OnceLock<Result<(), String>>,
+    name: &str,
+    command: &str,
+    timeout_ms: u64,
+) -> Result<ExecResult, String> {
+    cache
+        .get_or_init(|| probe_backend(backend, name))
+        .clone()?;
+    let id = format!("{name}-exec");
     block_on(backend.exec(&id, command, timeout_ms))
-        .map_err(|e| format!("terminal {} backend: {e}", target.backend))?
-        .map_err(|e| format!("terminal {} backend: {e}", target.backend))
+        .map_err(|e| format!("terminal {name} backend: {e}"))?
+        .map_err(|e| format!("terminal {name} backend: {e}"))
+}
+
+fn execute(target: &Target, command: &str, timeout_ms: u64) -> Result<ExecResult, String> {
+    match (&target.image, &target.host) {
+        (Some(image), _) => {
+            let backend = DockerBackend::new(image.clone());
+            execute_with_probe(&backend, &DOCKER_PROBED, &target.backend, command, timeout_ms)
+        }
+        (_, Some(host)) => {
+            let backend = SshBackend::new(host.clone(), target.user.clone());
+            execute_with_probe(&backend, &SSH_PROBED, &target.backend, command, timeout_ms)
+        }
+        _ => Err(format!(
+            "`{}` backend is not configured; pass `image` for docker or `host` for ssh",
+            target.backend
+        )),
+    }
 }
 
 fn render(result: &ExecResult) -> String {
@@ -410,5 +447,221 @@ mod tests {
             denied.evaluate(&request),
             Decision::Deny { reason } if reason.contains("remote commands")
         ));
+    }
+
+    struct CountingBackend {
+        creates: std::sync::atomic::AtomicUsize,
+        execs: std::sync::atomic::AtomicUsize,
+    }
+
+    impl TerminalBackend for CountingBackend {
+        fn name(&self) -> &'static str {
+            "counting"
+        }
+        fn create<'life0, 'async_trait>(
+            &'life0 self,
+            spec: TerminalSpec,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = vikram_terminals::Result<String>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                self.creates
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(spec.id)
+            })
+        }
+        fn exec<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            _id: &'life1 str,
+            command: &'life2 str,
+            _timeout_ms: u64,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = vikram_terminals::Result<ExecResult>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                self.execs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(ExecResult {
+                    exit_code: Some(0),
+                    stdout: format!("ran: {command}"),
+                    stderr: String::new(),
+                })
+            })
+        }
+        fn write_stdin<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            _id: &'life1 str,
+            _data: &'life2 [u8],
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = vikram_terminals::Result<()>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+        fn read_output<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _id: &'life1 str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = vikram_terminals::Result<String>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(String::new()) })
+        }
+        fn resize<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _id: &'life1 str,
+            _cols: u16,
+            _rows: u16,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = vikram_terminals::Result<()>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+        fn interrupt<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _id: &'life1 str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = vikram_terminals::Result<()>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+        fn status<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _id: &'life1 str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                    Output = vikram_terminals::Result<vikram_terminals::TerminalStatus>,
+                > + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(vikram_terminals::TerminalStatus::Exited(0)) })
+        }
+        fn close<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _id: &'life1 str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = vikram_terminals::Result<()>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+        fn reconnect<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _id: &'life1 str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = vikram_terminals::Result<bool>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(false) })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn block_on_and_cached_probe_work_inside_multithread_tokio() {
+        let backend = CountingBackend {
+            creates: std::sync::atomic::AtomicUsize::new(0),
+            execs: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let cache = OnceLock::new();
+        let first = execute_with_probe(&backend, &cache, "counting", "echo one", 5_000)
+            .expect("first call succeeds without panicking");
+        let second = execute_with_probe(&backend, &cache, "counting", "echo two", 5_000)
+            .expect("second call succeeds without panicking");
+        assert_eq!(first.stdout, "ran: echo one");
+        assert_eq!(second.stdout, "ran: echo two");
+        assert_eq!(
+            backend.creates.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "availability probe runs once and is cached"
+        );
+        assert_eq!(
+            backend.execs.load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn block_on_does_not_panic_inside_current_thread_tokio() {
+        let value = block_on(async {
+            tokio::task::yield_now().await;
+            42usize
+        })
+        .expect("block_on succeeds on current_thread runtime");
+        assert_eq!(value, 42);
     }
 }

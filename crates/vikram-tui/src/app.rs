@@ -1888,11 +1888,26 @@ impl App {
                     view.arrived();
                 }
             }
+            // The vetoed answer will not be delivered, so the words already drawn for this turn
+            // must go with it. Keeping them is what made a re-asked answer read as one reply
+            // written twice.
+            RuntimeEvent::StreamReset { session, turn } => {
+                if let Some(view) = self.session_by_id(&session)
+                    && view.streaming.as_ref().is_some_and(|stream| stream.turn == turn)
+                {
+                    view.streaming = None;
+                    view.streaming_thought = None;
+                }
+            }
             RuntimeEvent::MessageCommitted { session, message } => {
                 let active_id = self.active_session().map(|s| s.id.clone());
                 if let Some(view) = self.session_by_id(&session) {
                     if message.role == vikram_contracts::Role::Assistant {
                         view.streaming = None;
+                        // The reasoning for the round just committed with it. Leaving the buffer
+                        // alone made the next round append to words already on screen, so the live
+                        // row repeated the committed one and grew across the turn.
+                        view.streaming_thought = None;
                     }
                     view.messages.push(message);
                     view.arrived();
@@ -2152,7 +2167,23 @@ impl App {
                     self.push_notice(NoticeLevel::Info, text);
                 }
             }
-            RuntimeEvent::Notice { level, text } => self.push_notice(level, text),
+            RuntimeEvent::Notice { level, text } => {
+                // Info is a note for the transcript, the way OpenCode keeps session-start notes in
+                // the conversation. Only warnings and errors earn a toast above the composer.
+                if matches!(level, vikram_runtime::types::NoticeLevel::Info) {
+                    if let Some(view) = self.active_session_mut() {
+                        view.push_activity(Activity {
+                            kind: ActivityKind::Notice,
+                            text,
+                            call: None,
+                            ok: None,
+                            expanded: false,
+                        });
+                    }
+                } else {
+                    self.push_notice(level, text);
+                }
+            }
             RuntimeEvent::ModeChanged { mode, .. } => {
                 self.mode = mode;
                 self.push_notice(
@@ -2161,15 +2192,24 @@ impl App {
                 )
             }
             RuntimeEvent::Error { text } => {
-                self.push_notice(NoticeLevel::Error, text.clone());
-                if let Some(view) = self.active_session_mut() {
-                    view.push_activity(Activity {
-                        kind: ActivityKind::Error,
-                        text,
-                        call: None,
-                        ok: Some(false),
-                        expanded: false,
-                    });
+                // One error, one place. A live session gets it in the transcript — red, wrapped,
+                // scrollable, and next to the turn that failed — the way OpenCode shows it. The
+                // toast is kept only for the rare error with no session to land in.
+                let placed = match self.active_session_mut() {
+                    Some(view) => {
+                        view.push_activity(Activity {
+                            kind: ActivityKind::Error,
+                            text: text.clone(),
+                            call: None,
+                            ok: Some(false),
+                            expanded: false,
+                        });
+                        true
+                    }
+                    None => false,
+                };
+                if !placed {
+                    self.push_notice(NoticeLevel::Error, text);
                 }
             }
             RuntimeEvent::Shutdown => {
@@ -2449,6 +2489,160 @@ mod tests {
         assert!(lines[1].contains("partial"), "the row carries its state");
         assert!(lines[1].contains("attempt 2"), "a retried worker says so");
         assert!(lines[1].contains("1 note(s) waiting"));
+    }
+
+    #[test]
+    fn a_session_error_lands_in_the_transcript_and_not_in_a_toast() {
+        let mut app = App::new(false);
+        app.sessions
+            .push(SessionView::from_snapshot(SessionSnapshot {
+                id: SessionId::generate(),
+                title: "Session".into(),
+                cwd: "/work".into(),
+                model: None,
+                messages: Vec::new(),
+                turn: vikram_runtime::types::TurnState::Idle,
+                outcome: None,
+                tokens: Default::default(),
+                created_ms: 0,
+                updated_ms: 0,
+                bot: None,
+                queued: 0,
+                queue: Vec::new(),
+                steer_text: None,
+                queue_text: None,
+                project_id: None,
+                status: "active".into(),
+                title_source: "generic".into(),
+                title_status: "pending".into(),
+                turn_times: Vec::new(),
+            }));
+
+        app.on_event(RuntimeEvent::Error {
+            text: "provider rejected the request: rate limited".into(),
+        });
+
+        assert!(
+            app.live_notice().is_none(),
+            "the transcript owns the error; a toast on top of it is the same message twice"
+        );
+        assert!(
+            app.sessions[0]
+                .activity
+                .iter()
+                .any(|activity| activity.kind == ActivityKind::Error),
+            "the error is written where the failed turn is"
+        );
+    }
+
+    fn app_with_one_idle_session() -> (App, SessionId) {
+        let mut app = App::new(false);
+        let id = SessionId::generate();
+        app.sessions
+            .push(SessionView::from_snapshot(SessionSnapshot {
+                id: id.clone(),
+                title: "Session".into(),
+                cwd: "/work".into(),
+                model: None,
+                messages: Vec::new(),
+                turn: vikram_runtime::types::TurnState::Idle,
+                outcome: None,
+                tokens: Default::default(),
+                created_ms: 0,
+                updated_ms: 0,
+                bot: None,
+                queued: 0,
+                queue: Vec::new(),
+                steer_text: None,
+                queue_text: None,
+                project_id: None,
+                status: "active".into(),
+                title_source: "generic".into(),
+                title_status: "pending".into(),
+                turn_times: Vec::new(),
+            }));
+        (app, id)
+    }
+
+    /// Reasoning is streamed into a live buffer and then committed into the assistant message as a
+    /// `Reasoning` block. The committed block is what the transcript draws; the live buffer has
+    /// done its job, and keeping it draws the same thoughts twice and then mixes the next round's
+    /// reasoning into them.
+    #[test]
+    fn a_committed_thought_is_not_drawn_again_as_the_live_one() {
+        let (mut app, id) = app_with_one_idle_session();
+        let turn = TurnId::generate();
+        app.on_event(RuntimeEvent::StreamThinkingDelta {
+            session: id.clone(),
+            turn: turn.clone(),
+            text: "first round thoughts".into(),
+        });
+        app.on_event(RuntimeEvent::MessageCommitted {
+            session: id.clone(),
+            message: Message {
+                role: Role::Assistant,
+                blocks: vec![Block::Reasoning {
+                    text: "first round thoughts".into(),
+                    trust: vikram_contracts::Trust::Model,
+                    signature: None,
+                }],
+            },
+        });
+
+        let view = app.session_by_id(&id).expect("the session stays");
+        assert!(
+            view.streaming_thought.is_none(),
+            "the committed block already owns these words"
+        );
+
+        app.on_event(RuntimeEvent::StreamThinkingDelta {
+            session: id.clone(),
+            turn,
+            text: "second round thoughts".into(),
+        });
+        let view = app.session_by_id(&id).expect("the session stays");
+        assert_eq!(
+            view.streaming_thought.as_deref(),
+            Some("second round thoughts"),
+            "the next round starts clean instead of appending to committed words"
+        );
+    }
+
+    #[test]
+    fn a_stream_reset_drops_the_answer_already_drawn_for_that_turn() {
+        let (mut app, id) = app_with_one_idle_session();
+        let turn = TurnId::generate();
+        app.on_event(RuntimeEvent::StreamDelta {
+            session: id.clone(),
+            turn: turn.clone(),
+            text: "a vetoed first draft".into(),
+        });
+        app.on_event(RuntimeEvent::StreamThinkingDelta {
+            session: id.clone(),
+            turn: turn.clone(),
+            text: "first thoughts".into(),
+        });
+        assert!(
+            app.session_by_id(&id)
+                .and_then(|view| view.streaming.as_ref())
+                .is_some_and(|stream| stream.text.contains("vetoed")),
+            "the delta starts the live answer"
+        );
+
+        app.on_event(RuntimeEvent::StreamReset {
+            session: id.clone(),
+            turn,
+        });
+
+        let view = app.session_by_id(&id).expect("the session stays");
+        assert!(
+            view.streaming.is_none(),
+            "a withdrawn answer must not sit in front of the replacement"
+        );
+        assert!(
+            view.streaming_thought.is_none(),
+            "its reasoning goes with it"
+        );
     }
 
     #[test]

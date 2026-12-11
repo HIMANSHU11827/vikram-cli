@@ -528,27 +528,31 @@ impl Budget {
     }
 }
 
-/// Run the plan once in `workspace_root` and return the steps with their results.
-fn attempt_steps(
+fn run_step(
     workspace_root: &Path,
-    plan: &VerificationPlan,
+    step: &PlanStep,
     sandbox: &Sandbox,
-) -> Vec<StepResult> {
-    plan.steps
-        .iter()
-        .map(|step| run_step(workspace_root, step, sandbox))
-        .collect()
-}
-
-fn run_step(workspace_root: &Path, step: &PlanStep, sandbox: &Sandbox) -> StepResult {
+    cancel: Option<&vikram_contracts::CancellationToken>,
+) -> StepResult {
     let started = Instant::now();
+    if cancel.is_some_and(|token| token.is_cancelled()) {
+        return StepResult {
+            name: step.name.clone(),
+            command: step.command.clone(),
+            ok: false,
+            exit_code: None,
+            output: "cancelled".to_owned(),
+            duration_ms: 0,
+            timed_out: false,
+        };
+    }
     let mut cmd = shell_cmd(&step.command);
     sandbox.wrap_command(&mut cmd, workspace_root);
     cmd.current_dir(workspace_root);
     let sandbox_note = sandbox.enforcement_notice();
 
     let mut timed_out = false;
-    let output = match wait_with_timeout(&mut cmd, step.timeout, None) {
+    let output = match wait_with_timeout(&mut cmd, step.timeout, cancel) {
         Ok(WaitOutcome::Finished(output)) => output,
         Ok(WaitOutcome::TimedOut(partial)) => {
             timed_out = true;
@@ -654,6 +658,9 @@ pub(crate) fn wait_with_timeout(
     timeout: Duration,
     cancel: Option<&vikram_contracts::CancellationToken>,
 ) -> Result<WaitOutcome, String> {
+    if cancel.is_some_and(|token| token.is_cancelled()) {
+        return Err("cancelled".to_owned());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -859,9 +866,29 @@ pub fn verify(
     budget: &Budget,
     sandbox: &Sandbox,
     expectations: &ExpectationPolicy,
+    repair: impl FnMut(&str, &str) -> Option<Vec<PathBuf>>,
+) -> Result<VerificationOutcome, VikramError> {
+    verify_with_cancel(
+        workspace_root,
+        plan,
+        budget,
+        sandbox,
+        expectations,
+        None,
+        repair,
+    )
+}
+
+pub fn verify_with_cancel(
+    workspace_root: &Path,
+    plan: &VerificationPlan,
+    budget: &Budget,
+    sandbox: &Sandbox,
+    expectations: &ExpectationPolicy,
+    cancel: Option<&vikram_contracts::CancellationToken>,
     mut repair: impl FnMut(&str, &str) -> Option<Vec<PathBuf>>,
 ) -> Result<VerificationOutcome, VikramError> {
-    let mut outcome = verify_attempts(workspace_root, plan, budget, sandbox, &mut repair)?;
+    let mut outcome = verify_attempts(workspace_root, plan, budget, sandbox, cancel, &mut repair)?;
     outcome.changes = collect_changes(
         workspace_root,
         &expectations.expected_changes,
@@ -936,10 +963,15 @@ fn verify_attempts(
     plan: &VerificationPlan,
     budget: &Budget,
     sandbox: &Sandbox,
+    cancel: Option<&vikram_contracts::CancellationToken>,
     mut repair: impl FnMut(&str, &str) -> Option<Vec<PathBuf>>,
 ) -> Result<VerificationOutcome, VikramError> {
     let mut all_steps: Vec<StepResult> = Vec::new();
     let mut attempt: u32 = 0;
+
+    if cancel.is_some_and(|token| token.is_cancelled()) {
+        return Err(VikramError::Cancelled);
+    }
 
     if let Some(deadline) = budget.deadline
         && Instant::now() >= deadline
@@ -950,10 +982,20 @@ fn verify_attempts(
     }
 
     loop {
+        if cancel.is_some_and(|token| token.is_cancelled()) {
+            return Err(VikramError::Cancelled);
+        }
         attempt += 1;
         let mut green = true;
         let mut failing: Option<(String, FailureKind)> = None;
-        for step in attempt_steps(workspace_root, plan, sandbox) {
+        for plan_step in &plan.steps {
+            if cancel.is_some_and(|token| token.is_cancelled()) {
+                return Err(VikramError::Cancelled);
+            }
+            let step = run_step(workspace_root, plan_step, sandbox, cancel);
+            if cancel.is_some_and(|token| token.is_cancelled()) {
+                return Err(VikramError::Cancelled);
+            }
             all_steps.push(step.clone());
             if !step.ok {
                 let kind = FailureKind::classify(&step.output, step.timed_out);
@@ -1735,5 +1777,91 @@ mod tests {
             FailureKind::classify("test result: FAILED. failures: 1", false),
             FailureKind::TestFailure
         );
+    }
+
+    #[test]
+    fn verify_with_cancel_kills_running_step_and_stops_loop() {
+        let dir = workspace_with("verify-cancel", "");
+        let survived = dir.join("survived");
+        let second_step_marker = dir.join("second-step");
+        let token = vikram_contracts::CancellationToken::new();
+        let cancel = token.clone();
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            cancel.cancel();
+        });
+        let plan = VerificationPlan {
+            steps: vec![
+                PlanStep::new(
+                    "slow",
+                    format!("sleep 2; touch {}", survived.display()),
+                    Duration::from_secs(60),
+                ),
+                PlanStep::new(
+                    "after",
+                    format!("touch {}", second_step_marker.display()),
+                    Duration::from_secs(5),
+                ),
+            ],
+        };
+        let mut repair_called = false;
+        let started = Instant::now();
+        let result = verify_with_cancel(
+            &dir,
+            &plan,
+            &Budget::attempts(3),
+            &Sandbox::disabled("test"),
+            &ExpectationPolicy::default(),
+            Some(&token),
+            |_, _| {
+                repair_called = true;
+                Some(vec![dir.join("x")])
+            },
+        );
+        killer.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "cancellation must stop promptly"
+        );
+        assert!(
+            matches!(result, Err(VikramError::Cancelled)),
+            "expected Cancelled, got {result:?}"
+        );
+        assert!(!repair_called, "cancelled verification must not invoke repair");
+        assert!(
+            !second_step_marker.exists(),
+            "subsequent steps must not run after cancellation"
+        );
+        std::thread::sleep(Duration::from_millis(2100));
+        assert!(
+            !survived.exists(),
+            "cancelled step process tree must be killed"
+        );
+    }
+
+    #[test]
+    fn verify_with_cancel_returns_immediately_if_already_cancelled() {
+        let dir = workspace_with("verify-precancel", "");
+        let marker = dir.join("ran");
+        let token = vikram_contracts::CancellationToken::new();
+        token.cancel();
+        let plan = VerificationPlan {
+            steps: vec![PlanStep::new(
+                "touch",
+                format!("touch {}", marker.display()),
+                Duration::from_secs(5),
+            )],
+        };
+        let result = verify_with_cancel(
+            &dir,
+            &plan,
+            &Budget::attempts(1),
+            &Sandbox::disabled("test"),
+            &ExpectationPolicy::default(),
+            Some(&token),
+            |_, _| None,
+        );
+        assert!(matches!(result, Err(VikramError::Cancelled)), "{result:?}");
+        assert!(!marker.exists(), "no step should spawn when already cancelled");
     }
 }

@@ -277,7 +277,7 @@ impl PermissionMode {
             return Self::resolve_auto_safe(decision, request, posture.workspace_root);
         }
 
-        let Decision::RequireApproval { reason, .. } = &decision else {
+        let Decision::RequireApproval { reason, amendment } = &decision else {
             return decision;
         };
 
@@ -289,7 +289,13 @@ impl PermissionMode {
                     request.verb
                 ),
             },
-            Self::Bypass => Decision::Allow,
+            Self::Bypass => {
+                if amendment.is_none() {
+                    decision
+                } else {
+                    Decision::Allow
+                }
+            }
             Self::AcceptEdits => {
                 if Self::auto_allows_edit(request, root) {
                     Decision::Allow
@@ -691,11 +697,29 @@ mod tests {
     #[test]
     fn bypass_only_stops_prompting_and_leaves_an_allowed_action_alone() {
         let req = gated(ActionKind::Execute, "/work", SideEffect::LocalMutation);
-        let after = PermissionMode::Bypass.resolve(prompt(), &req, posture(Some("/work")));
+        let after = PermissionMode::Bypass.resolve(rule_prompt(), &req, posture(Some("/work")));
         assert!(after.is_allowed());
-        assert!(PermissionMode::auto_resolved(&prompt(), &after));
+        assert!(PermissionMode::auto_resolved(&rule_prompt(), &after));
         let already = PermissionMode::Bypass.resolve(Decision::Allow, &req, posture(Some("/work")));
         assert!(!PermissionMode::auto_resolved(&Decision::Allow, &already));
+    }
+
+    #[test]
+    fn bypass_never_answers_a_structural_prompt() {
+        let req = exec("shell.run", "rm -rf /", SideEffect::ExternalChange);
+        let after =
+            PermissionMode::Bypass.resolve(structural_prompt(), &req, posture(Some("/work")));
+        assert!(
+            matches!(
+                after,
+                Decision::RequireApproval {
+                    amendment: None,
+                    ..
+                }
+            ),
+            "structural prompts must never be bypassed silently, got {after:?}"
+        );
+        assert!(!PermissionMode::auto_resolved(&structural_prompt(), &after));
     }
 
     #[test]

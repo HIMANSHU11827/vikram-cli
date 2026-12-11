@@ -64,7 +64,6 @@ impl Tool for McpTool {
         ))
     }
 
-    #[allow(clippy::await_holding_lock)]
     fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         // "Private" is a real gate, not a label: a private server's tools do not run, and a
         // non-empty exposed-tools list restricts which of them may.
@@ -94,20 +93,10 @@ impl Tool for McpTool {
         let server = self.server.clone();
         let tool = self.tool.clone();
         let arguments = args.clone();
-        let result = match tokio::runtime::Handle::try_current() {
-            Ok(handle) => handle.block_on(async {
-                let mut guard = registry.lock().expect("mcp lock");
-                guard.call_tool(&server, &tool, arguments).await
-            }),
-            Err(_) => {
-                let rt = tokio::runtime::Runtime::new()
-                    .map_err(|e| VikramError::EffectFailed(e.to_string()))?;
-                rt.block_on(async {
-                    let mut guard = registry.lock().expect("mcp lock");
-                    guard.call_tool(&server, &tool, arguments).await
-                })
-            }
-        };
+        let result = block_on_registry(ctx, async move {
+            let mut lease = RegistryLease::acquire(registry).await;
+            lease.as_mut().call_tool(&server, &tool, arguments).await
+        })?;
         match result {
             Ok(text) => Ok(ToolOutput {
                 content: carried(text, ctx),
@@ -121,19 +110,93 @@ impl Tool for McpTool {
     }
 }
 
-/// Run an async registry call from the sync `Tool::run`, on the ambient runtime when there is one.
-fn block_on_registry<F, T>(f: F) -> Result<T, VikramError>
+fn call_gate(registry: &Arc<std::sync::Mutex<McpRegistry>>) -> Arc<tokio::sync::Mutex<()>> {
+    static GATES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<usize, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let key = Arc::as_ptr(registry) as usize;
+    let map = GATES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = guard.get(&key).and_then(std::sync::Weak::upgrade) {
+        return existing;
+    }
+    let gate = Arc::new(tokio::sync::Mutex::new(()));
+    guard.insert(key, Arc::downgrade(&gate));
+    gate
+}
+
+/// Leases `McpRegistry` across an async call without holding `std::sync::Mutex` across `.await`:
+/// an async `OwnedMutexGuard` serializes concurrent callers per registry, while the registry is
+/// briefly `take()`n and restored in `Drop::drop` before `_permit` is released.
+struct RegistryLease {
+    target: Arc<std::sync::Mutex<McpRegistry>>,
+    taken: Option<McpRegistry>,
+    _permit: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl RegistryLease {
+    async fn acquire(target: Arc<std::sync::Mutex<McpRegistry>>) -> Self {
+        let gate = call_gate(&target);
+        let _permit = gate.lock_owned().await;
+        let taken = {
+            let mut guard = target.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        Self {
+            target,
+            taken: Some(taken),
+            _permit,
+        }
+    }
+
+    fn as_mut(&mut self) -> &mut McpRegistry {
+        self.taken.as_mut().expect("leased registry present")
+    }
+}
+
+impl Drop for RegistryLease {
+    fn drop(&mut self) {
+        if let Some(registry) = self.taken.take() {
+            let mut guard = self.target.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = registry;
+        }
+    }
+}
+
+fn fallback_runtime() -> Result<&'static tokio::runtime::Runtime, VikramError> {
+    static FALLBACK_RT: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
+        std::sync::OnceLock::new();
+    let rt = FALLBACK_RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())
+    });
+    rt.as_ref()
+        .map_err(|e| VikramError::EffectFailed(e.clone()))
+}
+
+/// Run an async registry call from the sync `Tool::run`, preferring the runtime's executor or the
+/// ambient Tokio handle and falling back to one lazily-created shared runtime instead of building
+/// a fresh runtime per call.
+fn block_on_registry<F, T>(ctx: &ToolContext, f: F) -> Result<T, VikramError>
 where
     F: std::future::Future<Output = T>,
 {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) => Ok(handle.block_on(f)),
-        Err(_) => {
-            let rt = tokio::runtime::Runtime::new()
-                .map_err(|e| VikramError::EffectFailed(e.to_string()))?;
-            Ok(rt.block_on(f))
-        }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        return match handle.runtime_flavor() {
+            tokio::runtime::RuntimeFlavor::MultiThread => {
+                Ok(tokio::task::block_in_place(|| handle.block_on(f)))
+            }
+            _ => Ok(handle.block_on(f)),
+        };
     }
+    if let Some(runtime) = ctx.runtime.as_ref() {
+        return Ok(runtime.executor.block_on(f));
+    }
+    Ok(fallback_runtime()?.block_on(f))
 }
 
 /// The non-tool half of MCP: which servers are connected, what resources and prompts they
@@ -204,18 +267,14 @@ impl Tool for McpAccess {
         ))
     }
 
-    // The registry mutex is held across the JSON-RPC await exactly as `McpTool::run` does: the
-    // wire protocol is one request at a time per registry, so serializing calls is the point.
-    #[allow(clippy::await_holding_lock)]
     fn run(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput, VikramError> {
         let action = args
             .get("action")
             .and_then(Value::as_str)
             .unwrap_or("servers");
-        let registry = Arc::clone(&self.registry);
         let result = match action {
-            "servers" => block_on_registry(async move {
-                let guard = registry.lock().expect("mcp lock");
+            "servers" => {
+                let guard = self.registry.lock().unwrap_or_else(|e| e.into_inner());
                 let mut out = String::new();
                 for state in guard.servers() {
                     out.push_str(&format!(
@@ -240,13 +299,13 @@ impl Tool for McpAccess {
                     out = "no MCP servers configured".into();
                 }
                 out
-            })?,
+            }
             "resources" | "resource" | "prompts" | "prompt" => {
                 let server = arg_str(args, "server")?;
                 self.server_public(&server)?;
                 match action {
-                    "resources" => block_on_registry(async move {
-                        let guard = registry.lock().expect("mcp lock");
+                    "resources" => {
+                        let guard = self.registry.lock().unwrap_or_else(|e| e.into_inner());
                         let resources: Vec<_> = guard
                             .all_resources()
                             .into_iter()
@@ -268,22 +327,23 @@ impl Tool for McpAccess {
                                 .collect::<Vec<_>>()
                                 .join("\n")
                         }
-                    })?,
+                    }
                     "resource" => {
                         let uri = arg_str(args, "uri")?;
                         let registry = Arc::clone(&self.registry);
                         let server = server.clone();
                         let uri = uri.clone();
-                        block_on_registry(async move {
-                            let mut guard = registry.lock().expect("mcp lock");
-                            guard
+                        block_on_registry(ctx, async move {
+                            let mut lease = RegistryLease::acquire(registry).await;
+                            lease
+                                .as_mut()
                                 .read_resource(&server, &uri)
                                 .await
                                 .map_err(VikramError::EffectFailed)
                         })??
                     }
-                    "prompts" => block_on_registry(async move {
-                        let guard = registry.lock().expect("mcp lock");
+                    "prompts" => {
+                        let guard = self.registry.lock().unwrap_or_else(|e| e.into_inner());
                         let prompts: Vec<_> = guard
                             .all_prompts()
                             .into_iter()
@@ -304,7 +364,7 @@ impl Tool for McpAccess {
                                 .collect::<Vec<_>>()
                                 .join("\n")
                         }
-                    })?,
+                    }
                     _ => {
                         let name = arg_str(args, "name")?;
                         let prompt_args =
@@ -312,9 +372,10 @@ impl Tool for McpAccess {
                         let registry = Arc::clone(&self.registry);
                         let server = server.clone();
                         let name = name.clone();
-                        block_on_registry(async move {
-                            let mut guard = registry.lock().expect("mcp lock");
-                            guard
+                        block_on_registry(ctx, async move {
+                            let mut lease = RegistryLease::acquire(registry).await;
+                            lease
+                                .as_mut()
                                 .get_prompt(&server, &name, prompt_args)
                                 .await
                                 .map_err(VikramError::EffectFailed)
@@ -514,5 +575,76 @@ mod tests {
             ),
             "the server's own read-only claim must never replace the operator's answer"
         );
+    }
+
+    #[test]
+    fn mcp_tool_run_restores_registry_without_holding_lock_across_await() {
+        let spec = crate::mcp::ServerSpec {
+            name: "remote".into(),
+            command: "/nonexistent-mcp-binary".into(),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            timeout_secs: None,
+        };
+        let registry = Arc::new(std::sync::Mutex::new(McpRegistry::load(vec![spec])));
+        let visibility = Arc::new(std::sync::Mutex::new(
+            vikram_mcp::visibility::VisibilityManager::new(),
+        ));
+        visibility.lock().unwrap().register("remote".into());
+        let t = McpTool {
+            server: "remote".into(),
+            tool: "ping".into(),
+            description: String::new(),
+            schema: json!({"type": "object"}),
+            annotations: ToolAnnotations::default(),
+            registry: Arc::clone(&registry),
+            visibility,
+        };
+
+        let out = t.run(&json!({}), &ToolContext::default()).unwrap();
+        assert!(!out.ok, "unconnected server returns ok=false");
+        assert_eq!(
+            registry.lock().unwrap().configured_count(),
+            1,
+            "registry must be restored after async tool call completes"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_registry_releases_std_mutex_during_await_and_serializes_callers() {
+        let spec = crate::mcp::ServerSpec {
+            name: "remote".into(),
+            command: "/nonexistent-mcp-binary".into(),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            timeout_secs: None,
+        };
+        let registry = Arc::new(std::sync::Mutex::new(McpRegistry::load(vec![spec])));
+        let reg_a = Arc::clone(&registry);
+        let reg_b = Arc::clone(&registry);
+
+        let a = tokio::spawn(async move {
+            let mut lease = RegistryLease::acquire(Arc::clone(&reg_a)).await;
+            assert!(
+                reg_a.try_lock().is_ok(),
+                "std::sync::Mutex must not be held across .await"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            lease.as_mut().configured_count()
+        });
+
+        let b = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            let mut lease = RegistryLease::acquire(reg_b).await;
+            lease.as_mut().configured_count()
+        });
+
+        assert_eq!(a.await.unwrap(), 1);
+        assert_eq!(
+            b.await.unwrap(),
+            1,
+            "second serialized caller must observe the restored registry, not an empty one"
+        );
+        assert_eq!(registry.lock().unwrap().configured_count(), 1);
     }
 }

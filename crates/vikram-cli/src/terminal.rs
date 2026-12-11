@@ -1597,23 +1597,13 @@ fn discard_starter_session(handle: &RuntimeHandle, app: &mut App, session: Sessi
 
 fn close_session_tab(handle: &RuntimeHandle, app: &mut App, session: SessionId) {
     let was_active = app.session_index(&session) == Some(app.active);
-    let title = app
-        .sessions
-        .iter()
-        .find(|view| view.id == session)
-        .map(|view| view.title.clone());
     if let Err(err) = handle.close_session(&session) {
         report(app, err);
         return;
     }
     // The tab is gone, and it stays gone: the transcript is kept in the store and the
-    // next launch no longer reopens it. Saying so once, here, keeps a close from
-    // reading as a delete.
-    let name = title.unwrap_or_else(|| "session".to_owned());
-    app.push_notice(
-        NoticeLevel::Info,
-        format!("closed {name} — it will not reopen on the next launch"),
-    );
+    // next launch no longer reopens it. No notice is printed for it — closing a tab is an
+    // action the operator just took, not news.
     if app.sessions.is_empty() {
         match handle.create_session(Some("Session".into())) {
             Ok(id) => select(app, &id),
@@ -4406,6 +4396,9 @@ mod tests {
             unread: 0,
         });
         app.show_bots = true;
+        // Panels are hidden in the default single-column layout; this test is about clicking inside
+        // one, so ask for the right-hand column explicitly.
+        app.layout.panels = "right".into();
         // The bots pane only lays out at 88+ columns, so this frame is wider than the others.
         let mut terminal = Terminal::new(TestBackend::new(120, 40)).expect("test terminal");
         terminal

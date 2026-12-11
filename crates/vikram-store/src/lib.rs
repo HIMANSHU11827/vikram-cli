@@ -1283,6 +1283,20 @@ impl Store {
         Ok(())
     }
 
+    /// Move a session's working directory. The runtime derives a session's project root — and so
+    /// the policy floor and the directory its tools run in — from this row, which is why a
+    /// `project select` must persist here rather than only in the live session.
+    pub fn set_session_cwd(&self, id: &SessionId, cwd: &Path, now_ms: u64) -> Result<()> {
+        let changed = self.lock().execute(
+            "UPDATE sessions SET cwd = ?2, updated_ms = ?3 WHERE id = ?1",
+            params![id.as_str(), cwd.to_string_lossy(), now_ms as i64],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!("session {}", id.as_str())));
+        }
+        Ok(())
+    }
+
     /// Duplicate a session's metadata (not its files or its journal). The copy starts with the
     /// same title suffix. A copy of a fork shares the source's parent, so it stays in the same
     /// lineage rather than becoming a fork of its source.
@@ -2087,23 +2101,44 @@ impl Store {
         kind: &str,
         name: &str,
     ) -> Result<Option<RelationRow>> {
+        let kind = kind.trim().to_lowercase();
+        let needle = name.trim();
+        if kind.is_empty() || needle.is_empty() {
+            return Ok(None);
+        }
         let conn = self.lock();
-        let row = conn
+        let exact = conn
             .query_row(
                 "SELECT id, user, profile, kind, name, aliases, closeness, notes,
                         last_seen_ms, created_ms, updated_ms
                  FROM relations
                  WHERE user = ?1 AND profile = ?2 AND kind = ?3 AND lower(name) = lower(?4)",
-                params![
-                    user.as_str(),
-                    profile.as_str(),
-                    kind.trim().to_lowercase(),
-                    name.trim()
-                ],
+                params![user.as_str(), profile.as_str(), kind, needle],
                 relation_from_row,
             )
             .optional()?;
-        Ok(row)
+        if exact.is_some() {
+            return Ok(exact);
+        }
+        let needle_lower = needle.to_lowercase();
+        let mut stmt = conn.prepare(
+            "SELECT id, user, profile, kind, name, aliases, closeness, notes,
+                    last_seen_ms, created_ms, updated_ms
+             FROM relations
+             WHERE user = ?1 AND profile = ?2 AND kind = ?3
+             ORDER BY closeness DESC, last_seen_ms DESC NULLS LAST, lower(name) ASC",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![user.as_str(), profile.as_str(), kind],
+                relation_from_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.into_iter().find(|row| {
+            row.aliases
+                .iter()
+                .any(|alias| alias.trim().to_lowercase() == needle_lower)
+        }))
     }
 
     /// Closest first, then most recently seen, then alphabetical. Context assembly takes the
@@ -2166,6 +2201,17 @@ impl Store {
         let changed = self.lock().execute(
             "UPDATE relations SET aliases = ?2, updated_ms = ?3 WHERE id = ?1",
             params![id.as_str(), encoded, now_ms as i64],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!("relation {}", id.as_str())));
+        }
+        Ok(())
+    }
+
+    pub fn set_relation_notes(&self, id: &RelationId, notes: &str, now_ms: u64) -> Result<()> {
+        let changed = self.lock().execute(
+            "UPDATE relations SET notes = ?2, updated_ms = ?3 WHERE id = ?1",
+            params![id.as_str(), notes.trim(), now_ms as i64],
         )?;
         if changed == 0 {
             return Err(StoreError::NotFound(format!("relation {}", id.as_str())));
@@ -2246,6 +2292,18 @@ impl Store {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    pub fn delete_relation_fact(&self, relation: &RelationId, key: &str) -> Result<bool> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(StoreError::Parse("relation fact key is required".into()));
+        }
+        let deleted = self.lock().execute(
+            "DELETE FROM relation_facts WHERE relation = ?1 AND key = ?2",
+            params![relation.as_str(), key],
+        )?;
+        Ok(deleted > 0)
     }
 
     pub fn delete_relation(&self, id: &RelationId) -> Result<()> {
@@ -8102,6 +8160,90 @@ mod tests {
             Err(StoreError::Parse(_))
         ));
         assert!(store.relation_facts(&rel.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn get_relation_resolves_aliases_case_insensitively() {
+        let store = Store::open_in_memory().unwrap();
+        let user = UserId::new("user-1");
+        let profile = ProfileId::new("prof-1");
+
+        let sunita = store
+            .upsert_relation(&user, &profile, "person", "Sunita", 1)
+            .unwrap();
+        store
+            .set_relation_aliases(&sunita.id, &["Mom".into(), "Amma".into()], 2)
+            .unwrap();
+
+        let by_alias = store
+            .get_relation(&user, &profile, "person", "mom")
+            .unwrap()
+            .expect("alias must resolve");
+        assert_eq!(by_alias.id, sunita.id);
+        assert_eq!(by_alias.name, "Sunita");
+
+        let by_upper_alias = store
+            .get_relation(&user, &profile, "PERSON", "AMMA")
+            .unwrap()
+            .expect("case-insensitive alias must resolve");
+        assert_eq!(by_upper_alias.id, sunita.id);
+
+        assert!(
+            store
+                .get_relation(&user, &profile, "person", "mo")
+                .unwrap()
+                .is_none(),
+            "partial substring must not match alias"
+        );
+        assert!(
+            store
+                .get_relation(&user, &profile, "project", "mom")
+                .unwrap()
+                .is_none(),
+            "wrong kind must not match alias"
+        );
+
+        // Exact canonical name match wins over alias match.
+        let mom = store
+            .upsert_relation(&user, &profile, "person", "Mom", 3)
+            .unwrap();
+        let resolved = store
+            .get_relation(&user, &profile, "person", "mom")
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.id, mom.id);
+    }
+
+    #[test]
+    fn relation_notes_and_delete_fact_round_trip() {
+        let store = Store::open_in_memory().unwrap();
+        let user = UserId::new("user-1");
+        let profile = ProfileId::new("prof-1");
+
+        let rel = store
+            .upsert_relation(&user, &profile, "person", "Sunita", 1)
+            .unwrap();
+        store
+            .set_relation_notes(&rel.id, "Calls on Sunday evenings", 2)
+            .unwrap();
+        let loaded = store
+            .get_relation(&user, &profile, "person", "Sunita")
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.notes, "Calls on Sunday evenings");
+
+        store
+            .set_relation_fact(&rel.id, "tea", "masala chai", 1.0, "told", 3)
+            .unwrap();
+        store
+            .set_relation_fact(&rel.id, "city", "Pune", 1.0, "told", 4)
+            .unwrap();
+
+        assert!(store.delete_relation_fact(&rel.id, "tea").unwrap());
+        assert!(!store.delete_relation_fact(&rel.id, "tea").unwrap());
+        let remaining = store.relation_facts(&rel.id).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].key, "city");
     }
 
     #[test]

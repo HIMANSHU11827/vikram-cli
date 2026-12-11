@@ -669,7 +669,13 @@ impl SessionRuntime {
     /// Record what the provider charged and let the estimator learn from it. The estimate used for
     /// the comparison is passed in rather than recomputed, because the transcript the request was
     /// built from is the only honest basis for the ratio.
-    pub fn observe_reported_usage(&self, estimated_input: u64, input: u64, output: u64) {
+    pub fn observe_reported_usage(
+        &self,
+        model: &str,
+        estimated_input: u64,
+        input: u64,
+        output: u64,
+    ) {
         let mut context = self.context.lock().unwrap_or_else(|e| {
             eprintln!("vikram: session context lock mutex poisoned; recovering");
             e.into_inner()
@@ -677,7 +683,8 @@ impl SessionRuntime {
         context.estimator.observe(estimated_input, input);
         context.last_reported = Some((input, output));
         // The provider just told us what the transcript up to here costs. That is the baseline the
-        // next step measures against, so it is remembered with the length it describes.
+        // next step measures against, so it is remembered with the length it describes — and with
+        // the model that reported it, since a model switch invalidates the figure.
         context.anchor = Some(ContextAnchor {
             input_total: input,
             messages: self
@@ -688,6 +695,7 @@ impl SessionRuntime {
                     e.into_inner()
                 })
                 .len(),
+            model: model.to_owned(),
         });
     }
 
@@ -699,6 +707,7 @@ impl SessionRuntime {
                 e.into_inner()
             })
             .anchor
+            .clone()
     }
 
     /// Remove the oldest droppable messages after a provider rejected the request for size.
@@ -708,16 +717,30 @@ impl SessionRuntime {
         let Some(offset) = crate::compaction::drop_oldest_consistent(&messages) else {
             return 0;
         };
-        let kept = messages[offset..].to_vec();
-        self.replace_messages(kept, now_ms);
-        // The measured baseline described the transcript that no longer exists.
-        self.context
-            .lock()
-            .unwrap_or_else(|e| {
-                eprintln!("vikram: session context lock mutex poisoned; recovering");
-                e.into_inner()
-            })
-            .anchor = None;
+        self.replace_messages(messages[offset..].to_vec(), now_ms);
+        offset
+    }
+
+    /// The same last resort, but sized to the budget that just rejected the request: drop the
+    /// smallest consistent span that brings the kept transcript under three quarters of what the
+    /// model can be given. Dropping the minimum — what `drop_oldest_for_limit` does — removes a
+    /// message or two out of hundreds, the provider refuses the retry for the same reason, and
+    /// the turn dies two attempts later. The quarter of headroom absorbs the estimator's own
+    /// error, which is what let the oversized request through in the first place.
+    pub fn drop_oldest_for_limit_to(
+        &self,
+        estimator: &TokenEstimator,
+        budget: &crate::context_engine::ContextBudget,
+        now_ms: u64,
+    ) -> usize {
+        let messages = self.messages();
+        let ceiling = budget.usable_input().saturating_mul(3) / 4;
+        let Some(offset) =
+            crate::compaction::drop_offset_for_ceiling(&messages, estimator, ceiling)
+        else {
+            return 0;
+        };
+        self.replace_messages(messages[offset..].to_vec(), now_ms);
         offset
     }
 
@@ -1306,5 +1329,20 @@ mod tests {
         let reparented = session();
         reparented.set_forked_from(Some(parent.clone()));
         assert_eq!(reparented.forked_from(), Some(parent));
+    }
+
+    #[test]
+    fn a_reported_usage_anchor_names_the_model_that_measured_it() {
+        let s = session();
+        s.observe_reported_usage("model-a", 100, 900, 50);
+        let anchor = s.anchor().expect("usage anchored the meter");
+        assert_eq!(anchor.model, "model-a");
+        assert_eq!(anchor.input_total, 900);
+
+        s.replace_messages(vec![], 2);
+        assert!(
+            s.anchor().is_none(),
+            "a transcript rewrite drops the baseline"
+        );
     }
 }

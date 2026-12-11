@@ -36,6 +36,7 @@ pub fn event_session(event: &RuntimeEvent) -> Option<&SessionId> {
         | RuntimeEvent::StreamStarted { session, .. }
         | RuntimeEvent::StreamDelta { session, .. }
         | RuntimeEvent::StreamThinkingDelta { session, .. }
+        | RuntimeEvent::StreamReset { session, .. }
         | RuntimeEvent::MessageCommitted { session, .. }
         | RuntimeEvent::ToolStarted { session, .. }
         | RuntimeEvent::ToolFinished { session, .. }
@@ -194,6 +195,11 @@ pub enum EventKind {
         session: SessionId,
         turn: TurnId,
         text: String,
+    },
+    /// The text streamed for this turn so far is withdrawn (a veto or retry replaced it).
+    StreamReset {
+        session: SessionId,
+        turn: TurnId,
     },
     /// A full assistant message committed to the journal (text and/or tool calls).
     MessageCommitted {
@@ -392,6 +398,10 @@ impl From<&RuntimeEvent> for WireEvent {
                 session: session.clone(),
                 turn: turn.clone(),
                 text: text.clone(),
+            },
+            RuntimeEvent::StreamReset { session, turn } => EventKind::StreamReset {
+                session: session.clone(),
+                turn: turn.clone(),
             },
             RuntimeEvent::MessageCommitted { session, message } => EventKind::MessageCommitted {
                 session: session.clone(),

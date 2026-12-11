@@ -19,7 +19,7 @@
 //! with the gateway's privileges, which is the point — it is the operator's
 //! own bridge, gated behind the registry's user/project opt-in.
 
-use crate::event::{MessageEvent, Platform, SessionSource};
+use crate::event::{MessageEvent, Platform, SessionSource, platform_names};
 use crate::platform::{ChatInfo, PlatformAdapter, SendResult};
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -33,6 +33,14 @@ use std::time::Duration;
 pub const MANIFEST_FILE: &str = "platform.json";
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+const RESERVED_PLATFORM_NAMES: &[&str] = &[
+    platform_names::LOCAL,
+    platform_names::WEBHOOK,
+    platform_names::MSGRAPH_WEBHOOK,
+    platform_names::API_SERVER,
+    platform_names::RELAY,
+];
 
 /// The on-disk manifest (`platform.json`). Every section is optional except
 /// `name`; validation happens in [`BridgeConfig::from_manifest`].
@@ -103,6 +111,12 @@ impl BridgeConfig {
         let name = manifest.name.trim().to_lowercase();
         if Platform::new(&name).is_none() {
             return Err(format!("invalid platform name '{}'", manifest.name));
+        }
+        if RESERVED_PLATFORM_NAMES.contains(&name.as_str()) {
+            return Err(format!(
+                "platform name '{}' is reserved for internal gateway use",
+                name
+            ));
         }
         if manifest.webhook.path.is_empty() || !manifest.webhook.path.starts_with('/') {
             return Err(format!(
@@ -519,6 +533,28 @@ mod tests {
         let mut manifest: BridgeManifest = serde_json::from_str(&manifest_json()).unwrap();
         manifest.webhook.path = "hooks/x".to_string();
         assert!(BridgeConfig::from_manifest(manifest, PathBuf::new()).is_err());
+    }
+
+    #[test]
+    fn manifest_rejects_reserved_internal_platform_names() {
+        for name in [
+            "local",
+            "LOCAL",
+            " local ",
+            "webhook",
+            "WEBHOOK",
+            "msgraph_webhook",
+            "api_server",
+            "relay",
+        ] {
+            let mut manifest: BridgeManifest = serde_json::from_str(&manifest_json()).unwrap();
+            manifest.name = name.to_string();
+            let err = BridgeConfig::from_manifest(manifest, PathBuf::new()).unwrap_err();
+            assert!(
+                err.contains("reserved"),
+                "expected reserved-name error for '{name}', got: {err}"
+            );
+        }
     }
 
     #[test]

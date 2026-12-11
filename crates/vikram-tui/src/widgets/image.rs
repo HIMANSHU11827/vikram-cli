@@ -5,9 +5,12 @@
 //! it holds: inline data is cached under `$VIKRAM_HOME/cache/images/` and the line names the
 //! file, and a URL is named as a link. Nothing claims pixels that were not drawn.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
 #[cfg(test)]
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use ratatui::text::Line;
 use vikram_contracts::ImageSource;
@@ -17,6 +20,62 @@ use crate::widgets::indent;
 
 /// Decoded bytes larger than this are reported but not written to the cache.
 const MAX_CACHED_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_LABEL_CACHE_ENTRIES: usize = 256;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct LabelCacheKey {
+    home: PathBuf,
+    media_type: String,
+    data_len: usize,
+    data_hash: u64,
+}
+
+#[derive(Default)]
+struct LabelCache {
+    tick: u64,
+    entries: HashMap<LabelCacheKey, (String, u64)>,
+}
+
+impl LabelCache {
+    fn get(&mut self, key: &LabelCacheKey) -> Option<String> {
+        let tick = self.tick.wrapping_add(1);
+        self.tick = tick;
+        let entry = self.entries.get_mut(key)?;
+        entry.1 = tick;
+        Some(entry.0.clone())
+    }
+
+    fn insert(&mut self, key: LabelCacheKey, label: String, capacity: usize) {
+        let capacity = capacity.max(1);
+        if self.entries.len() >= capacity
+            && !self.entries.contains_key(&key)
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        let tick = self.tick.wrapping_add(1);
+        self.tick = tick;
+        self.entries.insert(key, (label, tick));
+    }
+}
+
+fn label_cache() -> &'static Mutex<LabelCache> {
+    static CACHE: OnceLock<Mutex<LabelCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(LabelCache::default()))
+}
+
+#[cfg(test)]
+static DECODE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn fast_hash(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
 
 /// One transcript row for an image block: `[image: …]` in the muted style every other
 /// non-speaking row uses.
@@ -41,18 +100,40 @@ pub fn label(source: &ImageSource) -> String {
             None => "linked image".to_owned(),
         },
         ImageSource::Data { media_type, data } => {
-            let Some(bytes) = base64_decode(data) else {
-                return format!("{media_type} · unreadable data");
+            let home = vikram_runtime::config::vikram_home();
+            let key = LabelCacheKey {
+                home: home.clone(),
+                media_type: media_type.clone(),
+                data_len: data.len(),
+                data_hash: fast_hash(data.as_bytes()),
             };
-            let size = bytes.len();
-            if size > MAX_CACHED_IMAGE_BYTES {
-                return format!("{media_type} · {} · too large to cache", size_bytes(size));
+            {
+                let mut cache = label_cache().lock().unwrap_or_else(|err| err.into_inner());
+                if let Some(cached) = cache.get(&key) {
+                    return cached;
+                }
             }
-            match cache_artifact(media_type, data, &bytes) {
-                Some(path) => format!("{media_type} · {} → {}", size_bytes(size), path.display()),
-                None => format!("{media_type} · {} · not cached", size_bytes(size)),
-            }
+            let rendered = compute_data_label(&home, media_type, data);
+            let mut cache = label_cache().lock().unwrap_or_else(|err| err.into_inner());
+            cache.insert(key, rendered.clone(), MAX_LABEL_CACHE_ENTRIES);
+            rendered
         }
+    }
+}
+
+fn compute_data_label(home: &Path, media_type: &str, data: &str) -> String {
+    #[cfg(test)]
+    DECODE_COUNT.fetch_add(1, Ordering::Relaxed);
+    let Some(bytes) = base64_decode(data) else {
+        return format!("{media_type} · unreadable data");
+    };
+    let size = bytes.len();
+    if size > MAX_CACHED_IMAGE_BYTES {
+        return format!("{media_type} · {} · too large to cache", size_bytes(size));
+    }
+    match cache_artifact(home, media_type, data, &bytes) {
+        Some(path) => format!("{media_type} · {} → {}", size_bytes(size), path.display()),
+        None => format!("{media_type} · {} · not cached", size_bytes(size)),
     }
 }
 
@@ -75,10 +156,8 @@ fn size_bytes(bytes: usize) -> String {
 
 /// Write the decoded bytes to `$VIKRAM_HOME/cache/images/<hash>.<ext>` and return the path.
 /// The name is content-addressed, so repeat renders of the same block are a no-op.
-fn cache_artifact(media_type: &str, data: &str, bytes: &[u8]) -> Option<PathBuf> {
-    let dir = vikram_runtime::config::vikram_home()
-        .join("cache")
-        .join("images");
+fn cache_artifact(home: &Path, media_type: &str, data: &str, bytes: &[u8]) -> Option<PathBuf> {
+    let dir = home.join("cache").join("images");
     let mut hash = fnv1a(media_type.as_bytes());
     hash = fnv1a_continue(hash, data.as_bytes());
     let path = dir.join(format!("{hash:016x}.{}", extension(media_type)));
@@ -248,5 +327,52 @@ mod tests {
             .unwrap()
             .collect();
         assert_eq!(files.len(), 3);
+    }
+
+    #[test]
+    fn repeat_renders_hit_label_cache_without_redecoding_or_touching_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = home_guard(&dir);
+        let source = ImageSource::data("image/png", "Q0FDSEVfVEVTVA==");
+
+        let before = DECODE_COUNT.load(Ordering::Relaxed);
+        let first = label(&source);
+        let after_first = DECODE_COUNT.load(Ordering::Relaxed);
+        assert_eq!(after_first - before, 1);
+
+        let path = first.rsplit('→').next().unwrap().trim().to_owned();
+        std::fs::remove_file(&path).unwrap();
+
+        let second = label(&source);
+        let after_second = DECODE_COUNT.load(Ordering::Relaxed);
+        assert_eq!(second, first);
+        assert_eq!(
+            after_second, after_first,
+            "second render must not run base64_decode again"
+        );
+        assert!(
+            !std::path::Path::new(&path).exists(),
+            "second render must not hit disk when cached"
+        );
+    }
+
+    #[test]
+    fn label_cache_evicts_least_recently_used_entry_when_full() {
+        let mut cache = LabelCache::default();
+        let key = |id: u64| LabelCacheKey {
+            home: PathBuf::from("/tmp/test"),
+            media_type: "image/png".into(),
+            data_len: 8,
+            data_hash: id,
+        };
+        cache.insert(key(1), "one".into(), 2);
+        cache.insert(key(2), "two".into(), 2);
+        // Touch key(1) so key(2) becomes LRU.
+        assert_eq!(cache.get(&key(1)).as_deref(), Some("one"));
+        cache.insert(key(3), "three".into(), 2);
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.get(&key(1)).as_deref(), Some("one"));
+        assert_eq!(cache.get(&key(2)), None);
+        assert_eq!(cache.get(&key(3)).as_deref(), Some("three"));
     }
 }

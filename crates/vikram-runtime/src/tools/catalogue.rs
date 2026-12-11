@@ -117,7 +117,10 @@ const REFINEMENTS: &[Refinement] = &[
                       needs contents to match, this needs only a path.",
         params: &[
             ("pattern", "glob to match, relative to the workspace root"),
-            ("limit", "maximum paths to return"),
+            (
+                "max_results",
+                "maximum paths to return (default 200, cap 1000)",
+            ),
         ],
     },
     Refinement {
@@ -470,9 +473,19 @@ const REFINEMENTS: &[Refinement] = &[
     },
     Refinement {
         name: "code.review",
-        description: "Collect this session's file changes into a review summary — what changed, \
-                      where, and what to check — before calling the work done.",
-        params: &[],
+        description: "Collect the workspace git worktree diff and diffstat (`git diff` against \
+                      `base`, default `HEAD`) into a review summary — covering `staged`, \
+                      `unstaged`, or `all` worktree changes (not scoped to one session).",
+        params: &[
+            (
+                "base",
+                "git ref to diff against (default `HEAD`); ignored when `scope` is `unstaged`",
+            ),
+            (
+                "scope",
+                "which git worktree changes to include: `staged`, `unstaged`, or `all` (default `all`)",
+            ),
+        ],
     },
     Refinement {
         name: "browser.fetch",
@@ -1419,5 +1432,80 @@ mod tests {
             "the alias must not be offered beside its canonical spelling: {}",
             output.content
         );
+    }
+
+    #[test]
+    fn every_refined_param_exists_in_its_tools_schema() {
+        let registry = registry();
+        let mut missing = Vec::new();
+        for refinement in REFINEMENTS {
+            let Some(tool) = registry.get(refinement.name) else {
+                continue;
+            };
+            let spec = tool.spec();
+            let properties = spec.schema.get("properties").and_then(Value::as_object);
+            for (param, _) in refinement.params {
+                let exists = properties.is_some_and(|props| props.contains_key(*param));
+                if !exists {
+                    missing.push(format!("{}.{param}", refinement.name));
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "REFINEMENTS names parameters absent from tool schemas: {missing:?}"
+        );
+    }
+
+    #[test]
+    fn fs_glob_shell_run_and_code_review_specs_match_their_implementations() {
+        let registry = registry();
+
+        let glob = refine(registry.get("fs.glob").unwrap().spec());
+        let glob_props = glob.schema["properties"].as_object().unwrap();
+        assert!(
+            glob_props.contains_key("max_results"),
+            "fs.glob schema must expose max_results: {:?}",
+            glob_props.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !glob_props.contains_key("limit"),
+            "fs.glob schema uses max_results, not a duplicate limit property"
+        );
+        assert!(
+            glob_props["max_results"]["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("maximum paths to return")),
+            "fs.glob refinement must attach to max_results: {:?}",
+            glob_props["max_results"]
+        );
+
+        let shell = refine(registry.get("shell.run").unwrap().spec());
+        let shell_props = shell.schema["properties"].as_object().unwrap();
+        assert!(
+            shell_props.contains_key("stdin"),
+            "shell.run schema must expose stdin"
+        );
+        assert!(
+            shell.description.contains("stdin")
+                && !shell.description.to_lowercase().contains("no stdin"),
+            "shell.run description must document stdin support: {}",
+            shell.description
+        );
+
+        let review = refine(registry.get("code.review").unwrap().spec());
+        assert!(
+            !review.description.to_lowercase().contains("this session's"),
+            "code.review diffs the git worktree, not a single session: {}",
+            review.description
+        );
+        assert!(
+            review.description.contains("worktree") && review.description.contains("git diff"),
+            "code.review description must state it diffs the git worktree: {}",
+            review.description
+        );
+        let review_props = review.schema["properties"].as_object().unwrap();
+        assert!(review_props["base"]["description"].as_str().is_some());
+        assert!(review_props["scope"]["description"].as_str().is_some());
     }
 }

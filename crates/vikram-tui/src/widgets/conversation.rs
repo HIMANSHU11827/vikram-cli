@@ -542,11 +542,18 @@ fn conversation_lines_with_hits(
     }
 
     // Reports with no request to hang on — a resumed transcript, or a turn whose message has not
-    // landed yet. They still draw, once, under the same speaker line.
+    // landed yet. They still draw, once, under the same speaker line. A notice is not something
+    // the speaker said, though: a session that holds only a runtime notice must not open with a
+    // bare speaker marker over it, the same way a failed turn does not.
     if !drew_turn && !activities.is_empty() {
-        push_turn_header(
-            &mut lines, &mut marks, session, theme, width, None, "", turn_key, false,
-        );
+        if activities
+            .iter()
+            .any(|(_, activity)| activity.kind == ActivityKind::Tool)
+        {
+            push_turn_header(
+                &mut lines, &mut marks, session, theme, width, None, "", turn_key, false,
+            );
+        }
         for (position, activity) in &activities {
             push_activity(
                 &mut lines,
@@ -811,6 +818,60 @@ fn compose_prompt_row(theme: &Theme, width: usize, body: Option<Line<'static>>) 
     Line::from(spans)
 }
 
+/// The request that opened the turn `message_index` belongs to, and the index just past its last
+/// message. `None` means an assistant message with no request above it.
+fn turn_span(session: &SessionView, message_index: usize) -> (Option<usize>, usize) {
+    let start = session.messages[..=message_index]
+        .iter()
+        .rposition(|message| message.role == Role::User);
+    let end = session.messages[message_index + 1..]
+        .iter()
+        .position(|message| message.role == Role::User)
+        .map(|offset| message_index + 1 + offset)
+        .unwrap_or(session.messages.len());
+    (start, end)
+}
+
+/// A turn's answer: its last spoken words, and only when no tool call follows them. Speech that a
+/// call came after was progress, and progress keeps its own name row.
+fn turn_answer(
+    session: &SessionView,
+    start: Option<usize>,
+    message_index: usize,
+    end: usize,
+) -> Option<(usize, usize)> {
+    let from = start.map_or(message_index, |start| start + 1);
+    let blocks: Vec<(usize, usize, &Block)> = (from..end)
+        .flat_map(|index| {
+            session.messages[index]
+                .blocks
+                .iter()
+                .enumerate()
+                .map(move |(block_index, block)| (index, block_index, block))
+        })
+        .collect();
+    let last = blocks.iter().rposition(
+        |(_, _, block)| matches!(block, Block::Text { text, .. } if !text.trim().is_empty()),
+    )?;
+    if blocks[last + 1..]
+        .iter()
+        .any(|(_, _, block)| matches!(block, Block::ToolCall { .. }))
+    {
+        return None;
+    }
+    Some((blocks[last].0, blocks[last].1))
+}
+
+/// The receipt a finished turn pinned to the message it ended with.
+fn turn_receipt(session: &SessionView, end: usize) -> String {
+    end.checked_sub(1)
+        .filter(|&index| session.messages[index].role == Role::Assistant)
+        .and_then(|index| session.turn_time(index))
+        .filter(|ms| *ms > 0)
+        .map(worked_clock)
+        .unwrap_or_default()
+}
+
 fn push_assistant(
     lines: &mut Vec<Line<'static>>,
     message: &Message,
@@ -823,41 +884,46 @@ fn push_assistant(
     theme: &Theme,
     cache: &ConversationCache,
 ) {
-    let answer = message
-        .blocks
-        .iter()
-        .enumerate()
-        .filter_map(|(block_index, block)| match block {
-            Block::Text { text, .. } if !text.trim().is_empty() => {
-                Some((message_index, block_index))
-            }
-            _ => None,
-        })
-        .next_back();
+    let (turn_start, turn_end) = turn_span(session, message_index);
+    // One turn, one header. Every later assistant step of the same turn is a continuation of that
+    // block, so it draws no second marker: the answer a fold leaves behind does not depend on which
+    // step happened to carry it.
+    let first = turn_start.is_none_or(|start| {
+        !session.messages[start + 1..message_index]
+            .iter()
+            .any(|message| message.role == Role::Assistant)
+    });
+    let answer = turn_answer(session, turn_start, message_index, turn_end);
     // A turn whose last words are missing has no answer to fold down to: a tool-only turn (the
     // model reasoned, called a tool, and stopped) would collapse to a bare name row. It opens
     // instead, so the work it did stays readable.
     let has_answer = answer.is_some();
+    let key = turn_start.map_or(ORPHAN_TURN, |start| (ACTIVITY_TURN, start));
     // An answer that opens the message can start on the marker row, the way the ask does, so a
     // plain exchange reads as two owned lines instead of a name row above an indented copy. A
     // folded turn has hidden the work that came before the answer, so nothing blocks it there.
-    let hoisted = turn_is_folded(session, (ACTIVITY_TURN, message_index), !has_answer);
+    let folded = turn_is_folded(session, key, !has_answer);
     // A finished turn keeps its own receipt: the duration was pinned to the message it ended with
     // when the turn settled, so scrolling back still shows what each turn cost.
-    let clock = session
-        .turn_time(message_index)
-        .filter(|ms| *ms > 0)
-        .map(worked_clock)
-        .unwrap_or_default();
-    let lead = answer
-        .filter(|(_, block_index)| {
-            hoisted || message.blocks[..*block_index].iter().all(draws_nothing)
-        })
-        .and_then(|(_, block_index)| message.blocks.get(block_index))
-        .and_then(|block| match block {
-            Block::Text { text, .. } => lead_line(text, width, theme, &clock, cache),
-            _ => None,
-        });
+    let clock = if first {
+        turn_receipt(session, turn_end)
+    } else {
+        String::new()
+    };
+    let answer_here = answer.filter(|(answer_message, _)| *answer_message == message_index);
+    let lead = if first {
+        answer_here
+            .filter(|(_, block_index)| {
+                folded || message.blocks[..*block_index].iter().all(draws_nothing)
+            })
+            .and_then(|(_, block_index)| message.blocks.get(block_index))
+            .and_then(|block| match block {
+                Block::Text { text, .. } => lead_line(text, width, theme, &clock, cache),
+                _ => None,
+            })
+    } else {
+        None
+    };
     let (lead, tail) = match lead {
         Some((lead, tail)) => (Some(lead), tail),
         None => (None, None),
@@ -873,22 +939,25 @@ fn push_assistant(
         cache,
     };
     let has_lead = lead.is_some();
-    let folded = push_turn_header(
-        lines,
-        marks,
-        session,
-        theme,
-        width,
-        lead,
-        &clock,
-        (ACTIVITY_TURN, message_index),
-        !has_answer,
-    );
+    let folded = turn_is_folded(session, key, !has_answer);
+    if first {
+        push_turn_header(
+            lines,
+            marks,
+            session,
+            theme,
+            width,
+            lead,
+            &clock,
+            key,
+            !has_answer,
+        );
+    }
     if folded {
         // The fold hides the work, never the answer: the one sentence a turn is worth reading
         // survives it. A committed turn used to draw itself in full whatever the chevron said, so
         // clicking the header changed the arrow and nothing else.
-        if let Some((_, block_index)) = answer
+        if let Some((_, block_index)) = answer_here
             && let Some(Block::Text { text, .. }) = message.blocks.get(block_index)
         {
             match &ctx.inline_tail {
@@ -896,11 +965,22 @@ fn push_assistant(
                 None => push_speech(lines, text, width, theme, false, has_lead, cache),
             }
         }
-        lines.push(separator_line(width, theme));
+        if ends_turn(session, message_index, turn_end) {
+            lines.push(separator_line(width, theme));
+        }
         return;
     }
     push_blocks(lines, marks, &ctx, index, message, message_index);
-    lines.push(separator_line(width, theme));
+    if ends_turn(session, message_index, turn_end) {
+        lines.push(separator_line(width, theme));
+    }
+}
+
+/// Whether this is the last assistant step of its turn, so the rule under the turn is drawn once.
+fn ends_turn(session: &SessionView, message_index: usize, turn_end: usize) -> bool {
+    !session.messages[message_index + 1..turn_end]
+        .iter()
+        .any(|message| message.role == Role::Assistant)
 }
 
 /// What every row of a turn needs that does not change between rows: whose transcript it is, which
@@ -1274,6 +1354,14 @@ fn turn_clock(session: &SessionView) -> String {
             "Working · {:.1}s",
             session.turn_elapsed_ms_live() as f64 / 1000.0
         )
+    } else if matches!(
+        session.outcome,
+        Some(vikram_runtime::types::TurnOutcome::Failed)
+            | Some(vikram_runtime::types::TurnOutcome::Indeterminate)
+    ) {
+        // A failed turn has no receipt to give. `Worked · 1.4s` beside a red error reads as a
+        // success with bad news; the error row is the receipt.
+        String::new()
     } else if session.turn_elapsed_ms > 0 {
         worked_clock(session.turn_elapsed_ms)
     } else {
@@ -1308,6 +1396,21 @@ fn push_turn_header(
     // overrides both.
     let folded = turn_is_folded(session, key, live);
     let has_lead = lead.is_some();
+
+    // A settled turn that failed has nothing to hang a header on: no answer, no clock. Drawing the
+    // lone marker would leave a `*` above the error as if the model had spoken. OpenCode shows the
+    // error by itself, and so does this. `live` is not consulted: a no-answer turn is passed as
+    // live by its caller, and that is exactly the case this has to catch.
+    if lead.is_none()
+        && clock.is_empty()
+        && matches!(
+            session.outcome,
+            Some(vikram_runtime::types::TurnOutcome::Failed)
+                | Some(vikram_runtime::types::TurnOutcome::Indeterminate)
+        )
+    {
+        return false;
+    }
 
     // The turn wears the same marker a speech row does, so a transcript has one shape: a glyph,
     // then the cost of the turn against the right edge, because the receipt belongs to the answer
@@ -2139,9 +2242,10 @@ fn push_tool_payload(
 /// A thinking block, folded to the one row it should have taken in the first place.
 ///
 /// Reasoning is the longest and least actionable text in a transcript, so it does not get to push
-/// the answer off the screen. Folded, the row is a count — `▸ reasoning (24 lines)` — and nothing
-/// else; the body is one keystroke (`Ctrl+T`) or one click away. Nothing is discarded: the text
-/// stays on the message either way.
+/// the answer off the screen. Folded, the row is `▶ Thinking` and nothing else; the body is one
+/// keystroke (`Ctrl+T`) or one click away. OpenCode labels the same row Thinking, so the two
+/// interfaces agree on what the dim line is. Nothing is discarded: the text stays on the message
+/// either way.
 fn push_reasoning(
     lines: &mut Vec<Line<'static>>,
     text: &str,
@@ -2155,10 +2259,8 @@ fn push_reasoning(
     if text.trim().is_empty() {
         return;
     }
-    let count = text.lines().filter(|line| !line.trim().is_empty()).count();
-    let noun = if count == 1 { "line" } else { "lines" };
     let arrow = ellipsis_pointing(theme, expanded);
-    let label = format!("{arrow} reasoning ({count} {noun})");
+    let label = format!("{arrow} Thinking");
     // The whole row opens the block: a count is a door, and a door drawn narrower than the row it
     // sits on is a lie about where it can be pressed.
     let row_width = (indent::row(indent::TURN) + label.width()).min(width);
@@ -2346,8 +2448,9 @@ fn push_activity(
 
     // Collapsed: the glance stops at the first line. Expanded: reveal every wrapped line so the
     // toggle (▶/▼) actually changes what the operator sees, each one starting under the text of the
-    // first so a wrapped row still reads as one row.
-    if activity.expanded {
+    // first so a wrapped row still reads as one row. An error is never folded: half a failure
+    // message is worse than none, and the URL or cause usually lives on the second line.
+    if activity.expanded || activity.kind == ActivityKind::Error {
         let prefix = indent::spaces(column);
         for line in wrapped {
             lines.push(indent_line(line, &prefix));
@@ -3619,24 +3722,112 @@ mod tests {
 
         assert!(all.contains('▶'), "no way to open it: {all}");
         assert!(
-            all.contains(&format!(
-                "{} reasoning (24 lines)",
-                ellipsis_pointing(&theme, false)
-            )),
-            "a folded block says exactly how much it hides: {all}"
+            all.contains(&format!("{} Thinking", ellipsis_pointing(&theme, false))),
+            "a folded block is one plain Thinking row: {all}"
         );
         assert!(
             !all.contains("thought line 1") && !all.contains("thought line 7"),
             "a folded block must not print any of its body: {all}"
         );
         assert_eq!(
-            all.lines()
-                .filter(|line| line.contains("reasoning"))
-                .count(),
+            all.lines().filter(|line| line.contains("Thinking")).count(),
             1,
             "folding is one row per block, not one per thought: {all}"
         );
         assert!(all.contains("the answer"), "the answer must survive: {all}");
+    }
+
+    #[test]
+    fn a_failed_turn_has_no_worked_receipt() {
+        let mut session = sample_session();
+        session.turn_elapsed_ms = 1_490;
+        session.outcome = Some(vikram_runtime::types::TurnOutcome::Failed);
+        assert_eq!(
+            turn_clock(&session),
+            "",
+            "a failure is not a completion, so it cannot wear the completion receipt"
+        );
+    }
+
+    #[test]
+    fn a_failed_turn_draws_no_assistant_marker() {
+        let app = App::new(false);
+        let mut session = sample_session();
+        session.messages.push(Message::user("hello"));
+        session.messages.push(Message {
+            role: Role::Assistant,
+            blocks: Vec::new(),
+        });
+        session.outcome = Some(vikram_runtime::types::TurnOutcome::Failed);
+        session.turn_elapsed_ms = 1_490;
+        session.activity.push(Activity {
+            kind: ActivityKind::Error,
+            text: "provider rejected the request".into(),
+            call: None,
+            ok: Some(false),
+            expanded: false,
+        });
+        let theme = Theme::new(false);
+        let rows = transcript(&shown(&app, &mut session, 76, &theme));
+
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.trim() == theme.assistant_marker()),
+            "a failed turn has no speaker row to hang a marker on: {rows:#?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("provider rejected")),
+            "the error itself is what the turn shows: {rows:#?}"
+        );
+    }
+
+    #[test]
+    fn a_notice_with_no_turn_behind_it_draws_no_speaker_marker() {
+        let app = App::new(false);
+        let mut session = sample_session();
+        session.activity.push(Activity {
+            kind: ActivityKind::Notice,
+            text: "last time: `hello` (conversation) ended with an error".into(),
+            call: None,
+            ok: None,
+            expanded: false,
+        });
+        let theme = Theme::new(false);
+        let rows = transcript(&shown(&app, &mut session, 80, &theme));
+
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.trim() == theme.assistant_marker()),
+            "a runtime notice is not something the speaker said: {rows:#?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("last time")),
+            "the notice itself still draws: {rows:#?}"
+        );
+    }
+
+    #[test]
+    fn an_error_is_drawn_whole_even_when_it_wraps() {
+        let app = App::new(false);
+        let mut session = sample_session();
+        session.messages.push(Message::user("hi"));
+        session.activity.push(Activity {
+            kind: ActivityKind::Error,
+            text: "provider rejected the request: rate limited (429 Too Many Requests) by \
+                   https://example.test/v1/chat/completions after retries"
+                .into(),
+            call: None,
+            ok: Some(false),
+            expanded: false,
+        });
+        let theme = Theme::new(false);
+        let all = transcript(&conversation_lines(&app, &session, 40, &theme)).join("\n");
+        assert!(
+            all.contains("after retries"),
+            "an error is never folded to its first line: {all}"
+        );
     }
 
     #[test]
@@ -3656,7 +3847,7 @@ mod tests {
     }
 
     #[test]
-    fn a_folded_live_thought_counts_what_it_has_without_printing_it() {
+    fn a_folded_live_thought_stays_one_quiet_row() {
         let app = App::new(false);
         let mut session = sample_session();
         session.streaming_thought = Some(
@@ -3666,11 +3857,8 @@ mod tests {
         let all = transcript(&shown(&app, &mut session, 76, &theme)).join("\n");
 
         assert!(
-            all.contains(&format!(
-                "{} reasoning (3 lines)",
-                ellipsis_pointing(&theme, false)
-            )),
-            "a live block counts what has arrived so far: {all}"
+            all.contains(&format!("{} Thinking", ellipsis_pointing(&theme, false))),
+            "a live thought is the same quiet row: {all}"
         );
         assert!(
             !all.contains("oldest line")
@@ -3701,7 +3889,7 @@ mod tests {
     }
 
     #[test]
-    fn a_short_thought_does_not_claim_to_have_more_lines_than_it_has() {
+    fn a_thought_row_prints_no_count() {
         let app = App::new(false);
         let mut session = sample_session();
         session.messages.push(thinking_then_answer(1));
@@ -3709,39 +3897,34 @@ mod tests {
         let all = transcript(&shown(&app, &mut session, 76, &theme)).join("\n");
 
         assert!(
-            all.contains("reasoning (1 line)"),
-            "one line is singular: {all}"
+            all.contains("Thinking"),
+            "the row still says what it is: {all}"
         );
         assert!(
-            !all.contains("1 lines"),
-            "singular counted as plural: {all}"
+            !all.contains("line)") && !all.contains("lines)"),
+            "the count is gone, as it is in OpenCode: {all}"
         );
     }
 
     #[test]
-    fn a_thought_row_says_how_much_it_hides_whether_it_is_live_or_settled() {
+    fn a_thought_row_looks_the_same_live_or_settled() {
         let app = App::new(false);
         let theme = Theme::new(false);
+        let label = format!("{} Thinking", ellipsis_pointing(&theme, false));
 
         let mut thinking = sample_session();
         thinking.streaming_thought = Some("weighing the options".into());
         let live = transcript(&shown(&app, &mut thinking, 76, &theme)).join("\n");
         assert!(
-            live.contains(&format!(
-                "{} reasoning (1 line)",
-                ellipsis_pointing(&theme, false)
-            )),
-            "a thought still being written is a counted row too: {live}"
+            live.contains(&label),
+            "a thought still being written is the same row: {live}"
         );
 
         let mut settled = sample_session();
         settled.messages.push(thinking_then_answer(1));
         let done = transcript(&shown(&app, &mut settled, 76, &theme)).join("\n");
         assert!(
-            done.contains(&format!(
-                "{} reasoning (1 line)",
-                ellipsis_pointing(&theme, false)
-            )),
+            done.contains(&label),
             "a finished thought keeps the same shape: {done}"
         );
         assert!(
@@ -4062,7 +4245,7 @@ mod tests {
         assert!(
             folded
                 .iter()
-                .any(|row| row.contains("reasoning") && row.contains('▶')),
+                .any(|row| row.contains("Thinking") && row.contains('▶')),
             "the thought row starts folded: {folded:#?}"
         );
         assert!(
@@ -4792,17 +4975,17 @@ mod tests {
         // Both turns start folded, so the first thing a click does is open one of them.
         let quiet = transcript(&conversation_lines(&app, &session, 80, &theme)).join("\n");
         assert!(
-            !quiet.contains("reasoning"),
+            !quiet.contains("Thinking"),
             "a finished turn starts folded: {quiet}"
         );
         session.toggle_thought(headers[0]);
         let all = transcript(&conversation_lines(&app, &session, 80, &theme)).join("\n");
         assert!(
-            all.contains("reasoning"),
+            all.contains("Thinking"),
             "the opened turn shows its work: {all}"
         );
         assert_eq!(
-            all.matches("reasoning").count(),
+            all.matches("Thinking").count(),
             1,
             "the turn nobody touched stays folded: {all}"
         );
@@ -4921,7 +5104,7 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_collapses_to_one_counted_row_and_opens_from_it() {
+    fn thinking_collapses_to_one_row_and_opens_from_it() {
         let app = App::new(false);
         let mut session = sample_session();
         session.messages.push(Message::user("why"));
@@ -4932,20 +5115,14 @@ mod tests {
         let folded = transcript(&conversation_lines(&app, &session, 80, &theme));
         let summary = folded
             .iter()
-            .find(|row| row.contains("reasoning"))
-            .unwrap_or_else(|| panic!("the reasoning row is drawn: {folded:#?}"));
+            .find(|row| row.contains("Thinking"))
+            .unwrap_or_else(|| panic!("the Thinking row is drawn: {folded:#?}"));
         assert!(
-            summary.contains(&format!(
-                "{} reasoning (24 lines)",
-                ellipsis_pointing(&theme, false)
-            )),
-            "a folded thought is one row that says how much it hides: {folded:#?}"
+            summary.contains(&format!("{} Thinking", ellipsis_pointing(&theme, false))),
+            "a folded thought is one quiet row: {folded:#?}"
         );
         assert_eq!(
-            folded
-                .iter()
-                .filter(|row| row.contains("reasoning"))
-                .count(),
+            folded.iter().filter(|row| row.contains("Thinking")).count(),
             1,
             "folding is one row per block: {folded:#?}"
         );
@@ -4963,7 +5140,7 @@ mod tests {
         assert!(
             opened
                 .iter()
-                .any(|row| row.contains(&format!("{} reasoning", ellipsis_pointing(&theme, true)))),
+                .any(|row| row.contains(&format!("{} Thinking", ellipsis_pointing(&theme, true)))),
             "the opened row says it can be folded again: {opened:#?}"
         );
     }

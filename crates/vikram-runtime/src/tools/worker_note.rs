@@ -71,6 +71,18 @@ impl Tool for WorkerNote {
                 ok: false,
             });
         };
+        let Some(target) = runtime.workers.by_id(&to) else {
+            return Ok(ToolOutput {
+                content: format!("no worker named `{to}`"),
+                ok: false,
+            });
+        };
+        if target.parent != record.parent {
+            return Ok(ToolOutput {
+                content: format!("worker `{to}` is not on this session's board"),
+                ok: false,
+            });
+        }
         let from = record.id;
         match runtime.workers.post_note(&from, &to, &text) {
             Ok(note) => Ok(ToolOutput {
@@ -561,6 +573,60 @@ mod tests {
             "{}",
             anonymous.content
         );
+    }
+
+    #[tokio::test]
+    async fn a_worker_cannot_post_a_note_to_a_worker_on_another_sessions_board() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let handle = runtime_with_workers(
+            dir.path(),
+            &[("wrk-a", "ses-a"), ("wrk-sibling", "ses-sibling")],
+        )
+        .await;
+        let mut foreign = worker("wrk-foreign", "ses-foreign");
+        foreign.parent = SessionId::new("ses-other-parent");
+        handle.inner.workers.insert(foreign);
+
+        let refused = WorkerNote
+            .run(
+                &json!({"to": "wrk-foreign", "text": "cross-board injection"}),
+                &ctx(&handle, Some("ses-a")),
+            )
+            .unwrap();
+        assert!(!refused.ok, "{}", refused.content);
+        assert!(
+            refused.content.contains("is not on this session's board"),
+            "{}",
+            refused.content
+        );
+        assert!(
+            handle
+                .inner
+                .workers
+                .by_id(&WorkerId::new("wrk-foreign"))
+                .unwrap()
+                .notes
+                .is_empty(),
+            "cross-session note must not land in the foreign worker's mailbox"
+        );
+
+        let allowed = WorkerNote
+            .run(
+                &json!({"to": "wrk-sibling", "text": "same-board handoff"}),
+                &ctx(&handle, Some("ses-a")),
+            )
+            .unwrap();
+        assert!(allowed.ok, "{}", allowed.content);
+        let mailbox = handle
+            .inner
+            .workers
+            .by_id(&WorkerId::new("wrk-sibling"))
+            .unwrap()
+            .notes;
+        assert_eq!(mailbox.len(), 1);
+        assert_eq!(mailbox[0].from_worker, WorkerId::new("wrk-a"));
+        assert_eq!(mailbox[0].text, "same-board handoff");
     }
 
     #[tokio::test]

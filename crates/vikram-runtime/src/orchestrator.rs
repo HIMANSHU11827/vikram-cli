@@ -944,6 +944,7 @@ impl RuntimeInner {
                     );
                 }
                 AttemptOutcome::Reassign => {
+                    self.workers.degrade(&record.id);
                     let replacement = RuntimeHandle {
                         inner: Arc::clone(self),
                     }
@@ -954,7 +955,6 @@ impl RuntimeInner {
                     );
                     match replacement {
                         Ok(fresh) => {
-                            self.workers.degrade(&record.id);
                             self.notify_parent(
                                 &record,
                                 format!(
@@ -965,9 +965,6 @@ impl RuntimeInner {
                             );
                         }
                         Err(err) => {
-                            // No parent left to serve, or the floor refuses a replacement: the
-                            // result is forgone, the worker degrades, and the team goes on.
-                            self.workers.degrade(&record.id);
                             self.emit(RuntimeEvent::Notice {
                                 level: NoticeLevel::Warn,
                                 text: format!(
@@ -4099,5 +4096,87 @@ mod tests {
             "{transcript}"
         );
         assert!(transcript.contains("check failed"), "{transcript}");
+    }
+
+    #[tokio::test]
+    async fn worker_reassignment_succeeds_at_max_live_workers_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let provider = ScriptedProvider::raw(vec![
+            vec![Err(VikramError::ProviderRejected("boom".into()))],
+            vec![Err(VikramError::ProviderRejected("boom again".into()))],
+            vec![
+                Ok(ProviderEvent::TextDelta(
+                    "replacement succeeded under cap".into(),
+                )),
+                Ok(ProviderEvent::Finished {
+                    input_tokens: Some(4),
+                    output_tokens: Some(4),
+                }),
+            ],
+        ]);
+        let mut config = config_for(dir.path());
+        config.context.max_live_workers = 1;
+        let runtime = Runtime::start_with_provider(
+            config,
+            Arc::clone(&provider) as Arc<dyn Provider>,
+        )
+        .await
+        .expect("runtime boots with max_live_workers = 1");
+        let handle = runtime.handle();
+        let parent = handle.snapshot().sessions[0].id.clone();
+
+        let brief = plain_brief(dir.path());
+        let original_id = handle
+            .spawn_worker(parent.clone(), brief.clone(), None)
+            .expect("initial worker spawns within cap = 1");
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let (original, replacement) = loop {
+            let workers = handle.inner.workers.list();
+            let original = workers
+                .iter()
+                .find(|record| record.id == original_id)
+                .expect("original worker record exists");
+            let replacement = workers.iter().find(|record| {
+                record.id != original_id
+                    && record.parent == parent
+                    && record.brief == brief
+                    && record.status == WorkerStatus::Done
+            });
+            if original.status == WorkerStatus::Degraded
+                && original.attempts == 2
+                && let Some(replacement) = replacement
+            {
+                break (original.clone(), replacement.clone());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("reassignment under max_live_workers=1 did not settle: {workers:?}");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+
+        assert_eq!(original.status, WorkerStatus::Degraded);
+        assert_eq!(replacement.status, WorkerStatus::Done);
+        let artifact_id = replacement
+            .artifact
+            .clone()
+            .expect("replacement produced an artifact");
+        let store = vikram_store::Store::open(&crate::config::database_path()).unwrap();
+        let row = store
+            .get_artifact(&artifact_id)
+            .unwrap()
+            .expect("artifact row exists");
+        let content = std::fs::read_to_string(&row.path).unwrap();
+        assert!(content.contains("replacement succeeded under cap"), "{content}");
+
+        let parent_session = handle.inner.session(&parent).expect("parent is live");
+        assert!(
+            parent_session
+                .messages()
+                .iter()
+                .any(|m| m.text_body().contains("failed twice — its brief was reassigned")),
+            "parent was notified of reassignment"
+        );
     }
 }

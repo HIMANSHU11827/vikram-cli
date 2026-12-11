@@ -251,7 +251,7 @@ fn node_plan(root: &Path, manager: NodeManager, scope: &[String]) -> Option<Veri
     }
     if declared("test") {
         let mut command = format!("{binary} test");
-        if let Some(paths) = scoped_words(scope) {
+        if let Some(paths) = node_test_targets(root, scope) {
             command.push_str(" -- ");
             command.push_str(&paths);
         }
@@ -261,24 +261,264 @@ fn node_plan(root: &Path, manager: NodeManager, scope: &[String]) -> Option<Veri
 }
 
 fn python_plan(root: &Path, scope: &[String]) -> VerificationPlan {
-    let paths = scoped_words(scope);
+    let compile_paths = scoped_words(scope);
+    let test_paths = python_test_targets(root, scope);
     let configured = pytest_configured(root);
     let mut steps = Vec::new();
     if !configured {
         steps.push(PlanStep::new(
             "build",
-            with_paths("python -m compileall -q", paths.as_deref().unwrap_or(".")),
+            with_paths(
+                "python -m compileall -q",
+                compile_paths.as_deref().unwrap_or("."),
+            ),
             T_BUILD,
         ));
     }
     if configured || tests_exist(root) {
         steps.push(PlanStep::new(
             "test",
-            with_paths("pytest -q", paths.as_deref().unwrap_or("")),
+            with_paths("pytest -q", test_paths.as_deref().unwrap_or("")),
             T_TEST,
         ));
     }
     VerificationPlan { steps }
+}
+
+const NODE_EXTENSIONS: &[&str] = &["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];
+
+fn node_extension(path: &str) -> Option<&str> {
+    let ext = path.rsplit_once('.')?.1;
+    NODE_EXTENSIONS.contains(&ext).then_some(ext)
+}
+
+fn is_node_test_file(path: &str) -> bool {
+    if node_extension(path).is_none() {
+        return false;
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if name.contains(".test.") || name.contains(".spec.") {
+        return true;
+    }
+    path.split('/').any(|part| part == "__tests__")
+}
+
+fn find_node_test_for(root: &Path, path: &str) -> Option<String> {
+    let ext = node_extension(path)?;
+    let (parent, name) = match path.rsplit_once('/') {
+        Some((dir, file)) => (dir, file),
+        None => ("", path),
+    };
+    let stem = name.strip_suffix(&format!(".{ext}"))?;
+
+    for marker in ["tests", "test"] {
+        let test_dir = if parent == marker || parent.starts_with(&format!("{marker}/")) {
+            Some(marker.to_owned())
+        } else if let Some((prefix, _)) = parent.split_once(&format!("/{marker}/")) {
+            Some(format!("{prefix}/{marker}"))
+        } else if parent.ends_with(&format!("/{marker}")) {
+            Some(parent.to_owned())
+        } else {
+            None
+        };
+        if let Some(dir) = test_dir {
+            return root.join(&dir).is_dir().then(|| usable(&dir)).flatten();
+        }
+    }
+
+    let mut exts = vec![ext];
+    for candidate_ext in NODE_EXTENSIONS {
+        if *candidate_ext != ext {
+            exts.push(candidate_ext);
+        }
+    }
+
+    let stripped = parent
+        .strip_prefix("src/")
+        .or_else(|| (parent == "src").then_some(""))
+        .or_else(|| parent.strip_prefix("lib/"))
+        .or_else(|| (parent == "lib").then_some(""))
+        .unwrap_or(parent);
+
+    let mut dirs: Vec<String> = Vec::new();
+    if parent.is_empty() {
+        dirs.push(String::new());
+        dirs.push("__tests__".to_owned());
+    } else {
+        dirs.push(parent.to_owned());
+        dirs.push(format!("{parent}/__tests__"));
+    }
+    for test_root in ["__tests__", "tests", "test"] {
+        if !stripped.is_empty() {
+            dirs.push(format!("{test_root}/{stripped}"));
+        }
+        dirs.push(test_root.to_owned());
+    }
+
+    for dir in &dirs {
+        for candidate_ext in &exts {
+            for suffix in ["test", "spec"] {
+                let candidate = if dir.is_empty() {
+                    format!("{stem}.{suffix}.{candidate_ext}")
+                } else {
+                    format!("{dir}/{stem}.{suffix}.{candidate_ext}")
+                };
+                if root.join(&candidate).is_file() {
+                    return usable(&candidate);
+                }
+            }
+            if dir == "__tests__" || dir.ends_with("/__tests__") {
+                let candidate = format!("{dir}/{stem}.{candidate_ext}");
+                if root.join(&candidate).is_file() {
+                    return usable(&candidate);
+                }
+            }
+        }
+    }
+
+    if !parent.is_empty() {
+        let sibling_tests = format!("{parent}/__tests__");
+        if root.join(&sibling_tests).is_dir() {
+            return usable(&sibling_tests);
+        }
+    }
+    None
+}
+
+fn node_test_targets(root: &Path, scope: &[String]) -> Option<String> {
+    let words = scoped(scope)?;
+    let mut targets: Vec<String> = Vec::new();
+    for path in &words {
+        if is_node_test_file(path) {
+            if !targets.contains(path) {
+                targets.push(path.clone());
+            }
+            continue;
+        }
+        if node_extension(path).is_none() {
+            continue;
+        }
+        let mapped = find_node_test_for(root, path)?;
+        if !targets.contains(&mapped) {
+            targets.push(mapped);
+        }
+    }
+    if targets.is_empty() || targets.len() > MAX_SCOPE {
+        return None;
+    }
+    Some(
+        targets
+            .iter()
+            .map(|word| quote(word))
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+fn is_python_test_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.ends_with(".py") && (name.starts_with("test_") || name.ends_with("_test.py"))
+}
+
+fn find_python_test_for(root: &Path, path: &str) -> Option<String> {
+    let (parent, name) = match path.rsplit_once('/') {
+        Some((dir, file)) => (dir, file),
+        None => ("", path),
+    };
+    let stem = name.strip_suffix(".py")?;
+
+    if parent == "tests"
+        || parent.starts_with("tests/")
+        || parent.ends_with("/tests")
+        || parent.contains("/tests/")
+    {
+        let test_dir = if parent == "tests" || parent.starts_with("tests/") {
+            "tests".to_owned()
+        } else if let Some((prefix, _)) = parent.split_once("/tests/") {
+            format!("{prefix}/tests")
+        } else {
+            parent.to_owned()
+        };
+        return root
+            .join(&test_dir)
+            .is_dir()
+            .then(|| usable(&test_dir))
+            .flatten();
+    }
+
+    let mut candidates: Vec<String> = Vec::new();
+    if parent.is_empty() {
+        candidates.push(format!("test_{stem}.py"));
+        candidates.push(format!("{stem}_test.py"));
+    } else {
+        candidates.push(format!("{parent}/test_{stem}.py"));
+        candidates.push(format!("{parent}/{stem}_test.py"));
+        candidates.push(format!("{parent}/tests/test_{stem}.py"));
+        candidates.push(format!("{parent}/tests/{stem}_test.py"));
+    }
+
+    let stripped = parent
+        .strip_prefix("src/")
+        .or_else(|| (parent == "src").then_some(""))
+        .or_else(|| parent.strip_prefix("lib/"))
+        .or_else(|| (parent == "lib").then_some(""))
+        .unwrap_or(parent);
+    if !stripped.is_empty() {
+        candidates.push(format!("tests/{stripped}/test_{stem}.py"));
+        candidates.push(format!("tests/{stripped}/{stem}_test.py"));
+    }
+    candidates.push(format!("tests/test_{stem}.py"));
+    candidates.push(format!("tests/{stem}_test.py"));
+
+    for candidate in candidates {
+        if root.join(&candidate).is_file() {
+            return usable(&candidate);
+        }
+    }
+
+    if !parent.is_empty() {
+        let sibling_tests = format!("{parent}/tests");
+        if root.join(&sibling_tests).is_dir() {
+            return usable(&sibling_tests);
+        }
+        if let Some((pkg_root, _)) = parent.rsplit_once("/src") {
+            let pkg_tests = format!("{pkg_root}/tests");
+            if root.join(&pkg_tests).is_dir() {
+                return usable(&pkg_tests);
+            }
+        }
+    }
+    None
+}
+
+fn python_test_targets(root: &Path, scope: &[String]) -> Option<String> {
+    let words = scoped(scope)?;
+    let mut targets: Vec<String> = Vec::new();
+    for path in &words {
+        if is_python_test_file(path) {
+            if !targets.contains(path) {
+                targets.push(path.clone());
+            }
+            continue;
+        }
+        if !path.ends_with(".py") {
+            continue;
+        }
+        let mapped = find_python_test_for(root, path)?;
+        if !targets.contains(&mapped) {
+            targets.push(mapped);
+        }
+    }
+    if targets.is_empty() || targets.len() > MAX_SCOPE {
+        return None;
+    }
+    Some(
+        targets
+            .iter()
+            .map(|word| quote(word))
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
 }
 
 /// A configured pytest is the project saying which runner it uses; there is nothing to add to it.
@@ -803,6 +1043,87 @@ mod tests {
             detected.plan.steps.iter().all(|s| s.timeout >= T_TEST),
             "{:?}",
             detected.plan
+        );
+    }
+
+    #[test]
+    fn python_non_test_source_maps_to_matching_test_or_falls_back_to_suite() {
+        let dir_with_match = dir_with(&[
+            ("pytest.ini", "[pytest]\n"),
+            ("src/auth.py", "def login():\n    return True\n"),
+            ("tests/test_auth.py", "def test_login():\n    assert True\n"),
+        ]);
+        let detected = plan(dir_with_match.path(), &["src/auth.py".to_owned()]).unwrap();
+        assert_eq!(commands(&detected), vec!["pytest -q tests/test_auth.py"]);
+
+        let dir_without_match = dir_with(&[
+            ("pytest.ini", "[pytest]\n"),
+            ("src/auth.py", "def login():\n    return True\n"),
+            ("tests/test_other.py", "def test_other():\n    assert True\n"),
+        ]);
+        let detected = plan(dir_without_match.path(), &["src/auth.py".to_owned()]).unwrap();
+        assert_eq!(commands(&detected), vec!["pytest -q"]);
+    }
+
+    #[test]
+    fn python_helper_in_tests_dir_scopes_to_tests_dir() {
+        let dir = dir_with(&[
+            ("pytest.ini", "[pytest]\n"),
+            ("tests/conftest.py", ""),
+            ("tests/test_app.py", "def test_ok():\n    assert True\n"),
+        ]);
+        let detected = plan(dir.path(), &["tests/conftest.py".to_owned()]).unwrap();
+        assert_eq!(commands(&detected), vec!["pytest -q tests"]);
+    }
+
+    #[test]
+    fn node_non_test_source_maps_to_matching_test_or_falls_back_to_suite() {
+        let dir_with_match = dir_with(&[
+            (
+                "package.json",
+                r#"{"scripts":{"build":"tsc -p .","test":"vitest run"}}"#,
+            ),
+            ("src/app.ts", "export const x = 1;\n"),
+            ("src/app.test.ts", "test('x', () => {});\n"),
+        ]);
+        let detected = plan(dir_with_match.path(), &["src/app.ts".to_owned()]).unwrap();
+        assert_eq!(
+            commands(&detected),
+            vec!["npm run build", "npm test -- src/app.test.ts"]
+        );
+
+        let dir_with_dunder = dir_with(&[
+            (
+                "package.json",
+                r#"{"scripts":{"test":"jest"}}"#,
+            ),
+            ("src/app.ts", "export const x = 1;\n"),
+            ("src/__tests__/app.spec.ts", "test('x', () => {});\n"),
+        ]);
+        let detected = plan(dir_with_dunder.path(), &["src/app.ts".to_owned()]).unwrap();
+        assert_eq!(
+            commands(&detected),
+            vec!["npm test -- src/__tests__/app.spec.ts"]
+        );
+
+        let dir_without_match = dir_with(&[
+            (
+                "package.json",
+                r#"{"scripts":{"build":"tsc -p .","test":"vitest run"}}"#,
+            ),
+            ("src/app.ts", "export const x = 1;\n"),
+        ]);
+        let detected = plan(dir_without_match.path(), &["src/app.ts".to_owned()]).unwrap();
+        assert_eq!(commands(&detected), vec!["npm run build", "npm test"]);
+    }
+
+    #[test]
+    fn node_dunder_tests_file_is_passed_directly() {
+        let dir = node_project(None);
+        let detected = plan(dir.path(), &["src/__tests__/auth.ts".to_owned()]).unwrap();
+        assert_eq!(
+            commands(&detected),
+            vec!["npm run build", "npm test -- src/__tests__/auth.ts"]
         );
     }
 }

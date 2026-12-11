@@ -89,6 +89,10 @@ A designated `presence` session per user profile (config key, default on):
 - Created lazily on first use; durable `SessionId` recorded in profile config.
 - All surfaces resolve "talk to Vikram" to this session unless the operator
   explicitly opened another. CLI one-shots remain one-shots (no forced merge).
+- Closing it is an operator decision that sticks: the TUI resolves a launch to a
+  presence session only while that row is still open, so a closed tab is not
+  reopened on the next launch. The binding is kept, so this is "set aside", not
+  "forgotten".
 - Fork/compact operations on the presence session keep the same `SessionId`
   lineage — memory scope bindings (`user:`, `project:`) are inherited, matching
   the fork-scope fix already landed.

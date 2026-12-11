@@ -385,30 +385,13 @@ impl Tool for CodeIndexTool {
             }
             "symbols" => {
                 let path = args.get("path").and_then(Value::as_str).unwrap_or("");
-                let full = if path.is_empty() {
-                    ctx.workspace_root.clone()
-                } else {
-                    ctx.workspace_root.join(path)
-                };
                 match open_existing(&ctx.workspace_root) {
                     Some(idx) => {
                         let syms = idx
-                            .search_symbols("", 1000)
+                            .symbols_in_path(path, 1000)
                             .map_err(|e| VikramError::ProviderRejected(e.to_string()))?;
-                        // Symbol.file is stored relative to the index root; compare the
-                        // tail so a relative `path` arg still filters.
-                        let rel = full
-                            .strip_prefix(&ctx.workspace_root)
-                            .unwrap_or(&full)
-                            .to_string_lossy()
-                            .into_owned();
                         let filtered: Vec<String> = syms
                             .iter()
-                            .filter(|s| {
-                                rel.is_empty()
-                                    || s.file.starts_with(&full)
-                                    || s.file.to_string_lossy().starts_with(&rel)
-                            })
                             .map(|s| format!("{} {} L{}", kind_str(&s.kind), s.name, s.start_line))
                             .collect();
                         Ok(ToolOutput {
@@ -513,5 +496,51 @@ fn kind_str(k: &SymbolKind) -> &'static str {
         SymbolKind::Type => "type",
         SymbolKind::Impl => "impl",
         SymbolKind::Other(_) => "other",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn symbols_with_path_finds_target_even_with_over_1000_global_symbols() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut big = String::new();
+        for i in 0..1_050 {
+            big.push_str(&format!("fn filler_{i:04}() {{}}\n"));
+        }
+        std::fs::write(root.join("aaa.rs"), big).unwrap();
+        std::fs::create_dir_all(root.join("zzz")).unwrap();
+        std::fs::write(
+            root.join("zzz/target.rs"),
+            "fn needle_symbol() {}\nstruct NeedleType {}\n",
+        )
+        .unwrap();
+
+        let ctx = ToolContext {
+            workspace_root: root.to_path_buf(),
+            ..ToolContext::default()
+        };
+        let indexed = CodeIndexTool
+            .run(&json!({"action": "index"}), &ctx)
+            .unwrap();
+        assert!(indexed.ok, "{}", indexed.content);
+
+        let out = CodeIndexTool
+            .run(
+                &json!({"action": "symbols", "path": "zzz/target.rs"}),
+                &ctx,
+            )
+            .unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert!(out.content.contains("fn needle_symbol"), "{}", out.content);
+        assert!(
+            out.content.contains("struct NeedleType"),
+            "{}",
+            out.content
+        );
+        assert!(!out.content.contains("filler_0000"), "{}", out.content);
     }
 }

@@ -559,12 +559,11 @@ const DETAIL_MIN: usize = 20;
 /// column instead of an accident of how long each label happens to be.
 pub fn picker_body(picker: &Picker, theme: &Theme, width: u16) -> PickerBody {
     let width = (width as usize).max(PAD + MARKER + GAP + 24);
-    let cursor = if theme.ascii { ">" } else { "▸" };
+    let cursor = if theme.ascii { "|" } else { "▌" };
     let bullet = if theme.ascii { "*" } else { "•" };
     let caret = if theme.ascii { "_" } else { "▌" };
     let mut lines: Vec<Line<'static>> = Vec::new();
 
-    let visible = picker.visible();
     let (rows, start) = picker.window();
 
     // The label column is as wide as the widest label that actually has something beside it,
@@ -592,30 +591,30 @@ pub fn picker_body(picker: &Picker, theme: &Theme, width: u16) -> PickerBody {
         .unwrap_or(0)
         .min(label_cap.max(12));
 
-    // ---- filter line, with the count on the right ------------------------------------------
-    let counter = format!(
-        "{} of {}",
-        if visible.is_empty() {
-            0
-        } else {
-            picker.selected + 1
-        },
-        visible.len()
-    );
-    let typed = format!("{}filter {}", " ".repeat(PAD), picker.query);
-    let typed_width = UnicodeWidthStr::width(typed.as_str()) + 1;
-    let gap = width.saturating_sub(typed_width + counter.len());
+    // ---- search line, in the header the way OpenCode replaces the title with its search field ---
+    //
+    // No `filter` label and no `1 of 50` tally: the typed text is the title, the caret is where the
+    // next character lands, and `esc` sits where the dialog's close key always sits. The list below
+    // already says how much is left.
+    let placeholder = format!("Search {}", picker.title.to_lowercase());
+    let typed = if picker.query.is_empty() {
+        Span::styled(placeholder, theme.muted())
+    } else {
+        Span::styled(picker.query.to_string(), Style::default().fg(theme.text))
+    };
+    let typed_width = UnicodeWidthStr::width(typed.content.as_ref()) + 1;
+    let gap = width.saturating_sub(PAD + typed_width + "esc".len() + 1);
     lines.push(Line::from(vec![
-        Span::styled(format!("{}filter ", " ".repeat(PAD)), theme.muted()),
+        Span::styled(" ".repeat(PAD), theme.muted()),
+        typed,
         Span::styled(
-            picker.query.to_string(),
+            caret,
             Style::default()
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(caret, theme.muted()),
         Span::styled(" ".repeat(gap), theme.muted()),
-        Span::styled(counter, theme.muted()),
+        Span::styled("esc", theme.muted()),
     ]));
 
     // One blank line between the search field and the list, which becomes the note when there is
@@ -743,17 +742,18 @@ pub fn picker_body(picker: &Picker, theme: &Theme, width: u16) -> PickerBody {
     let mut verbs: Vec<VerbChip> = Vec::new();
     let mut spans: Vec<Span<'static>> = vec![Span::styled(" ".repeat(PAD), theme.muted())];
     let mut col = PAD;
-    let chord_style = theme.button();
     for (verb, key, label) in picker.kind.verbs() {
-        // Each verb is a band, the same block the open tab wears: the footer reads as a row of
-        // buttons you can press instead of a legend you have to decode.
+        // OpenCode's footer is a quiet legend, not a row of filled buttons: the label is muted, the
+        // key is the only accented word. The chip is still clickable at the same columns.
         let chord = if *key == '\n' {
             "enter".to_owned()
         } else {
             format!("ctrl+{key}")
         };
-        let text = format!(" {label} {chord} ");
-        let text_width = UnicodeWidthStr::width(text.as_str());
+        let text = format!(" {label} ");
+        let key_text = format!("{chord} ");
+        let text_width =
+            UnicodeWidthStr::width(text.as_str()) + UnicodeWidthStr::width(key_text.as_str());
         let separator = if verbs.is_empty() { 0 } else { 2 };
         if col + separator + text_width > width {
             break;
@@ -763,7 +763,8 @@ pub fn picker_body(picker: &Picker, theme: &Theme, width: u16) -> PickerBody {
         }
         col += separator;
         let start = col;
-        spans.push(Span::styled(text, chord_style));
+        spans.push(Span::styled(text, theme.muted()));
+        spans.push(Span::styled(key_text, Style::default().fg(theme.accent)));
         col += text_width;
         verbs.push(VerbChip {
             verb: *verb,
@@ -1219,7 +1220,7 @@ mod tests {
         let picker = picker();
         let body = picker_body(&picker, &Theme::new(false), 72);
         let marked: Vec<usize> = (body.first_row..body.first_row + body.rows)
-            .filter(|row| text_of(&body.lines[*row]).starts_with("  ▸"))
+            .filter(|row| text_of(&body.lines[*row]).starts_with("  ▌"))
             .collect();
         assert_eq!(
             marked,

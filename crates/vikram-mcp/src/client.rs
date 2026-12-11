@@ -6,8 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 
@@ -313,11 +313,41 @@ pub struct PromptInfo {
     pub description: String,
 }
 
+/// Reconnect bookkeeping for one server. A server whose child keeps dying must not be
+/// respawned on every tool call: each attempt is a new process, and a crash-looping server
+/// turned loose on the caller's cadence is a fork bomb with extra steps. `warm` distinguishes a
+/// server that connected once this process (short backoff) from one that never has (long one).
+#[derive(Clone, Copy)]
+struct ReconnectState {
+    failures: u32,
+    not_before: Instant,
+    warm: bool,
+}
+
+impl ReconnectState {
+    /// Seconds to wait after `failures` consecutive failed reconnects. A warm server backs off
+    /// 1s→10s; a cold one 2s→2048s — the same shape OpenCode's MCP resilience uses, so a server
+    /// that is down costs a bounded number of spawns per hour instead of one per call.
+    fn delay_secs(failures: u32, warm: bool) -> u64 {
+        if warm {
+            1u64.checked_shl(failures.saturating_sub(1).min(4))
+                .unwrap_or(10)
+                .min(10)
+        } else {
+            2u64.saturating_pow(failures.min(11)).min(2048)
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct McpRegistry {
     configured: Vec<ServerSpec>,
     states: Vec<ServerState>,
     connections: HashMap<String, Connection>,
+    reconnects: HashMap<String, ReconnectState>,
+    /// Servers the operator disconnected on purpose. An explicit `disconnect` is a decision, not
+    /// a failure, so the lazy reconnect path leaves these alone until `connect` runs again.
+    disabled: HashSet<String>,
 }
 
 struct Connection {
@@ -424,6 +454,8 @@ impl McpRegistry {
             configured: servers,
             states,
             connections: HashMap::new(),
+            reconnects: HashMap::new(),
+            disabled: HashSet::new(),
         }
     }
 
@@ -595,6 +627,8 @@ impl McpRegistry {
             configured: std::mem::take(&mut self.configured),
             states: std::mem::take(&mut self.states),
             connections: std::mem::take(&mut self.connections),
+            reconnects: std::mem::take(&mut self.reconnects),
+            disabled: std::mem::take(&mut self.disabled),
         }
     }
 
@@ -631,6 +665,7 @@ impl McpRegistry {
                             tools_dirty: false,
                         },
                     );
+                    self.note_connect_ok(&server.name);
                     states.push(ServerState {
                         name: server.name.clone(),
                         command: server.command.clone(),
@@ -643,6 +678,7 @@ impl McpRegistry {
                     });
                 }
                 Err(err) => {
+                    self.note_connect_failure(&server.name);
                     failures.push(format!("{}: {err}", server.name));
                     states.push(ServerState {
                         name: server.name.clone(),
@@ -671,10 +707,53 @@ impl McpRegistry {
         (self, result)
     }
 
+    /// A server answered `initialize`: any backoff it was serving is over, and from now on it
+    /// counts as warm — it has proven it can run, so its next failure backs off briefly rather
+    /// than at cold-start length.
+    fn note_connect_ok(&mut self, name: &str) {
+        self.reconnects.insert(
+            name.to_owned(),
+            ReconnectState {
+                failures: 0,
+                not_before: Instant::now(),
+                warm: true,
+            },
+        );
+    }
+
+    /// A connect attempt failed. The wait doubles per consecutive failure and is capped by
+    /// whether the server ever ran here: warm 10s, cold 2048s.
+    fn note_connect_failure(&mut self, name: &str) {
+        let prev = self.reconnects.get(name).copied();
+        let warm = prev.is_some_and(|state| state.warm);
+        let failures = prev.map_or(1, |state| state.failures.saturating_add(1));
+        let delay = ReconnectState::delay_secs(failures, warm);
+        self.reconnects.insert(
+            name.to_owned(),
+            ReconnectState {
+                failures,
+                not_before: Instant::now() + Duration::from_secs(delay),
+                warm,
+            },
+        );
+    }
+
+    /// Seconds left before this server may be respawned, or `None` when it may go now.
+    fn reconnect_wait(&self, name: &str) -> Option<u64> {
+        let state = self.reconnects.get(name)?;
+        let remaining = state.not_before.saturating_duration_since(Instant::now());
+        (remaining > Duration::ZERO).then(|| remaining.as_secs().max(1))
+    }
+
     pub async fn connect(&mut self, server: &ServerSpec) -> std::result::Result<usize, String> {
+        // An explicit connect is the operator's answer to a `disconnect`: the server is wanted.
+        self.disabled.remove(&server.name);
         if self.connections.contains_key(&server.name) {
             let _ = self.disconnect(&server.name).await;
         }
+        // `disconnect` inside the guard above re-marks the server disabled; the connect that
+        // follows is still the explicit ask, so clear it again before establishing.
+        self.disabled.remove(&server.name);
         match establish(server).await {
             Ok((child, stdin, lines, tools, resources, prompts, instructions, timeout_secs)) => {
                 let count = tools.len();
@@ -717,9 +796,11 @@ impl McpRegistry {
                 if !self.configured.iter().any(|s| s.name == server.name) {
                     self.configured.push(server.clone());
                 }
+                self.note_connect_ok(&server.name);
                 Ok(count)
             }
             Err(err) => {
+                self.note_connect_failure(&server.name);
                 if let Some(state) = self.states.iter_mut().find(|s| s.name == server.name) {
                     state.connected = false;
                     state.tools = 0;
@@ -762,6 +843,7 @@ impl McpRegistry {
             state.error = None;
             state.instructions = None;
         }
+        self.disabled.insert(name.to_owned());
         Ok(())
     }
 
@@ -781,9 +863,34 @@ impl McpRegistry {
     /// written. A call is never replayed: this runs only while the old process
     /// is known to be gone, so nothing done on the wire can be duplicated.
     async fn ensure_live(&mut self, server_name: &str) -> std::result::Result<(), String> {
-        let Some(conn) = self.connections.get_mut(server_name) else {
-            return Err(format!("server `{server_name}` not connected"));
-        };
+        // No live connection: the server never connected, or its entry was dropped by a failed
+        // reconnect. A configured server gets a lazy connect here — bounded by the same backoff
+        // a respawn would serve — so a server that was down at startup can still come up later.
+        // A server the operator disconnected is not retried: that was a decision, not a fault.
+        if !self.connections.contains_key(server_name) {
+            if self.disabled.contains(server_name) {
+                return Err(format!("server `{server_name}` is not connected"));
+            }
+            let Some(spec) = self
+                .configured
+                .iter()
+                .find(|spec| spec.name == server_name)
+                .cloned()
+            else {
+                return Err(format!("server `{server_name}` not connected"));
+            };
+            if let Some(wait) = self.reconnect_wait(server_name) {
+                return Err(format!(
+                    "server `{server_name}` is backing off after repeated connect failures; \
+                     try again in {wait}s"
+                ));
+            }
+            return self.connect(&spec).await.map(|_| ());
+        }
+        let conn = self
+            .connections
+            .get_mut(server_name)
+            .expect("presence checked above");
         let exited = match conn.child.try_wait() {
             Ok(status) => status.is_some(),
             // If the state of the child cannot be confirmed, treat it as gone
@@ -792,6 +899,15 @@ impl McpRegistry {
         };
         if !exited {
             return Ok(());
+        }
+
+        // The child is gone, but a server that keeps dying gets a bounded number of respawns:
+        // without the wait, every tool call would fork a fresh process into the same crash.
+        if let Some(wait) = self.reconnect_wait(server_name) {
+            return Err(format!(
+                "server `{server_name}` is backing off after repeated reconnect failures; \
+                 try again in {wait}s"
+            ));
         }
 
         self.connections.remove(server_name);
@@ -804,6 +920,34 @@ impl McpRegistry {
         self.connect(&spec).await.map(|_| ())
     }
 
+    /// Re-run `tools/list` on a live connection, typically after the server sent
+    /// `notifications/tools/list_changed`. The connection's tool list and the reported count are
+    /// both replaced; resources and prompts are left alone — their own notifications are not
+    /// wired to a refresh path yet.
+    pub async fn refresh_tools(&mut self, server_name: &str) -> std::result::Result<usize, String> {
+        self.ensure_live(server_name).await?;
+        let conn = self
+            .connections
+            .get_mut(server_name)
+            .ok_or_else(|| format!("server `{server_name}` not connected"))?;
+        let items = list_paginated(
+            &mut conn.stdin,
+            &mut conn.lines,
+            &mut conn.next_id,
+            "tools/list",
+            "tools",
+        )
+        .await?;
+        let tools = tools_from_entries(server_name, &items);
+        let count = tools.len();
+        conn.tools = tools;
+        conn.tools_dirty = false;
+        if let Some(state) = self.states.iter_mut().find(|s| s.name == server_name) {
+            state.tools = count;
+        }
+        Ok(count)
+    }
+
     pub async fn call_tool(
         &mut self,
         server_name: &str,
@@ -811,6 +955,14 @@ impl McpRegistry {
         arguments: Value,
     ) -> std::result::Result<String, String> {
         self.ensure_live(server_name).await?;
+
+        // The server announced `notifications/tools/list_changed` while we waited on earlier
+        // responses. Refresh before validating so the call is checked against the list the
+        // server publishes now, not the one it published at connect time. A failed refresh keeps
+        // the last-known list: the call still goes out and the server itself has the final say.
+        if self.take_tools_dirty(server_name) {
+            let _ = self.refresh_tools(server_name).await;
+        }
 
         // Validate before writing: a rejected call must not reach the server, and
         // a call that may have run must never be retried.
@@ -1716,5 +1868,120 @@ done"#;
             "the dead child was re-initialized before the second call was written"
         );
         let _ = registry.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn a_down_server_backs_off_instead_of_respawning_per_call() {
+        // `false` exits immediately: every connect attempt fails fast, which is exactly the
+        // crash-loop shape the backoff exists for.
+        let spec = ServerSpec {
+            name: "dead".into(),
+            command: "false".into(),
+            args: Vec::new(),
+            env: Default::default(),
+            timeout_secs: None,
+        };
+        let mut registry = McpRegistry::load(vec![spec]);
+        assert!(
+            registry.call_tool("dead", "t", json!({})).await.is_err(),
+            "the first call tries the lazy connect and reports its failure"
+        );
+        assert!(
+            registry.reconnect_wait("dead").is_some(),
+            "a failed connect records a backoff"
+        );
+        let err = registry
+            .call_tool("dead", "t", json!({}))
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("backing off"),
+            "the retry waits out the backoff rather than respawning: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_explicit_disconnect_is_not_retried_lazily() {
+        let spec = ServerSpec {
+            name: "dead".into(),
+            command: "false".into(),
+            args: Vec::new(),
+            env: Default::default(),
+            timeout_secs: None,
+        };
+        let mut registry = McpRegistry::load(vec![spec]);
+        registry.disconnect("dead").await.unwrap();
+        let err = registry
+            .call_tool("dead", "t", json!({}))
+            .await
+            .unwrap_err();
+        assert!(err.contains("not connected"), "{err}");
+        assert!(
+            registry.reconnect_wait("dead").is_none(),
+            "a disabled server is never spawned, so no failure is recorded"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tools_list_changed_notification_refreshes_the_tool_list() {
+        let dir = std::env::temp_dir().join(format!("vikram-mcp-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let counter = dir.join("listings");
+        // The fake server answers the first tools/list with `old_tool` and every later one with
+        // `new_tool`; every tools/call emits the list_changed notification before its result.
+        let script = format!(
+            r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2024-11-05","capabilities":{{}},"serverInfo":{{"name":"fake","version":"0"}}}}}}' ;;
+    *notifications/initialized*) : ;;
+    *'"method":"resources/list"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":3,"error":{{"code":-32601,"message":"nf"}}}}' ;;
+    *'"method":"prompts/list"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":4,"error":{{"code":-32601,"message":"nf"}}}}' ;;
+    *'"method":"tools/list"'*)
+      n=$(cat "{counter}" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "{counter}"
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      if [ "$n" -le 1 ]; then
+        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"tools\":[{{\"name\":\"old_tool\",\"inputSchema\":{{\"type\":\"object\"}}}}]}}}}"
+      else
+        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"tools\":[{{\"name\":\"new_tool\",\"inputSchema\":{{\"type\":\"object\"}}}}]}}}}"
+      fi ;;
+    *'"method":"tools/call"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}}'
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"ok\"}}]}}}}" ;;
+  esac
+done"#,
+            counter = counter.display()
+        );
+        let registry = McpRegistry::load(vec![ServerSpec {
+            name: "fake".into(),
+            command: "sh".into(),
+            args: vec!["-c".into(), script],
+            env: Default::default(),
+            timeout_secs: None,
+        }]);
+        let (mut registry, result) = registry.connect_all().await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(registry.server_tools("fake").unwrap()[0].name, "old_tool");
+
+        // The first call's stream carries the notification, which only marks the list dirty;
+        // the next call refreshes before it validates, so `new_tool` is callable immediately.
+        registry
+            .call_tool("fake", "old_tool", json!({}))
+            .await
+            .unwrap();
+        registry
+            .call_tool("fake", "new_tool", json!({}))
+            .await
+            .unwrap();
+        let names: Vec<String> = registry
+            .server_tools("fake")
+            .unwrap()
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect();
+        assert_eq!(names, vec!["new_tool".to_string()]);
+        let _ = registry.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

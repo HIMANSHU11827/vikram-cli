@@ -247,7 +247,7 @@ live home and installs each kind through its own command's path.
 | Hourly self-check (read-only) | `runtime.rs:89-94`, `:2012-2110` — `mapek.monitor()`/`analyze()` + opportunity scan |
 | Boot-time recovery drain | `recover_and_process` at `runtime.rs:2747` |
 | Stage pipeline + process-plugin handlers | `pipeline.rs`, `runtime.rs:712-717` |
-| 14 hook points | `hooks.rs:81-95` |
+| 17 hook points | `HookPoint::ALL` in `hooks.rs` |
 | Verification-grounded learning | `learning.rs:368-496`, `:737-780` |
 
 ### Process-local / unscheduled / dead ends

@@ -669,13 +669,7 @@ fn truncate(s: &str, max: usize) -> String {
 /// again without touching the transcript.
 fn rejection(status: reqwest::StatusCode, body: &str, endpoint: &str) -> VikramError {
     let text = format!("{status} from {endpoint}: {}", truncate(body, 240));
-    let final_refusal =
-        matches!(status.as_u16(), 402 | 429) || crate::openai::credit_exhausted(body);
-    if final_refusal {
-        VikramError::ProviderRejected(text)
-    } else {
-        VikramError::ProviderTransient(text)
-    }
+    crate::openai::classify_http_error(status, body, text)
 }
 
 /// The cache breakpoint marker: Anthropic keeps the prefix up to this block for five minutes, so
@@ -753,33 +747,31 @@ fn build_request_body(request: &CompletionRequest, thinking: ThinkingConfig) -> 
     let mut system: Vec<Value> = Vec::new();
     let mut host_end: Option<usize> = None;
     let mut messages: Vec<Value> = Vec::new();
+    let mut last_stable_block: Option<(usize, usize)> = None;
 
     // Merge consecutive same-role messages (Anthropic requires alternation).
     for (message_index, message) in request.messages.iter().enumerate() {
+        let post_prefix_system =
+            message.role == Role::System && message_index >= request.prefix_len;
         let role_str = match message.role {
-            Role::System => {
+            Role::System if !post_prefix_system => {
                 for block in &message.blocks {
                     if let Block::Text { text, trust } = block {
                         system.push(json!({"type": "text", "text": text}));
-                        // Only the host-built prefix may move the cache boundary. A
-                        // `Role::System` message inside the transcript — a compaction
-                        // summary, a worker brief — is host-authored too, but it sits
-                        // after per-turn content; letting it extend `host_end` would
-                        // pull the volatile suffix into the cached prefix and lose the
-                        // system cache for the rest of the session.
-                        if *trust == Trust::Host && message_index < request.prefix_len {
+                        if *trust == Trust::Host {
                             host_end = Some(system.len() - 1);
                         }
                     }
                 }
                 continue;
             }
-            Role::User | Role::Tool => "user",
+            Role::System | Role::User | Role::Tool => "user",
             Role::Assistant => "assistant",
         };
 
         // Build content array for this message.
         let mut content: Vec<Value> = Vec::new();
+        let mut content_stable: Vec<bool> = Vec::new();
         // A signed thought is replayed first, on the assistant turn that produced it: Anthropic
         // requires the thinking block to precede that turn's text and tool_use blocks, and refuses
         // a replayed block that does not carry the signature it minted.
@@ -798,14 +790,22 @@ fn build_request_body(request: &CompletionRequest, thinking: ThinkingConfig) -> 
                         "thinking": text,
                         "signature": signature,
                     }));
+                    content_stable.push(false);
                 }
             }
         }
         for block in &message.blocks {
             match block {
-                Block::Text { text, .. } => {
+                Block::Text { text, trust } => {
                     if !text.is_empty() {
-                        content.push(json!({"type": "text", "text": text}));
+                        let wire_text = if post_prefix_system {
+                            format!("<system-context>\n{text}\n</system-context>")
+                        } else {
+                            text.clone()
+                        };
+                        let is_volatile = post_prefix_system && *trust == Trust::External;
+                        content.push(json!({"type": "text", "text": wire_text}));
+                        content_stable.push(!is_volatile);
                     }
                 }
                 Block::Image { source, .. } => {
@@ -820,6 +820,7 @@ fn build_request_body(request: &CompletionRequest, thinking: ThinkingConfig) -> 
                             content.push(json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}}));
                         }
                     }
+                    content_stable.push(true);
                 }
                 Block::ToolCall { call } => {
                     content.push(json!({
@@ -828,6 +829,7 @@ fn build_request_body(request: &CompletionRequest, thinking: ThinkingConfig) -> 
                         "name": crate::openai::wire_name(&call.name),
                         "input": call.arguments,
                     }));
+                    content_stable.push(true);
                 }
                 Block::ToolResult {
                     call,
@@ -845,6 +847,7 @@ fn build_request_body(request: &CompletionRequest, thinking: ThinkingConfig) -> 
                         block["is_error"] = json!(true);
                     }
                     content.push(block);
+                    content_stable.push(true);
                 }
                 // A thinking block is only legal on the wire with the signature Anthropic minted
                 // for it — an unsigned one is an HTTP 400 — and it is already emitted above, ahead
@@ -865,17 +868,35 @@ fn build_request_body(request: &CompletionRequest, thinking: ThinkingConfig) -> 
         }
 
         // Merge with previous if same role.
-        if let Some(last) = messages.last_mut()
+        let (msg_idx, base_idx) = if let Some(last) = messages.last_mut()
             && last.get("role").and_then(Value::as_str) == Some(role)
             && let Some(arr) = last.get_mut("content").and_then(Value::as_array_mut)
         {
+            let base = arr.len();
             arr.extend(content);
-            continue;
+            (messages.len() - 1, base)
+        } else {
+            let idx = messages.len();
+            messages.push(json!({"role": role, "content": content}));
+            (idx, 0)
+        };
+        for (offset, stable) in content_stable.into_iter().enumerate() {
+            if stable {
+                last_stable_block = Some((msg_idx, base_idx + offset));
+            }
         }
-        messages.push(json!({"role": role, "content": content}));
     }
 
-    if !messages.is_empty() {
+    if let Some((msg_idx, block_idx)) = last_stable_block {
+        if let Some(arr) = messages
+            .get_mut(msg_idx)
+            .and_then(|msg| msg.get_mut("content"))
+            .and_then(Value::as_array_mut)
+            && let Some(block) = arr.get_mut(block_idx)
+        {
+            block["cache_control"] = cache_control();
+        }
+    } else if !messages.is_empty() {
         mark_transcript_breakpoint(&mut messages);
     }
 
@@ -2038,30 +2059,36 @@ mod tests {
 
     #[test]
     fn every_refused_status_maps_to_the_variant_the_sibling_provider_uses() {
-        let transient = |status: u16| {
+        let classify = |status: u16| {
             rejection(
                 reqwest::StatusCode::from_u16(status).unwrap(),
                 "nope",
                 ENDPOINT,
             )
         };
-        // The same statuses `OpenAiProvider` answers with `ProviderTransient`: the provider's side,
-        // or a credential the operator can fix, never the transcript.
-        for status in [400, 401, 403, 404, 422, 500, 502, 529] {
-            let err = transient(status);
+        for status in [408, 429, 500, 502, 503, 529] {
+            let err = classify(status);
             assert!(
                 matches!(err, VikramError::ProviderTransient(_)),
-                "{status} must be transient so it can be retried, got {err:?}"
+                "{status} must be transient so it can fail over, got {err:?}"
             );
         }
-        // The ones it answers with `ProviderRejected`: this turn is over.
-        for status in [402, 429] {
-            let err = transient(status);
+        for status in [400, 401, 402, 403, 404, 422] {
+            let err = classify(status);
             assert!(
                 matches!(err, VikramError::ProviderRejected(_)),
                 "{status} must be a final refusal, got {err:?}"
             );
         }
+        let billing_429 = rejection(
+            reqwest::StatusCode::from_u16(429).unwrap(),
+            r#"{"error":{"message":"You exceeded your current quota"}}"#,
+            ENDPOINT,
+        );
+        assert!(
+            matches!(billing_429, VikramError::ProviderRejected(_)),
+            "billing 429 must be rejected, got {billing_429:?}"
+        );
     }
 
     #[test]
@@ -2751,5 +2778,57 @@ mod tests {
 
         assert_eq!(usage.cache_read_tokens, Some(300));
         assert_eq!(usage.cache_hit_rate(), Some(0.75));
+    }
+
+    #[test]
+    fn volatile_suffix_does_not_alter_system_or_steal_transcript_breakpoint() {
+        let mut req_a = request(vec![
+            Message::text(Role::System, "static prefix", Trust::Host),
+            Message::user("hello"),
+            Message::text(Role::System, "Date: 2026-12-09 12:00", Trust::External),
+            Message::text(Role::System, "Git churn: 1 modified", Trust::External),
+        ]);
+        req_a.prefix_len = 1;
+
+        let mut req_b = request(vec![
+            Message::text(Role::System, "static prefix", Trust::Host),
+            Message::user("hello"),
+            Message::text(Role::System, "Date: 2026-12-09 12:01", Trust::External),
+            Message::text(Role::System, "Git churn: 2 modified", Trust::External),
+        ]);
+        req_b.prefix_len = 1;
+
+        let body_a = plain_body(&req_a);
+        let body_b = plain_body(&req_b);
+
+        assert_eq!(
+            body_a["system"], body_b["system"],
+            "volatile suffix must never alter body[\"system\"]"
+        );
+        assert_eq!(
+            body_a["system"],
+            json!([{
+                "type": "text",
+                "text": "static prefix",
+                "cache_control": {"type": "ephemeral"},
+            }])
+        );
+        let content_a = body_a["messages"][0]["content"]
+            .as_array()
+            .expect("user content blocks");
+        assert_eq!(content_a.len(), 3, "{content_a:?}");
+        assert_eq!(
+            content_a[0]["cache_control"],
+            json!({"type": "ephemeral"}),
+            "transcript breakpoint stays on the stable user block before volatile suffix"
+        );
+        assert!(content_a[1].get("cache_control").is_none());
+        assert!(content_a[2].get("cache_control").is_none());
+        assert!(
+            content_a[1]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Date: 2026-12-09 12:00")
+        );
     }
 }

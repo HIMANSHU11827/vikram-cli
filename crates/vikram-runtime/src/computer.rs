@@ -362,6 +362,40 @@ fn run_raw(
         });
     }
 
+    fn spawn_pipe_reader<R: Read + Send + 'static>(
+        pipe: Option<R>,
+    ) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        match pipe {
+            Some(mut pipe) => {
+                std::thread::spawn(move || {
+                    let mut buffer = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    let cap = MAX_HELPER_OUTPUT as usize;
+                    loop {
+                        match pipe.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let room = cap.saturating_sub(buffer.len());
+                                if room > 0 {
+                                    buffer.extend_from_slice(&chunk[..n.min(room)]);
+                                }
+                            }
+                        }
+                    }
+                    let _ = tx.send(buffer);
+                });
+            }
+            None => {
+                let _ = tx.send(Vec::new());
+            }
+        }
+        rx
+    }
+
+    let out_rx = spawn_pipe_reader(child.stdout.take());
+    let err_rx = spawn_pipe_reader(child.stderr.take());
+
     let deadline = Instant::now() + timeout;
     let status: ExitStatus = loop {
         match child.try_wait() {
@@ -381,37 +415,6 @@ fn run_raw(
         }
     };
 
-    // Drain the pipes on their own threads with a deadline instead of `wait_with_output`: a helper
-    // that leaves a grandchild holding stdout open keeps that call blocked forever even though the
-    // child we spawned has already exited.
-    let (out_tx, out_rx) = std::sync::mpsc::channel();
-    let (err_tx, err_rx) = std::sync::mpsc::channel();
-    // Detached readers: the scope must not join them, or a grandchild holding the pipe would block
-    // this call exactly like `wait_with_output` did. They exit when the pipe finally closes.
-    match child.stdout.take() {
-        Some(pipe) => {
-            std::thread::spawn(move || {
-                let mut buffer = Vec::new();
-                let _ = pipe.take(MAX_HELPER_OUTPUT).read_to_end(&mut buffer);
-                let _ = out_tx.send(buffer);
-            });
-        }
-        None => {
-            let _ = out_tx.send(Vec::new());
-        }
-    }
-    match child.stderr.take() {
-        Some(pipe) => {
-            std::thread::spawn(move || {
-                let mut buffer = Vec::new();
-                let _ = pipe.take(MAX_HELPER_OUTPUT).read_to_end(&mut buffer);
-                let _ = err_tx.send(buffer);
-            });
-        }
-        None => {
-            let _ = err_tx.send(Vec::new());
-        }
-    }
     let drain_deadline = Instant::now() + Duration::from_secs(1);
     let collect = |rx: std::sync::mpsc::Receiver<Vec<u8>>| {
         rx.recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
@@ -2980,5 +2983,25 @@ mod tests {
         assert_eq!(&rgba[3..4], &[255]);
         assert_eq!(rgba_to_rgb(&rgba).expect("whole pixels"), rgb);
         assert!(rgba_to_rgb(&rgba[..5]).is_none(), "not whole pixels");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_raw_drains_large_stdout_without_pipe_deadlock() {
+        let started = Instant::now();
+        let output = run_raw(
+            "sh",
+            &["-c", "yes x | head -c 200000"],
+            None,
+            Duration::from_secs(5),
+            None,
+        )
+        .expect(">128 KB stdout must complete without deadlocking");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "command should finish promptly, not wait for timeout"
+        );
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout.len(), 200_000);
     }
 }

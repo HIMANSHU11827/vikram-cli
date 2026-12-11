@@ -288,22 +288,108 @@ impl MemoryStore {
         Q: AsRef<str>,
         S: AsRef<str>,
     {
-        let query = query.as_ref();
+        let query = query.as_ref().trim();
         let scope = scope.as_ref();
+        if query.is_empty() {
+            return self.list(scope);
+        }
         let conn = self.lock();
-        let mut stmt = conn
-            .prepare("SELECT key, value FROM memory WHERE scope = ?1 AND status = 'active' ORDER BY key ASC")
-            .map_err(|e| RuntimeError::Store(e.to_string()))?;
-        let mut rows = stmt
-            .query_map(params![scope], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(|e| RuntimeError::Store(e.to_string()))?;
-        let collected = read_pairs(&mut rows)?;
-        Ok(collected
+        struct Row {
+            id: String,
+            key: String,
+            value: String,
+            updated_ms: u64,
+            importance: f64,
+            embedding: Option<Vec<u8>>,
+        }
+        let rows: Vec<Row> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, key, value, updated_ms, COALESCE(importance, 0.5), embedding
+                     FROM memory
+                     WHERE scope = ?1 AND status = 'active'
+                     ORDER BY key ASC",
+                )
+                .map_err(|e| RuntimeError::Store(e.to_string()))?;
+            let mapped = stmt
+                .query_map(params![scope], |row| {
+                    Ok(Row {
+                        id: row.get(0)?,
+                        key: row.get(1)?,
+                        value: row.get(2)?,
+                        updated_ms: row.get::<_, i64>(3)? as u64,
+                        importance: row.get(4)?,
+                        embedding: row.get(5)?,
+                    })
+                })
+                .map_err(|e| RuntimeError::Store(e.to_string()))?;
+            mapped
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| RuntimeError::Store(e.to_string()))?
+        };
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let query_lower = query.to_lowercase();
+        let mut terms: Vec<String> = query_lower
+            .split_whitespace()
+            .map(|token| token.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-'))
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if terms.is_empty() {
+            terms.push(query_lower.clone());
+        }
+        let distinct_terms: HashSet<String> = terms.iter().cloned().collect();
+        let bm25 = fts_or_like_scores(&conn, &terms).unwrap_or_default();
+        let query_embedding = embed::embed(query);
+        let now = now_ms();
+        let opts = HybridOptions::default();
+        let w = opts.weights;
+
+        let mut scored: Vec<(f64, String, String)> = rows
             .into_iter()
-            .filter(|(k, v)| k.contains(query) || v.contains(query))
-            .collect())
+            .filter_map(|row| {
+                let haystack = format!("{} {}", row.key.to_lowercase(), row.value.to_lowercase());
+                let exact_sub = haystack.contains(&query_lower);
+                let hits = distinct_terms
+                    .iter()
+                    .filter(|term| haystack.contains(term.as_str()))
+                    .count();
+                let b = bm25.get(&row.id).copied().unwrap_or(0.0);
+                if !exact_sub && hits == 0 && b <= 0.0 {
+                    return None;
+                }
+                let overlap = if exact_sub && hits == 0 {
+                    1.0
+                } else {
+                    hits as f64 / distinct_terms.len().max(1) as f64
+                };
+                let recency = recency_importance_score(
+                    row.updated_ms,
+                    row.importance,
+                    now,
+                    opts.recency_half_life_days,
+                );
+                let cosine = row
+                    .embedding
+                    .as_deref()
+                    .and_then(|blob| cosine_from_blob(&query_embedding, blob));
+                let score = w.bm25 * b
+                    + w.overlap * overlap
+                    + w.recency_importance * recency
+                    + w.cosine * cosine.unwrap_or(0.0);
+                Some((score, row.key, row.value))
+            })
+            .collect();
+
+        scored.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        Ok(scored.into_iter().map(|(_, k, v)| (k, v)).collect())
     }
 
     /// Record which shared shelves a session may recall: its `user:<id>` and
@@ -1238,6 +1324,41 @@ mod tests {
         assert_eq!(hits[0].0, "alpha");
         let hits = store.search("beta", "global").unwrap();
         assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn search_is_case_insensitive_and_uses_fts5_hybrid_ranking() {
+        let store = MemoryStore::open_in_memory().unwrap();
+        store
+            .save("lang", "Prefers Rust over JavaScript", "global")
+            .unwrap();
+        store
+            .save("deploy_note", "Deploy the payment gateway", "global")
+            .unwrap();
+        store
+            .save("gateway_only", "Gateway health check endpoint", "global")
+            .unwrap();
+
+        let rust_hits = store.search("rust", "global").unwrap();
+        assert_eq!(rust_hits.len(), 1);
+        assert_eq!(rust_hits[0].0, "lang");
+
+        let upper_hits = store.search("RUST", "global").unwrap();
+        assert_eq!(upper_hits.len(), 1);
+        assert_eq!(upper_hits[0].0, "lang");
+
+        // Porter stemmer via FTS5 matches "deploying" to "Deploy".
+        let stem_hits = store.search("deploying", "global").unwrap();
+        assert!(
+            stem_hits.iter().any(|(k, _)| k == "deploy_note"),
+            "FTS5 stemming should match: {stem_hits:?}"
+        );
+
+        // Multi-term query ranks the entry matching both terms above a single-term match.
+        let ranked = store.search("deploy gateway", "global").unwrap();
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].0, "deploy_note");
+        assert_eq!(ranked[1].0, "gateway_only");
     }
 
     #[test]

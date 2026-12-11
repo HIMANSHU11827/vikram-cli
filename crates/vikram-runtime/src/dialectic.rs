@@ -146,6 +146,10 @@ pub struct Insight {
     /// insights built outside the engine (and legacy persisted entries).
     #[serde(default)]
     pub last_seen_turn: u64,
+    /// Wall-clock timestamp (Unix ms) when this insight was last evidenced. `0`
+    /// for insights built outside the engine or legacy persisted entries.
+    #[serde(default)]
+    pub last_seen_ms: u64,
 }
 
 impl Insight {
@@ -158,6 +162,7 @@ impl Insight {
             confidence: confidence_for(1),
             source,
             last_seen_turn: 0,
+            last_seen_ms: 0,
         }
     }
 
@@ -181,17 +186,37 @@ const DECAY_FLOOR: f64 = 0.05;
 /// Effective confidence below which an insight is treated as forgotten: hidden
 /// from the supplement and evicted from storage on the next persist.
 const FORGOTTEN_CONFIDENCE: f64 = 0.15;
+/// Moods are transient, so `Tone` insights decay faster than durable preferences
+/// (every 2 turns -> forgotten within 6 turns, and expired after 4 wall-clock hours).
+const TONE_DECAY_TURNS: u64 = 2;
+const TONE_DECAY_FACTOR: f64 = 0.6;
+const TONE_MAX_AGE_MS: u64 = 4 * 60 * 60 * 1000;
 
 fn effective_confidence(insight: &Insight, turn_count: u64, window: u64) -> f64 {
+    effective_confidence_at(insight, turn_count, window, crate::types::now_ms())
+}
+
+fn effective_confidence_at(insight: &Insight, turn_count: u64, window: u64, now_ms: u64) -> f64 {
     if window == 0 {
         return insight.confidence;
     }
+    if insight.kind == InsightKind::Tone
+        && insight.last_seen_ms > 0
+        && now_ms.saturating_sub(insight.last_seen_ms) >= TONE_MAX_AGE_MS
+    {
+        return DECAY_FLOOR;
+    }
+    let (effective_window, factor) = if insight.kind == InsightKind::Tone {
+        (window.min(TONE_DECAY_TURNS), TONE_DECAY_FACTOR)
+    } else {
+        (window, DECAY_FACTOR)
+    };
     let age = turn_count.saturating_sub(insight.last_seen_turn);
-    let periods = (age / window).min(64) as i32;
+    let periods = (age / effective_window).min(64) as i32;
     if periods == 0 {
         return insight.confidence;
     }
-    (insight.confidence * DECAY_FACTOR.powi(periods)).max(DECAY_FLOOR)
+    (insight.confidence * factor.powi(periods)).max(DECAY_FLOOR)
 }
 
 /// Aggregate count of corrections on one topic. Persisted under
@@ -656,6 +681,7 @@ pub fn extract_cross_turn_insights(history: &[String]) -> Vec<Insight> {
                     .cloned()
                     .unwrap_or_default(),
                 last_seen_turn: 0,
+                last_seen_ms: 0,
             });
         }
     }
@@ -672,6 +698,7 @@ pub fn extract_cross_turn_insights(history: &[String]) -> Vec<Insight> {
                 confidence: confidence_for(history.len() as u32),
                 source: history[0].clone(),
                 last_seen_turn: 0,
+                last_seen_ms: 0,
             });
         } else if avg > 200 {
             out.push(Insight {
@@ -682,6 +709,7 @@ pub fn extract_cross_turn_insights(history: &[String]) -> Vec<Insight> {
                 confidence: confidence_for(history.len() as u32),
                 source: history[0].clone(),
                 last_seen_turn: 0,
+                last_seen_ms: 0,
             });
         }
     }
@@ -714,6 +742,7 @@ pub fn extract_cross_turn_insights(history: &[String]) -> Vec<Insight> {
             confidence: confidence_for(count as u32),
             source: (*first).clone(),
             last_seen_turn: 0,
+            last_seen_ms: 0,
         });
     }
 
@@ -857,6 +886,8 @@ pub struct DialecticEngine {
 struct DialecticState {
     turn_count: u64,
     history: VecDeque<String>,
+    /// User turns accumulated since the last extraction run so cadence > 1 never drops turns.
+    pending_turns: Vec<(u64, String)>,
     insights: BTreeMap<(InsightKind, String), Insight>,
     /// Correction frequency per topic, for aggregate promotion to USER.md.
     corrections: BTreeMap<String, CorrectionStat>,
@@ -899,18 +930,23 @@ impl DialecticEngine {
         let mut state = self.lock();
         state.turn_count += 1;
         let turn_number = state.turn_count;
+        let max_depth = self.config.depth.max(1);
         state.history.push_back(user_text.to_owned());
-        while state.history.len() > self.config.depth.max(1) {
+        while state.history.len() > max_depth {
             state.history.pop_front();
+        }
+        state
+            .pending_turns
+            .push((turn_number, user_text.to_owned()));
+        if state.pending_turns.len() > max_depth {
+            let excess = state.pending_turns.len() - max_depth;
+            state.pending_turns.drain(0..excess);
         }
         let mut out = self.track_correction_locked(&mut state, user_text, turn_number);
         if !self.should_run(turn_number) {
             return out;
         }
-        let history: Vec<String> = state.history.iter().cloned().collect();
-        let mut fresh = extract_insights(user_text);
-        fresh.extend(extract_cross_turn_insights(&history));
-        out.extend(self.merge_locked(&mut state, fresh, turn_number));
+        out.extend(self.extract_pending_locked(&mut state, turn_number));
         out
     }
 
@@ -922,16 +958,34 @@ impl DialecticEngine {
         let mut state = self.lock();
         state.turn_count += 1;
         let turn_number = state.turn_count;
+        let max_depth = self.config.depth.max(1);
         state.history.push_back(user_text.to_owned());
-        while state.history.len() > self.config.depth.max(1) {
+        while state.history.len() > max_depth {
             state.history.pop_front();
         }
+        state
+            .pending_turns
+            .push((turn_number, user_text.to_owned()));
+        if state.pending_turns.len() > max_depth {
+            let excess = state.pending_turns.len() - max_depth;
+            state.pending_turns.drain(0..excess);
+        }
         let mut out = self.track_correction_locked(&mut state, user_text, turn_number);
-        let history: Vec<String> = state.history.iter().cloned().collect();
-        let mut fresh = extract_insights(user_text);
-        fresh.extend(extract_cross_turn_insights(&history));
-        out.extend(self.merge_locked(&mut state, fresh, turn_number));
+        out.extend(self.extract_pending_locked(&mut state, turn_number));
         out
+    }
+
+    fn extract_pending_locked(&self, state: &mut DialecticState, turn_number: u64) -> Vec<Insight> {
+        let pending = std::mem::take(&mut state.pending_turns);
+        let history: Vec<String> = state.history.iter().cloned().collect();
+        let mut extracted = Vec::new();
+        for (pending_turn, text) in pending {
+            let fresh = extract_insights(&text);
+            extracted.extend(self.merge_locked(state, fresh, pending_turn));
+        }
+        let cross = extract_cross_turn_insights(&history);
+        extracted.extend(self.merge_locked(state, cross, turn_number));
+        extracted
     }
 
     fn merge_locked(
@@ -940,10 +994,12 @@ impl DialecticEngine {
         fresh: Vec<Insight>,
         turn_number: u64,
     ) -> Vec<Insight> {
+        let now_ms = crate::types::now_ms();
         let mut extracted = Vec::new();
         for mut insight in fresh {
             extracted.push(insight.clone());
             insight.last_seen_turn = turn_number;
+            insight.last_seen_ms = now_ms;
             match state.insights.get_mut(&(insight.kind, insight.key.clone())) {
                 Some(existing) => {
                     if insight.evidence > 1 {
@@ -956,6 +1012,7 @@ impl DialecticEngine {
                         existing.bump();
                     }
                     existing.last_seen_turn = turn_number;
+                    existing.last_seen_ms = now_ms;
                 }
                 None => {
                     state
@@ -1008,6 +1065,7 @@ impl DialecticEngine {
             "repeated correction on {topic} ({}x): {}",
             stat.count, stat.excerpt
         );
+        let now_ms = crate::types::now_ms();
         let insight = Insight {
             kind: InsightKind::Preference,
             key: format!("correction-{topic}"),
@@ -1016,11 +1074,13 @@ impl DialecticEngine {
             confidence: confidence_for(stat.count),
             source: stat.excerpt.clone(),
             last_seen_turn: turn_number,
+            last_seen_ms: now_ms,
         };
         match state.insights.get_mut(&(insight.kind, insight.key.clone())) {
             Some(existing) => {
                 existing.bump();
                 existing.last_seen_turn = turn_number;
+                existing.last_seen_ms = now_ms;
             }
             None => {
                 state
@@ -1197,6 +1257,19 @@ impl DialecticEngine {
     /// counter (e.g. at boot). Returns how many entries were loaded.
     pub fn load_from(&self, store: &MemoryStore) -> usize {
         self.load_from_scope(store, DIALECTIC_SCOPE)
+    }
+
+    /// Clear in-memory state and load the dialectic model for a different active identity.
+    pub fn reset_for_identity(
+        &self,
+        store: &MemoryStore,
+        identity: &vikram_store::ActiveIdentity,
+    ) -> usize {
+        {
+            let mut state = self.lock();
+            *state = DialecticState::default();
+        }
+        self.load_for_identity(store, identity)
     }
 
     /// Load the model that belongs to one account, falling back to the legacy un-scoped entries
@@ -1909,5 +1982,127 @@ mod tests {
                 .any(|i| i.kind == InsightKind::Tone),
             "an un-re-evidenced tone is forgotten with the rest of the model"
         );
+    }
+
+    #[test]
+    fn cadence_extracts_accumulated_turns_without_dropping_turns_between_runs() {
+        let engine = DialecticEngine::new(DialecticConfig {
+            cadence_turns: 3,
+            user_file_path: Some(PathBuf::from("/nonexistent/vikram-dialectic-test/USER.md")),
+            ..DialecticConfig::default()
+        });
+        assert!(engine.observe_turn("I prefer Rust").is_empty());
+        assert!(
+            engine
+                .observe_turn("My goal is to ship on Friday")
+                .is_empty()
+        );
+        let extracted = engine.observe_turn("check the build logs");
+        assert!(
+            extracted
+                .iter()
+                .any(|i| i.kind == InsightKind::Preference && i.value.contains("Rust")),
+            "turn 1 preference must not be dropped: {extracted:?}"
+        );
+        assert!(
+            extracted
+                .iter()
+                .any(|i| i.kind == InsightKind::Goal && i.value.contains("ship on Friday")),
+            "turn 2 goal must not be dropped: {extracted:?}"
+        );
+        let stored = engine.insights();
+        assert!(stored.iter().any(|i| i.key == "rust"));
+        assert!(stored.iter().any(|i| i.key == "ship-on-friday"));
+    }
+
+    #[test]
+    fn tone_clears_quickly_under_default_decay_and_expires_after_four_hours() {
+        let engine = DialecticEngine::new(DialecticConfig {
+            cadence_turns: 1,
+            decay_after_turns: 12,
+            user_file_path: Some(PathBuf::from("/nonexistent/vikram-dialectic-test/USER.md")),
+            ..DialecticConfig::default()
+        });
+        engine.observe_turn("i'm frustrated with the flaky test");
+        engine.observe_turn("I prefer concise diffs");
+        assert!(
+            engine
+                .decayed_insights()
+                .iter()
+                .any(|i| i.kind == InsightKind::Tone)
+        );
+
+        for text in [
+            "check the migration script",
+            "update the parser module",
+            "rename the helper struct",
+            "inspect the router config",
+            "verify the cache header",
+        ] {
+            engine.observe_turn(text);
+        }
+        assert!(
+            !engine
+                .decayed_insights()
+                .iter()
+                .any(|i| i.kind == InsightKind::Tone),
+            "tone must clear within 6 turns even when decay_after_turns is 12"
+        );
+        assert!(
+            engine
+                .decayed_insights()
+                .iter()
+                .any(|i| i.kind == InsightKind::Preference && i.key == "concise-diffs"),
+            "durable preferences must still survive under the 12-turn window"
+        );
+
+        let mut tone = Insight::new(
+            InsightKind::Tone,
+            "tone:frustrated".into(),
+            "operator described feeling frustrated".into(),
+            "i'm frustrated".into(),
+        );
+        tone.last_seen_turn = 10;
+        tone.last_seen_ms = 1_000_000;
+        assert!(
+            effective_confidence_at(&tone, 10, 12, 1_000_000 + 3 * 3_600_000)
+                >= FORGOTTEN_CONFIDENCE
+        );
+        assert!(
+            effective_confidence_at(&tone, 10, 12, 1_000_000 + TONE_MAX_AGE_MS)
+                < FORGOTTEN_CONFIDENCE
+        );
+    }
+
+    #[test]
+    fn reset_for_identity_wipes_previous_state_and_loads_target_identity() {
+        let store = MemoryStore::open_in_memory().unwrap();
+        let alice_id = identity("user-a", "prof-a");
+        let bob_id = identity("user-b", "prof-b");
+
+        let bob_seed = engine();
+        bob_seed.observe_turn_forced("I prefer spaces");
+        bob_seed.persist_for_identity(&store, &bob_id);
+
+        let live = DialecticEngine::new(DialecticConfig {
+            cadence_turns: 3,
+            user_file_path: Some(PathBuf::from("/nonexistent/vikram-dialectic-test/USER.md")),
+            ..DialecticConfig::default()
+        });
+        live.observe_turn_forced("I prefer tabs");
+        live.observe_turn("My goal is to finish alice task");
+        assert!(live.insights().iter().any(|i| i.key == "tabs"));
+
+        let loaded = live.reset_for_identity(&store, &bob_id);
+        assert_eq!(loaded, 1);
+        let insights = live.insights();
+        assert_eq!(insights.len(), 1);
+        assert_eq!(insights[0].key, "spaces");
+        assert_eq!(live.turn_count(), 1);
+
+        let cleared = live.reset_for_identity(&store, &alice_id);
+        assert_eq!(cleared, 0);
+        assert!(live.insights().is_empty());
+        assert_eq!(live.turn_count(), 0);
     }
 }

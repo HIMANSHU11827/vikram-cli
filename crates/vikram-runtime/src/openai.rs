@@ -176,6 +176,21 @@ fn retryable_status(status: reqwest::StatusCode) -> bool {
     matches!(status.as_u16(), 408 | 425 | 429) || status.is_server_error()
 }
 
+pub(crate) fn classify_http_error(
+    status: reqwest::StatusCode,
+    body: &str,
+    text: String,
+) -> VikramError {
+    if credit_exhausted(body) {
+        return VikramError::ProviderRejected(text);
+    }
+    if retryable_status(status) {
+        VikramError::ProviderTransient(text)
+    } else {
+        VikramError::ProviderRejected(text)
+    }
+}
+
 /// Exponential backoff with a ceiling: 0.5s, 1s, 2s, then 4s.
 pub(crate) fn backoff(attempt: u32) -> Duration {
     let factor = 2u64.saturating_pow(attempt.saturating_sub(1)).min(8);
@@ -657,7 +672,6 @@ impl Provider for OpenAiProvider {
                             object.remove(field);
                             continue;
                         }
-                        let billing = status.as_u16() == 402 || credit_exhausted(&reply);
                         match retry_decision(status, &reply, wait, attempt) {
                             Retry::After(delay) => {
                                 // The wait is the provider's, not the model's, and an interface that
@@ -685,11 +699,7 @@ impl Provider for OpenAiProvider {
                                     ));
                                 }
                                 let _ = tx
-                                    .send(Err(if billing || status.as_u16() == 429 {
-                                        VikramError::ProviderRejected(text)
-                                    } else {
-                                        VikramError::ProviderTransient(text)
-                                    }))
+                                    .send(Err(classify_http_error(status, &reply, text)))
                                     .await;
                                 return;
                             }
@@ -1156,10 +1166,11 @@ fn parse_sse_line(line: &str, state: &mut StreamState) -> Option<Vec<ProviderEve
         state.error = Some(summarize_stream_error(error));
         return Some(Vec::new());
     }
-    let finish_reason = value
-        .get("choices")
-        .and_then(Value::as_array)
-        .and_then(|choices| choices.first())
+    let choices = value.get("choices").and_then(Value::as_array);
+    let first_choice = choices.and_then(|choices| choices.first());
+    let choices_empty = choices.is_none_or(Vec::is_empty);
+
+    let finish_reason = first_choice
         .and_then(|choice| choice.get("finish_reason"))
         .and_then(Value::as_str);
     if finish_reason == Some("error") {
@@ -1172,6 +1183,7 @@ fn parse_sse_line(line: &str, state: &mut StreamState) -> Option<Vec<ProviderEve
         state.finish_reason = Some(reason.to_owned());
     }
 
+    let mut reported_usage: Option<Usage> = None;
     if let Some(usage) = value.get("usage").filter(|v| !v.is_null()) {
         let reported = Usage {
             input_tokens: usage.get("prompt_tokens").and_then(Value::as_u64),
@@ -1187,69 +1199,67 @@ fn parse_sse_line(line: &str, state: &mut StreamState) -> Option<Vec<ProviderEve
             cache_creation_tokens: None,
         };
         if reported.is_reported() {
-            if !state.calls.is_empty() {
-                state.reported = reported;
-                state.finish = Some(reported);
-                return None;
-            }
             state.reported = reported;
-            let mut events = Vec::new();
-            if let Some(note) = truncation_note(state) {
-                events.push(note);
-            }
-            events.push(ProviderEvent::Finished {
-                input_tokens: reported.input_tokens,
-                output_tokens: reported.output_tokens,
-            });
-            return Some(events);
+            state.finish = Some(reported);
+            reported_usage = Some(reported);
         }
     }
-
-    let delta = value
-        .get("choices")
-        .and_then(Value::as_array)
-        .and_then(|choices| choices.first())
-        .and_then(|choice| choice.get("delta"))?;
 
     let mut events = Vec::new();
-    // Reasoning/thinking deltas (provider-dependent field names).
-    for field in ["reasoning_content", "reasoning", "thinking"] {
-        if let Some(thought) = delta.get(field).and_then(Value::as_str)
-            && !thought.is_empty()
-        {
-            events.push(ProviderEvent::ThinkingDelta(thought.to_owned()));
+    if let Some(delta) = first_choice.and_then(|choice| choice.get("delta")) {
+        // Reasoning/thinking deltas (provider-dependent field names).
+        for field in ["reasoning_content", "reasoning", "thinking"] {
+            if let Some(thought) = delta.get(field).and_then(Value::as_str)
+                && !thought.is_empty()
+            {
+                events.push(ProviderEvent::ThinkingDelta(thought.to_owned()));
+            }
         }
-    }
-    if let Some(content) = delta.get("content").and_then(Value::as_str)
-        && !content.is_empty()
-    {
-        events.push(ProviderEvent::TextDelta(content.to_owned()));
+        if let Some(content) = delta.get("content").and_then(Value::as_str)
+            && !content.is_empty()
+        {
+            events.push(ProviderEvent::TextDelta(content.to_owned()));
+        }
+
+        if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+            for (fallback_index, call) in calls.iter().enumerate() {
+                let index = call
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .map(|i| i as usize)
+                    .unwrap_or(fallback_index);
+                let entry = state.calls.entry(index).or_default();
+                if let Some(id) = call.get("id").and_then(Value::as_str)
+                    && !id.is_empty()
+                {
+                    entry.id = Some(id.to_owned());
+                }
+                if let Some(function) = call.get("function") {
+                    if let Some(name) = function.get("name").and_then(Value::as_str)
+                        && !name.is_empty()
+                    {
+                        entry.name = Some(from_wire_name(name));
+                    }
+                    if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
+                        entry.arguments.push_str(arguments);
+                    }
+                }
+            }
+        }
     }
 
-    if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
-        for (fallback_index, call) in calls.iter().enumerate() {
-            let index = call
-                .get("index")
-                .and_then(Value::as_u64)
-                .map(|i| i as usize)
-                .unwrap_or(fallback_index);
-            let entry = state.calls.entry(index).or_default();
-            if let Some(id) = call.get("id").and_then(Value::as_str)
-                && !id.is_empty()
-            {
-                entry.id = Some(id.to_owned());
-            }
-            if let Some(function) = call.get("function") {
-                if let Some(name) = function.get("name").and_then(Value::as_str)
-                    && !name.is_empty()
-                {
-                    entry.name = Some(from_wire_name(name));
-                }
-                if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
-                    entry.arguments.push_str(arguments);
-                }
-            }
+    if let Some(reported) = reported_usage
+        && (choices_empty || finish_reason.is_some())
+        && state.calls.is_empty()
+    {
+        state.finish = None;
+        if let Some(note) = truncation_note(state) {
+            events.push(note);
         }
+        events.push(ProviderEvent::Finished {
+            input_tokens: reported.input_tokens,
+            output_tokens: reported.output_tokens,
+        });
     }
 
     if events.is_empty() {
@@ -1268,16 +1278,18 @@ fn truncation_note(state: &mut StreamState) -> Option<ProviderEvent> {
         return None;
     }
     let note = match state.finish_reason.as_deref() {
-        Some("length") => {
-            "\n[response truncated: the model reached its output-token limit (`length`)]"
-        }
-        Some("content_filter") => {
-            "\n[response withheld: the provider's content filter stopped it (`content_filter`)]"
-        }
+        Some("length") => format!(
+            "\n{} the model reached its output-token limit (`length`)]",
+            crate::turn::TRUNCATION_MARKER
+        ),
+        Some("content_filter") => format!(
+            "\n{} the provider's content filter stopped it (`content_filter`)]",
+            crate::turn::WITHHELD_MARKER
+        ),
         _ => return None,
     };
     state.truncation_noted = true;
-    Some(ProviderEvent::TextDelta(note.to_owned()))
+    Some(ProviderEvent::TextDelta(note))
 }
 
 /// What the model reads when its own call could not be read: the tool it asked for, the parser's
@@ -2522,14 +2534,14 @@ mod tests {
         .expect("the loopback server answers inside the timeout");
 
         match events.last() {
-            Some(Err(VikramError::ProviderRejected(text))) => {
+            Some(Err(VikramError::ProviderTransient(text))) => {
                 assert!(text.contains("rate limited"), "{text}");
                 assert!(
                     text.contains("wait of at least 1m"),
                     "the server's requested wait must be named: {text}"
                 );
             }
-            other => panic!("expected a final refusal, got {other:?}"),
+            other => panic!("expected a transient rate-limit error, got {other:?}"),
         }
     }
 
@@ -2615,5 +2627,73 @@ mod tests {
 
         assert_eq!(usage.cached_prompt_tokens, Some(300));
         assert_eq!(usage.cache_hit_rate(), Some(0.75));
+    }
+
+    #[test]
+    fn intermediate_chunk_with_usage_and_delta_does_not_finish_prematurely() {
+        let mut pending = stream_state();
+        let first = parse_sse_line(
+            r#"data: {"choices":[{"delta":{"content":"hello "},"finish_reason":null}],"usage":{"prompt_tokens":10,"completion_tokens":1}}"#,
+            &mut pending,
+        )
+        .expect("delta emits text");
+        assert_eq!(first, vec![ProviderEvent::TextDelta("hello ".into())]);
+
+        let second = parse_sse_line(
+            r#"data: {"choices":[{"delta":{"content":"world"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2}}"#,
+            &mut pending,
+        )
+        .expect("final chunk emits delta then finish");
+        assert_eq!(
+            second,
+            vec![
+                ProviderEvent::TextDelta("world".into()),
+                ProviderEvent::Finished {
+                    input_tokens: Some(10),
+                    output_tokens: Some(2),
+                },
+            ]
+        );
+        assert!(
+            parse_sse_line("data: [DONE]", &mut pending)
+                .expect("done flushes")
+                .is_empty(),
+            "done after already-emitted finish must not emit a duplicate Finished"
+        );
+    }
+
+    #[test]
+    fn http_error_classification_separates_transient_failover_from_client_rejection() {
+        for status in [408, 429, 500, 502, 503, 529] {
+            let err = classify_http_error(
+                reqwest::StatusCode::from_u16(status).unwrap(),
+                r#"{"error":{"message":"try again"}}"#,
+                "msg".into(),
+            );
+            assert!(
+                matches!(err, VikramError::ProviderTransient(_)),
+                "{status} must be transient: {err:?}"
+            );
+        }
+        for status in [400, 401, 402, 403, 404, 422] {
+            let err = classify_http_error(
+                reqwest::StatusCode::from_u16(status).unwrap(),
+                r#"{"error":{"message":"bad request"}}"#,
+                "msg".into(),
+            );
+            assert!(
+                matches!(err, VikramError::ProviderRejected(_)),
+                "{status} must be rejected: {err:?}"
+            );
+        }
+        let quota_429 = classify_http_error(
+            reqwest::StatusCode::from_u16(429).unwrap(),
+            r#"{"error":{"type":"insufficient_quota","message":"You exceeded your current quota"}}"#,
+            "msg".into(),
+        );
+        assert!(
+            matches!(quota_429, VikramError::ProviderRejected(_)),
+            "billing 429 must be rejected: {quota_429:?}"
+        );
     }
 }

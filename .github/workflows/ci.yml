@@ -52,13 +52,6 @@ jobs:
           channel: stable
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
-      # KNOWN RED TODAY (baseline 2026-10-31): `cargo fmt --all -- --check`
-      # fails on 29 files (chat.rs, contracts/{error,journal,lib,message,
-      # policy,version}.rs, kernel/{effects,grants,lib,machine}.rs, policy/lib.rs,
-      # runtime/{agents,bus,lib,openai,runtime,session,tools,turn}.rs,
-      # store/lib.rs, tui/{app,input,layout,theme,ui}.rs,
-      # tui/widgets/{conversation,markdown,panels}.rs).
-      # Owner: run `cargo fmt --all` once to turn this gate green.
       - run: cargo fmt --all -- --check
 
   clippy:
@@ -71,20 +64,8 @@ jobs:
           channel: stable
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      # No `-D warnings`: the workspace is NOT clippy-clean today (baseline
-      # 2026-10-31, stable 1.99.1: 12 warning sites / 9 lints). Known warnings
-      # are tracked as tech debt to fix:
-      #   clippy::question_mark           vikram-runtime/src/openai.rs:296
-      #   clippy::manual_map              vikram-runtime/src/runtime.rs:331
-      #   clippy::field_reassign_with_default  vikram-runtime/src/openai.rs:485 (test cfg)
-      #   clippy::await_holding_lock      vikram-runtime/src/runtime.rs:701,715,732,761 (test cfg)
-      #   unused_imports (rustc)          vikram-tui/src/widgets/panels.rs:788 (`Trust`)
-      #   clippy::manual_clamp            vikram-tui/src/widgets/conversation.rs:304
-      #   clippy::needless_range_loop     vikram-tui/src/widgets/markdown.rs:236
-      #   clippy::while_let_on_iterator   vikram-tui/src/widgets/markdown.rs:558
-      #   clippy::print_literal           vikram-cli/src/main.rs:280
-      # Once these are cleared, tighten to:
-      #   cargo clippy --workspace --all-targets --all-features -- -D warnings
+      # Tighten to `-- -D warnings` once full-workspace `--all-targets --all-features`
+      # clippy is verified warning-free on CI.
       - run: cargo clippy --workspace --all-targets --all-features
 
   test:
@@ -96,7 +77,10 @@ jobs:
         with:
           channel: stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --all-targets
+      # Exclude vendored `wavo`: Cargo includes it as an implicit workspace
+      # member via vikram-voice's path dependency, and its integration tests
+      # (`vendor/wavo/tests/models.rs`) require downloaded model assets.
+      - run: cargo test --workspace --all-targets --exclude wavo
 
   doc:
     name: doc (stable)
@@ -107,9 +91,8 @@ jobs:
         with:
           channel: stable
       - uses: Swatinem/rust-cache@v2
-      # No RUSTDOCFLAGS="-D warnings": `cargo doc --workspace --no-deps` emits
-      # 1 warning today (broken intra-doc link [`App`] in
-      # vikram-tui/src/widgets/mod.rs:1). Add `-D warnings` after that is fixed.
+      # Add RUSTDOCFLAGS="-D warnings" once broken intra-doc links (e.g.
+      # [`App`] in vikram-tui/src/widgets/mod.rs:1) are resolved.
       - run: cargo doc --workspace --no-deps
 
   nightly:
@@ -134,7 +117,7 @@ jobs:
       - run: cargo fmt --all -- --check
 
   msrv:
-    name: msrv check (1.86)
+    name: msrv check (1.89)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

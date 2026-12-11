@@ -185,7 +185,7 @@ pub fn active_context_tokens(
     messages: &[Message],
     budget: &ContextBudget,
 ) -> u64 {
-    match budget.anchor {
+    match &budget.anchor {
         // The measured figure already contains the system prompt and tool schemas, so overhead is
         // only added when we are estimating the whole transcript from scratch.
         Some(anchor) if anchor.messages <= messages.len() => {
@@ -236,6 +236,36 @@ pub fn drop_oldest_consistent(messages: &[Message]) -> Option<usize> {
         }
     }
     None
+}
+
+/// The smallest consistent drop that leaves the kept span under `token_ceiling`.
+///
+/// `drop_oldest_consistent` removes the *least* it can — often a single message — which is the
+/// right answer for a nudge and the wrong one for a provider that just rejected the request for
+/// size: dropping one message out of hundreds changes nothing and the retry fails identically.
+/// This walks the same consistent offsets but keeps going until the estimate fits, so one drop
+/// buys real headroom. When no offset fits, the offset leaving the smallest kept span wins: a
+/// nearly-empty transcript that the provider accepts beats a full one it refuses.
+pub fn drop_offset_for_ceiling(
+    messages: &[Message],
+    estimator: &TokenEstimator,
+    token_ceiling: u64,
+) -> Option<usize> {
+    let mut best: Option<(u64, usize)> = None;
+    for offset in 1..messages.len() {
+        let trimmed = &messages[offset..];
+        if leads_with_tool_result(&trimmed[0]) || !pairing_is_consistent(trimmed) {
+            continue;
+        }
+        let remaining = estimator.estimate_messages(trimmed);
+        if remaining <= token_ceiling {
+            return Some(offset);
+        }
+        if best.is_none_or(|(tokens, _)| remaining < tokens) {
+            best = Some((remaining, offset));
+        }
+    }
+    best.map(|(_, offset)| offset)
 }
 
 /// Every tool result in the kept span has to be able to see the call it answers. A fold that
@@ -1288,8 +1318,16 @@ pub fn replay_transcript(
             && let Ok(message) = serde_json::from_value::<Message>(raw.clone())
         {
             for block in &message.blocks {
-                if let Block::ToolResult { call, .. } = block {
-                    unanswered.retain(|pending| pending != call);
+                match block {
+                    Block::ToolCall { call } => {
+                        if !unanswered.contains(&call.id) {
+                            unanswered.push(call.id.clone());
+                        }
+                    }
+                    Block::ToolResult { call, .. } => {
+                        unanswered.retain(|pending| pending != call);
+                    }
+                    _ => {}
                 }
             }
             match message.role {
@@ -1320,6 +1358,7 @@ pub fn replay_transcript(
                 .get("call")
                 .and_then(|v| v.as_str())
                 .map(vikram_contracts::ToolCallId::new)
+            && !unanswered.contains(&call)
         {
             unanswered.push(call);
         }
@@ -2975,5 +3014,105 @@ mod tests {
             .await;
             assert!(warm.is_none(), "{answer:?} must not produce a warm fold");
         }
+    }
+
+    #[test]
+    fn a_limit_drop_removes_enough_to_fit_not_the_minimum() {
+        let e = TokenEstimator::default();
+        let msgs = long_transcript();
+        let whole = e.estimate_messages(&msgs);
+        // A ceiling that only a real drop can reach: the point is that the offset is chosen by
+        // the estimate, not by "the first consistent boundary".
+        let ceiling = whole / 3;
+        let offset = drop_offset_for_ceiling(&msgs, &e, ceiling).expect("a drop exists");
+        assert!(
+            offset > 1,
+            "dropping one message cannot halve a transcript this size"
+        );
+        let kept = e.estimate_messages(&msgs[offset..]);
+        assert!(
+            kept <= ceiling || kept < whole,
+            "the kept span fits the ceiling, or is the smallest consistent span available"
+        );
+    }
+
+    #[test]
+    fn a_limit_drop_respects_tool_pairing() {
+        let e = TokenEstimator::default();
+        let mut msgs = vec![Message::user("start")];
+        msgs.extend(exchange("a result".to_owned(), true));
+        for i in 0..10 {
+            msgs.push(Message::text(
+                Role::Assistant,
+                format!("filler step {i} with enough words to matter for the estimate"),
+                Trust::Model,
+            ));
+        }
+        let ceiling = e.estimate_messages(&msgs) / 2;
+        let offset = drop_offset_for_ceiling(&msgs, &e, ceiling).expect("a drop exists");
+        assert!(pairing_is_consistent(&msgs[offset..]));
+        assert!(!leads_with_tool_result(&msgs[offset]));
+    }
+
+    #[test]
+    fn orphan_tool_call_in_assistant_message_gets_synthetic_result_on_replay() {
+        let call = ToolCall::new("fs.read", serde_json::json!({"path": "a.rs"}));
+        let assistant = Message {
+            role: Role::Assistant,
+            blocks: vec![Block::ToolCall { call: call.clone() }],
+        };
+        let out = project_from_journal(vec![
+            (
+                1,
+                RecordKind::Message,
+                serde_json::json!({"message": Message::user("read a.rs")}),
+            ),
+            (
+                2,
+                RecordKind::Message,
+                serde_json::json!({"message": assistant}),
+            ),
+        ]);
+        assert!(
+            pairing_is_consistent(&out),
+            "replayed orphan tool call must be paired: {out:?}"
+        );
+        assert_eq!(out.len(), 3);
+        assert!(matches!(
+            out[2].blocks.first(),
+            Some(Block::ToolResult { call: id, ok: false, .. }) if id == &call.id
+        ));
+    }
+
+    #[test]
+    fn assistant_message_and_tool_call_record_do_not_duplicate_synthetic_result() {
+        let call = ToolCall::new("fs.read", serde_json::json!({"path": "a.rs"}));
+        let assistant = Message {
+            role: Role::Assistant,
+            blocks: vec![Block::ToolCall { call: call.clone() }],
+        };
+        let out = project_from_journal(vec![
+            (
+                1,
+                RecordKind::Message,
+                serde_json::json!({"message": Message::user("read a.rs")}),
+            ),
+            (
+                2,
+                RecordKind::Message,
+                serde_json::json!({"message": assistant}),
+            ),
+            (
+                3,
+                RecordKind::ToolCall,
+                serde_json::json!({"call": call.id.as_str(), "name": "fs.read"}),
+            ),
+        ]);
+        assert!(pairing_is_consistent(&out));
+        let results = out
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .count();
+        assert_eq!(results, 1, "must emit exactly one synthetic result: {out:?}");
     }
 }

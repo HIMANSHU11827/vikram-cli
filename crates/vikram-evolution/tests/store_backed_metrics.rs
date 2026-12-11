@@ -200,12 +200,49 @@ fn handful_of_rows_is_unverified_not_healthy() {
 }
 
 #[test]
-fn partial_failures_degrade_instead_of_unhealthy() {
+fn small_sample_failure_rate_does_not_mark_degraded() {
     let mut engine = engine();
-    for i in 0..4 {
+    // 5 samples with 2 failures (40% failure rate) must not claim Degraded:
+    // a 5-sample window is too small to treat as a trend.
+    for i in 0..3 {
         save_success(&engine, &format!("ok-{i}"));
     }
     for i in 0..2 {
+        save_failure(&engine, &format!("bad-{i}"));
+    }
+    // Seed an applied record_issue so `learning_proposals` does not flag missing reflection.
+    let mut issue = proposal(
+        "issue-1",
+        ProposalKind::RecordIssue,
+        ProposalStatus::Applied,
+    );
+    issue.summary = "recorded".to_string();
+    engine.store.apply_record_issue(&issue).unwrap();
+
+    let data = engine.mapek.monitor().unwrap();
+    let pipeline = subsystem(&data, "experience_pipeline");
+    assert_eq!(
+        pipeline.status,
+        HealthStatus::Unknown,
+        "5 samples at 40% must stay Unknown, not Degraded: {:?}",
+        pipeline
+    );
+    assert_eq!(data.runtime_health.overall_status, HealthStatus::Unknown);
+    let analysis = engine.mapek.analyze(&data).unwrap();
+    assert!(
+        analysis.issues.iter().all(|i| i.component != "provider"),
+        "global unattributed experience rates must never be labelled as provider issues: {:?}",
+        analysis.issues
+    );
+}
+
+#[test]
+fn partial_failures_degrade_instead_of_unhealthy() {
+    let mut engine = engine();
+    for i in 0..8 {
+        save_success(&engine, &format!("ok-{i}"));
+    }
+    for i in 0..4 {
         save_failure(&engine, &format!("bad-{i}"));
     }
 
@@ -310,7 +347,7 @@ fn failed_reflection_jobs_are_reported_and_degrade_health() {
 }
 
 #[test]
-fn provider_latency_falls_back_to_real_reflection_latency() {
+fn provider_latency_does_not_borrow_reflection_latency() {
     let mut engine = engine();
     // Successes with no recorded duration: no experience latency exists.
     for i in 0..6 {
@@ -342,9 +379,19 @@ fn provider_latency_falls_back_to_real_reflection_latency() {
         .unwrap();
 
     let data = engine.mapek.monitor().unwrap();
-    assert_eq!(data.provider_status.latency_ms, 750);
+    assert_eq!(data.provider_status.latency_ms, 0);
+    assert!(!data.provider_status.latency_known);
     assert!(
         data.provider_status
+            .notes
+            .iter()
+            .any(|n| n.contains("not measured")),
+        "{:?}",
+        data.provider_status.notes
+    );
+    assert!(
+        !data
+            .provider_status
             .notes
             .iter()
             .any(|n| n.contains("reflection-job latency")),

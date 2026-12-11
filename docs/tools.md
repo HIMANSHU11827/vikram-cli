@@ -7,11 +7,13 @@ permission request, run. Built-ins plus MCP-provided tools are registered in `To
 
 ## Two numbers, both true
 
-- **160 built-in tools are registered** (`every_builtin_tool_is_classified_and_the_count_is_pinned`
+- **179 built-in tools are registered** (`every_builtin_tool_is_classified_and_the_count_is_pinned`
   in `crates/vikram-runtime/src/tools/core.rs` asserts the number).
-- **A request carries 13 by default.** `ToolFamily::Core` is the only family always sent:
-  `fs.read`, `fs.write`, `fs.edit`, `fs.list`, `search.text`, `shell.run`, `update_plan`,
-  `ask_user`, `verify`, `git`, `tools.search`, `output.read`, `skill.load`.
+- **A request carries 23 by default.** `ToolFamily::Core` is the only family always sent:
+  `fs.glob`, `fs.list`, `fs.read`, `fs.stat`, `git`, `memory.search`, `output.read`,
+  `output.list`, `search.text`, `skill.load`, `tools.search`, `update_plan`, `worker.collect`,
+  `worker.status`, `fs.edit`, `fs.patch`, `fs.write`, `memory.save`, `shell.run`, `verify`,
+  `web.search`, `spawn_worker`, `ask_user`.
 
 Everything else is admitted by a fact the host can observe cheaply (`tools/families.rs`). The real
 family names are `Core`, `Fs`, `Search`, `Shell`, `CodeIntelligence`, `Memory`, `Agents`,
@@ -28,7 +30,7 @@ family names are `Core`, `Fs`, `Search`, `Shell`, `CodeIntelligence`, `Memory`, 
 | `Browser` | a Chromium-family browser binary is present | `browser.*` |
 | `Fs`, `Search`, `Shell`, `Memory`, `Agents`, `Meta` | on demand only — never in the default request | `fs.delete`, `web.search`, `process`, `memory.*`, `hive.*`, `verify.status` |
 
-The result is capped at `MAX_TOOLS = 40` and `MAX_SCHEMA_TOKENS = 13300`; when the ceiling bites,
+The result is capped at `MAX_TOOLS = 40` and `MAX_SCHEMA_TOKENS = 14_800`; when the ceiling bites,
 whole optional families are dropped in a fixed order (`Browser`, `Media`, `Messaging`, `Desktop`,
 `Plugins`, `Remote`, `Memory`, `Agents`, `Shell`, `Search`, `Fs`, `CodeIntelligence`) and `Core`
 tools, sticky tools and unclassified tools are never dropped. Every registered tool remains

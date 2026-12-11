@@ -110,7 +110,7 @@ Three outcomes:
 | `/copy` | `/copy-last`, `/copylast` | Copy the last assistant reply to the clipboard |
 | `/companion` | `/sphere` | Show, hide or toggle the desktop companion |
 
-That is 42 commands in `COMMANDS`; the table is the single source the popup, the palette, `/help`
+That is 50 commands in `COMMANDS`; the table is the single source the popup, the palette, `/help`
 and the dispatcher all read.
 
 Near misses resolve: `/session` finds `/sessions`, `/ski` finds `/skills`.

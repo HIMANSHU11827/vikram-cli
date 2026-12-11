@@ -5729,6 +5729,7 @@ dependencies = [
 name = "vikram-codeindex"
 version = "0.2.0"
 dependencies = [
+ "ignore",
  "rusqlite",
  "serde",
  "tempfile",
@@ -5738,7 +5739,6 @@ dependencies = [
  "tree-sitter-python",
  "tree-sitter-rust",
  "tree-sitter-typescript",
- "walkdir",
 ]
 
 [[package]]

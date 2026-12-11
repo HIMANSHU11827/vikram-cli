@@ -144,6 +144,18 @@ impl Stream {
                 self.begin(session.as_str(), turn.as_str());
                 self.append(text, event.ts_ms);
             }
+            // The answer was withdrawn before delivery: the bubble must not keep words that are
+            // no longer part of the reply.
+            EventKind::StreamReset { session, turn } => {
+                let ours = self.session.as_deref() == Some(session.as_str())
+                    && self
+                        .turn
+                        .as_deref()
+                        .is_none_or(|own| own.is_empty() || own == turn.as_str());
+                if ours {
+                    self.clear();
+                }
+            }
             EventKind::MessageCommitted { session, message } => {
                 if message.role != Role::Assistant {
                     return;
@@ -195,9 +207,10 @@ impl Stream {
 
     /// What to draw at `now_ms`, if anything. Advances the typing head, closes an expired bubble.
     pub fn view(&mut self, now_ms: u64) -> Option<View<'_>> {
-        if let Some(done) = self.done_at
-            && now_ms >= done.saturating_add(HOLD_MS)
-        {
+        if self.voice > 0.0 && self.done_at.is_some() {
+            self.done_at = Some(now_ms);
+        }
+        if self.is_done(now_ms) {
             self.clear();
             return None;
         }
@@ -220,8 +233,12 @@ impl Stream {
         !self.text.is_empty() && !self.is_done(now_ms)
     }
 
-    /// Whether the hold after the turn's last word has run out.
+    /// Whether the hold after the turn's last word has run out. While speech is still playing, the
+    /// bubble stays open until silence returns and the post-speech hold elapses.
     fn is_done(&self, now_ms: u64) -> bool {
+        if self.voice > 0.0 {
+            return false;
+        }
         self.done_at
             .is_some_and(|done| now_ms >= done.saturating_add(HOLD_MS))
     }
@@ -234,6 +251,15 @@ impl Stream {
         } else {
             0.0
         };
+    }
+
+    /// Update the voice envelope at `now_ms`, pushing any pending close deadline forward while
+    /// speech is active so the full hold window runs after speech ends.
+    pub fn set_voice_at(&mut self, level: f32, now_ms: u64) {
+        self.set_voice(level);
+        if self.voice > 0.0 && self.done_at.is_some() {
+            self.done_at = Some(now_ms);
+        }
     }
 
     /// Drop the bubble and the card: no feed, no words.
@@ -803,6 +829,43 @@ mod tests {
             start + 200,
         ));
         assert!(stream.view(start + 200 + HOLD_MS + 1).is_some());
+    }
+
+    #[test]
+    fn bubble_stays_open_while_speaking_then_holds_after_speech_ends() {
+        let mut stream = Stream::new();
+        let start = 10_000;
+        stream.absorb(&timed(
+            RuntimeEvent::StreamDelta {
+                session: session(),
+                turn: turn(),
+                text: "still speaking aloud".into(),
+            },
+            start,
+        ));
+        stream.absorb(&timed(
+            RuntimeEvent::TurnFinished {
+                session: session(),
+                turn: turn(),
+                state: vikram_runtime::types::TurnState::Idle,
+                outcome: vikram_runtime::types::TurnOutcome::Completed,
+            },
+            start + 500,
+        ));
+
+        // Past the normal 1.2s hold, speech is still active so the bubble remains visible.
+        let while_speaking = start + 500 + HOLD_MS + 3_000;
+        stream.set_voice_at(0.6, while_speaking);
+        assert!(stream.open(while_speaking));
+        assert!(stream.view(while_speaking).is_some());
+
+        // Speech stops: the bubble holds for the full HOLD_MS from when speech ended.
+        let speech_ended = while_speaking + 50;
+        stream.set_voice_at(0.0, speech_ended);
+        assert!(stream.open(speech_ended));
+        assert!(stream.view(while_speaking + HOLD_MS - 1).is_some());
+        assert!(!stream.open(while_speaking + HOLD_MS));
+        assert!(stream.view(while_speaking + HOLD_MS).is_none());
     }
 
     /// A wire event with a chosen `ts_ms`, for a deterministic clock.

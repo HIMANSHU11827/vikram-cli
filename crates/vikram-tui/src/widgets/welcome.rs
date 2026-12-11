@@ -12,69 +12,60 @@ use vikram_runtime::types::{RuntimeStatus, TurnState};
 use crate::app::{App, Focus};
 use crate::theme::Theme;
 
-const GLYPHS: [[&str; 7]; 6] = [
-    [
-        "█   █",
-        "█   █",
-        "█   █",
-        "█   █",
-        " █ █ ",
-        " █ █ ",
-        "  █  ",
-    ],
-    ["███", " █ ", " █ ", " █ ", " █ ", " █ ", "███"],
-    [
-        "█   █",
-        "█  █ ",
-        "█ █  ",
-        "██   ",
-        "█ █  ",
-        "█  █ ",
-        "█   █",
-    ],
-    [
-        "████ ",
-        "█   █",
-        "█   █",
-        "████ ",
-        "█  █ ",
-        "█   █",
-        "█   █",
-    ],
-    [
-        " ███ ",
-        "█   █",
-        "█   █",
-        "█████",
-        "█   █",
-        "█   █",
-        "█   █",
-    ],
-    [
-        "█   █",
-        "██ ██",
-        "█ █ █",
-        "█   █",
-        "█   █",
-        "█   █",
-        "█   █",
-    ],
+/// The Vikram mark, sampled to 52×38 pixels and reduced to the palette below. Each terminal row
+/// carries two pixel rows: `▀` paints the upper pixel as the foreground and the lower one as the
+/// background, which keeps the mark's height without stretching it.
+const LOGO_WIDTH: u16 = 52;
+const LOGO_HEIGHT: u16 = 19;
+const LOGO_ROWS: [&str; 38] = [
+    "...............................................gggww",
+    "..........................................ggwwWWWWWg",
+    "....................................ggwwWWWWWWWWWWw.",
+    "..............................gggwWWWWWWWWWWWWWWWW..",
+    ".........................ggwWWWWWWWWWWWWWWWWWWWWWg..",
+    "....................gwwWWWWWWWWWWWWWWWWWWWWWWWWWw...",
+    "..................gWWWWWWWWWWWWWWWWWWWWWWWWWWWWW....",
+    ".................wWWWWWWWWWWWWWWWWWWWWWWWWWWWWWg....",
+    "................gWWWWWWWWWWWWWWWWWWWWWWWWWWWWWw.....",
+    "................WWWWWWWWWWWWWWWWWWWWWWWWWWWWWW......",
+    "...............gWWWWWWWWWWWWWWWWWWWWWWWWWWWWWg......",
+    "...............WWWWWWWWWWWWWWWWWgg...WWWWWWWw.......",
+    "..............wWWWWWWWWWWWWWgg.......wWWWWWW........",
+    ".............gWWWWWWWWWWgg...........wWWWWWg........",
+    ".............WWWWWWWWg...............wWWWWw.........",
+    "............gWWWWWWWw................wWWWW..........",
+    "...........gWWWWWWWWg...pbp..........wWWWg..........",
+    "...........wWWWWWWWWg.....bclp.......wWWw...........",
+    "..........gWWWWWWWWWg.......lcclb....gWW............",
+    "..........WWWWWWWWWWg........pclclb..gWg............",
+    ".........gWWWWWWWWWWg.........lllllb.ww.............",
+    ".........WWWWWWWWWWWg.........llllllpg..............",
+    "........wWWWWWWWWWWWg.........llllllb...............",
+    ".......gWWWWWWWWWWWWg.........lllllbbp..............",
+    ".......WWWWWWWWWWWWWg.........lllbbbbp..............",
+    "......gWWWWWWWWWWWWg..........lllbbbbb..............",
+    "......WWWWWWWWWWWg...ppppppp..blbbbbbbp.............",
+    ".....wWWWWWWWWWg...pbbbbbbbb..bbbbbbbbp.............",
+    "....gWWWWWWWWw....pbpppppppp..bbbbbbpppp............",
+    "....WWWWWWWwg.................bbbbbppppp............",
+    "...gWWWWWWg...pbbbpppppppp....bbbbppppppp...........",
+    "...WWWWWg...pblbbbbbbbbbb.....bbbpppppppp...........",
+    "..gWWWg....pbbppppppppppp.....bbppppppppp...........",
+    "..WWw.........................pppppppppppp..........",
+    ".wWg...pbbbbbbbbbbbpppp.......pppppppppppp..........",
+    "gg...pllllllbbbbbbbbbbp.......ppppppppppppp.........",
+    "...plclllllllbbbbbbbbp........ppppppppppppp.........",
+    "..lcclllllllllbbbbbbb.........pppppppppppppp........",
 ];
 
-const MASCOT: [&str; 7] = [
-    "    ██████████████    ",
-    "    ██  ██████  ██    ",
-    "  ██████████████████  ",
-    "██████████████████████",
-    "  ██████████████████  ",
-    "      ████  ████      ",
-    "      ████  ████      ",
-];
-
-const MASCOT_COLOR: Color = Color::Rgb(217, 119, 87);
-
-const WORDMARK_WIDTH: u16 = 38;
-const WORDMARK_HEIGHT: u16 = 7;
+// Palette codes used by `LOGO_ROWS`; `.` is the landing screen's own background.
+const LOGO_WHITE: Color = Color::Rgb(249, 245, 244);
+const LOGO_WHITE_EDGE: Color = Color::Rgb(207, 201, 199);
+const LOGO_GREY: Color = Color::Rgb(164, 162, 162);
+const LOGO_CYAN: Color = Color::Rgb(99, 181, 241);
+const LOGO_LIGHT_BLUE: Color = Color::Rgb(86, 148, 248);
+const LOGO_BLUE: Color = Color::Rgb(86, 96, 249);
+const LOGO_PURPLE: Color = Color::Rgb(77, 44, 235);
 
 /// The landing screen is for a session that has not started a turn: no messages, no activity, no
 /// plan, and no panel already asking for an answer. The draft is allowed: the landing prompt is the
@@ -112,29 +103,26 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let total = layout_height(app);
     let mut y = area.y + (area.height - total) / 2;
 
-    let mascot_width = MASCOT
-        .iter()
-        .map(|row| row.chars().count())
-        .max()
-        .unwrap_or(0) as u16;
-    let mascot_area = Rect {
-        x: area.x + (area.width.saturating_sub(mascot_width)) / 2,
+    let logo_area = Rect {
+        x: area.x + (area.width.saturating_sub(LOGO_WIDTH)) / 2,
         y,
-        width: mascot_width,
-        height: MASCOT.len() as u16,
+        width: LOGO_WIDTH,
+        height: LOGO_HEIGHT,
     };
-    frame.render_widget(Paragraph::new(mascot_lines(theme)), mascot_area);
-    y += MASCOT.len() as u16 + 1;
+    frame.render_widget(Paragraph::new(logo_lines(theme)), logo_area);
+    y += LOGO_HEIGHT + 1;
 
-    let wordmark = wordmark_lines(theme);
     let wordmark_area = Rect {
-        x: area.x + (area.width.saturating_sub(WORDMARK_WIDTH)) / 2,
+        x: content_x,
         y,
-        width: WORDMARK_WIDTH,
-        height: WORDMARK_HEIGHT,
+        width,
+        height: 1,
     };
-    frame.render_widget(Paragraph::new(wordmark), wordmark_area);
-    y += WORDMARK_HEIGHT + 1;
+    frame.render_widget(
+        Paragraph::new(wordmark()).alignment(Alignment::Center),
+        wordmark_area,
+    );
+    y += 2;
 
     let prompt_width = width;
     let prompt_h = prompt_height(app);
@@ -207,7 +195,7 @@ pub fn status(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
 }
 
 fn layout_height(app: &App) -> u16 {
-    MASCOT.len() as u16 + 1 + WORDMARK_HEIGHT + 1 + prompt_height(app) + 1 + 1 + 1
+    LOGO_HEIGHT + 1 + 1 + 1 + prompt_height(app) + 1 + 1 + 1
 }
 
 fn draft_lines(app: &App) -> u16 {
@@ -316,32 +304,79 @@ fn shortcuts(theme: &Theme) -> Line<'static> {
     ])
 }
 
-fn mascot_lines(_theme: &Theme) -> Vec<Line<'static>> {
-    let body = Style::default()
-        .fg(MASCOT_COLOR)
-        .add_modifier(Modifier::BOLD);
-    MASCOT
-        .iter()
-        .map(|row| Line::from(Span::styled(row.to_string(), body)))
+/// One palette code from `LOGO_ROWS`, or the landing screen's background for an empty pixel.
+fn logo_color(code: char, background: Color) -> Color {
+    match code {
+        'W' => LOGO_WHITE,
+        'w' => LOGO_WHITE_EDGE,
+        'g' => LOGO_GREY,
+        'c' => LOGO_CYAN,
+        'l' => LOGO_LIGHT_BLUE,
+        'b' => LOGO_BLUE,
+        'p' => LOGO_PURPLE,
+        _ => background,
+    }
+}
+
+fn logo_lines(theme: &Theme) -> Vec<Line<'static>> {
+    let background = theme.bg;
+    LOGO_ROWS
+        .chunks(2)
+        .map(|rows| {
+            let upper = rows[0].chars();
+            let lower = rows[1].chars();
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            let mut run: Option<(Color, Color, usize)> = None;
+            for (top, bottom) in upper.zip(lower) {
+                let top = logo_color(top, background);
+                let bottom = logo_color(bottom, background);
+                match run {
+                    Some((last_top, last_bottom, count))
+                        if last_top == top && last_bottom == bottom =>
+                    {
+                        run = Some((last_top, last_bottom, count + 1));
+                    }
+                    Some((last_top, last_bottom, count)) => {
+                        spans.push(half_block(last_top, last_bottom, count));
+                        run = Some((top, bottom, 1));
+                    }
+                    None => run = Some((top, bottom, 1)),
+                }
+            }
+            if let Some((top, bottom, count)) = run {
+                spans.push(half_block(top, bottom, count));
+            }
+            Line::from(spans)
+        })
         .collect()
 }
 
-fn wordmark_lines(theme: &Theme) -> Vec<Line<'static>> {
-    let main = Style::default()
-        .fg(theme.accent)
-        .add_modifier(Modifier::BOLD);
-    let edge = Style::default().fg(theme.accent_dim);
-    (0..7)
-        .map(|row| {
-            let line = GLYPHS
-                .iter()
-                .map(|glyph| glyph[row])
-                .collect::<Vec<_>>()
-                .join("  ");
-            let style = if row == 6 { edge } else { main };
-            Line::from(Span::styled(line, style))
-        })
-        .collect()
+fn half_block(top: Color, bottom: Color, count: usize) -> Span<'static> {
+    Span::styled("▀".repeat(count), Style::default().fg(top).bg(bottom))
+}
+
+/// The wordmark takes the mark's own palette left to right, so the name reads as part of the logo
+/// rather than a caption under it.
+fn wordmark() -> Line<'static> {
+    let letters = [
+        ('V', LOGO_WHITE),
+        ('I', LOGO_WHITE),
+        ('K', LOGO_CYAN),
+        ('R', LOGO_LIGHT_BLUE),
+        ('A', LOGO_BLUE),
+        ('M', LOGO_PURPLE),
+    ];
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for (index, (letter, colour)) in letters.into_iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw("   "));
+        }
+        spans.push(Span::styled(
+            letter.to_string(),
+            Style::default().fg(colour).add_modifier(Modifier::BOLD),
+        ));
+    }
+    Line::from(spans)
 }
 
 fn render_ascii(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {

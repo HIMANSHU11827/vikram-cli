@@ -969,16 +969,25 @@ fn mapek_lines(engine: &mut EvolutionEngine) -> Result<Vec<String>, String> {
     for s in &data.runtime_health.subsystems {
         out.push(format!("  {}: {:?} — {}", s.name, s.status, s.details));
     }
+    let latency = if data.provider_status.latency_known {
+        format!(
+            "{} ms mean experience duration",
+            data.provider_status.latency_ms
+        )
+    } else {
+        "experience duration not recorded".to_string()
+    };
+    let rate_status = if data.provider_status.sample_count < vikram_evolution::MIN_SAMPLE {
+        "unverified"
+    } else if data.provider_status.available {
+        "within threshold"
+    } else {
+        "elevated failures"
+    };
     out.push(format!(
-        "provider: {} ({}% error rate over {} sample(s), {} ms mean latency)",
-        if data.provider_status.available {
-            "available"
-        } else {
-            "unavailable"
-        },
+        "experience outcomes (unattributed to provider): {rate_status} ({:.0}% failure rate over {} sample(s), {latency})",
         data.provider_status.error_rate * 100.0,
         data.provider_status.sample_count,
-        data.provider_status.latency_ms
     ));
     for note in &data.provider_status.notes {
         out.push(format!("  note: {note}"));
@@ -1726,6 +1735,17 @@ mod tests {
         assert!(eval.iter().any(|l| l.contains("scan:")), "{eval:?}");
         let mapek = dispatch(&mut engine, &EvolutionAction::Mapek).unwrap();
         assert!(mapek.iter().any(|l| l.starts_with("overall:")), "{mapek:?}");
+        assert!(
+            mapek.iter().all(|l| !l.starts_with("provider:")),
+            "global experience rates must not be labelled as provider: {mapek:?}"
+        );
+        assert!(
+            mapek.iter().any(
+                |l| l.contains("experience outcomes (unattributed to provider)")
+                    && l.contains("experience duration not recorded")
+            ),
+            "{mapek:?}"
+        );
     }
 
     #[test]

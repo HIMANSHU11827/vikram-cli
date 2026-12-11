@@ -146,6 +146,9 @@ impl WorkspaceManager {
                 canon.display()
             )));
         }
+        // A directory inside a checkout is part of that project: selecting a subdirectory binds
+        // the repository root, the same way opening a subdirectory in an editor edits the repo.
+        let canon = detect_project_root(&canon);
         let now = now_ms();
         let project = match self.store.find_project_by_path(&canon)? {
             Some(mut row) => {
@@ -165,6 +168,9 @@ impl WorkspaceManager {
             .set_session_project(session, Some(&project.id), now)?;
         self.store
             .set_session_workspace(session, "project", None, Some(&project.id), now)?;
+        // The row's cwd is what the runtime reads to decide where a session works, so binding a
+        // project also moves the session. Without this the association would be metadata only.
+        self.store.set_session_cwd(session, &project.path, now)?;
         Ok(project)
     }
 
@@ -173,7 +179,8 @@ impl WorkspaceManager {
         self.store.set_session_project(session, None, now)?;
         self.store
             .set_session_workspace(session, "session", None, None, now)?;
-        self.ensure_session_workspace(session)?;
+        let ws = self.ensure_session_workspace(session)?;
+        self.store.set_session_cwd(session, &ws, now)?;
         Ok(())
     }
 
@@ -366,6 +373,21 @@ impl WorkspaceManager {
     }
 }
 
+/// The directory a session should treat as its project root.
+///
+/// A checkout owns everything beneath it, so the nearest ancestor carrying `.git` or `.hg` wins;
+/// outside version control the directory is its own project. The result is canonical so two
+/// spellings of the same tree compare equal, and an unresolvable start still yields a usable
+/// absolute path.
+pub fn detect_project_root(start: &Path) -> PathBuf {
+    let start = canonicalize_or_parent(start);
+    start
+        .ancestors()
+        .find(|dir| dir.join(".git").exists() || dir.join(".hg").exists())
+        .map(Path::to_path_buf)
+        .unwrap_or(start)
+}
+
 fn canonicalize_or_parent(path: &Path) -> PathBuf {
     match fs::canonicalize(path) {
         Ok(p) => p,
@@ -509,6 +531,48 @@ mod tests {
         );
         mgr.disconnect_project(&session.id).unwrap();
         assert!(mgr.active_project(&session.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn project_root_walks_up_to_the_checkout() {
+        let tmp = tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let nested = repo.join("crates").join("deep");
+        fs::create_dir_all(&nested).unwrap();
+        // Worktrees and submodules use a `.git` file, so both forms must count.
+        fs::write(repo.join(".git"), "gitdir: elsewhere").unwrap();
+        let expected = fs::canonicalize(&repo).unwrap();
+        assert_eq!(detect_project_root(&nested), expected);
+        assert_eq!(detect_project_root(&repo), expected);
+    }
+
+    #[test]
+    fn project_root_outside_vcs_is_the_directory_itself() {
+        let tmp = tempdir().unwrap();
+        let plain = tmp.path().join("plain");
+        let nested = plain.join("work");
+        fs::create_dir_all(&nested).unwrap();
+        let expected = fs::canonicalize(&nested).unwrap();
+        assert_eq!(detect_project_root(&nested), expected);
+    }
+
+    #[test]
+    fn selecting_a_project_moves_the_session_and_disconnect_restores_its_workspace() {
+        let tmp = tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let mgr = WorkspaceManager::new(store.clone(), tmp.path().to_path_buf());
+        let now = now_ms();
+        let session = store.create_session("s", tmp.path(), None, now).unwrap();
+        let proj_dir = tmp.path().join("myproj");
+        fs::create_dir_all(&proj_dir).unwrap();
+        let canon = fs::canonicalize(&proj_dir).unwrap();
+
+        mgr.select_project(&session.id, &proj_dir).unwrap();
+        assert_eq!(store.get_session(&session.id).unwrap().unwrap().cwd, canon);
+
+        mgr.disconnect_project(&session.id).unwrap();
+        let ws = mgr.session_workspace(&session.id).unwrap();
+        assert_eq!(store.get_session(&session.id).unwrap().unwrap().cwd, ws);
     }
 
     #[test]

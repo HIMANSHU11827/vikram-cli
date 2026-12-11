@@ -11,7 +11,7 @@ skill that needed to be code.
 | Context files (`AGENTS.md`, `SOUL.md`, `INSTRUCTIONS.md`, `MEMORY.md`) | Static prose the agent always sees | The guidance is *text* — persona, house rules, facts. Cheapest option; no versioning, no logic. |
 | Skills (`SKILL.md`, `vikram skills`) | Versioned procedures/know-how the model loads on demand | You want to teach a *way of working* — a checklist, a domain procedure — without adding a capability. A skill cannot do anything a tool cannot; it makes the agent better at using what exists. |
 | Tools (built-in `~130`, `tools/*.rs`) | Functions the model calls mid-turn | The capability should be **invoked by the agent automatically** while solving a task. Only ~40 ride the default request; `tools.search` discovers the rest and sticky-activates what gets used. |
-| Plugins (`vikram plugin`, wasm/process tiers) | Out-of-process or sandboxed code on the runtime's 14 stage points and 14 hook events | You need **code that runs around** the agent — logging, gating, transforming payloads, custom stages — especially something untrusted (wasm, permission-scoped) or that must survive runtime upgrades. Plugin = lifecycle hooks; tool = model-callable function. |
+| Plugins (`vikram plugin`, wasm/process tiers) | Out-of-process or sandboxed code on the runtime's 10 stage points and 17 hook events | You need **code that runs around** the agent — logging, gating, transforming payloads, custom stages — especially something untrusted (wasm, permission-scoped) or that must survive runtime upgrades. Plugin = lifecycle hooks; tool = model-callable function. |
 | MCP (`vikram mcp`) | External tool servers (GitHub, databases, browsers…) | The capability **already exists as an MCP server** — don't reimplement it as a Vikram tool, just connect it. Tools appear as `mcp.{server}.{tool}` and are reachable via `tools.search`. |
 
 Decision rule: **text → context file; procedure → skill; capability the model picks → tool;
@@ -37,9 +37,10 @@ detached background → `spawn_worker`.**
   Plan when the cost of a wrong path is high (multi-file, ambiguous, irreversible) or the work
   outlives the conversation; skip it for single obvious actions, exploratory questions, and
   fully-specified tasks.
-- **Parallel batching**: independent read-only calls belong in one round — the runtime fans them
-  across conflict lanes (reads parallel, same-path writes serialize, ceiling 8 in flight).
-  Dependent calls wait for the last result.
+- **Parallel batching**: independent calls belong in one round — the runtime fans them across
+  conflict lanes (reads and path-free commands parallel, same-path calls serialize, builds/tests
+  share one lane per tree, VCS commands share one, ceiling 8 in flight). Dependent calls wait for
+  the last result.
 
 ## Self-improvement
 

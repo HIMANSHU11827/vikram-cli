@@ -23,6 +23,11 @@ const POLL: Duration = Duration::from_millis(50);
 /// resampling, after which a missing take is an error instead of a wait with no end.
 const TAKE_SLACK: Duration = Duration::from_secs(2);
 
+/// How long to wait for the capture thread to exit after `wait_for_take` finishes. A healthy
+/// thread exits within one 50 ms poll after cancel or immediately after sending `Done`; waiting
+/// past this means the audio backend is wedged, so the caller gets an error instead of hanging.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// When a take is over. The gate is the VAD's own (`vad::detect_speech`, the same noise floor
 /// and ratio the session applies afterwards), fed the samples as they arrive, so capture stops
 /// when the speaker does instead of recording the rest of the cap. The knobs are the config's
@@ -513,6 +518,35 @@ fn wait_for_take(
     }
 }
 
+/// Wait up to `timeout` for a capture thread to signal exit (by dropping `done_tx`), then join it.
+/// If the backend wedged and the thread does not exit in time, detach it and return a clean error
+/// instead of blocking the caller forever.
+fn join_with_timeout(
+    handle: std::thread::JoinHandle<()>,
+    done_rx: &mpsc::Receiver<()>,
+    timeout: Duration,
+) -> Result<()> {
+    match done_rx.recv_timeout(timeout) {
+        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = handle.join();
+            Ok(())
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(VoiceError::NoDevice(
+            "input capture thread did not exit in time; audio backend may be wedged".into(),
+        )),
+    }
+}
+
+fn finish_streaming(outcome: Result<Vec<i16>>, join_result: Result<()>) -> Result<Vec<i16>> {
+    match join_result {
+        Ok(()) => outcome,
+        Err(join_err) => match outcome {
+            Err(err) => Err(err),
+            Ok(_) => Err(join_err),
+        },
+    }
+}
+
 /// One capture from the configured input device (the host default when unset), converted to
 /// config-rate mono i16.
 pub struct CpalSource {
@@ -621,7 +655,9 @@ impl AudioSource for CpalSource {
         // drained instead of handed to the captioner.
         let over = Arc::new(AtomicBool::new(false));
         let thread_over = over.clone();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
         let capture = std::thread::spawn(move || {
+            let _done = done_tx;
             let result = stream_capture(
                 device.as_deref(),
                 config_rate,
@@ -644,10 +680,8 @@ impl AudioSource for CpalSource {
         });
         let deadline = Instant::now() + Duration::from_millis(max_ms.max(1)) + TAKE_SLACK;
         let outcome = wait_for_take(&rx, deadline, &over, on_chunk, cancel);
-        // Joining on every path is what guarantees no stream outlives the call: the thread drops
-        // the cpal stream when its loop ends, and its loop polls the token every 50 ms.
-        let _ = capture.join();
-        outcome
+        // Bound the join so a wedged audio backend cannot hang the caller past the deadline.
+        finish_streaming(outcome, join_with_timeout(capture, &done_rx, JOIN_TIMEOUT))
     }
 }
 
@@ -1105,5 +1139,71 @@ mod tests {
     #[test]
     fn a_speech_take_is_accepted() {
         assert!(dead_take(&speech_like(16_000), false, 16_000).is_none());
+    }
+
+    #[test]
+    fn a_wedged_capture_thread_times_out_instead_of_hanging_join() {
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let _done = done_tx;
+            let _ = release_rx.recv();
+        });
+
+        let started = Instant::now();
+        let err = join_with_timeout(handle, &done_rx, Duration::from_millis(50))
+            .expect_err("a wedged thread must time out");
+        assert!(matches!(err, VoiceError::NoDevice(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("did not exit in time"),
+            "error should explain the timeout: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "bounded join must return promptly"
+        );
+        let _ = release_tx.send(());
+    }
+
+    #[test]
+    fn a_finishing_capture_thread_joins_cleanly_within_timeout() {
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let _done = done_tx;
+        });
+        join_with_timeout(handle, &done_rx, Duration::from_secs(1))
+            .expect("a healthy thread must join cleanly");
+    }
+
+    #[test]
+    fn a_panicking_capture_thread_still_signals_completion_without_hanging() {
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let _done = done_tx;
+            panic!("simulated backend panic");
+        });
+        join_with_timeout(handle, &done_rx, Duration::from_secs(1))
+            .expect("dropping the guard on panic must unblock the bounded join");
+    }
+
+    #[test]
+    fn finish_streaming_preserves_cancel_and_surfaces_join_timeout_on_ok_take() {
+        let join_err = || VoiceError::NoDevice("wedged".into());
+        assert!(matches!(
+            finish_streaming(Err(VoiceError::Cancelled), Err(join_err())),
+            Err(VoiceError::Cancelled)
+        ));
+        assert!(matches!(
+            finish_streaming(Err(VoiceError::NoDevice("capture".into())), Err(join_err())),
+            Err(VoiceError::NoDevice(msg)) if msg == "capture"
+        ));
+        assert!(matches!(
+            finish_streaming(Ok(vec![1, 2]), Err(join_err())),
+            Err(VoiceError::NoDevice(msg)) if msg == "wedged"
+        ));
+        assert_eq!(
+            finish_streaming(Ok(vec![1, 2]), Ok(())).unwrap(),
+            vec![1, 2]
+        );
     }
 }

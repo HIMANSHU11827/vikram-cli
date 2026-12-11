@@ -9,7 +9,7 @@ rust-version.workspace = true
 serde = { workspace = true }
 thiserror = { workspace = true }
 rusqlite = { workspace = true }
-walkdir = "2"
+ignore = { workspace = true }
 tree-sitter = "0.27"
 tree-sitter-rust = "0.24"
 tree-sitter-python = "0.25"

@@ -1131,6 +1131,13 @@ impl RuntimeInner {
     /// The evaluator for this runtime: the operator's saved rules first, then the built-in
     /// conventions, under a floor neither tier can widen.
     pub fn policy(&self) -> Policy {
+        self.policy_for_root(&self.workspace_root)
+    }
+
+    /// The same evaluator with a different floor root. A session bound to another project must
+    /// be judged against that project, not against the directory the process happened to boot in,
+    /// or its writes would be denied as escapes from a tree it is not in.
+    pub fn policy_for_root(&self, workspace_root: &Path) -> Policy {
         let saved = self
             .rules
             .lock()
@@ -1140,7 +1147,7 @@ impl RuntimeInner {
             })
             .snapshot();
         let config = self.config.read().unwrap_or_else(|e| e.into_inner());
-        builtin_policy(&config, &self.workspace_root, self.mode(), saved)
+        builtin_policy(&config, workspace_root, self.mode(), saved)
     }
 
     pub fn mode(&self) -> PermissionMode {
@@ -1340,16 +1347,29 @@ impl RuntimeInner {
         scope: &CapabilityScope,
         depth: u32,
     ) -> Decision {
+        self.judge_scoped_at_root(request, scope, depth, &self.workspace_root)
+    }
+
+    /// The same decision anchored to a session's own root: the execute-path check and the floor
+    /// both use `workspace_root`, so a session bound to another project is judged against the tree
+    /// it actually works in rather than the boot directory.
+    pub fn judge_scoped_at_root(
+        &self,
+        request: &PermissionRequest,
+        scope: &CapabilityScope,
+        depth: u32,
+        workspace_root: &Path,
+    ) -> Decision {
         // A scope can only be enforced on what a request names. `Execute` verbs name a command,
         // not a path, so they are read here — before the tiers, so neither an operator allow rule
         // nor a posture can widen a scope a worker's brief earned.
-        if let Some(reason) = crate::exec_scope::escape(scope, request, &self.workspace_root) {
+        if let Some(reason) = crate::exec_scope::escape(scope, request, workspace_root) {
             return Decision::Deny { reason };
         }
-        let policy = self.policy();
+        let policy = self.policy_for_root(workspace_root);
         let raw = policy.evaluate_scoped(request, scope, depth);
         let listed = policy.has_allow(request);
-        let root = self.workspace_root.to_string_lossy().into_owned();
+        let root = workspace_root.to_string_lossy().into_owned();
         self.mode().resolve(
             raw,
             request,
@@ -1932,9 +1952,11 @@ impl RuntimeInner {
                 .max_output_tokens
                 .map(u64::from),
         );
+        // A measured baseline only describes the model that produced it: after a model switch the
+        // old figure would price the new model's prompt with the old model's tokenizer.
         match session.anchor() {
-            Some(anchor) => budget.with_anchor(anchor),
-            None => budget,
+            Some(anchor) if anchor.model == self.model() => budget.with_anchor(anchor),
+            _ => budget,
         }
     }
 
@@ -2559,10 +2581,48 @@ impl RuntimeInner {
         )
     }
 
+    /// The root a session's tools, policy and checkpoints use. An explicitly selected project
+    /// wins; otherwise the session keeps the directory it was opened in, and only a session with
+    /// neither falls back to the runtime's boot root. The store is read on demand so a
+    /// `project select` from another process takes effect without a restart.
+    pub fn session_root(&self, session: &SessionId) -> PathBuf {
+        if let Ok(Some(row)) = self.store.get_session(session) {
+            if let Some(project_id) = &row.project_id
+                && let Ok(Some(project)) = self.store.get_project(project_id)
+                && project.path.is_dir()
+            {
+                return project.path;
+            }
+            if row.cwd.is_dir() {
+                return row.cwd;
+            }
+        }
+        if let Some(live) = self.session(session) {
+            let cwd = live.cwd();
+            if cwd.is_dir() {
+                return cwd;
+            }
+        }
+        self.workspace_root.clone()
+    }
+
+    /// Mirror a durable `project select`/`disconnect` into the live session's displayed cwd. The
+    /// store stays authoritative; this only keeps the status bar and the live snapshot from naming
+    /// a directory the session no longer works in.
+    pub fn sync_session_root(&self, session: &SessionId) {
+        let root = self.session_root(session);
+        if let Some(live) = self.session(session)
+            && live.cwd() != root
+        {
+            live.set_cwd(&root, now_ms());
+        }
+    }
+
     /// A context that can reach this session's spool, so `output.read` resolves the handles the
     /// digests in this transcript advertise and nothing else.
     pub fn tool_context_for(&self, session: &SessionId) -> ToolContext {
         let mut context = self.tool_context();
+        context.workspace_root = self.session_root(session);
         context.spill = crate::spill::Spill::for_session(self.workspace.home(), session);
         context.session = Some(session.clone());
         // Which bot is speaking, if any. A bot's notes belong to that bot, and to it alone.
@@ -2571,6 +2631,42 @@ impl RuntimeInner {
             .and_then(|live| live.bot())
             .map(|bot| bot.to_string());
         context
+    }
+
+    /// Worker records still unfinished anywhere below `session` in the delegation tree. A child
+    /// that spawned workers of its own is not actually done when its own turn ends: the parent
+    /// deserves to know the tree is still moving, the way OpenCode's subagent completion reports
+    /// outstanding descendants instead of declaring the branch finished.
+    fn outstanding_workers_below(
+        &self,
+        session: &SessionId,
+    ) -> Vec<crate::orchestrator::WorkerRecord> {
+        let records = self.workers.list();
+        let parent_of: std::collections::HashMap<SessionId, SessionId> = records
+            .iter()
+            .map(|record| (record.session.clone(), record.parent.clone()))
+            .collect();
+        records
+            .into_iter()
+            .filter(|record| {
+                if record.status.settled() {
+                    return false;
+                }
+                // Walk the worker-session parent chain upward: a hit on `session` means this
+                // worker hangs somewhere below the agent that just reported.
+                let mut current = record.parent.clone();
+                for _ in 0..32 {
+                    if current == *session {
+                        return true;
+                    }
+                    match parent_of.get(&current) {
+                        Some(next) => current = next.clone(),
+                        None => break,
+                    }
+                }
+                false
+            })
+            .collect()
     }
 
     /// Deliver a delegated agent's bounded answer to the session that asked for it.
@@ -2594,10 +2690,20 @@ impl RuntimeInner {
             if let Some(answer) =
                 crate::compaction::delegation_answer(&child.estimator(), &child.messages(), budget)
             {
-                let text = format!(
+                let mut text = format!(
                     "[VIKRAM delegation result] {} said:\n{answer}",
                     child.title()
                 );
+                let outstanding = self.outstanding_workers_below(&child.id);
+                if !outstanding.is_empty() {
+                    text.push_str("\n\nStill running below this agent:");
+                    for record in &outstanding {
+                        text.push_str(&format!("\n- {} ({})", record.id, record.status.as_str()));
+                    }
+                    text.push_str(
+                        "\nTheir results arrive as their own delegation messages; do not wait on them here.",
+                    );
+                }
                 let message = vikram_contracts::Message::text(
                     vikram_contracts::Role::System,
                     text,
@@ -2693,6 +2799,16 @@ impl RuntimeInner {
     /// The ceiling is `context.tool_output_ceiling`, so the operator's budget knob decides when a
     /// result is too big; the spooled text is what `output.read` serves back.
     pub fn spool_output(&self, session: &SessionId, call: &str, content: String) -> String {
+        self.spool_output_for_tool(session, call, call, content)
+    }
+
+    pub fn spool_output_for_tool(
+        &self,
+        session: &SessionId,
+        call_id: &str,
+        tool_name: &str,
+        content: String,
+    ) -> String {
         use crate::compaction::{digest_spooled_output, digest_tool_output};
         let configured = self
             .config
@@ -2700,14 +2816,15 @@ impl RuntimeInner {
             .unwrap_or_else(|e| e.into_inner())
             .context
             .tool_output_ceiling as usize;
-        let ceiling = result_ceiling(call, configured);
+        let ceiling = result_ceiling(tool_name, configured);
         let chars = content.chars().count();
         if chars <= ceiling {
             return content;
         }
         // Persist first: the handle is part of the digest's *first* line, and a marker that names
         // an unwritten copy would be a promise with nothing behind it.
-        match crate::spill::Spill::for_session(self.workspace.home(), session).write(call, &content)
+        match crate::spill::Spill::for_session(self.workspace.home(), session)
+            .write(call_id, &content)
         {
             Some(handle) => digest_spooled_output(&content, ceiling, &handle),
             None => format!(
@@ -3842,7 +3959,10 @@ impl Runtime {
             .workspace_root
             .clone()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-        let workspace_root = std::fs::canonicalize(&workspace_root).unwrap_or(workspace_root);
+        // The root is the project a VCS checkout owns, not whichever subdirectory the process was
+        // launched from: tools and the policy floor must cover the whole tree, the way an editor
+        // opened on a subdirectory still edits the repository.
+        let workspace_root = crate::workspace::detect_project_root(&workspace_root);
         let mut rules = RuleBook::open();
         rules.set_workspace_root(Some(workspace_root.clone()));
 
@@ -5262,14 +5382,6 @@ impl RuntimeHandle {
             .map(|id| id.to_string())
             .unwrap_or_else(|| "main".to_owned());
         if let Some(text) = crate::learning::likely_next_step_notice(&self.inner, &agent_id) {
-            self.inner.emit(RuntimeEvent::Notice {
-                level: NoticeLevel::Info,
-                text,
-            });
-        }
-        // Where the last piece of work actually stopped, so a new session opens on the thread the
-        // operator left dangling instead of on a blank page.
-        if let Some(text) = crate::learning::where_we_left_off_notice(&self.inner, &agent_id) {
             self.inner.emit(RuntimeEvent::Notice {
                 level: NoticeLevel::Info,
                 text,
@@ -7274,6 +7386,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_selected_project_moves_the_tool_root_and_the_policy_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let boot = dir.path().join("boot");
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&boot).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let runtime = Runtime::start(config_for(&boot)).await.unwrap();
+        let handle = runtime.handle();
+        let session = handle.create_session(Some("project".into())).unwrap();
+        let inner = &handle.inner;
+
+        // A fresh session works where it was opened.
+        let boot_root = std::fs::canonicalize(&boot).unwrap();
+        assert_eq!(inner.session_root(&session), boot_root);
+        assert_eq!(inner.tool_context_for(&session).workspace_root, boot_root);
+
+        // Binding a project moves the session, its tool context and its policy floor together.
+        inner.workspace.select_project(&session, &project).unwrap();
+        inner.sync_session_root(&session);
+        let project_root = std::fs::canonicalize(&project).unwrap();
+        assert_eq!(inner.session_root(&session), project_root);
+        assert_eq!(
+            inner.tool_context_for(&session).workspace_root,
+            project_root
+        );
+        assert_eq!(inner.session(&session).unwrap().cwd(), project_root);
+
+        let request = PermissionRequest::new(
+            ActionKind::Write,
+            "fs.write",
+            project_root.join("notes.md").to_string_lossy(),
+            SideEffect::LocalMutation,
+            Trust::Model,
+        );
+        // Judged against the boot directory the write is an escape; judged against the project
+        // the session was moved to, it is the ordinary workspace write it looks like.
+        assert!(matches!(
+            inner.judge(&request),
+            Decision::Deny { reason } if reason.contains("outside")
+        ));
+        assert!(
+            inner
+                .judge_scoped_at_root(&request, &CapabilityScope::unrestricted(), 0, &project_root,)
+                .is_allowed(),
+            "the selected project's own tree must be writable"
+        );
+    }
+
+    #[tokio::test]
     async fn startup_creates_a_session_and_reports_real_metrics() {
         let dir = tempfile::tempdir().unwrap();
         let _home = isolated_home(dir.path());
@@ -7458,50 +7620,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_session_start_names_where_the_last_work_stopped() {
+    async fn a_new_session_does_not_quote_unfinished_work_from_last_time() {
         let dir = tempfile::tempdir().unwrap();
         let _home = isolated_home(dir.path());
         let runtime = Runtime::start(config_for(dir.path())).await.unwrap();
         let handle = runtime.handle();
 
-        let unfinished = vikram_evolution::Experience {
-            id: "exp-unfinished".to_owned(),
-            timestamp_ms: now_ms(),
-            agent_id: "main".to_owned(),
-            project_id: Some("project-1".to_owned()),
-            task_category: "edit".to_owned(),
-            user_request: "port the exporter to the new schema".to_owned(),
-            outcome: vikram_evolution::ExperienceOutcome::Failure,
-            tools_used: vec!["edit".to_owned()],
-            errors: vec!["the build refused the schema".to_owned()],
-            corrections: Vec::new(),
-            feedback: None,
-            reusable: false,
-            sensitivity: vikram_evolution::Sensitivity::Private,
-            metadata: serde_json::json!({}),
-        };
         handle
             .evolution()
             .experience
-            .record(unfinished)
+            .record(vikram_evolution::Experience {
+                id: "exp-unfinished".to_owned(),
+                timestamp_ms: now_ms(),
+                agent_id: "main".to_owned(),
+                project_id: Some("project-1".to_owned()),
+                task_category: "shell".to_owned(),
+                user_request: "In ONE assistant message, make exactly two independent calls"
+                    .to_owned(),
+                outcome: vikram_evolution::ExperienceOutcome::Failure,
+                tools_used: vec!["shell.run".to_owned()],
+                errors: vec!["the command failed".to_owned()],
+                corrections: Vec::new(),
+                feedback: None,
+                reusable: false,
+                sensitivity: vikram_evolution::Sensitivity::Private,
+                metadata: serde_json::json!({}),
+            })
             .expect("experience records");
 
         let mut events = handle.events();
-        handle.create_session(Some("Pick up".into())).unwrap();
+        handle.create_session(Some("Fresh".into())).unwrap();
         let mut said = String::new();
         while let Ok(event) = events.try_recv() {
             if let RuntimeEvent::Notice { text, .. } = event {
                 said.push_str(&text);
             }
         }
-        assert!(said.contains("last time:"), "{said}");
         assert!(
-            said.contains("port the exporter"),
-            "the topic is named: {said}"
+            !said.contains("last time:"),
+            "a fresh session must not open on a quoted old request: {said}"
         );
         assert!(
-            said.contains("ended with an error"),
-            "how it stopped is named: {said}"
+            !said.contains("In ONE assistant message"),
+            "no old request text belongs in a new session's notices: {said}"
         );
     }
 
@@ -7954,7 +8115,8 @@ mod tests {
             PermissionMode::AcceptEdits,
             "the default auto-approves workspace writes"
         );
-        // `git push` is on the command denylist, so it is the thing that still prompts.
+        // `git push` is on the command denylist, so it is a structural prompt: it carries no
+        // amendment, and no posture — bypass included — answers it on the operator's behalf.
         let command = request(
             ActionKind::Execute,
             "git push origin main",
@@ -7967,7 +8129,28 @@ mod tests {
 
         // bypass stops prompting; it does not reach past a refusal.
         handle.set_mode(&session, PermissionMode::Bypass).unwrap();
-        assert!(inner.judge(&command).is_allowed());
+        assert!(
+            matches!(
+                inner.judge(&command),
+                Decision::RequireApproval {
+                    amendment: None,
+                    ..
+                }
+            ),
+            "bypass cannot answer a structural prompt"
+        );
+        // A prompt an approval could have turned into a saved rule is the kind bypass ends.
+        let upload = PermissionRequest::new(
+            ActionKind::Network,
+            "web.upload",
+            "https://example.com/release",
+            SideEffect::ExternalChange,
+            Trust::Model,
+        );
+        assert!(
+            inner.judge(&upload).is_allowed(),
+            "bypass stops the prompts it is allowed to answer"
+        );
         let outside = request(
             ActionKind::Write,
             "/home/someone/.ssh/authorized_keys",

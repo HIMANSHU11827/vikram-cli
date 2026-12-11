@@ -44,14 +44,23 @@ It is **advisory** for interactive turns: reaching it emits a warning notice and
 going until the operator stops it. Only a worker's `max_turns` is a hard wall — a worker that hits
 it is marked `partial` and can be continued with `worker.resume`.
 
+A round may carry several tool calls at once. `dispatch_tool_calls` fans them across conflict
+lanes: reads and calls on different paths or tools run side by side (at most 8 in flight), while
+calls that could observe or overwrite the same path keep their order inside one lane. `Execute`
+calls are read the same way: a command naming a path shares that path's lane, every build or test
+in one tree shares a build lane (they contend for the target directory and the lockfile), and
+every `git`/`hg` command shares a VCS lane (the index and refs are one mutable resource). A command
+with no shared resource, such as `sleep 3`, runs beside its siblings. Every call still produces its
+own result message in call order, and the whole round counts as one step.
+
 ## Tool surface
 
-160 built-ins are registered; `specs_for_mode` decides what the model is told exists. The gate is
+179 built-ins are registered; `specs_for_mode` decides what the model is told exists. The gate is
 a posture filter (plan keeps reads plus `update_plan`; unattended drops interactive and destructive
 tools), then family admission (`tools/families.rs`): `Core` is always sent; `CodeIntelligence`,
 `Desktop`, `Plugins`, `Messaging`+`Remote` and `Media` are opened by detected facts; `Fs`, `Search`,
 `Shell`, `Memory`, `Agents` and `Meta` are never in the default request. The ceiling
-`MAX_TOOLS = 40` / `MAX_SCHEMA_TOKENS = 4000` then drops whole optional families. `Core` is 13
+`MAX_TOOLS = 40` / `MAX_SCHEMA_TOKENS = 14_800` then drops whole optional families. `Core` is 23
 tools; everything else is reachable through `tools.search`, and a tool that is searched for or
 called becomes sticky and rides the next request. Nothing is unregistered by any of this — every
 call still passes policy.

@@ -356,6 +356,10 @@ impl EvolutionStore {
 
     // ---- proposals ----
     pub fn save_proposal(&self, p: &LearningProposal) -> Result<()> {
+        if p.kind == ProposalKind::CreateSkill && p.status == ProposalStatus::Pending {
+            self.save_create_skill(p)?;
+            return Ok(());
+        }
         let details = to_json(&p.details)?;
         let conn = self.lock();
         // Dedupe at the source: a second identical pending proposal reuses the row already
@@ -381,6 +385,60 @@ impl EvolutionStore {
             params![p.id, p.experience_id, p.agent_id, p.kind.as_str(), p.summary, details, p.confidence, p.requires_approval as i64, p.created_ms as i64, p.status.as_str()],
         ).map_err(|e| EvolutionError::Store(e.to_string()))?;
         Ok(())
+    }
+
+    /// Persist a `create_skill` proposal once per summary, matching how [`Self::apply_record_issue`]
+    /// deduplicates: an existing row with the same summary (pending or already decided) is reused,
+    /// any legacy duplicate pending rows are drained, and repeats fold into `details.occurrences`
+    /// and `details.latest` while keeping the row's current status.
+    pub fn save_create_skill(&self, p: &LearningProposal) -> Result<String> {
+        let details = to_json(&p.details)?;
+        let conn = self.lock();
+        let existing: Option<(String, String)> = conn
+            .query_row(
+                "SELECT id, details FROM proposals WHERE kind='create_skill' AND summary=?1 \
+                 ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, created_ms ASC LIMIT 1",
+                params![p.summary],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| EvolutionError::Store(e.to_string()))?;
+        if let Some((id, previous)) = existing {
+            conn.execute(
+                "DELETE FROM proposals WHERE kind='create_skill' AND summary=?1 AND status='pending' AND id<>?2",
+                params![p.summary, id],
+            )
+            .map_err(|e| EvolutionError::Store(e.to_string()))?;
+            if id != p.id {
+                let mut merged: serde_json::Value =
+                    from_json(&previous).unwrap_or_else(|_| serde_json::json!({}));
+                if let serde_json::Value::Object(map) = &mut merged {
+                    let occurrences = map
+                        .get("occurrences")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(1)
+                        + 1;
+                    map.insert(
+                        "occurrences".to_string(),
+                        serde_json::Value::from(occurrences),
+                    );
+                    map.insert("latest".to_string(), p.details.clone());
+                    let merged_json = to_json(&merged)?;
+                    conn.execute(
+                        "UPDATE proposals SET details=?1 WHERE id=?2",
+                        params![merged_json, id],
+                    )
+                    .map_err(|e| EvolutionError::Store(e.to_string()))?;
+                }
+            }
+            return Ok(id);
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO proposals (id,experience_id,agent_id,kind,summary,details,confidence,requires_approval,created_ms,status)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![p.id, p.experience_id, p.agent_id, ProposalKind::CreateSkill.as_str(), p.summary, details, p.confidence, p.requires_approval as i64, p.created_ms as i64, p.status.as_str()],
+        ).map_err(|e| EvolutionError::Store(e.to_string()))?;
+        Ok(p.id.clone())
     }
 
     /// Persist a `record_issue` as bookkeeping and apply it immediately: recording a failure is
@@ -1868,5 +1926,69 @@ mod tests {
                 .set_experience_feedback("exp-missing", Some("x"))
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn create_skill_proposals_dedupe_at_save_time_and_drain_legacy_backlog() {
+        let store = EvolutionStore::open_in_memory().unwrap();
+        let mut first = proposal("skill-1", ProposalStatus::Pending, 1);
+        first.kind = ProposalKind::CreateSkill;
+        first.summary = "Create reusable skill from successful workflow".to_string();
+        first.requires_approval = true;
+        first.details = serde_json::json!({"category": "fs", "tools": ["fs.read", "fs.edit"]});
+        assert_eq!(store.save_create_skill(&first).unwrap(), "skill-1");
+
+        // Second identical summary folds into the first row instead of creating a duplicate.
+        let mut second = proposal("skill-2", ProposalStatus::Pending, 2);
+        second.kind = ProposalKind::CreateSkill;
+        second.summary = first.summary.clone();
+        second.requires_approval = true;
+        second.details = serde_json::json!({"category": "shell", "tools": ["shell.run", "verify"]});
+        assert_eq!(store.save_create_skill(&second).unwrap(), "skill-1");
+
+        let pending = store.list_proposals(Some("pending")).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, "skill-1");
+        assert!(pending[0].requires_approval);
+        assert_eq!(pending[0].details["occurrences"], 2);
+        assert_eq!(pending[0].details["latest"]["category"], "shell");
+
+        // Saving via `save_proposal` also dedupes against an already-rejected row without
+        // re-opening it as pending.
+        let mut rejected = pending[0].clone();
+        rejected.status = ProposalStatus::Rejected;
+        store.save_proposal(&rejected).unwrap();
+        let mut third = proposal("skill-3", ProposalStatus::Pending, 3);
+        third.kind = ProposalKind::CreateSkill;
+        third.summary = first.summary.clone();
+        third.requires_approval = true;
+        store.save_proposal(&third).unwrap();
+        assert!(store.list_proposals(Some("pending")).unwrap().is_empty());
+        assert_eq!(store.list_proposals(Some("rejected")).unwrap().len(), 1);
+
+        // Legacy duplicate pending rows are drained on the next save.
+        {
+            let conn = store.lock();
+            for (id, created) in [("leg-1", 10i64), ("leg-2", 11), ("leg-3", 12)] {
+                conn.execute(
+                    "INSERT INTO proposals (id,experience_id,agent_id,kind,summary,details,confidence,requires_approval,created_ms,status)
+                     VALUES (?1,NULL,'a','create_skill','legacy-skill','{}',0.6,1,?2,'pending')",
+                    rusqlite::params![id, created],
+                )
+                .unwrap();
+            }
+        }
+        let mut fourth = proposal("leg-4", ProposalStatus::Pending, 13);
+        fourth.kind = ProposalKind::CreateSkill;
+        fourth.summary = "legacy-skill".to_string();
+        assert_eq!(store.save_create_skill(&fourth).unwrap(), "leg-1");
+        let remaining: Vec<_> = store
+            .list_proposals(Some("pending"))
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.summary == "legacy-skill")
+            .collect();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "leg-1");
     }
 }

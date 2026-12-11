@@ -91,5 +91,6 @@ regex = "1"
 lto = "thin"
 codegen-units = 1
 panic = "abort"
+strip = "symbols"
 
 # Note: vikram-mcp crate added below

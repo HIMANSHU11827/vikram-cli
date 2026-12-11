@@ -239,6 +239,11 @@ impl ReflectionEngine {
                 p.status = ProposalStatus::Applied;
                 p.requires_approval = false;
                 p.id = self.store.apply_record_issue(p)?;
+            } else if p.kind == ProposalKind::CreateSkill {
+                p.id = self.store.save_create_skill(p)?;
+                if let Some(stored) = self.store.get_proposal(&p.id)? {
+                    p.status = stored.status;
+                }
             } else {
                 self.store.save_proposal(p)?;
             }

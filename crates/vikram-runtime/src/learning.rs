@@ -77,6 +77,20 @@ pub struct LearningProposal {
     pub after: Option<String>,
 }
 
+impl LearningProposal {
+    /// Linked `vikram-evolution` store id (`prop-...`) when this surface proposal came from
+    /// reflection, else `None`.
+    pub fn evolution_id(&self) -> Option<&str> {
+        self.key
+            .strip_prefix("reflection-")
+            .filter(|id| !id.is_empty())
+    }
+
+    pub fn matches_id(&self, id: &str) -> bool {
+        self.id == id || self.evolution_id() == Some(id)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LearningAuditEntry {
     pub ts_ms: u64,
@@ -311,13 +325,19 @@ impl LearningManager {
     pub fn stage_proposal(&self, proposal: LearningProposal) {
         let mut proposals = self.proposals.lock().recover();
         // The same proposal can be staged again on a later turn (the same correction noticed
-        // twice). Replacing the pending copy keeps one decision per change instead of asking the
-        // operator to approve the same thing twice.
-        if let Some(existing) = proposals
-            .iter_mut()
-            .find(|p| p.id == proposal.id && p.status == "pending")
-        {
+        // twice, or a deduped reflection skill proposal carrying the same `reflection-prop-...`
+        // key). Replacing the pending copy while preserving its display id keeps one stable
+        // decision per change instead of asking the operator to approve the same thing twice.
+        if let Some(existing) = proposals.iter_mut().find(|p| {
+            p.status == "pending"
+                && (p.id == proposal.id
+                    || (!proposal.key.is_empty()
+                        && p.key == proposal.key
+                        && p.kind == proposal.kind))
+        }) {
+            let existing_id = existing.id.clone();
             *existing = proposal;
+            existing.id = existing_id;
             return;
         }
         proposals.push(proposal);
@@ -359,22 +379,21 @@ impl LearningManager {
     }
 
     pub fn find_proposal(&self, id: &str) -> Option<LearningProposal> {
-        self.proposals
-            .lock()
-            .recover()
+        let proposals = self.proposals.lock().recover();
+        proposals
             .iter()
             .find(|p| p.id == id)
+            .or_else(|| proposals.iter().find(|p| p.evolution_id() == Some(id)))
             .cloned()
     }
 
     pub fn set_proposal_status(&self, id: &str, status: &str) {
-        if let Some(p) = self
-            .proposals
-            .lock()
-            .recover()
-            .iter_mut()
-            .find(|p| p.id == id)
-        {
+        let mut proposals = self.proposals.lock().recover();
+        if let Some(p) = proposals.iter_mut().find(|p| p.id == id) {
+            p.status = status.to_owned();
+            return;
+        }
+        if let Some(p) = proposals.iter_mut().find(|p| p.evolution_id() == Some(id)) {
             p.status = status.to_owned();
         }
     }
@@ -687,6 +706,12 @@ pub fn proposal_from_evolution(
     proposal: &vikram_evolution::LearningProposal,
     session: &SessionId,
 ) -> Option<LearningProposal> {
+    if matches!(
+        proposal.status,
+        vikram_evolution::ProposalStatus::Rejected | vikram_evolution::ProposalStatus::Applied
+    ) {
+        return None;
+    }
     let (kind, action) = match proposal.kind {
         vikram_evolution::ProposalKind::AddMemory => ("memory", "add"),
         vikram_evolution::ProposalKind::UpdateMemory => ("memory", "replace"),
@@ -817,6 +842,14 @@ pub(crate) fn new_proposal_id() -> String {
 /// How much transcript a background review is shown.
 pub const REVIEW_SNAPSHOT_BUDGET: usize = 12_000;
 
+/// Whether a finished turn leaves something worth writing down. A turn that never reached a
+/// tool, saw no tool failure, and carried no correction is a platform-level failure (auth,
+/// quota, a dead endpoint), not a lesson about the agent's work: recording it would only clutter
+/// the history and let the next session quote it as unfinished work.
+fn earns_an_experience(growth: &TurnGrowth, corrections: &[String]) -> bool {
+    growth.had_tools() || !growth.errors.is_empty() || !corrections.is_empty()
+}
+
 /// The one growth pipeline, run when a turn ends.
 ///
 /// The free half runs every turn: what happened is recorded as an experience, reflected on with no
@@ -851,11 +884,7 @@ pub(crate) fn on_turn_end(
     }
     let turns = inner.learning.surface.note_turn(&session.id);
     let corrections = detect_corrections(request);
-    if growth.had_tools()
-        || !growth.errors.is_empty()
-        || matches!(outcome, TurnOutcome::Failed | TurnOutcome::Indeterminate)
-        || !corrections.is_empty()
-    {
+    if earns_an_experience(growth, &corrections) {
         record_and_reflect(
             inner,
             session,
@@ -1769,110 +1798,6 @@ pub(crate) fn likely_next_step_notice(
     ))
 }
 
-/// How far back the session-start "where we left off" scan looks, in the agent's most recent
-/// experiences.
-const WHERE_WE_LEFT_OFF_SCAN: usize = 10;
-
-/// How much of the recorded request the notice quotes.
-const WHERE_WE_LEFT_OFF_TOPIC_MAX: usize = 40;
-
-/// The longest line the notice may take.
-const WHERE_WE_LEFT_OFF_MAX: usize = 120;
-
-/// Tools whose presence means the turn checked its own work. A turn that ran one of these and
-/// still reported success has nothing left open.
-const VERIFYING_TOOLS: &[&str] = &["verify", "test.run", "build.run"];
-
-/// A request fragment safe to quote: whitespace flattened, backticks replaced, absolute paths cut
-/// down to their last segment so the notice never says where the operator's files live.
-fn quoted_topic(request: &str) -> String {
-    let flat = request
-        .split_whitespace()
-        .map(|token| {
-            let token = if token.starts_with('/') || token.starts_with("~/") || token.contains("=/")
-            {
-                token
-                    .rsplit('/')
-                    .find(|part| !part.is_empty())
-                    .unwrap_or("")
-            } else {
-                token
-            };
-            token.replace('`', "'")
-        })
-        .filter(|token| !token.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    flat.chars().take(WHERE_WE_LEFT_OFF_TOPIC_MAX).collect()
-}
-
-fn left_off_line(topic: &str, category: &str, status: &str) -> String {
-    if topic.is_empty() {
-        format!("last time: ({category}) {status}")
-    } else {
-        format!("last time: `{topic}` ({category}) {status}")
-    }
-}
-
-/// Where the newest recorded work stopped, or `None` when it stopped on a verified success or
-/// nothing worth naming was recorded. A chat-only turn neither did work nor proved any, so the
-/// scan skips it rather than calling a conversation unfinished. Newest-first by `(timestamp_ms,
-/// id)`, so the answer never depends on store iteration order.
-pub(crate) fn where_we_left_off(experiences: &[vikram_evolution::Experience]) -> Option<String> {
-    use vikram_evolution::ExperienceOutcome;
-    let mut ordered: Vec<&vikram_evolution::Experience> = experiences.iter().collect();
-    ordered.sort_by(|a, b| {
-        b.timestamp_ms
-            .cmp(&a.timestamp_ms)
-            .then_with(|| b.id.cmp(&a.id))
-    });
-    let last = ordered
-        .into_iter()
-        .take(WHERE_WE_LEFT_OFF_SCAN)
-        .find(|exp| exp.outcome != ExperienceOutcome::Success || !exp.tools_used.is_empty())?;
-    let verified = last
-        .tools_used
-        .iter()
-        .any(|tool| VERIFYING_TOOLS.contains(&tool.as_str()));
-    if last.outcome == ExperienceOutcome::Success && verified {
-        return None;
-    }
-    let status = match last.outcome {
-        ExperienceOutcome::Failure => "ended with an error — that is where the work stopped",
-        ExperienceOutcome::Partial => "did not finish — that is where the work stopped",
-        ExperienceOutcome::Success => "ended unverified — that is where the work stopped",
-    };
-    let category: String = last.task_category.chars().take(24).collect();
-    let mut topic = quoted_topic(&last.user_request);
-    let mut line = left_off_line(&topic, &category, status);
-    if line.chars().count() > WHERE_WE_LEFT_OFF_MAX {
-        let over = line.chars().count() - WHERE_WE_LEFT_OFF_MAX;
-        topic = topic
-            .chars()
-            .take(topic.chars().count().saturating_sub(over))
-            .collect();
-        line = left_off_line(&topic, &category, status);
-    }
-    Some(line)
-}
-
-/// The session-start line this agent's own history supports about unfinished work, or `None` when
-/// the newest recorded work was a verified success. One bounded page of the agent's experiences
-/// under the existing lock; nothing is written, cached, or acted on.
-pub(crate) fn where_we_left_off_notice(
-    inner: &Arc<crate::runtime::RuntimeInner>,
-    agent_id: &str,
-) -> Option<String> {
-    let experiences = {
-        let engine = inner.learning.evolution.lock().recover();
-        engine
-            .experience
-            .list(Some(agent_id), WHERE_WE_LEFT_OFF_SCAN)
-            .ok()?
-    };
-    where_we_left_off(&experiences)
-}
-
 /// Whether a policy lets the reflector write memory in the same turn it reflected in. Only `Auto`
 /// does: every other policy exists so a human or a later decision sees the change first, and
 /// writing here would spend that decision before it was made.
@@ -2195,10 +2120,27 @@ fn shared_memory_scopes(
     (user, project_memory_scope(session))
 }
 
-/// Where a memory proposal's write lands. `user`/`project` targets go to the shared
-/// `user:<id>`/`project:<slug>` shelves when the session resolves them; every other
-/// target — and any shared scope that cannot be resolved — stays in the session's own
-/// scope, the narrowest shelf recall already reads.
+/// Where a memory proposal's write lands. `user`/`memory` targets go to the shared
+/// `user:<id>` shelf and `project` goes to `project:<slug>` when the session resolves them;
+/// every other target — and any shared scope that cannot be resolved — stays in the session's
+/// own scope, the narrowest shelf recall already reads.
+fn resolve_memory_write_scope(
+    kind: &str,
+    target: &str,
+    session_scope: String,
+    user_scope: Option<String>,
+    project_scope: Option<String>,
+) -> String {
+    if kind != "memory" {
+        return session_scope;
+    }
+    match target.trim().to_ascii_lowercase().as_str() {
+        "user" | "memory" => user_scope.unwrap_or(session_scope),
+        "project" => project_scope.unwrap_or(session_scope),
+        _ => session_scope,
+    }
+}
+
 fn memory_write_scope(
     inner: &Arc<crate::runtime::RuntimeInner>,
     proposal: &LearningProposal,
@@ -2211,11 +2153,13 @@ fn memory_write_scope(
         return session_scope;
     };
     let (user_scope, project_scope) = shared_memory_scopes(inner, &session);
-    match proposal.target.as_str() {
-        "user" => user_scope.unwrap_or(session_scope),
-        "project" => project_scope.unwrap_or(session_scope),
-        _ => session_scope,
-    }
+    resolve_memory_write_scope(
+        &proposal.kind,
+        &proposal.target,
+        session_scope,
+        user_scope,
+        project_scope,
+    )
 }
 
 /// Tell the memory store which shared shelves this session may recall. Runs before every recall
@@ -3605,6 +3549,7 @@ mod tests {
             confidence: 0.8,
             source: "run the tests".to_owned(),
             last_seen_turn: 0,
+            last_seen_ms: 0,
         }];
         stage_dialectic_suggestions(&inner, &session.id, &insights);
         stage_dialectic_suggestions(&inner, &session.id, &insights);
@@ -3640,6 +3585,7 @@ mod tests {
             confidence: 0.7,
             source: "use tabs".to_owned(),
             last_seen_turn: 0,
+            last_seen_ms: 0,
         }];
         stage_dialectic_suggestions(&inner, &session.id, &insights);
         assert!(
@@ -4056,59 +4002,132 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_last_session_is_named_as_unfinished() {
-        let mut failed = recorded_turn(
-            "edit-failed",
-            "edit",
-            vikram_evolution::ExperienceOutcome::Failure,
-            &["edit"],
-            2_000,
+    fn a_turn_that_never_reached_a_tool_earns_no_experience() {
+        let empty = TurnGrowth::default();
+        assert!(
+            !earns_an_experience(&empty, &[]),
+            "a failed provider call is not a lesson about the work"
         );
-        failed.user_request = "fix /home/operator/Desktop/exporter.rs exporter".to_owned();
-        let experiences = vec![
-            recorded_turn(
-                "edit-ok",
-                "edit",
-                vikram_evolution::ExperienceOutcome::Success,
-                &["verify"],
-                1_000,
-            ),
-            failed,
-        ];
 
-        let line = where_we_left_off(&experiences).expect("a failed last turn is unfinished work");
+        let mut tool = TurnGrowth::default();
+        tool.record_call("edit");
+        assert!(earns_an_experience(&tool, &[]));
 
-        assert!(line.contains("exporter"), "{line}");
-        assert!(line.contains("(edit)"), "{line}");
-        assert!(line.contains("error"), "{line}");
-        assert!(!line.contains("/home"), "no absolute path may leak: {line}");
-        assert!(line.chars().count() <= WHERE_WE_LEFT_OFF_MAX, "{line}");
+        let mut failed_tool = TurnGrowth::default();
+        failed_tool.record_failure("shell", "exit 1");
+        assert!(earns_an_experience(&failed_tool, &[]));
+
+        assert!(earns_an_experience(
+            &empty,
+            &["no, not like that".to_owned()]
+        ));
     }
 
     #[test]
-    fn a_successful_verified_session_says_nothing() {
-        let experiences = vec![
-            recorded_turn(
-                "edit-failed",
-                "edit",
-                vikram_evolution::ExperienceOutcome::Failure,
-                &["edit"],
-                1_000,
-            ),
-            recorded_turn(
-                "test-ok",
-                "test",
-                vikram_evolution::ExperienceOutcome::Success,
-                &["edit", "test.run"],
-                2_000,
-            ),
-        ];
+    fn find_and_update_proposal_accept_both_display_and_evolution_ids() {
+        let mgr = LearningManager::new();
+        let mut evo = evolution_proposal(
+            vikram_evolution::ProposalKind::CreateSkill,
+            serde_json::json!({"tools": ["fs.read", "fs.edit"], "category": "code"}),
+        );
+        evo.id = "prop-exp-42-0".to_owned();
+        let staged = proposal_from_evolution(&evo, &session()).unwrap();
+        let display_id = staged.id.clone();
+        assert!(display_id.starts_with("lrn-"));
+        assert_eq!(staged.evolution_id(), Some("prop-exp-42-0"));
+        mgr.stage_proposal(staged);
 
-        assert_eq!(where_we_left_off(&experiences), None);
+        assert_eq!(
+            mgr.find_proposal(&display_id).map(|p| p.id),
+            Some(display_id.clone())
+        );
+        assert_eq!(
+            mgr.find_proposal("prop-exp-42-0").map(|p| p.id),
+            Some(display_id.clone())
+        );
+
+        mgr.set_proposal_status("prop-exp-42-0", "rejected");
+        assert_eq!(mgr.find_proposal(&display_id).unwrap().status, "rejected");
     }
 
     #[test]
-    fn no_history_says_nothing() {
-        assert_eq!(where_we_left_off(&[]), None);
+    fn staging_same_reflection_skill_key_dedupes_and_preserves_display_id() {
+        let mgr = LearningManager::new();
+        let mut evo = evolution_proposal(
+            vikram_evolution::ProposalKind::CreateSkill,
+            serde_json::json!({"tools": ["fs.read", "fs.edit"], "category": "code"}),
+        );
+        evo.id = "prop-exp-1-0".to_owned();
+        let first = proposal_from_evolution(&evo, &session()).unwrap();
+        let first_id = first.id.clone();
+        let second = proposal_from_evolution(&evo, &session()).unwrap();
+        assert_ne!(first_id, second.id);
+
+        mgr.stage_proposal(first);
+        mgr.stage_proposal(second);
+        let pending = mgr.pending_proposals();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, first_id);
+
+        evo.status = vikram_evolution::ProposalStatus::Rejected;
+        assert!(
+            proposal_from_evolution(&evo, &session()).is_none(),
+            "an already-rejected evolution proposal must not be re-staged"
+        );
+    }
+
+    #[test]
+    fn memory_and_user_targets_resolve_to_user_scope() {
+        let user = Some("user:u-1".to_owned());
+        let project = Some("project:p-1".to_owned());
+
+        assert_eq!(
+            resolve_memory_write_scope(
+                "memory",
+                "memory",
+                "sess-1".into(),
+                user.clone(),
+                project.clone()
+            ),
+            "user:u-1"
+        );
+        assert_eq!(
+            resolve_memory_write_scope(
+                "memory",
+                "user",
+                "sess-1".into(),
+                user.clone(),
+                project.clone()
+            ),
+            "user:u-1"
+        );
+        assert_eq!(
+            resolve_memory_write_scope(
+                "memory",
+                "MEMORY",
+                "sess-1".into(),
+                user.clone(),
+                project.clone()
+            ),
+            "user:u-1"
+        );
+        assert_eq!(
+            resolve_memory_write_scope(
+                "memory",
+                "project",
+                "sess-1".into(),
+                user.clone(),
+                project.clone()
+            ),
+            "project:p-1"
+        );
+        assert_eq!(
+            resolve_memory_write_scope("memory", "memory", "sess-1".into(), None, project.clone()),
+            "sess-1"
+        );
+        assert_eq!(
+            resolve_memory_write_scope("skill", "memory", "sess-1".into(), user, project),
+            "sess-1"
+        );
     }
 }

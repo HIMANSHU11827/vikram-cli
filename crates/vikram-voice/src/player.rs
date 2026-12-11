@@ -11,7 +11,7 @@ use crate::session::Player;
 use crate::{HelperPlayer, Result, VoiceConfig, VoiceError};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_millis(50);
@@ -100,15 +100,80 @@ where
     *next >= frames.len()
 }
 
+trait AudioSample: cpal::Sample {
+    fn to_norm_f32(self) -> f32;
+}
+
+impl AudioSample for i16 {
+    fn to_norm_f32(self) -> f32 {
+        (f32::from(self) / i16::MAX as f32).clamp(-1.0, 1.0)
+    }
+}
+
+impl AudioSample for f32 {
+    fn to_norm_f32(self) -> f32 {
+        if self.is_finite() {
+            self.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+impl AudioSample for u16 {
+    fn to_norm_f32(self) -> f32 {
+        ((f32::from(self) - 32_768.0) / 32_768.0).clamp(-1.0, 1.0)
+    }
+}
+
+fn rms_level<T: AudioSample>(data: &[T]) -> f32 {
+    if data.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f32 = data
+        .iter()
+        .map(|&sample| {
+            let v = sample.to_norm_f32();
+            v * v
+        })
+        .sum();
+    let rms = (sum_sq / data.len() as f32).sqrt();
+    if rms.is_finite() {
+        (rms * 3.0).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn store_level(sink: &Option<Arc<AtomicU32>>, level: f32) {
+    if let Some(sink) = sink {
+        let clamped = if level.is_finite() {
+            level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        sink.store(clamped.to_bits(), Ordering::Relaxed);
+    }
+}
+
+struct LevelGuard(Option<Arc<AtomicU32>>);
+
+impl Drop for LevelGuard {
+    fn drop(&mut self) {
+        store_level(&self.0, 0.0);
+    }
+}
+
 /// Fill each callback from the precomputed frames; flip `done` on the callback
 /// *after* the last audio buffer, so the already-filled device quantum is played
 /// rather than cut by dropping the stream.
 fn writer<T>(
     frames: Arc<Vec<T>>,
     done: Arc<AtomicBool>,
+    level: Option<Arc<AtomicU32>>,
 ) -> impl FnMut(&mut [T], &cpal::OutputCallbackInfo) + use<T>
 where
-    T: cpal::Sample,
+    T: AudioSample,
 {
     let mut next = 0;
     let mut drained = false;
@@ -117,23 +182,36 @@ where
             for slot in data.iter_mut() {
                 *slot = T::EQUILIBRIUM;
             }
+            store_level(&level, 0.0);
             done.store(true, Ordering::SeqCst);
             return;
         }
         drained = fill(&frames, &mut next, data);
+        store_level(&level, rms_level(data));
     }
 }
 
 /// The linked playback engine. WAV in, speaker out.
 pub struct CpalPlayer {
     device: Option<String>,
+    level: Option<Arc<AtomicU32>>,
 }
 
 impl CpalPlayer {
     pub fn open(config: &VoiceConfig) -> Self {
         Self {
             device: config.output_device.clone(),
+            level: None,
         }
+    }
+
+    pub fn with_level(mut self, level: Arc<AtomicU32>) -> Self {
+        self.level = Some(level);
+        self
+    }
+
+    pub fn set_level_sink(&mut self, level: Option<Arc<AtomicU32>>) {
+        self.level = level;
     }
 }
 
@@ -142,7 +220,12 @@ impl Player for CpalPlayer {
         self.play_cancellable(wav, &CancelToken::new())
     }
 
+    fn reports_level(&self) -> bool {
+        self.level.is_some()
+    }
+
     fn play_cancellable(&mut self, wav: &[u8], cancel: &CancelToken) -> Result<()> {
+        let _reset = LevelGuard(self.level.clone());
         cancel.check()?;
         let (samples, rate, channels) = decode_wav(wav)?;
         let mono = mix_to_mono(&samples, channels.max(1) as usize);
@@ -155,6 +238,7 @@ impl Player for CpalPlayer {
         let stream_config: cpal::StreamConfig = supported.into();
         let frames = interleave_mono(&resample(&mono, rate, device_rate), device_channels);
         let done = Arc::new(AtomicBool::new(false));
+        let level = self.level.clone();
         let (err_tx, err_rx) = std::sync::mpsc::channel::<String>();
         let err_fn = move |err: cpal::Error| {
             let _ = err_tx.send(err.to_string());
@@ -166,7 +250,7 @@ impl Player for CpalPlayer {
         let stream = match supported.sample_format() {
             cpal::SampleFormat::I16 => device.build_output_stream(
                 stream_config,
-                writer(Arc::new(frames), done.clone()),
+                writer(Arc::new(frames), done.clone(), level),
                 err_fn,
                 None,
             ),
@@ -180,6 +264,7 @@ impl Player for CpalPlayer {
                             .collect(),
                     ),
                     done.clone(),
+                    level,
                 ),
                 err_fn,
                 None,
@@ -194,6 +279,7 @@ impl Player for CpalPlayer {
                             .collect(),
                     ),
                     done.clone(),
+                    level,
                 ),
                 err_fn,
                 None,
@@ -253,6 +339,12 @@ impl DevicePlayer {
             Self::Helper(HelperPlayer::new(config))
         }
     }
+
+    pub fn set_level_sink(&mut self, level: Option<Arc<AtomicU32>>) {
+        if let Self::BuiltIn(player) = self {
+            player.set_level_sink(level);
+        }
+    }
 }
 
 impl Player for DevicePlayer {
@@ -260,6 +352,13 @@ impl Player for DevicePlayer {
         match self {
             Self::BuiltIn(player) => player.play(wav),
             Self::Helper(player) => player.play(wav),
+        }
+    }
+
+    fn reports_level(&self) -> bool {
+        match self {
+            Self::BuiltIn(player) => player.reports_level(),
+            Self::Helper(_) => false,
         }
     }
 
@@ -355,6 +454,40 @@ mod tests {
         );
         let config = VoiceConfig::default();
         assert!(CpalPlayer::open(&config).device.is_none());
+    }
+
+    #[test]
+    fn rms_level_tracks_amplitude_across_sample_formats() {
+        assert_eq!(rms_level::<i16>(&[]), 0.0);
+        assert_eq!(rms_level(&[0i16; 16]), 0.0);
+        assert_eq!(rms_level(&[0.0f32; 16]), 0.0);
+        assert_eq!(rms_level(&[32_768u16; 16]), 0.0);
+
+        let quiet_i16 = rms_level(&[2_000i16, -2_000, 2_000, -2_000]);
+        let loud_i16 = rms_level(&[16_000i16, -16_000, 16_000, -16_000]);
+        assert!(quiet_i16 > 0.0 && quiet_i16 < loud_i16);
+        assert_eq!(loud_i16, 1.0);
+
+        let mid_f32 = rms_level(&[0.1f32, -0.1, 0.1, -0.1]);
+        assert!((mid_f32 - 0.3).abs() < 1e-4, "got {mid_f32}");
+
+        let loud_u16 = rms_level(&[u16::MAX, 0, u16::MAX, 0]);
+        assert_eq!(loud_u16, 1.0);
+    }
+
+    #[test]
+    fn level_sink_updates_and_resets_when_guard_drops() {
+        let sink = Arc::new(AtomicU32::new(0));
+        let mut player = CpalPlayer::open(&VoiceConfig::default()).with_level(Arc::clone(&sink));
+        assert!(player.reports_level());
+        store_level(&Some(Arc::clone(&sink)), 0.65);
+        assert!((f32::from_bits(sink.load(Ordering::Relaxed)) - 0.65).abs() < 1e-6);
+        {
+            let _guard = LevelGuard(Some(Arc::clone(&sink)));
+        }
+        assert_eq!(f32::from_bits(sink.load(Ordering::Relaxed)), 0.0);
+        player.set_level_sink(None);
+        assert!(!player.reports_level());
     }
 
     #[test]

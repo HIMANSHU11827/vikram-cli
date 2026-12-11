@@ -100,6 +100,62 @@ fn sh_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
+async fn run_with_timeout(mut cmd: tokio::process::Command, timeout_ms: u64) -> Result<ExecResult> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+    use tokio::time::{Duration, timeout};
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(TerminalError::Io)?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut reader) = stdout {
+            let _ = reader.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut reader) = stderr {
+            let _ = reader.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+
+    match timeout(Duration::from_millis(timeout_ms.max(1)), child.wait()).await {
+        Ok(Ok(status)) => {
+            let stdout_bytes = stdout_task.await.unwrap_or_default();
+            let stderr_bytes = stderr_task.await.unwrap_or_default();
+            Ok(ExecResult {
+                exit_code: status.code(),
+                stdout: String::from_utf8_lossy(&stdout_bytes).to_string(),
+                stderr: String::from_utf8_lossy(&stderr_bytes).to_string(),
+            })
+        }
+        Ok(Err(e)) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            Err(TerminalError::Io(e))
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            Err(TerminalError::Other("timeout".into()))
+        }
+    }
+}
+
 // ---------- Docker backend ----------
 
 pub struct DockerBackend {
@@ -135,7 +191,6 @@ impl TerminalBackend for DockerBackend {
         Ok(spec.id)
     }
     async fn exec(&self, id: &str, command: &str, timeout_ms: u64) -> Result<ExecResult> {
-        use tokio::time::{Duration, timeout};
         let mut cmd = tokio::process::Command::new("docker");
         cmd.args(["run", "--rm"]);
         if let Some(spec) = self.specs.get(id) {
@@ -147,16 +202,7 @@ impl TerminalBackend for DockerBackend {
             }
         }
         cmd.args([&self.image, "sh", "-c", command]);
-        let fut = cmd.output();
-        match timeout(Duration::from_millis(timeout_ms.max(1)), fut).await {
-            Ok(Ok(out)) => Ok(ExecResult {
-                exit_code: out.status.code(),
-                stdout: String::from_utf8_lossy(&out.stdout).to_string(),
-                stderr: String::from_utf8_lossy(&out.stderr).to_string(),
-            }),
-            Ok(Err(e)) => Err(TerminalError::Io(e)),
-            Err(_) => Err(TerminalError::Other("timeout".into())),
-        }
+        run_with_timeout(cmd, timeout_ms).await
     }
     async fn write_stdin(&self, _id: &str, _data: &[u8]) -> Result<()> {
         Err(TerminalError::Other("not supported".into()))
@@ -223,7 +269,6 @@ impl TerminalBackend for SshBackend {
         Ok(spec.id)
     }
     async fn exec(&self, id: &str, command: &str, timeout_ms: u64) -> Result<ExecResult> {
-        use tokio::time::{Duration, timeout};
         let target = match &self.user {
             Some(u) => format!("{u}@{}", self.host),
             None => self.host.clone(),
@@ -249,16 +294,7 @@ impl TerminalBackend for SshBackend {
         remote.push_str(&sh_quote(command));
         let mut cmd = tokio::process::Command::new("ssh");
         cmd.args([&target, &remote]);
-        let fut = cmd.output();
-        match timeout(Duration::from_millis(timeout_ms.max(1)), fut).await {
-            Ok(Ok(out)) => Ok(ExecResult {
-                exit_code: out.status.code(),
-                stdout: String::from_utf8_lossy(&out.stdout).to_string(),
-                stderr: String::from_utf8_lossy(&out.stderr).to_string(),
-            }),
-            Ok(Err(e)) => Err(TerminalError::Io(e)),
-            Err(_) => Err(TerminalError::Other("timeout".into())),
-        }
+        run_with_timeout(cmd, timeout_ms).await
     }
     async fn write_stdin(&self, _id: &str, _data: &[u8]) -> Result<()> {
         Err(TerminalError::Other("not supported".into()))
@@ -325,5 +361,57 @@ mod tests {
     fn sh_quote_escapes_single_quotes() {
         assert_eq!(sh_quote("it's"), "'it'\\''s'");
         assert_eq!(sh_quote("plain"), "'plain'");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_with_timeout_kills_and_reaps_child_on_expiry() {
+        let pid_file = std::env::temp_dir().join(format!(
+            "vikram-terminals-timeout-test-{}.pid",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&pid_file);
+
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args([
+            "-c",
+            &format!(
+                "echo $$ > {}; exec sleep 60",
+                sh_quote(&pid_file.to_string_lossy())
+            ),
+        ]);
+
+        let err = run_with_timeout(cmd, 150)
+            .await
+            .expect_err("long sleep must time out");
+        assert!(err.to_string().contains("timeout"), "{err}");
+
+        let raw_pid = std::fs::read_to_string(&pid_file).expect("pid file written before timeout");
+        let _ = std::fs::remove_file(&pid_file);
+        let pid = raw_pid.trim();
+        assert!(!pid.is_empty(), "pid recorded");
+
+        let alive = std::process::Command::new("kill")
+            .args(["-0", pid])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(
+            !alive,
+            "timed-out child process {pid} must be killed and reaped instead of leaked"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_with_timeout_returns_output_when_fast() {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "echo ok-out; echo ok-err >&2"]);
+        let res = run_with_timeout(cmd, 5_000)
+            .await
+            .expect("fast command succeeds");
+        assert_eq!(res.exit_code, Some(0));
+        assert_eq!(res.stdout.trim(), "ok-out");
+        assert_eq!(res.stderr.trim(), "ok-err");
     }
 }

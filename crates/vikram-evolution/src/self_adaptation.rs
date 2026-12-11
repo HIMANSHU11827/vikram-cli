@@ -408,7 +408,6 @@ impl SelfAdaptationEngine {
 
     fn get_recent_performance(&self) -> Result<PerformanceMetrics> {
         let stats = self.store.experience_stats(metrics::DEFAULT_WINDOW_MS)?;
-        let reflection = self.store.reflection_stats()?;
 
         // Only a sample of at least `metrics::MIN_SAMPLE` experiences is
         // treated as evidence; below that the rate stays `None` and no
@@ -423,9 +422,9 @@ impl SelfAdaptationEngine {
             // Reliability is the recorded success share: the only reliability
             // signal the store actually holds.
             reliability: success_rate,
-            // Mean recorded duration, falling back to real reflection-job
-            // latency when no producer recorded a duration.
-            latency_ms: stats.avg_duration_ms().or(reflection.avg_latency_ms),
+            // Mean recorded experience duration only; reflection-job latency is
+            // never borrowed when experiences recorded no duration.
+            latency_ms: stats.avg_duration_ms(),
             cost_tokens: stats.avg_tokens(),
             success_rate,
         })

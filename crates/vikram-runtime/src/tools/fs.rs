@@ -1218,9 +1218,12 @@ impl Tool for GlobFiles {
                 "`pattern` is empty: name what to find, e.g. `**/*.rs`".into(),
             ));
         }
-        let limit = arg_count(args, "max_results")?
-            .unwrap_or(GLOB_DEFAULT_RESULTS)
-            .clamp(1, GLOB_HARD_RESULTS);
+        let limit = match arg_count(args, "max_results")? {
+            Some(n) => Some(n),
+            None => arg_count(args, "limit")?,
+        }
+        .unwrap_or(GLOB_DEFAULT_RESULTS)
+        .clamp(1, GLOB_HARD_RESULTS);
         let by_mtime = match args.get("sort").and_then(Value::as_str).unwrap_or("mtime") {
             "mtime" => true,
             "path" => false,
@@ -2356,6 +2359,15 @@ mod tests {
             "the footer names the ceiling it clamped to: {}",
             lines[2]
         );
+
+        let alias_out = GlobFiles
+            .run(
+                &json!({"pattern": "*.txt", "limit": 2, "sort": "path"}),
+                &ctx,
+            )
+            .unwrap();
+        assert!(alias_out.ok, "{}", alias_out.content);
+        assert_eq!(alias_out.content, out.content);
     }
 
     #[test]

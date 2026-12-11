@@ -74,24 +74,32 @@ The requested default was `cwd = sessions/<id>/workspace`. VIKRAM's mandatory po
 any write outside the operator's `workspace_root`, and changing the default cwd to the home
 directory would break every existing workflow that edits the current project. Resolution:
 
-- A session's cwd stays `workspace_root` (unchanged, backwards compatible).
+- A session's cwd starts at its **project root**: the nearest ancestor carrying `.git` or `.hg`,
+  falling back to `workspace_root` when the directory is not inside a checkout. Accepting a real
+  project by default would otherwise mean the model edits one subtree while the policy floor,
+  checkpoints and environment block describe another.
 - Each session additionally owns `~/.vikram/sessions/<id>/workspace`, created **lazily** — a
   text-only conversation creates nothing.
 - The floor gained `extra_write_roots` (host-declared, fixed at boot to the sessions root), so the
-  agent *can* write into its session workspace while writes anywhere else outside
-  `workspace_root` remain vetoed. The floor stays deny-first; this widens nothing the operator
-  does not already own.
+  agent *can* write into its session workspace while writes anywhere else outside the session
+  root remain vetoed. The floor stays deny-first; this widens nothing the operator does not
+  already own.
+- The runtime resolves a session's root on demand (`RuntimeInner::session_root`): selected project
+  first, then the durable `sessions.cwd`, then the boot root. `tool_context_for`, the policy floor
+  (`policy_for_root`), the execute-path check and the shadow checkpoint all read that same root,
+  so `project select` from another process takes effect on the next call without a restart.
 - `WorkspaceManager::resolve()` maps session-relative generated-file paths into the session
   workspace (or the project root when a project is selected).
 
 ## Projects
 
 `select_project` registers a directory (internal or external — external paths are never copied or
-moved), associates it with the session, and records mode `project`. `disconnect_project` returns
-the session to its own workspace. Projects are remembered across restarts and never silently
-replaced: selecting a new project is an explicit operator action. `refresh_project_status` marks
-directories that disappeared as `missing` (metadata kept for reconnection). Multiple sessions can
-share one project.
+moved), associates it with the session, records mode `project`, and moves the session's durable cwd
+to the project path; a subdirectory of a checkout resolves to the checkout root. `disconnect_project`
+returns the session to its own workspace and records that path as its cwd. Projects are remembered
+across restarts and never silently replaced: selecting a new project is an explicit operator action.
+`refresh_project_status` marks directories that disappeared as `missing` (metadata kept for
+reconnection). Multiple sessions can share one project.
 
 ## Artifacts
 
@@ -135,9 +143,10 @@ vikram files list [session]|rm <artifact-id>
 - `crates/vikram-store/tests/sessions.rs` — lifecycle, search, duplicate, project CRUD and
   association, workspace rows, artifact upsert/remove, file-change scoping, delete cascade,
   id-type separation (19 tests).
-- `crates/vikram-runtime/src/workspace.rs` tests — lazy workspace creation, project
-  select/disconnect, boundary refusal including symlink escape, artifact registration/removal with
-  file survival, checkpoint restore, restore-without-checkpoint error (8 tests).
+- `crates/vikram-runtime/src/workspace.rs` tests — lazy workspace creation, project-root
+  detection (`.git` file and directory, non-VCS fallback), project select/disconnect moving the
+  durable cwd, boundary refusal including symlink escape, artifact registration/removal with file
+  survival, checkpoint restore, restore-without-checkpoint error (13 tests).
 
 Run them with `cargo test -p vikram-store -p vikram-runtime -p vikram-policy`.
 

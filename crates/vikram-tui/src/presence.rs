@@ -45,10 +45,11 @@ pub fn session_for(
     model: Option<&str>,
     now: u64,
 ) -> Option<SessionId> {
-    store
-        .presence_session(identity, cwd, model, now)
-        .ok()
-        .map(|row| row.id)
+    let row = store.presence_session(identity, cwd, model, now).ok()?;
+    // A presence conversation the operator closed stays closed. Routing a launch back to it
+    // would reopen it, which is exactly what closing a tab must prevent; the binding is kept,
+    // so this is "not now", not "forget the conversation".
+    (row.status == "active").then_some(row.id)
 }
 
 /// The presence session this TUI launch should continue, or `None` for "no routing".
@@ -131,6 +132,33 @@ mod tests {
         let row = store.get_session(&first).unwrap().unwrap();
         assert_eq!(row.title, vikram_store::PRESENCE_SESSION_TITLE);
         assert_eq!(row.title_source, vikram_store::TITLE_MANUAL);
+    }
+
+    #[test]
+    fn a_closed_presence_session_is_not_routed_to_again() {
+        let store = Store::open_in_memory().unwrap();
+        let identity = ActiveIdentity::default();
+        let cwd = Path::new("/tmp/vikram-presence-test");
+        let id = session_for(&store, &identity, cwd, None, 1_000).expect("presence resolves");
+
+        store
+            .set_session_status(&id, "closed", 2_000)
+            .expect("the operator closed the tab");
+
+        assert_eq!(
+            session_for(&store, &identity, cwd, None, 3_000),
+            None,
+            "a launch must not route back to a session the operator closed"
+        );
+        assert!(
+            store.is_presence_session(&id).unwrap(),
+            "the binding is kept: the conversation is set aside, not forgotten"
+        );
+        assert_eq!(
+            store.presence_session_id(&identity).unwrap(),
+            Some(id),
+            "no fresh presence row is minted just because the last one is closed"
+        );
     }
 
     #[test]

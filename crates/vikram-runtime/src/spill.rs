@@ -194,11 +194,11 @@ impl Spill {
             if group > 0 {
                 out.push("--".to_owned());
             }
-            for index in start..=end {
+            for (index, line) in lines.iter().enumerate().take(end + 1).skip(start) {
                 if shown.contains(&index) {
-                    out.push(format!("{}: {}", index + 1, lines[index]));
+                    out.push(format!("{}: {line}", index + 1));
                 } else {
-                    out.push(format!("{}- {}", index + 1, lines[index]));
+                    out.push(format!("{}- {line}", index + 1));
                 }
             }
         }

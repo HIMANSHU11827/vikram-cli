@@ -37,12 +37,15 @@ what is still missing.
   WhatsApp bridge + Cloud API, email, IRC, Matrix, Mattermost, Signal and more) behind
   per-sender authorization. A daemon runs cron- and event-triggered agent jobs with retries,
   delivery targets, and heartbeats.
-- **A tool surface that admits what it costs** — 160 built-in tools are registered, but a request
-  carries **13** by default (`fs.read/write/edit/list`, `search.text`, `shell.run`, `update_plan`,
-  `ask_user`, `verify`, `git`, `tools.search`, `output.read`, `skill.load`). Optional families are
-  admitted by detected facts (a code index, a display, installed plugins, an enabled gateway, a
-  media player), capped at 40 tools and 4000 schema tokens, and anything left out stays reachable
-  through `tools.search`. See [`docs/tools.md`](docs/tools.md).
+- **A tool surface that admits what it costs** — 179 built-in tools are registered, but a request
+  carries **23** by default: a working set of files (`fs.glob/list/read/stat/edit/patch/write`),
+  search (`search.text`, `git`, `web.search`), execution (`shell.run`, `verify`), memory
+  (`memory.search/save`), output (`output.read/list`), workers (`worker.collect/status`,
+  `spawn_worker`), planning (`update_plan`), skills (`skill.load`), discovery (`tools.search`) and
+  one question to the operator (`ask_user`). Optional families are admitted by detected facts (a
+  code index, a display, installed plugins, an enabled gateway, a media player), capped at 40 tools
+  and 14,800 schema tokens, and anything left out stays reachable through `tools.search`. See
+  [`docs/tools.md`](docs/tools.md).
 
 ---
 
@@ -135,7 +138,7 @@ animation. See [`docs/companion.md`](docs/companion.md).
 row, and a composer with an explicit send mode (`Tab` flips between *queue* and *steer* — the
 border title always says which is armed).
 
-- **42 slash commands** behind one table — popup, `/help`, and palette read the same list
+- **50 slash commands** behind one table — popup, `/help`, and palette read the same list
   (`crates/vikram-tui/src/commands.rs`).
 - **Mouse = keyboard** — every chip, tab, picker row, suggestion, approval request, and pane
   records its hit region while drawing; a click runs the same handler the chord does.

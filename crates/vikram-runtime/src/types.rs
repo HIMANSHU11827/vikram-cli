@@ -564,6 +564,14 @@ pub enum RuntimeEvent {
         turn: TurnId,
         text: String,
     },
+    /// What was streamed for this turn so far will not be delivered: a stop gate, the stuck
+    /// detector or a failed verify sent the model back for a different answer. A live view drops
+    /// the text it has drawn for the turn; the transcript only ever receives the answer that is
+    /// actually committed.
+    StreamReset {
+        session: SessionId,
+        turn: TurnId,
+    },
     /// A full assistant message committed to the journal (text and/or tool calls).
     MessageCommitted {
         session: SessionId,
