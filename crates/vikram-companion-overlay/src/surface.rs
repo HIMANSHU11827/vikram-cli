@@ -109,6 +109,13 @@ fn menu_rows_for(pending: bool, capture: bool, speaking: bool) -> &'static [&'st
     }
 }
 
+/// What the bubble says while an approval waits: the verb, what it would act on, and why it
+/// asked — the three facts a decision needs, which the menu title (one short line) cannot
+/// carry. Shown whole and at once: a waiting approval is not a caption to type out.
+fn approval_caption(row: &ApprovalRow) -> String {
+    format!("{}\n{}\n{}", row.verb, row.resource, row.reason)
+}
+
 /// A command the sphere can send back to the runtime it is attached to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Control {
@@ -1309,8 +1316,20 @@ impl Overlay {
         let menu_title = self.menu_title();
         let plan = self.stream.plan().cloned();
         let view = self.stream.view(now_ms);
-        let text = view.map(|view| view.text).unwrap_or_default();
-        let visible_chars = view.map(|view| view.visible_chars).unwrap_or(0);
+        // A waiting approval takes the bubble over: the menu row names the verb, but the
+        // decision needs the resource and the reason too, and those are the bubble's whole
+        // job. The caption resumes underneath once the approval resolves.
+        let approval_text;
+        let (text, visible_chars) = match (&self.pending_approval, &self.composer) {
+            (Some(row), None) => {
+                approval_text = approval_caption(row);
+                (approval_text.as_str(), approval_text.chars().count())
+            }
+            _ => (
+                view.map(|view| view.text).unwrap_or_default(),
+                view.map(|view| view.visible_chars).unwrap_or(0),
+            ),
+        };
         let voice_level = view.map(|view| view.level).unwrap_or(0.0);
 
         if !self.placed {
@@ -2277,6 +2296,24 @@ mod tests {
         );
         assert_eq!(menu_rows_for(false, true, true)[2], "Stop turn & speech");
         assert_eq!(menu_rows_for(true, false, true)[2], "Stop turn & speech");
+    }
+
+    #[test]
+    fn the_approval_caption_carries_the_decision_detail() {
+        use vikram_contracts::{ApprovalId, SessionId};
+
+        let row = ApprovalRow {
+            approval: ApprovalId::new("ap-1"),
+            session: SessionId::new("ses-1"),
+            verb: "shell.run".to_owned(),
+            resource: "cargo test".to_owned(),
+            reason: "runs a process".to_owned(),
+            amendment: None,
+        };
+        assert_eq!(
+            approval_caption(&row),
+            "shell.run\ncargo test\nruns a process"
+        );
     }
 
     #[test]
