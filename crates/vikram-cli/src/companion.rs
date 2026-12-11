@@ -18,6 +18,10 @@
 //!   this mode promises not to do.
 //! * `--connect <url>` — the one path that is not in process: the overlay follows a link server
 //!   somebody else started, and this run boots no runtime at all.
+//! * Hub attached — a terminal (or standalone companion) is already serving this home:
+//!   no runtime is booted here, the overlay is fed over the hub's event stream, and typed
+//!   turns, voice, Stop and approvals go back through the hub client into the presence
+//!   session. Screen-capture Look has no hub route yet and stays in-process only.
 //! * TUI companion toggle (`/companion`, the settings row) — `settings::activate` in this crate
 //!   still uses the older topology: it binds a loopback `vikram_link::Server` with a per-run
 //!   secret and spawns the overlay binary with `--connect`. It predates [`direct`] and was left
@@ -55,7 +59,8 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
 use vikram_contracts::{ImageSource, Message, SessionId};
-use vikram_link::wire::WireEvent;
+use vikram_link::local::Client as HubClient;
+use vikram_link::wire::{EventKind, WireEvent};
 use vikram_runtime::config::Config;
 use vikram_runtime::types::RuntimeEvent;
 
@@ -363,7 +368,24 @@ pub fn speaker(
     handle: &vikram_runtime::RuntimeHandle,
     voice: Arc<VoiceLevels>,
 ) -> Result<std::thread::JoinHandle<()>, String> {
-    let mut bus = handle.events();
+    speaker_thread(direct(handle)?, voice)
+}
+
+/// The hub-fed speaker: its own event-stream subscription, like [`direct`]'s second bus
+/// subscription — a committed reply must not wait behind a slow frame drain.
+#[cfg(target_os = "linux")]
+fn speaker_hub(
+    client: &HubClient,
+    voice: Arc<VoiceLevels>,
+) -> Result<std::thread::JoinHandle<()>, String> {
+    speaker_thread(client.events()?, voice)
+}
+
+#[cfg(target_os = "linux")]
+fn speaker_thread(
+    events: Receiver<WireEvent>,
+    voice: Arc<VoiceLevels>,
+) -> Result<std::thread::JoinHandle<()>, String> {
     std::thread::Builder::new()
         .name("vikram-companion-voice".to_owned())
         .spawn(move || {
@@ -385,15 +407,8 @@ pub fn speaker(
                     return;
                 }
             };
-            loop {
-                let event = match bus.blocking_recv() {
-                    Ok(event) => event,
-                    // A long turn emits thousands of per-token events; lagging is a
-                    // missed delta, not the end of speech.
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                };
-                let RuntimeEvent::MessageCommitted { message, .. } = event else {
+            while let Ok(wire) = events.recv() {
+                let EventKind::MessageCommitted { message, .. } = wire.event else {
                     continue;
                 };
                 if message.role != vikram_contracts::message::Role::Assistant {
@@ -416,11 +431,78 @@ pub fn speaker(
         .map_err(|error| format!("cannot start the companion voice thread: {error}"))
 }
 
+/// Where a heard or typed companion turn goes: this process's runtime, or the hub's. The
+/// presence session is resolved from the local store either way — it is the same database —
+/// so both arms submit into the one designated conversation.
+#[cfg(target_os = "linux")]
+enum SessionBackend {
+    Runtime(vikram_runtime::RuntimeHandle),
+    Hub(HubClient),
+}
+
+#[cfg(target_os = "linux")]
+impl SessionBackend {
+    fn submit(&self, id: &SessionId, text: &str) -> Result<(), String> {
+        match self {
+            Self::Runtime(handle) => handle
+                .submit(id, text.to_owned())
+                .map_err(|error| error.to_string()),
+            Self::Hub(client) => client.submit(id, text),
+        }
+    }
+
+    fn cancel(&self, id: &SessionId) -> Result<(), String> {
+        match self {
+            Self::Runtime(handle) => handle.cancel(id).map_err(|error| error.to_string()),
+            Self::Hub(client) => client.cancel(id),
+        }
+    }
+
+    fn answer_approval(
+        &self,
+        id: &vikram_contracts::ApprovalId,
+        allow: bool,
+    ) -> Result<(), String> {
+        match self {
+            Self::Runtime(handle) => handle
+                .answer_approval(id, allow, false)
+                .map_err(|error| error.to_string()),
+            Self::Hub(client) => client.answer_approval(id, allow, false),
+        }
+    }
+
+    fn newest(&self) -> Option<SessionId> {
+        match self {
+            Self::Runtime(handle) => newest_session(handle),
+            Self::Hub(client) => client.sessions().ok().and_then(|sessions| {
+                sessions
+                    .iter()
+                    .max_by_key(|brief| brief.updated_ms)
+                    .map(|brief| brief.id.clone())
+            }),
+        }
+    }
+}
+
+/// The presence resolver for a config, when presence routing is on.
+#[cfg(target_os = "linux")]
+fn presence_for(config: &Config) -> Option<crate::presence::Presence> {
+    if config.presence.enabled {
+        crate::presence::Presence::open(
+            config.workspace_root(),
+            (!config.model.trim().is_empty()).then(|| config.model.clone()),
+        )
+    } else {
+        None
+    }
+}
+
 /// The companion's ears: the sphere-only run listens, and what it hears becomes a turn on this
 /// runtime — the same `submit` the terminal uses, so a spoken sentence and a typed one are one
 /// path, with one policy and one journal.
 ///
-/// Started only by [`standalone`]. In `--with-tui` the terminal owns the microphone (its own
+/// Started by [`standalone`] and by the hub-attached run. In `--with-tui` the terminal owns
+/// the microphone (its own
 /// `/voice` mode), and two readers on one device would hear half a sentence each.
 ///
 /// Best-effort like the voice: a host with no microphone or no capture helper keeps a sphere that
@@ -440,8 +522,29 @@ pub fn ears(
     handle: &vikram_runtime::RuntimeHandle,
     levels: Arc<VoiceLevels>,
 ) -> Result<std::thread::JoinHandle<()>, String> {
-    let mut bus = handle.events();
-    let handle = handle.clone();
+    let presence = presence_for(&handle.config());
+    ears_backend(SessionBackend::Runtime(handle.clone()), presence, levels)
+}
+
+#[cfg(target_os = "linux")]
+fn ears_hub(
+    client: &HubClient,
+    config: &Config,
+    levels: Arc<VoiceLevels>,
+) -> Result<std::thread::JoinHandle<()>, String> {
+    ears_backend(
+        SessionBackend::Hub(client.clone()),
+        presence_for(config),
+        levels,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn ears_backend(
+    backend: SessionBackend,
+    presence: Option<crate::presence::Presence>,
+    levels: Arc<VoiceLevels>,
+) -> Result<std::thread::JoinHandle<()>, String> {
     std::thread::Builder::new()
         .name("vikram-companion-ears".to_owned())
         .spawn(move || {
@@ -467,30 +570,15 @@ pub fn ears(
             // store on first use. `stored_session` hands over only an id whose row still exists,
             // so a binding that outlived its session degrades to the fallback instead of
             // submitting into a void. `None` everywhere means the old rule: the newest session.
-            let runtime_config = handle.config();
-            let presence = if runtime_config.presence.enabled {
-                crate::presence::Presence::open(
-                    runtime_config.workspace_root(),
-                    (!runtime_config.model.trim().is_empty()).then(|| runtime_config.model.clone()),
-                )
-            } else {
-                None
-            };
-            // Seed from the boot snapshot: the session normally exists before this
-            // thread subscribes, and a broadcast has no replay, so a sphere-only
-            // run that waited for a future `SessionCreated` slept forever.
-            let mut session = presence_session(&presence).or_else(|| {
-                handle
-                    .snapshot()
-                    .sessions
-                    .iter()
-                    .max_by_key(|snapshot| snapshot.created_ms)
-                    .map(|snapshot| snapshot.id.clone())
-            });
+            // Seed from a listing, not a subscription: the session normally exists before
+            // this thread starts, and a broadcast has no replay, so a sphere-only run that
+            // waited for a future `SessionCreated` slept forever. A listing is current by
+            // construction, on either backend.
+            let mut session = presence_session(&presence).or_else(|| backend.newest());
             let mut last_error: Option<String> = None;
             loop {
                 if session.is_none() {
-                    session = presence_session(&presence).or_else(|| latest_session(&mut bus));
+                    session = presence_session(&presence).or_else(|| backend.newest());
                     if session.is_none() {
                         std::thread::sleep(Duration::from_millis(250));
                         continue;
@@ -505,7 +593,7 @@ pub fn ears(
                     Ok(Some(heard)) if !heard.trim().is_empty() => {
                         last_error = None;
                         let Some(id) = session.clone() else { continue };
-                        if let Err(error) = handle.submit(&id, heard) {
+                        if let Err(error) = backend.submit(&id, &heard) {
                             eprintln!("companion: heard, but could not send ({error})");
                             session = None;
                         }
@@ -537,30 +625,6 @@ fn presence_session(
     presence: &Option<crate::presence::Presence>,
 ) -> Option<vikram_contracts::SessionId> {
     presence.as_ref()?.stored_session()
-}
-
-/// The newest session the bus has announced, drained without blocking.
-///
-/// Draining is deliberate: the id of a session three events old is the id that is wanted, and a
-/// subscription that never advances would answer with the first session it ever saw. `None` means
-/// the runtime has not announced one yet, or the bus is gone.
-#[cfg(target_os = "linux")]
-fn latest_session(
-    bus: &mut tokio::sync::broadcast::Receiver<RuntimeEvent>,
-) -> Option<vikram_contracts::SessionId> {
-    use tokio::sync::broadcast::error::TryRecvError;
-
-    let mut newest = None;
-    loop {
-        match bus.try_recv() {
-            Ok(RuntimeEvent::SessionCreated(snapshot))
-            | Ok(RuntimeEvent::SessionUpdated(snapshot)) => newest = Some(snapshot.id),
-            Ok(_) => {}
-            Err(TryRecvError::Lagged(_)) => continue,
-            Err(TryRecvError::Empty) => return newest,
-            Err(TryRecvError::Closed) => return newest,
-        }
-    }
 }
 
 /// The one line `--with-tui` prints on its way in: one runtime, two surfaces. A constant so a test
@@ -618,6 +682,12 @@ pub fn run(config: Config, args: CompanionArgs) -> Result<(), String> {
             let source = source_for(&decision, None)?;
             // No runtime lives in this process, so the face is read-only: no composer, no Stop.
             return present(&args, mode, source, voice, None, false);
+        }
+        // A live hub on this machine owns the runtime: attach to it instead of booting a
+        // second one beside the hosting surface's. `standalone` hosts a hub of its own when
+        // none is live, which is the fallback below.
+        if let Some(client) = crate::hub::attach() {
+            return attached(config, args, mode, voice, client);
         }
         standalone(config, args, mode, voice, capture)
     }
@@ -710,6 +780,38 @@ fn toggle() -> Result<(), String> {
 #[cfg(not(target_os = "linux"))]
 fn toggle() -> Result<(), String> {
     Err("this host is not Linux, so there is no companion to toggle".to_owned())
+}
+
+/// `vikram companion` against a live hub: the overlay is fed over the hub's event stream and
+/// every way back (typed turn, heard turn, Stop, approval) goes through the hub client into
+/// the presence session, so the sphere animates and steers the *hosting* surface's runtime —
+/// the terminal's turn animates the sphere, and a sentence spoken here lands in the terminal's
+/// journal. No runtime is booted and none is hosted.
+#[cfg(target_os = "linux")]
+fn attached(
+    config: Config,
+    args: CompanionArgs,
+    mode: CompanionMode,
+    voice: Arc<VoiceLevels>,
+    client: HubClient,
+) -> Result<(), String> {
+    let source = Source::Channel(client.events()?);
+    if let Err(error) = speaker_hub(&client, Arc::clone(&voice)) {
+        eprintln!("companion: {error}");
+    }
+    if let Err(error) = ears_hub(&client, &config, voice.clone()) {
+        eprintln!("companion: {error}");
+    }
+    let control = match controller_hub(&client, &config) {
+        Ok(control) => Some(control),
+        Err(error) => {
+            eprintln!("companion: {error}");
+            None
+        }
+    };
+    println!("vikram companion: attached to the hub runtime; this run boots none of its own");
+    // No capture: Look submits an image turn, and the hub has no image route yet.
+    present(&args, mode, source, voice, control, false)
 }
 
 /// `vikram companion` with no `--with-tui`: the runtime on a tokio runtime of its own, the overlay on
@@ -879,29 +981,38 @@ fn look_at_screen(
 pub fn controller(
     handle: &vikram_runtime::RuntimeHandle,
 ) -> Result<std::sync::mpsc::Sender<Control>, String> {
+    controller_backend(
+        SessionBackend::Runtime(handle.clone()),
+        presence_for(&handle.config()),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn controller_hub(
+    client: &HubClient,
+    config: &Config,
+) -> Result<std::sync::mpsc::Sender<Control>, String> {
+    controller_backend(SessionBackend::Hub(client.clone()), presence_for(config))
+}
+
+#[cfg(target_os = "linux")]
+fn controller_backend(
+    backend: SessionBackend,
+    presence: Option<crate::presence::Presence>,
+) -> Result<std::sync::mpsc::Sender<Control>, String> {
     let (sender, receiver) = std::sync::mpsc::channel();
-    let handle = handle.clone();
-    let config = handle.config();
-    let presence = if config.presence.enabled {
-        crate::presence::Presence::open(
-            config.workspace_root(),
-            (!config.model.trim().is_empty()).then(|| config.model.clone()),
-        )
-    } else {
-        None
-    };
     std::thread::Builder::new()
         .name("vikram-companion-control".to_owned())
         .spawn(move || {
-            let mut session = presence_session(&presence).or_else(|| newest_session(&handle));
+            let mut session = presence_session(&presence).or_else(|| backend.newest());
             for control in receiver {
                 if session.is_none() {
-                    session = presence_session(&presence).or_else(|| newest_session(&handle));
+                    session = presence_session(&presence).or_else(|| backend.newest());
                 }
                 match control {
                     Control::Submit(text) => match session.as_ref() {
                         Some(id) => {
-                            if let Err(error) = handle.submit(id, text) {
+                            if let Err(error) = backend.submit(id, &text) {
                                 eprintln!("companion: could not send the typed turn ({error})");
                             }
                         }
@@ -909,25 +1020,31 @@ pub fn controller(
                     },
                     Control::Stop => {
                         if let Some(id) = session.as_ref()
-                            && let Err(error) = handle.cancel(id)
+                            && let Err(error) = backend.cancel(id)
                         {
                             eprintln!("companion: could not stop the turn ({error})");
                         }
                     }
-                    Control::Look => match session.as_ref() {
-                        Some(id) => {
-                            if let Err(error) = look_at_screen(&handle, id) {
+                    Control::Look => match (&backend, session.as_ref()) {
+                        (SessionBackend::Runtime(handle), Some(id)) => {
+                            if let Err(error) = look_at_screen(handle, id) {
                                 eprintln!("companion: look failed ({error})");
                             }
                         }
-                        None => eprintln!("companion: no session to look from"),
+                        // A screen capture is an image turn, and the link has no image
+                        // route yet; the attached sphere hides the button instead.
+                        (SessionBackend::Hub(_), Some(_)) => {
+                            eprintln!(
+                                "companion: look needs the in-process runtime; the hub has \
+                                 no image route yet"
+                            );
+                        }
+                        _ => eprintln!("companion: no session to look from"),
                     },
                     Control::Approval { id, allow } => {
-                        if let Err(error) = handle.answer_approval(
-                            &vikram_contracts::ApprovalId::new(id),
-                            allow,
-                            false,
-                        ) {
+                        if let Err(error) =
+                            backend.answer_approval(&vikram_contracts::ApprovalId::new(id), allow)
+                        {
                             eprintln!("companion: could not answer the approval ({error})");
                         }
                     }
