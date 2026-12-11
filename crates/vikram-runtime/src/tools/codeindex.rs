@@ -529,18 +529,11 @@ mod tests {
         assert!(indexed.ok, "{}", indexed.content);
 
         let out = CodeIndexTool
-            .run(
-                &json!({"action": "symbols", "path": "zzz/target.rs"}),
-                &ctx,
-            )
+            .run(&json!({"action": "symbols", "path": "zzz/target.rs"}), &ctx)
             .unwrap();
         assert!(out.ok, "{}", out.content);
         assert!(out.content.contains("fn needle_symbol"), "{}", out.content);
-        assert!(
-            out.content.contains("struct NeedleType"),
-            "{}",
-            out.content
-        );
+        assert!(out.content.contains("struct NeedleType"), "{}", out.content);
         assert!(!out.content.contains("filler_0000"), "{}", out.content);
     }
 }

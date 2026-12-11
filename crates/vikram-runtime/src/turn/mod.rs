@@ -11386,6 +11386,75 @@ mod tests {
         );
     }
 
+    /// A turn that activates a skill must not rewrite the prefix of the turn before it: the
+    /// activation is per-turn, so it travels in the volatile tail after the transcript. If it sat
+    /// ahead of the transcript, the provider's prompt cache would be spent again on every turn.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn skill_activation_rides_the_volatile_tail_and_leaves_the_prefix_intact() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _home = isolated_home(dir.path());
+        let skill_dir = dir.path().join("skills/bench-notes");
+        std::fs::create_dir_all(&skill_dir).expect("the skill folder is made");
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: bench-notes\ndescription: how a bench run is written up\nvikram:\n  activation: auto\n---\n\nMeasure twice.",
+        )
+        .expect("the skill is written");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ProviderEvent::TextDelta("ok".into()), finished()],
+            vec![ProviderEvent::TextDelta("ok".into()), finished()],
+        ]));
+        let model: Arc<dyn Provider> = provider.clone();
+        let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
+            .await
+            .expect("runtime starts");
+        let handle = runtime.handle();
+        let session = named_session(&handle);
+        let mut events = handle.events();
+        handle
+            .submit(&session, "write up the bench run".into())
+            .expect("the turn is accepted");
+        drain_turn(&mut events).await;
+        handle
+            .submit(&session, "hello".into())
+            .expect("the turn is accepted");
+        drain_turn(&mut events).await;
+
+        let sent = provider.taken();
+        assert_eq!(sent.len(), 2, "both turns reached the provider: {sent:?}");
+        let (activating, plain) = (&sent[0], &sent[1]);
+        let body = activating
+            .iter()
+            .position(|message| message.text_body().contains("Measure twice"))
+            .expect("the auto skill's body rides the activating turn");
+        let transcript_end = activating
+            .iter()
+            .rposition(|message| message.role != Role::System)
+            .expect("the turn carries a transcript");
+        assert!(
+            body > transcript_end,
+            "the skill body follows the transcript: {:?}",
+            activating
+                .iter()
+                .map(Message::text_body)
+                .collect::<Vec<_>>()
+        );
+
+        let stable_prefix = |messages: &[Message]| -> Vec<String> {
+            messages
+                .iter()
+                .take_while(|message| message.role == Role::System)
+                .map(Message::text_body)
+                .collect()
+        };
+        assert_eq!(
+            stable_prefix(activating),
+            stable_prefix(plain),
+            "activating a skill leaves the cached prefix byte-identical"
+        );
+    }
+
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn the_first_turn_of_a_new_session_already_reads_its_project_shelf() {

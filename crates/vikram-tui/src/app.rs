@@ -1893,7 +1893,10 @@ impl App {
             // written twice.
             RuntimeEvent::StreamReset { session, turn } => {
                 if let Some(view) = self.session_by_id(&session)
-                    && view.streaming.as_ref().is_some_and(|stream| stream.turn == turn)
+                    && view
+                        .streaming
+                        .as_ref()
+                        .is_some_and(|stream| stream.turn == turn)
                 {
                     view.streaming = None;
                     view.streaming_thought = None;

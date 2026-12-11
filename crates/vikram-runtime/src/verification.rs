@@ -1827,7 +1827,10 @@ mod tests {
             matches!(result, Err(VikramError::Cancelled)),
             "expected Cancelled, got {result:?}"
         );
-        assert!(!repair_called, "cancelled verification must not invoke repair");
+        assert!(
+            !repair_called,
+            "cancelled verification must not invoke repair"
+        );
         assert!(
             !second_step_marker.exists(),
             "subsequent steps must not run after cancellation"
@@ -1862,6 +1865,9 @@ mod tests {
             |_, _| None,
         );
         assert!(matches!(result, Err(VikramError::Cancelled)), "{result:?}");
-        assert!(!marker.exists(), "no step should spawn when already cancelled");
+        assert!(
+            !marker.exists(),
+            "no step should spawn when already cancelled"
+        );
     }
 }

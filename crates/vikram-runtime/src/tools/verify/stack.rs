@@ -1059,7 +1059,10 @@ mod tests {
         let dir_without_match = dir_with(&[
             ("pytest.ini", "[pytest]\n"),
             ("src/auth.py", "def login():\n    return True\n"),
-            ("tests/test_other.py", "def test_other():\n    assert True\n"),
+            (
+                "tests/test_other.py",
+                "def test_other():\n    assert True\n",
+            ),
         ]);
         let detected = plan(dir_without_match.path(), &["src/auth.py".to_owned()]).unwrap();
         assert_eq!(commands(&detected), vec!["pytest -q"]);
@@ -1093,10 +1096,7 @@ mod tests {
         );
 
         let dir_with_dunder = dir_with(&[
-            (
-                "package.json",
-                r#"{"scripts":{"test":"jest"}}"#,
-            ),
+            ("package.json", r#"{"scripts":{"test":"jest"}}"#),
             ("src/app.ts", "export const x = 1;\n"),
             ("src/__tests__/app.spec.ts", "test('x', () => {});\n"),
         ]);

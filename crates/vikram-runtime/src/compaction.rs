@@ -3109,10 +3109,10 @@ mod tests {
             ),
         ]);
         assert!(pairing_is_consistent(&out));
-        let results = out
-            .iter()
-            .filter(|m| m.role == Role::Tool)
-            .count();
-        assert_eq!(results, 1, "must emit exactly one synthetic result: {out:?}");
+        let results = out.iter().filter(|m| m.role == Role::Tool).count();
+        assert_eq!(
+            results, 1,
+            "must emit exactly one synthetic result: {out:?}"
+        );
     }
 }

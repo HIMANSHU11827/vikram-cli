@@ -95,9 +95,7 @@ where
     F::Output: Send,
 {
     match tokio::runtime::Handle::try_current() {
-        Ok(handle)
-            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
-        {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             Ok(tokio::task::block_in_place(|| handle.block_on(future)))
         }
         Ok(_) => std::thread::scope(|scope| {
@@ -110,9 +108,7 @@ where
                     Ok(runtime.block_on(future))
                 })
                 .join()
-                .map_err(|_| {
-                    VikramError::EffectFailed("terminal runtime thread panicked".into())
-                })?
+                .map_err(|_| VikramError::EffectFailed("terminal runtime thread panicked".into()))?
         }),
         Err(_) => {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -146,9 +142,7 @@ fn execute_with_probe<B: TerminalBackend>(
     command: &str,
     timeout_ms: u64,
 ) -> Result<ExecResult, String> {
-    cache
-        .get_or_init(|| probe_backend(backend, name))
-        .clone()?;
+    cache.get_or_init(|| probe_backend(backend, name)).clone()?;
     let id = format!("{name}-exec");
     block_on(backend.exec(&id, command, timeout_ms))
         .map_err(|e| format!("terminal {name} backend: {e}"))?
@@ -159,7 +153,13 @@ fn execute(target: &Target, command: &str, timeout_ms: u64) -> Result<ExecResult
     match (&target.image, &target.host) {
         (Some(image), _) => {
             let backend = DockerBackend::new(image.clone());
-            execute_with_probe(&backend, &DOCKER_PROBED, &target.backend, command, timeout_ms)
+            execute_with_probe(
+                &backend,
+                &DOCKER_PROBED,
+                &target.backend,
+                command,
+                timeout_ms,
+            )
         }
         (_, Some(host)) => {
             let backend = SshBackend::new(host.clone(), target.user.clone());
@@ -583,8 +583,8 @@ mod tests {
         ) -> std::pin::Pin<
             Box<
                 dyn std::future::Future<
-                    Output = vikram_terminals::Result<vikram_terminals::TerminalStatus>,
-                > + Send
+                        Output = vikram_terminals::Result<vikram_terminals::TerminalStatus>,
+                    > + Send
                     + 'async_trait,
             >,
         >
@@ -649,10 +649,7 @@ mod tests {
             1,
             "availability probe runs once and is cached"
         );
-        assert_eq!(
-            backend.execs.load(std::sync::atomic::Ordering::SeqCst),
-            2
-        );
+        assert_eq!(backend.execs.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

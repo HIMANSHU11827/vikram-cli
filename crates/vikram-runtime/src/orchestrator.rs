@@ -4117,12 +4117,10 @@ mod tests {
         ]);
         let mut config = config_for(dir.path());
         config.context.max_live_workers = 1;
-        let runtime = Runtime::start_with_provider(
-            config,
-            Arc::clone(&provider) as Arc<dyn Provider>,
-        )
-        .await
-        .expect("runtime boots with max_live_workers = 1");
+        let runtime =
+            Runtime::start_with_provider(config, Arc::clone(&provider) as Arc<dyn Provider>)
+                .await
+                .expect("runtime boots with max_live_workers = 1");
         let handle = runtime.handle();
         let parent = handle.snapshot().sessions[0].id.clone();
 
@@ -4168,14 +4166,16 @@ mod tests {
             .unwrap()
             .expect("artifact row exists");
         let content = std::fs::read_to_string(&row.path).unwrap();
-        assert!(content.contains("replacement succeeded under cap"), "{content}");
+        assert!(
+            content.contains("replacement succeeded under cap"),
+            "{content}"
+        );
 
         let parent_session = handle.inner.session(&parent).expect("parent is live");
         assert!(
-            parent_session
-                .messages()
-                .iter()
-                .any(|m| m.text_body().contains("failed twice — its brief was reassigned")),
+            parent_session.messages().iter().any(|m| m
+                .text_body()
+                .contains("failed twice — its brief was reassigned")),
             "parent was notified of reassignment"
         );
     }

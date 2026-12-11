@@ -775,9 +775,8 @@ mod tests {
         assert_eq!(parse_hypr_event("fullscreen>>maybe\n"), None);
 
         let mut ambient = AmbientDesktopState::default();
-        let mut pending = String::from(
-            "workspace>>2\nactivewindow>>mpv,Movie Night, Part 1\nfullscreen>>1\n",
-        );
+        let mut pending =
+            String::from("workspace>>2\nactivewindow>>mpv,Movie Night, Part 1\nfullscreen>>1\n");
         let (point, changed) = latest_in(&mut pending, &mut ambient);
         assert_eq!(point, None);
         assert!(changed);
