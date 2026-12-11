@@ -4,7 +4,7 @@
 
 ## Overview
 
-Vikram CLI is a terminal AI runtime built as a Rust workspace of 24 crates. It is a multi-user,
+Vikram CLI is a terminal AI runtime built as a Rust workspace of 23 crates. It is a multi-user,
 multi-entity harness supporting a Main Agent (Vikram), delegated Agents (sub-agents), dedicated
 Bots, Hives, and a durable work board.
 

@@ -181,7 +181,7 @@ cargo build --release --locked -p vikram-cli
 ./target/release/vikram
 ```
 
-Build `-p vikram-cli`, not the whole workspace. `cargo build --workspace` compiles all 24 crates,
+Build `-p vikram-cli`, not the whole workspace. `cargo build --workspace` compiles all 23 crates,
 including the Linux-only companion overlay and the vendored `wavo` with its GPU stack, and is what
 produces the 100 GB+ `target/` described above.
 

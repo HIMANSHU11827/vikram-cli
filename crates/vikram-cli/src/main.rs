@@ -136,7 +136,8 @@ enum Command {
         #[arg(long, value_name = "CMD")]
         command: Option<String>,
     },
-    /// Open the native desktop window (same TUI, no browser).
+    /// Removed: use the terminal interface, `vikram web`, or `vikram companion`.
+    #[command(hide = true)]
     Desktop {
         /// Start a fresh session on launch instead of continuing one.
         #[arg(long, conflicts_with = "session")]
@@ -1769,43 +1770,12 @@ where
 }
 
 fn run_desktop(session: Option<String>, fresh: bool) -> std::process::ExitCode {
-    #[cfg(not(feature = "desktop"))]
-    {
-        let _ = (session, fresh);
-        eprintln!("vikram desktop: this build was compiled without the `desktop` feature");
-        std::process::ExitCode::FAILURE
-    }
-    #[cfg(feature = "desktop")]
-    {
-        let mut command = match std::env::current_exe() {
-            Ok(path) => portable_pty::CommandBuilder::new(path),
-            Err(error) => {
-                eprintln!("vikram desktop: cannot find this binary: {error}");
-                return std::process::ExitCode::FAILURE;
-            }
-        };
-        command.arg("tui");
-        if fresh {
-            command.arg("--fresh");
-        }
-        if let Some(session) = session.as_deref() {
-            command.arg("--session");
-            command.arg(session);
-        }
-        command.env("TERM", "xterm-256color");
-        command.env("COLORTERM", "truecolor");
-        command.env("VIKRAM_DESKTOP", "1");
-        if let Ok(cwd) = std::env::current_dir() {
-            command.cwd(cwd);
-        }
-        match vikram_desktop::run(command, 110, 32, 10_000) {
-            Ok(()) => std::process::ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("vikram desktop: {error}");
-                std::process::ExitCode::FAILURE
-            }
-        }
-    }
+    let _ = (session, fresh);
+    eprintln!(
+        "vikram desktop: the native window was removed. Use `vikram` (terminal), \
+         `vikram web` (browser), or `vikram companion` (desktop overlay)."
+    );
+    std::process::ExitCode::FAILURE
 }
 
 fn run_tui(config: Config, session: Option<String>, fresh: bool) -> std::process::ExitCode {

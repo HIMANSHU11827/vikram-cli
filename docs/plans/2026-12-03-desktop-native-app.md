@@ -1,6 +1,8 @@
 # Native desktop app — design and plan
 
-Status: in progress (milestone 1).
+Status: superseded. The eframe/rio-vt window was removed; the real surfaces are the
+terminal (`vikram`), the browser (`vikram web`), and the companion overlay
+(`vikram companion`). This document is kept as history.
 
 ## Goal
 

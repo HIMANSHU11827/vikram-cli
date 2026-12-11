@@ -244,7 +244,7 @@ without them is noise; proactivity without policy is dangerous, and policy is al
   τ-bench pass^8 below 25% in retail. Delegated authority inherits that failure rate, which is
   exactly why the permission floor is not negotiable.
 - That the film supplies an architecture. It supplies a target.
-- That this is production software. It is a working tree with 24 crates and a long P0 list.
+- That this is production software. It is a working tree with 23 crates and a long P0 list.
 
 ## 7. Sources
 
