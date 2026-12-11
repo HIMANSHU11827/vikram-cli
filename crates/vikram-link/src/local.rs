@@ -403,6 +403,61 @@ impl Client {
         Ok(())
     }
 
+    /// The runtime's permission posture and the postures it may take, spelled as the CLI
+    /// accepts them (`ask`, …).
+    pub fn mode(&self) -> Result<(String, Vec<String>), String> {
+        let body = self.request("GET", "/link/mode", None)?;
+        let mode = body
+            .get("mode")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "the hub's mode reply has no `mode`".to_owned())?
+            .to_owned();
+        let modes = body
+            .get("modes")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok((mode, modes))
+    }
+
+    /// Change a session's permission posture on the hosting runtime.
+    pub fn set_mode(&self, session: &SessionId, mode: &str) -> Result<(), String> {
+        let body = json!({ "mode": mode });
+        self.request("POST", &format!("/sessions/{session}/mode"), Some(&body))?;
+        Ok(())
+    }
+
+    /// Declare a session's acceptance check on the hosting runtime, or clear it with `None`.
+    pub fn set_verify_command(
+        &self,
+        session: &SessionId,
+        command: Option<&str>,
+    ) -> Result<(), String> {
+        let body = json!({ "command": command });
+        self.request("POST", &format!("/sessions/{session}/verify"), Some(&body))?;
+        Ok(())
+    }
+
+    /// Annotate the last turn's recorded experience; the reply is the runtime's own note.
+    pub fn record_feedback(&self, session: &SessionId, text: &str) -> Result<String, String> {
+        let body = json!({ "text": text });
+        let reply = self.request(
+            "POST",
+            &format!("/sessions/{session}/feedback"),
+            Some(&body),
+        )?;
+        reply
+            .get("note")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| "the hub's feedback reply has no `note`".to_owned())
+    }
+
     /// The live event stream. The thread ends when the stream closes, the hub goes away, or the
     /// receiver is dropped. A full queue parks the reader and lets the server's own lag accounting
     /// report the gap, exactly as the in-process feed does.

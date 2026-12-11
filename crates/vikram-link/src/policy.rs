@@ -14,6 +14,17 @@ pub enum Action {
     /// conversation, so this is the root assistant's (and the owner's) act.
     CreateSession,
     ReadEvents,
+    /// Read the runtime's permission posture and the postures it may take. Reading is
+    /// available to every tier that can list sessions.
+    ReadMode,
+    /// Change a session's permission posture. This persists as the standing choice, so it
+    /// is an owner act: admin only, never a linked bot or the root assistant itself.
+    SetMode,
+    /// Declare (or clear) a session's acceptance check. Steering one conversation, so it
+    /// carries the same reach as submitting to it.
+    SetVerify,
+    /// Annotate the last turn's recorded experience. Same reach as [`Action::Submit`].
+    Feedback,
     Submit,
     /// Stop the turn running in a session. It is the same reach as submitting one: whoever may
     /// steer a conversation may also halt it.
@@ -40,6 +51,10 @@ impl Action {
             Action::ListSessions => "sessions",
             Action::CreateSession => "create-session",
             Action::ReadEvents => "events",
+            Action::ReadMode => "mode",
+            Action::SetMode => "set-mode",
+            Action::SetVerify => "verify",
+            Action::Feedback => "feedback",
             Action::Submit => "submit",
             Action::Cancel => "cancel",
             Action::ListApprovals => "approvals",
@@ -59,6 +74,10 @@ impl Action {
             Action::ListSessions => "list sessions",
             Action::CreateSession => "open a session",
             Action::ReadEvents => "read the event stream",
+            Action::ReadMode => "read the permission posture",
+            Action::SetMode => "change the permission posture",
+            Action::SetVerify => "set a session's acceptance check",
+            Action::Feedback => "annotate a turn's experience",
             Action::Submit => "submit a turn",
             Action::Cancel => "stop a turn",
             Action::ListApprovals => "list approvals",
@@ -114,7 +133,16 @@ pub fn authorize(
     target: Option<&Target>,
 ) -> Result<(), Denial> {
     match action {
-        Action::ListSessions | Action::ReadEvents => Ok(()),
+        Action::ListSessions | Action::ReadEvents | Action::ReadMode => Ok(()),
+        Action::SetMode => match tier {
+            Tier::Admin => Ok(()),
+            _ => Err(forbidden(
+                tier,
+                action,
+                "the permission posture is the owner's standing choice; a linked token may \
+                 read it but not move it",
+            )),
+        },
         Action::CreateSession => match tier {
             Tier::Admin | Tier::Main => Ok(()),
             _ => Err(forbidden(
@@ -123,7 +151,7 @@ pub fn authorize(
                 "opening sessions belongs to the owner and the root assistant",
             )),
         },
-        Action::Submit | Action::Cancel => {
+        Action::Submit | Action::Cancel | Action::SetVerify | Action::Feedback => {
             let Some(target) = target else {
                 return Err(forbidden(tier, action, "no session was named"));
             };
@@ -271,6 +299,34 @@ mod tests {
         assert!(!can("bots", Action::Cancel, Some(&root())));
         assert!(!can("read", Action::Cancel, Some(&root())));
         assert!(!can("admin", Action::Cancel, None), "a session is named");
+    }
+
+    #[test]
+    fn the_posture_is_readable_by_all_but_changeable_only_by_the_owner() {
+        for tier in ["admin", "main", "bots", "bot:alpha", "team", "read"] {
+            assert!(
+                can(tier, Action::ReadMode, None),
+                "`{tier}` may read the posture"
+            );
+        }
+        assert!(can("admin", Action::SetMode, None));
+        for tier in ["main", "bots", "bot:alpha", "team", "team:alpha", "read"] {
+            assert!(
+                !can(tier, Action::SetMode, None),
+                "`{tier}` may not move the posture"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_and_feedback_have_the_same_reach_as_submitting() {
+        for action in [Action::SetVerify, Action::Feedback] {
+            assert!(can("admin", action, Some(&root())));
+            assert!(can("bots", action, Some(&bot())));
+            assert!(!can("bots", action, Some(&root())));
+            assert!(!can("read", action, Some(&root())));
+            assert!(!can("admin", action, None), "a session is named");
+        }
     }
 
     #[test]

@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tungstenite::protocol::{Role, WebSocket, WebSocketConfig};
-use vikram_contracts::{ApprovalId, SessionId};
+use vikram_contracts::{ApprovalId, PermissionMode, SessionId};
 use vikram_runtime::RuntimeHandle;
 
 /// How long a request may take before the connection is dropped.
@@ -341,6 +341,9 @@ fn route_reads_body(method: &str, segments: &[&str]) -> bool {
         ("POST", ["sessions", _, "submit"])
             | ("POST", ["sessions"])
             | ("POST", ["sessions", _, "cancel"])
+            | ("POST", ["sessions", _, "mode"])
+            | ("POST", ["sessions", _, "verify"])
+            | ("POST", ["sessions", _, "feedback"])
             | ("POST", ["triggers", _])
             | ("POST", ["link", "tokens"])
             | ("POST", ["link", "approvals", _])
@@ -519,6 +522,12 @@ fn route(request: &Request, shared: &Shared) -> Response {
         ("POST", ["sessions"]) => create_session(shared, &auth, request),
         ("POST", ["sessions", id, "submit"]) => submit(shared, &auth, id, request),
         ("POST", ["sessions", id, "cancel"]) => cancel(shared, &auth, id),
+        ("GET", ["link", "mode"]) => guarded(shared, &auth, Action::ReadMode, None, "mode", || {
+            read_mode(shared)
+        }),
+        ("POST", ["sessions", id, "mode"]) => set_mode(shared, &auth, id, request),
+        ("POST", ["sessions", id, "verify"]) => set_verify(shared, &auth, id, request),
+        ("POST", ["sessions", id, "feedback"]) => feedback(shared, &auth, id, request),
         ("GET", ["triggers"]) => guarded(
             shared,
             &auth,
@@ -844,6 +853,140 @@ fn cancel(shared: &Shared, auth: &Auth, id: &str) -> Response {
             Err(err) => Response::json(409, json!({"error": err.to_string()})),
         },
     )
+}
+
+/// The session target a per-session route is aimed at, or the 404 it answers with. Loading
+/// the session first is what lets a surface steer a durable row the runtime has not seen yet.
+fn target_for(shared: &Shared, id: &str) -> Result<Target, Response> {
+    let Some(session) = live_session(shared, id) else {
+        return Err(Response::json(
+            404,
+            json!({"error": format!("no session `{id}`")}),
+        ));
+    };
+    Ok(Target {
+        id: id.to_owned(),
+        owner: owner_of(&session_owners(shared), session.id.as_str()),
+    })
+}
+
+/// `GET /link/mode` — the posture in force and the postures this runtime may take, so a
+/// surface can offer exactly the choices that will be accepted.
+fn read_mode(shared: &Shared) -> Response {
+    let modes: Vec<&str> = shared
+        .handle
+        .modes()
+        .iter()
+        .map(|mode| mode.as_str())
+        .collect();
+    Response::json(
+        200,
+        json!({"mode": shared.handle.mode().as_str(), "modes": modes}),
+    )
+}
+
+#[derive(Deserialize)]
+struct ModeBody {
+    mode: String,
+}
+
+/// `POST /sessions/<id>/mode` — change the session's permission posture. Admin only: the
+/// choice persists as the runtime's standing posture, not as one turn's steering.
+fn set_mode(shared: &Shared, auth: &Auth, id: &str, request: &Request) -> Response {
+    let target = match target_for(shared, id) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    guarded(shared, auth, Action::SetMode, Some(&target), id, || {
+        let body: ModeBody = match request.json() {
+            Ok(body) => body,
+            Err(err) => {
+                return Response::json(
+                    400,
+                    json!({"error": err, "expected": {"mode": "one of the modes GET /link/mode lists"}}),
+                );
+            }
+        };
+        let Some(mode) = PermissionMode::parse(&body.mode) else {
+            return Response::json(
+                400,
+                json!({"error": format!("unknown permission mode `{}`", body.mode)}),
+            );
+        };
+        match shared.handle.set_mode(&SessionId::new(id), mode) {
+            Ok(()) => Response::json(200, json!({"session": id, "mode": mode.as_str()})),
+            Err(err) => Response::json(409, json!({"error": err.to_string()})),
+        }
+    })
+}
+
+#[derive(Deserialize)]
+struct VerifyBody {
+    #[serde(default)]
+    command: Option<String>,
+}
+
+/// `POST /sessions/<id>/verify` — declare the session's acceptance check, or clear it with
+/// `null` (an empty string clears too, matching the CLI's `--verify-command ''`).
+fn set_verify(shared: &Shared, auth: &Auth, id: &str, request: &Request) -> Response {
+    let target = match target_for(shared, id) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    guarded(shared, auth, Action::SetVerify, Some(&target), id, || {
+        let body: VerifyBody = match request.json() {
+            Ok(body) => body,
+            Err(err) => {
+                return Response::json(
+                    400,
+                    json!({"error": err, "expected": {"command": "the acceptance check, or null to clear it"}}),
+                );
+            }
+        };
+        let command = body.command.filter(|command| !command.trim().is_empty());
+        match shared
+            .handle
+            .set_verify_command(&SessionId::new(id), command.clone())
+        {
+            Ok(()) => Response::json(200, json!({"session": id, "command": command})),
+            Err(err) => Response::json(409, json!({"error": err.to_string()})),
+        }
+    })
+}
+
+#[derive(Deserialize)]
+struct FeedbackBody {
+    text: String,
+}
+
+/// `POST /sessions/<id>/feedback` — annotate the last turn's recorded experience. The reply
+/// is the runtime's own note back, the same sentence the interactive prompt prints.
+fn feedback(shared: &Shared, auth: &Auth, id: &str, request: &Request) -> Response {
+    let target = match target_for(shared, id) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    guarded(shared, auth, Action::Feedback, Some(&target), id, || {
+        let body: FeedbackBody = match request.json() {
+            Ok(body) => body,
+            Err(err) => {
+                return Response::json(
+                    400,
+                    json!({"error": err, "expected": {"text": "the annotation to record"}}),
+                );
+            }
+        };
+        if body.text.trim().is_empty() {
+            return Response::json(400, json!({"error": "`text` cannot be empty"}));
+        }
+        match shared
+            .handle
+            .record_feedback(&SessionId::new(id), &body.text)
+        {
+            Ok(note) => Response::json(200, json!({"session": id, "note": note})),
+            Err(err) => Response::json(409, json!({"error": err.to_string()})),
+        }
+    })
 }
 
 #[derive(Deserialize)]
