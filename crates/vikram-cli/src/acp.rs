@@ -20,11 +20,12 @@
 use crate::chat::{self, Outcome, TurnSurface};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
+use vikram_acp::ContentBlock;
 use vikram_acp::{
     AcpServer, CancelParams, ClientLink, InitializeParams, NewSessionParams, PermissionOption,
     PromptParams, RequestPermissionParams, RequestPermissionResult,
 };
-use vikram_contracts::SessionId;
+use vikram_contracts::{ImageSource, Message, SessionId};
 use vikram_link::local::Client as HubClient;
 use vikram_link::wire::WireEvent;
 use vikram_runtime::Runtime;
@@ -306,15 +307,7 @@ impl Host {
         };
         let params: PromptParams = serde_json::from_value(value)
             .map_err(|err| invalid_params(&format!("invalid session/prompt params: {err}")))?;
-        let text = params
-            .prompt
-            .iter()
-            .filter_map(|block| block.text.as_deref())
-            .collect::<Vec<_>>()
-            .join("\n");
-        if text.trim().is_empty() {
-            return Err(invalid_params("session/prompt carried no text"));
-        }
+        let message = prompt_message(&params.prompt).map_err(|err| invalid_params(&err))?;
         let session = SessionId::new(params.session_id.clone());
         // A prompt can only be about a session this process created: there is no `session/load`,
         // and a turn submitted to a session the runtime does not hold never publishes an event, so
@@ -334,26 +327,25 @@ impl Host {
             )));
         }
         let mut surface = AcpSurface::with_link(session.as_str(), link.clone());
-        let outcome =
-            match &mut agent.backend {
-                AgentBackend::Runtime { handle, events, .. } => async_rt.block_on(
-                    chat::drive_turn(handle, &session, text, events, &mut surface),
-                ),
-                AgentBackend::Hub { client, events } => {
-                    client
-                        .submit(&session, &text)
-                        .map_err(|err| internal_error(&err))?;
-                    let mut capture = String::new();
-                    async_rt.block_on(chat::stream_turn_hub(
-                        client.clone(),
-                        &session,
-                        events,
-                        &mut surface,
-                        &mut capture,
-                    ))
-                }
+        let outcome = match &mut agent.backend {
+            AgentBackend::Runtime { handle, events, .. } => async_rt.block_on(
+                chat::drive_turn_message(handle, &session, message, events, &mut surface),
+            ),
+            AgentBackend::Hub { client, events } => {
+                client
+                    .submit_message(&session, &message)
+                    .map_err(|err| internal_error(&err))?;
+                let mut capture = String::new();
+                async_rt.block_on(chat::stream_turn_hub(
+                    client.clone(),
+                    &session,
+                    events,
+                    &mut surface,
+                    &mut capture,
+                ))
             }
-            .map_err(|err| internal_error(&err))?;
+        }
+        .map_err(|err| internal_error(&err))?;
         match outcome {
             Outcome::Reported(TurnOutcome::Completed) => {
                 Ok(serde_json::json!({"stopReason": "end_turn"}))
@@ -385,6 +377,46 @@ impl Host {
     }
 }
 
+/// The turn one `session/prompt` becomes: its text blocks joined, its image blocks carried
+/// as attachments. An image-only prompt gets the same caption fallback the gateway uses —
+/// a turn must not ask the model to interpret an image it was never pointed at. A prompt
+/// with neither text nor a usable image (data and media type both present) is refused
+/// before a session is touched.
+fn prompt_message(blocks: &[ContentBlock]) -> Result<Message, String> {
+    let mut text = String::new();
+    let mut images = Vec::new();
+    for block in blocks {
+        if block.kind == "image" {
+            if let (Some(data), Some(mime_type)) = (&block.data, &block.mime_type)
+                && !data.is_empty()
+                && !mime_type.is_empty()
+            {
+                images.push(ImageSource::data(mime_type.clone(), data.clone()));
+            }
+            continue;
+        }
+        if let Some(part) = &block.text {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(part);
+        }
+    }
+    if text.trim().is_empty() && images.is_empty() {
+        return Err("session/prompt carried no text".to_owned());
+    }
+    if images.is_empty() {
+        Ok(Message::user(text))
+    } else {
+        let caption = if text.trim().is_empty() {
+            "[image attachment]".to_owned()
+        } else {
+            text
+        };
+        Ok(Message::user_with_images(caption, images))
+    }
+}
+
 fn initialize(params: Option<serde_json::Value>) -> serde_json::Value {
     // A host that sends no params, or a newer protocol version than this agent speaks, is served
     // at the version this agent implements; refusing would make the surface look broken.
@@ -397,7 +429,7 @@ fn initialize(params: Option<serde_json::Value>) -> serde_json::Value {
         "protocolVersion": version,
         "agentCapabilities": {
             "loadSession": false,
-            "promptCapabilities": {"image": false, "audio": false, "embeddedContext": false},
+            "promptCapabilities": {"image": true, "audio": false, "embeddedContext": false},
         },
         "agentInfo": {
             "name": "vikram",
@@ -1001,5 +1033,45 @@ mod tests {
     fn a_surface_with_a_link_can_answer_approvals() {
         let surface = AcpSurface::with_link("ses-7", link());
         assert!(surface.can_answer_approvals());
+    }
+
+    #[test]
+    fn a_prompt_message_joins_text_and_carries_images() {
+        use vikram_contracts::message::Block;
+
+        let text_only = prompt_message(&[ContentBlock::text("one"), ContentBlock::text("two")])
+            .expect("text prompt");
+        assert_eq!(text_only.blocks.len(), 1, "{text_only:?}");
+        assert!(matches!(&text_only.blocks[0], Block::Text { text, .. } if text == "one\ntwo"));
+
+        let image_only =
+            prompt_message(&[ContentBlock::image("aGk=", "image/png")]).expect("image prompt");
+        assert!(image_only.blocks.len() >= 2, "{image_only:?}");
+        assert!(
+            matches!(&image_only.blocks[0], Block::Text { text, .. } if text == "[image attachment]")
+        );
+        assert!(
+            matches!(&image_only.blocks[1], Block::Image { source, .. } if matches!(source, ImageSource::Data { media_type, data } if media_type == "image/png" && data == "aGk="))
+        );
+
+        let mixed = prompt_message(&[
+            ContentBlock::text("describe"),
+            ContentBlock::image("aGk=", "image/jpeg"),
+        ])
+        .expect("mixed prompt");
+        assert!(matches!(&mixed.blocks[0], Block::Text { text, .. } if text == "describe"));
+        assert!(matches!(&mixed.blocks[1], Block::Image { .. }));
+
+        assert!(prompt_message(&[]).is_err(), "an empty prompt is refused");
+        let unusable = prompt_message(&[ContentBlock {
+            kind: "image".into(),
+            text: None,
+            data: None,
+            mime_type: None,
+        }]);
+        assert!(
+            unusable.is_err(),
+            "an image block without data or media type carries nothing: {unusable:?}"
+        );
     }
 }

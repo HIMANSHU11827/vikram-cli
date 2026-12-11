@@ -1276,16 +1276,17 @@ fn recv_failure(err: &tokio::sync::broadcast::error::RecvError) -> RecvFailure {
 /// One turn on a runtime the caller already started, for a surface that keeps its own session
 /// (the ACP host). The message is submitted here rather than by the caller: a turn that is watched
 /// but never submitted waits forever, and that is not a mistake the signature should allow.
-/// Nothing is captured: that surface streams instead of collecting.
-pub async fn drive_turn(
+/// Nothing is captured: that surface streams instead of collecting. The whole message is
+/// submitted, image blocks included, exactly as a headless caller hands one over.
+pub async fn drive_turn_message(
     handle: &RuntimeHandle,
     session: &SessionId,
-    message: String,
+    message: Message,
     events: &mut tokio::sync::broadcast::Receiver<RuntimeEvent>,
     surface: &mut dyn TurnSurface,
 ) -> Result<Outcome, String> {
     handle
-        .submit(session, message)
+        .submit_message(session, message)
         .map_err(|err| err.to_string())?;
     let mut capture = String::new();
     stream_turn_with(handle, session, events, surface, &mut capture).await
