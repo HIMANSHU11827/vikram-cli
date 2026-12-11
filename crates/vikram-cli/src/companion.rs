@@ -340,6 +340,14 @@ fn blocks_text(message: &vikram_contracts::message::Message) -> String {
     out
 }
 
+/// Whether the speaker envelope says Vikram is currently talking. The ears gate on this both
+/// before capturing and before submitting what was captured, so the microphone never
+/// transcribes the reply it is about to answer.
+#[cfg(target_os = "linux")]
+fn own_voice_audible(levels: &VoiceLevels) -> bool {
+    levels.speaking() > 0.0
+}
+
 /// The listening envelope while the microphone is open. Below full: the ears hear whether or not
 /// anybody is talking, so a mid level reads as "listening" without claiming speech.
 #[cfg(target_os = "linux")]
@@ -586,12 +594,33 @@ fn ears_backend(
                 }
                 // A cancel from the previous reply must not silence the next utterance.
                 stop.reset();
+                // Never capture over Vikram's own voice: the speaker thread runs
+                // concurrently in this topology, and speech heard over TTS is as
+                // likely the reply echoing off the room as the operator — submitting
+                // it would turn the sphere's answer into the next question.
+                while own_voice_audible(&levels) {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
                 levels.set_listening(LISTENING_LEVEL);
-                let heard = voice.listen_live(|_| {});
+                // Latched during capture: speech can start and finish inside one
+                // utterance, so checking only afterwards would miss the overlap.
+                let mut overlapped = false;
+                let heard = voice.listen_live(|_| {
+                    overlapped |= own_voice_audible(&levels);
+                });
                 levels.set_listening(0.0);
                 match heard {
                     Ok(Some(heard)) if !heard.trim().is_empty() => {
                         last_error = None;
+                        // Speech began while we listened (a reply to a turn from
+                        // elsewhere): what was heard may be our own voice, so it is
+                        // dropped rather than answered.
+                        if overlapped || own_voice_audible(&levels) {
+                            eprintln!(
+                                "companion: speech heard over Vikram's own voice; not submitting it"
+                            );
+                            continue;
+                        }
                         let Some(id) = session.clone() else { continue };
                         if let Err(error) = backend.submit(&id, &heard) {
                             eprintln!("companion: heard, but could not send ({error})");
@@ -1493,5 +1522,18 @@ mod companion_voice_tests {
         assert!(voice_on(&mut voice), "all three off is a change");
         assert!(voice.enabled && voice.stt_enabled && voice.tts_enabled);
         assert!(!voice_on(&mut voice), "already on is not a change");
+    }
+
+    #[test]
+    fn the_ears_gate_on_the_speaking_envelope() {
+        let levels = VoiceLevels::shared();
+        assert!(!own_voice_audible(&levels), "silent at rest");
+        levels.set_speaking(SPEAKING_LEVEL);
+        assert!(
+            own_voice_audible(&levels),
+            "audible while a reply is read out"
+        );
+        levels.set_speaking(0.0);
+        assert!(!own_voice_audible(&levels), "and clear again afterwards");
     }
 }
