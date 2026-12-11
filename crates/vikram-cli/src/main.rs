@@ -98,6 +98,10 @@ enum Command {
         /// Start a fresh session on launch instead of continuing one.
         #[arg(long, conflicts_with = "session")]
         fresh: bool,
+        /// Attach to the live hub runtime instead of booting a second one. Fails when no
+        /// hub is live; the conversation core works attached, admin panels do not.
+        #[arg(long)]
+        attach: bool,
     },
     /// Show or choose who the browser is for: owner, team, or users.
     Mode {
@@ -1422,9 +1426,14 @@ fn main() -> std::process::ExitCode {
     let command = cli.command.unwrap_or(Command::Tui {
         session: None,
         fresh: false,
+        attach: false,
     });
     match command {
-        Command::Tui { session, fresh } => run_tui(config, session, fresh),
+        Command::Tui {
+            session,
+            fresh,
+            attach,
+        } => run_tui(config, session, fresh, attach),
         Command::Mode { value } => exit(mode_cmd(value)),
         Command::Web {
             port,
@@ -1779,9 +1788,14 @@ fn run_desktop(session: Option<String>, fresh: bool) -> std::process::ExitCode {
     std::process::ExitCode::FAILURE
 }
 
-fn run_tui(config: Config, session: Option<String>, fresh: bool) -> std::process::ExitCode {
+fn run_tui(
+    config: Config,
+    session: Option<String>,
+    fresh: bool,
+    attach: bool,
+) -> std::process::ExitCode {
     let session = session.map(vikram_contracts::SessionId::new);
-    match runtime().block_on(terminal::run_session(config, session, fresh)) {
+    match runtime().block_on(terminal::run_session(config, session, fresh, attach)) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("vikram: {err}");
@@ -5029,7 +5043,11 @@ mod tests {
         use clap::Parser;
         let cli = Cli::try_parse_from(["vikram", "tui", "--session", "sess-1"]).unwrap();
         match cli.command {
-            Some(Command::Tui { session, fresh }) => {
+            Some(Command::Tui {
+                session,
+                fresh,
+                attach: false,
+            }) => {
                 assert_eq!(session.as_deref(), Some("sess-1"));
                 assert!(!fresh, "a named session is not also a fresh one");
             }
@@ -5038,7 +5056,11 @@ mod tests {
 
         let cli = Cli::try_parse_from(["vikram", "tui", "--fresh"]).unwrap();
         match cli.command {
-            Some(Command::Tui { session, fresh }) => {
+            Some(Command::Tui {
+                session,
+                fresh,
+                attach: false,
+            }) => {
                 assert!(fresh);
                 assert!(session.is_none());
             }
@@ -5047,7 +5069,11 @@ mod tests {
 
         let cli = Cli::try_parse_from(["vikram", "tui"]).unwrap();
         match cli.command {
-            Some(Command::Tui { session, fresh }) => {
+            Some(Command::Tui {
+                session,
+                fresh,
+                attach: false,
+            }) => {
                 assert!(session.is_none(), "a bare launch keeps the usual pick");
                 assert!(!fresh);
             }

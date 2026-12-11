@@ -626,7 +626,7 @@ impl Client {
 /// (the same signal the in-process bus gives a lagging reader, answered by a resync).
 #[derive(Clone, Debug)]
 pub enum BridgeEvent {
-    Event(RuntimeEvent),
+    Event(Box<RuntimeEvent>),
     Lagged(u64),
 }
 
@@ -883,9 +883,12 @@ pub fn runtime_bridge(client: &Client) -> Result<tokio::sync::mpsc::Receiver<Bri
                     | EventKind::SessionUpdated(_)
                     | EventKind::BotChanged(_) => {
                         let snapshot = client.snapshot().ok();
-                        runtime_event(&wire, snapshot.as_ref()).map(BridgeEvent::Event)
+                        runtime_event(&wire, snapshot.as_ref())
+                            .map(|event| BridgeEvent::Event(Box::new(event)))
                     }
-                    _ => runtime_event(&wire, None).map(BridgeEvent::Event),
+                    _ => {
+                        runtime_event(&wire, None).map(|event| BridgeEvent::Event(Box::new(event)))
+                    }
                 };
                 if let Some(mapped) = mapped
                     && sender.blocking_send(mapped).is_err()
@@ -1216,8 +1219,8 @@ mod tests {
 
     #[test]
     fn wire_events_project_back_to_runtime_events() {
-        use vikram_contracts::{ApprovalId, TurnId};
         use crate::wire::{ApprovalRow, EventKind, SessionRow, WireEvent};
+        use vikram_contracts::{ApprovalId, TurnId};
         use vikram_runtime::types::ApprovalPreview;
         use vikram_runtime::types::{RuntimeEvent, TurnState};
 

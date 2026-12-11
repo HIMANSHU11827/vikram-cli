@@ -42,8 +42,9 @@ Not "the TUI runs forever." An always-on session is:
   `hub/audit.jsonl`). Other surfaces — `vikram chat` (one-shot and interactive), the companion,
   the gateway, `acp serve` — discover it, prove it with an authenticated ping, and run their turns
   on that one runtime instead of booting their own, so a turn is one turn on one journal no matter
-  which surface started it. `VIKRAM_HUB=0` opts out of both hosting and attaching. The TUI does
-  not attach yet (that needs a full RPC over the link); a second TUI still boots its own runtime.
+  which surface started it. `VIKRAM_HUB=0` opts out of both hosting and attaching. A second TUI attaches only on
+  request (`vikram tui --attach`): the conversation core works attached, admin panels (bots, hives, skills,
+  plugins, memory, tools) refuse with a plain error, and quitting detaches rather than stopping the host.
 - **Memory:** `user:` / `project:` / `session:` / `hive:` scopes; relation model (`relations`,
   `relation_facts`); consolidated recall into `retrieved_memory`.
 - **Permissions:** deny-first tool permissions; `computer.*` helpers degrade honestly when host

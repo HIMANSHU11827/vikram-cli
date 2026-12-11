@@ -37,9 +37,739 @@ use vikram_voice::{VoiceConfig, VoiceSession};
 
 type Term = Terminal<CrosstermBackend<Stdout>>;
 
+/// The runtime behind the terminal: this process's own, or a live hub's when attached
+/// (`--attach`). The hub arm serves the conversation core (sessions, turns, approvals,
+/// questions, mode, feedback) and refuses the admin-panel breadth with a plain error the
+/// interface already reports; quitting an attached terminal detaches, never shuts the host
+/// down. See `crate::hub`.
+enum TuiBackend {
+    Local(RuntimeHandle),
+    Hub(vikram_link::local::Client),
+}
+
+/// The terminal's event feed: the runtime bus in process, or the hub bridge attached.
+enum TuiEvents {
+    Local(tokio::sync::broadcast::Receiver<RuntimeEvent>),
+    Hub(tokio::sync::mpsc::Receiver<vikram_link::BridgeEvent>),
+}
+
+#[derive(Debug)]
+enum EventRecvError {
+    Lagged,
+    Closed,
+}
+
+impl TuiEvents {
+    async fn recv(&mut self) -> Result<RuntimeEvent, EventRecvError> {
+        match self {
+            Self::Local(rx) => rx.recv().await.map_err(|err| match err {
+                RecvError::Lagged(_) => EventRecvError::Lagged,
+                RecvError::Closed => EventRecvError::Closed,
+            }),
+            Self::Hub(rx) => match rx.recv().await {
+                Some(vikram_link::BridgeEvent::Event(event)) => Ok(*event),
+                Some(vikram_link::BridgeEvent::Lagged(_)) => Err(EventRecvError::Lagged),
+                None => Err(EventRecvError::Closed),
+            },
+        }
+    }
+}
+
+fn attached_unsupported<T>() -> vikram_runtime::Result<T> {
+    Err(vikram_runtime::RuntimeError::InvalidState(
+        "not available on an attached TUI".to_owned(),
+    ))
+}
+
+fn hub_err(err: String) -> vikram_runtime::RuntimeError {
+    vikram_runtime::RuntimeError::Io(err)
+}
+
+impl TuiBackend {
+    fn is_local(&self) -> bool {
+        matches!(self, Self::Local(_))
+    }
+
+    fn local(&self) -> Option<&RuntimeHandle> {
+        match self {
+            Self::Local(handle) => Some(handle),
+            Self::Hub(_) => None,
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> vikram_runtime::types::StateSnapshot {
+        match self {
+            Self::Local(handle) => handle.snapshot(),
+            Self::Hub(client) => match client.snapshot() {
+                Ok(snapshot) => snapshot,
+                Err(err) => vikram_runtime::types::StateSnapshot {
+                    status: vikram_runtime::types::RuntimeStatus::Error(err),
+                    metrics: Default::default(),
+                    sessions: Vec::new(),
+                    bots: Vec::new(),
+                    rosters: Vec::new(),
+                    tasks: Vec::new(),
+                    workers: Vec::new(),
+                    approvals: Vec::new(),
+                    skills: Vec::new(),
+                    workspace_root: self.config().workspace_root(),
+                    mode: self.mode(),
+                },
+            },
+        }
+    }
+
+    fn events(&self) -> TuiEvents {
+        match self {
+            Self::Local(handle) => TuiEvents::Local(handle.events()),
+            Self::Hub(client) => match vikram_link::runtime_bridge(client) {
+                Ok(receiver) => TuiEvents::Hub(receiver),
+                Err(_) => {
+                    let (sender, receiver) = tokio::sync::mpsc::channel(1);
+                    drop(sender);
+                    TuiEvents::Hub(receiver)
+                }
+            },
+        }
+    }
+
+    fn create_session(&self, title: Option<String>) -> vikram_runtime::Result<SessionId> {
+        match self {
+            Self::Local(handle) => handle.create_session(title),
+            Self::Hub(client) => client.create_session(title.as_deref()).map_err(hub_err),
+        }
+    }
+
+    fn open_session(&self, session: &SessionId) -> vikram_runtime::Result<SessionId> {
+        match self {
+            Self::Local(handle) => handle.open_session(session),
+            Self::Hub(client) => client.open_session(session).map_err(hub_err),
+        }
+    }
+
+    fn close_session(&self, session: &SessionId) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.close_session(session),
+            Self::Hub(client) => client.close_session(session).map_err(hub_err),
+        }
+    }
+
+    fn rename_session(&self, session: &SessionId, title: String) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.rename_session(session, title),
+            Self::Hub(client) => client.rename_session(session, &title).map_err(hub_err),
+        }
+    }
+
+    fn history(
+        &self,
+        session: &SessionId,
+    ) -> vikram_runtime::Result<Vec<vikram_contracts::Message>> {
+        match self {
+            Self::Local(handle) => handle.history(session),
+            Self::Hub(_) => self
+                .snapshot()
+                .sessions
+                .into_iter()
+                .find(|found| found.id == *session)
+                .map(|found| found.messages)
+                .ok_or_else(|| vikram_runtime::RuntimeError::SessionNotFound(session.clone())),
+        }
+    }
+
+    fn export_session(
+        &self,
+        session: &SessionId,
+        format: vikram_store::ExportFormat,
+    ) -> vikram_runtime::Result<String> {
+        match self {
+            Self::Local(handle) => handle.export_session(session, format),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn compact_now(
+        &self,
+        session: &SessionId,
+    ) -> vikram_runtime::Result<vikram_runtime::compaction::CompactionReport> {
+        match self {
+            Self::Local(handle) => handle.compact_now(session),
+            // Compaction is host-local work; attached, there is nothing honest to report.
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn submit(&self, session: &SessionId, text: String) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.submit(session, text),
+            Self::Hub(client) => client.submit(session, &text).map_err(hub_err),
+        }
+    }
+
+    fn queue(&self, session: &SessionId, text: String) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.queue(session, text),
+            Self::Hub(client) => client.submit(session, &text).map_err(hub_err),
+        }
+    }
+
+    fn steer(&self, session: &SessionId, text: String) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.steer(session, text),
+            Self::Hub(client) => client.steer(session, &text).map_err(hub_err),
+        }
+    }
+
+    fn cancel(&self, session: &SessionId) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.cancel(session),
+            Self::Hub(client) => client.cancel(session).map_err(hub_err),
+        }
+    }
+
+    fn run_user_command(&self, session: &SessionId, command: String) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.run_user_command(session, command),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn pending_list(
+        &self,
+        session: &SessionId,
+    ) -> vikram_runtime::Result<Vec<vikram_runtime::runtime::PendingMessage>> {
+        match self {
+            Self::Local(handle) => handle.pending_list(session),
+            Self::Hub(_) => {
+                let snapshot = self.snapshot();
+                let Some(found) = snapshot.sessions.iter().find(|s| s.id == *session) else {
+                    return Err(vikram_runtime::RuntimeError::SessionNotFound(
+                        session.clone(),
+                    ));
+                };
+                let mut items = Vec::new();
+                if let Some(text) = &found.steer_text {
+                    items.push(vikram_runtime::runtime::PendingMessage {
+                        target: "steer".into(),
+                        steer: true,
+                        text: text.clone(),
+                    });
+                }
+                for (index, text) in found.queue.iter().enumerate() {
+                    items.push(vikram_runtime::runtime::PendingMessage {
+                        target: format!("q{index}"),
+                        steer: false,
+                        text: text.clone(),
+                    });
+                }
+                Ok(items)
+            }
+        }
+    }
+
+    fn pending_update(
+        &self,
+        session: &SessionId,
+        target: &str,
+        text: String,
+    ) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.pending_update(session, target, text),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn pending_remove(&self, session: &SessionId, target: &str) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.pending_remove(session, target),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn pending_move(
+        &self,
+        session: &SessionId,
+        target: &str,
+        delta: isize,
+    ) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.pending_move(session, target, delta),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn pending_flip(&self, session: &SessionId, target: &str) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.pending_flip(session, target),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn answer_approval(
+        &self,
+        approval: &vikram_contracts::ApprovalId,
+        allow: bool,
+        persist: bool,
+    ) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.answer_approval(approval, allow, persist),
+            Self::Hub(client) => client
+                .answer_approval(approval, allow, persist)
+                .map_err(hub_err),
+        }
+    }
+
+    fn answer_question(&self, request_id: &str, answer: String) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.answer_question(request_id, answer),
+            Self::Hub(client) => client.answer_question(request_id, &answer).map_err(hub_err),
+        }
+    }
+
+    fn dismiss_question(&self, request_id: &str) {
+        match self {
+            Self::Local(handle) => handle.dismiss_question(request_id),
+            Self::Hub(client) => {
+                let _ = client.dismiss_question(request_id);
+            }
+        }
+    }
+
+    fn allow(&self, session: &SessionId, amendment: &str) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.allow(session, amendment),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn allow_list(&self) -> Vec<vikram_policy::Rule> {
+        match self {
+            Self::Local(handle) => handle.allow_list(),
+            Self::Hub(_) => Vec::new(),
+        }
+    }
+
+    fn unallow(&self, index: usize) -> vikram_runtime::Result<vikram_policy::Rule> {
+        match self {
+            Self::Local(handle) => handle.unallow(index),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn bot_create(
+        &self,
+        name: &str,
+        role: &str,
+        description: &str,
+    ) -> vikram_runtime::Result<BotId> {
+        match self {
+            Self::Local(handle) => handle.bot_create(name, role, description),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn bot_rename(&self, id: &BotId, name: &str) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.bot_rename(id, name),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn bot_set_role(&self, id: &BotId, role: &str) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.bot_set_role(id, role),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn bot_set_soul(&self, id: &BotId, soul: &str) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.bot_set_soul(id, soul),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn bot_delete(&self, id: &BotId) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.bot_delete(id),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn bot_chat(&self, id: &BotId) -> vikram_runtime::Result<SessionId> {
+        match self {
+            Self::Local(handle) => handle.bot_chat(id),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn bot_new_chat(&self, id: &BotId) -> vikram_runtime::Result<SessionId> {
+        match self {
+            Self::Local(handle) => handle.bot_new_chat(id),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn bot_snapshots(&self) -> Vec<vikram_runtime::types::BotSnapshot> {
+        match self {
+            Self::Local(handle) => handle.bot_snapshots(),
+            Self::Hub(_) => self.snapshot().bots,
+        }
+    }
+
+    fn control_bot(&self, id: &BotId, control: BotControl) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.control_bot(id, control),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn hive_roster_create(&self, name: impl Into<String>) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.hive_roster_create(name),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn hive_roster_list(&self) -> Vec<vikram_runtime::hive_roster::HiveRoster> {
+        match self {
+            Self::Local(handle) => handle.hive_roster_list(),
+            Self::Hub(_) => Vec::new(),
+        }
+    }
+
+    fn hive_roster_get(
+        &self,
+        name: impl Into<String>,
+    ) -> Option<vikram_runtime::hive_roster::HiveRoster> {
+        match self {
+            Self::Local(handle) => handle.hive_roster_get(name),
+            Self::Hub(_) => None,
+        }
+    }
+
+    fn hive_roster_remove_member(
+        &self,
+        roster: impl Into<String>,
+        bot: BotId,
+    ) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.hive_roster_remove_member(roster, bot),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn hive_roster_delete(&self, name: impl Into<String>) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.hive_roster_delete(name),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn tasks(&self) -> Vec<vikram_runtime::types::BackgroundTask> {
+        match self {
+            Self::Local(handle) => handle.tasks(),
+            Self::Hub(_) => self.snapshot().tasks,
+        }
+    }
+
+    fn complete_task(&self, id: &str, state: vikram_runtime::types::TaskState) {
+        if let Self::Local(handle) = self {
+            handle.complete_task(id, state);
+        }
+    }
+
+    fn mode(&self) -> PermissionMode {
+        match self {
+            Self::Local(handle) => handle.mode(),
+            Self::Hub(client) => client
+                .mode()
+                .ok()
+                .and_then(|(mode, _)| PermissionMode::parse(&mode))
+                .unwrap_or_default(),
+        }
+    }
+
+    fn modes(&self) -> Vec<PermissionMode> {
+        match self {
+            Self::Local(handle) => handle.modes(),
+            Self::Hub(client) => client
+                .mode()
+                .map(|(_, modes)| {
+                    modes
+                        .iter()
+                        .filter_map(|mode| PermissionMode::parse(mode))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    fn session_catalogue(&self) -> Vec<vikram_runtime::types::SessionSummary> {
+        match self {
+            Self::Local(handle) => handle.session_catalogue(),
+            // Live rows only: the store's closed sessions have no snapshot presence, so an
+            // attached picker cannot list (or reopen by pick) a closed tab — by id still works.
+            Self::Hub(_) => self
+                .snapshot()
+                .sessions
+                .iter()
+                .map(|session| vikram_runtime::types::SessionSummary {
+                    id: session.id.clone(),
+                    title: session.title.clone(),
+                    model: session.model.clone(),
+                    messages: session.messages.len(),
+                    open: true,
+                    updated_ms: session.updated_ms,
+                })
+                .collect(),
+        }
+    }
+
+    fn set_mode(&self, session: &SessionId, mode: PermissionMode) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.set_mode(session, mode),
+            Self::Hub(client) => client.set_mode(session, mode.as_str()).map_err(hub_err),
+        }
+    }
+
+    fn set_model(&self, session: &SessionId, model: String) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.set_model(session, model),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn set_provider(
+        &self,
+        base_url: String,
+        api_key_env: String,
+        provider: String,
+    ) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.set_provider(base_url, api_key_env, provider),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn config(&self) -> Config {
+        match self {
+            Self::Local(handle) => handle.config(),
+            // Same config file on this machine; read fresh, as a remote reload would.
+            Self::Hub(_) => Config::load().unwrap_or_default(),
+        }
+    }
+
+    fn reload_config(&self) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.reload_config(),
+            Self::Hub(_) => Ok(()),
+        }
+    }
+
+    fn refresh_models(&self) {
+        if let Self::Local(handle) = self {
+            handle.refresh_models();
+        }
+    }
+
+    fn memory_save(&self, key: &str, value: &str, scope: &str) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.memory_save(key, value, scope),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn memory_list_all(&self) -> vikram_runtime::Result<Vec<(String, String, String)>> {
+        match self {
+            Self::Local(handle) => handle.memory_list_all(),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn memory_delete(&self, key: &str, scope: &str) -> vikram_runtime::Result<bool> {
+        match self {
+            Self::Local(handle) => handle.memory_delete(key, scope),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn skill_list(&self) -> Vec<vikram_runtime::skills::Skill> {
+        match self {
+            Self::Local(handle) => handle.skill_list(),
+            Self::Hub(_) => Vec::new(),
+        }
+    }
+
+    fn skill_get(&self, name: &str) -> Option<vikram_runtime::skills::Skill> {
+        match self {
+            Self::Local(handle) => handle.skill_get(name),
+            Self::Hub(_) => None,
+        }
+    }
+
+    fn skill_create(
+        &self,
+        name: &str,
+        description: &str,
+        body: &str,
+    ) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.skill_create(name, description, body),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn skill_rename(&self, name: &str, new_name: &str) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.skill_rename(name, new_name),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn skill_delete(&self, name: &str) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.skill_delete(name),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn skill_import(&self, path: &str) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.skill_import(path),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn skill_enable(&self, name: &str) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.skill_enable(name),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn skill_disable(&self, name: &str) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.skill_disable(name),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn plugin_install(&self, path: &std::path::Path) -> vikram_runtime::Result<String> {
+        match self {
+            Self::Local(handle) => handle.plugin_install(path),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn plugin_uninstall(&self, id: &str) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.plugin_uninstall(id),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn plugin_set_enabled(&self, id: &str, enabled: bool) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.plugin_set_enabled(id, enabled),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn plugin_states(&self) -> Vec<(String, String, String)> {
+        match self {
+            Self::Local(handle) => handle.plugin_states(),
+            Self::Hub(_) => Vec::new(),
+        }
+    }
+
+    fn tool_names(&self) -> Vec<String> {
+        match self {
+            Self::Local(handle) => handle.tools().names(),
+            Self::Hub(_) => Vec::new(),
+        }
+    }
+
+    fn tool_is_enabled(&self, name: &str) -> bool {
+        match self {
+            Self::Local(handle) => handle.tools().is_enabled(name),
+            Self::Hub(_) => false,
+        }
+    }
+
+    fn tool_spec(&self, name: &str) -> Option<vikram_runtime::provider::ToolSpec> {
+        match self {
+            Self::Local(handle) => handle.tools().get(name).map(|tool| tool.spec().clone()),
+            Self::Hub(_) => None,
+        }
+    }
+
+    fn tool_enable(&self, name: &str) {
+        if let Self::Local(handle) = self {
+            handle.tools().tool_enable(name);
+        }
+    }
+
+    fn tool_disable(&self, name: &str) {
+        if let Self::Local(handle) = self {
+            handle.tools().tool_disable(name);
+        }
+    }
+
+    fn mcp_servers(&self) -> Vec<(String, String, usize)> {
+        match self {
+            Self::Local(handle) => handle.mcp_servers(),
+            Self::Hub(_) => Vec::new(),
+        }
+    }
+
+    fn toggle_mcp_visibility(&self, server: &str) -> vikram_runtime::Result<String> {
+        match self {
+            Self::Local(handle) => handle.toggle_mcp_visibility(server),
+            Self::Hub(_) => attached_unsupported(),
+        }
+    }
+
+    fn custom_commands(&self) -> Vec<vikram_runtime::custom_commands::CustomCommand> {
+        match self {
+            Self::Local(handle) => handle.custom_commands(),
+            Self::Hub(_) => vikram_runtime::custom_commands::discover(
+                &self.config().workspace_root(),
+                &vikram_runtime::config::vikram_home(),
+            ),
+        }
+    }
+
+    fn expand_custom_command(&self, name: &str, args: &str) -> Option<String> {
+        match self {
+            Self::Local(handle) => handle.expand_custom_command(name, args),
+            Self::Hub(_) => self
+                .custom_commands()
+                .into_iter()
+                .find(|command| command.name == name)
+                .map(|command| vikram_runtime::custom_commands::expand(&command, args)),
+        }
+    }
+
+    fn record_feedback(&self, session: &SessionId, text: &str) -> vikram_runtime::Result<String> {
+        match self {
+            Self::Local(handle) => handle.record_feedback(session, text),
+            Self::Hub(client) => client.record_feedback(session, text).map_err(hub_err),
+        }
+    }
+
+    fn shutdown(&self) {
+        match self {
+            Self::Local(handle) => handle.shutdown(),
+            // Attached quit detaches. The host runtime is not this process's to stop.
+            Self::Hub(_) => {}
+        }
+    }
+}
+
 /// Fold a runtime snapshot into the view and carry the command files it discovered. The files are
 /// read here, at snapshot boundaries, rather than from the input loop, which sees every key.
-fn sync_view(handle: &RuntimeHandle, app: &mut App) {
+fn sync_view(handle: &TuiBackend, app: &mut App) {
     app.sync_snapshot(handle.snapshot());
     app.set_custom_commands(
         handle
@@ -55,7 +785,7 @@ fn sync_view(handle: &RuntimeHandle, app: &mut App) {
 /// The CLI calls [`run_session`] so launch flags ride along; this stays as the flagless form.
 #[allow(dead_code)]
 pub async fn run(config: Config) -> Result<(), String> {
-    run_session(config, None, false).await
+    run_session(config, None, false, false).await
 }
 
 /// What the interface should open when it starts. Empty means the usual rule: the session the
@@ -75,11 +805,32 @@ pub async fn run_session(
     config: Config,
     session: Option<SessionId>,
     fresh: bool,
+    attach: bool,
 ) -> Result<(), String> {
+    // Attached only on request: a bare second `vikram` in another directory must never
+    // silently adopt the first surface's workspace and runtime. With no hub live there is
+    // nothing to attach to, and that is an error, not a fallback boot.
+    if attach {
+        let Some(client) = crate::hub::attach() else {
+            return Err(
+                "no hub is live on this machine to attach to; start `vikram` (or \
+                 `vikram companion`) first, or drop --attach"
+                    .to_owned(),
+            );
+        };
+        return run_with_launch(
+            config,
+            None,
+            TuiBackend::Hub(client),
+            TuiLaunch { session, fresh },
+        )
+        .await;
+    }
     let runtime = Runtime::start(config.clone())
         .await
         .map_err(|err| format!("could not start runtime: {err}"))?;
-    run_with_launch(config, runtime, TuiLaunch { session, fresh }).await
+    let backend = TuiBackend::Local(runtime.handle());
+    run_with_launch(config, Some(runtime), backend, TuiLaunch { session, fresh }).await
 }
 
 /// Run the terminal against a runtime that is already booted.
@@ -89,22 +840,29 @@ pub async fn run_session(
 /// one journal. The caller keeps ownership: this function returns when the terminal exits and
 /// drops nothing.
 pub async fn run_with(config: Config, runtime: Runtime) -> Result<(), String> {
-    run_with_launch(config, runtime, TuiLaunch::default()).await
+    let backend = TuiBackend::Local(runtime.handle());
+    run_with_launch(config, Some(runtime), backend, TuiLaunch::default()).await
 }
 
 async fn run_with_launch(
     config: Config,
-    runtime: Runtime,
+    runtime: Option<Runtime>,
+    backend: TuiBackend,
     launch: TuiLaunch,
 ) -> Result<(), String> {
+    // Held until this function returns: dropping the runtime (or the hub guard) is the
+    // shutdown, after the terminal is restored.
+    let _runtime = runtime;
     let ascii = config.ascii_fallback;
     let theme_bg = configured_colour(&config.theme.background, "theme.background");
     let theme_accent = configured_colour(&config.theme.accent, "theme.accent");
-    let handle = runtime.handle();
     // The terminal is the long-lived surface, so it is the hub host by default: `vikram chat`,
     // the companion and a gateway attaching later reach this same runtime instead of booting
-    // their own. Held until this function returns; dropping it removes the discovery file.
-    let _hub = crate::hub::host(handle.clone(), tokio::runtime::Handle::current(), "tui");
+    // their own. An attached terminal hosts nothing; it is a guest of the surface that does.
+    let _hub = backend
+        .local()
+        .map(|handle| crate::hub::host(handle.clone(), tokio::runtime::Handle::current(), "tui"));
+    let handle = &backend;
 
     let mut app = App::new(ascii);
     app.theme_bg = theme_bg;
@@ -114,14 +872,24 @@ async fn run_with_launch(
     app.presence = vikram_daemon::cli::liveness()
         .ok()
         .map(|state| state.as_str().to_owned());
-    sync_view(&handle, &mut app);
+    sync_view(handle, &mut app);
+    if !backend.is_local() {
+        app.push_notice(
+            NoticeLevel::Info,
+            "attached to the hub runtime; bots, hives, skills, plugins, memory and tool \
+             panels are unavailable while attached",
+        );
+    }
     queue_launch(&mut app, &launch);
 
     let mut terminal = setup_terminal()?;
-    let outcome = event_loop(&mut terminal, &mut app, &handle).await;
+    let outcome = event_loop(&mut terminal, &mut app, handle).await;
     // The overlay this process started is this process's to end: a sphere left on screen after
-    // the interface closes would be a window nothing can turn off again.
-    crate::settings::shutdown();
+    // the interface closes would be a window nothing can turn off again. An attached terminal
+    // started none (and must never stop the hosting surface's).
+    if backend.is_local() {
+        crate::settings::shutdown();
+    }
     restore_terminal(&mut terminal);
     outcome
 }
@@ -295,11 +1063,7 @@ fn restore_terminal(terminal: &mut Term) {
     let _ = terminal.show_cursor();
 }
 
-async fn event_loop(
-    terminal: &mut Term,
-    app: &mut App,
-    handle: &RuntimeHandle,
-) -> Result<(), String> {
+async fn event_loop(terminal: &mut Term, app: &mut App, handle: &TuiBackend) -> Result<(), String> {
     let mut runtime_events = handle.events();
     let mut term_events = EventStream::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(120));
@@ -313,8 +1077,11 @@ async fn event_loop(
     let mut voice_mode = VoiceMode::default();
 
     // A companion turned on in an earlier session comes back with the interface that asked for
-    // it. When it cannot, the notice names the reason and the sphere stays off.
-    if let Some(err) = crate::settings::restore(handle) {
+    // it. When it cannot, the notice names the reason and the sphere stays off. Attached, the
+    // companion belongs to the hosting surface: nothing to restore here.
+    if let Some(local) = handle.local()
+        && let Some(err) = crate::settings::restore(local)
+    {
         app.push_notice(NoticeLevel::Warn, format!("companion: {err}"));
     }
 
@@ -346,20 +1113,28 @@ async fn event_loop(
             // or draws the next placement when none is. Handled here because starting it needs the
             // runtime handle and the notice belongs on the same turn as the key.
             if matches!(command, UiCommand::ToggleCompanion) {
-                let target = if crate::settings::on_screen() {
-                    vikram_runtime::config::CompanionMode::Off
-                } else {
-                    crate::settings::state().next()
-                };
-                let (ok, text) = crate::settings::set_companion(handle, target);
-                app.push_notice(
-                    if ok {
-                        NoticeLevel::Info
-                    } else {
-                        NoticeLevel::Warn
-                    },
-                    text,
-                );
+                match handle.local() {
+                    Some(local) => {
+                        let target = if crate::settings::on_screen() {
+                            vikram_runtime::config::CompanionMode::Off
+                        } else {
+                            crate::settings::state().next()
+                        };
+                        let (ok, text) = crate::settings::set_companion(local, target);
+                        app.push_notice(
+                            if ok {
+                                NoticeLevel::Info
+                            } else {
+                                NoticeLevel::Warn
+                            },
+                            text,
+                        );
+                    }
+                    None => app.push_notice(
+                        NoticeLevel::Warn,
+                        "attached: the companion belongs to the hosting surface",
+                    ),
+                }
                 continue;
             }
             // A new turn is the operator talking over the answer. Stop the speaker first so the
@@ -432,14 +1207,14 @@ async fn event_loop(
                             }
                         }
                     }
-                    Err(RecvError::Lagged(_)) => {
+                    Err(EventRecvError::Lagged) => {
                         sync_view(handle, app);
                         app.push_notice(
                             vikram_runtime::types::NoticeLevel::Warn,
                             "view fell behind the runtime; resynchronised",
                         );
                     }
-                    Err(RecvError::Closed) => break,
+                    Err(EventRecvError::Closed) => break,
                 }
             }
             _ = ticker.tick() => {
@@ -1172,7 +1947,7 @@ fn drain_dictation(app: &mut App, rx: &Receiver<Dictation>, busy: &Arc<AtomicBoo
     }
 }
 
-fn execute(handle: &RuntimeHandle, app: &mut App, command: UiCommand) {
+fn execute(handle: &TuiBackend, app: &mut App, command: UiCommand) {
     match command {
         UiCommand::Submit { session, text } => {
             if let Err(err) = handle.submit(&session, text) {
@@ -1582,7 +2357,7 @@ fn execute(handle: &RuntimeHandle, app: &mut App, command: UiCommand) {
 /// Close the empty starter session a launch is not landing on. The tab was never drawn; this
 /// closes its row so the next launch does not restore it beside the presence conversation.
 /// Silent on purpose: the operator has not closed anything.
-fn discard_starter_session(handle: &RuntimeHandle, app: &mut App, session: SessionId) {
+fn discard_starter_session(handle: &TuiBackend, app: &mut App, session: SessionId) {
     let still_disposable = app
         .sessions
         .iter()
@@ -1599,7 +2374,7 @@ fn discard_starter_session(handle: &RuntimeHandle, app: &mut App, session: Sessi
     }
 }
 
-fn close_session_tab(handle: &RuntimeHandle, app: &mut App, session: SessionId) {
+fn close_session_tab(handle: &TuiBackend, app: &mut App, session: SessionId) {
     let was_active = app.session_index(&session) == Some(app.active);
     if let Err(err) = handle.close_session(&session) {
         report(app, err);
@@ -1749,13 +2524,7 @@ fn companion_target(
 /// A command with a chooser opens the chooser, one with a read-only answer opens the panel, and one
 /// that acts acts. Nothing here writes a list of options into the conversation: a list you cannot
 /// choose from is not an answer to a command that asks a question.
-fn open_command(
-    handle: &RuntimeHandle,
-    app: &mut App,
-    session: &SessionId,
-    word: &str,
-    args: &str,
-) {
+fn open_command(handle: &TuiBackend, app: &mut App, session: &SessionId, word: &str, args: &str) {
     let Some(command) = commands::find(word) else {
         // A project or user command file: `/<name> args` is a prompt with a name.
         if let Some(prompt) = handle.expand_custom_command(word, args) {
@@ -2054,18 +2823,24 @@ fn open_command(
                 "companion: `vikram companion` is already drawing one — this interface would be \
                  a second",
             ),
-            Ok(Some(target)) => {
+            Ok(Some(target)) => match handle.local() {
                 // One notice either way: the mode it landed in, or `off` with the real reason.
-                let (ok, text) = crate::settings::set_companion(handle, target);
-                app.push_notice(
-                    if ok {
-                        NoticeLevel::Info
-                    } else {
-                        NoticeLevel::Warn
-                    },
-                    text,
-                );
-            }
+                Some(local) => {
+                    let (ok, text) = crate::settings::set_companion(local, target);
+                    app.push_notice(
+                        if ok {
+                            NoticeLevel::Info
+                        } else {
+                            NoticeLevel::Warn
+                        },
+                        text,
+                    );
+                }
+                None => app.push_notice(
+                    NoticeLevel::Warn,
+                    "attached: the companion belongs to the hosting surface",
+                ),
+            },
         }
         return;
     }
@@ -2172,7 +2947,7 @@ fn suggested_models(config: &Config) -> Vec<String> {
 ///
 /// Every row carries the value the runtime acts on, so choosing is an instruction. Where the source
 /// is empty the picker says why instead of pretending there is nothing to want.
-fn open_panel(handle: &RuntimeHandle, app: &mut App, kind: PickerKind) {
+fn open_panel(handle: &TuiBackend, app: &mut App, kind: PickerKind) {
     match kind {
         PickerKind::Model => {
             // The catalogue's suggestion is read before the network one: with no key the live
@@ -2626,17 +3401,16 @@ fn open_panel(handle: &RuntimeHandle, app: &mut App, kind: PickerKind) {
             });
         }
         PickerKind::Tools => {
-            let names = handle.tools().names();
+            let names = handle.tool_names();
             // The count is a header, not a row: as a row it was selectable, and both dispatch arms
             // had to special-case the pseudo-id `count` so nothing acted on it.
             let count = names.len();
             let mut items = Vec::new();
             for name in names {
-                let enabled = handle.tools().is_enabled(&name);
+                let enabled = handle.tool_is_enabled(&name);
                 let desc = handle
-                    .tools()
-                    .get(&name)
-                    .map(|t| t.spec().description)
+                    .tool_spec(&name)
+                    .map(|spec| spec.description)
                     .unwrap_or_default();
                 let status = if enabled { "on" } else { "off" };
                 let detail = if desc.is_empty() {
@@ -3111,7 +3885,7 @@ fn memory_preview(value: &str) -> String {
 /// The action half: what happens once a row is chosen. Every branch reaches the runtime method that
 /// owns the decision; none of them patches a label and hopes the runtime agrees later.
 fn apply_act(
-    handle: &RuntimeHandle,
+    handle: &TuiBackend,
     app: &mut App,
     session: &SessionId,
     kind: PickerKind,
@@ -3465,8 +4239,7 @@ fn apply_act(
             );
         }
         (PickerKind::Tools, Verb::Choose) => {
-            if let Some(tool) = handle.tools().get(&value) {
-                let spec = tool.spec();
+            if let Some(spec) = handle.tool_spec(&value) {
                 let mut lines = Vec::new();
                 if !spec.description.is_empty() {
                     lines.push(spec.description.clone());
@@ -3482,12 +4255,12 @@ fn apply_act(
             }
         }
         (PickerKind::Tools, Verb::Toggle) => {
-            let enabled = handle.tools().is_enabled(&value);
+            let enabled = handle.tool_is_enabled(&value);
             if enabled {
-                handle.tools().tool_disable(&value);
+                handle.tool_disable(&value);
                 app.push_notice(NoticeLevel::Info, format!("tool `{value}` disabled"));
             } else {
-                handle.tools().tool_enable(&value);
+                handle.tool_enable(&value);
                 app.push_notice(NoticeLevel::Info, format!("tool `{value}` enabled"));
             }
         }
@@ -3845,19 +4618,25 @@ fn apply_act(
                     ),
                     Err(err) => report(app, err),
                 },
-                Ok(crate::settings::Change::Companion(next)) => {
+                Ok(crate::settings::Change::Companion(next)) => match handle.local() {
                     // One notice, either way: started with where it connects, or off with the
                     // reason. Nothing in between claims a sphere that is not on screen.
-                    let (ok, text) = crate::settings::set_companion(handle, next);
-                    app.push_notice(
-                        if ok {
-                            NoticeLevel::Info
-                        } else {
-                            NoticeLevel::Warn
-                        },
-                        text,
-                    );
-                }
+                    Some(local) => {
+                        let (ok, text) = crate::settings::set_companion(local, next);
+                        app.push_notice(
+                            if ok {
+                                NoticeLevel::Info
+                            } else {
+                                NoticeLevel::Warn
+                            },
+                            text,
+                        );
+                    }
+                    None => app.push_notice(
+                        NoticeLevel::Warn,
+                        "attached: the companion belongs to the hosting surface",
+                    ),
+                },
             }
         }
         (PickerKind::File, _) => {
