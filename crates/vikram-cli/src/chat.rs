@@ -330,12 +330,6 @@ pub(crate) fn hub_event_bridge(
     Ok(receiver)
 }
 
-/// One-shot against a hub-owned runtime: pick or open the session there, submit there, and
-/// stream the wire events back into the same [`TurnSurface`] the in-process path renders to.
-/// Approvals are refused (the surface default) through the hub, so a hazard never waits on a
-/// human this surface does not have; the verify evidence is the host's to know, so an attached
-/// turn reports the empty counts rather than inventing a verdict.
-#[allow(clippy::too_many_arguments)]
 /// Declare the session's acceptance check on the hosting runtime, with [`apply_verify_command`]'s
 /// semantics: `None` leaves the session's declaration alone, an empty value clears it.
 async fn apply_verify_hub(
@@ -354,6 +348,12 @@ async fn apply_verify_hub(
     .await
 }
 
+/// One-shot against a hub-owned runtime: pick or open the session there, submit there, and
+/// stream the wire events back into the same [`TurnSurface`] the in-process path renders to.
+/// Approvals are refused (the surface default) through the hub, so a hazard never waits on a
+/// human this surface does not have; the verify evidence is the host's to know, so an attached
+/// turn reports the empty counts rather than inventing a verdict.
+#[allow(clippy::too_many_arguments)]
 async fn run_attached(
     client: Client,
     message: String,
