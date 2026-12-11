@@ -3776,7 +3776,9 @@ mod tests {
         let scope = session.id.as_str().to_owned();
         inner.memory.save("pref-1", "prefers npm", &scope).unwrap();
 
-        let mut proposal = surface_proposal("memory", "replace", "memory");
+        // Target the session shelf explicitly: this test seeds and reads that shelf, while
+        // a "memory" target resolves to the shared user shelf by design.
+        let mut proposal = surface_proposal("memory", "replace", "session");
         proposal.session = session.id.clone();
         proposal.key = "pref-1".to_owned();
         proposal.content = "prefers pnpm".to_owned();
@@ -3826,7 +3828,8 @@ mod tests {
 
         let session = inner.session_list().into_iter().next().unwrap();
         let scope = session.id.as_str().to_owned();
-        let mut proposal = surface_proposal("memory", "add", "memory");
+        // As above: seed/read the session shelf this test asserts against.
+        let mut proposal = surface_proposal("memory", "add", "session");
         proposal.session = session.id.clone();
         proposal.key = "fresh-key".to_owned();
         proposal.content = "learned once".to_owned();
