@@ -277,6 +277,48 @@ where
         .map_err(|err| format!("the hub request did not finish: {err}"))?
 }
 
+/// Open the session an attached turn runs in, with [`open_session`]'s precedence: an explicit
+/// id, then the presence session, then fresh-or-most-recent. The hub validates an id at submit
+/// and opens a durable row it has not loaded, so neither needs a list round-trip first.
+async fn open_hub_session(
+    client: &Client,
+    title: Option<&str>,
+    explicit: Option<SessionId>,
+    presence: Option<SessionId>,
+    fresh: bool,
+) -> Result<SessionId, String> {
+    match presence::choose(explicit, presence) {
+        SessionChoice::Explicit(id) | SessionChoice::Presence(id) => Ok(id),
+        SessionChoice::Usual if fresh => {
+            let title = title.map(str::to_owned);
+            hub_call(client.clone(), move |client| {
+                client.create_session(title.as_deref())
+            })
+            .await
+        }
+        SessionChoice::Usual => {
+            let sessions = hub_call(client.clone(), |client| client.sessions()).await?;
+            hub_choice(&sessions, None)
+        }
+    }
+}
+
+/// The hub's event stream bridged onto an async channel. Subscribe before submitting: deltas
+/// published before the stream opens are gone, and the bridge thread owns the read side because
+/// the client stream is blocking.
+fn hub_event_bridge(client: &Client) -> Result<tokio::sync::mpsc::Receiver<WireEvent>, String> {
+    let (sender, receiver) = tokio::sync::mpsc::channel::<WireEvent>(256);
+    let wire_events = client.events()?;
+    tokio::task::spawn_blocking(move || {
+        while let Ok(event) = wire_events.recv() {
+            if sender.blocking_send(event).is_err() {
+                break;
+            }
+        }
+    });
+    Ok(receiver)
+}
+
 /// One-shot against a hub-owned runtime: pick or open the session there, submit there, and
 /// stream the wire events back into the same [`TurnSurface`] the in-process path renders to.
 /// Approvals are refused (the surface default) through the hub, so a hazard never waits on a
@@ -292,27 +334,15 @@ async fn run_attached(
     capture: &mut String,
     started: Instant,
 ) -> Result<Outcome, String> {
-    let session = if fresh {
-        let title = session_title(&message);
-        hub_call(client.clone(), move |client| {
-            client.create_session(Some(&title))
-        })
-        .await?
-    } else {
-        let sessions = hub_call(client.clone(), |client| client.sessions()).await?;
-        hub_choice(&sessions, session)?
-    };
-    // Subscribe before submitting: deltas published before the stream opens are gone, and the
-    // bridge thread owns the read side because the client stream is blocking.
-    let (sender, mut events) = tokio::sync::mpsc::channel::<WireEvent>(256);
-    let wire_events = client.events()?;
-    tokio::task::spawn_blocking(move || {
-        while let Ok(event) = wire_events.recv() {
-            if sender.blocking_send(event).is_err() {
-                break;
-            }
-        }
-    });
+    let session = open_hub_session(
+        &client,
+        Some(&session_title(&message)),
+        session,
+        None,
+        fresh,
+    )
+    .await?;
+    let mut events = hub_event_bridge(&client)?;
     let mut surface: Box<dyn TurnSurface> = match sink {
         Sink::Plain => Box::new(PlainSurface::stdio()),
         Sink::Json => Box::new(JsonSurface::stdout(session.as_str(), None)),
@@ -539,6 +569,14 @@ pub async fn run_interactive(
     } else {
         None
     };
+    // Attached, this prompt drives the hub's runtime: same session rules, same streaming, and
+    // no second runtime beside the hosting surface's. A named verify command has no link route
+    // yet, so that combination stays in process.
+    if verify_command.is_none()
+        && let Some(client) = crate::hub::attach()
+    {
+        return run_interactive_attached(client, first, fresh, session, presence.as_ref()).await;
+    }
     let runtime = Runtime::start(config)
         .await
         .map_err(|err| format!("could not start runtime: {err}"))?;
@@ -605,7 +643,7 @@ pub async fn run_interactive(
                     session = id;
                     eprintln!("[vikram] continuing {session}");
                 } else {
-                    eprintln!("[vikram] no such session: {session}");
+                    eprintln!("[vikram] no such session: {id}");
                 }
             }
             Some(Slash::Mode(name)) => match PermissionMode::parse(&name) {
@@ -639,6 +677,126 @@ pub async fn run_interactive(
     }
 
     settle_learning(&handle).await;
+    Ok(())
+}
+
+/// The interactive prompt against a hub-owned runtime. `/new` and `/session` go through the
+/// hub; `/permissions` and `/feedback` have no link route yet and say so instead of pretending,
+/// because the hosting surface owns the mode and the learning loop. One event bridge serves
+/// every turn of the prompt: subscribing per turn would drop whatever was published between.
+async fn run_interactive_attached(
+    client: Client,
+    first: Option<String>,
+    fresh: bool,
+    session: Option<SessionId>,
+    presence: Option<&Presence>,
+) -> Result<(), String> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let resolved = presence.and_then(|presence| presence.session());
+    let mut session = open_hub_session(
+        &client,
+        Some(first.as_deref().unwrap_or("Interactive")),
+        session,
+        resolved,
+        fresh,
+    )
+    .await?;
+    let mut events = hub_event_bridge(&client)?;
+    let mut surface = PlainSurface::stdio();
+
+    eprintln!(
+        "[vikram] interactive session {session} on the hub runtime; /help for commands, /exit to leave"
+    );
+
+    if let Some(message) = first {
+        let target = session.clone();
+        hub_call(client.clone(), move |client| {
+            client.submit(&target, &message)
+        })
+        .await?;
+        stream_turn_hub(
+            client.clone(),
+            &session,
+            &mut events,
+            &mut surface,
+            &mut String::new(),
+        )
+        .await?;
+    }
+
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    loop {
+        print!("vikram> ");
+        let _ = std::io::stdout().flush();
+        let Some(line) = lines
+            .next_line()
+            .await
+            .map_err(|err| format!("stdin: {err}"))?
+        else {
+            println!();
+            break;
+        };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match parse_slash(line) {
+            Some(Slash::Exit) => break,
+            Some(Slash::Help) => {
+                eprintln!(
+                    "/new            start a fresh session\n\
+                     /session <id>   continue an existing session\n\
+                     /permissions <name>  change the approval posture (hosting surface)\n\
+                     /feedback <text>  annotate the last turn's recorded experience (hosting surface)\n\
+                     /exit           leave (same as Ctrl+D)"
+                );
+            }
+            Some(Slash::New) => {
+                session = hub_call(client.clone(), |client| client.create_session(None)).await?;
+                eprintln!("[vikram] new session {session}");
+            }
+            Some(Slash::Switch(id)) => {
+                let id = SessionId::new(id);
+                let known = hub_call(client.clone(), |client| client.sessions()).await?;
+                if known.iter().any(|brief| brief.id == id) {
+                    session = id;
+                    eprintln!("[vikram] continuing {session}");
+                } else {
+                    eprintln!("[vikram] no such session: {id}");
+                }
+            }
+            Some(Slash::Mode(name)) => match PermissionMode::parse(&name) {
+                Some(_) => {
+                    eprintln!(
+                        "[vikram] attached to the hub runtime; set the permission method in the \
+                         hosting surface"
+                    );
+                }
+                None => eprintln!("[vikram] unknown permission method `{name}`"),
+            },
+            Some(Slash::Feedback(_)) => {
+                eprintln!(
+                    "[vikram] attached to the hub runtime; feedback is recorded in the hosting \
+                     surface"
+                );
+            }
+            Some(Slash::Unknown(name)) => eprintln!("[vikram] unknown command `/{name}`"),
+            None => {
+                let target = session.clone();
+                let text = line.to_owned();
+                hub_call(client.clone(), move |client| client.submit(&target, &text)).await?;
+                stream_turn_hub(
+                    client.clone(),
+                    &session,
+                    &mut events,
+                    &mut surface,
+                    &mut String::new(),
+                )
+                .await?;
+            }
+        }
+    }
     Ok(())
 }
 
