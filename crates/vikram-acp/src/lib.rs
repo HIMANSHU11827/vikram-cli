@@ -138,6 +138,12 @@ pub struct ContentBlock {
     pub kind: String,
     #[serde(default)]
     pub text: Option<String>,
+    /// Inline image data (base64), for `type: "image"` blocks. Absent on text blocks.
+    #[serde(default)]
+    pub data: Option<String>,
+    /// The image's media type (`mimeType` on the wire), for `type: "image"` blocks.
+    #[serde(default, rename = "mimeType")]
+    pub mime_type: Option<String>,
 }
 
 impl ContentBlock {
@@ -145,6 +151,19 @@ impl ContentBlock {
         Self {
             kind: "text".into(),
             text: Some(s.into()),
+            data: None,
+            mime_type: None,
+        }
+    }
+
+    /// An inline image block: base64 `data` and its media type, as editors send a pasted
+    /// or attached screenshot.
+    pub fn image(data: impl Into<String>, mime_type: impl Into<String>) -> Self {
+        Self {
+            kind: "image".into(),
+            text: None,
+            data: Some(data.into()),
+            mime_type: Some(mime_type.into()),
         }
     }
 }
@@ -1738,6 +1757,20 @@ mod tests {
         let c = ContentBlock::text("hi");
         assert_eq!(c.kind, "text");
         assert_eq!(c.text.as_deref(), Some("hi"));
+    }
+    #[test]
+    fn content_block_image_round_trips_its_data_and_mime_type() {
+        let c = ContentBlock::image("aGVsbG8=", "image/png");
+        let s = serde_json::to_string(&c).unwrap();
+        let back: ContentBlock = serde_json::from_str(&s).unwrap();
+        assert_eq!(back.kind, "image");
+        assert_eq!(back.data.as_deref(), Some("aGVsbG8="));
+        assert_eq!(back.mime_type.as_deref(), Some("image/png"));
+        // And the shape an editor actually sends parses into the same block.
+        let sent: ContentBlock =
+            serde_json::from_str(r#"{"type":"image","data":"aGk=","mimeType":"image/jpeg"}"#)
+                .unwrap();
+        assert_eq!(sent.mime_type.as_deref(), Some("image/jpeg"));
     }
     #[test]
     fn notification_parts_only_matches_bare_notifications() {
