@@ -826,8 +826,7 @@ fn create_session(shared: &Shared, auth: &Auth, request: &Request) -> Response {
 /// `POST /sessions/<id>/cancel` — stop the turn that is running. Cancelling an idle session is the
 /// runtime's decision, not an error this route invents.
 fn cancel(shared: &Shared, auth: &Auth, id: &str) -> Response {
-    let snapshot = shared.handle.snapshot();
-    let Some(session) = snapshot.sessions.iter().find(|s| s.id.as_str() == id) else {
+    let Some(session) = live_session(shared, id) else {
         return Response::json(404, json!({"error": format!("no session `{id}`")}));
     };
     let target = Target {
@@ -852,9 +851,30 @@ struct SubmitBody {
     text: String,
 }
 
+/// The session a route names, loaded if this runtime has not seen it yet.
+///
+/// A surface that resolves the presence session after the hub's runtime booted (the TUI does,
+/// lazily, on first use) creates a durable row the runtime has not loaded. Submitting to the
+/// recorded id must reach that same conversation, not a 404 that pushes the surface into a
+/// second session; so a durable row is opened before the route gives up.
+fn live_session(shared: &Shared, id: &str) -> Option<vikram_runtime::types::SessionSnapshot> {
+    let find = || {
+        shared
+            .handle
+            .snapshot()
+            .sessions
+            .into_iter()
+            .find(|session| session.id.as_str() == id)
+    };
+    if let Some(session) = find() {
+        return Some(session);
+    }
+    shared.handle.open_session(&SessionId::new(id)).ok()?;
+    find()
+}
+
 fn submit(shared: &Shared, auth: &Auth, id: &str, request: &Request) -> Response {
-    let snapshot = shared.handle.snapshot();
-    let Some(session) = snapshot.sessions.iter().find(|s| s.id.as_str() == id) else {
+    let Some(session) = live_session(shared, id) else {
         return Response::json(404, json!({"error": format!("no session `{id}`")}));
     };
     let owner = owner_of(&session_owners(shared), session.id.as_str());

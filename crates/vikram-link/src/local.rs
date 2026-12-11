@@ -145,28 +145,46 @@ impl Hub {
             surface: surface.to_owned(),
             started_ms: now_ms(),
         };
-        match claim(&file) {
-            Ok(()) => {}
-            // The loser of a simultaneous start reads the winner's file. The winner writes the
-            // file immediately after claiming it, so a short wait is enough; if it never answers,
-            // this surface still runs its own runtime and the next start discovers the winner.
-            Err(Claim::Taken) => {
-                let mut live = HubFile::read();
-                for _ in 0..10 {
-                    if live.is_some() {
-                        break;
+        // Claim the file, retrying past a stale one: a host killed before its cleanup leaves a
+        // file nobody answers, and treating it as live would leave this machine hub-less until
+        // someone deletes it by hand. A taken file is therefore pinged, and only an answering
+        // one is a hub; a silent one is removed (if it is still the file that was read) and the
+        // claim retried.
+        let mut attempts = 0;
+        loop {
+            match claim(&file) {
+                Ok(()) => break,
+                Err(Claim::Taken) => {
+                    let mut live = HubFile::read();
+                    for _ in 0..10 {
+                        if live.is_some() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                        live = HubFile::read();
                     }
-                    std::thread::sleep(Duration::from_millis(20));
-                    live = HubFile::read();
+                    let live = live.ok_or_else(|| {
+                        "another hub claimed the file but did not write it; this surface runs \
+                         its own runtime"
+                            .to_owned()
+                    })?;
+                    if Client::from_file(live.clone()).ping() {
+                        return Ok(Hosted::AlreadyLive(live));
+                    }
+                    attempts += 1;
+                    if attempts > 2 {
+                        return Err(
+                            "a stale hub file is still there but will not clear; this surface \
+                             runs its own runtime"
+                                .to_owned(),
+                        );
+                    }
+                    if HubFile::read().as_ref() == Some(&live) {
+                        let _ = std::fs::remove_file(hub_path());
+                    }
                 }
-                let live = live.ok_or_else(|| {
-                    "another hub claimed the file but did not write it; this surface runs its own \
-                     runtime"
-                        .to_owned()
-                })?;
-                return Ok(Hosted::AlreadyLive(live));
+                Err(Claim::Failed(err)) => return Err(err),
             }
-            Err(Claim::Failed(err)) => return Err(err),
         }
         let shutdown = server.shutdown();
         let stop = shutdown.clone();
@@ -651,6 +669,35 @@ mod tests {
         );
     }
 
+    fn write_hub_file(file: &HubFile) {
+        std::fs::create_dir_all(hub_path().parent().expect("parent")).expect("home");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        use std::io::Write as _;
+        options
+            .open(hub_path())
+            .expect("file")
+            .write_all(&serde_json::to_vec(file).unwrap())
+            .expect("write");
+    }
+
+    fn stale_file() -> HubFile {
+        HubFile {
+            version: VERSION,
+            pid: 999_999,
+            // A port nobody is listening on: the connect fails, which is the whole point.
+            addr: "127.0.0.1:1".into(),
+            token: "vlink_stale".into(),
+            surface: "test".into(),
+            started_ms: 0,
+        }
+    }
+
     /// A file left by a process that died is not a hub: discovery pings it and refuses.
     #[test]
     fn a_stale_discovery_file_is_not_a_hub() {
@@ -682,6 +729,29 @@ mod tests {
             .expect("write");
         assert!(HubFile::read().is_some(), "the file parses");
         assert!(Client::discover().is_none(), "but it is not a live hub");
+    }
+
+    /// A host that was killed leaves its file behind; the next host must take the claim instead
+    /// of reporting the corpse as live, or the machine stays hub-less until a manual cleanup.
+    #[test]
+    fn a_new_host_replaces_a_stale_discovery_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _guard = vikram_runtime::config::lock_security_env();
+        unsafe { std::env::set_var("VIKRAM_HOME", dir.path().join("home")) };
+        write_hub_file(&stale_file());
+        let (tokio, runtime) = boot(dir.path());
+        let hub = match Hub::start(runtime.handle(), tokio.handle().clone(), "test").expect("hub") {
+            Hosted::Started(hub) => hub,
+            Hosted::AlreadyLive(_) => panic!("a stale file is not a live hub"),
+        };
+        let file = HubFile::read().expect("the new hub wrote its file");
+        assert_eq!(file.addr, hub.addr().to_string());
+        assert_ne!(file.token, "vlink_stale", "the stale secret is gone");
+        assert!(
+            Client::discover().is_some(),
+            "and the replacement answers a ping"
+        );
+        hub.stop();
     }
 
     /// A world-readable file is refused before it is parsed: the token is the credential.
