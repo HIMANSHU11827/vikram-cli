@@ -41,6 +41,8 @@ pub const ASSUMED_MAX_OUTPUT: u64 = 4_096;
 /// One row of the declared model table. Keys are matched as case-insensitive prefixes, longest
 /// first, so `gpt-4o-mini` is not swallowed by `gpt-4o`.
 pub const REGISTRY: &[(&str, u64, u64)] = &[
+    ("gpt-5-mini", 400_000, 128_000),
+    ("gpt-5", 400_000, 128_000),
     ("gpt-4o", 128_000, 16_384),
     ("gpt-4.1", 1_000_000, 32_768),
     ("gpt-4-turbo", 128_000, 16_384),
@@ -327,8 +329,12 @@ impl TokenEstimator {
         if estimated == 0 || reported == 0 {
             return;
         }
-        let observed = reported as f64 / estimated as f64;
-        let observed = observed.clamp(CALIBRATION_MIN, CALIBRATION_MAX);
+        // `estimated` is already calibrated, so the report says how wrong the *current* ratio is,
+        // not what the ratio should be. Multiplying keeps the correction relative: a high ratio
+        // that overprices the prompt is lowered toward the truth instead of being yanked to 1.0.
+        let correction = reported as f64 / estimated as f64;
+        let correction = correction.clamp(CALIBRATION_MIN, CALIBRATION_MAX);
+        let observed = (self.ratio * correction).clamp(CALIBRATION_MIN, CALIBRATION_MAX);
         let weight = (1.0_f64 / (self.observations as f64 + 1.0)).min(0.5);
         self.ratio = self.ratio * (1.0 - weight) + observed * weight;
         self.ratio = self.ratio.clamp(CALIBRATION_MIN, CALIBRATION_MAX);
@@ -406,6 +412,24 @@ mod tests {
         assert_eq!(mini.context_window, 128_000);
         let four = ModelLimits::lookup("gpt-4-0613").unwrap();
         assert_eq!(four.context_window, 8_192);
+    }
+
+    #[test]
+    fn registry_knows_the_gpt_five_family() {
+        let five = ModelLimits::lookup("gpt-5").unwrap();
+        assert_eq!(five.context_window, 400_000);
+        assert_eq!(five.max_output_tokens, 128_000);
+        assert_eq!(
+            ModelLimits::lookup("gpt-5-mini-2025-08-07")
+                .unwrap()
+                .context_window,
+            400_000
+        );
+        assert_eq!(
+            ModelLimits::resolve("gpt-5", None, None).source,
+            LimitsSource::Registry,
+            "gpt-5 must not fall back to the 32k assumed floor"
+        );
     }
 
     #[test]
@@ -563,6 +587,23 @@ mod tests {
         assert_eq!(e.observations(), 8);
         e.observe(0, 100);
         assert_eq!(e.observations(), 8);
+    }
+
+    #[test]
+    fn calibration_learns_from_an_already_calibrated_estimate() {
+        let text = "we need to compact the older turns and keep the recent ones";
+        let raw = TokenEstimator::default().estimate_text(text);
+        // Start pinned high, as a session that was admitted on the ceiling would.
+        let mut e = TokenEstimator::calibrated_ceiling();
+        for _ in 0..8 {
+            let estimated = e.estimate_text(text);
+            e.observe(estimated, (raw as f64 * 1.6) as u64);
+        }
+        assert!(
+            e.ratio() > 1.3 && e.ratio() < 2.0,
+            "a calibrated estimate must move the ratio toward the report, not to 1.0: {}",
+            e.ratio()
+        );
     }
 
     #[test]

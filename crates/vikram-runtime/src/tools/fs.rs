@@ -585,6 +585,9 @@ impl Tool for WriteFile {
         if existed && !file_seen(ctx, &path) {
             return Ok(unread_refusal(&raw));
         }
+        if existed && file_changed(ctx, &path) {
+            return Ok(stale_refusal(&raw));
+        }
         if let Some(parent) = path.parent()
             && let Err(e) = std::fs::create_dir_all(parent)
         {
@@ -673,6 +676,58 @@ fn whitespace_match(content: &str, old: &str) -> WhitespaceMatch {
             line: only + 1,
         },
         many => WhitespaceMatch::Ambiguous(many.iter().map(|start| start + 1).collect()),
+    }
+}
+
+/// The leading whitespace of a line: the indentation an edit must keep when it splices text into a
+/// whitespace-tolerant match.
+fn indent_of(line: &str) -> &str {
+    let end = line
+        .char_indices()
+        .find(|(_, ch)| !ch.is_whitespace())
+        .map(|(index, _)| index)
+        .unwrap_or(line.len());
+    &line[..end]
+}
+
+/// Re-indent `new` from the indentation the caller wrote (`from`) to the indentation the file
+/// actually uses (`to`). The old path spliced `new` verbatim, so an unindented replacement inside
+/// an indented block landed at column 0 and produced code that did not compile.
+fn reindent(new: &str, from: &str, to: &str) -> String {
+    if from == to || indent_of(new.lines().next().unwrap_or_default()) == to {
+        return new.to_owned();
+    }
+    let mut out = String::with_capacity(new.len() + to.len());
+    for piece in new.split_inclusive('\n') {
+        let (line, newline) = match piece.strip_suffix('\n') {
+            Some(line) => (line, "\n"),
+            None => (piece, ""),
+        };
+        if line.is_empty() {
+            out.push_str(newline);
+            continue;
+        }
+        let body = line.strip_prefix(from).unwrap_or(line);
+        out.push_str(to);
+        out.push_str(body);
+        out.push_str(newline);
+    }
+    out
+}
+
+/// The refusal an edit gets when the file changed after this session read it.
+fn stale_refusal(raw: &str) -> ToolOutput {
+    refused(format!(
+        "`{raw}` changed on disk since this session read it; read it again with fs.read and \
+         retry the edit against the current content"
+    ))
+}
+
+/// Whether a file this session already saw has since been written by someone else.
+fn file_changed(ctx: &ToolContext, path: &Path) -> bool {
+    match (ctx.runtime.as_ref(), ctx.session.as_ref()) {
+        (Some(runtime), Some(session)) => !runtime.tools.file_unchanged(session, path),
+        _ => false,
     }
 }
 
@@ -780,6 +835,9 @@ impl Tool for EditFile {
         if path.is_file() && !file_seen(ctx, &path) {
             return Ok(unread_refusal(&raw));
         }
+        if path.is_file() && file_changed(ctx, &path) {
+            return Ok(stale_refusal(&raw));
+        }
         let content = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(e) => {
@@ -808,10 +866,13 @@ impl Tool for EditFile {
                 }
                 _ => match whitespace_match(&content, &old_string) {
                     WhitespaceMatch::Unique { start, end, line } => {
+                        let from = indent_of(old_string.lines().next().unwrap_or_default());
+                        let to = indent_of(content[start..].lines().next().unwrap_or_default());
+                        let replacement = reindent(&new_string, from, to);
                         let mut replaced =
-                            String::with_capacity(content.len().saturating_add(new_string.len()));
+                            String::with_capacity(content.len().saturating_add(replacement.len()));
                         replaced.push_str(&content[..start]);
-                        replaced.push_str(&new_string);
+                        replaced.push_str(&replacement);
                         replaced.push_str(&content[end..]);
                         note = format!(" (whitespace-tolerant match at line {line})");
                         replaced
@@ -1842,6 +1903,46 @@ mod tests {
         assert!(
             EditFile.preview(&call("fs.edit", args), &ctx).is_none(),
             "an empty diff is not a preview"
+        );
+    }
+
+    #[test]
+    fn a_whitespace_tolerant_edit_keeps_the_files_indentation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.rs");
+        std::fs::write(&path, "fn main() {\n    let value = 1;\n}\n").unwrap();
+        let ctx = workspace_ctx(dir.path());
+        let out = EditFile
+            .run(
+                &json!({"path": "f.rs", "old_string": "let value = 1;", "new_string": "let value = 2;"}),
+                &ctx,
+            )
+            .unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "fn main() {\n    let value = 2;\n}\n",
+            "the replacement keeps the indentation of the line it replaces"
+        );
+    }
+
+    #[test]
+    fn a_whitespace_tolerant_edit_rebases_the_callers_indentation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.rs");
+        std::fs::write(&path, "        x();\n").unwrap();
+        let ctx = workspace_ctx(dir.path());
+        let out = EditFile
+            .run(
+                &json!({"path": "f.rs", "old_string": "    x();", "new_string": "    y();"}),
+                &ctx,
+            )
+            .unwrap();
+        assert!(out.ok, "{}", out.content);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "        y();\n",
+            "the caller's four spaces become the file's eight"
         );
     }
 
@@ -2922,6 +3023,37 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.path().join("f.txt")).unwrap(),
             "alpha\nBETA\n"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_edit_against_a_file_changed_since_the_read_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let (_handle, ctx, _session) = session_ctx(&dir).await;
+        let path = dir.path().join("f.txt");
+        std::fs::write(&path, "alpha\nbeta\n").unwrap();
+        ReadFile.run(&json!({"path": "f.txt"}), &ctx).unwrap();
+
+        // A shell, a worker, or the operator rewrites the file between the read and the edit.
+        std::fs::write(&path, "alpha\nbeta changed elsewhere\n").unwrap();
+        let refused = EditFile
+            .run(
+                &json!({"path": "f.txt", "old_string": "beta", "new_string": "BETA"}),
+                &ctx,
+            )
+            .unwrap();
+        assert!(!refused.ok, "{}", refused.content);
+        assert!(
+            refused.content.contains("changed on disk"),
+            "the refusal says why the edit is unsafe: {}",
+            refused.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "alpha\nbeta changed elsewhere\n",
+            "the newer content is not clobbered"
         );
     }
 

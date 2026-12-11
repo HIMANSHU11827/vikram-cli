@@ -2132,6 +2132,9 @@ pub(crate) async fn run_turn(
     let mut reported_output: Option<u64> = None;
     let mut reported_input: Option<u64> = None;
     let mut last_estimated_input = 0u64;
+    // Remembered once per turn: the request text and durable memory do not change because the
+    // model took a tool step, so re-running retrieval every provider round was pure latency.
+    let mut recalled_memory: Option<Option<String>> = None;
     // A worker's token budget, kept as a running total because the session's own meter is written
     // once at the end of a turn: a ceiling checked mid-turn has to count the rounds itself.
     let mut worker_spend = worker_tokens_spent(&session.token_snapshot());
@@ -2623,36 +2626,43 @@ pub(crate) async fn run_turn(
         }
         provider_rounds += 1;
 
-        // Stage: memory_recall — durable memory for this step. A native module can replace
-        // retrieval wholesale; the builtin still runs the memory_recall hooks.
-        let mut recall_ctx = StageContext::new(
-            &inner,
-            &session,
-            &turn,
-            &request_text,
-            StagePayload::MemoryRecall(MemoryRecallPayload::default()),
-        );
-        if run_stage(
-            &inner,
-            &session,
-            &agent,
-            &turn,
-            &request_text,
-            &growth,
-            started,
-            output_tokens,
-            steps_used,
-            StagePoint::MemoryRecall,
-            &mut recall_ctx,
-        )
-        .await
-        {
-            claim_guard.disarm();
-            return;
-        }
-        let memory_text = match recall_ctx.payload {
-            StagePayload::MemoryRecall(payload) => payload.text,
-            _ => None,
+        // Stage: memory_recall — durable memory for this turn. Run once per turn, not once per
+        // provider round: the request text is fixed and tool calls do not change what memory says.
+        let memory_text = match recalled_memory.clone() {
+            Some(cached) => cached,
+            None => {
+                let mut recall_ctx = StageContext::new(
+                    &inner,
+                    &session,
+                    &turn,
+                    &request_text,
+                    StagePayload::MemoryRecall(MemoryRecallPayload::default()),
+                );
+                if run_stage(
+                    &inner,
+                    &session,
+                    &agent,
+                    &turn,
+                    &request_text,
+                    &growth,
+                    started,
+                    output_tokens,
+                    steps_used,
+                    StagePoint::MemoryRecall,
+                    &mut recall_ctx,
+                )
+                .await
+                {
+                    claim_guard.disarm();
+                    return;
+                }
+                let text = match recall_ctx.payload {
+                    StagePayload::MemoryRecall(payload) => payload.text,
+                    _ => None,
+                };
+                recalled_memory = Some(text.clone());
+                text
+            }
         };
 
         // What the input and turn-start hooks asked to add goes in front of everything the host
@@ -3048,11 +3058,13 @@ pub(crate) async fn run_turn(
                     // `input_tokens` is the plain-billed count; on Anthropic it excludes the
                     // cached prefix. The meter, the estimator's calibration and the context
                     // anchor all describe the whole prompt, so prefer the provider's full usage
-                    // figure — `last_usage` was just written for this completion — when the
-                    // round reported one.
+                    // figure when this completion wrote it. The slot is shared by concurrent
+                    // turns, so the output count has to agree before it is trusted; otherwise the
+                    // round's own `input_tokens` is the honest fallback.
                     reported_input = if input_tokens.is_some() {
                         provider
                             .last_usage()
+                            .filter(|usage| out.is_none() || usage.output_tokens == out)
                             .and_then(|usage| usage.prompt_total_tokens())
                             .or(input_tokens)
                     } else {
@@ -4020,6 +4032,9 @@ pub(crate) async fn run_turn(
     }
 
     note_unsupported_claims(&inner, &written, &final_text);
+    // Pick up memory-file writes this turn made, once, so the next turn sees them without the
+    // memory block changing between steps of this one.
+    inner.refresh_memory_snapshot();
 
     // The headless surface reports these after the turn event, and the strict verdict was decided
     // from the same facts. A turn with no edits has nothing to prove, so it is verified trivially.
@@ -6019,7 +6034,7 @@ async fn run_tool_once(
 
     // What is journaled and sent next is what the model will be held to: the digest. The full text
     // stays on disk under the session's spool, named by the handle appended to it.
-    let content = inner.spool_output(&session.id, call.id.as_str(), content);
+    let content = inner.spool_output_for_tool(&session.id, call.id.as_str(), &call.name, content);
 
     inner.journal(
         &session.id,
@@ -6250,33 +6265,24 @@ async fn assemble_context(
     // prices what is actually being sent rather than guessing at the shape afterwards.
     let mut prefix: Vec<Message> = Vec::new();
     let mut labels: Vec<&'static str> = Vec::new();
-    if !catalog_text.trim().is_empty() || activation.hint.is_some() {
+    if !catalog_text.trim().is_empty() {
         labels.push("skill catalogue");
-        let mut text = String::new();
-        if let Some(hint) = &activation.hint {
-            text.push_str(hint);
-            text.push('\n');
-        }
-        text.push_str(&catalog_text);
-        prefix.push(Message::text(Role::System, text, Trust::External));
+        // The catalogue is the stable part: it changes only when the skills on disk change, so it
+        // can close a cached prefix. The per-turn activation hint is volatile and goes to the
+        // suffix below, after the transcript.
+        prefix.push(Message::text(
+            Role::System,
+            catalog_text.clone(),
+            Trust::External,
+        ));
     }
     for skill in &activation.bodies {
-        labels.push("active skill");
-        session.note_context_artifacts(std::iter::once(format!("skill:{}", skill.name)));
         // A skill that declares the tools it needs gets them admitted into this
         // request, exactly as an explicit `skill.load` does. Without this the
         // instructions could tell the model to use a tool that is not advertised.
         for tool in &skill.allowed_tools {
             let _ = inner.tools.get(tool);
         }
-        prefix.push(Message::text(
-            Role::System,
-            format!(
-                "Skill `{}` applies to this request; follow its instructions.\n\n{}",
-                skill.name, skill.instructions
-            ),
-            Trust::External,
-        ));
     }
     // Project and entity instructions are context, not decoration: they arrive on every turn so
     // the model does not have to re-read the same AGENTS.md to remember the rules it works under.
@@ -6362,6 +6368,30 @@ async fn assemble_context(
     // OpenAI-compatible endpoint) could never cache the transcript itself.
     let mut suffix: Vec<Message> = Vec::new();
     let mut suffix_labels: Vec<&'static str> = Vec::new();
+    // Skill activation is per-turn: the hint names the skill this request matched and the bodies
+    // are the instructions it must follow. They belong after the transcript with the rest of the
+    // volatile tail, never in the stable prefix — a hint that changed at index 0 would invalidate
+    // the cached prefix (and the transcript after it) on every turn.
+    if let Some(hint) = &activation.hint {
+        suffix_labels.push("skill activation");
+        suffix.push(Message::text(
+            Role::System,
+            hint.as_str().to_owned(),
+            Trust::External,
+        ));
+    }
+    for skill in &activation.bodies {
+        suffix_labels.push("active skill");
+        session.note_context_artifacts(std::iter::once(format!("skill:{}", skill.name)));
+        suffix.push(Message::text(
+            Role::System,
+            format!(
+                "Skill `{}` applies to this request; follow its instructions.\n\n{}",
+                skill.name, skill.instructions
+            ),
+            Trust::External,
+        ));
+    }
     if let Some(memory_text) = memory_text {
         suffix_labels.push("retrieved memory");
         suffix.push(Message::text(Role::System, memory_text, Trust::External));
@@ -6375,15 +6405,25 @@ async fn assemble_context(
     {
         let q = codeindex_query(request_text);
         if !q.is_empty() {
-            crate::tools::codeindex::maybe_build_index(&context_root);
-            // The fallback scan reads files, so it runs on the blocking pool: even bounded,
-            // it must not hold an executor thread the stream loop and tools share.
-            let root = context_root.clone();
-            let ctx = tokio::task::spawn_blocking(move || {
-                crate::tools::codeindex::codeindex_context(&root, &q)
-            })
-            .await
-            .unwrap_or_default();
+            let ctx = match inner.cached_turn_codeindex(turn.as_str()) {
+                Some(cached) => cached.unwrap_or_default(),
+                None => {
+                    crate::tools::codeindex::maybe_build_index(&context_root);
+                    // The fallback scan reads files, so it runs on the blocking pool: even bounded,
+                    // it must not hold an executor thread the stream loop and tools share.
+                    let root = context_root.clone();
+                    let found = tokio::task::spawn_blocking(move || {
+                        crate::tools::codeindex::codeindex_context(&root, &q)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    inner.cache_turn_codeindex(
+                        turn.as_str(),
+                        (!found.trim().is_empty()).then(|| found.clone()),
+                    );
+                    found
+                }
+            };
             if !ctx.trim().is_empty() {
                 // Only inject when something useful was found (index hits or grep hits).
                 if ctx.contains("no index") {
@@ -6585,6 +6625,9 @@ async fn build_completion_request(
         // One stable key per session: every turn of a conversation shares its stable prefix,
         // so the provider's cache router can keep them on the same shard.
         cache_key: Some(session.id.to_string()),
+        // What the orchestrator routed this session to, when it chose a level. The provider
+        // applies it only while thinking is enabled.
+        effort: session.effort(),
     })
 }
 
@@ -6781,7 +6824,6 @@ fn commit_tool_results(
     turn: &TurnId,
     results: Vec<(ToolCallId, String, bool)>,
 ) {
-    let changed = !results.is_empty();
     let names: HashMap<ToolCallId, String> = if results
         .iter()
         .any(|(_, content, ok)| *ok && content.contains(IMAGE_ARTIFACT_PREFIX))
@@ -6819,13 +6861,10 @@ fn commit_tool_results(
             message: result,
         });
     }
-    if changed {
-        // `memory.note` and anything else that edits MEMORY.md/USER.md write the file, not this
-        // process's cached snapshot, and those tools carry no runtime handle to tell us. Re-reading
-        // here — where every tool batch lands — means a note taken this turn is in the next turn's
-        // prompt, while an untouched file still produces a byte-identical prefix.
-        inner.refresh_memory_snapshot();
-    }
+    // Memory files can be written by `memory.note` (which carries no runtime handle) and by
+    // anything else that edits them, so the process's cached snapshot is refreshed once, at the
+    // end of the turn. Refreshing here instead — after every tool batch — changed the memory
+    // block between steps of the same turn, which invalidated the cached prefix mid-turn.
 }
 
 struct DefaultMemoryRecall;
@@ -9624,9 +9663,10 @@ mod tests {
             "a".repeat(2_000),
             "b".repeat(2_000)
         );
-        let digested = handle
-            .inner
-            .spool_output(&session_id, "call-7", body.clone());
+        let digested =
+            handle
+                .inner
+                .spool_output_for_tool(&session_id, "call-7", "shell.run", body.clone());
         assert!(digested.chars().count() < body.chars().count());
         let first = digested.lines().next().unwrap_or_default();
         assert!(

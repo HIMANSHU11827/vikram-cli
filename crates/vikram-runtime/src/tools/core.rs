@@ -24,6 +24,30 @@ pub struct ToolOutput {
     pub ok: bool,
 }
 
+/// What a file looked like when the session last read or wrote it. Size plus modification time is
+/// cheap to capture and catches the change that matters: content edited by a shell, a worker, or
+/// the operator between the read and the edit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Self {
+        match std::fs::metadata(path) {
+            Ok(metadata) => Self {
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+            },
+            Err(_) => Self {
+                len: 0,
+                modified: None,
+            },
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ToolContext {
     pub workspace_root: PathBuf,
@@ -395,7 +419,7 @@ pub struct ToolRegistry {
     /// Workspace files each session has already seen — read, or written by the session itself —
     /// keyed by session so one session's reads never excuse another's blind edit. Process-local
     /// like `sticky`: a restart starts the memory over, which only ever costs one extra `fs.read`.
-    seen: Arc<std::sync::Mutex<HashMap<vikram_contracts::SessionId, HashSet<PathBuf>>>>,
+    seen: Arc<std::sync::Mutex<HashMap<vikram_contracts::SessionId, HashMap<PathBuf, FileStamp>>>>,
     facts: SessionFacts,
 }
 
@@ -730,7 +754,7 @@ impl ToolRegistry {
             .expect("seen lock")
             .entry(session.clone())
             .or_default()
-            .insert(path.to_path_buf());
+            .insert(path.to_path_buf(), FileStamp::of(path));
     }
 
     /// Whether `session` has seen `path` since this registry was built.
@@ -739,7 +763,22 @@ impl ToolRegistry {
             .lock()
             .expect("seen lock")
             .get(session)
-            .is_some_and(|seen| seen.contains(path))
+            .is_some_and(|seen| seen.contains_key(path))
+    }
+
+    /// Whether `path` still looks like it did when this session saw it. `false` when the file was
+    /// never seen, so callers check [`Self::file_seen`] first.
+    pub(crate) fn file_unchanged(
+        &self,
+        session: &vikram_contracts::SessionId,
+        path: &Path,
+    ) -> bool {
+        self.seen
+            .lock()
+            .expect("seen lock")
+            .get(session)
+            .and_then(|seen| seen.get(path))
+            .is_some_and(|stamp| *stamp == FileStamp::of(path))
     }
 
     pub fn names(&self) -> Vec<String> {

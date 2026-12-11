@@ -556,6 +556,7 @@ async fn complete(
         tools: Vec::new(),
         max_output_tokens: Some(ANSWER_TOKENS),
         cache_key: None,
+        effort: None,
     };
     let mut stream = provider.stream(request);
     let mut answer = String::new();

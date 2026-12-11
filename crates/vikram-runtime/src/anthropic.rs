@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 use vikram_contracts::{Block, Role, ToolCall, Trust, VikramError};
 
-use crate::config::Config;
+use crate::config::{Config, ThinkingEffort};
 use crate::error::Result;
 use crate::provider::{
     CompletionRequest, Provider, ProviderEvent, ProviderStream, ThinkingConfig, ThinkingSupport,
@@ -739,6 +739,12 @@ fn thinking_fields(
 }
 
 fn build_request_body(request: &CompletionRequest, thinking: ThinkingConfig) -> Value {
+    // A routed session level overrides the operator's global choice for this request only.
+    let thinking = request
+        .effort
+        .as_deref()
+        .and_then(ThinkingEffort::parse)
+        .map_or(thinking, |effort| thinking.with_effort(effort));
     // System text is sent as blocks, not one string, because a cache breakpoint attaches to a
     // block and the breakpoint has to sit at the end of the stable prefix rather than at the end
     // of everything. `host_end` is the index of the last host-authored block: project

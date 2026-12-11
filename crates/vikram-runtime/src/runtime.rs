@@ -731,6 +731,10 @@ pub(crate) struct RuntimeInner {
     /// Selector output per turn, keyed by turn id, so every provider step of a turn reuses
     /// one activation decision instead of rescoring the request text.
     pub skill_activations: std::sync::Mutex<HashMap<String, crate::skills::SkillActivationCache>>,
+    /// Code-index context computed for a turn, keyed by turn id. Retrieval reads the workspace and
+    /// does not change because the model made a tool call, so every provider step of one turn
+    /// reuses the first result instead of rescanning the tree per round.
+    pub turn_codeindex: std::sync::Mutex<HashMap<String, Option<String>>>,
     // `evolution` field moved into `LearningState` (see `learning` above).
     pub workspace: WorkspaceManager,
     pub approvals: Mutex<HashMap<ApprovalId, PendingApproval>>,
@@ -1285,6 +1289,28 @@ impl RuntimeInner {
             },
         );
         activation
+    }
+
+    /// The code-index context already computed for `turn`, if any step of it ran retrieval.
+    pub(crate) fn cached_turn_codeindex(&self, turn: &str) -> Option<Option<String>> {
+        self.turn_codeindex
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(turn)
+            .cloned()
+    }
+
+    /// Remember one turn's retrieval result. Empty (`None`) is remembered too: a turn whose query
+    /// found nothing must not rescan the tree on every step to learn that again.
+    pub(crate) fn cache_turn_codeindex(&self, turn: &str, text: Option<String>) {
+        let mut guard = self
+            .turn_codeindex
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(turn.to_owned(), text);
     }
 
     /// The model a session starts on: the selected persona's own model when it declares one, and
@@ -2334,6 +2360,7 @@ impl RuntimeInner {
                             u32::try_from(request.max_tokens).unwrap_or(u32::MAX),
                         ),
                         cache_key: None,
+                        effort: None,
                     };
                     collect_completion(&provider, completion, SUMMARY_TIMEOUT).await
                 }
@@ -2469,6 +2496,7 @@ impl RuntimeInner {
                                 u32::try_from(request.max_tokens).unwrap_or(u32::MAX),
                             ),
                             cache_key: None,
+                            effort: None,
                         };
                         collect_completion(&provider, completion, SUMMARY_TIMEOUT).await
                     }
@@ -2798,10 +2826,6 @@ impl RuntimeInner {
     ///
     /// The ceiling is `context.tool_output_ceiling`, so the operator's budget knob decides when a
     /// result is too big; the spooled text is what `output.read` serves back.
-    pub fn spool_output(&self, session: &SessionId, call: &str, content: String) -> String {
-        self.spool_output_for_tool(session, call, call, content)
-    }
-
     pub fn spool_output_for_tool(
         &self,
         session: &SessionId,
@@ -3577,6 +3601,7 @@ impl RuntimeInner {
                     .unwrap_or_else(|e| e.into_inner())
                     .max_output_tokens,
                 cache_key: None,
+                effort: None,
             };
             use futures_util::StreamExt;
             let mut stream = provider.stream(request);
@@ -3720,6 +3745,7 @@ impl RuntimeInner {
                         // A title is a few words. The cap is what keeps this a cheap call.
                         max_output_tokens: Some(24),
                         cache_key: None,
+                        effort: None,
                     };
                     let raw = inner.collect_title(&provider, request).await;
                     // Whatever the model said is checked, and if it was unusable the session is
@@ -4086,6 +4112,7 @@ impl Runtime {
             skills,
             skill_catalog_cache: Mutex::new(None),
             skill_activations: Mutex::new(HashMap::new()),
+            turn_codeindex: Mutex::new(HashMap::new()),
             workspace,
             approvals: Mutex::new(HashMap::new()),
             questions: Mutex::new(HashMap::new()),
@@ -6936,6 +6963,7 @@ impl RuntimeHandle {
                     .unwrap_or_else(|e| e.into_inner())
                     .max_output_tokens,
                 cache_key: None,
+                effort: None,
             };
             let mut stream = provider.stream(request);
             let mut collected = String::new();

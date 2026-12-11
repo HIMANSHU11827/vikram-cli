@@ -3019,6 +3019,12 @@ fn turn(
                     reply.push_str(&text);
                     lags = 0;
                 }
+                Ok(RuntimeEvent::StreamReset { session: sid, .. }) if sid == session => {
+                    // A stop gate withdrew what was streamed; the replacement answer must not read
+                    // as a continuation of it.
+                    reply.clear();
+                    lags = 0;
+                }
                 Ok(RuntimeEvent::MessageCommitted {
                     session: sid,
                     message,

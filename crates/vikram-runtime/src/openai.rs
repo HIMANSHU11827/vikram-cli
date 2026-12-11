@@ -948,6 +948,12 @@ fn reasoning_effort(thinking: ThinkingConfig, model: &str) -> Option<&'static st
 }
 
 fn build_request_body(request: &CompletionRequest, thinking: ThinkingConfig) -> Value {
+    // A routed session level overrides the operator's global choice for this request only.
+    let thinking = request
+        .effort
+        .as_deref()
+        .and_then(ThinkingEffort::parse)
+        .map_or(thinking, |effort| thinking.with_effort(effort));
     let mut body = json!({
         "model": request.model,
         "messages": map_messages(&request.messages),
@@ -2158,6 +2164,25 @@ mod tests {
             body.get("reasoning_effort").is_none(),
             "a model without reasoning must not be handed a level: {body}"
         );
+    }
+
+    #[test]
+    fn a_routed_session_effort_overrides_the_operator_level() {
+        let mut request = CompletionRequest::new("o3-mini", vec![Message::user("hi")], Vec::new());
+        request.effort = Some("high".into());
+        let body = build_request_body(
+            &request,
+            ThinkingConfig::for_budget(2_048).with_effort(ThinkingEffort::Low),
+        );
+        assert_eq!(
+            body["reasoning_effort"],
+            json!("high"),
+            "the orchestrator's routed level wins: {body}"
+        );
+
+        // A level does not switch a disabled setting on.
+        let body = build_request_body(&request, ThinkingConfig::disabled());
+        assert!(body.get("reasoning_effort").is_none(), "{body}");
     }
 
     #[test]

@@ -502,6 +502,9 @@ pub trait TurnSurface {
     /// A pipe has no human at it; say what the headless posture means before the first event.
     fn headless_notice(&mut self, text: &str);
     fn delta(&mut self, text: &str);
+    /// The streamed answer was withdrawn (a stop gate, a size retry, a failed verify). A live
+    /// view drops it; a surface that cannot erase what it wrote says so instead.
+    fn reset(&mut self) {}
     fn tool_started(&mut self, call: &str, name: &str, summary: &str, resource: &str, cwd: &str);
     fn tool_finished(&mut self, call: &str, name: &str, ok: bool, summary: &str, duration_ms: u64);
     fn notice(&mut self, level: NoticeLevel, text: &str);
@@ -557,6 +560,13 @@ impl TurnSurface for PlainSurface {
     fn delta(&mut self, text: &str) {
         let _ = write!(self.out, "{text}");
         let _ = self.out.flush();
+    }
+
+    fn reset(&mut self) {
+        let _ = writeln!(
+            self.err,
+            "[vikram] the answer was withdrawn and is being rewritten"
+        );
     }
 
     fn tool_started(
@@ -727,6 +737,10 @@ async fn stream_turn_with(
                 surface.delta(&text);
                 capture.push_str(&text);
                 printed = true;
+            }
+            Ok(RuntimeEvent::StreamReset { session: sid, .. }) if sid == *session => {
+                surface.reset();
+                capture.clear();
             }
             Ok(RuntimeEvent::ToolStarted {
                 session: sid,

@@ -187,6 +187,9 @@ pub struct CompletionRequest {
     /// provider sends it as `prompt_cache_key`; providers without an equivalent ignore it.
     /// `None` for one-shot calls (compaction, titling) that share no prefix worth routing.
     pub cache_key: Option<String>,
+    /// The reasoning level the orchestrator routed this session to. When present and thinking is
+    /// enabled, it overrides the operator's global `thinking_effort` for this request.
+    pub effort: Option<String>,
 }
 
 impl CompletionRequest {
@@ -198,6 +201,7 @@ impl CompletionRequest {
             tools,
             max_output_tokens: None,
             cache_key: None,
+            effort: None,
         }
     }
 }
@@ -1477,7 +1481,10 @@ mod tests {
 
         for (status, body) in [
             ("401 Unauthorized", r#"{"error":{"message":"bad key"}}"#),
-            ("400 Bad Request", r#"{"error":{"message":"invalid prompt"}}"#),
+            (
+                "400 Bad Request",
+                r#"{"error":{"message":"invalid prompt"}}"#,
+            ),
         ] {
             let port_err = serve_once(status, "Content-Type: application/json\r\n", body).await;
             let primary_err: Arc<dyn Provider> = Arc::new(crate::openai::OpenAiProvider::new(

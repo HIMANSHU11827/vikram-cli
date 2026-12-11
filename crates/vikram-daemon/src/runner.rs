@@ -474,6 +474,11 @@ async fn turn(
             Ok(RuntimeEvent::StreamDelta {
                 session: sid, text, ..
             }) if sid == session => output.push_str(&text),
+            Ok(RuntimeEvent::StreamReset { session: sid, .. }) if sid == session => {
+                // The model was sent back for a different answer; the withdrawn text is not part
+                // of the reply the job reports.
+                output.clear();
+            }
             Ok(RuntimeEvent::ApprovalRequested(prompt)) if prompt.session == session => {
                 denied += 1;
                 failure.get_or_insert_with(|| {

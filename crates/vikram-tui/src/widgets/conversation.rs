@@ -5174,4 +5174,51 @@ mod tests {
         assert!(all.contains("image/png"), "got {all}");
         assert!(all.contains("image/jpeg"), "got {all}");
     }
+
+    #[test]
+    fn a_settled_multi_step_turn_draws_one_header_and_one_answer() {
+        let app = App::new(false);
+        let mut session = sample_session();
+        session.messages.push(Message::user("fix the failing test"));
+
+        let call = ToolCall::new("shell.run", serde_json::json!({"command": "cargo test"}));
+        let call_id = call.id.clone();
+        session.messages.push(Message {
+            role: Role::Assistant,
+            blocks: vec![
+                Block::Text {
+                    text: "running the suite".into(),
+                    trust: Trust::Model,
+                },
+                Block::ToolCall { call },
+            ],
+        });
+        session
+            .messages
+            .push(Message::tool_result(call_id, "test result: FAILED", false));
+        session.messages.push(Message {
+            role: Role::Assistant,
+            blocks: vec![Block::Text {
+                text: "Fixed: the fixture now resets the clock.".into(),
+                trust: Trust::Model,
+            }],
+        });
+        session.turn = TurnState::Idle;
+
+        let theme = Theme::new(false);
+        let rows = transcript(&conversation_lines(&app, &session, 80, &theme));
+
+        assert_eq!(
+            rows.iter().filter(|row| row.contains('✻')).count(),
+            1,
+            "a turn has one header, whatever its step count: {rows:#?}"
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.contains("Fixed: the fixture now resets the clock."))
+                .count(),
+            1,
+            "the answer is drawn once, not once per step: {rows:#?}"
+        );
+    }
 }
