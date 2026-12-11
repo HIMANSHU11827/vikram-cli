@@ -732,6 +732,10 @@ fn standalone(
     let runtime = tokio
         .block_on(vikram_runtime::Runtime::start(config))
         .map_err(|error| error.to_string())?;
+    // A standalone companion is long-lived too, so it hosts the hub when no terminal is up and
+    // headless surfaces attach to it instead of booting a second runtime. (`--with-tui` hosts
+    // from the terminal instead; `Hub::start` reports the live one either way.)
+    let _hub = crate::hub::host(runtime.handle(), tokio.handle().clone(), "companion");
 
     let source = source_for(&Wiring::InProcess, Some(&runtime.handle()))?;
     if let Err(error) = speaker(&runtime.handle(), Arc::clone(&voice)) {

@@ -101,6 +101,10 @@ async fn run_with_launch(
     let theme_bg = configured_colour(&config.theme.background, "theme.background");
     let theme_accent = configured_colour(&config.theme.accent, "theme.accent");
     let handle = runtime.handle();
+    // The terminal is the long-lived surface, so it is the hub host by default: `vikram chat`,
+    // the companion and a gateway attaching later reach this same runtime instead of booting
+    // their own. Held until this function returns; dropping it removes the discovery file.
+    let _hub = crate::hub::host(handle.clone(), tokio::runtime::Handle::current(), "tui");
 
     let mut app = App::new(ascii);
     app.theme_bg = theme_bg;

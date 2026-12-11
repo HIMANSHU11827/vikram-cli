@@ -16,6 +16,7 @@ mod evolution;
 mod gateway;
 mod gateway_config;
 mod graph;
+mod hub;
 mod kanban;
 mod link;
 mod memory_cmd;

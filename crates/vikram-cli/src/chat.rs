@@ -8,6 +8,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use vikram_contracts::{ImageSource, Message, PermissionMode, SessionId, TokenMeter};
+use vikram_link::local::{Client, SessionBrief};
+use vikram_link::wire::{EventKind, WireEvent, WireLevel};
 use vikram_runtime::Runtime;
 use vikram_runtime::RuntimeHandle;
 use vikram_runtime::config::Config;
@@ -176,6 +178,15 @@ async fn run_prepared(
     verify_command: Option<String>,
 ) -> Result<Outcome, String> {
     let started = Instant::now();
+    // A live hub on this machine owns the runtime this turn belongs to, so the turn goes there
+    // instead of booting a second one. Attachments and a named verify command have no link
+    // route yet, so those stay in process.
+    if sources.is_empty()
+        && verify_command.is_none()
+        && let Some(client) = crate::hub::attach()
+    {
+        return run_attached(client, message, fresh, session, sink, capture, started).await;
+    }
     let runtime = Runtime::start(config)
         .await
         .map_err(|err| format!("could not start runtime: {err}"))?;
@@ -238,6 +249,208 @@ async fn run_prepared(
 
     settle_learning(&handle).await;
     Ok(outcome)
+}
+
+/// The hub's session rule, mirroring [`open_session`]'s usual path: an explicit id is the
+/// caller's choice (the hub validates it at submit, and opens a durable row it has not loaded),
+/// otherwise the most recently updated session the hub lists.
+fn hub_choice(sessions: &[SessionBrief], explicit: Option<SessionId>) -> Result<SessionId, String> {
+    if let Some(id) = explicit {
+        return Ok(id);
+    }
+    sessions
+        .iter()
+        .max_by_key(|brief| brief.updated_ms)
+        .map(|brief| brief.id.clone())
+        .ok_or_else(|| "no session available; pass --fresh to start one".to_owned())
+}
+
+/// One blocking hub request on a worker thread: the client is synchronous, and a turn here must
+/// not park the async runtime it is being streamed from.
+async fn hub_call<T, F>(client: Client, call: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(Client) -> Result<T, String> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || call(client))
+        .await
+        .map_err(|err| format!("the hub request did not finish: {err}"))?
+}
+
+/// One-shot against a hub-owned runtime: pick or open the session there, submit there, and
+/// stream the wire events back into the same [`TurnSurface`] the in-process path renders to.
+/// Approvals are refused (the surface default) through the hub, so a hazard never waits on a
+/// human this surface does not have; the verify evidence is the host's to know, so an attached
+/// turn reports the empty counts rather than inventing a verdict.
+#[allow(clippy::too_many_arguments)]
+async fn run_attached(
+    client: Client,
+    message: String,
+    fresh: bool,
+    session: Option<SessionId>,
+    sink: Sink,
+    capture: &mut String,
+    started: Instant,
+) -> Result<Outcome, String> {
+    let session = if fresh {
+        let title = session_title(&message);
+        hub_call(client.clone(), move |client| {
+            client.create_session(Some(&title))
+        })
+        .await?
+    } else {
+        let sessions = hub_call(client.clone(), |client| client.sessions()).await?;
+        hub_choice(&sessions, session)?
+    };
+    // Subscribe before submitting: deltas published before the stream opens are gone, and the
+    // bridge thread owns the read side because the client stream is blocking.
+    let (sender, mut events) = tokio::sync::mpsc::channel::<WireEvent>(256);
+    let wire_events = client.events()?;
+    tokio::task::spawn_blocking(move || {
+        while let Ok(event) = wire_events.recv() {
+            if sender.blocking_send(event).is_err() {
+                break;
+            }
+        }
+    });
+    let mut surface: Box<dyn TurnSurface> = match sink {
+        Sink::Plain => Box::new(PlainSurface::stdio()),
+        Sink::Json => Box::new(JsonSurface::stdout(session.as_str(), None)),
+    };
+    let text = message.clone();
+    let target = session.clone();
+    hub_call(client.clone(), move |client| client.submit(&target, &text)).await?;
+    let outcome = stream_turn_hub(client, &session, &mut events, surface.as_mut(), capture).await?;
+    let evidence = CompletionEvidence::default();
+    if sink == Sink::Json {
+        let line = json_result(
+            session.as_str(),
+            outcome,
+            capture,
+            None,
+            started.elapsed().as_millis() as u64,
+            evidence,
+        );
+        write_json(&mut std::io::stdout(), &line);
+    } else {
+        eprintln!(
+            "[vikram] outcome={} verified={} edits={} verify_attempts={}",
+            outcome.as_str(),
+            evidence.verified,
+            evidence.edits,
+            evidence.verify_attempts
+        );
+    }
+    Ok(outcome)
+}
+
+/// Stream one hub turn into a surface, with the same terminal discipline as [`stream_turn_with`]:
+/// a reset clears the capture, a refusal answers the approval, and an error beside a completed
+/// outcome still reads as failure.
+async fn stream_turn_hub(
+    client: Client,
+    session: &SessionId,
+    events: &mut tokio::sync::mpsc::Receiver<WireEvent>,
+    surface: &mut dyn TurnSurface,
+    capture: &mut String,
+) -> Result<Outcome, String> {
+    let mut saw_error = false;
+    let mut printed = false;
+    let mut terminal = None;
+    surface.started(session, "hub");
+    while let Some(wire) = events.recv().await {
+        match wire.event {
+            EventKind::StreamDelta {
+                session: sid, text, ..
+            } if sid == *session => {
+                surface.delta(&text);
+                capture.push_str(&text);
+                printed = true;
+            }
+            EventKind::StreamReset { session: sid, .. } if sid == *session => {
+                surface.reset();
+                capture.clear();
+            }
+            EventKind::ToolStarted {
+                session: sid,
+                call,
+                name,
+                summary,
+                resource,
+                cwd,
+                ..
+            } if sid == *session => {
+                surface.tool_started(call.as_str(), &name, &summary, &resource, &cwd);
+            }
+            EventKind::ToolFinished {
+                session: sid,
+                call,
+                name,
+                ok,
+                summary,
+                duration_ms,
+                ..
+            } if sid == *session => {
+                surface.tool_finished(call.as_str(), &name, ok, &summary, duration_ms);
+            }
+            EventKind::ApprovalRequested(row) if row.session == *session => {
+                let prompt = ApprovalPrompt {
+                    approval: row.approval.clone(),
+                    session: row.session.clone(),
+                    verb: row.verb,
+                    resource: row.resource,
+                    reason: row.reason,
+                    amendment: row.amendment,
+                    preview: None,
+                };
+                let (allow, persist) = surface.approval_answer(&prompt);
+                let approval = prompt.approval.clone();
+                let _ = hub_call(client.clone(), move |client| {
+                    client.answer_approval(&approval, allow, persist)
+                })
+                .await;
+            }
+            EventKind::Error { text } => {
+                surface.error(&text);
+                saw_error = true;
+            }
+            EventKind::Notice { level, text } => {
+                let level = match level {
+                    WireLevel::Info => NoticeLevel::Info,
+                    WireLevel::Warn => NoticeLevel::Warn,
+                    WireLevel::Error => NoticeLevel::Error,
+                };
+                surface.notice(level, &text);
+            }
+            EventKind::PlanUpdated { session: sid, plan } if sid == *session => {
+                if let Some(step) = plan.current() {
+                    surface.plan(plan.done(), plan.steps.len(), step);
+                }
+            }
+            EventKind::TurnFinished {
+                session: sid,
+                outcome,
+                ..
+            } if sid == *session => {
+                terminal = Some(outcome);
+                break;
+            }
+            EventKind::Lagged { missed } => {
+                surface.notice(
+                    NoticeLevel::Warn,
+                    &format!("fell behind the event stream: {missed} event(s) skipped"),
+                );
+            }
+            _ => {}
+        }
+    }
+    surface.finished(printed);
+    Ok(match terminal {
+        Some(TurnOutcome::Completed) if saw_error => Outcome::Reported(TurnOutcome::Failed),
+        Some(outcome) => Outcome::Reported(outcome),
+        None if saw_error => Outcome::Reported(TurnOutcome::Failed),
+        None => Outcome::Incomplete,
+    })
 }
 
 /// The most one attachment may weigh. The encoded image is carried in the message, so it is paid
@@ -1077,14 +1290,46 @@ mod tests {
     use super::session_title;
     use super::{
         MAX_IMAGE_BYTES, Outcome, PlainSurface, RecvFailure, Slash, TurnSurface, base64,
-        json_approval, json_delta, json_error, json_notice, json_plan, json_result, json_started,
-        json_tool_finished, json_tool_started, load_image, media_type, parse_slash, recv_failure,
-        refusal_lines,
+        hub_choice, json_approval, json_delta, json_error, json_notice, json_plan, json_result,
+        json_started, json_tool_finished, json_tool_started, load_image, media_type, parse_slash,
+        recv_failure, refusal_lines,
     };
     use vikram_contracts::{ApprovalId, ImageSource, SessionId, TokenMeter};
+    use vikram_link::local::SessionBrief;
     use vikram_runtime::types::{
         ApprovalPreview, ApprovalPrompt, CompletionEvidence, NoticeLevel, TurnOutcome,
     };
+
+    fn brief(id: &str, updated_ms: u64) -> SessionBrief {
+        SessionBrief {
+            id: SessionId::new(id),
+            title: id.to_owned(),
+            model: None,
+            kind: "root".to_owned(),
+            entity: None,
+            status: "active".to_owned(),
+            messages: 0,
+            queued: 0,
+            updated_ms,
+        }
+    }
+
+    #[test]
+    fn a_hub_turn_continues_the_most_recent_session_and_an_explicit_id_wins() {
+        let sessions = vec![brief("ses-old", 10), brief("ses-new", 20)];
+        assert_eq!(
+            hub_choice(&sessions, None).expect("a session exists"),
+            SessionId::new("ses-new")
+        );
+        let named = SessionId::new("ses-elsewhere");
+        assert_eq!(
+            hub_choice(&sessions, Some(named.clone())).expect("explicit passes through"),
+            named,
+            "the hub validates the id at submit, including rows it has not loaded yet"
+        );
+        let err = hub_choice(&[], None).expect_err("no sessions to choose from");
+        assert!(err.contains("--fresh"), "{err}");
+    }
 
     fn approval(preview: Option<ApprovalPreview>) -> ApprovalPrompt {
         ApprovalPrompt {
