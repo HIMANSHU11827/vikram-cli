@@ -174,7 +174,7 @@ pub struct BotProfile {
     pub soul: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BotSnapshot {
     pub profile: BotProfile,
     pub state: BotState,
@@ -315,7 +315,7 @@ pub struct CompletionEvidence {
     pub verify_attempts: u64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionSnapshot {
     pub id: SessionId,
     pub title: String,
@@ -391,7 +391,7 @@ pub enum ApprovalPreview {
     Body { title: String, text: String },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalPrompt {
     pub approval: ApprovalId,
     pub session: SessionId,
@@ -404,7 +404,7 @@ pub struct ApprovalPrompt {
     pub preview: Option<ApprovalPreview>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NoticeLevel {
     Info,
     Warn,
@@ -427,7 +427,7 @@ pub struct WorkerSnapshot {
     pub notes_waiting: usize,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StateSnapshot {
     pub status: RuntimeStatus,
     pub metrics: Metrics,
