@@ -25,6 +25,8 @@ use vikram_acp::{
     PromptParams, RequestPermissionParams, RequestPermissionResult,
 };
 use vikram_contracts::SessionId;
+use vikram_link::local::Client as HubClient;
+use vikram_link::wire::WireEvent;
 use vikram_runtime::Runtime;
 use vikram_runtime::RuntimeHandle;
 use vikram_runtime::config::Config;
@@ -61,36 +63,96 @@ pub fn serve(config: Config) -> Result<(), String> {
                 else {
                     return;
                 };
-                let handle = cancel_slot
+                let target = cancel_slot
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
-                if let Some(handle) = handle {
+                if let Some(target) = target {
                     // Unknown or idle sessions are harmless: `begin_turn` resets the
                     // token, so a cancel that lands between turns cancels nothing.
-                    let _ = handle.cancel(&SessionId::new(session_id));
+                    let _ = target.cancel(&SessionId::new(session_id));
                 }
             },
         )
         .map_err(|err| format!("acp serve: {err}"))
 }
 
+/// Whoever a `session/cancel` must reach, mirrored for the notification thread. The hub arm
+/// cancels over the link with the same reach as a submit, so an editor's cancel stops the
+/// hosting surface's turn exactly as its own would.
+#[derive(Clone)]
+enum CancelTarget {
+    Runtime(RuntimeHandle),
+    Hub(HubClient),
+}
+
+impl CancelTarget {
+    fn cancel(&self, session: &SessionId) -> Result<(), String> {
+        match self {
+            Self::Runtime(handle) => handle.cancel(session).map_err(|err| err.to_string()),
+            Self::Hub(client) => client.cancel(session),
+        }
+    }
+}
+
 /// The runtime and its event stream, kept for the life of the process so consecutive prompts are
-/// turns on one session rather than a new runtime per keystroke.
+/// turns on one session rather than a new runtime per keystroke. The hub arm holds no runtime:
+/// the hosting surface's is the one the editor's sessions live in.
+enum AgentBackend {
+    Runtime {
+        /// Held so the runtime outlives every turn it serves; the handle is what turns use.
+        _runtime: Runtime,
+        handle: RuntimeHandle,
+        events: tokio::sync::broadcast::Receiver<RuntimeEvent>,
+    },
+    Hub {
+        client: HubClient,
+        events: tokio::sync::mpsc::Receiver<WireEvent>,
+    },
+}
+
+impl AgentBackend {
+    fn create_session(&self, title: &str) -> Result<SessionId, String> {
+        match self {
+            Self::Runtime { handle, .. } => handle
+                .create_session(Some(title.to_owned()))
+                .map_err(|err| err.to_string()),
+            Self::Hub { client, .. } => client.create_session(Some(title)),
+        }
+    }
+
+    fn knows_session(&self, session: &SessionId) -> Result<bool, String> {
+        match self {
+            Self::Runtime { handle, .. } => Ok(handle
+                .snapshot()
+                .sessions
+                .iter()
+                .any(|known| known.id == *session)),
+            Self::Hub { client, .. } => client
+                .sessions()
+                .map(|list| list.iter().any(|brief| brief.id == *session)),
+        }
+    }
+
+    fn cancel_target(&self) -> CancelTarget {
+        match self {
+            Self::Runtime { handle, .. } => CancelTarget::Runtime(handle.clone()),
+            Self::Hub { client, .. } => CancelTarget::Hub(client.clone()),
+        }
+    }
+}
+
 struct Agent {
-    /// Held so the runtime outlives every turn it serves; the handle below is what the turns use.
-    _runtime: Runtime,
-    handle: RuntimeHandle,
-    events: tokio::sync::broadcast::Receiver<RuntimeEvent>,
+    backend: AgentBackend,
 }
 
 struct Host {
     config: Config,
     agent: Option<Agent>,
-    /// The live runtime handle, mirrored for the notification thread: a
+    /// The live cancel target, mirrored for the notification thread: a
     /// `session/cancel` arrives while `session/prompt` still holds the dispatch
     /// thread, so it cannot go through `dispatch` — it reads this slot instead.
-    cancel_slot: Arc<Mutex<Option<RuntimeHandle>>>,
+    cancel_slot: Arc<Mutex<Option<CancelTarget>>>,
 }
 
 impl Host {
@@ -137,22 +199,44 @@ impl Host {
 
     fn agent(&mut self, async_rt: &tokio::runtime::Runtime) -> Result<&mut Agent, String> {
         if self.agent.is_none() {
-            let runtime = async_rt
-                .block_on(Runtime::start(self.config.clone()))
-                .map_err(|err| format!("could not start runtime: {err}"))?;
-            let handle = runtime.handle();
-            if let RuntimeStatus::Error(reason) = &handle.snapshot().status {
-                return Err(format!(
-                    "{reason}; run `vikram config set model <id>` and export the key"
-                ));
-            }
-            let events = handle.events();
-            *self.cancel_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.clone());
-            self.agent = Some(Agent {
-                _runtime: runtime,
-                handle,
-                events,
-            });
+            // Attached when a hub is live on this machine: the editor's sessions then live
+            // in the hosting surface's runtime, and permission requests still reach the
+            // editor, answered back through the hub. The hub arm cannot check the model
+            // posture the way a fresh boot can; a misconfigured host answers as a failed
+            // turn, which `session/prompt` already reports honestly.
+            let backend = match crate::hub::attach() {
+                Some(client) => {
+                    eprintln!(
+                        "[vikram] acp: attached to the hub runtime; this run boots none of its own"
+                    );
+                    // Inside `block_on`: the bridge spawns a blocking task, and this
+                    // dispatch thread has no reactor entered.
+                    let events = async_rt
+                        .block_on(async { crate::chat::hub_event_bridge(&client) })
+                        .map_err(|err| format!("could not open the hub event stream: {err}"))?;
+                    AgentBackend::Hub { client, events }
+                }
+                None => {
+                    let runtime = async_rt
+                        .block_on(Runtime::start(self.config.clone()))
+                        .map_err(|err| format!("could not start runtime: {err}"))?;
+                    let handle = runtime.handle();
+                    if let RuntimeStatus::Error(reason) = &handle.snapshot().status {
+                        return Err(format!(
+                            "{reason}; run `vikram config set model <id>` and export the key"
+                        ));
+                    }
+                    let events = handle.events();
+                    AgentBackend::Runtime {
+                        _runtime: runtime,
+                        handle,
+                        events,
+                    }
+                }
+            };
+            *self.cancel_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(backend.cancel_target());
+            self.agent = Some(Agent { backend });
         }
         Ok(self.agent.as_mut().expect("started above"))
     }
@@ -187,9 +271,9 @@ impl Host {
             None => return (None, Some(invalid_params("session/cancel needs params"))),
         };
         let session = SessionId::new(params.session_id);
-        match agent.handle.cancel(&session) {
+        match agent.backend.cancel_target().cancel(&session) {
             Ok(()) => (Some(serde_json::json!(null)), None),
-            Err(err) => (None, Some(invalid_params(&err.to_string()))),
+            Err(err) => (None, Some(invalid_params(&err))),
         }
     }
 
@@ -207,10 +291,7 @@ impl Host {
             return Err(format!("session/new cwd does not exist: {}", params.cwd));
         }
         let agent = self.agent(async_rt)?;
-        let session = agent
-            .handle
-            .create_session(Some(session_title(&params.cwd)))
-            .map_err(|err| err.to_string())?;
+        let session = agent.backend.create_session(&session_title(&params.cwd))?;
         Ok(serde_json::json!({"sessionId": session.as_str()}))
     }
 
@@ -244,25 +325,34 @@ impl Host {
             ));
         };
         if !agent
-            .handle
-            .snapshot()
-            .sessions
-            .iter()
-            .any(|known| known.id == session)
+            .backend
+            .knows_session(&session)
+            .map_err(|err| internal_error(&err))?
         {
             return Err(invalid_params(&format!(
                 "unknown session `{session}`; call session/new first"
             )));
         }
         let mut surface = AcpSurface::with_link(session.as_str(), link.clone());
-        let outcome = async_rt
-            .block_on(chat::drive_turn(
-                &agent.handle,
-                &session,
-                text,
-                &mut agent.events,
-                &mut surface,
-            ))
+        let outcome =
+            match &mut agent.backend {
+                AgentBackend::Runtime { handle, events, .. } => async_rt.block_on(
+                    chat::drive_turn(handle, &session, text, events, &mut surface),
+                ),
+                AgentBackend::Hub { client, events } => {
+                    client
+                        .submit(&session, &text)
+                        .map_err(|err| internal_error(&err))?;
+                    let mut capture = String::new();
+                    async_rt.block_on(chat::stream_turn_hub(
+                        client.clone(),
+                        &session,
+                        events,
+                        &mut surface,
+                        &mut capture,
+                    ))
+                }
+            }
             .map_err(|err| internal_error(&err))?;
         match outcome {
             Outcome::Reported(TurnOutcome::Completed) => {

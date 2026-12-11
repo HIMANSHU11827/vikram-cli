@@ -379,7 +379,7 @@ async fn run_attached(
 /// Stream one hub turn into a surface, with the same terminal discipline as [`stream_turn_with`]:
 /// a reset clears the capture, a refusal answers the approval, and an error beside a completed
 /// outcome still reads as failure.
-async fn stream_turn_hub(
+pub(crate) async fn stream_turn_hub(
     client: Client,
     session: &SessionId,
     events: &mut tokio::sync::mpsc::Receiver<WireEvent>,
