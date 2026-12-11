@@ -125,6 +125,12 @@ fn serve(
         .block_on(vikram_runtime::Runtime::start(config))
         .map_err(|e| e.to_string())?;
     let handle = runtime.handle();
+    // A `link serve` that stays up is a long-lived surface like the terminal: publish the
+    // hub so this machine's own chat/companion/gateway attach to this runtime instead of
+    // booting a second one beside it. If a terminal already hosts the hub, this serve still
+    // answers its own bind address — the two runtimes are then the operator's explicit
+    // choice, and the hub line says which surface local attach reaches.
+    let _hub = crate::hub::host(handle.clone(), tokio.handle().clone(), "link");
 
     let server = server.with_triggers(Arc::new(DaemonTriggers));
     let now = now_ms();
