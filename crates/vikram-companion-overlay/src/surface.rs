@@ -2309,6 +2309,7 @@ mod tests {
             resource: "cargo test".to_owned(),
             reason: "runs a process".to_owned(),
             amendment: None,
+            preview: None,
         };
         assert_eq!(
             approval_caption(&row),

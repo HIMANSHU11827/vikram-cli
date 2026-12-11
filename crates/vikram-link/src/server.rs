@@ -520,6 +520,14 @@ fn route(request: &Request, shared: &Shared) -> Response {
             "sessions",
             || list_sessions(&auth, shared),
         ),
+        ("GET", ["snapshot"]) => guarded(
+            shared,
+            &auth,
+            Action::ReadSnapshot,
+            None,
+            "snapshot",
+            || read_snapshot(shared),
+        ),
         ("POST", ["sessions"]) => create_session(shared, &auth, request),
         ("POST", ["sessions", id, "submit"]) => submit(shared, &auth, id, request),
         ("POST", ["sessions", id, "message"]) => submit_message(shared, &auth, id, request),
@@ -870,6 +878,15 @@ fn target_for(shared: &Shared, id: &str) -> Result<Target, Response> {
         id: id.to_owned(),
         owner: owner_of(&session_owners(shared), session.id.as_str()),
     })
+}
+
+/// `GET /snapshot` — the full runtime snapshot, transcripts included. Admin/main only (see
+/// [`Action::ReadSnapshot`]): this is the local surfaces' attach path, not a device's.
+fn read_snapshot(shared: &Shared) -> Response {
+    Response::json(
+        200,
+        serde_json::to_value(shared.handle.snapshot()).unwrap_or_else(|_| json!({})),
+    )
 }
 
 /// `GET /link/mode` — the posture in force and the postures this runtime may take, so a

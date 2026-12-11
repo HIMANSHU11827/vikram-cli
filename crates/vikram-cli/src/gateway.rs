@@ -3421,6 +3421,7 @@ mod tests {
             .unwrap();
         tx.send(wire(EventKind::ApprovalRequested(
             vikram_link::wire::ApprovalRow {
+                preview: None,
                 approval: ApprovalId::new("ap-1"),
                 session: session.clone(),
                 verb: "shell.run".to_owned(),

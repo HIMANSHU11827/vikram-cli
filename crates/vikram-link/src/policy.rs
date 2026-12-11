@@ -10,6 +10,9 @@ use std::fmt;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     ListSessions,
+    /// Read the full runtime snapshot, transcripts included. That is far more than the
+    /// session catalogue: owner and root assistant only, never a read token.
+    ReadSnapshot,
     /// Open a new root session. The creator is not a linked device acting on an existing
     /// conversation, so this is the root assistant's (and the owner's) act.
     CreateSession,
@@ -52,6 +55,7 @@ impl Action {
     pub fn as_str(&self) -> &'static str {
         match self {
             Action::ListSessions => "sessions",
+            Action::ReadSnapshot => "snapshot",
             Action::CreateSession => "create-session",
             Action::ReadEvents => "events",
             Action::ReadMode => "mode",
@@ -76,6 +80,7 @@ impl Action {
     fn phrase(&self) -> &'static str {
         match self {
             Action::ListSessions => "list sessions",
+            Action::ReadSnapshot => "read the full snapshot",
             Action::CreateSession => "open a session",
             Action::ReadEvents => "read the event stream",
             Action::ReadMode => "read the permission posture",
@@ -185,7 +190,10 @@ pub fn authorize(
                 ))
             }
         }
-        Action::ListApprovals | Action::FireTrigger | Action::ListTriggers => match tier {
+        Action::ListApprovals
+        | Action::FireTrigger
+        | Action::ListTriggers
+        | Action::ReadSnapshot => match tier {
             Tier::Admin | Tier::Main => Ok(()),
             _ => Err(forbidden(
                 tier,
@@ -323,6 +331,18 @@ mod tests {
             assert!(
                 !can(tier, Action::SetMode, None),
                 "`{tier}` may not move the posture"
+            );
+        }
+    }
+
+    #[test]
+    fn the_full_snapshot_belongs_to_main_and_admin() {
+        assert!(can("admin", Action::ReadSnapshot, None));
+        assert!(can("main", Action::ReadSnapshot, None));
+        for tier in ["bots", "bot:alpha", "team", "team:alpha", "read"] {
+            assert!(
+                !can(tier, Action::ReadSnapshot, None),
+                "`{tier}` may not read transcripts wholesale"
             );
         }
     }

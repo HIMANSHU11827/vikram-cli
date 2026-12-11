@@ -351,6 +351,13 @@ impl Client {
         self.request("GET", "/link/ping", None).is_ok()
     }
 
+    /// The full runtime snapshot — transcripts, bots, approvals with previews — for a
+    /// surface attaching to this runtime as a peer, not watching it as a device.
+    pub fn snapshot(&self) -> Result<vikram_runtime::types::StateSnapshot, String> {
+        let body = self.request("GET", "/snapshot", None)?;
+        serde_json::from_value(body).map_err(|e| format!("cannot read the snapshot: {e}"))
+    }
+
     pub fn sessions(&self) -> Result<Vec<SessionBrief>, String> {
         let body = self.request("GET", "/sessions", None)?;
         let rows = body
@@ -719,6 +726,19 @@ mod tests {
         assert!(
             sessions.iter().any(|row| row.id == created),
             "the session the hub opened is in its list: {sessions:?}"
+        );
+        let snapshot = client.snapshot().expect("the full snapshot answers");
+        assert!(
+            snapshot
+                .sessions
+                .iter()
+                .any(|session| session.id == created),
+            "and the same session is in the full snapshot, transcript included: {:?}",
+            snapshot
+                .sessions
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>()
         );
 
         hub.stop();

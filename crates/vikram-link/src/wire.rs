@@ -19,8 +19,8 @@ use vikram_contracts::{
     ApprovalId, BotId, HiveRosterId, Message, PermissionMode, SessionId, ToolCallId, TurnId,
 };
 use vikram_runtime::types::{
-    ActivityEvent, ApprovalPrompt, BackgroundTask, BotSnapshot, BotState, ContextMeter,
-    HiveRosterSnapshot, Metrics, NoticeLevel, PlanView, RuntimeEvent, RuntimeStatus,
+    ActivityEvent, ApprovalPreview, ApprovalPrompt, BackgroundTask, BotSnapshot, BotState,
+    ContextMeter, HiveRosterSnapshot, Metrics, NoticeLevel, PlanView, RuntimeEvent, RuntimeStatus,
     SessionSnapshot, TurnOutcome, TurnState, now_ms,
 };
 
@@ -116,8 +116,9 @@ impl From<&BotSnapshot> for BotRow {
     }
 }
 
-/// One pending approval, as a client sees it. The preview is deliberately left out: a remote
-/// client decides from the verb, the resource and the reason, and the diff is asked for separately.
+/// One pending approval, as a client sees it. The preview rides along additively (defaulted
+/// for older lines): a local surface deciding an approval needs the diff/command a remote
+/// watcher does not, and serde ignores the extra field in older clients.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalRow {
     pub approval: ApprovalId,
@@ -126,6 +127,8 @@ pub struct ApprovalRow {
     pub resource: String,
     pub reason: String,
     pub amendment: Option<String>,
+    #[serde(default)]
+    pub preview: Option<ApprovalPreview>,
 }
 
 impl From<&ApprovalPrompt> for ApprovalRow {
@@ -137,12 +140,13 @@ impl From<&ApprovalPrompt> for ApprovalRow {
             resource: prompt.resource.clone(),
             reason: prompt.reason.clone(),
             amendment: prompt.amendment.clone(),
+            preview: prompt.preview.clone(),
         }
     }
 }
 
-/// A notice's severity as the wire spells it. `NoticeLevel` carries no serde of its own, and the
-/// stream has always said `info`/`warn`/`error` rather than the variant names.
+/// A notice's severity as the wire spells it. The stream has always said
+/// `info`/`warn`/`error` rather than the variant names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WireLevel {
