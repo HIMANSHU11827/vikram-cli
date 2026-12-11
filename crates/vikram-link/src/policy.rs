@@ -35,6 +35,21 @@ pub enum Action {
     /// Stop the turn running in a session. It is the same reach as submitting one: whoever may
     /// steer a conversation may also halt it.
     Cancel,
+    /// Open (load) a durable session in the runtime. Submitting already opens rows; this is
+    /// the explicit form a surface that picks a conversation needs before it reads one.
+    OpenSession,
+    /// Steer the running turn with a follow-up instruction. Same reach as submitting.
+    Steer,
+    /// Close a session tab. Same reach as submitting: whoever may steer a conversation may
+    /// also set it aside.
+    CloseSession,
+    /// Rename a session. Same reach as submitting.
+    RenameSession,
+    /// Answer a question the agent put to its operator. Questions arrive on the event
+    /// stream; answering one is the operator's act, like answering an approval.
+    AnswerQuestion,
+    /// Dismiss a pending question without answering. Same reach as answering.
+    DismissQuestion,
     ListApprovals,
     /// Answering an approval. `persist` is the difference between one decision and a durable rule.
     AnswerApproval {
@@ -65,6 +80,12 @@ impl Action {
             Action::Submit => "submit",
             Action::SubmitMessage => "submit-message",
             Action::Cancel => "cancel",
+            Action::OpenSession => "open-session",
+            Action::Steer => "steer",
+            Action::CloseSession => "close-session",
+            Action::RenameSession => "rename-session",
+            Action::AnswerQuestion => "answer-question",
+            Action::DismissQuestion => "dismiss-question",
             Action::ListApprovals => "approvals",
             Action::AnswerApproval { persist: false } => "answer-approval",
             Action::AnswerApproval { persist: true } => "keep-approval",
@@ -90,6 +111,12 @@ impl Action {
             Action::Submit => "submit a turn",
             Action::SubmitMessage => "submit a turn with attachments",
             Action::Cancel => "stop a turn",
+            Action::OpenSession => "open a session",
+            Action::Steer => "steer a turn",
+            Action::CloseSession => "close a session",
+            Action::RenameSession => "rename a session",
+            Action::AnswerQuestion => "answer a question",
+            Action::DismissQuestion => "dismiss a question",
             Action::ListApprovals => "list approvals",
             Action::AnswerApproval { persist: false } => "answer an approval",
             Action::AnswerApproval { persist: true } => "keep an approval as a durable rule",
@@ -165,7 +192,11 @@ pub fn authorize(
         | Action::SubmitMessage
         | Action::Cancel
         | Action::SetVerify
-        | Action::Feedback => {
+        | Action::Feedback
+        | Action::OpenSession
+        | Action::Steer
+        | Action::CloseSession
+        | Action::RenameSession => {
             let Some(target) = target else {
                 return Err(forbidden(tier, action, "no session was named"));
             };
@@ -191,6 +222,8 @@ pub fn authorize(
             }
         }
         Action::ListApprovals
+        | Action::AnswerQuestion
+        | Action::DismissQuestion
         | Action::FireTrigger
         | Action::ListTriggers
         | Action::ReadSnapshot => match tier {
@@ -336,6 +369,21 @@ mod tests {
     }
 
     #[test]
+    fn questions_belong_to_main_and_admin() {
+        for action in [Action::AnswerQuestion, Action::DismissQuestion] {
+            assert!(can("admin", action, None), "admin may {}", action.as_str());
+            assert!(can("main", action, None), "main may {}", action.as_str());
+            for tier in ["bots", "bot:alpha", "team", "team:alpha", "read"] {
+                assert!(
+                    !can(tier, action, None),
+                    "`{tier}` may not {}",
+                    action.as_str()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_full_snapshot_belongs_to_main_and_admin() {
         assert!(can("admin", Action::ReadSnapshot, None));
         assert!(can("main", Action::ReadSnapshot, None));
@@ -349,7 +397,15 @@ mod tests {
 
     #[test]
     fn verify_and_feedback_have_the_same_reach_as_submitting() {
-        for action in [Action::SetVerify, Action::Feedback, Action::SubmitMessage] {
+        for action in [
+            Action::SetVerify,
+            Action::Feedback,
+            Action::SubmitMessage,
+            Action::OpenSession,
+            Action::Steer,
+            Action::CloseSession,
+            Action::RenameSession,
+        ] {
             assert!(can("admin", action, Some(&root())));
             assert!(can("bots", action, Some(&bot())));
             assert!(!can("bots", action, Some(&root())));

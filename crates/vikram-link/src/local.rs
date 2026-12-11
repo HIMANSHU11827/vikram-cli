@@ -473,6 +473,60 @@ impl Client {
             .ok_or_else(|| "the hub's feedback reply has no `note`".to_owned())
     }
 
+    /// Load a durable session into the hosting runtime and name it back.
+    pub fn open_session(&self, session: &SessionId) -> Result<SessionId, String> {
+        let reply = self.request("POST", &format!("/sessions/{session}/open"), None)?;
+        reply
+            .get("session")
+            .cloned()
+            .ok_or_else(|| "the hub's open reply has no `session`".to_owned())
+            .and_then(|id| {
+                serde_json::from_value(id)
+                    .map_err(|e| format!("cannot read the opened session: {e}"))
+            })
+    }
+
+    /// Hand the running turn a follow-up instruction.
+    pub fn steer(&self, session: &SessionId, text: &str) -> Result<(), String> {
+        let body = json!({ "text": text });
+        self.request("POST", &format!("/sessions/{session}/steer"), Some(&body))?;
+        Ok(())
+    }
+
+    /// Set a session aside on the hosting runtime: its tab closes, its journal stays.
+    pub fn close_session(&self, session: &SessionId) -> Result<(), String> {
+        self.request("POST", &format!("/sessions/{session}/close"), None)?;
+        Ok(())
+    }
+
+    /// Retitle a session on the hosting runtime.
+    pub fn rename_session(&self, session: &SessionId, title: &str) -> Result<(), String> {
+        let body = json!({ "title": title });
+        self.request("POST", &format!("/sessions/{session}/rename"), Some(&body))?;
+        Ok(())
+    }
+
+    /// Answer a question the agent put to its operator.
+    pub fn answer_question(&self, request_id: &str, answer: &str) -> Result<(), String> {
+        let body = json!({ "answer": answer });
+        self.request(
+            "POST",
+            &format!("/link/questions/{request_id}/answer"),
+            Some(&body),
+        )?;
+        Ok(())
+    }
+
+    /// Set a pending question aside without answering.
+    pub fn dismiss_question(&self, request_id: &str) -> Result<(), String> {
+        self.request(
+            "POST",
+            &format!("/link/questions/{request_id}/dismiss"),
+            None,
+        )?;
+        Ok(())
+    }
+
     /// The live event stream. The thread ends when the stream closes, the hub goes away, or the
     /// receiver is dropped. A full queue parks the reader and lets the server's own lag accounting
     /// report the gap, exactly as the in-process feed does.

@@ -340,6 +340,12 @@ fn route_reads_body(method: &str, segments: &[&str]) -> bool {
         (method, segments),
         ("POST", ["sessions", _, "submit"])
             | ("POST", ["sessions", _, "message"])
+            | ("POST", ["sessions", _, "open"])
+            | ("POST", ["sessions", _, "steer"])
+            | ("POST", ["sessions", _, "close"])
+            | ("POST", ["sessions", _, "rename"])
+            | ("POST", ["link", "questions", _, "answer"])
+            | ("POST", ["link", "questions", _, "dismiss"])
             | ("POST", ["sessions"])
             | ("POST", ["sessions", _, "cancel"])
             | ("POST", ["sessions", _, "mode"])
@@ -531,6 +537,14 @@ fn route(request: &Request, shared: &Shared) -> Response {
         ("POST", ["sessions"]) => create_session(shared, &auth, request),
         ("POST", ["sessions", id, "submit"]) => submit(shared, &auth, id, request),
         ("POST", ["sessions", id, "message"]) => submit_message(shared, &auth, id, request),
+        ("POST", ["sessions", id, "open"]) => open_session(shared, &auth, id),
+        ("POST", ["sessions", id, "steer"]) => steer(shared, &auth, id, request),
+        ("POST", ["sessions", id, "close"]) => close_session(shared, &auth, id),
+        ("POST", ["sessions", id, "rename"]) => rename_session(shared, &auth, id, request),
+        ("POST", ["link", "questions", id, "answer"]) => {
+            answer_question(shared, &auth, id, request)
+        }
+        ("POST", ["link", "questions", id, "dismiss"]) => dismiss_question(shared, &auth, id),
         ("POST", ["sessions", id, "cancel"]) => cancel(shared, &auth, id),
         ("GET", ["link", "mode"]) => guarded(shared, &auth, Action::ReadMode, None, "mode", || {
             read_mode(shared)
@@ -1102,6 +1116,149 @@ fn submit_message(shared: &Shared, auth: &Auth, id: &str, request: &Request) -> 
             }
         },
     )
+}
+
+/// `POST /sessions/<id>/open` — load a durable session into the runtime and name it back, so
+/// a surface can pick a conversation it has only seen in the catalogue.
+fn open_session(shared: &Shared, auth: &Auth, id: &str) -> Response {
+    let target = match target_for(shared, id) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    guarded(
+        shared,
+        auth,
+        Action::OpenSession,
+        Some(&target),
+        id,
+        || match shared.handle.open_session(&SessionId::new(id)) {
+            Ok(opened) => Response::json(200, json!({"session": opened})),
+            Err(err) => Response::json(409, json!({"error": err.to_string()})),
+        },
+    )
+}
+
+#[derive(Deserialize)]
+struct SteerBody {
+    text: String,
+}
+
+/// `POST /sessions/<id>/steer` — hand the running turn a follow-up instruction.
+fn steer(shared: &Shared, auth: &Auth, id: &str, request: &Request) -> Response {
+    let target = match target_for(shared, id) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    guarded(shared, auth, Action::Steer, Some(&target), id, || {
+        let body: SteerBody = match request.json() {
+            Ok(body) => body,
+            Err(err) => {
+                return Response::json(
+                    400,
+                    json!({"error": err, "expected": {"text": "the steering instruction"}}),
+                );
+            }
+        };
+        if body.text.trim().is_empty() {
+            return Response::json(400, json!({"error": "`text` cannot be empty"}));
+        }
+        match shared.handle.steer(&SessionId::new(id), body.text) {
+            Ok(()) => Response::json(202, json!({"accepted": true, "session": id})),
+            Err(err) => Response::json(409, json!({"error": err.to_string()})),
+        }
+    })
+}
+
+/// `POST /sessions/<id>/close` — set a session aside: its tab closes, its journal stays.
+fn close_session(shared: &Shared, auth: &Auth, id: &str) -> Response {
+    let target = match target_for(shared, id) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    guarded(
+        shared,
+        auth,
+        Action::CloseSession,
+        Some(&target),
+        id,
+        || match shared.handle.close_session(&SessionId::new(id)) {
+            Ok(()) => Response::json(200, json!({"closed": true, "session": id})),
+            Err(err) => Response::json(409, json!({"error": err.to_string()})),
+        },
+    )
+}
+
+#[derive(Deserialize)]
+struct RenameBody {
+    title: String,
+}
+
+/// `POST /sessions/<id>/rename` — retitle a session.
+fn rename_session(shared: &Shared, auth: &Auth, id: &str, request: &Request) -> Response {
+    let target = match target_for(shared, id) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    guarded(
+        shared,
+        auth,
+        Action::RenameSession,
+        Some(&target),
+        id,
+        || {
+            let body: RenameBody = match request.json() {
+                Ok(body) => body,
+                Err(err) => {
+                    return Response::json(
+                        400,
+                        json!({"error": err, "expected": {"title": "the new session title"}}),
+                    );
+                }
+            };
+            if body.title.trim().is_empty() {
+                return Response::json(400, json!({"error": "`title` cannot be empty"}));
+            }
+            match shared
+                .handle
+                .rename_session(&SessionId::new(id), body.title)
+            {
+                Ok(()) => Response::json(200, json!({"session": id})),
+                Err(err) => Response::json(409, json!({"error": err.to_string()})),
+            }
+        },
+    )
+}
+
+#[derive(Deserialize)]
+struct QuestionAnswerBody {
+    answer: String,
+}
+
+/// `POST /link/questions/<id>/answer` — answer a question the agent put to its operator.
+fn answer_question(shared: &Shared, auth: &Auth, id: &str, request: &Request) -> Response {
+    guarded(shared, auth, Action::AnswerQuestion, None, id, || {
+        let body: QuestionAnswerBody = match request.json() {
+            Ok(body) => body,
+            Err(err) => {
+                return Response::json(
+                    400,
+                    json!({"error": err, "expected": {"answer": "the operator's answer"}}),
+                );
+            }
+        };
+        match shared.handle.answer_question(id, body.answer) {
+            Ok(()) => Response::json(200, json!({"answered": true, "question": id})),
+            Err(err) => Response::json(409, json!({"error": err.to_string()})),
+        }
+    })
+}
+
+/// `POST /link/questions/<id>/dismiss` — set a pending question aside without answering.
+fn dismiss_question(shared: &Shared, auth: &Auth, id: &str) -> Response {
+    guarded(shared, auth, Action::DismissQuestion, None, id, || {
+        shared.handle.dismiss_question(id);
+        Response::json(200, json!({"dismissed": true, "question": id}))
+    })
 }
 
 /// `GET /triggers`: the hook names something subscribes to. No sink wired means the route exists
