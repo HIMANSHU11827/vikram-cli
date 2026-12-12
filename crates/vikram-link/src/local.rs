@@ -644,6 +644,150 @@ impl Client {
         serde_json::from_value(rule).map_err(|e| format!("cannot read the removed rule: {e}"))
     }
 
+    /// Create a bot on the hosting runtime.
+    pub fn bot_create(
+        &self,
+        name: &str,
+        role: &str,
+        description: &str,
+    ) -> Result<vikram_contracts::BotId, String> {
+        let body = json!({ "name": name, "role": role, "description": description });
+        let reply = self.request("POST", "/link/bots", Some(&body))?;
+        reply
+            .get("bot")
+            .cloned()
+            .ok_or_else(|| "the hub's bot reply has no `bot`".to_owned())
+            .and_then(|id| {
+                serde_json::from_value(id).map_err(|e| format!("cannot read the new bot: {e}"))
+            })
+    }
+
+    fn bot_op(
+        &self,
+        bot: &vikram_contracts::BotId,
+        op: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, String> {
+        self.request("POST", &format!("/link/bots/{bot}/{op}"), body)
+    }
+
+    pub fn bot_rename(&self, bot: &vikram_contracts::BotId, name: &str) -> Result<(), String> {
+        self.bot_op(bot, "rename", Some(&json!({ "name": name })))?;
+        Ok(())
+    }
+
+    pub fn bot_set_role(&self, bot: &vikram_contracts::BotId, role: &str) -> Result<(), String> {
+        self.bot_op(bot, "role", Some(&json!({ "role": role })))?;
+        Ok(())
+    }
+
+    pub fn bot_set_soul(&self, bot: &vikram_contracts::BotId, soul: &str) -> Result<(), String> {
+        self.bot_op(bot, "soul", Some(&json!({ "soul": soul })))?;
+        Ok(())
+    }
+
+    pub fn bot_delete(&self, bot: &vikram_contracts::BotId) -> Result<(), String> {
+        self.bot_op(bot, "delete", None)?;
+        Ok(())
+    }
+
+    fn bot_session(&self, bot: &vikram_contracts::BotId, op: &str) -> Result<SessionId, String> {
+        let reply = self.bot_op(bot, op, None)?;
+        reply
+            .get("session")
+            .cloned()
+            .ok_or_else(|| "the hub's bot reply has no `session`".to_owned())
+            .and_then(|id| {
+                serde_json::from_value(id).map_err(|e| format!("cannot read the bot session: {e}"))
+            })
+    }
+
+    /// The bot's own conversation, opened on the hosting runtime.
+    pub fn bot_chat(&self, bot: &vikram_contracts::BotId) -> Result<SessionId, String> {
+        self.bot_session(bot, "chat")
+    }
+
+    /// A fresh conversation for the bot, opened on the hosting runtime.
+    pub fn bot_new_chat(&self, bot: &vikram_contracts::BotId) -> Result<SessionId, String> {
+        self.bot_session(bot, "new-chat")
+    }
+
+    /// Pause, resume or stop a bot (`control` is one of those words).
+    pub fn control_bot(&self, bot: &vikram_contracts::BotId, control: &str) -> Result<(), String> {
+        self.bot_op(bot, "control", Some(&json!({ "control": control })))?;
+        Ok(())
+    }
+
+    /// Create a HIVE roster on the hosting runtime.
+    pub fn hive_roster_create(&self, name: &str) -> Result<(), String> {
+        self.request("POST", "/link/hives", Some(&json!({ "name": name })))?;
+        Ok(())
+    }
+
+    /// Every HIVE roster on the hosting runtime.
+    pub fn hive_roster_list(&self) -> Result<Vec<vikram_runtime::hive_roster::HiveRoster>, String> {
+        let body = self.request("GET", "/link/hives", None)?;
+        let rows = body
+            .get("rosters")
+            .cloned()
+            .ok_or_else(|| "the hub's hive reply has no `rosters`".to_owned())?;
+        serde_json::from_value(rows).map_err(|e| format!("cannot read the rosters: {e}"))
+    }
+
+    /// One HIVE roster by name, when the hosting runtime has it.
+    pub fn hive_roster_get(
+        &self,
+        name: &str,
+    ) -> Result<Option<vikram_runtime::hive_roster::HiveRoster>, String> {
+        match self.request("POST", "/link/hives/get", Some(&json!({ "name": name }))) {
+            Ok(reply) => {
+                let roster = reply
+                    .get("roster")
+                    .cloned()
+                    .ok_or_else(|| "the hub's hive reply has no `roster`".to_owned())?;
+                serde_json::from_value(roster)
+                    .map(Some)
+                    .map_err(|e| format!("cannot read the roster: {e}"))
+            }
+            Err(err) if err.contains("404") => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Take a bot out of a roster on the hosting runtime.
+    pub fn hive_roster_remove_member(
+        &self,
+        roster: &str,
+        bot: &vikram_contracts::BotId,
+    ) -> Result<(), String> {
+        self.request(
+            "POST",
+            "/link/hives/remove-member",
+            Some(&json!({ "roster": roster, "bot": bot })),
+        )?;
+        Ok(())
+    }
+
+    /// Delete a HIVE roster on the hosting runtime.
+    pub fn hive_roster_delete(&self, name: &str) -> Result<(), String> {
+        self.request("POST", "/link/hives/delete", Some(&json!({ "name": name })))?;
+        Ok(())
+    }
+
+    /// Mark a background task done (or failed, per its state) on the hosting runtime.
+    pub fn complete_task(
+        &self,
+        id: &str,
+        state: &vikram_runtime::types::TaskState,
+    ) -> Result<(), String> {
+        self.request(
+            "POST",
+            "/link/tasks/complete",
+            Some(&json!({ "id": id, "state": state })),
+        )?;
+        Ok(())
+    }
+
     /// The live event stream. The thread ends when the stream closes, the hub goes away, or the
     /// receiver is dropped. A full queue parks the reader and lets the server's own lag accounting
     /// report the gap, exactly as the in-process feed does.

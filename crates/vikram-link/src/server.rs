@@ -349,6 +349,19 @@ fn route_reads_body(method: &str, segments: &[&str]) -> bool {
             | ("POST", ["sessions", _, "compact"])
             | ("POST", ["sessions", _, "allow"])
             | ("POST", ["link", "allowlist", "remove"])
+            | ("POST", ["link", "bots"])
+            | ("POST", ["link", "bots", _, "rename"])
+            | ("POST", ["link", "bots", _, "role"])
+            | ("POST", ["link", "bots", _, "soul"])
+            | ("POST", ["link", "bots", _, "delete"])
+            | ("POST", ["link", "bots", _, "chat"])
+            | ("POST", ["link", "bots", _, "new-chat"])
+            | ("POST", ["link", "bots", _, "control"])
+            | ("POST", ["link", "hives"])
+            | ("POST", ["link", "hives", "get"])
+            | ("POST", ["link", "hives", "remove-member"])
+            | ("POST", ["link", "hives", "delete"])
+            | ("POST", ["link", "tasks", "complete"])
             | ("POST", ["link", "questions", _, "answer"])
             | ("POST", ["link", "questions", _, "dismiss"])
             | ("POST", ["sessions"])
@@ -572,6 +585,26 @@ fn route(request: &Request, shared: &Shared) -> Response {
         ),
         ("POST", ["sessions", id, "allow"]) => allow(shared, &auth, id, request),
         ("POST", ["link", "allowlist", "remove"]) => unallow(shared, &auth, request),
+        ("POST", ["link", "bots"]) => bot_create(shared, &auth, request),
+        ("POST", ["link", "bots", id, "rename"]) => bot_op(shared, &auth, id, "rename", request),
+        ("POST", ["link", "bots", id, "role"]) => bot_op(shared, &auth, id, "role", request),
+        ("POST", ["link", "bots", id, "soul"]) => bot_op(shared, &auth, id, "soul", request),
+        ("POST", ["link", "bots", id, "delete"]) => bot_op(shared, &auth, id, "delete", request),
+        ("POST", ["link", "bots", id, "chat"]) => bot_op(shared, &auth, id, "chat", request),
+        ("POST", ["link", "bots", id, "new-chat"]) => {
+            bot_op(shared, &auth, id, "new-chat", request)
+        }
+        ("POST", ["link", "bots", id, "control"]) => bot_op(shared, &auth, id, "control", request),
+        ("POST", ["link", "hives"]) => hive_create(shared, &auth, request),
+        ("GET", ["link", "hives"]) => {
+            guarded(shared, &auth, Action::ManageHives, None, "hives", || {
+                Response::json(200, json!({"rosters": shared.handle.hive_roster_list()}))
+            })
+        }
+        ("POST", ["link", "hives", "get"]) => hive_get(shared, &auth, request),
+        ("POST", ["link", "hives", "remove-member"]) => hive_remove_member(shared, &auth, request),
+        ("POST", ["link", "hives", "delete"]) => hive_delete(shared, &auth, request),
+        ("POST", ["link", "tasks", "complete"]) => complete_task(shared, &auth, request),
         ("POST", ["sessions", id, "cancel"]) => cancel(shared, &auth, id),
         ("GET", ["link", "mode"]) => guarded(shared, &auth, Action::ReadMode, None, "mode", || {
             read_mode(shared)
@@ -1512,6 +1545,216 @@ fn unallow(shared: &Shared, auth: &Auth, request: &Request) -> Response {
             }
         },
     )
+}
+
+#[derive(Deserialize)]
+struct BotCreateBody {
+    name: String,
+    role: String,
+    #[serde(default)]
+    description: String,
+}
+
+/// `POST /link/bots` — create a bot: a named saved agent with its own conversation.
+fn bot_create(shared: &Shared, auth: &Auth, request: &Request) -> Response {
+    guarded(shared, auth, Action::ManageBots, None, "bots", || {
+        let body: BotCreateBody = match request.json() {
+            Ok(body) => body,
+            Err(err) => {
+                return Response::json(
+                    400,
+                    json!({"error": err, "expected": {"name": "bot name", "role": "bot role", "description": "optional"}}),
+                );
+            }
+        };
+        match shared
+            .handle
+            .bot_create(&body.name, &body.role, &body.description)
+        {
+            Ok(id) => Response::json(201, json!({"bot": id})),
+            Err(err) => Response::json(409, json!({"error": err.to_string()})),
+        }
+    })
+}
+
+#[derive(Deserialize)]
+struct BotFieldBody {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    soul: Option<String>,
+    #[serde(default)]
+    control: Option<String>,
+}
+
+/// The per-bot verbs (`rename`, `role`, `soul`, `delete`, `chat`, `new-chat`, `control`)
+/// behind one dispatch, each parsing just the field it needs.
+fn bot_op(shared: &Shared, auth: &Auth, id: &str, op: &str, request: &Request) -> Response {
+    let bot = vikram_contracts::BotId::new(id);
+    guarded(shared, auth, Action::ManageBots, None, id, || {
+        let body: BotFieldBody = if request.body.is_empty() {
+            BotFieldBody {
+                name: None,
+                role: None,
+                soul: None,
+                control: None,
+            }
+        } else {
+            match request.json() {
+                Ok(body) => body,
+                Err(err) => return Response::json(400, json!({"error": err})),
+            }
+        };
+        let handle = &shared.handle;
+        let done = |session: Option<SessionId>| match session {
+            Some(session) => Response::json(200, json!({"bot": id, "session": session})),
+            None => Response::json(200, json!({"bot": id})),
+        };
+        let result: Result<Option<SessionId>, vikram_runtime::RuntimeError> = match op {
+            "rename" => match body.name {
+                Some(name) => handle.bot_rename(&bot, &name).map(|()| None),
+                None => return Response::json(400, json!({"error": "`name` is required"})),
+            },
+            "role" => match body.role {
+                Some(role) => handle.bot_set_role(&bot, &role).map(|()| None),
+                None => return Response::json(400, json!({"error": "`role` is required"})),
+            },
+            "soul" => match body.soul {
+                Some(soul) => handle.bot_set_soul(&bot, &soul).map(|()| None),
+                None => return Response::json(400, json!({"error": "`soul` is required"})),
+            },
+            "delete" => handle.bot_delete(&bot).map(|()| None),
+            "chat" => handle.bot_chat(&bot).map(Some),
+            "new-chat" => handle.bot_new_chat(&bot).map(Some),
+            "control" => {
+                let control = match body.control.as_deref() {
+                    Some("pause") | Some("Pause") => vikram_runtime::BotControl::Pause,
+                    Some("resume") | Some("Resume") => vikram_runtime::BotControl::Resume,
+                    Some("stop") | Some("Stop") => vikram_runtime::BotControl::Stop,
+                    _ => {
+                        return Response::json(
+                            400,
+                            json!({"error": "control must be pause, resume or stop"}),
+                        );
+                    }
+                };
+                handle.control_bot(&bot, control).map(|()| None)
+            }
+            _ => return Response::json(400, json!({"error": format!("unknown bot op `{op}`")})),
+        };
+        match result {
+            Ok(session) => done(session),
+            Err(err) => Response::json(409, json!({"error": err.to_string()})),
+        }
+    })
+}
+
+#[derive(Deserialize)]
+struct HiveNameBody {
+    name: String,
+}
+
+/// `POST /link/hives` — create a HIVE roster.
+fn hive_create(shared: &Shared, auth: &Auth, request: &Request) -> Response {
+    guarded(shared, auth, Action::ManageHives, None, "hives", || {
+        let body: HiveNameBody = match request.json() {
+            Ok(body) => body,
+            Err(err) => {
+                return Response::json(
+                    400,
+                    json!({"error": err, "expected": {"name": "roster name"}}),
+                );
+            }
+        };
+        match shared.handle.hive_roster_create(body.name) {
+            Ok(()) => Response::json(201, json!({"created": true})),
+            Err(err) => Response::json(409, json!({"error": err.to_string()})),
+        }
+    })
+}
+
+/// `POST /link/hives/get` — read one roster by name, or a 404 that says so.
+fn hive_get(shared: &Shared, auth: &Auth, request: &Request) -> Response {
+    guarded(shared, auth, Action::ManageHives, None, "hives", || {
+        let body: HiveNameBody = match request.json() {
+            Ok(body) => body,
+            Err(err) => return Response::json(400, json!({"error": err})),
+        };
+        match shared.handle.hive_roster_get(body.name.clone()) {
+            Some(roster) => Response::json(200, json!({"roster": roster})),
+            None => Response::json(
+                404,
+                json!({"error": format!("no hive roster `{}`", body.name)}),
+            ),
+        }
+    })
+}
+
+#[derive(Deserialize)]
+struct HiveRemoveBody {
+    roster: String,
+    bot: vikram_contracts::BotId,
+}
+
+/// `POST /link/hives/remove-member` — take a bot out of a roster.
+fn hive_remove_member(shared: &Shared, auth: &Auth, request: &Request) -> Response {
+    guarded(shared, auth, Action::ManageHives, None, "hives", || {
+        let body: HiveRemoveBody = match request.json() {
+            Ok(body) => body,
+            Err(err) => {
+                return Response::json(
+                    400,
+                    json!({"error": err, "expected": {"roster": "roster name", "bot": "bot id"}}),
+                );
+            }
+        };
+        match shared
+            .handle
+            .hive_roster_remove_member(body.roster, body.bot)
+        {
+            Ok(()) => Response::json(200, json!({"removed": true})),
+            Err(err) => Response::json(409, json!({"error": err.to_string()})),
+        }
+    })
+}
+
+/// `POST /link/hives/delete` — delete a roster whole.
+fn hive_delete(shared: &Shared, auth: &Auth, request: &Request) -> Response {
+    guarded(shared, auth, Action::ManageHives, None, "hives", || {
+        let body: HiveNameBody = match request.json() {
+            Ok(body) => body,
+            Err(err) => return Response::json(400, json!({"error": err})),
+        };
+        match shared.handle.hive_roster_delete(body.name) {
+            Ok(()) => Response::json(200, json!({"deleted": true})),
+            Err(err) => Response::json(409, json!({"error": err.to_string()})),
+        }
+    })
+}
+
+#[derive(Deserialize)]
+struct CompleteTaskBody {
+    id: String,
+    state: vikram_runtime::types::TaskState,
+}
+
+/// `POST /link/tasks/complete` — mark a background task done (or failed, per its state).
+fn complete_task(shared: &Shared, auth: &Auth, request: &Request) -> Response {
+    guarded(shared, auth, Action::ManageTasks, None, "tasks", || {
+        let body: CompleteTaskBody = match request.json() {
+            Ok(body) => body,
+            Err(err) => {
+                return Response::json(
+                    400,
+                    json!({"error": err, "expected": {"id": "task id", "state": "task state"}}),
+                );
+            }
+        };
+        shared.handle.complete_task(&body.id, body.state);
+        Response::json(200, json!({"task": body.id, "state": body.state}))
+    })
 }
 
 /// `GET /triggers`: the hook names something subscribes to. No sink wired means the route exists

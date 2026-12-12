@@ -72,6 +72,13 @@ pub enum Action {
     /// that outlive the decision, so only the owner admin token may — the same gate as
     /// persisting an approval answer.
     ManageAllowlist,
+    /// Create, rename, re-role, delete and drive the runtime's bots. Owner and root
+    /// assistant only: a bot token managing other bots would be an escalation.
+    ManageBots,
+    /// Create, inspect, empty and delete HIVE rosters. Same gate as bots.
+    ManageHives,
+    /// Complete a background task. Same gate as bots.
+    ManageTasks,
     ListApprovals,
     /// Answering an approval. `persist` is the difference between one decision and a durable rule.
     AnswerApproval {
@@ -115,6 +122,9 @@ impl Action {
             Action::ExportSession => "export",
             Action::ReadAllowlist => "allowlist",
             Action::ManageAllowlist => "manage-allowlist",
+            Action::ManageBots => "bots",
+            Action::ManageHives => "hives",
+            Action::ManageTasks => "tasks",
             Action::ListApprovals => "approvals",
             Action::AnswerApproval { persist: false } => "answer-approval",
             Action::AnswerApproval { persist: true } => "keep-approval",
@@ -153,6 +163,9 @@ impl Action {
             Action::ExportSession => "export a session transcript",
             Action::ReadAllowlist => "read the allow-list",
             Action::ManageAllowlist => "change the allow-list",
+            Action::ManageBots => "manage bots",
+            Action::ManageHives => "manage hives",
+            Action::ManageTasks => "complete tasks",
             Action::ListApprovals => "list approvals",
             Action::AnswerApproval { persist: false } => "answer an approval",
             Action::AnswerApproval { persist: true } => "keep an approval as a durable rule",
@@ -268,7 +281,10 @@ pub fn authorize(
         | Action::ReadSnapshot
         | Action::ReadCatalogue
         | Action::ExportSession
-        | Action::ReadAllowlist => match tier {
+        | Action::ReadAllowlist
+        | Action::ManageBots
+        | Action::ManageHives
+        | Action::ManageTasks => match tier {
             Tier::Admin | Tier::Main => Ok(()),
             _ => Err(forbidden(
                 tier,
@@ -438,6 +454,21 @@ mod tests {
         );
         assert!(!can("main", Action::ManageAllowlist, None));
         assert!(!can("read", Action::ManageAllowlist, None));
+    }
+
+    #[test]
+    fn bots_hives_and_tasks_belong_to_main_and_admin() {
+        for action in [Action::ManageBots, Action::ManageHives, Action::ManageTasks] {
+            assert!(can("admin", action, None), "admin may {}", action.as_str());
+            assert!(can("main", action, None), "main may {}", action.as_str());
+            for tier in ["bots", "bot:alpha", "team", "team:alpha", "read"] {
+                assert!(
+                    !can(tier, action, None),
+                    "`{tier}` may not {}",
+                    action.as_str()
+                );
+            }
+        }
     }
 
     #[test]
