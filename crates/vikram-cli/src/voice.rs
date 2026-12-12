@@ -504,6 +504,11 @@ pub(crate) fn apply_setting(
         "cactus_enabled" => set_field(&mut config.cactus_enabled, parse_bool(key, value)?, |v| {
             v.to_string()
         }),
+        // Energy-triggered barge-in (companion ears). Opt-in on purpose: on open speakers
+        // the microphone hears the reply itself, so this is a headphones switch.
+        "barge_in" => set_field(&mut config.barge_in, parse_bool(key, value)?, |v| {
+            v.to_string()
+        }),
         "capture_helper" => set_field(
             &mut config.capture_helper,
             required_text(key, value)?,

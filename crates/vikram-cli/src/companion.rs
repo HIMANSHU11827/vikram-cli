@@ -359,6 +359,11 @@ const LISTENING_LEVEL: f32 = 0.6;
 #[cfg(target_os = "linux")]
 const SPEAKING_LEVEL: f32 = 1.0;
 
+/// How long microphone energy must stay over the barge gate before it counts as the
+/// operator talking over the reply shaped like a word, not a cough or a keypress.
+#[cfg(target_os = "linux")]
+const BARGE_SUSTAIN: Duration = Duration::from_millis(200);
+
 /// The companion's voice: every committed assistant reply on the bus is read out by the same local
 /// engine the terminal uses, so the sphere is something you talk to and not only a thing you watch.
 ///
@@ -551,9 +556,15 @@ fn presence_for(config: &Config) -> Option<crate::presence::Presence> {
 pub fn ears(
     handle: &vikram_runtime::RuntimeHandle,
     levels: Arc<VoiceLevels>,
+    speech_cancel: SpeechCancel,
 ) -> Result<std::thread::JoinHandle<()>, String> {
     let presence = presence_for(&handle.config());
-    ears_backend(SessionBackend::Runtime(handle.clone()), presence, levels)
+    ears_backend(
+        SessionBackend::Runtime(handle.clone()),
+        presence,
+        levels,
+        speech_cancel,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -561,11 +572,13 @@ fn ears_hub(
     client: &HubClient,
     config: &Config,
     levels: Arc<VoiceLevels>,
+    speech_cancel: SpeechCancel,
 ) -> Result<std::thread::JoinHandle<()>, String> {
     ears_backend(
         SessionBackend::Hub(client.clone()),
         presence_for(config),
         levels,
+        speech_cancel,
     )
 }
 
@@ -574,6 +587,7 @@ fn ears_backend(
     backend: SessionBackend,
     presence: Option<crate::presence::Presence>,
     levels: Arc<VoiceLevels>,
+    speech_cancel: SpeechCancel,
 ) -> Result<std::thread::JoinHandle<()>, String> {
     std::thread::Builder::new()
         .name("vikram-companion-ears".to_owned())
@@ -586,6 +600,10 @@ fn ears_backend(
                 }
             };
             let mut config = config;
+            // Read before `voice_on` and the move into the session: barge-in is the
+            // operator's opt-in (`voice.barge_in`), never forced with the voice switches.
+            let barge_in = config.barge_in;
+            let barge_gate = config.rms_threshold * 2.0;
             voice_on(&mut config);
             let mut voice = match vikram_voice::VoiceSession::start(config) {
                 Ok(session) => session,
@@ -616,28 +634,63 @@ fn ears_backend(
                 }
                 // A cancel from the previous reply must not silence the next utterance.
                 stop.reset();
-                // Never capture over Vikram's own voice: the speaker thread runs
-                // concurrently in this topology, and speech heard over TTS is as
-                // likely the reply echoing off the room as the operator — submitting
-                // it would turn the sphere's answer into the next question.
-                while own_voice_audible(&levels) {
+                // Never capture over Vikram's own voice — unless barge-in is on, in which
+                // case capturing during playback is the point: sustained energy over the
+                // reply stops it (see the level tap below). Without it, speech heard over
+                // TTS is as likely the reply echoing off the room as the operator, and
+                // submitting it would turn the sphere's answer into the next question.
+                while !barge_in && own_voice_audible(&levels) {
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 levels.set_listening(LISTENING_LEVEL);
                 // Latched during capture: speech can start and finish inside one
                 // utterance, so checking only afterwards would miss the overlap.
                 let mut overlapped = false;
-                let heard = voice.listen_live(|_| {
-                    overlapped |= own_voice_audible(&levels);
-                });
+                let mut barged = false;
+                let mut above_since: Option<std::time::Instant> = None;
+                let heard = if barge_in {
+                    voice.listen_live_tapped(
+                        |_| {
+                            overlapped |= own_voice_audible(&levels);
+                        },
+                        |rms| {
+                            if barged || !own_voice_audible(&levels) {
+                                return;
+                            }
+                            if rms > barge_gate {
+                                let started =
+                                    above_since.get_or_insert_with(std::time::Instant::now);
+                                if started.elapsed() >= BARGE_SUSTAIN {
+                                    if let Some(token) = speech_cancel
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .clone()
+                                    {
+                                        token.cancel();
+                                    }
+                                    barged = true;
+                                    eprintln!("companion: barge-in — reply stopped, listening");
+                                }
+                            } else {
+                                above_since = None;
+                            }
+                        },
+                    )
+                } else {
+                    voice.listen_live(|_| {
+                        overlapped |= own_voice_audible(&levels);
+                    })
+                };
                 levels.set_listening(0.0);
                 match heard {
                     Ok(Some(heard)) if !heard.trim().is_empty() => {
                         last_error = None;
                         // Speech began while we listened (a reply to a turn from
                         // elsewhere): what was heard may be our own voice, so it is
-                        // dropped rather than answered.
-                        if overlapped || own_voice_audible(&levels) {
+                        // dropped rather than answered — unless this take barged in, in
+                        // which case the energy that stopped the reply is the operator
+                        // by definition of the opt-in, and the take is theirs.
+                        if !barged && (overlapped || own_voice_audible(&levels)) {
                             eprintln!(
                                 "companion: speech heard over Vikram's own voice; not submitting it"
                             );
@@ -857,7 +910,7 @@ fn attached(
     if let Err(error) = speaker_hub(&client, Arc::clone(&voice), speech_cancel.clone()) {
         eprintln!("companion: {error}");
     }
-    if let Err(error) = ears_hub(&client, &config, voice.clone()) {
+    if let Err(error) = ears_hub(&client, &config, voice.clone(), speech_cancel.clone()) {
         eprintln!("companion: {error}");
     }
     let control = match controller_hub(&client, &config, speech_cancel) {
@@ -901,7 +954,7 @@ fn standalone(
     if let Err(error) = speaker(&runtime.handle(), Arc::clone(&voice), speech_cancel.clone()) {
         eprintln!("companion: {error}");
     }
-    if let Err(error) = ears(&runtime.handle(), voice.clone()) {
+    if let Err(error) = ears(&runtime.handle(), voice.clone(), speech_cancel.clone()) {
         eprintln!("companion: {error}");
     }
     let control = match controller(&runtime.handle(), speech_cancel) {
