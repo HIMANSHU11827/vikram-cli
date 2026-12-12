@@ -69,6 +69,12 @@ OS users cannot read them. An account's terminal also does not inherit the opera
 `VIKRAM_LINK_TOKEN` or `VIKRAM_HUB` switch: it may not reach the operator's hub credential, and a
 stray switch in the server's environment cannot turn the account's own hub off.
 
+The copied config is pinned to the account's own `workspace/` on every spawn. Without that, an
+absolute `workspace_root` in the operator's config (or a `.git` above `accounts/`, which project
+root detection would climb to) would put every account in one shared tree regardless of its working
+directory. If the account home or workspace is a symlink, or cannot be created or restricted, the
+terminal is refused rather than started in the operator's home.
+
 This is separation of Vikram's state, **not an OS sandbox**: every account's TUI still runs as the
 same host user, so a shell command can read anything that user can read. Real containment needs a
 separate OS user, container, or VM per account.
