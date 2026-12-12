@@ -103,6 +103,9 @@ pub enum Action {
     SetModel,
     /// Refresh the model list from the provider. Admin/main, like reading panels.
     RefreshModels,
+    /// Reload the runtime's configuration from disk (model/provider rewiring included).
+    /// Owner admin only, like the provider verbs it can trigger.
+    ReloadConfig,
     ListApprovals,
     /// Answering an approval. `persist` is the difference between one decision and a durable rule.
     AnswerApproval {
@@ -159,6 +162,7 @@ impl Action {
             Action::ManageProvider => "provider",
             Action::SetModel => "set-model",
             Action::RefreshModels => "refresh-models",
+            Action::ReloadConfig => "reload-config",
             Action::ListApprovals => "approvals",
             Action::AnswerApproval { persist: false } => "answer-approval",
             Action::AnswerApproval { persist: true } => "keep-approval",
@@ -210,6 +214,7 @@ impl Action {
             Action::ManageProvider => "rewire the provider",
             Action::SetModel => "switch a session's model",
             Action::RefreshModels => "refresh the model list",
+            Action::ReloadConfig => "reload the configuration",
             Action::ListApprovals => "list approvals",
             Action::AnswerApproval { persist: false } => "answer an approval",
             Action::AnswerApproval { persist: true } => "keep an approval as a durable rule",
@@ -346,7 +351,8 @@ pub fn authorize(
         | Action::ManageMemory
         | Action::ManageMcp
         | Action::ManageTools
-        | Action::ManageProvider => match tier {
+        | Action::ManageProvider
+        | Action::ReloadConfig => match tier {
             Tier::Admin if is_owner => Ok(()),
             Tier::Admin => Err(forbidden(
                 tier,
@@ -549,6 +555,7 @@ mod tests {
             Action::ManageMcp,
             Action::ManageTools,
             Action::ManageProvider,
+            Action::ReloadConfig,
         ] {
             assert!(
                 authorize(&admin, true, action, None).is_ok(),

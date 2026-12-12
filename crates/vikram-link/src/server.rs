@@ -404,6 +404,7 @@ fn route_reads_body(method: &str, segments: &[&str]) -> bool {
             | ("POST", ["link", "tools", _, "disable"])
             | ("POST", ["link", "provider"])
             | ("POST", ["link", "models", "refresh"])
+            | ("POST", ["link", "config", "reload"])
             | ("POST", ["sessions", _, "model"])
             | ("POST", ["link", "questions", _, "answer"])
             | ("POST", ["link", "questions", _, "dismiss"])
@@ -701,6 +702,17 @@ fn route(request: &Request, shared: &Shared) -> Response {
             })
         }
         ("POST", ["sessions", id, "model"]) => set_model(shared, &auth, id, request),
+        ("POST", ["link", "config", "reload"]) => guarded(
+            shared,
+            &auth,
+            Action::ReloadConfig,
+            None,
+            "config",
+            || match shared.handle.reload_config() {
+                Ok(()) => Response::json(200, json!({"reloaded": true})),
+                Err(err) => Response::json(409, json!({"error": err.to_string()})),
+            },
+        ),
         ("POST", ["sessions", id, "cancel"]) => cancel(shared, &auth, id),
         ("GET", ["link", "mode"]) => guarded(shared, &auth, Action::ReadMode, None, "mode", || {
             read_mode(shared)

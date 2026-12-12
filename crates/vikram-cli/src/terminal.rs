@@ -591,7 +591,7 @@ impl TuiBackend {
     fn reload_config(&self) -> vikram_runtime::Result<()> {
         match self {
             Self::Local(handle) => handle.reload_config(),
-            Self::Hub(_) => Ok(()),
+            Self::Hub(client) => client.reload_config().map_err(hub_err),
         }
     }
 

@@ -1129,6 +1129,12 @@ impl Client {
         Ok(())
     }
 
+    /// Reload the hosting runtime's configuration from disk.
+    pub fn reload_config(&self) -> Result<(), String> {
+        self.request("POST", "/link/config/reload", None)?;
+        Ok(())
+    }
+
     /// The live event stream. The thread ends when the stream closes, the hub goes away, or the
     /// receiver is dropped. A full queue parks the reader and lets the server's own lag accounting
     /// report the gap, exactly as the in-process feed does.
