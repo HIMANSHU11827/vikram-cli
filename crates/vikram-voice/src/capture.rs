@@ -327,7 +327,12 @@ fn dead_audio(samples: &[i16], sample_rate: u32) -> Option<&'static str> {
 
 /// The verdict on a finished take. An empty take is a device fault only when the dead head was
 /// stripped from it; otherwise the device simply handed back nothing, which is the same fault
-/// with nothing to strip.
+/// with nothing to strip. A take of nothing but exact zeros is the same fault in its quiet
+/// shape: a live microphone in a silent room still delivers its own noise, so a whole take
+/// at zero is a suspended or muted device handing back nothing, and naming it a device fault
+/// (rather than "no speech") is what lets the caller retry with a fresh stream instead of
+/// reporting a silent operator. Head chunks are judged by [`dead_audio`] alone, so zero runs
+/// inside an otherwise live take still pass.
 fn dead_take(pcm: &[i16], stripped: bool, sample_rate: u32) -> Option<&'static str> {
     if pcm.is_empty() {
         return Some(if stripped {
@@ -335,6 +340,12 @@ fn dead_take(pcm: &[i16], stripped: bool, sample_rate: u32) -> Option<&'static s
         } else {
             "the input device delivered no samples"
         });
+    }
+    if pcm.iter().all(|sample| *sample == 0) {
+        return Some(
+            "the input device delivered only silence: every sample is zero, as a suspended \
+             or muted device does; no microphone noise arrived at all",
+        );
     }
     dead_audio(pcm, sample_rate)
 }
@@ -1134,6 +1145,27 @@ mod tests {
         assert!(stripped.contains("artefact"), "{stripped}");
         let plain = dead_take(&[], false, 16_000).expect("an empty take is an error");
         assert!(plain.contains("no samples"), "{plain}");
+    }
+
+    #[test]
+    fn an_all_zero_take_is_a_suspended_device_not_a_silent_operator() {
+        let take = vec![0_i16; 16_000];
+        let why = dead_take(&take, false, 16_000)
+            .expect("a whole take of exact zeros is a device fault, not a quiet room");
+        assert!(why.contains("every sample is zero"), "{why}");
+        // The head-strip path keeps its own verdict: exact zeros are not dead *audio*.
+        assert!(dead_audio(&take, 16_000).is_none());
+    }
+
+    #[test]
+    fn a_take_with_mic_noise_around_silence_is_accepted() {
+        // A live microphone in a quiet room: mostly near-zero, never exactly zero
+        // throughout. That take is silence the operator chose, and stays one.
+        let mut take = vec![0_i16; 16_000];
+        for (index, sample) in take.iter_mut().enumerate() {
+            *sample = ((index % 7) as i16) - 3;
+        }
+        assert!(dead_take(&take, false, 16_000).is_none());
     }
 
     #[test]

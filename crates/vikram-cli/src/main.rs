@@ -1274,7 +1274,7 @@ enum ConfigAction {
     /// Write a default configuration file if none exists.
     Init,
     /// Set one settings key — the same table `vikram presets create --set` documents:
-    /// model, base_url, api_key_env, provider, fallback_model, fallback_endpoints,
+    /// model, base_url, api_key_env, provider, providers, fallback_model, fallback_endpoints,
     /// memory_provider, mode, thinking, title_model, workspace_root, context_window,
     /// max_steps, max_output_tokens, ascii_fallback, stream_silence_secs,
     /// learning_review_every, memory_nudge_interval, context.*, search.*, companion.

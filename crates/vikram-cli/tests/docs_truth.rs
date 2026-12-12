@@ -87,9 +87,9 @@ fn the_counts_the_docs_quote_are_the_counts_the_code_holds() {
         commands, 50,
         "the command table changed; update docs/tui.md"
     );
-    assert_eq!(hooks, 17, "a hook point was added or removed");
+    assert_eq!(hooks, 18, "a hook point was added or removed");
     assert_eq!(stages, 10, "a stage point was added or removed");
-    assert_eq!(crates, 23, "a workspace crate was added or removed");
+    assert_eq!(crates, 24, "a workspace crate was added or removed");
 
     let readme = read("README.md");
     assert_has(

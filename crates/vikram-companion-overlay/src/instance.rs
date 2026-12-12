@@ -152,6 +152,24 @@ pub fn live(pid: u32) -> bool {
     }
 }
 
+/// How long [`claim`] waits for a `SIGTERM`ed instance to disappear before proceeding
+/// anyway. Bounded so an instance that ignores the signal delays a launch by at most
+/// this, never indefinitely.
+const REPLACED_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Poll [`live`] until `pid` is gone or [`REPLACED_GRACE`] elapses. Returns whether it
+/// is gone. A pid that was never a sphere — or is already gone — returns at once.
+fn wait_until_gone(pid: u32) -> bool {
+    let started = std::time::Instant::now();
+    while live(pid) {
+        if started.elapsed() >= REPLACED_GRACE {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    true
+}
+
 /// Whether `pid` is a running overlay.
 ///
 /// Outside Linux there is no `/proc` to compare a pid against: `std` offers no way to ask whether a
@@ -223,6 +241,10 @@ pub fn claim() -> Claim {
                     "vikram-companion-overlay: cannot stop instance {recorded}, which may still be \
                      on screen"
                 );
+            } else {
+                // Give the old surface a bounded moment to leave before ours is created,
+                // so two spheres never share the screen (or the pin) at once.
+                wait_until_gone(recorded);
             }
             stopped.then_some(recorded)
         }
@@ -403,6 +425,18 @@ mod tests {
         assert!(
             !is_overlay_cmdline(b"/usr/bin/vikram\0\0"),
             "the bare CLI is the terminal, not a sphere"
+        );
+    }
+
+    #[test]
+    fn waiting_for_a_gone_pid_returns_at_once() {
+        // Neither pid is a live sphere, so the grace wait must not spend its budget.
+        let started = std::time::Instant::now();
+        assert!(wait_until_gone(0));
+        assert!(wait_until_gone(u32::MAX));
+        assert!(
+            started.elapsed() < REPLACED_GRACE,
+            "a pid that is not live must not be waited on"
         );
     }
 

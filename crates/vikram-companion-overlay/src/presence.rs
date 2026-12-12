@@ -530,6 +530,8 @@ mod tests {
             thinking: true,
             until_ms: None,
             connected: true,
+            emote: Default::default(),
+            last_event_ms: None,
         };
         assert!(busy(Some(&thinking), false, 10));
 
@@ -538,6 +540,8 @@ mod tests {
             thinking: false,
             until_ms: None,
             connected: true,
+            emote: Default::default(),
+            last_event_ms: None,
         };
         assert!(busy(Some(&approval), false, 10));
 
@@ -546,6 +550,8 @@ mod tests {
             thinking: false,
             until_ms: Some(2_500),
             connected: true,
+            emote: Default::default(),
+            last_event_ms: None,
         };
         assert!(busy(Some(&upset_hold), false, 2_499));
         assert!(!busy(Some(&upset_hold), false, 2_500));
@@ -564,6 +570,8 @@ mod tests {
             thinking: true,
             until_ms: None,
             connected: false,
+            emote: Default::default(),
+            last_event_ms: None,
         };
         assert!(!busy(Some(&stale), false, 10));
         assert!(!busy(Some(&BridgeState::disconnected()), false, 10));

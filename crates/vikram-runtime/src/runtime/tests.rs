@@ -81,6 +81,55 @@ async fn a_selected_project_moves_the_tool_root_and_the_policy_floor() {
     );
 }
 
+/// The session-root memo serves the resolved root on every call until
+/// `sync_session_root` — the turn-start refresh the turn loop runs before its first
+/// provider step — drops it, so a `project select` becomes visible there and not
+/// mid-turn. Disconnecting re-resolves the same way through the sync.
+#[tokio::test]
+async fn session_root_is_memoized_until_sync_session_root_refreshes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let _home = isolated_home(dir.path());
+    let boot = dir.path().join("boot");
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&boot).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    let runtime = Runtime::start(config_for(&boot)).await.unwrap();
+    let handle = runtime.handle();
+    let session = handle.create_session(Some("project".into())).unwrap();
+    let inner = &handle.inner;
+
+    // The first resolution populates the memo.
+    let boot_root = std::fs::canonicalize(&boot).unwrap();
+    assert_eq!(inner.session_root(&session), boot_root);
+
+    // Binding a project in the store does not move the memoized root on its own...
+    inner.workspace.select_project(&session, &project).unwrap();
+    assert_eq!(
+        inner.session_root(&session),
+        boot_root,
+        "the memoized root stands until the sync refreshes it"
+    );
+
+    // ...but the sync (run at every turn start) re-resolves it.
+    inner.sync_session_root(&session);
+    let project_root = std::fs::canonicalize(&project).unwrap();
+    assert_eq!(inner.session_root(&session), project_root);
+
+    // Disconnecting takes the same path back: memoized until synced, then the session's
+    // own workspace.
+    inner.workspace.disconnect_project(&session).unwrap();
+    assert_eq!(inner.session_root(&session), project_root);
+    inner.sync_session_root(&session);
+    let workspace = inner
+        .workspace
+        .session_workspace(&session)
+        .expect("disconnect restores the session workspace");
+    assert_eq!(
+        inner.session_root(&session),
+        std::fs::canonicalize(&workspace).unwrap()
+    );
+}
+
 #[tokio::test]
 async fn startup_creates_a_session_and_reports_real_metrics() {
     let dir = tempfile::tempdir().unwrap();
@@ -2111,6 +2160,7 @@ impl Provider for NamingProvider {
         let events = vec![
             crate::provider::ProviderEvent::TextDelta(self.answer.clone()),
             crate::provider::ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: None,
                 output_tokens: Some(1),
             },
@@ -2577,6 +2627,28 @@ async fn reload_config_picks_up_a_changed_model_from_disk() {
 
     handle.reload_config().unwrap();
     assert_eq!(handle.config().model, "reloaded-model");
+    assert_eq!(
+        handle.inner.model(),
+        "reloaded-model",
+        "the live model every sidecar reads follows a reload, not the boot value"
+    );
+}
+
+#[tokio::test]
+async fn set_model_propagates_to_the_live_model_and_config_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let _home = isolated_home(dir.path());
+    let runtime = Runtime::start(config_for(dir.path())).await.unwrap();
+    let handle = runtime.handle();
+    let session = handle.create_session(Some("switch probe".into())).unwrap();
+    handle.set_model(&session, "switched-model".into()).unwrap();
+    assert_eq!(handle.inner.model(), "switched-model");
+    assert_eq!(
+        handle.config().model,
+        "switched-model",
+        "the in-process config copy moves with the switch, not only the file"
+    );
+    assert_eq!(Config::load().unwrap().model, "switched-model");
 }
 
 #[tokio::test]
@@ -2939,8 +3011,285 @@ fn hydrating_a_session_recovers_its_journaled_delegation_category() {
         effect: None,
         payload: serde_json::json!({"delegation_category": "coding"}),
     }];
-    hydrate_transcript(&session, records);
+    // Nonexistent home: no frozen spill decisions, replay is the plain path.
+    hydrate_transcript(
+        &session,
+        records,
+        std::path::Path::new("/nonexistent-vikram-test-home"),
+    );
     assert_eq!(session.declared_category().as_deref(), Some("coding"));
+}
+
+fn set_parent_plan(handle: &RuntimeHandle, session: &SessionId, steps: serde_json::Value) {
+    let tool = handle
+        .inner
+        .tools
+        .get("update_plan")
+        .expect("update_plan is registered");
+    let ctx = handle.inner.tool_context_for(session);
+    let out = tool
+        .run(&serde_json::json!({"steps": steps}), &ctx)
+        .expect("the plan is accepted");
+    assert!(out.ok, "{}", out.content);
+}
+
+#[tokio::test]
+async fn a_bot_spawn_brief_carries_parent_plan_criteria_and_verify_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let _home = isolated_home(dir.path());
+    let (runtime, _provider) = named_runtime(dir.path(), "done").await;
+    let handle = runtime.handle();
+    let parent_id = handle.snapshot().sessions[0].id.clone();
+    let parent = handle.inner.session(&parent_id).expect("parent is live");
+    parent.push_message(Message::user("audit the widget thoroughly"), 1);
+    set_parent_plan(
+        &handle,
+        &parent_id,
+        serde_json::json!([
+            {"text": "read the widget spec", "status": "done"},
+            {"text": "fix the widget leak", "status": "in_progress"},
+            {"text": "run the widget suite", "status": "pending"},
+        ]),
+    );
+    parent.set_verify_command(Some("cargo test -p vikram-runtime".into()));
+
+    let bot = handle
+        .bot_create("Planned", "auditor", "audits things")
+        .unwrap();
+    handle
+        .spawn_agent_with_category(
+            bot.clone(),
+            "audit the widget".into(),
+            parent_id.clone(),
+            None,
+        )
+        .unwrap();
+    let child_id = handle
+        .inner
+        .bots
+        .get(&bot)
+        .expect("bot is registered")
+        .session
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .expect("the delegated session is recorded");
+    let brief_text = handle
+        .inner
+        .session(&child_id)
+        .expect("child is live")
+        .messages()
+        .iter()
+        .map(|m| m.text_body())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(brief_text.contains("Acceptance criteria"), "{brief_text}");
+    assert!(brief_text.contains("fix the widget leak"), "{brief_text}");
+    assert!(brief_text.contains("run the widget suite"), "{brief_text}");
+    assert!(
+        !brief_text.contains("read the widget spec"),
+        "finished steps are not acceptance criteria: {brief_text}"
+    );
+    assert!(
+        brief_text.contains("Verify command: cargo test -p vikram-runtime"),
+        "{brief_text}"
+    );
+
+    // With the plan finished and no verify command, neither section appears.
+    set_parent_plan(
+        &handle,
+        &parent_id,
+        serde_json::json!([
+            {"text": "read the widget spec", "status": "done"},
+            {"text": "fix the widget leak", "status": "done"},
+        ]),
+    );
+    parent.set_verify_command(None);
+    let plain_bot = handle
+        .bot_create("Unplanned", "auditor", "audits things")
+        .unwrap();
+    handle
+        .spawn_agent_with_category(plain_bot.clone(), "audit it again".into(), parent_id, None)
+        .unwrap();
+    let plain_child_id = handle
+        .inner
+        .bots
+        .get(&plain_bot)
+        .expect("bot is registered")
+        .session
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .expect("the delegated session is recorded");
+    let plain_brief = handle
+        .inner
+        .session(&plain_child_id)
+        .expect("child is live")
+        .messages()
+        .iter()
+        .map(|m| m.text_body())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !plain_brief.contains("Acceptance criteria"),
+        "{plain_brief}"
+    );
+    assert!(!plain_brief.contains("Verify command:"), "{plain_brief}");
+}
+
+#[tokio::test]
+async fn a_delegation_delivery_reports_parent_plan_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let _home = isolated_home(dir.path());
+    let runtime = Runtime::start(config_for(dir.path())).await.unwrap();
+    let handle = runtime.handle();
+    let parent = handle.snapshot().sessions[0].id.clone();
+    set_parent_plan(
+        &handle,
+        &parent,
+        serde_json::json!([
+            {"text": "first step", "status": "done"},
+            {"text": "second step", "status": "pending"},
+        ]),
+    );
+    let child_id = handle.create_session(Some("Helper".into())).unwrap();
+    let child = handle.inner.session(&child_id).expect("child is live");
+    child.push_message(
+        Message::text(Role::Assistant, "findings ready", Trust::Host),
+        1,
+    );
+    handle
+        .inner
+        .deliver_delegation(&parent, &child, crate::types::TurnOutcome::Completed);
+    let delivered = handle
+        .inner
+        .session(&parent)
+        .expect("parent is live")
+        .messages()
+        .iter()
+        .map(|m| m.text_body())
+        .find(|text| text.contains("VIKRAM delegation"))
+        .expect("the delivery reached the parent");
+    assert!(
+        delivered.contains("parent plan: 1/2 steps done"),
+        "{delivered}"
+    );
+}
+
+fn checkpoint_test_session() -> SessionRuntime {
+    SessionRuntime::from_row(vikram_store::SessionRow {
+        id: SessionId::generate(),
+        title: "calibration".to_owned(),
+        cwd: std::path::PathBuf::from("/tmp"),
+        model: None,
+        bot: None,
+        created_ms: 0,
+        updated_ms: 0,
+        status: "active".to_owned(),
+        project_id: None,
+        title_source: "generic".to_owned(),
+        title_status: "ready".to_owned(),
+        parent_session: None,
+        forked_from: None,
+    })
+}
+
+#[test]
+fn a_session_checkpoint_round_trips_calibration_and_anchor() {
+    let calibrated = checkpoint_test_session();
+    for i in 0..3 {
+        calibrated.push_message(Message::user(format!("message {i}")), i + 1);
+    }
+    calibrated.observe_reported_usage("test-model", 100, 180, 40);
+    calibrated.context.lock().unwrap().folds = 2;
+    assert!(calibrated.estimator().observations() > 0);
+    assert!(calibrated.anchor().is_some());
+
+    let totals = vikram_store::UsageTotals {
+        prompt_tokens: 1_234,
+        completion_tokens: 567,
+        cache_read_tokens: 100,
+        cache_write_tokens: 50,
+        ..Default::default()
+    };
+    let checkpoint = calibrated.checkpoint_value(&totals);
+    assert_eq!(checkpoint["folds"], serde_json::json!(2));
+    assert_eq!(checkpoint["anchor_messages"], serde_json::json!(3));
+
+    // A replay at least as long as the anchor counted restores everything.
+    let restored = checkpoint_test_session();
+    for i in 0..5 {
+        restored.push_message(Message::user(format!("restored {i}")), i + 1);
+    }
+    assert!(restored.apply_session_checkpoint(&checkpoint, 5));
+    assert_eq!(
+        restored.estimator().ratio().to_bits(),
+        calibrated.estimator().ratio().to_bits(),
+        "the calibrated ratio round-trips exactly"
+    );
+    assert_eq!(
+        restored.estimator().observations(),
+        calibrated.estimator().observations()
+    );
+    assert_eq!(restored.anchor(), calibrated.anchor());
+    assert_eq!(restored.folds(), 2);
+    assert_eq!(restored.token_snapshot().reported_in, Some(1_234));
+    assert_eq!(restored.token_snapshot().reported_out, Some(567));
+
+    // A shorter replay — a fold shortened the head the anchor counted — keeps
+    // today's defaults rather than trusting a stale baseline.
+    let shortened = checkpoint_test_session();
+    assert!(!shortened.apply_session_checkpoint(&checkpoint, 2));
+    assert_eq!(shortened.estimator().ratio(), 1.0);
+    assert_eq!(shortened.estimator().observations(), 0);
+    assert_eq!(shortened.anchor(), None);
+    assert_eq!(shortened.folds(), 0);
+}
+
+#[test]
+fn hydrating_applies_the_latest_session_checkpoint() {
+    let calibrated = checkpoint_test_session();
+    for i in 0..3 {
+        calibrated.push_message(Message::user(format!("message {i}")), i + 1);
+    }
+    calibrated.observe_reported_usage("test-model", 100, 180, 40);
+    let totals = vikram_store::UsageTotals {
+        prompt_tokens: 900,
+        completion_tokens: 90,
+        ..Default::default()
+    };
+    let checkpoint = calibrated.checkpoint_value(&totals);
+
+    let session = checkpoint_test_session();
+    let mut records: Vec<vikram_contracts::JournalRecord> = (1..=3)
+        .map(|seq| vikram_contracts::JournalRecord {
+            seq,
+            session: session.id.clone(),
+            ts_ms: seq,
+            kind: RecordKind::Message,
+            effect: None,
+            payload: serde_json::json!({"message": Message::user(format!("message {seq}"))}),
+        })
+        .collect();
+    records.push(vikram_contracts::JournalRecord {
+        seq: 4,
+        session: session.id.clone(),
+        ts_ms: 4,
+        kind: RecordKind::Status,
+        effect: None,
+        payload: serde_json::json!({"session_checkpoint": checkpoint}),
+    });
+    hydrate_transcript(
+        &session,
+        records,
+        std::path::Path::new("/nonexistent-vikram-test-home"),
+    );
+    assert_eq!(
+        session.estimator().observations(),
+        calibrated.estimator().observations()
+    );
+    assert_eq!(session.anchor(), calibrated.anchor());
+    assert_eq!(session.token_snapshot().reported_in, Some(900));
 }
 
 fn seeded_session(
@@ -3187,6 +3536,92 @@ async fn a_fold_leaves_a_recap_that_outlives_the_session() {
 }
 
 #[tokio::test]
+async fn a_fold_reattaches_recent_files_and_drift_rebuilds_or_clears() {
+    let dir = tempfile::tempdir().unwrap();
+    let _home = isolated_home(dir.path());
+    let file = dir.path().join("note.txt");
+    std::fs::write(&file, "post-fold slice line one\nline two\n").unwrap();
+    let runtime = Runtime::start(config_for(dir.path())).await.unwrap();
+    let handle = runtime.handle();
+    let id = handle.snapshot().sessions[0].id.clone();
+    let session = handle.inner.session(&id).expect("session is live");
+    assert!(
+        session.post_fold_attachment().is_none(),
+        "no fold yet means no attachment"
+    );
+    let call = vikram_contracts::ToolCall::new("fs.read", serde_json::json!({"path": "note.txt"}));
+    let call_id = call.id.clone();
+    session.push_message(
+        vikram_contracts::Message {
+            role: Role::Assistant,
+            blocks: vec![Block::ToolCall { call }],
+        },
+        1,
+    );
+    session.push_message(
+        vikram_contracts::Message::tool_result(call_id, "read ok", true),
+        2,
+    );
+    // A denied read of a path outside the workspace is not provenance: the fold
+    // must neither list it nor re-read it host-side.
+    let denied = vikram_contracts::ToolCall::new(
+        "fs.read",
+        serde_json::json!({"path": "/home/u/.ssh/id_rsa"}),
+    );
+    let denied_id = denied.id.clone();
+    session.push_message(
+        vikram_contracts::Message {
+            role: Role::Assistant,
+            blocks: vec![Block::ToolCall { call: denied }],
+        },
+        3,
+    );
+    session.push_message(
+        vikram_contracts::Message::tool_result(denied_id, "permission denied", false),
+        4,
+    );
+    for i in 0..40_u64 {
+        session.push_message(
+            Message::user(format!(
+                "step {i}: rerun the harbour crane calibration and verify the load charts fully"
+            )),
+            i + 2,
+        );
+    }
+    let report = handle.compact_now(&id).expect("a long transcript folds");
+    assert_eq!(report.recent_files, vec!["note.txt"], "{report:?}");
+    let base = handle.inner.session_root(&id);
+    let attachment = session
+        .validated_post_fold(&base)
+        .expect("fold attached the recent file");
+    let rendered = attachment.render();
+    assert!(rendered.contains("post-compact files"), "{rendered}");
+    assert!(rendered.contains("note.txt"), "{rendered}");
+    assert!(rendered.contains("post-fold slice line one"), "{rendered}");
+    // The attachment is never journaled as a transcript message.
+    let records = handle.inner.store.replay_messages(&id).unwrap();
+    assert!(
+        !records
+            .iter()
+            .any(|r| { r.payload.to_string().contains("post-fold slice line one") }),
+        "post-fold slices must not enter the journal"
+    );
+
+    // Drift: the file changes, so validation rebuilds the whole attachment once.
+    std::fs::write(&file, "changed after the fold\n").unwrap();
+    let rebuilt = session
+        .validated_post_fold(&base)
+        .expect("drift rebuilds from disk");
+    assert!(rebuilt.render().contains("changed after the fold"));
+    assert!(!rebuilt.render().contains("post-fold slice line one"));
+
+    // Once every attached file is gone, the rebuild is empty and the slot clears.
+    std::fs::remove_file(&file).unwrap();
+    assert!(session.validated_post_fold(&base).is_none());
+    assert!(session.post_fold_attachment().is_none());
+}
+
+#[tokio::test]
 async fn a_bot_session_recalls_its_own_bot_shelf_but_no_other_bots() {
     let dir = tempfile::tempdir().unwrap();
     let _home = isolated_home(dir.path());
@@ -3248,20 +3683,30 @@ async fn a_declared_check_ctx_from_tool_context_for_reaches_the_policy_judge() {
     let handle = runtime.handle();
     let id = handle.snapshot().sessions[0].id.clone();
     // The production declared-check sites (turn verify, worker verify_command) build their
-    // context here; it must carry the runtime or the check falls back to the denylist alone.
+    // context here; it must carry the runtime or the check fails closed (S-4).
     let ctx = handle.inner.tool_context_for(&id);
     assert!(
         ctx.runtime.is_some(),
         "a session-bound context carries the live runtime"
     );
 
-    let allowed = crate::tools::run_declared_check("echo declared-ok", &ctx, 30_000);
+    let allowed = crate::tools::run_declared_check_scoped(
+        "echo declared-ok",
+        &ctx,
+        30_000,
+        &vikram_policy::CapabilityScope::unrestricted(),
+    );
     assert!(allowed.ok, "{}", allowed.content);
 
     handle
         .allow(&id, "deny execute shell.run resource=echo *")
         .expect("deny rule saves");
-    let denied = crate::tools::run_declared_check("echo declared-ok", &ctx, 30_000);
+    let denied = crate::tools::run_declared_check_scoped(
+        "echo declared-ok",
+        &ctx,
+        30_000,
+        &vikram_policy::CapabilityScope::unrestricted(),
+    );
     assert!(!denied.ok, "{}", denied.content);
     assert!(
         denied.content.contains("refused by policy"),
@@ -4395,4 +4840,311 @@ async fn prepare_with_estimates_matches_prepare_on_a_transcript_that_does_not_fo
         0,
         "neither entry point journalled a fold"
     );
+}
+
+fn write_skill_file(root: &std::path::Path, name: &str) {
+    let dir = root.join("skills").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: {name} skill\n---\n# {name}\nBody.\n"),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn snapshot_skills_come_from_the_cached_catalogue() {
+    let dir = tempfile::tempdir().unwrap();
+    let _home = isolated_home(dir.path());
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    write_skill_file(&workspace, "beta");
+    let runtime = Runtime::start(config_for(&workspace)).await.unwrap();
+    let handle = runtime.handle();
+
+    let snapshot = handle.snapshot();
+    assert!(
+        snapshot.skills.iter().any(|name| name == "beta"),
+        "snapshot lists the discovered skill: {:?}",
+        snapshot.skills
+    );
+    let persona = handle.inner.active_persona_skills();
+    let catalog_names: Vec<String> = handle
+        .inner
+        .skill_catalog(persona.as_ref().map(|(slug, kind)| (slug.as_str(), *kind)))
+        .registry
+        .skills()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(snapshot.skills, catalog_names);
+
+    write_skill_file(&handle.inner.workspace_root, "gamma");
+    let within_ttl = handle.snapshot();
+    assert_eq!(
+        within_ttl.skills, catalog_names,
+        "a skill added within the fingerprint TTL is not in the snapshot yet: the cached \
+         catalogue answers, not a fresh discovery walk"
+    );
+    assert!(!within_ttl.skills.iter().any(|name| name == "gamma"));
+    assert!(
+        SkillRegistry::for_workspace(&handle.inner.workspace_root)
+            .skills()
+            .iter()
+            .any(|s| s.name == "gamma"),
+        "control: an uncached discovery would already see gamma, so the assertion above \
+         discriminates the cache path from the old walk"
+    );
+}
+
+#[test]
+fn resume_tail_classification_reads_the_repaired_tail() {
+    let call = vikram_contracts::ToolCall::new("fs.read", serde_json::json!({}));
+    let result = Message::tool_result(call.id.clone(), "file body", true);
+    let repaired_orphan = Message::tool_result(
+        call.id.clone(),
+        "the run ended before this call finished",
+        false,
+    );
+    let assistant_call = Message {
+        role: Role::Assistant,
+        blocks: vec![Block::ToolCall { call }],
+    };
+    let user = Message::user("read the file");
+
+    assert_eq!(classify_resume_tail(&[]), ResumeTail::Completed);
+    assert_eq!(
+        classify_resume_tail(std::slice::from_ref(&user)),
+        ResumeTail::InterruptedPrompt
+    );
+    assert_eq!(
+        classify_resume_tail(&[
+            user.clone(),
+            Message::text(Role::Assistant, "done", Trust::Host),
+        ]),
+        ResumeTail::Completed
+    );
+    assert_eq!(
+        classify_resume_tail(&[user.clone(), assistant_call.clone(), result.clone()]),
+        ResumeTail::InterruptedTurn
+    );
+    assert_eq!(
+        classify_resume_tail(&[user.clone(), assistant_call.clone(), repaired_orphan]),
+        ResumeTail::InterruptedTurn
+    );
+    assert_eq!(
+        classify_resume_tail(&[
+            user.clone(),
+            assistant_call,
+            result,
+            Message::system(INTERRUPTED_TURN_CONTINUATION),
+        ]),
+        ResumeTail::Completed
+    );
+    assert_eq!(
+        classify_resume_tail(&[
+            user,
+            Message::tool_result(vikram_contracts::ToolCallId::generate(), "ok", true,),
+            Message::text(Role::Assistant, "done", Trust::Host),
+        ]),
+        ResumeTail::Completed,
+        "an assistant answer after its tool results is a finished turn"
+    );
+}
+
+fn classification_count(handle: &RuntimeHandle, session: &SessionId, kind: &str) -> usize {
+    handle
+        .inner
+        .store
+        .replay_messages(session)
+        .unwrap()
+        .iter()
+        .filter(|record| {
+            record.kind == RecordKind::Status
+                && record.payload.get("kind").and_then(|v| v.as_str()) == Some(kind)
+        })
+        .count()
+}
+
+fn continuation_count(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .filter(|message| {
+            message.role == Role::System && message.text_body() == INTERRUPTED_TURN_CONTINUATION
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn boot_after_a_mid_turn_death_adds_one_continuation_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let _home = isolated_home(dir.path());
+    let runtime = Runtime::start(config_for(dir.path())).await.unwrap();
+    let handle = runtime.handle();
+    let id = handle.snapshot().sessions[0].id.clone();
+
+    let call = vikram_contracts::ToolCall::new("fs.write", serde_json::json!({"path": "x"}));
+    handle.inner.journal(
+        &id,
+        RecordKind::Message,
+        serde_json::json!({"message": Message::user("write the file")}),
+    );
+    handle.inner.journal(
+        &id,
+        RecordKind::Message,
+        serde_json::json!({"message": Message {
+            role: Role::Assistant,
+            blocks: vec![Block::ToolCall { call: call.clone() }],
+        }}),
+    );
+    handle.inner.journal(
+        &id,
+        RecordKind::ToolCall,
+        serde_json::json!({"call": call.id.as_str(), "name": "fs.write", "arguments": {"path": "x"}}),
+    );
+    drop(handle);
+    drop(runtime);
+
+    let runtime = Runtime::start(config_for(dir.path())).await.unwrap();
+    let handle = runtime.handle();
+    let live = handle.inner.session(&id).expect("the session restores");
+    let messages = live.messages();
+    assert_eq!(
+        continuation_count(&messages),
+        1,
+        "exactly one continuation note"
+    );
+    let last = messages.last().expect("a transcript");
+    assert_eq!(last.role, Role::System);
+    assert_eq!(last.text_body(), INTERRUPTED_TURN_CONTINUATION);
+    let repaired = &messages[messages.len() - 2];
+    assert!(
+        repaired.blocks.iter().any(|block| matches!(
+            block,
+            Block::ToolResult { content, .. } if content == "the run ended before this call finished"
+        )),
+        "the orphaned call was repaired before classification: {repaired:?}"
+    );
+    assert_eq!(classification_count(&handle, &id, "interrupted_turn"), 1);
+    drop(handle);
+    drop(runtime);
+
+    let runtime = Runtime::start(config_for(dir.path())).await.unwrap();
+    let handle = runtime.handle();
+    let live = handle
+        .inner
+        .session(&id)
+        .expect("the session restores again");
+    assert_eq!(
+        continuation_count(&live.messages()),
+        1,
+        "a second boot over the same tail still adds the note only once to its transcript"
+    );
+    assert_eq!(
+        classification_count(&handle, &id, "interrupted_turn"),
+        1,
+        "and does not journal the same classification again"
+    );
+}
+
+#[tokio::test]
+async fn boot_after_an_unanswered_prompt_fabricates_no_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let _home = isolated_home(dir.path());
+    let runtime = Runtime::start(config_for(dir.path())).await.unwrap();
+    let handle = runtime.handle();
+    let id = handle.snapshot().sessions[0].id.clone();
+    handle.inner.journal(
+        &id,
+        RecordKind::Message,
+        serde_json::json!({"message": Message::user("a prompt nobody answered")}),
+    );
+    drop(handle);
+    drop(runtime);
+
+    let runtime = Runtime::start(config_for(dir.path())).await.unwrap();
+    let handle = runtime.handle();
+    let live = handle.inner.session(&id).expect("the session restores");
+    assert_eq!(
+        live.messages(),
+        vec![Message::user("a prompt nobody answered")],
+        "no fabricated user or system message follows the unanswered prompt"
+    );
+    assert_eq!(classification_count(&handle, &id, "interrupted_prompt"), 1);
+}
+
+#[tokio::test]
+async fn boot_after_a_completed_turn_appends_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let _home = isolated_home(dir.path());
+    let runtime = Runtime::start(config_for(dir.path())).await.unwrap();
+    let handle = runtime.handle();
+    let id = handle.snapshot().sessions[0].id.clone();
+    handle.inner.journal(
+        &id,
+        RecordKind::Message,
+        serde_json::json!({"message": Message::user("say done")}),
+    );
+    handle.inner.journal(
+        &id,
+        RecordKind::Message,
+        serde_json::json!({"message": Message::text(Role::Assistant, "done", Trust::Host)}),
+    );
+    drop(handle);
+    drop(runtime);
+
+    let runtime = Runtime::start(config_for(dir.path())).await.unwrap();
+    let handle = runtime.handle();
+    let live = handle.inner.session(&id).expect("the session restores");
+    assert_eq!(
+        live.messages(),
+        vec![
+            Message::user("say done"),
+            Message::text(Role::Assistant, "done", Trust::Host),
+        ],
+        "a completed tail is left exactly as journaled"
+    );
+    assert_eq!(classification_count(&handle, &id, "interrupted_turn"), 0);
+    assert_eq!(classification_count(&handle, &id, "interrupted_prompt"), 0);
+}
+
+#[tokio::test]
+async fn opening_a_session_with_an_unanswered_prompt_emits_a_warning_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    let _home = isolated_home(dir.path());
+    let runtime = Runtime::start(config_for(dir.path())).await.unwrap();
+    let handle = runtime.handle();
+    let id = handle.snapshot().sessions[0].id.clone();
+    handle.inner.journal(
+        &id,
+        RecordKind::Message,
+        serde_json::json!({"message": Message::user("never answered")}),
+    );
+    handle.close_session(&id).unwrap();
+    let mut events = handle.events();
+    handle.open_session(&id).unwrap();
+
+    let mut saw_notice = false;
+    for _ in 0..20 {
+        match tokio::time::timeout(std::time::Duration::from_millis(200), events.recv()).await {
+            Ok(Ok(RuntimeEvent::Notice { level, text })) => {
+                if level == NoticeLevel::Warn
+                    && text.contains(&id.to_string())
+                    && text.contains("interrupted before its last prompt")
+                {
+                    saw_notice = true;
+                    break;
+                }
+            }
+            Ok(Ok(_)) => continue,
+            _ => break,
+        }
+    }
+    assert!(
+        saw_notice,
+        "the unanswered prompt surfaces as a warning notice"
+    );
+    let live = handle.inner.session(&id).expect("the session is live");
+    assert_eq!(live.messages(), vec![Message::user("never answered")]);
+    assert_eq!(classification_count(&handle, &id, "interrupted_prompt"), 1);
 }

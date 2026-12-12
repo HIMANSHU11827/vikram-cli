@@ -55,7 +55,7 @@ pub(crate) fn draw(grid: &mut Grid, scene: &Scene) {
     draw_projector_pool(grid, scene);
 
     let dots = points(scene.radius < SMALL_DOT_GATE);
-    let (sin_spin, cos_spin) = scene.spin.sin_cos();
+    let (sin_spin, cos_spin) = scene.yaw.sin_cos();
     let (sin_pitch, cos_pitch) = scene.pitch.sin_cos();
     let breath = 1.0 + scene.breath * (scene.t * 1.4).sin();
     let tremor = scene.tweaks.tremor * (scene.t * 48.0).sin();
@@ -154,6 +154,10 @@ fn draw_heart(grid: &mut Grid, scene: &Scene) {
     let (radius, tall) = heart_shape(scene);
     let wide = radius as f32 + 0.5;
     let high = tall as f32 + 0.5;
+    // The heart sits where the globe looks: the reference offsets it by `0.18` of the radius
+    // across and `0.14` down the look, so a turned globe carries its core with it.
+    let hx = (scene.look_x * scene.radius * 0.18).round() as i32;
+    let hy = (scene.look_y * scene.radius * 0.14).round() as i32;
     for y in -radius - 1..=radius + 1 {
         for x in -radius - 1..=radius + 1 {
             let distance = ((x as f32 / wide).powi(2) + (y as f32 / high).powi(2)).sqrt();
@@ -167,12 +171,12 @@ fn draw_heart(grid: &mut Grid, scene: &Scene) {
             } else {
                 2.0
             };
-            grid.put(x, y, level);
+            grid.put(x + hx, y + hy, level);
         }
     }
     if tall == 0 {
         for x in -radius..=radius {
-            grid.put(x, 0, 4.0);
+            grid.put(x + hx, hy, 4.0);
         }
     }
 }

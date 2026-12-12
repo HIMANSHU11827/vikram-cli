@@ -164,7 +164,15 @@ impl PickerKind {
             // The command palette is the model picker's twin: Enter takes the highlighted row and
             // the footer says so in the same word the model panel uses.
             Self::Command => &[(Verb::Choose, '\n', "choose")],
-            Self::Provider => &[(Verb::Choose, '\n', "switch")],
+            // `/provider` manages providers only: Enter activates a configured row or adds
+            // a catalogue one, ctrl+x removes the configured provider under the cursor,
+            // ctrl+a types a custom endpoint. Choosing a model is `/models`' verb, so no
+            // row here may promise one.
+            Self::Provider => &[
+                (Verb::Choose, '\n', "activate / add"),
+                (Verb::Remove, 'x', "remove provider"),
+                (Verb::Prompt, 'a', "custom endpoint"),
+            ],
             // The roster is the thing the operator edits, not a list to read: the runtime can
             // create a hive, add a member, drop a member and delete the hive, so each gets a key.
             Self::HiveRoster => &[
@@ -221,6 +229,7 @@ impl PickerKind {
                 | (Self::Allow, Verb::Prompt)
                 | (Self::Memory, Verb::Prompt)
                 | (Self::Plugins, Verb::Prompt)
+                | (Self::Provider, Verb::Prompt)
                 | (Self::Model, Verb::Prompt)
         )
     }
@@ -1165,6 +1174,33 @@ mod tests {
         assert!(
             columns.windows(2).all(|pair| pair[0] == pair[1]),
             "details are ragged, which hides the column: {columns:?}"
+        );
+    }
+
+    #[test]
+    fn the_provider_panel_offers_add_remove_and_activate_but_no_model_choice() {
+        let verbs: Vec<(Verb, char)> = PickerKind::Provider
+            .verbs()
+            .iter()
+            .map(|(verb, key, _)| (*verb, *key))
+            .collect();
+        assert_eq!(
+            verbs,
+            vec![
+                (Verb::Choose, '\n'),
+                (Verb::Remove, 'x'),
+                (Verb::Prompt, 'a'),
+            ],
+            "activate/add on Enter, remove on ctrl+x, a custom endpoint on ctrl+a"
+        );
+        assert_eq!(PickerKind::Provider.verb_for_key('x'), Some(Verb::Remove));
+        assert!(
+            PickerKind::Provider.panel_verb(Verb::Prompt),
+            "a custom endpoint can be typed even before any provider is configured"
+        );
+        assert!(
+            !PickerKind::Provider.panel_verb(Verb::Remove),
+            "removal needs a configured row under the cursor"
         );
     }
 

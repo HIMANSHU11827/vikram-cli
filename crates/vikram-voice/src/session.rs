@@ -1745,6 +1745,103 @@ where
         turn
     }
 
+    /// Speak fragments as they arrive, one `next()` call per fragment the caller has ready
+    /// (`None` ends the turn). Unlike [`speak_streaming`](Self::speak_streaming) over a whole
+    /// reply, the first fragment starts synthesizing as soon as it exists: synthesis of the
+    /// next fragment runs ahead of playback of the current one on a scoped worker thread,
+    /// bounded by [`PENDING_WAVS`] finished WAVs, so a slow decoder can never queue an
+    /// unbounded backlog — the producer blocks on the bounded channel, and a cancel drops
+    /// the channel, which stops the worker instead of leaving it synthesizing for nobody.
+    /// A fragment is cleaned and sentence-split exactly as a whole reply is; the raw-PCM
+    /// fast path has no queue to run ahead in, so it stays sequential per fragment.
+    pub fn speak_live_streaming<F>(&mut self, mut next: F) -> Result<()>
+    where
+        F: FnMut() -> Option<String> + Send,
+        Y: Sync,
+    {
+        self.cancel.check()?;
+        if !self.config.tts_enabled {
+            return Err(VoiceError::TtsDisabled);
+        }
+        self.phase = VoicePhase::Speaking;
+        let turn = self.live_turn(&mut next);
+        self.phase = VoicePhase::Idle;
+        turn
+    }
+
+    fn live_turn<F>(&mut self, next: &mut F) -> Result<()>
+    where
+        F: FnMut() -> Option<String> + Send,
+        Y: Sync,
+    {
+        if self.synth.raw_producer().is_some() && !self.player.reports_level() {
+            while let Some(fragment) = next() {
+                let spoken = spoken_text(&fragment);
+                if spoken.is_empty() {
+                    continue;
+                }
+                for piece in sentences(&spoken) {
+                    match self.try_raw_turn(&piece) {
+                        Some(turn) => turn?,
+                        None => {
+                            let wav = self.synth.synthesize_cancellable(&piece, &self.cancel)?;
+                            self.player.play_cancellable(&wav, &self.cancel)?;
+                        }
+                    }
+                }
+            }
+            return self.cancel.check();
+        }
+        let Self {
+            synth,
+            player,
+            cancel,
+            ..
+        } = self;
+        let synth: &Y = synth;
+        let play_cancel = cancel.clone();
+        let worker_cancel = cancel.clone();
+        let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>>>(PENDING_WAVS);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                while !worker_cancel.is_cancelled() {
+                    let Some(fragment) = next() else {
+                        break;
+                    };
+                    let spoken = spoken_text(&fragment);
+                    if spoken.is_empty() {
+                        continue;
+                    }
+                    for piece in sentences(&spoken) {
+                        if worker_cancel.is_cancelled() {
+                            return;
+                        }
+                        let wav = synth.synthesize_cancellable(&piece, &worker_cancel);
+                        let failed = wav.is_err();
+                        if tx.send(wav).is_err() || failed {
+                            return;
+                        }
+                    }
+                }
+            });
+            while let Ok(wav) = rx.recv() {
+                match wav {
+                    Ok(wav) => {
+                        if wav.is_empty() {
+                            return Err(VoiceError::InvalidAudio(
+                                "synthesizer produced no audio".into(),
+                            ));
+                        }
+                        play_cancel.check()?;
+                        player.play_cancellable(&wav, &play_cancel)?;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            play_cancel.check()
+        })
+    }
+
     fn stream_turn(&mut self, chunks: &[String]) -> Result<()>
     where
         Y: Sync,
@@ -3103,6 +3200,67 @@ mod tests {
             2,
             "the cancel landed in the second synthesis"
         );
+    }
+
+    #[test]
+    fn live_fragments_play_in_order_without_waiting_for_a_whole_reply() {
+        // Fragments arrive the way streamed sentences do: piecemeal, with a fragment
+        // carrying more than one sentence. Playback order is the arrival order, split
+        // exactly as a whole reply would be.
+        let spoken = Arc::new(Mutex::new(Vec::new()));
+        let played = Arc::new(Mutex::new(Vec::new()));
+        let mut session =
+            streaming_session(EchoSynth(spoken.clone()), RecordingPlayer(played.clone()));
+        let mut fragments = vec![
+            "First one. ".to_owned(),
+            "Second one. Third one.".to_owned(),
+        ]
+        .into_iter();
+        session
+            .speak_live_streaming(move || fragments.next())
+            .unwrap();
+        assert_eq!(
+            *played.lock().unwrap(),
+            vec![
+                b"First one.".to_vec(),
+                b"Second one.".to_vec(),
+                b"Third one.".to_vec()
+            ],
+            "every arrived sentence is heard in order: {:?}",
+            played.lock().unwrap()
+        );
+        assert_eq!(session.phase(), VoicePhase::Idle);
+    }
+
+    #[test]
+    fn a_cancel_flushes_the_pending_live_queue() {
+        // The second synthesis blocks until the cancel lands: nothing queued behind the
+        // already-playing sentence may be synthesized or heard after it.
+        let played = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut session =
+            streaming_session(SteppedSynth(calls.clone()), RecordingPlayer(played.clone()));
+        cancel_soon(session.cancel_token(), 30);
+        let mut fragments = vec!["First one.".to_owned(), "Second one.".to_owned()].into_iter();
+        let result = session.speak_live_streaming(move || fragments.next());
+        assert!(matches!(result, Err(VoiceError::Cancelled)), "{result:?}");
+        assert_eq!(session.phase(), VoicePhase::Idle);
+        assert_eq!(
+            played.lock().unwrap().len(),
+            1,
+            "only the first sentence was heard"
+        );
+    }
+
+    #[test]
+    fn a_live_turn_with_no_fragments_says_nothing_and_succeeds() {
+        let played = Arc::new(Mutex::new(Vec::new()));
+        let mut session = streaming_session(
+            EchoSynth(Arc::new(Mutex::new(Vec::new()))),
+            RecordingPlayer(played.clone()),
+        );
+        session.speak_live_streaming(|| None).unwrap();
+        assert!(played.lock().unwrap().is_empty());
     }
 
     struct FailingSynth(Arc<AtomicUsize>);

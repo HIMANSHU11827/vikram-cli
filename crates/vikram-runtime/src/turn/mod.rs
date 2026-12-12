@@ -26,7 +26,7 @@ use crate::pipeline::{
     ResultCommitPayload, StageContext, StageError, StageFuture, StageHandler, StageOutcome,
     StagePayload, StagePoint, ToolDispatchPayload, TurnEndPayload, UserInputPayload,
 };
-use crate::provider::{CompletionRequest, ProviderEvent, ToolSpec};
+use crate::provider::{CompletionRequest, Provider, ProviderEvent, StopReason, ToolSpec};
 use crate::runtime::{PendingApproval, RuntimeInner, ServedModels};
 use crate::session::SessionRuntime;
 use crate::types::{
@@ -100,16 +100,20 @@ impl Origin {
 
 /// What a provider said about *why* the answer stopped, as it appears in the stream.
 ///
-/// Both providers translate the wire's stop reason into a note they append to the answer
-/// (`anthropic.rs` `stop_note` for `stop_reason`, `openai.rs` `truncation_note` for
-/// `finish_reason`), because the note is the part the model and the operator both read. The
-/// markers live here so the note the provider writes and the note the turn recognises cannot
-/// drift apart, and [`note_signal`] is the only code that reads them back.
+/// The typed channel is [`StopReason`] on `ProviderEvent::Finished`: both in-tree providers
+/// parse their wire value (`anthropic.rs` `stop_reason`, `openai.rs` `finish_reason`) into it
+/// at stream finish, and [`signal_from_stop_reason`] is the only code that turns it into a
+/// [`StopSignal`]. The marker notes the providers still append to the answer (generated from
+/// that same enum) are the part the model and the operator read, and [`note_signal`] remains
+/// only as the fallback for a provider that sets no typed reason — an external/plugin provider
+/// behind the `Provider` trait whose `Finished` carries `stop_reason: None`, or one whose wire
+/// value this runtime does not know ([`StopReason::Other`]). The markers live here so the note
+/// the provider writes and the fallback note the turn recognises cannot drift apart.
 pub(crate) const TRUNCATION_MARKER: &str = "[response truncated:";
 pub(crate) const REFUSAL_MARKER: &str = "[the model declined";
 pub(crate) const WITHHELD_MARKER: &str = "[response withheld:";
 
-/// How an answer ended, when it did not end normally. `end_turn` and `tool_use` need no handling:
+/// How an answer ended, when it did not end normally. `EndTurn` and `ToolUse` need no handling:
 /// the first breaks the loop because there is nothing left to do, the second continues it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StopSignal {
@@ -117,21 +121,40 @@ enum StopSignal {
     Truncated,
     /// The model declined to answer (`refusal`, `content_filter`). Surfaced, never retried.
     Refused,
+    /// The provider ended the stream in error on the finish itself. In-tree providers surface
+    /// a wire `error` as a stream failure instead, so this is the external-provider spelling.
+    Error,
 }
 
-/// The one place a provider's prose note becomes a typed [`StopSignal`].
+/// The one place a typed [`StopReason`] becomes a [`StopSignal`].
 ///
-/// A provider has no typed stop reason to give the turn — `ProviderEvent::Finished` carries usage
-/// and nothing else — so the note it writes into the stream is the only channel, and this function
-/// is the only reader of it. Two rules keep it from being the string matching it replaces:
+/// Clean finishes (`EndTurn`, `ToolUse`, `StopSequence`, `Paused`) map to `None` — and, unlike
+/// [`StopReason::Other`], they are authoritative: a provider that name-wisely set one also
+/// wrote any marker note in the stream, so a known typed reason overrides a note-derived signal
+/// in either direction. `Other(_)` is the one typed value that means "not recognised", so it
+/// keeps whatever the fallback note parsing found.
+fn signal_from_stop_reason(reason: &StopReason) -> Option<StopSignal> {
+    match reason {
+        StopReason::MaxTokens => Some(StopSignal::Truncated),
+        StopReason::ContentFilter | StopReason::Refused => Some(StopSignal::Refused),
+        StopReason::Error => Some(StopSignal::Error),
+        StopReason::EndTurn
+        | StopReason::ToolUse
+        | StopReason::StopSequence
+        | StopReason::Paused
+        | StopReason::Other(_) => None,
+    }
+}
+
+/// Fallback: the one place a provider's prose note becomes a typed [`StopSignal`], for a
+/// provider that set no typed stop reason on its finish (see the marker docs above).
+///
+/// Two rules keep it from being the string matching it replaces:
 ///
 /// * It reads one delta, never the accumulated answer, so a turn's verdict cannot depend on prose
 ///   the model wrote earlier.
 /// * The note must be the *whole* delta and close the bracket it opened, which is exactly how both
 ///   providers emit it. An answer that merely quotes the marker stays an ordinary answer.
-///
-/// When `ProviderEvent` grows a typed stop reason, this function is deleted and the turn sets its
-/// outcome from that field instead.
 fn note_signal(delta: &str) -> Option<StopSignal> {
     let note = delta.trim();
     let signal = if note.starts_with(TRUNCATION_MARKER) {
@@ -254,6 +277,10 @@ const GATE_UNVERIFIED_EDITS: &str = "unverified_edits";
 const GATE_UNVERIFIED_CLAIM: &str = "unverified_claim";
 const GATE_TERMINAL: &str = "terminal_guard";
 const GATE_PLAN_PENDING: &str = "plan_pending";
+/// A plugin's `stop` hook forcing continuation. Charged through this same chain (see
+/// [`StopChain::charge_stop_hook`]) so a hook that forces at every stop decision spends the
+/// turn's one stop budget exactly like a built-in gate and then is ignored.
+const GATE_STOP_HOOK: &str = "stop_hook";
 
 /// One stop gate's verdict on a text-only reply.
 enum Verdict {
@@ -370,17 +397,21 @@ fn discard_streamed_answer(inner: &Arc<RuntimeInner>, session: &SessionId, turn:
     });
 }
 
-/// The four gates, in the order a stopping reply meets them, with the counts that bound each one.
+/// The gates, in the order a stopping reply meets them, with the counts that bound each one.
 ///
 /// Each gate keeps its own count so a gate that keeps firing cannot spend another gate's budget;
 /// `total` is the turn-wide bound, which is what actually ends a turn that will not comply. The
-/// held answer is committed when either runs out, so a turn never ends with nothing.
+/// held answer is committed when either runs out, so a turn never ends with nothing. A plugin
+/// `stop` hook's forced continuation is charged here too (`hook_stop` + `total`), under the
+/// same `limit`: that is what bounds it, since the hook is consulted anew at every stop
+/// decision and would otherwise loop the turn forever.
 struct StopChain {
     announced: u32,
     edits: u32,
     claim: u32,
     terminal: u32,
     plan: u32,
+    hook_stop: u32,
     total: u32,
     limit: u32,
 }
@@ -398,6 +429,7 @@ impl StopChain {
             claim: 0,
             terminal: 0,
             plan: 0,
+            hook_stop: 0,
             total: 0,
             limit,
         }
@@ -416,6 +448,7 @@ impl StopChain {
             GATE_UNVERIFIED_CLAIM => self.claim,
             GATE_TERMINAL => self.terminal,
             GATE_PLAN_PENDING => self.plan,
+            GATE_STOP_HOOK => self.hook_stop,
             _ => 0,
         }
     }
@@ -424,6 +457,19 @@ impl StopChain {
     /// forces a round costs exactly what a veto costs.
     fn count_injection(&mut self) {
         self.total += 1;
+    }
+
+    /// Charges one plugin `stop`-hook forced continuation to the turn-wide budget, under its
+    /// own gate name. Returns `false` — charging nothing — when the budget is already spent,
+    /// which is the caller's cue to ignore the force and deliver the held reply: the hook may
+    /// ask at every stop decision, but it may only spend what the built-in gates spend.
+    fn charge_stop_hook(&mut self) -> bool {
+        if !self.can_veto() {
+            return false;
+        }
+        self.hook_stop += 1;
+        self.total += 1;
+        true
     }
 
     /// Records a veto under its gate and hands the verdict back, so the counter and the returned
@@ -869,7 +915,7 @@ fn verify_evidence_payload(
         "seq": seq,
         "turn": attempt.turn.as_str(),
         "tool": attempt.tool.as_str(),
-        "command": attempt.command.as_str(),
+        "command": crate::redact::redact_secrets(&attempt.command),
         "ok": attempt.ok,
         "ts_ms": attempt.ts_ms,
     });
@@ -879,6 +925,17 @@ fn verify_evidence_payload(
     {
         for (key, value) in fields {
             target.insert(key.clone(), value.clone());
+        }
+    }
+    // The claim merge overwrites `command` with its own copy and adds the check's
+    // output tail: both are journaled plaintext, so redact the final fields the
+    // way journaled tool arguments already are. The in-memory attempt/claim keep
+    // their raw values for evidence matching; only the durable copy is redacted.
+    if let Some(object) = payload.as_object_mut() {
+        for key in ["command", "stdout_tail"] {
+            if let Some(serde_json::Value::String(text)) = object.get_mut(key) {
+                *text = crate::redact::redact_secrets(text);
+            }
         }
     }
     payload
@@ -1811,7 +1868,7 @@ const WORK_CONTRACT: &str = r"How you work, in every turn:
    independent, when a bot's specialist persona fits better than yours, or when the work should
    outlive this turn. Do not delegate a single sequential step, a task that needs this
    conversation's context, or anything small enough to just do: each delegatee is a full extra
-   turn and sees none of this talk, so the brief must stand alone.
+   turn and sees none of this talk, so the brief must stand alone. For read-only/verification work pass `preset` (`explore`/`plan`/`verify`) instead of hand-writing allowlist+boundary; explicit fields win.
 10. Say you don't know and that you couldn't verify, instead of guessing. Keep observed output
     apart from inference: a tool's printout is a fact, your reading of it is a claim, and the
     operator deserves to know which is which.
@@ -1990,6 +2047,115 @@ fn codeindex_queries(request: &str) -> Vec<String> {
     queries
 }
 
+/// Mutable state for one `run_turn`, bundled so the loop holds a single `ts`
+/// instead of dozens of loose locals. Field names, types and initial values
+/// are unchanged from the locals this replaced; immutable-at-birth config
+/// snapshots (step limits, deadlines, the session verify command) ride along
+/// so the whole turn's mutable bookkeeping has one owner. Named
+/// `TurnLocalState`, not `TurnState`: the session-state enum of that name is
+/// in this module's namespace (and `turn::tests` glob-imports it).
+struct TurnLocalState {
+    growth: TurnGrowth,
+    terminal: TurnOutcome,
+    output_tokens: u64,
+    reported_output: Option<u64>,
+    reported_input: Option<u64>,
+    cumulative_input_tokens: u64,
+    cumulative_output_tokens: u64,
+    cumulative_cache_read_tokens: u64,
+    cumulative_cache_write_tokens: u64,
+    usage_rounds_complete: bool,
+    turn_error: Option<String>,
+    last_estimated_input: u64,
+    recalled_memory: Option<Option<String>>,
+    worker_spend: u64,
+    over_limit_retries: u32,
+    max_steps: u64,
+    hard_step_limit: Option<u64>,
+    strict_completion: bool,
+    is_worker: bool,
+    provider_rounds: u64,
+    steps_used: u64,
+    guard: RepeatGuard,
+    repair: AutoRepair,
+    step_notice_sent: bool,
+    live_metrics: Instant,
+    written: Vec<std::path::PathBuf>,
+    final_text: String,
+    stop_chain: StopChain,
+    turn_deadline: Option<std::time::Duration>,
+    turn_deadline_instant: Option<Instant>,
+    stuck: StuckDetector,
+    failed_edits: Vec<String>,
+    edited_this_turn: bool,
+    edits_this_turn: u64,
+    verify_attempts_this_turn: u64,
+    verified_this_turn: bool,
+    truncation_continues: u32,
+    session_verify: Option<String>,
+    verify_checks: u32,
+    verify_retried: bool,
+}
+
+/// End the turn as failed on an early-exit path: dispatch the `turn_end`
+/// hook and stage, then run `finish` with the accumulated token figures.
+/// Callers disarm the claim guard and `return` immediately after — the
+/// disarm stays at the call site because `&TurnGuard` is not `Send` across
+/// this function's awaits (the guard holds a `Cell`).
+#[allow(clippy::too_many_arguments)]
+async fn fail_turn(
+    inner: &Arc<RuntimeInner>,
+    session: &Arc<SessionRuntime>,
+    agent: &Option<AgentRun>,
+    turn: TurnId,
+    started: Instant,
+    steps: u64,
+    state: &TurnLocalState,
+    request_text: &str,
+    growth: &TurnGrowth,
+) {
+    let hook_error = turn_end_hook(
+        inner,
+        session,
+        &turn,
+        TurnOutcome::Failed,
+        steps,
+        state.output_tokens,
+    )
+    .await;
+    turn_end_stage(
+        inner,
+        session,
+        &turn,
+        request_text,
+        TurnOutcome::Failed,
+        steps,
+        state.output_tokens,
+    )
+    .await;
+    finish(
+        inner,
+        session,
+        agent,
+        turn,
+        TurnReport {
+            terminal: TurnOutcome::Failed,
+            verification: VerificationReport::default(),
+            steps,
+            started,
+            output_tokens: state.output_tokens,
+            prompt_tokens: state.cumulative_input_tokens,
+            completion_tokens: state.cumulative_output_tokens,
+            cache_read_tokens: state.cumulative_cache_read_tokens,
+            cache_write_tokens: state.cumulative_cache_write_tokens,
+            request: request_text,
+            hook_error,
+            error: None,
+            growth,
+        },
+    );
+}
+
 pub(crate) fn spawn_turn(
     inner: Arc<RuntimeInner>,
     session: Arc<SessionRuntime>,
@@ -2047,33 +2213,8 @@ pub(crate) async fn run_turn(
         armed: std::cell::Cell::new(true),
     };
 
-    // What this turn actually did, collected as it happens and handed to the growth pipeline.
-    let mut growth = TurnGrowth::default();
-    // How the turn ended. This is the turn's only terminal fact: the session state it leaves behind
-    // is activity (`Idle`), never a second verdict.
-    let mut terminal = TurnOutcome::Completed;
-    let mut output_tokens = 0u64;
-    let mut reported_output: Option<u64> = None;
-    let mut reported_input: Option<u64> = None;
-    // What the provider actually billed across every round of this turn: each `Finished` reports
-    // that round's full prompt, so the last round alone understates a multi-round turn by roughly
-    // the round count. The durable ledger sums these; the last-round figures above stay the
-    // meter's and the estimator anchor's business.
-    let mut cumulative_input_tokens = 0u64;
-    let mut cumulative_output_tokens = 0u64;
-    let mut cumulative_cache_read_tokens = 0u64;
-    let mut cumulative_cache_write_tokens = 0u64;
-    let mut usage_rounds_complete = true;
-    // The first line of the failure that ends this turn, when one does, for the finish record.
-    let mut turn_error: Option<String> = None;
-    let mut last_estimated_input = 0u64;
-    // Remembered once per turn: the request text and durable memory do not change because the
-    // model took a tool step, so re-running retrieval every provider round was pure latency.
-    let mut recalled_memory: Option<Option<String>> = None;
-    // A worker's token budget, kept as a running total because the session's own meter is written
-    // once at the end of a turn: a ceiling checked mid-turn has to count the rounds itself.
-    let mut worker_spend = worker_tokens_spent(&session.token_snapshot());
-    let mut over_limit_retries = 0u32;
+    // Configuration snapshots for `TurnLocalState`, computed in the same order and
+    // from the same reads as the loose locals they replace.
     let max_steps = u64::from(
         inner
             .config
@@ -2106,22 +2247,6 @@ pub(crate) async fn run_turn(
         None
     };
     let strict_completion = strict_completion && !is_worker;
-    let mut provider_rounds = 0u64;
-    let mut steps_used = 0u64;
-    // Watches the run of failures so the model can be handed a different plan. It never blocks a
-    // call: a ✗ is information, and a turn that runs out of permitted attempts answers in promises.
-    let mut guard = RepeatGuard::new();
-    let mut repair = AutoRepair::new(
-        inner
-            .config
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .verify_repair_limit,
-    );
-    let mut step_notice_sent = false;
-    let mut live_metrics = Instant::now();
-    let mut written: Vec<std::path::PathBuf> = Vec::new();
-    let mut final_text = String::new();
     // The four stop gates a text-only answer has to get past, each with its own count, and the
     // turn-wide bound that still ends a turn which keeps stopping without proving anything. The
     // held answer is committed when the budget runs out.
@@ -2130,7 +2255,6 @@ pub(crate) async fn run_turn(
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .verification_nudge_limit;
-    let mut stop_chain = StopChain::new(verification_nudge_limit);
     // The wall-clock budget, separate from `max_steps`: a step count cannot bound a turn whose
     // steps each take minutes. `0` disables it; a worker session is exempt because its own turn
     // and token budgets are the tighter bound — the interactive default must not cut a restored
@@ -2150,23 +2274,6 @@ pub(crate) async fn run_turn(
     // can be bounded by what is left of it rather than holding the turn past the deadline
     // until the loop-top check gets another chance to fire.
     let turn_deadline_instant = turn_deadline.and_then(|limit| started.checked_add(limit));
-    let mut stuck = StuckDetector::new();
-    // Tree-editing tools that ran and failed this turn and were never retried successfully: the
-    // evidence a "finished" claim is checked against.
-    let mut failed_edits: Vec<String> = Vec::new();
-    // Whether any successful edit landed this turn. The gate keys on the turn's own changes, not
-    // on a session-wide mark left by an older turn.
-    let mut edited_this_turn = false;
-    // How many successful edits and how many verification attempts (pass or fail) this turn made.
-    // Counts are per turn, for the completion verdict and the headless evidence line.
-    let mut edits_this_turn = 0u64;
-    let mut verify_attempts_this_turn = 0u64;
-    // Whether a verification actually passed this turn — the evidence a closing claim is checked
-    // against. Only a successful check counts; a failed run is an attempt, not proof.
-    let mut verified_this_turn = false;
-    // How many times this turn already answered a max_tokens stop with "continue". Bounded: a
-    // model that truncates every round is spending the same budget a hard limit would.
-    let mut truncation_continues = 0u32;
     // The session's declared acceptance check (`verify_command`), run when the model first tries
     // to end the turn. `verify_checks` bounds how often it runs; `verify_retried` is the one
     // fix-and-finish round a failure buys, mirroring a worker brief's single verify-resume.
@@ -2175,252 +2282,112 @@ pub(crate) async fn run_turn(
         .flatten()
         .map(|command| command.trim().to_owned())
         .filter(|command| !command.is_empty());
-    let mut verify_checks = 0u32;
-    let mut verify_retried = false;
+
+    // Everything the loop mutates for the rest of the turn: token counters
+    // (last-round `reported_*`, the cumulative billed figures the ledger
+    // sums, and the worker's running spend), round/step counters, flags and
+    // the guard/repair/stop-chain/stuck detectors, plus `final_text` (the
+    // held answer committed when a veto or budget ends the turn) and
+    // `recalled_memory` (remembered once per turn, since the request text
+    // and durable memory do not change because the model took a tool step).
+    let mut ts = TurnLocalState {
+        // What this turn actually did, collected as it happens and handed to the growth pipeline.
+        growth: TurnGrowth::default(),
+        // How the turn ended. This is the turn's only terminal fact: the session state it leaves behind
+        // is activity (`Idle`), never a second verdict.
+        terminal: TurnOutcome::Completed,
+        output_tokens: 0,
+        reported_output: None,
+        reported_input: None,
+        cumulative_input_tokens: 0,
+        cumulative_output_tokens: 0,
+        cumulative_cache_read_tokens: 0,
+        cumulative_cache_write_tokens: 0,
+        usage_rounds_complete: true,
+        // The first line of the failure that ends this turn, when one does, for the finish record.
+        turn_error: None,
+        last_estimated_input: 0,
+        recalled_memory: None,
+        // A worker's token budget, kept as a running total because the session's own meter is written
+        // once at the end of a turn: a ceiling checked mid-turn has to count the rounds itself.
+        worker_spend: worker_tokens_spent(&session.token_snapshot()),
+        over_limit_retries: 0,
+        max_steps,
+        hard_step_limit,
+        strict_completion,
+        is_worker,
+        provider_rounds: 0,
+        steps_used: 0,
+        // Watches the run of failures so the model can be handed a different plan. It never blocks a
+        // call: a failure is information, and a turn that runs out of permitted attempts answers in promises.
+        guard: RepeatGuard::new(),
+        repair: AutoRepair::new(
+            inner
+                .config
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .verify_repair_limit,
+        ),
+        step_notice_sent: false,
+        live_metrics: Instant::now(),
+        written: Vec::new(),
+        final_text: String::new(),
+        stop_chain: StopChain::new(verification_nudge_limit),
+        turn_deadline,
+        turn_deadline_instant,
+        stuck: StuckDetector::new(),
+        // Tree-editing tools that ran and failed this turn and were never retried successfully: the
+        // evidence a "finished" claim is checked against.
+        failed_edits: Vec::new(),
+        // Whether any successful edit landed this turn. The gate keys on the turn's own changes, not
+        // on a session-wide mark left by an older turn.
+        edited_this_turn: false,
+        // How many successful edits and how many verification attempts (pass or fail) this turn made.
+        // Counts are per turn, for the completion verdict and the headless evidence line.
+        edits_this_turn: 0,
+        verify_attempts_this_turn: 0,
+        // Whether a verification actually passed this turn — the evidence a closing claim is checked
+        // against. Only a successful check counts; a failed run is an attempt, not proof.
+        verified_this_turn: false,
+        // How many times this turn already answered a max_tokens stop with "continue". Bounded: a
+        // model that truncates every round is spending the same budget a hard limit would.
+        truncation_continues: 0,
+        session_verify,
+        verify_checks: 0,
+        verify_retried: false,
+    };
     // A turn that fails before its normal end still reports zeroed evidence rather than whatever
     // the previous turn left behind.
     set_last_completion_evidence(&session.id, CompletionEvidence::default());
 
-    // Stage: user_input — accept, normalize and journal the operator's message before any model
-    // work begins. The `user_input` hooks run inside the builtin; a native module can replace
-    // the whole accept path — rewriting the message or refusing the input outright.
-    let submitted_text = message.text_body();
-    let mut input_ctx = StageContext::new(
-        &inner,
-        &session,
-        &turn,
-        &submitted_text,
-        StagePayload::UserInput(UserInputPayload {
-            message,
-            deny: None,
-            prepend: Vec::new(),
-            append: Vec::new(),
-        }),
-    );
-    if run_stage(
-        &inner,
-        &session,
-        &agent,
-        &turn,
-        &submitted_text,
-        &growth,
-        started,
-        output_tokens,
-        steps_used,
-        StagePoint::UserInput,
-        &mut input_ctx,
-    )
-    .await
-    {
-        claim_guard.disarm();
-        return;
-    }
-    let (request_text, input_deny, input_prepend, input_append) = match input_ctx.payload {
-        StagePayload::UserInput(payload) => (
-            payload.message.text_body(),
-            payload.deny,
-            payload.prepend,
-            payload.append,
-        ),
-        _ => (submitted_text, None, Vec::new(), Vec::new()),
-    };
-
-    session.begin_turn(now_ms());
-    // A plan written before a restart lives in the store, not in this process's map. Folding it
-    // back in here — the first moment the session needs it — is what makes `update_plan` state
-    // durable; a newer in-memory revision always wins over the stored row.
-    if let Some(plan) = crate::tools::hydrate_plan(&inner.store, &session.id) {
-        inner.emit(RuntimeEvent::PlanUpdated {
-            session: session.id.clone(),
-            plan: crate::tools::process::plan_view(&plan),
-        });
-    }
-    // The user message is already durable, so the count of user-role messages is this turn's
-    // ordinal. Providers that mirror the conversation hear about the turn here; the builtin
-    // ignores it.
-    let turn_number = session
-        .messages()
-        .iter()
-        .filter(|m| m.role == Role::User)
-        .count();
-    // Warm external providers' caches for this turn's query before anything else asks them;
-    // the builtin's queue_prefetch is a no-op and its recall flows through hybrid recall.
-    inner
-        .memory_providers()
-        .queue_prefetch_all(&request_text, session.id.as_str());
-    inner
-        .memory_providers()
-        .on_turn_start(turn_number, &request_text);
-    inner.emit(RuntimeEvent::StreamStarted {
-        session: session.id.clone(),
-        turn: turn.clone(),
-    });
-    if let Some(run) = &agent {
-        run.agent.set_state(BotState::Thinking);
-        inner.publish_bot(&run.agent);
-    }
-    inner.emit(RuntimeEvent::Status(inner.status()));
-    inner.publish_metrics();
-
-    if let Some(reason) = &input_deny {
-        inner.emit(RuntimeEvent::Error {
-            text: format!("a plugin refused this input: {reason}"),
-        });
-        let hook_error = turn_end_hook(
-            &inner,
-            &session,
-            &turn,
-            TurnOutcome::Failed,
-            0,
-            output_tokens,
-        )
-        .await;
-        turn_end_stage(
-            &inner,
-            &session,
-            &turn,
-            &request_text,
-            TurnOutcome::Failed,
-            0,
-            output_tokens,
-        )
-        .await;
-        finish(
-            &inner,
-            &session,
-            &agent,
-            turn,
-            TurnReport {
-                terminal: TurnOutcome::Failed,
-                verification: VerificationReport::default(),
-                steps: 0,
-                started,
-                output_tokens,
-                request: &request_text,
-                hook_error,
-                error: None,
-                growth: &growth,
-            },
-        );
-        claim_guard.disarm();
-        return;
-    }
-
-    // A turn-start hook may refuse the request or attach context the turn then carries. It runs
-    // before the provider gate so a refusal is reported even when no model is configured.
-    let turn_start = run_hook(
-        &inner,
-        &session,
-        crate::hooks::HookContext::new(crate::hooks::HookPoint::TurnStart)
-            .with_session(session.id.as_str())
-            .with_turn(turn.as_str())
-            .with_workspace(inner.workspace_root.display().to_string())
-            .with_model(inner.model())
-            .with_text(&request_text),
-    )
-    .await;
-    if let Some(reason) = &turn_start.effect.deny {
-        inner.emit(RuntimeEvent::Error {
-            text: format!("a plugin refused this turn: {reason}"),
-        });
-        let hook_error = turn_end_hook(
-            &inner,
-            &session,
-            &turn,
-            TurnOutcome::Failed,
-            0,
-            output_tokens,
-        )
-        .await;
-        turn_end_stage(
-            &inner,
-            &session,
-            &turn,
-            &request_text,
-            TurnOutcome::Failed,
-            0,
-            output_tokens,
-        )
-        .await;
-        finish(
-            &inner,
-            &session,
-            &agent,
-            turn,
-            TurnReport {
-                terminal: TurnOutcome::Failed,
-                verification: VerificationReport::default(),
-                steps: 0,
-                started,
-                output_tokens,
-                request: &request_text,
-                hook_error,
-                error: None,
-                growth: &growth,
-            },
-        );
-        claim_guard.disarm();
-        return;
-    }
-
-    let Some(provider) = inner.provider.read().expect("provider lock").clone() else {
-        inner.emit(RuntimeEvent::Error {
-            text: "no model configured: set `model` and the API key named by `api_key_env`".into(),
-        });
-        let hook_error = turn_end_hook(
-            &inner,
-            &session,
-            &turn,
-            TurnOutcome::Failed,
-            0,
-            output_tokens,
-        )
-        .await;
-        turn_end_stage(
-            &inner,
-            &session,
-            &turn,
-            &request_text,
-            TurnOutcome::Failed,
-            0,
-            output_tokens,
-        )
-        .await;
-        finish(
-            &inner,
-            &session,
-            &agent,
-            turn,
-            TurnReport {
-                terminal: TurnOutcome::Failed,
-                verification: VerificationReport::default(),
-                steps: 0,
-                started,
-                output_tokens,
-                request: &request_text,
-                hook_error,
-                error: None,
-                growth: &TurnGrowth::default(),
-            },
-        );
-        claim_guard.disarm();
-        return;
+    let IngestedRequest {
+        request_text,
+        input_prepend,
+        input_append,
+        turn_start,
+        provider,
+    } = match ingest_request(&inner, &session, message, &agent, &turn, started, &mut ts).await {
+        Ok(ingested) => ingested,
+        Err(AlreadyFinished) => {
+            claim_guard.disarm();
+            return;
+        }
     };
 
     loop {
         if cancel.is_cancelled() {
-            if !final_text.is_empty() {
-                let held = std::mem::take(&mut final_text);
+            if !ts.final_text.is_empty() {
+                let held = std::mem::take(&mut ts.final_text);
                 if commit_assistant(
                     &inner,
                     &session,
                     &agent,
                     &turn,
                     &request_text,
-                    &growth,
+                    &ts.growth,
                     started,
-                    output_tokens,
-                    steps_used,
+                    ts.output_tokens,
+                    ts.steps_used,
                     &held,
                     "",
                     None,
@@ -2432,23 +2399,23 @@ pub(crate) async fn run_turn(
                     return;
                 }
             }
-            terminal = TurnOutcome::Cancelled;
+            ts.terminal = TurnOutcome::Cancelled;
             break;
         }
         wait_unpaused(&agent, &cancel).await;
         if cancel.is_cancelled() {
-            if !final_text.is_empty() {
-                let held = std::mem::take(&mut final_text);
+            if !ts.final_text.is_empty() {
+                let held = std::mem::take(&mut ts.final_text);
                 if commit_assistant(
                     &inner,
                     &session,
                     &agent,
                     &turn,
                     &request_text,
-                    &growth,
+                    &ts.growth,
                     started,
-                    output_tokens,
-                    steps_used,
+                    ts.output_tokens,
+                    ts.steps_used,
                     &held,
                     "",
                     None,
@@ -2460,7 +2427,7 @@ pub(crate) async fn run_turn(
                     return;
                 }
             }
-            terminal = TurnOutcome::Cancelled;
+            ts.terminal = TurnOutcome::Cancelled;
             break;
         }
 
@@ -2468,21 +2435,21 @@ pub(crate) async fn run_turn(
         // noticed before another one is spent. Cancel is checked first because the operator's stop
         // is an intent, not a limit. The held answer is committed rather than dropped: a turn that
         // runs out of time still has something to show.
-        if let Some(limit) = turn_deadline {
+        if let Some(limit) = ts.turn_deadline {
             let elapsed = started.elapsed();
             if elapsed >= limit {
-                if !final_text.is_empty() {
-                    let held = std::mem::take(&mut final_text);
+                if !ts.final_text.is_empty() {
+                    let held = std::mem::take(&mut ts.final_text);
                     if commit_assistant(
                         &inner,
                         &session,
                         &agent,
                         &turn,
                         &request_text,
-                        &growth,
+                        &ts.growth,
                         started,
-                        output_tokens,
-                        steps_used,
+                        ts.output_tokens,
+                        ts.steps_used,
                         &held,
                         "",
                         None,
@@ -2512,7 +2479,7 @@ pub(crate) async fn run_turn(
                         limit.as_secs()
                     ),
                 });
-                terminal = TurnOutcome::BudgetExhausted;
+                ts.terminal = TurnOutcome::BudgetExhausted;
                 break;
             }
         }
@@ -2521,21 +2488,21 @@ pub(crate) async fn run_turn(
         // notice: a turn still finding its way is not ended. This one is a wall, because a loop
         // that never reaches a stop gate must not spend the operator's tokens forever. The answer
         // held from the last veto is committed rather than dropped.
-        if let Some(limit) = hard_step_limit
-            && provider_rounds >= limit
+        if let Some(limit) = ts.hard_step_limit
+            && ts.provider_rounds >= limit
         {
-            if !final_text.is_empty() {
-                let held = std::mem::take(&mut final_text);
+            if !ts.final_text.is_empty() {
+                let held = std::mem::take(&mut ts.final_text);
                 if commit_assistant(
                     &inner,
                     &session,
                     &agent,
                     &turn,
                     &request_text,
-                    &growth,
+                    &ts.growth,
                     started,
-                    output_tokens,
-                    steps_used,
+                    ts.output_tokens,
+                    ts.steps_used,
                     &held,
                     "",
                     None,
@@ -2553,7 +2520,7 @@ pub(crate) async fn run_turn(
                 serde_json::json!({
                     "turn": turn.as_str(),
                     "hard_step_limit": limit,
-                    "provider_rounds": provider_rounds,
+                    "provider_rounds": ts.provider_rounds,
                 }),
             );
             inner.emit(RuntimeEvent::Notice {
@@ -2563,14 +2530,14 @@ pub(crate) async fn run_turn(
                      stands and delivered the answer it was holding"
                 ),
             });
-            terminal = TurnOutcome::BudgetExhausted;
+            ts.terminal = TurnOutcome::BudgetExhausted;
             break;
         }
-        provider_rounds += 1;
+        ts.provider_rounds += 1;
 
         // Stage: memory_recall — durable memory for this turn. Run once per turn, not once per
         // provider round: the request text is fixed and tool calls do not change what memory says.
-        let memory_text = match recalled_memory.clone() {
+        let memory_text = match ts.recalled_memory.clone() {
             Some(cached) => cached,
             None => {
                 let mut recall_ctx = StageContext::new(
@@ -2586,10 +2553,10 @@ pub(crate) async fn run_turn(
                     &agent,
                     &turn,
                     &request_text,
-                    &growth,
+                    &ts.growth,
                     started,
-                    output_tokens,
-                    steps_used,
+                    ts.output_tokens,
+                    ts.steps_used,
                     StagePoint::MemoryRecall,
                     &mut recall_ctx,
                 )
@@ -2602,7 +2569,7 @@ pub(crate) async fn run_turn(
                     StagePayload::MemoryRecall(payload) => payload.text,
                     _ => None,
                 };
-                recalled_memory = Some(text.clone());
+                ts.recalled_memory = Some(text.clone());
                 text
             }
         };
@@ -2648,10 +2615,10 @@ pub(crate) async fn run_turn(
             &agent,
             &turn,
             &request_text,
-            &growth,
+            &ts.growth,
             started,
-            output_tokens,
-            steps_used,
+            ts.output_tokens,
+            ts.steps_used,
             StagePoint::ContextBuild,
             &mut build_ctx,
         )
@@ -2819,7 +2786,7 @@ pub(crate) async fn run_turn(
         let estimated_input = prefix_estimates.iter().sum::<u64>()
             + transcript_estimates.iter().sum::<u64>()
             + suffix_estimates.iter().sum::<u64>();
-        last_estimated_input = estimated_input;
+        ts.last_estimated_input = estimated_input;
         // Stage: provider_request — the model_request hooks and the request itself. A native
         // module can replace request assembly; the builtin still runs the hooks.
         let mut request_ctx = StageContext::new(
@@ -2840,10 +2807,10 @@ pub(crate) async fn run_turn(
             &agent,
             &turn,
             &request_text,
-            &growth,
+            &ts.growth,
             started,
-            output_tokens,
-            steps_used,
+            ts.output_tokens,
+            ts.steps_used,
             StagePoint::ProviderRequest,
             &mut request_ctx,
         )
@@ -2862,279 +2829,42 @@ pub(crate) async fn run_turn(
             inner.emit(RuntimeEvent::Error {
                 text: "the `provider_request` stage produced no request".into(),
             });
-            let hook_error = turn_end_hook(
-                &inner,
-                &session,
-                &turn,
-                TurnOutcome::Failed,
-                steps_used,
-                output_tokens,
-            )
-            .await;
-            turn_end_stage(
-                &inner,
-                &session,
-                &turn,
-                &request_text,
-                TurnOutcome::Failed,
-                steps_used,
-                output_tokens,
-            )
-            .await;
-            finish(
+            fail_turn(
                 &inner,
                 &session,
                 &agent,
                 turn,
-                TurnReport {
-                    terminal: TurnOutcome::Failed,
-                    verification: VerificationReport::default(),
-                    steps: steps_used,
-                    started,
-                    output_tokens,
-                    request: &request_text,
-                    hook_error,
-                    error: None,
-                    growth: &growth,
-                },
-            );
+                started,
+                ts.steps_used,
+                &ts,
+                &request_text,
+                &ts.growth,
+            )
+            .await;
             claim_guard.disarm();
             return;
         };
 
         // The model that served this turn is the one its first request named: later rounds
         // answer the same turn, so a mid-turn switch never rewrites the growth record.
-        if growth.model.is_none() {
-            growth.model = Some(request.model.clone());
+        if ts.growth.model.is_none() {
+            ts.growth.model = Some(request.model.clone());
         }
 
-        let output_before_round = output_tokens;
-        let mut stream = provider.stream(request);
-        let mut dropped_for_limit = false;
-        let mut text_buffer = String::new();
-        let mut reasoning_buffer = String::new();
-        // The signature the provider minted over `reasoning_buffer`. It arrives after the thought
-        // it signs, so the two are kept apart until the assistant turn is committed.
-        let mut reasoning_signature: Option<String> = None;
-        let mut calls: Vec<ToolCall> = Vec::new();
-        // Calls the provider assembled but could not parse. They belong in the transcript because
-        // the model asked for them, but they are answered from this map instead of being run: a
-        // tool must never receive arguments nobody could read.
-        let mut rejected: HashMap<ToolCallId, String> = HashMap::new();
-        let mut stream_failed = false;
-        // Set once per step when the provider says the answer did not end normally. It is not an
-        // error: the text that did arrive is real and is kept, but it is incomplete and the turn
-        // says so instead of letting a cut-off answer read as a finished one.
-        let mut stop: Option<StopSignal> = None;
-        // Silence is measured from the last *event that produced something visible*, not from a
-        // one-shot "did anything ever arrive" flag. A model can emit one token and then go quiet
-        // while it streams a long tool-call argument block (which the provider buffers without
-        // emitting), and the old one-shot guard switched itself off after the first event — so the
-        // turn sat on the client's whole timeout with a frozen clock and a blank screen. The idle
-        // measure keeps the watchdog armed for the whole stream, however late the stall begins.
-        let stream_started = Instant::now();
-        let mut last_progress = stream_started;
-        let silence_cap = std::time::Duration::from_secs(
-            inner
-                .config
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .stream_silence_secs,
-        );
-
-        loop {
-            let item = match tokio::time::timeout(LIVE_METRIC_INTERVAL, stream.next()).await {
-                Ok(Some(item)) => Some(item),
-                Ok(None) => break,
-                Err(_) => None,
-            };
-            // Checked on every pass, not only when a quiet window closes empty. A provider that
-            // drips keep-alives, empty deltas or usage chunks never misses a 250ms timeout, so a
-            // watchdog that only runs inside the timeout arm can be postponed forever: the pane
-            // stays blank, the clock keeps climbing, and nothing ever aborts the turn.
-            if last_progress.elapsed() >= silence_cap {
-                let partial = if text_buffer.is_empty() && reasoning_buffer.is_empty() {
-                    String::new()
-                } else {
-                    " The part it had already written is kept.".to_owned()
-                };
-                let text = format!(
-                    "the model sent nothing for {}s, so the stream was abandoned.{} \
-                     Send again, or switch model with `vikram config set model <name>`. \
-                     Raise the wait with `vikram config set stream_silence_secs <n>` if \
-                     this model is genuinely that slow.",
-                    last_progress.elapsed().as_secs(),
-                    partial
-                );
-                turn_error = Some(error_headline(&text));
-                inner.emit(RuntimeEvent::Error { text });
-                stream_failed = true;
-                break;
-            }
-            // Publishes on a timer rather than on a timeout, so the elapsed time and the rate keep
-            // moving even while the endpoint is dribbling events that render nothing.
-            if live_metrics.elapsed() >= LIVE_METRIC_INTERVAL {
-                live_metrics = Instant::now();
-                inner.note_stream_progress(started.elapsed(), output_tokens);
-            }
-            // Cancellation is checked on every pass, including the passes where the endpoint said
-            // nothing. This used to sit below the `continue`, so it only ran when a delta arrived:
-            // a free or reasoning endpoint sitting on its first token for twenty seconds answered
-            // the operator's stop with silence until that token finally came.
-            if cancel.is_cancelled() {
-                break;
-            }
-            let Some(item) = item else { continue };
-            match item {
-                Ok(ProviderEvent::Retrying {
-                    attempt,
-                    of,
-                    wait_ms,
-                    status,
-                }) => {
-                    // The wait counts as progress: it is the endpoint working through its own
-                    // limit, not a model that has gone quiet, and the silence watchdog must not
-                    // abandon a turn that is legitimately backing off.
-                    last_progress = Instant::now();
-                    let cause = if status == 0 {
-                        "the connection failed".to_owned()
-                    } else {
-                        format!("the endpoint answered {status}")
-                    };
-                    inner.emit(RuntimeEvent::Notice {
-                        level: NoticeLevel::Warn,
-                        text: format!(
-                            "{cause} — retrying in {:.1}s (attempt {attempt} of {of})",
-                            wait_ms as f64 / 1000.0
-                        ),
-                    });
-                }
-                Ok(ProviderEvent::TextDelta(delta)) => {
-                    if !delta.is_empty() {
-                        last_progress = Instant::now();
-                        output_tokens += vikram_contracts::TokenMeter::estimate(&delta);
-                        if stop.is_none() {
-                            stop = note_signal(&delta);
-                        }
-                        text_buffer.push_str(&delta);
-                        inner.emit(RuntimeEvent::StreamDelta {
-                            session: session.id.clone(),
-                            turn: turn.clone(),
-                            text: delta,
-                        });
-                        if live_metrics.elapsed() >= LIVE_METRIC_INTERVAL {
-                            live_metrics = Instant::now();
-                            inner.note_stream_progress(started.elapsed(), output_tokens);
-                        }
-                        if let Some(run) = &agent
-                            && run.agent.state() != BotState::Running
-                        {
-                            run.agent.set_state(BotState::Running);
-                            inner.publish_bot(&run.agent);
-                        }
-                    }
-                }
-                Ok(ProviderEvent::ThinkingDelta(delta)) => {
-                    if !delta.is_empty() {
-                        last_progress = Instant::now();
-                        reasoning_buffer.push_str(&delta);
-                        inner.emit(RuntimeEvent::StreamThinkingDelta {
-                            session: session.id.clone(),
-                            turn: turn.clone(),
-                            text: delta,
-                        });
-                        if live_metrics.elapsed() >= LIVE_METRIC_INTERVAL {
-                            live_metrics = Instant::now();
-                            inner.note_stream_progress(started.elapsed(), output_tokens);
-                        }
-                    }
-                }
-                Ok(ProviderEvent::ThinkingSignature(signature)) => {
-                    if !signature.is_empty() {
-                        last_progress = Instant::now();
-                        reasoning_signature = Some(signature);
-                    }
-                }
-                Ok(ProviderEvent::ToolCall(call)) => {
-                    last_progress = Instant::now();
-                    calls.push(call);
-                }
-                Ok(ProviderEvent::ToolCallRejected { call, content }) => {
-                    // The model's call still goes in the transcript — the result has to answer
-                    // something the transcript shows — but no tool runs on unreadable arguments.
-                    last_progress = Instant::now();
-                    rejected.insert(call.id.clone(), content);
-                    calls.push(call);
-                }
-                Ok(ProviderEvent::Finished {
-                    input_tokens,
-                    output_tokens: out,
-                }) => {
-                    // `input_tokens` is the plain-billed count; on Anthropic it excludes the
-                    // cached prefix. The meter, the estimator's calibration and the context
-                    // anchor all describe the whole prompt, so prefer the provider's full usage
-                    // figure when this completion wrote it. The slot is shared by concurrent
-                    // turns, so the output count has to agree before it is trusted; otherwise the
-                    // round's own `input_tokens` is the honest fallback.
-                    let round_usage = if input_tokens.is_some() {
-                        provider
-                            .last_usage()
-                            .filter(|usage| out.is_none() || usage.output_tokens == out)
-                    } else {
-                        None
-                    };
-                    reported_input = round_usage
-                        .and_then(|usage| usage.prompt_total_tokens())
-                        .or(input_tokens);
-                    reported_output = out;
-                    cumulative_input_tokens += reported_input.unwrap_or(0);
-                    cumulative_output_tokens += out.unwrap_or(0);
-                    if let Some(usage) = round_usage {
-                        // Anthropic names the read figure directly; OpenAI reports the cached
-                        // subset of the prompt instead. Both are cache reads. Writes are the
-                        // Anthropic creation figure; OpenAI reports none.
-                        cumulative_cache_read_tokens += usage
-                            .cache_read_tokens
-                            .or(usage.cached_prompt_tokens)
-                            .unwrap_or(0);
-                        cumulative_cache_write_tokens += usage.cache_creation_tokens.unwrap_or(0);
-                    }
-                    if reported_input.is_none() || out.is_none() {
-                        usage_rounds_complete = false;
-                    }
-                    // This round's spend: what the provider billed, or the prompt we estimated
-                    // plus the output this round produced when it bills nothing.
-                    worker_spend += input_tokens.unwrap_or(last_estimated_input)
-                        + out.unwrap_or_else(|| output_tokens.saturating_sub(output_before_round));
-                    break;
-                }
-                Err(err) => {
-                    let text = err.to_string();
-                    // A provider that rejects the request for size is recoverable once, by dropping
-                    // the oldest turn the transcript can afford to lose. Retrying the identical
-                    // request would fail identically, and looping on it burns the step budget.
-                    if inner.context_limit_error(&text) && over_limit_retries < 2 {
-                        over_limit_retries += 1;
-                        let dropped =
-                            session.drop_oldest_for_limit_to(&estimator, &budget, now_ms());
-                        if dropped > 0 {
-                            inner.emit(RuntimeEvent::Notice {
-                                level: NoticeLevel::Warn,
-                                text: format!(
-                                    "model rejected the request as too large: dropped {dropped} oldest messages (still durable in the journal) and retried"
-                                ),
-                            });
-                            dropped_for_limit = true;
-                            break;
-                        }
-                    }
-                    turn_error = Some(error_headline(&text));
-                    inner.emit(RuntimeEvent::Error { text });
-                    stream_failed = true;
-                    break;
-                }
-            }
-        }
+        let StreamRoundOutcome {
+            mut text_buffer,
+            mut reasoning_buffer,
+            mut reasoning_signature,
+            mut calls,
+            rejected,
+            stream_failed,
+            dropped_for_limit,
+            stop,
+        } = stream_round(
+            &provider, request, &inner, &session, &turn, &cancel, &agent, started, &mut ts,
+            &estimator, &budget,
+        )
+        .await;
 
         if let Some(signal) = stop {
             // A step that ended early is not an error — the text that arrived is real and is kept —
@@ -3148,13 +2878,20 @@ pub(crate) async fn run_turn(
                     format!(
                         "the model reached its output-token limit after {output_tokens} tokens: \
                          this answer is cut off, not finished. Ask it to continue, or raise \
-                         `max_output_tokens`."
+                         `max_output_tokens`.",
+                        output_tokens = ts.output_tokens
                     ),
                 ),
                 StopSignal::Refused => (
                     NoticeLevel::Warn,
                     "the model declined to answer. It was not asked again: a refusal is an answer, \
                      and repeating the request would be a silent override of it."
+                        .to_owned(),
+                ),
+                StopSignal::Error => (
+                    NoticeLevel::Error,
+                    "the provider ended the stream with an error. The text that arrived is kept, \
+                     but it is not a finished answer."
                         .to_owned(),
                 ),
             };
@@ -3167,12 +2904,17 @@ pub(crate) async fn run_turn(
                         "turn": turn.as_str(),
                         "stop_reason": "max_tokens",
                         "truncated": true,
-                        "output_tokens": output_tokens,
+                        "output_tokens": ts.output_tokens,
                     }),
                     StopSignal::Refused => serde_json::json!({
                         "turn": turn.as_str(),
                         "stop_reason": "refusal",
                         "refused": true,
+                    }),
+                    StopSignal::Error => serde_json::json!({
+                        "turn": turn.as_str(),
+                        "stop_reason": "error",
+                        "error": true,
                     }),
                 },
             );
@@ -3208,7 +2950,7 @@ pub(crate) async fn run_turn(
             let held = if !text_buffer.is_empty() {
                 std::mem::take(&mut text_buffer)
             } else {
-                std::mem::take(&mut final_text)
+                std::mem::take(&mut ts.final_text)
             };
             if !held.is_empty()
                 && commit_assistant(
@@ -3217,10 +2959,10 @@ pub(crate) async fn run_turn(
                     &agent,
                     &turn,
                     &request_text,
-                    &growth,
+                    &ts.growth,
                     started,
-                    output_tokens,
-                    steps_used,
+                    ts.output_tokens,
+                    ts.steps_used,
                     &held,
                     &reasoning_buffer,
                     reasoning_signature.as_deref(),
@@ -3232,14 +2974,14 @@ pub(crate) async fn run_turn(
                 return;
             }
             reasoning_buffer.clear();
-            terminal = TurnOutcome::Cancelled;
+            ts.terminal = TurnOutcome::Cancelled;
             break;
         }
         if stream_failed {
             let held = if !text_buffer.is_empty() {
                 std::mem::take(&mut text_buffer)
             } else {
-                std::mem::take(&mut final_text)
+                std::mem::take(&mut ts.final_text)
             };
             if (!held.is_empty() || !reasoning_buffer.is_empty())
                 && commit_assistant(
@@ -3248,10 +2990,10 @@ pub(crate) async fn run_turn(
                     &agent,
                     &turn,
                     &request_text,
-                    &growth,
+                    &ts.growth,
                     started,
-                    output_tokens,
-                    steps_used,
+                    ts.output_tokens,
+                    ts.steps_used,
                     &held,
                     &reasoning_buffer,
                     reasoning_signature.as_deref(),
@@ -3263,7 +3005,7 @@ pub(crate) async fn run_turn(
                 return;
             }
             reasoning_buffer.clear();
-            terminal = TurnOutcome::Failed;
+            ts.terminal = TurnOutcome::Failed;
             break;
         }
 
@@ -3277,350 +3019,32 @@ pub(crate) async fn run_turn(
         // transcript says "assistant said nothing" followed by an unexplained result, and a model
         // that cannot see its own call runs the same tool again under a new name.
         if calls.is_empty() {
-            // A text-only answer is the candidate end of the turn. Nothing else has changed since
-            // the previous round, so this is where the turn asks whether it is allowed to stop.
-            //
-            // The stuck detector is consulted first: a reply that repeats the previous one has
-            // already ignored the instruction it was given, and telling it what it repeated is
-            // worth more than walking it through the same gate again.
-            let strike = stuck.observe_reply(&text_buffer, stop_chain.total);
-            if let Some(strike) = strike.filter(|_| stop_chain.can_veto()) {
-                stop_chain.count_injection();
-                final_text = std::mem::take(&mut text_buffer);
-                reasoning_buffer.clear();
-                discard_streamed_answer(&inner, &session.id, &turn);
-                queue_instruction(
-                    &session.id,
-                    &turn,
-                    Message::text(Role::User, strike.instruction(), Trust::Host),
-                );
-                inner.journal(
-                    &session.id,
-                    RecordKind::Status,
-                    serde_json::json!({
-                        "turn": turn.as_str(),
-                        "stuck": strike.kind(),
-                        "total": stop_chain.total,
-                    }),
-                );
-                inner.emit(RuntimeEvent::Notice {
-                    level: NoticeLevel::Warn,
-                    text: format!(
-                        "stuck ({}): {}. Asked the model for a materially different approach.",
-                        strike.kind(),
-                        strike.what()
-                    ),
-                });
-                continue;
-            }
-            let facts = StopFacts {
-                session: &session.id,
-                reply: &text_buffer,
-                edited_this_turn,
-                verified_this_turn,
-                failed_edits: &failed_edits,
-                unfinished_plan: crate::tools::plan_unfinished(&session.id),
-            };
-            if let Verdict::Veto {
-                instruction,
-                notice,
-                kind,
-            } = stop_chain.evaluate(&facts)
+            match decide_stop(
+                &inner,
+                &session,
+                &turn,
+                &agent,
+                &request_text,
+                started,
+                &cancel,
+                stop,
+                &mut ts,
+                &mut text_buffer,
+                &mut reasoning_buffer,
+                &mut reasoning_signature,
+            )
+            .await
             {
-                final_text = std::mem::take(&mut text_buffer);
-                reasoning_buffer.clear();
-                discard_streamed_answer(&inner, &session.id, &turn);
-                // Turn-scoped, never persisted: a system message in the transcript would be hoisted
-                // into the provider's system prompt for the rest of the session. The instruction
-                // rides the next request only; the journal keeps a status record, which replay
-                // ignores.
-                queue_instruction(
-                    &session.id,
-                    &turn,
-                    Message::text(Role::User, instruction, Trust::Host),
-                );
-                inner.journal(
-                    &session.id,
-                    RecordKind::Status,
-                    serde_json::json!({
-                        "turn": turn.as_str(),
-                        "stop_gate": kind,
-                        "gate_count": stop_chain.gate_count(kind),
-                        "total": stop_chain.total,
-                    }),
-                );
-                inner.emit(RuntimeEvent::Notice {
-                    level: NoticeLevel::Info,
-                    text: notice,
-                });
-                continue;
-            }
-            // Strict completion is decided before the answer is taken out of the buffer: the facts
-            // borrow it, and the verdict must describe the edit the turn actually made. In strict
-            // mode an unverified edit is not a completed turn; the answer is still committed below,
-            // but the verdict and the journal say it was not proved. The session's declared check
-            // below runs after this and can still prove the edit, so a passing declared check
-            // recomputes it rather than inheriting the pre-check verdict.
-            let mut completion_unverified = strict_completion && edits_are_unverified(&facts);
-            // The gates let the answer through. If it goes back on something the turn owes, the
-            // operator hears it once, in the turn's own words: the change was never checked, or the
-            // claim has no check behind it.
-            if !text_buffer.trim().is_empty() {
-                if edits_are_unverified(&facts) {
-                    inner.emit(RuntimeEvent::Notice {
-                        level: NoticeLevel::Warn,
-                        text: unverified_turn_warning(&inner.session_root(&session.id), &written),
-                    });
-                } else if !verified_this_turn && claims_verification_success(&text_buffer) {
-                    // The ledger says which it was: a check that ran and failed, or no check at
-                    // all. The operator deserves the difference — one is a bug report, the other
-                    // is an unproved claim.
-                    let detail = verify_attempts(&session.id)
-                        .iter()
-                        .rev()
-                        .find(|attempt| attempt.turn == turn)
-                        .map(|attempt| {
-                            if attempt.ok {
-                                format!(
-                                    " — `{}` ({}) passed, so the claim may stand on it",
-                                    attempt.tool, attempt.command
-                                )
-                            } else {
-                                format!(
-                                    " — `{}` ({}) failed {}s ago",
-                                    attempt.tool,
-                                    attempt.command,
-                                    now_ms().saturating_sub(attempt.ts_ms) / 1000
-                                )
-                            }
-                        })
-                        .unwrap_or_else(|| " — no check ran".to_owned());
-                    inner.emit(RuntimeEvent::Notice {
-                        level: NoticeLevel::Warn,
-                        text: format!(
-                            "the reply claims the work was verified, but no check passed this \
-                             turn{detail}"
-                        ),
-                    });
+                StepDecision::Continue => continue,
+                StepDecision::Terminal(outcome) => {
+                    ts.terminal = outcome;
+                    break;
+                }
+                StepDecision::AlreadyFinished => {
+                    claim_guard.disarm();
+                    return;
                 }
             }
-            // The session's declared acceptance check runs before a normal answer is delivered:
-            // a submission that named its own `verify_command` is not finished until the check
-            // says so. A truncated or refused answer never reaches here — there is nothing
-            // complete to verify. The first failure holds the answer and hands the model the
-            // check output once, exactly like a worker brief's single verify-resume; a second
-            // failure is reported and the answer delivered, because a check that can never pass
-            // must not trap the turn.
-            if stop.is_none()
-                && let Some(command) = session_verify.as_deref()
-                && verify_checks < MAX_TURN_VERIFY_CHECKS
-                && !cancel.is_cancelled()
-            {
-                verify_checks += 1;
-                let mut check_ctx = inner.tool_context_for(&session.id);
-                check_ctx.cancel = Some(cancel.clone());
-                let command = command.to_owned();
-                let check = tokio::task::spawn_blocking(move || {
-                    crate::tools::run_declared_check(
-                        &command,
-                        &check_ctx,
-                        crate::orchestrator::VERIFY_TIMEOUT_MS,
-                    )
-                })
-                .await
-                .unwrap_or_else(|err| crate::tools::ToolOutput {
-                    content: format!("verify_command task failed: {err}"),
-                    ok: false,
-                });
-                verify_attempts_this_turn += 1;
-                record_declared_check_evidence(
-                    &inner,
-                    &session,
-                    &turn,
-                    session_verify.as_deref().unwrap_or_default(),
-                    &check.content,
-                    check.ok,
-                );
-                if check.ok {
-                    verified_this_turn = true;
-                    // The declared check just proved (or failed to prove) the edits the facts
-                    // were judged against before it ran; the strict verdict follows the evidence
-                    // as it now stands, not as it stood before the check.
-                    completion_unverified = strict_completion && edits_are_unverified(&facts);
-                    inner.journal(
-                        &session.id,
-                        RecordKind::Status,
-                        serde_json::json!({
-                            "turn": turn.as_str(),
-                            "turn_verify": "passed",
-                            "command": session_verify.as_deref().unwrap_or_default(),
-                        }),
-                    );
-                } else if !verify_retried {
-                    verify_retried = true;
-                    inner.journal(
-                        &session.id,
-                        RecordKind::Status,
-                        serde_json::json!({
-                            "turn": turn.as_str(),
-                            "turn_verify": "failed",
-                            "command": session_verify.as_deref().unwrap_or_default(),
-                            "output": truncate(&check.content, 4_000),
-                        }),
-                    );
-                    inner.emit(RuntimeEvent::Notice {
-                        level: NoticeLevel::Warn,
-                        text: format!(
-                            "verify_command `{}` failed — handed back to the model once with \
-                             the check output",
-                            session_verify.as_deref().unwrap_or_default()
-                        ),
-                    });
-                    final_text = std::mem::take(&mut text_buffer);
-                    reasoning_buffer.clear();
-                    discard_streamed_answer(&inner, &session.id, &turn);
-                    let feedback = format!(
-                        "verify_command `{}` exited non-zero, so the work is not accepted yet. \
-                         Fix the underlying cause — not the report — then finish again.\n\n\
-                         Check output:\n{}",
-                        session_verify.as_deref().unwrap_or_default(),
-                        truncate(&check.content, 4_000)
-                    );
-                    queue_instruction(
-                        &session.id,
-                        &turn,
-                        Message::text(Role::User, feedback, Trust::Host),
-                    );
-                    continue;
-                } else {
-                    inner.journal(
-                        &session.id,
-                        RecordKind::Status,
-                        serde_json::json!({
-                            "turn": turn.as_str(),
-                            "turn_verify": "failed_again",
-                            "command": session_verify.as_deref().unwrap_or_default(),
-                        }),
-                    );
-                    inner.emit(RuntimeEvent::Notice {
-                        level: NoticeLevel::Warn,
-                        text: format!(
-                            "verify_command `{}` failed again after the one retry — the answer \
-                             is delivered with the failure on record",
-                            session_verify.as_deref().unwrap_or_default()
-                        ),
-                    });
-                }
-            }
-            // Delivered: the current answer if this round produced one, otherwise the answer the
-            // last veto held. Either way the turn ends with the last thing the model wrote.
-            let answer = if !text_buffer.is_empty() {
-                std::mem::take(&mut text_buffer)
-            } else {
-                std::mem::take(&mut final_text)
-            };
-            let reasoning = if answer.is_empty() {
-                String::new()
-            } else {
-                std::mem::take(&mut reasoning_buffer)
-            };
-            // A signature without the thought it signs is meaningless, and the thought is only
-            // delivered with a non-empty answer; the two travel together or not at all.
-            let reasoning_signature = if answer.is_empty() {
-                None
-            } else {
-                reasoning_signature.take()
-            };
-            if (!answer.is_empty() || !reasoning.is_empty())
-                && commit_assistant(
-                    &inner,
-                    &session,
-                    &agent,
-                    &turn,
-                    &request_text,
-                    &growth,
-                    started,
-                    output_tokens,
-                    steps_used,
-                    &answer,
-                    &reasoning,
-                    reasoning_signature.as_deref(),
-                    &[],
-                )
-                .await
-            {
-                claim_guard.disarm();
-                return;
-            }
-            // The answer is what the turn is delivered as, so this is where the turn's terminal
-            // outcome is decided: the stop signal that cut this round short is the difference
-            // between a finished answer and one that only looks finished.
-            terminal = match stop {
-                Some(StopSignal::Truncated) => TurnOutcome::Truncated,
-                Some(StopSignal::Refused) => TurnOutcome::Refused,
-                None => TurnOutcome::Completed,
-            };
-            if completion_unverified && terminal == TurnOutcome::Completed {
-                // A delivered answer is not a completed turn when its edits were never checked.
-                // The verifier is the only thing that can clear this, and the stop gate already
-                // spent its nudges, so the honest verdict is the non-success one.
-                inner.journal(
-                    &session.id,
-                    RecordKind::Status,
-                    serde_json::json!({
-                        "turn": turn.as_str(),
-                        "completion_unverified": true,
-                        "edits": edits_this_turn,
-                        "verify_attempts": verify_attempts_this_turn,
-                    }),
-                );
-                inner.emit(RuntimeEvent::Notice {
-                    level: NoticeLevel::Warn,
-                    text: format!(
-                        "strict completion: {} edit(s) with {} verification attempt(s) were never \
-                         proved after the last change — reported as budget_exhausted, not completed",
-                        edits_this_turn, verify_attempts_this_turn
-                    ),
-                });
-                terminal = TurnOutcome::BudgetExhausted;
-            }
-            // A max_tokens stop is not automatically the end while the turn can still spend a
-            // round: the partial answer is already committed above, so "continue" picks up
-            // mid-sentence instead of restarting — which is what an operator typing "continue"
-            // used to buy by hand. Bounded by MAX_TRUNCATION_CONTINUES, and the hard step limit
-            // and turn deadline at the top of the loop still apply to every extra round.
-            if stop == Some(StopSignal::Truncated)
-                && !is_worker
-                && truncation_continues < MAX_TRUNCATION_CONTINUES
-                && !cancel.is_cancelled()
-            {
-                truncation_continues += 1;
-                queue_instruction(
-                    &session.id,
-                    &turn,
-                    Message::text(Role::User, TRUNCATED_CONTINUE_NUDGE, Trust::Host),
-                );
-                inner.journal(
-                    &session.id,
-                    RecordKind::Status,
-                    serde_json::json!({
-                        "turn": turn.as_str(),
-                        "truncated_continue": truncation_continues,
-                        "of": MAX_TRUNCATION_CONTINUES,
-                    }),
-                );
-                inner.emit(RuntimeEvent::Notice {
-                    level: NoticeLevel::Info,
-                    text: format!(
-                        "the answer hit the output-token limit — continuing automatically \
-                         ({truncation_continues} of {MAX_TRUNCATION_CONTINUES})"
-                    ),
-                });
-                final_text = answer;
-                continue;
-            }
-            final_text = answer;
-            break;
         }
         if (!text_buffer.is_empty() || !reasoning_buffer.is_empty() || !calls.is_empty())
             && commit_assistant(
@@ -3629,10 +3053,10 @@ pub(crate) async fn run_turn(
                 &agent,
                 &turn,
                 &request_text,
-                &growth,
+                &ts.growth,
                 started,
-                output_tokens,
-                steps_used,
+                ts.output_tokens,
+                ts.steps_used,
                 &text_buffer,
                 &reasoning_buffer,
                 reasoning_signature.as_deref(),
@@ -3656,16 +3080,17 @@ pub(crate) async fn run_turn(
         // One provider round is one step, however many calls it asked for: counting `calls.len()`
         // made a single step that emitted 30 parallel calls report "30 steps" and trip the budget
         // notice on the first round.
-        steps_used += 1;
-        if steps_used >= max_steps && !step_notice_sent {
+        ts.steps_used += 1;
+        if ts.steps_used >= ts.max_steps && !ts.step_notice_sent {
             // A budget, not a wall. The operator can see the count and stop the turn
             // themselves; ending it here would throw away a turn that is still finding
             // its way, which is the one thing an autonomous agent must never do.
-            step_notice_sent = true;
+            ts.step_notice_sent = true;
             inner.emit(RuntimeEvent::Notice {
                 level: NoticeLevel::Warn,
                 text: format!(
-                    "step budget reached ({steps_used} steps) — still working; Esc stops the turn"
+                    "step budget reached ({steps_used} steps) — still working; Esc stops the turn",
+                    steps_used = ts.steps_used
                 ),
             });
         }
@@ -3688,23 +3113,23 @@ pub(crate) async fn run_turn(
                     agent: Arc::clone(&run.agent),
                     task_id: run.task_id.clone(),
                 }),
-                turn_deadline: turn_deadline_instant,
+                turn_deadline: ts.turn_deadline_instant,
                 outcomes: Vec::new(),
             }),
         );
         let dispatch_failed = {
             let _deadline_scope =
-                TurnDeadlineScope::publish(&session.id, &turn, turn_deadline_instant);
+                TurnDeadlineScope::publish(&session.id, &turn, ts.turn_deadline_instant);
             run_stage(
                 &inner,
                 &session,
                 &agent,
                 &turn,
                 &request_text,
-                &growth,
+                &ts.growth,
                 started,
-                output_tokens,
-                steps_used,
+                ts.output_tokens,
+                ts.steps_used,
                 StagePoint::ToolDispatch,
                 &mut dispatch_ctx,
             )
@@ -3727,42 +3152,18 @@ pub(crate) async fn run_turn(
                     outcomes.len(),
                 ),
             });
-            let hook_error = turn_end_hook(
-                &inner,
-                &session,
-                &turn,
-                TurnOutcome::Failed,
-                steps_used,
-                output_tokens,
-            )
-            .await;
-            turn_end_stage(
-                &inner,
-                &session,
-                &turn,
-                &request_text,
-                TurnOutcome::Failed,
-                steps_used,
-                output_tokens,
-            )
-            .await;
-            finish(
+            fail_turn(
                 &inner,
                 &session,
                 &agent,
                 turn,
-                TurnReport {
-                    terminal: TurnOutcome::Failed,
-                    verification: VerificationReport::default(),
-                    steps: steps_used,
-                    started,
-                    output_tokens,
-                    request: &request_text,
-                    hook_error,
-                    error: None,
-                    growth: &growth,
-                },
-            );
+                started,
+                ts.steps_used,
+                &ts,
+                &request_text,
+                &ts.growth,
+            )
+            .await;
             claim_guard.disarm();
             return;
         }
@@ -3782,17 +3183,17 @@ pub(crate) async fn run_turn(
         // tree check is recorded before the loop that consumes them.
         record_tree_work(&inner, &session, &turn, &calls, &outcomes);
         let root = inner.session_root(&session.id);
-        written.extend(written_files(&root, &calls, &outcomes));
-        edited_this_turn |= calls
+        ts.written.extend(written_files(&root, &calls, &outcomes));
+        ts.edited_this_turn |= calls
             .iter()
             .zip(&outcomes)
             .any(|(call, (_, ok))| *ok && call_edits_the_tree(call));
-        edits_this_turn += calls
+        ts.edits_this_turn += calls
             .iter()
             .zip(&outcomes)
             .filter(|(call, (_, ok))| *ok && call_edits_the_tree(call))
             .count() as u64;
-        verify_attempts_this_turn += calls
+        ts.verify_attempts_this_turn += calls
             .iter()
             .filter(|call| is_verification_call(call))
             .count() as u64;
@@ -3803,16 +3204,16 @@ pub(crate) async fn run_turn(
                 continue;
             }
             if *ok {
-                failed_edits.retain(|name| name != &call.name);
-            } else if !failed_edits.contains(&call.name) {
-                failed_edits.push(call.name.clone());
+                ts.failed_edits.retain(|name| name != &call.name);
+            } else if !ts.failed_edits.contains(&call.name) {
+                ts.failed_edits.push(call.name.clone());
             }
         }
         // Observed on every round, injected only when the turn can still afford a nudge: the
         // detector's own history must stay current even after the budget is spent.
-        let strike = stuck.observe_calls(&calls, &outcomes);
-        if let Some(strike) = strike.filter(|_| stop_chain.can_veto()) {
-            stop_chain.count_injection();
+        let strike = ts.stuck.observe_calls(&calls, &outcomes);
+        if let Some(strike) = strike.filter(|_| ts.stop_chain.can_veto()) {
+            ts.stop_chain.count_injection();
             queue_instruction(
                 &session.id,
                 &turn,
@@ -3824,7 +3225,7 @@ pub(crate) async fn run_turn(
                 serde_json::json!({
                     "turn": turn.as_str(),
                     "stuck": strike.kind(),
-                    "total": stop_chain.total,
+                    "total": ts.stop_chain.total,
                 }),
             );
             inner.emit(RuntimeEvent::Notice {
@@ -3843,21 +3244,21 @@ pub(crate) async fn run_turn(
             .zip(&outcomes)
             .any(|(call, (_, ok))| *ok && is_verification_call(call))
         {
-            verified_this_turn = true;
+            ts.verified_this_turn = true;
         }
         for (call, (content, ok)) in calls.iter().zip(outcomes) {
-            guard.record(call, ok);
-            growth.record_call(&call.name);
+            ts.guard.record(call, ok);
+            ts.growth.record_call(&call.name);
             if call.name == "verify" {
-                growth.record_verification(ok, &content);
+                ts.growth.record_verification(ok, &content);
                 if !ok {
                     note_verification_failure(&inner, &content);
                 }
                 if repair_verdict.is_nothing() {
-                    repair_verdict = repair.observe(ok, &content, edits_this_turn);
+                    repair_verdict = ts.repair.observe(ok, &content, ts.edits_this_turn);
                 }
             } else if !ok {
-                growth.record_failure(&call.name, &content);
+                ts.growth.record_failure(&call.name, &content);
             }
             results.push((call.id.clone(), content, ok));
         }
@@ -3878,10 +3279,10 @@ pub(crate) async fn run_turn(
             &agent,
             &turn,
             &request_text,
-            &growth,
+            &ts.growth,
             started,
-            output_tokens,
-            steps_used,
+            ts.output_tokens,
+            ts.steps_used,
             StagePoint::ResultCommit,
             &mut commit_ctx,
         )
@@ -3895,8 +3296,9 @@ pub(crate) async fn run_turn(
         // tools never repeats itself, so they cannot see a turn that is failing in fresh ways.
         // Consecutive failures are that signal. They do not end the turn — an agent that keeps
         // trying is doing its job — they buy it a different plan and let it keep working.
-        if guard.needs_advice() {
-            let repeated = guard
+        if ts.guard.needs_advice() {
+            let repeated = ts
+                .guard
                 .worst_tool()
                 .map(|(name, failures)| format!(" ({name} has failed {failures} times)"))
                 .unwrap_or_default();
@@ -3945,45 +3347,44 @@ pub(crate) async fn run_turn(
         // working and tells the operator, but a worker that has spent its turns stops where it
         // stands — its state stays in the transcript, marked partial for a resume.
         let worker_budget = session.worker_max_turns();
-        if worker_budget > 0 && steps_used >= worker_budget {
+        let token_budget = session.worker_token_budget();
+        let step = if worker_budget > 0 && ts.steps_used >= worker_budget {
             inner.workers.mark_partial(&session.id);
             // `Idle` keeps the interface and the worker's own delivery path unchanged, but the
             // turn is not a finished one: the record and the event both say the budget ran out.
-            terminal = TurnOutcome::BudgetExhausted;
-            break;
-        }
-
-        // The token ceiling is the same wall, measured in money instead of steps: a worker that
-        // has spent its budget stops where it stands and stays resumable, so a loop that keeps
-        // re-reading the same files cannot run until someone notices.
-        let token_budget = session.worker_token_budget();
-        if token_budget > 0 && worker_spend >= token_budget {
+            StepDecision::Terminal(TurnOutcome::BudgetExhausted)
+        } else if token_budget > 0 && ts.worker_spend >= token_budget {
+            // The token ceiling is the same wall, measured in money instead of steps: a worker that
+            // has spent its budget stops where it stands and stays resumable, so a loop that keeps
+            // re-reading the same files cannot run until someone notices.
             inner.emit(RuntimeEvent::Notice {
                 level: NoticeLevel::Warn,
                 text: format!(
                     "worker spent {worker_spend} of its {token_budget} token budget — stopped \
                      partial; continue it with worker.resume, or raise the ceiling with \
-                     `vikram config set context.worker_budget_tokens <n>`"
+                     `vikram config set context.worker_budget_tokens <n>`",
+                    worker_spend = ts.worker_spend
                 ),
             });
             inner.workers.mark_partial(&session.id);
-            terminal = TurnOutcome::BudgetExhausted;
-            break;
-        }
-
-        if cancelled_mid_tools {
-            if cancel.is_cancelled() {
-                terminal = TurnOutcome::Cancelled;
-            }
-            break;
-        }
-
-        // A prompt nobody answered ends the turn. The call it was holding is already answered in
-        // the transcript (refused or failed), so the model is not left with an open question — but
-        // the model is not asked to carry on either: the human it was waiting for is not at the
-        // keyboard, and a turn that keeps going would spend tokens talking to nobody.
-        if session.take_prompt_timeout() {
-            terminal = TurnOutcome::PromptTimeout;
+            StepDecision::Terminal(TurnOutcome::BudgetExhausted)
+        } else if cancelled_mid_tools {
+            StepDecision::Terminal(if cancel.is_cancelled() {
+                TurnOutcome::Cancelled
+            } else {
+                ts.terminal
+            })
+        } else if session.take_prompt_timeout() {
+            // A prompt nobody answered ends the turn. The call it was holding is already answered in
+            // the transcript (refused or failed), so the model is not left with an open question — but
+            // the model is not asked to carry on either: the human it was waiting for is not at the
+            // keyboard, and a turn that keeps going would spend tokens talking to nobody.
+            StepDecision::Terminal(TurnOutcome::PromptTimeout)
+        } else {
+            StepDecision::Continue
+        };
+        if let StepDecision::Terminal(outcome) = step {
+            ts.terminal = outcome;
             break;
         }
 
@@ -3999,15 +3400,15 @@ pub(crate) async fn run_turn(
                 instruction,
                 kind,
                 files,
-            } if steps_used < max_steps => {
+            } if ts.steps_used < ts.max_steps => {
                 inner.emit(RuntimeEvent::Notice {
                     level: NoticeLevel::Info,
                     text: format!(
                         "verify failed ({kind}): the repair instruction naming {} was handed \
                          back to the model (repair {} of {})",
                         files.join(", "),
-                        repair.used + 1,
-                        repair.limit
+                        ts.repair.used + 1,
+                        ts.repair.limit
                     ),
                 });
                 let msg = Message::text(Role::User, repair_prompt(&instruction), Trust::Host);
@@ -4021,9 +3422,9 @@ pub(crate) async fn run_turn(
                     session: session.id.clone(),
                     message: msg,
                 });
-                repair.hand_back();
+                ts.repair.hand_back();
             }
-            RepairVerdict::Repeat { kind } if steps_used < max_steps => {
+            RepairVerdict::Repeat { kind } if ts.steps_used < ts.max_steps => {
                 inner.emit(RuntimeEvent::Notice {
                     level: NoticeLevel::Info,
                     text: format!(
@@ -4042,7 +3443,7 @@ pub(crate) async fn run_turn(
                     session: session.id.clone(),
                     message: msg,
                 });
-                repair.hand_back_repeat();
+                ts.repair.hand_back_repeat();
             }
             RepairVerdict::Stalled { kind } => {
                 inner.journal(
@@ -4084,7 +3485,7 @@ pub(crate) async fn run_turn(
         session.enqueue(steer_text);
     }
 
-    note_unsupported_claims(&inner, &written, &final_text);
+    note_unsupported_claims(&inner, &ts.written, &ts.final_text);
     // Pick up memory-file writes this turn made, once, so the next turn sees them without the
     // memory block changing between steps of this one.
     inner.refresh_memory_snapshot();
@@ -4094,29 +3495,32 @@ pub(crate) async fn run_turn(
     set_last_completion_evidence(
         &session.id,
         CompletionEvidence {
-            verified: !edited_this_turn || has_evidence_since_last_edit(&session.id),
-            edits: edits_this_turn,
-            verify_attempts: verify_attempts_this_turn,
+            verified: !ts.edited_this_turn || has_evidence_since_last_edit(&session.id),
+            edits: ts.edits_this_turn,
+            verify_attempts: ts.verify_attempts_this_turn,
         },
     );
 
-    session.record_usage(reported_input, reported_output.or(Some(output_tokens)));
-    if let (Some(input), Some(output)) = (reported_input, reported_output) {
+    session.record_usage(
+        ts.reported_input,
+        ts.reported_output.or(Some(ts.output_tokens)),
+    );
+    if let (Some(input), Some(output)) = (ts.reported_input, ts.reported_output) {
         // Compare what we predicted for this exact prompt with what the provider charged for it.
-        session.observe_reported_usage(&inner.model(), last_estimated_input, input, output);
+        session.observe_reported_usage(&inner.model(), ts.last_estimated_input, input, output);
     }
     // Account for the turn durably. A provider-reported pair is written as `measured`; anything
     // else is the estimator's figure and is labelled so, never passed off as a billed count. The
     // figures are the turn's cumulative bill, not its last round's.
-    let prompt_tokens = if cumulative_input_tokens > 0 {
-        cumulative_input_tokens
+    let prompt_tokens = if ts.cumulative_input_tokens > 0 {
+        ts.cumulative_input_tokens
     } else {
-        reported_input.unwrap_or(last_estimated_input)
+        ts.reported_input.unwrap_or(ts.last_estimated_input)
     };
-    let completion_tokens = if cumulative_output_tokens > 0 {
-        cumulative_output_tokens
+    let completion_tokens = if ts.cumulative_output_tokens > 0 {
+        ts.cumulative_output_tokens
     } else {
-        reported_output.unwrap_or(output_tokens)
+        ts.reported_output.unwrap_or(ts.output_tokens)
     };
     if prompt_tokens + completion_tokens > 0 {
         let usage_row = vikram_store::UsageRow {
@@ -4127,11 +3531,11 @@ pub(crate) async fn run_turn(
             prompt_tokens,
             completion_tokens,
             total_tokens: prompt_tokens + completion_tokens,
-            measured: usage_rounds_complete
-                && cumulative_input_tokens > 0
-                && cumulative_output_tokens > 0,
-            cache_read_tokens: cumulative_cache_read_tokens,
-            cache_write_tokens: cumulative_cache_write_tokens,
+            measured: ts.usage_rounds_complete
+                && ts.cumulative_input_tokens > 0
+                && ts.cumulative_output_tokens > 0,
+            cache_read_tokens: ts.cumulative_cache_read_tokens,
+            cache_write_tokens: ts.cumulative_cache_write_tokens,
         };
         if let Err(err) = inner.store.record_usage(&usage_row) {
             let headline = error_headline(&err.to_string());
@@ -4149,40 +3553,1003 @@ pub(crate) async fn run_turn(
             });
         }
     }
-    let hook_error =
-        turn_end_hook(&inner, &session, &turn, terminal, steps_used, output_tokens).await;
+    let hook_error = turn_end_hook(
+        &inner,
+        &session,
+        &turn,
+        ts.terminal,
+        ts.steps_used,
+        ts.output_tokens,
+    )
+    .await;
     turn_end_stage(
         &inner,
         &session,
         &turn,
         &request_text,
-        terminal,
-        steps_used,
-        output_tokens,
+        ts.terminal,
+        ts.steps_used,
+        ts.output_tokens,
     )
     .await;
     // Two columns for the operator and the journal: whether a recorded attempt passed, and whether
     // the closing claim is one an attempt that post-dates the edit actually backs. They are
     // computed from the ledger, never from the reply's own confidence.
-    let verification = verification_report(&session.id, &final_text);
+    let verification = verification_report(&session.id, &ts.final_text);
     finish(
         &inner,
         &session,
         &agent,
         turn,
         TurnReport {
-            terminal,
-            steps: steps_used,
+            terminal: ts.terminal,
+            steps: ts.steps_used,
             started,
-            output_tokens,
+            output_tokens: ts.output_tokens,
+            prompt_tokens,
+            completion_tokens,
+            cache_read_tokens: ts.cumulative_cache_read_tokens,
+            cache_write_tokens: ts.cumulative_cache_write_tokens,
             request: &request_text,
             hook_error,
-            error: turn_error,
-            growth: &growth,
+            error: ts.turn_error,
+            growth: &ts.growth,
             verification,
         },
     );
     claim_guard.disarm();
+}
+
+/// The turn is already finished inside ingestion (a stage finished it, or
+/// a deny gate failed it via `fail_turn`): the caller disarms the claim
+/// guard and returns.
+struct AlreadyFinished;
+
+/// What ingestion gathered for the turn loop: the accepted request text,
+/// the hook-injected context fragments, the turn-start hook outcome, and
+/// the configured provider.
+struct IngestedRequest {
+    request_text: String,
+    input_prepend: Vec<String>,
+    input_append: Vec<String>,
+    turn_start: crate::hooks::HookOutcome,
+    provider: Arc<dyn Provider>,
+}
+
+/// Pre-loop ingestion, in the original order: the `user_input` stage,
+/// `begin_turn` + plan hydrate + memory prefetch + turn-start signals,
+/// the input-deny gate, the turn-start hook and its deny gate, and the
+/// provider gate. Deny/provider exits go through `fail_turn` exactly as
+/// the inline blocks did; `Err(AlreadyFinished)` tells the caller the
+/// turn ended here (it disarms the claim guard, once, and returns).
+#[allow(clippy::too_many_arguments)]
+async fn ingest_request(
+    inner: &Arc<RuntimeInner>,
+    session: &Arc<SessionRuntime>,
+    message: Message,
+    agent: &Option<AgentRun>,
+    turn: &TurnId,
+    started: Instant,
+    ts: &mut TurnLocalState,
+) -> Result<IngestedRequest, AlreadyFinished> {
+    // Stage: user_input — accept, normalize and journal the operator's message before any model
+    // work begins. The `user_input` hooks run inside the builtin; a native module can replace
+    // the whole accept path — rewriting the message or refusing the input outright.
+    let submitted_text = message.text_body();
+    let mut input_ctx = StageContext::new(
+        inner,
+        session,
+        turn,
+        &submitted_text,
+        StagePayload::UserInput(UserInputPayload {
+            message,
+            deny: None,
+            prepend: Vec::new(),
+            append: Vec::new(),
+        }),
+    );
+    if run_stage(
+        inner,
+        session,
+        agent,
+        turn,
+        &submitted_text,
+        &ts.growth,
+        started,
+        ts.output_tokens,
+        ts.steps_used,
+        StagePoint::UserInput,
+        &mut input_ctx,
+    )
+    .await
+    {
+        return Err(AlreadyFinished);
+    }
+    let (request_text, input_deny, input_prepend, input_append) = match input_ctx.payload {
+        StagePayload::UserInput(payload) => (
+            payload.message.text_body(),
+            payload.deny,
+            payload.prepend,
+            payload.append,
+        ),
+        _ => (submitted_text, None, Vec::new(), Vec::new()),
+    };
+
+    session.begin_turn(now_ms());
+    // A plan written before a restart lives in the store, not in this process's map. Folding it
+    // back in here — the first moment the session needs it — is what makes `update_plan` state
+    // durable; a newer in-memory revision always wins over the stored row.
+    if let Some(plan) = crate::tools::hydrate_plan(&inner.store, &session.id) {
+        inner.emit(RuntimeEvent::PlanUpdated {
+            session: session.id.clone(),
+            plan: crate::tools::process::plan_view(&plan),
+        });
+    }
+    // The user message is already durable, so the count of user-role messages is this turn's
+    // ordinal. Providers that mirror the conversation hear about the turn here; the builtin
+    // ignores it.
+    let turn_number = session
+        .messages()
+        .iter()
+        .filter(|m| m.role == Role::User)
+        .count();
+    // Warm external providers' caches for this turn's query before anything else asks them;
+    // the builtin's queue_prefetch is a no-op and its recall flows through hybrid recall.
+    inner
+        .memory_providers()
+        .queue_prefetch_all(&request_text, session.id.as_str());
+    inner
+        .memory_providers()
+        .on_turn_start(turn_number, &request_text);
+    inner.emit(RuntimeEvent::StreamStarted {
+        session: session.id.clone(),
+        turn: turn.clone(),
+    });
+    if let Some(run) = &agent {
+        run.agent.set_state(BotState::Thinking);
+        inner.publish_bot(&run.agent);
+    }
+    inner.emit(RuntimeEvent::Status(inner.status()));
+    inner.publish_metrics();
+
+    if let Some(reason) = &input_deny {
+        inner.emit(RuntimeEvent::Error {
+            text: format!("a plugin refused this input: {reason}"),
+        });
+        fail_turn(
+            inner,
+            session,
+            agent,
+            turn.clone(),
+            started,
+            0,
+            ts,
+            &request_text,
+            &ts.growth,
+        )
+        .await;
+        return Err(AlreadyFinished);
+    }
+
+    // A turn-start hook may refuse the request or attach context the turn then carries. It runs
+    // before the provider gate so a refusal is reported even when no model is configured.
+    let turn_start = run_hook(
+        inner,
+        session,
+        crate::hooks::HookContext::new(crate::hooks::HookPoint::TurnStart)
+            .with_session(session.id.as_str())
+            .with_turn(turn.as_str())
+            .with_workspace(inner.workspace_root.display().to_string())
+            .with_model(inner.model())
+            .with_text(&request_text),
+    )
+    .await;
+    if let Some(reason) = &turn_start.effect.deny {
+        inner.emit(RuntimeEvent::Error {
+            text: format!("a plugin refused this turn: {reason}"),
+        });
+        fail_turn(
+            inner,
+            session,
+            agent,
+            turn.clone(),
+            started,
+            0,
+            ts,
+            &request_text,
+            &ts.growth,
+        )
+        .await;
+        return Err(AlreadyFinished);
+    }
+
+    let Some(provider) = inner.provider.read().expect("provider lock").clone() else {
+        inner.emit(RuntimeEvent::Error {
+            text: "no model configured: set `model` and the API key named by `api_key_env`".into(),
+        });
+        fail_turn(
+            inner,
+            session,
+            agent,
+            turn.clone(),
+            started,
+            0,
+            ts,
+            &request_text,
+            &TurnGrowth::default(),
+        )
+        .await;
+        return Err(AlreadyFinished);
+    };
+
+    Ok(IngestedRequest {
+        request_text,
+        input_prepend,
+        input_append,
+        turn_start,
+        provider,
+    })
+}
+
+/// One loop step's verdict for `run_turn`'s control flow: keep going, or
+/// end the turn with this outcome. `decide_stop` returns it for the
+/// text-only path, and the tool-tail budget/cancel checks build it
+/// directly. The third variant is the text-only path's alone: the commit
+/// stage already finished the turn, so the caller disarms the claim guard
+/// and returns instead of breaking to the post-loop finish.
+enum StepDecision {
+    Continue,
+    Terminal(TurnOutcome),
+    AlreadyFinished,
+}
+
+/// Decide whether a text-only answer may end the turn: stuck strike, then
+/// the stop gates, then the unverified-claim notices, then the session's
+/// declared `verify_command` — which runs wholesale here, spawn_blocking
+/// and all, at exactly the point the inline block ran it — then delivery
+/// of the answer and the terminal/truncation-continue verdict. Every
+/// notice, journal record and queued instruction fires in the original
+/// order; the caller only acts on the returned [`StepDecision`].
+#[allow(clippy::too_many_arguments)]
+async fn decide_stop(
+    inner: &Arc<RuntimeInner>,
+    session: &Arc<SessionRuntime>,
+    turn: &TurnId,
+    agent: &Option<AgentRun>,
+    request_text: &str,
+    started: Instant,
+    cancel: &vikram_contracts::CancellationToken,
+    stop: Option<StopSignal>,
+    ts: &mut TurnLocalState,
+    text_buffer: &mut String,
+    reasoning_buffer: &mut String,
+    reasoning_signature: &mut Option<String>,
+) -> StepDecision {
+    // A text-only answer is the candidate end of the turn. Nothing else has changed since
+    // the previous round, so this is where the turn asks whether it is allowed to stop.
+    //
+    // The stuck detector is consulted first: a reply that repeats the previous one has
+    // already ignored the instruction it was given, and telling it what it repeated is
+    // worth more than walking it through the same gate again.
+    let strike = ts.stuck.observe_reply(text_buffer, ts.stop_chain.total);
+    if let Some(strike) = strike.filter(|_| ts.stop_chain.can_veto()) {
+        ts.stop_chain.count_injection();
+        ts.final_text = std::mem::take(text_buffer);
+        reasoning_buffer.clear();
+        discard_streamed_answer(inner, &session.id, turn);
+        queue_instruction(
+            &session.id,
+            turn,
+            Message::text(Role::User, strike.instruction(), Trust::Host),
+        );
+        inner.journal(
+            &session.id,
+            RecordKind::Status,
+            serde_json::json!({
+                "turn": turn.as_str(),
+                "stuck": strike.kind(),
+                "total": ts.stop_chain.total,
+            }),
+        );
+        inner.emit(RuntimeEvent::Notice {
+            level: NoticeLevel::Warn,
+            text: format!(
+                "stuck ({}): {}. Asked the model for a materially different approach.",
+                strike.kind(),
+                strike.what()
+            ),
+        });
+        return StepDecision::Continue;
+    }
+    let facts = StopFacts {
+        session: &session.id,
+        reply: text_buffer,
+        edited_this_turn: ts.edited_this_turn,
+        verified_this_turn: ts.verified_this_turn,
+        failed_edits: &ts.failed_edits,
+        unfinished_plan: crate::tools::plan_unfinished(&session.id),
+    };
+    if let Verdict::Veto {
+        instruction,
+        notice,
+        kind,
+    } = ts.stop_chain.evaluate(&facts)
+    {
+        ts.final_text = std::mem::take(text_buffer);
+        reasoning_buffer.clear();
+        discard_streamed_answer(inner, &session.id, turn);
+        // Turn-scoped, never persisted: a system message in the transcript would be hoisted
+        // into the provider's system prompt for the rest of the session. The instruction
+        // rides the next request only; the journal keeps a status record, which replay
+        // ignores.
+        queue_instruction(
+            &session.id,
+            turn,
+            Message::text(Role::User, instruction, Trust::Host),
+        );
+        inner.journal(
+            &session.id,
+            RecordKind::Status,
+            serde_json::json!({
+                "turn": turn.as_str(),
+                "stop_gate": kind,
+                "gate_count": ts.stop_chain.gate_count(kind),
+                "total": ts.stop_chain.total,
+            }),
+        );
+        inner.emit(RuntimeEvent::Notice {
+            level: NoticeLevel::Info,
+            text: notice,
+        });
+        return StepDecision::Continue;
+    }
+    // The plugin `stop` hook gets the last word before delivery, consulted only here: the
+    // built-in gates have allowed this reply to end the turn, and a truncated/refused reply
+    // has no clean stop to veto (its own bounded paths below already decided it). A
+    // `force_continue` holds the reply exactly like a veto above — streamed answer discarded,
+    // text kept as the held answer, reason queued as a host instruction that rides the next
+    // request only — but it is charged through `StopChain`, so once the turn's stop budget is
+    // spent the force is ignored and delivery proceeds below. This is the hook `turn_end`
+    // never was: there the outcome is already decided and a denial is recorded, not obeyed.
+    if stop.is_none() {
+        let hook = run_hook(
+            inner,
+            session,
+            crate::hooks::HookContext::new(crate::hooks::HookPoint::Stop)
+                .with_session(session.id.as_str())
+                .with_turn(turn.as_str())
+                .with_workspace(inner.workspace_root.display().to_string())
+                .with_model(inner.model())
+                .with_text(text_buffer.as_str())
+                .with_details(serde_json::json!({
+                    "candidate_outcome": TurnOutcome::Completed.as_str(),
+                    "stop_budget_total": ts.stop_chain.total,
+                    "stop_budget_limit": ts.stop_chain.limit,
+                })),
+        )
+        .await;
+        if let Some(reason) = hook
+            .effect
+            .force_continue
+            .filter(|reason| !reason.trim().is_empty())
+        {
+            if ts.stop_chain.charge_stop_hook() {
+                if !text_buffer.is_empty() {
+                    ts.final_text = std::mem::take(text_buffer);
+                }
+                reasoning_buffer.clear();
+                discard_streamed_answer(inner, &session.id, turn);
+                queue_instruction(
+                    &session.id,
+                    turn,
+                    Message::text(
+                        Role::User,
+                        format!(
+                            "A plugin stop hook forced this turn to continue instead of \
+                             ending: {reason}"
+                        ),
+                        Trust::Host,
+                    ),
+                );
+                inner.journal(
+                    &session.id,
+                    RecordKind::Status,
+                    serde_json::json!({
+                        "turn": turn.as_str(),
+                        "stop_gate": GATE_STOP_HOOK,
+                        "gate_count": ts.stop_chain.gate_count(GATE_STOP_HOOK),
+                        "total": ts.stop_chain.total,
+                    }),
+                );
+                inner.emit(RuntimeEvent::Notice {
+                    level: NoticeLevel::Info,
+                    text: stop_notice(
+                        GATE_STOP_HOOK,
+                        &format!("a plugin forced the turn to continue: {reason}"),
+                    ),
+                });
+                return StepDecision::Continue;
+            }
+            // Budget spent: the force is ignored, the reply is delivered as it stands, and
+            // the attempt is on record so the operator can see the hook asked.
+            inner.journal(
+                &session.id,
+                RecordKind::Status,
+                serde_json::json!({
+                    "turn": turn.as_str(),
+                    "stop_hook": "ignored_budget_exhausted",
+                    "total": ts.stop_chain.total,
+                    "limit": ts.stop_chain.limit,
+                }),
+            );
+            inner.emit(RuntimeEvent::Notice {
+                level: NoticeLevel::Info,
+                text: stop_notice(
+                    GATE_STOP_HOOK,
+                    &format!(
+                        "a plugin tried to force continuation ({reason}) but the turn's stop \
+                         budget is exhausted — ignored, delivering the reply"
+                    ),
+                ),
+            });
+        }
+    }
+    // Strict completion is decided before the answer is taken out of the buffer: the facts
+    // borrow it, and the verdict must describe the edit the turn actually made. In strict
+    // mode an unverified edit is not a completed turn; the answer is still committed below,
+    // but the verdict and the journal say it was not proved. The session's declared check
+    // below runs after this and can still prove the edit, so a passing declared check
+    // recomputes it rather than inheriting the pre-check verdict.
+    let mut completion_unverified = ts.strict_completion && edits_are_unverified(&facts);
+    // The gates let the answer through. If it goes back on something the turn owes, the
+    // operator hears it once, in the turn's own words: the change was never checked, or the
+    // claim has no check behind it.
+    if !text_buffer.trim().is_empty() {
+        if edits_are_unverified(&facts) {
+            inner.emit(RuntimeEvent::Notice {
+                level: NoticeLevel::Warn,
+                text: unverified_turn_warning(&inner.session_root(&session.id), &ts.written),
+            });
+        } else if !ts.verified_this_turn && claims_verification_success(text_buffer) {
+            // The ledger says which it was: a check that ran and failed, or no check at
+            // all. The operator deserves the difference — one is a bug report, the other
+            // is an unproved claim.
+            let detail = verify_attempts(&session.id)
+                .iter()
+                .rev()
+                .find(|attempt| attempt.turn == *turn)
+                .map(|attempt| {
+                    if attempt.ok {
+                        format!(
+                            " — `{}` ({}) passed, so the claim may stand on it",
+                            attempt.tool, attempt.command
+                        )
+                    } else {
+                        format!(
+                            " — `{}` ({}) failed {}s ago",
+                            attempt.tool,
+                            attempt.command,
+                            now_ms().saturating_sub(attempt.ts_ms) / 1000
+                        )
+                    }
+                })
+                .unwrap_or_else(|| " — no check ran".to_owned());
+            inner.emit(RuntimeEvent::Notice {
+                level: NoticeLevel::Warn,
+                text: format!(
+                    "the reply claims the work was verified, but no check passed this \
+                     turn{detail}"
+                ),
+            });
+        }
+    }
+    // The session's declared acceptance check runs before a normal answer is delivered:
+    // a submission that named its own `verify_command` is not finished until the check
+    // says so. A truncated or refused answer never reaches here — there is nothing
+    // complete to verify. The first failure holds the answer and hands the model the
+    // check output once, exactly like a worker brief's single verify-resume; a second
+    // failure is reported and the answer delivered, because a check that can never pass
+    // must not trap the turn.
+    if stop.is_none()
+        && let Some(command) = ts.session_verify.as_deref()
+        && ts.verify_checks < MAX_TURN_VERIFY_CHECKS
+        && !cancel.is_cancelled()
+    {
+        ts.verify_checks += 1;
+        let mut check_ctx = inner.tool_context_for(&session.id);
+        check_ctx.cancel = Some(cancel.clone());
+        let command = command.to_owned();
+        let check = tokio::task::spawn_blocking(move || {
+            // Session-level origin: the operator's own declared verify_command,
+            // judged unrestricted explicitly (unlike a worker brief's check).
+            crate::tools::run_declared_check_scoped(
+                &command,
+                &check_ctx,
+                crate::orchestrator::VERIFY_TIMEOUT_MS,
+                &vikram_policy::CapabilityScope::unrestricted(),
+            )
+        })
+        .await
+        .unwrap_or_else(|err| crate::tools::ToolOutput {
+            content: format!("verify_command task failed: {err}"),
+            ok: false,
+        });
+        ts.verify_attempts_this_turn += 1;
+        record_declared_check_evidence(
+            inner,
+            session,
+            turn,
+            ts.session_verify.as_deref().unwrap_or_default(),
+            &check.content,
+            check.ok,
+        );
+        if check.ok {
+            ts.verified_this_turn = true;
+            // The declared check just proved (or failed to prove) the edits the facts
+            // were judged against before it ran; the strict verdict follows the evidence
+            // as it now stands, not as it stood before the check.
+            completion_unverified = ts.strict_completion && edits_are_unverified(&facts);
+            inner.journal(
+                &session.id,
+                RecordKind::Status,
+                serde_json::json!({
+                    "turn": turn.as_str(),
+                    "turn_verify": "passed",
+                    "command": crate::redact::redact_secrets(ts.session_verify.as_deref().unwrap_or_default()),
+                }),
+            );
+        } else if !ts.verify_retried {
+            ts.verify_retried = true;
+            inner.journal(
+                &session.id,
+                RecordKind::Status,
+                serde_json::json!({
+                    "turn": turn.as_str(),
+                    "turn_verify": "failed",
+                    "command": crate::redact::redact_secrets(ts.session_verify.as_deref().unwrap_or_default()),
+                    "output": truncate(&crate::redact::redact_secrets(&check.content), 4_000),
+                }),
+            );
+            inner.emit(RuntimeEvent::Notice {
+                level: NoticeLevel::Warn,
+                text: format!(
+                    "verify_command `{}` failed — handed back to the model once with \
+                     the check output",
+                    ts.session_verify.as_deref().unwrap_or_default()
+                ),
+            });
+            ts.final_text = std::mem::take(text_buffer);
+            reasoning_buffer.clear();
+            discard_streamed_answer(inner, &session.id, turn);
+            let feedback = format!(
+                "verify_command `{}` exited non-zero, so the work is not accepted yet. \
+                 Fix the underlying cause — not the report — then finish again.\n\n\
+                 Check output:\n{}",
+                ts.session_verify.as_deref().unwrap_or_default(),
+                truncate(&check.content, 4_000)
+            );
+            queue_instruction(
+                &session.id,
+                turn,
+                Message::text(Role::User, feedback, Trust::Host),
+            );
+            return StepDecision::Continue;
+        } else {
+            inner.journal(
+                &session.id,
+                RecordKind::Status,
+                serde_json::json!({
+                    "turn": turn.as_str(),
+                    "turn_verify": "failed_again",
+                    "command": crate::redact::redact_secrets(ts.session_verify.as_deref().unwrap_or_default()),
+                }),
+            );
+            inner.emit(RuntimeEvent::Notice {
+                level: NoticeLevel::Warn,
+                text: format!(
+                    "verify_command `{}` failed again after the one retry — the answer \
+                     is delivered with the failure on record",
+                    ts.session_verify.as_deref().unwrap_or_default()
+                ),
+            });
+        }
+    }
+    // Delivered: the current answer if this round produced one, otherwise the answer the
+    // last veto held. Either way the turn ends with the last thing the model wrote.
+    let answer = if !text_buffer.is_empty() {
+        std::mem::take(text_buffer)
+    } else {
+        std::mem::take(&mut ts.final_text)
+    };
+    let reasoning = if answer.is_empty() {
+        String::new()
+    } else {
+        std::mem::take(reasoning_buffer)
+    };
+    // A signature without the thought it signs is meaningless, and the thought is only
+    // delivered with a non-empty answer; the two travel together or not at all.
+    let reasoning_signature = if answer.is_empty() {
+        None
+    } else {
+        reasoning_signature.take()
+    };
+    if (!answer.is_empty() || !reasoning.is_empty())
+        && commit_assistant(
+            inner,
+            session,
+            agent,
+            turn,
+            request_text,
+            &ts.growth,
+            started,
+            ts.output_tokens,
+            ts.steps_used,
+            &answer,
+            &reasoning,
+            reasoning_signature.as_deref(),
+            &[],
+        )
+        .await
+    {
+        return StepDecision::AlreadyFinished;
+    }
+    // The answer is what the turn is delivered as, so this is where the turn's terminal
+    // outcome is decided: the stop signal that cut this round short is the difference
+    // between a finished answer and one that only looks finished.
+    ts.terminal = match stop {
+        Some(StopSignal::Truncated) => TurnOutcome::Truncated,
+        Some(StopSignal::Refused) => TurnOutcome::Refused,
+        Some(StopSignal::Error) => TurnOutcome::Failed,
+        None => TurnOutcome::Completed,
+    };
+    if completion_unverified && ts.terminal == TurnOutcome::Completed {
+        // A delivered answer is not a completed turn when its edits were never checked.
+        // The verifier is the only thing that can clear this, and the stop gate already
+        // spent its nudges, so the honest verdict is the non-success one.
+        inner.journal(
+            &session.id,
+            RecordKind::Status,
+            serde_json::json!({
+                "turn": turn.as_str(),
+                "completion_unverified": true,
+                "edits": ts.edits_this_turn,
+                "verify_attempts": ts.verify_attempts_this_turn,
+            }),
+        );
+        inner.emit(RuntimeEvent::Notice {
+            level: NoticeLevel::Warn,
+            text: format!(
+                "strict completion: {} edit(s) with {} verification attempt(s) were never \
+                 proved after the last change — reported as budget_exhausted, not completed",
+                ts.edits_this_turn, ts.verify_attempts_this_turn
+            ),
+        });
+        ts.terminal = TurnOutcome::BudgetExhausted;
+    }
+    // A max_tokens stop is not automatically the end while the turn can still spend a
+    // round: the partial answer is already committed above, so "continue" picks up
+    // mid-sentence instead of restarting — which is what an operator typing "continue"
+    // used to buy by hand. Bounded by MAX_TRUNCATION_CONTINUES, and the hard step limit
+    // and turn deadline at the top of the loop still apply to every extra round.
+    if stop == Some(StopSignal::Truncated)
+        && !ts.is_worker
+        && ts.truncation_continues < MAX_TRUNCATION_CONTINUES
+        && !cancel.is_cancelled()
+    {
+        ts.truncation_continues += 1;
+        queue_instruction(
+            &session.id,
+            turn,
+            Message::text(Role::User, TRUNCATED_CONTINUE_NUDGE, Trust::Host),
+        );
+        inner.journal(
+            &session.id,
+            RecordKind::Status,
+            serde_json::json!({
+                "turn": turn.as_str(),
+                "truncated_continue": ts.truncation_continues,
+                "of": MAX_TRUNCATION_CONTINUES,
+            }),
+        );
+        inner.emit(RuntimeEvent::Notice {
+            level: NoticeLevel::Info,
+            text: format!(
+                "the answer hit the output-token limit — continuing automatically \
+                 ({truncation_continues} of {MAX_TRUNCATION_CONTINUES})",
+                truncation_continues = ts.truncation_continues
+            ),
+        });
+        ts.final_text = answer;
+        return StepDecision::Continue;
+    }
+    ts.final_text = answer;
+    StepDecision::Terminal(ts.terminal)
+}
+
+/// What one provider round produced: the streamed text/reasoning buffers,
+/// the calls (runnable and rejected alike), and the flags the turn loop
+/// acts on next — a stream failure, a context-limit drop to retry from, or
+/// a stop signal that cut the answer short.
+struct StreamRoundOutcome {
+    text_buffer: String,
+    reasoning_buffer: String,
+    reasoning_signature: Option<String>,
+    calls: Vec<ToolCall>,
+    rejected: HashMap<ToolCallId, String>,
+    stream_failed: bool,
+    dropped_for_limit: bool,
+    stop: Option<StopSignal>,
+}
+
+/// Consume one provider stream for `run_turn`: relay deltas as events,
+/// accumulate usage and counters into `ts`, apply the silence watchdog and
+/// cancellation checks, and hand the buffers back. Usage accumulation, the
+/// context-limit retry signal (`dropped_for_limit`) and `stream_failed`
+/// capture happen here, exactly as the inline loop did them; what the turn
+/// does with the outcome (stop notice, held-answer commits, tool dispatch)
+/// stays with the caller.
+#[allow(clippy::too_many_arguments)]
+async fn stream_round(
+    provider: &Arc<dyn Provider>,
+    request: CompletionRequest,
+    inner: &Arc<RuntimeInner>,
+    session: &Arc<SessionRuntime>,
+    turn: &TurnId,
+    cancel: &vikram_contracts::CancellationToken,
+    agent: &Option<AgentRun>,
+    started: Instant,
+    ts: &mut TurnLocalState,
+    estimator: &crate::context_engine::TokenEstimator,
+    budget: &crate::context_engine::ContextBudget,
+) -> StreamRoundOutcome {
+    let output_before_round = ts.output_tokens;
+    let mut stream = provider.stream(request);
+    let mut dropped_for_limit = false;
+    let mut text_buffer = String::new();
+    let mut reasoning_buffer = String::new();
+    // The signature the provider minted over `reasoning_buffer`. It arrives after the thought
+    // it signs, so the two are kept apart until the assistant turn is committed.
+    let mut reasoning_signature: Option<String> = None;
+    let mut calls: Vec<ToolCall> = Vec::new();
+    // Calls the provider assembled but could not parse. They belong in the transcript because
+    // the model asked for them, but they are answered from this map instead of being run: a
+    // tool must never receive arguments nobody could read.
+    let mut rejected: HashMap<ToolCallId, String> = HashMap::new();
+    let mut stream_failed = false;
+    // Set once per step when the provider says the answer did not end normally. It is not an
+    // error: the text that did arrive is real and is kept, but it is incomplete and the turn
+    // says so instead of letting a cut-off answer read as a finished one.
+    let mut stop: Option<StopSignal> = None;
+    // Silence is measured from the last *event that produced something visible*, not from a
+    // one-shot "did anything ever arrive" flag. A model can emit one token and then go quiet
+    // while it streams a long tool-call argument block (which the provider buffers without
+    // emitting), and the old one-shot guard switched itself off after the first event — so the
+    // turn sat on the client's whole timeout with a frozen clock and a blank screen. The idle
+    // measure keeps the watchdog armed for the whole stream, however late the stall begins.
+    let stream_started = Instant::now();
+    let mut last_progress = stream_started;
+    let silence_cap = std::time::Duration::from_secs(
+        inner
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .stream_silence_secs,
+    );
+
+    loop {
+        let item = match tokio::time::timeout(LIVE_METRIC_INTERVAL, stream.next()).await {
+            Ok(Some(item)) => Some(item),
+            Ok(None) => break,
+            Err(_) => None,
+        };
+        // Checked on every pass, not only when a quiet window closes empty. A provider that
+        // drips keep-alives, empty deltas or usage chunks never misses a 250ms timeout, so a
+        // watchdog that only runs inside the timeout arm can be postponed forever: the pane
+        // stays blank, the clock keeps climbing, and nothing ever aborts the turn.
+        if last_progress.elapsed() >= silence_cap {
+            let partial = if text_buffer.is_empty() && reasoning_buffer.is_empty() {
+                String::new()
+            } else {
+                " The part it had already written is kept.".to_owned()
+            };
+            let text = format!(
+                "the model sent nothing for {}s, so the stream was abandoned.{} \
+                 Send again, or switch model with `vikram config set model <name>`. \
+                 Raise the wait with `vikram config set stream_silence_secs <n>` if \
+                 this model is genuinely that slow.",
+                last_progress.elapsed().as_secs(),
+                partial
+            );
+            ts.turn_error = Some(error_headline(&text));
+            inner.emit(RuntimeEvent::Error { text });
+            stream_failed = true;
+            break;
+        }
+        // Publishes on a timer rather than on a timeout, so the elapsed time and the rate keep
+        // moving even while the endpoint is dribbling events that render nothing.
+        if ts.live_metrics.elapsed() >= LIVE_METRIC_INTERVAL {
+            ts.live_metrics = Instant::now();
+            inner.note_stream_progress(started.elapsed(), ts.output_tokens);
+        }
+        // Cancellation is checked on every pass, including the passes where the endpoint said
+        // nothing. This used to sit below the `continue`, so it only ran when a delta arrived:
+        // a free or reasoning endpoint sitting on its first token for twenty seconds answered
+        // the operator's stop with silence until that token finally came.
+        if cancel.is_cancelled() {
+            break;
+        }
+        let Some(item) = item else { continue };
+        match item {
+            Ok(ProviderEvent::Retrying {
+                attempt,
+                of,
+                wait_ms,
+                status,
+            }) => {
+                // The wait counts as progress: it is the endpoint working through its own
+                // limit, not a model that has gone quiet, and the silence watchdog must not
+                // abandon a turn that is legitimately backing off.
+                last_progress = Instant::now();
+                let cause = if status == 0 {
+                    "the connection failed".to_owned()
+                } else {
+                    format!("the endpoint answered {status}")
+                };
+                inner.emit(RuntimeEvent::Notice {
+                    level: NoticeLevel::Warn,
+                    text: format!(
+                        "{cause} — retrying in {:.1}s (attempt {attempt} of {of})",
+                        wait_ms as f64 / 1000.0
+                    ),
+                });
+            }
+            Ok(ProviderEvent::TextDelta(delta)) => {
+                if !delta.is_empty() {
+                    last_progress = Instant::now();
+                    ts.output_tokens += vikram_contracts::TokenMeter::estimate(&delta);
+                    // Fallback only: a typed finish reason overrides this at `Finished`
+                    // (unless it is unrecognised). Kept for providers that set none.
+                    if stop.is_none() {
+                        stop = note_signal(&delta);
+                    }
+                    text_buffer.push_str(&delta);
+                    inner.emit(RuntimeEvent::StreamDelta {
+                        session: session.id.clone(),
+                        turn: turn.clone(),
+                        text: delta,
+                    });
+                    if ts.live_metrics.elapsed() >= LIVE_METRIC_INTERVAL {
+                        ts.live_metrics = Instant::now();
+                        inner.note_stream_progress(started.elapsed(), ts.output_tokens);
+                    }
+                    if let Some(run) = agent
+                        && run.agent.state() != BotState::Running
+                    {
+                        run.agent.set_state(BotState::Running);
+                        inner.publish_bot(&run.agent);
+                    }
+                }
+            }
+            Ok(ProviderEvent::ThinkingDelta(delta)) => {
+                if !delta.is_empty() {
+                    last_progress = Instant::now();
+                    reasoning_buffer.push_str(&delta);
+                    inner.emit(RuntimeEvent::StreamThinkingDelta {
+                        session: session.id.clone(),
+                        turn: turn.clone(),
+                        text: delta,
+                    });
+                    if ts.live_metrics.elapsed() >= LIVE_METRIC_INTERVAL {
+                        ts.live_metrics = Instant::now();
+                        inner.note_stream_progress(started.elapsed(), ts.output_tokens);
+                    }
+                }
+            }
+            Ok(ProviderEvent::ThinkingSignature(signature)) => {
+                if !signature.is_empty() {
+                    last_progress = Instant::now();
+                    reasoning_signature = Some(signature);
+                }
+            }
+            Ok(ProviderEvent::ToolCall(call)) => {
+                last_progress = Instant::now();
+                calls.push(call);
+            }
+            Ok(ProviderEvent::ToolCallRejected { call, content }) => {
+                // The model's call still goes in the transcript — the result has to answer
+                // something the transcript shows — but no tool runs on unreadable arguments.
+                last_progress = Instant::now();
+                rejected.insert(call.id.clone(), content);
+                calls.push(call);
+            }
+            Ok(ProviderEvent::Finished {
+                input_tokens,
+                output_tokens: out,
+                stop_reason,
+            }) => {
+                // The typed reason is the verdict: it overrides the note-derived `stop` the
+                // text stream accumulated. Two exceptions keep the fallback alive — a finish
+                // with no typed reason at all (`None`, an external provider), and an
+                // unrecognised wire value (`Other`), which by construction says nothing.
+                if let Some(reason) = &stop_reason
+                    && !matches!(reason, StopReason::Other(_))
+                {
+                    stop = signal_from_stop_reason(reason);
+                }
+                // `input_tokens` is the plain-billed count; on Anthropic it excludes the
+                // cached prefix. The meter, the estimator's calibration and the context
+                // anchor all describe the whole prompt, so prefer the provider's full usage
+                // figure when this completion wrote it. The slot is shared by concurrent
+                // turns, so the output count has to agree before it is trusted; otherwise the
+                // round's own `input_tokens` is the honest fallback.
+                let round_usage = if input_tokens.is_some() {
+                    provider
+                        .last_usage()
+                        .filter(|usage| out.is_none() || usage.output_tokens == out)
+                } else {
+                    None
+                };
+                ts.reported_input = round_usage
+                    .and_then(|usage| usage.prompt_total_tokens())
+                    .or(input_tokens);
+                ts.reported_output = out;
+                ts.cumulative_input_tokens += ts.reported_input.unwrap_or(0);
+                ts.cumulative_output_tokens += out.unwrap_or(0);
+                if let Some(usage) = round_usage {
+                    // Anthropic names the read figure directly; OpenAI reports the cached
+                    // subset of the prompt instead. Both are cache reads. Writes are the
+                    // Anthropic creation figure; OpenAI reports none.
+                    ts.cumulative_cache_read_tokens += usage
+                        .cache_read_tokens
+                        .or(usage.cached_prompt_tokens)
+                        .unwrap_or(0);
+                    ts.cumulative_cache_write_tokens += usage.cache_creation_tokens.unwrap_or(0);
+                }
+                if ts.reported_input.is_none() || out.is_none() {
+                    ts.usage_rounds_complete = false;
+                }
+                // This round's spend: what the provider billed, or the prompt we estimated
+                // plus the output this round produced when it bills nothing.
+                ts.worker_spend += input_tokens.unwrap_or(ts.last_estimated_input)
+                    + out.unwrap_or_else(|| ts.output_tokens.saturating_sub(output_before_round));
+                break;
+            }
+            Err(err) => {
+                let text = err.to_string();
+                // A provider that rejects the request for size is recoverable once, by dropping
+                // the oldest turn the transcript can afford to lose. Retrying the identical
+                // request would fail identically, and looping on it burns the step budget.
+                if inner.context_limit_error(&text) && ts.over_limit_retries < 2 {
+                    ts.over_limit_retries += 1;
+                    let dropped = session.drop_oldest_for_limit_to(estimator, budget, now_ms());
+                    if dropped > 0 {
+                        inner.emit(RuntimeEvent::Notice {
+                            level: NoticeLevel::Warn,
+                            text: format!(
+                                "model rejected the request as too large: dropped {dropped} oldest messages (still durable in the journal) and retried"
+                            ),
+                        });
+                        dropped_for_limit = true;
+                        break;
+                    }
+                }
+                ts.turn_error = Some(error_headline(&text));
+                inner.emit(RuntimeEvent::Error { text });
+                stream_failed = true;
+                break;
+            }
+        }
+    }
+    StreamRoundOutcome {
+        text_buffer,
+        reasoning_buffer,
+        reasoning_signature,
+        calls,
+        rejected,
+        stream_failed,
+        dropped_for_limit,
+        stop,
+    }
 }
 
 /// The resource a call touches, when two calls touching the same one must keep their order.
@@ -4951,6 +5318,12 @@ struct TurnReport<'a> {
     terminal: TurnOutcome,
     started: Instant,
     output_tokens: u64,
+    /// Cumulative billed tokens across this turn's rounds, for the live cost in
+    /// `finish`. Zero on early-exit paths where no round was billed.
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
     steps: u64,
     request: &'a str,
     growth: &'a TurnGrowth,
@@ -4986,6 +5359,10 @@ fn finish(
         terminal,
         started,
         output_tokens,
+        prompt_tokens,
+        completion_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
         steps,
         request,
         growth,
@@ -5018,6 +5395,39 @@ fn finish(
     if let Some(error) = error {
         finish_payload["error"] = serde_json::json!(error);
     }
+    // Resume calibration: a fresh process rehydrating this session restores the
+    // estimator, anchor and totals from the latest checkpoint instead of
+    // re-estimating the whole transcript (see `SessionRuntime::apply_session_checkpoint`
+    // for the length rule). Numeric only — no file contents, no secrets.
+    let totals = inner.store.usage_totals(&session.id).unwrap_or_default();
+    finish_payload["session_checkpoint"] = session.checkpoint_value(&totals);
+    // Live per-turn cost, only when this turn's model is priced: an unpriced model
+    // adds no field and changes no behaviour. The session-cumulative figure sums
+    // each turn at the model that served it, so a mid-session model switch prices
+    // every turn at its own model (turns served while unpriced contribute 0).
+    let (turn_cost, cost_threshold) = {
+        let config = inner.config.read().unwrap_or_else(|e| e.into_inner());
+        let priced = config.pricing.get(&inner.model()).map(|price| {
+            price.estimated_cost_usd(
+                prompt_tokens,
+                completion_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+            )
+        });
+        (priced, config.session_cost_warn_usd)
+    };
+    let mut crossed_threshold: Option<(f64, f64)> = None;
+    if let Some(cost) = turn_cost {
+        finish_payload["cost_usd"] = serde_json::json!(cost);
+        let cumulative = session.add_cumulative_cost(cost);
+        if let Some(threshold) = cost_threshold
+            && cumulative >= threshold
+            && session.take_cost_warning()
+        {
+            crossed_threshold = Some((cumulative, threshold));
+        }
+    }
     inner.journal(
         &session.id,
         match terminal {
@@ -5026,6 +5436,15 @@ fn finish(
         },
         finish_payload,
     );
+    if let Some((cumulative, threshold)) = crossed_threshold {
+        inner.emit(RuntimeEvent::Notice {
+            level: NoticeLevel::Warn,
+            text: format!(
+                "session cost ${cumulative:.4} has crossed the ${threshold:.4} warning \
+                 threshold"
+            ),
+        });
+    }
     *inner.last_turn_ms.lock().expect("turn metric") = Some(elapsed_ms);
     *inner.last_tokens_per_sec.lock().expect("tps metric") = tps;
 
@@ -5322,6 +5741,244 @@ fn tool_error_text(name: &str, err: &VikramError, spec: &ToolSpec) -> String {
     }
 }
 
+/// Problems with `arguments` judged against a tool's declared schema, in words the model can
+/// act on. Fail-closed only on clear violations of keywords this check understands — the
+/// top-level object shape, `required`, primitive `type`s, `enum`/`const`, and
+/// `additionalProperties` — and fail-open on everything else: a (sub)schema carrying `$ref`,
+/// combinators (`anyOf`/`oneOf`/`allOf`/`not`/`if`), or a non-object schema is skipped whole,
+/// and ununderstood keywords (`format`, vendor extensions, …) are ignored rather than guessed.
+fn schema_argument_problems(
+    schema: &serde_json::Value,
+    arguments: &serde_json::Value,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    if !arguments.is_object() {
+        problems.push(format!(
+            "arguments must be a JSON object, not {}",
+            crate::tools::json_kind(arguments)
+        ));
+        return problems;
+    }
+    validate_value_against_schema(arguments, schema, "", &mut problems);
+    problems
+}
+
+fn schema_display_name(path: &str) -> String {
+    if path.is_empty() {
+        "arguments".to_owned()
+    } else {
+        format!("argument `{path}`")
+    }
+}
+
+fn schema_join_path(parent: &str, key: &str) -> String {
+    if parent.is_empty() {
+        key.to_owned()
+    } else {
+        format!("{parent}.{key}")
+    }
+}
+
+/// Whether `value` matches a declared primitive `type`, or `None` when the type name is not
+/// one this check understands (the caller then skips the type check).
+fn schema_type_matches(value: &serde_json::Value, expected: &str) -> Option<bool> {
+    use serde_json::Value;
+    Some(match expected {
+        "string" => value.is_string(),
+        "number" => value.is_number(),
+        "integer" => match value {
+            Value::Number(number) => {
+                number.is_i64()
+                    || number.is_u64()
+                    || number
+                        .as_f64()
+                        .is_some_and(|float| float.is_finite() && float.fract() == 0.0)
+            }
+            _ => false,
+        },
+        "boolean" => value.is_boolean(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        "null" => value.is_null(),
+        _ => return None,
+    })
+}
+
+fn schema_expected_phrase(expected: &str) -> &'static str {
+    match expected {
+        "string" => "a string",
+        "integer" => "an integer",
+        "number" => "a number",
+        "boolean" => "a boolean",
+        "array" => "an array",
+        "object" => "an object",
+        "null" => "null",
+        _ => "a valid value",
+    }
+}
+
+fn schema_values_equal(left: &serde_json::Value, right: &serde_json::Value) -> bool {
+    if left == right {
+        return true;
+    }
+    match (left, right) {
+        (serde_json::Value::Number(a), serde_json::Value::Number(b)) => {
+            match (a.as_f64(), b.as_f64()) {
+                (Some(a), Some(b)) => a == b,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn validate_value_against_schema(
+    value: &serde_json::Value,
+    schema: &serde_json::Value,
+    path: &str,
+    problems: &mut Vec<String>,
+) {
+    use serde_json::Value;
+    let Value::Object(schema) = schema else {
+        if let Value::Bool(false) = schema {
+            problems.push(format!("{} is not allowed here", schema_display_name(path)));
+        }
+        return;
+    };
+    if ["$ref", "anyOf", "oneOf", "allOf", "not", "if"]
+        .iter()
+        .any(|keyword| schema.contains_key(*keyword))
+    {
+        return;
+    }
+    match schema.get("type") {
+        Some(Value::String(expected)) => {
+            if schema_type_matches(value, expected) == Some(false) {
+                problems.push(format!(
+                    "{} must be {}, not {}",
+                    schema_display_name(path),
+                    schema_expected_phrase(expected),
+                    crate::tools::json_kind(value)
+                ));
+            }
+        }
+        Some(Value::Array(types)) => {
+            let names: Vec<&str> = types.iter().filter_map(Value::as_str).collect();
+            if names.len() == types.len()
+                && !names.is_empty()
+                && names
+                    .iter()
+                    .all(|expected| schema_type_matches(value, expected).is_some())
+                && !names
+                    .iter()
+                    .any(|expected| schema_type_matches(value, expected) == Some(true))
+            {
+                let expected = names
+                    .iter()
+                    .map(|expected| schema_expected_phrase(expected))
+                    .collect::<Vec<_>>()
+                    .join(" or ");
+                problems.push(format!(
+                    "{} must be {}, not {}",
+                    schema_display_name(path),
+                    expected,
+                    crate::tools::json_kind(value)
+                ));
+            }
+        }
+        _ => {}
+    }
+    if let Some(Value::Array(options)) = schema.get("enum")
+        && !options.is_empty()
+        && !options
+            .iter()
+            .any(|option| schema_values_equal(value, option))
+    {
+        let options_text = serde_json::to_string(&Value::Array(options.clone()))
+            .unwrap_or_else(|_| "[]".to_owned());
+        problems.push(format!(
+            "{} must be one of {}, not {}",
+            schema_display_name(path),
+            bounded_prefix(&options_text, 120),
+            bounded_prefix(&value.to_string(), 60)
+        ));
+    }
+    if let Some(expected) = schema.get("const")
+        && !schema_values_equal(value, expected)
+    {
+        problems.push(format!(
+            "{} must be {}, not {}",
+            schema_display_name(path),
+            bounded_prefix(&expected.to_string(), 60),
+            bounded_prefix(&value.to_string(), 60)
+        ));
+    }
+    if let Value::Object(arguments) = value {
+        if let Some(Value::Array(required)) = schema.get("required") {
+            for name in required.iter().filter_map(Value::as_str) {
+                if !arguments.contains_key(name) {
+                    problems.push(format!(
+                        "missing required argument `{}`",
+                        schema_join_path(path, name)
+                    ));
+                }
+            }
+        }
+        let properties = schema.get("properties").and_then(Value::as_object);
+        if let Some(properties) = properties {
+            for (name, subschema) in properties {
+                if let Some(property) = arguments.get(name) {
+                    validate_value_against_schema(
+                        property,
+                        subschema,
+                        &schema_join_path(path, name),
+                        problems,
+                    );
+                }
+            }
+        }
+        match schema.get("additionalProperties") {
+            Some(Value::Bool(false)) => {
+                if !schema.contains_key("patternProperties") {
+                    for key in arguments.keys() {
+                        let declared =
+                            properties.is_some_and(|properties| properties.contains_key(key));
+                        if !declared {
+                            problems.push(format!(
+                                "unknown argument `{}`",
+                                schema_join_path(path, key)
+                            ));
+                        }
+                    }
+                }
+            }
+            Some(subschema @ Value::Object(_)) => {
+                for (key, property) in arguments {
+                    let declared =
+                        properties.is_some_and(|properties| properties.contains_key(key));
+                    if !declared {
+                        validate_value_against_schema(
+                            property,
+                            subschema,
+                            &schema_join_path(path, key),
+                            problems,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Value::Array(items) = value
+        && let Some(item_schema) = schema.get("items")
+        && (item_schema.is_object() || item_schema.is_boolean())
+    {
+        for (index, item) in items.iter().enumerate() {
+            validate_value_against_schema(item, item_schema, &format!("{path}[{index}]"), problems);
+        }
+    }
+}
+
 /// Up to three registered tool names that look like `requested`. Ranking is cheap and local: a
 /// shared leading verb (`fs.read` vs `fs.reed`) comes first, then a bounded edit distance of at
 /// most two characters. No model is consulted and no dependency is pulled in.
@@ -5536,6 +6193,75 @@ async fn take_shadow_checkpoint(
     }
 }
 
+/// The arguments string events carry. Events are the one payload every surface
+/// shares (TUI, CLI, link wire, gateway), so redaction happens here, at the
+/// single source, exactly as the journal path already redacts its own copy:
+/// a `curl -H "Authorization: Bearer …"` argument must never ride an event
+/// verbatim onto a wire.
+/// The preview an approval request carries: the tool's own when it has one,
+/// otherwise a synthesized one from the call's arguments, so a call that
+/// cannot describe its effect still shows the operator what it would run or
+/// touch instead of only a verb and a resource.
+fn approval_preview(
+    tool: &Arc<dyn crate::tools::Tool>,
+    call: &ToolCall,
+    ctx: &crate::tools::ToolContext,
+) -> Option<crate::types::ApprovalPreview> {
+    Some(
+        tool.preview(call, ctx)
+            .unwrap_or_else(|| synthesized_preview(call, ctx)),
+    )
+}
+
+fn synthesized_preview(
+    call: &ToolCall,
+    ctx: &crate::tools::ToolContext,
+) -> crate::types::ApprovalPreview {
+    let args = &call.arguments;
+    let arg_str = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|key| args.get(*key).and_then(|v| v.as_str()))
+            .filter(|value| !value.trim().is_empty())
+    };
+    if let Some(command) = arg_str(&["command", "cmd"]) {
+        let mut words = command.split_whitespace();
+        let program = words.next().unwrap_or_default().to_owned();
+        let rest: Vec<String> = words.take(16).map(str::to_owned).collect();
+        return crate::types::ApprovalPreview::Command {
+            program,
+            args: rest,
+            cwd: arg_str(&["cwd", "workdir"])
+                .map(str::to_owned)
+                .unwrap_or_else(|| ctx.workspace_root.display().to_string()),
+        };
+    }
+    let bounded = {
+        let text = args.to_string();
+        let head: String = text.chars().take(500).collect();
+        if text.chars().count() > 500 {
+            format!("{head}\n… (arguments truncated)")
+        } else {
+            head
+        }
+    };
+    if let Some(path) = arg_str(&["path", "file", "file_path"]) {
+        return crate::types::ApprovalPreview::Body {
+            title: call.name.clone(),
+            text: format!("path: {path}\n{bounded}"),
+        };
+    }
+    crate::types::ApprovalPreview::Body {
+        title: call.name.clone(),
+        text: bounded,
+    }
+}
+
+fn event_arguments_text(arguments: &serde_json::Value) -> String {
+    let mut redacted = arguments.clone();
+    crate::redact::redact_json(&mut redacted);
+    truncate(&redacted.to_string(), 8_000)
+}
+
 async fn run_tool_once(
     inner: &Arc<RuntimeInner>,
     session: &Arc<SessionRuntime>,
@@ -5550,7 +6276,7 @@ async fn run_tool_once(
     // in — its selected project, else its own directory — not the runtime's boot directory.
     let root = inner.session_root(&session.id);
     let cwd = root.display().to_string();
-    let mut arguments_text = truncate(&call.arguments.to_string(), 8_000);
+    let mut arguments_text = event_arguments_text(&call.arguments);
     let elapsed = move || started.elapsed().as_millis() as u64;
 
     // Every call gets its own cancellation token, never the session's shared one. The session
@@ -5656,7 +6382,7 @@ async fn run_tool_once(
     }
     if let Some(arguments) = call_hook.effect.arguments {
         call.arguments = arguments;
-        arguments_text = truncate(&call.arguments.to_string(), 8_000);
+        arguments_text = event_arguments_text(&call.arguments);
     }
 
     // A `memory.*` call gets its own point after the generic call hook, so it sees the arguments
@@ -5688,8 +6414,35 @@ async fn run_tool_once(
         }
         if let Some(arguments) = memory_hook.effect.arguments {
             call.arguments = arguments;
-            arguments_text = truncate(&call.arguments.to_string(), 8_000);
+            arguments_text = event_arguments_text(&call.arguments);
         }
+    }
+
+    // Schema validation judges the final arguments — after both hook rewrites above, before
+    // `permission()` — so a hook that repairs a call can save it and a hook that breaks one
+    // cannot sneak it past. A violation is a model-visible refusal in the same shape as a
+    // `permission()` input error: no policy judgment runs and the tool never executes.
+    let spec = tool.spec();
+    let problems = schema_argument_problems(&spec.schema, &call.arguments);
+    if !problems.is_empty() {
+        let text = tool_error_text(
+            &call.name,
+            &VikramError::ToolInput(problems.join("; ")),
+            &spec,
+        );
+        inner.emit(RuntimeEvent::ToolFinished {
+            session: session.id.clone(),
+            call: call.id.clone(),
+            name: call.name.clone(),
+            ok: false,
+            summary: text.clone(),
+            content: text.clone(),
+            resource: String::new(),
+            arguments: arguments_text.clone(),
+            cwd: cwd.clone(),
+            duration_ms: elapsed(),
+        });
+        return (text, false);
     }
 
     let mut request = match tool.permission(&call.arguments) {
@@ -5786,7 +6539,7 @@ async fn run_tool_once(
                 resource: request.resource.clone(),
                 reason: reason.clone(),
                 amendment,
-                preview: tool.preview(&call, &inner.tool_context_for(&session.id)),
+                preview: approval_preview(&tool, &call, &inner.tool_context_for(&session.id)),
             };
             // Policy asked; a plugin gets the last word before the operator is interrupted. A
             // `deny` here refuses the call outright — the approval prompt never appears.
@@ -6431,6 +7184,10 @@ async fn run_stage(
             steps: steps_used,
             started,
             output_tokens,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
             request: request_text,
             hook_error,
             error: None,
@@ -6680,6 +7437,16 @@ async fn assemble_context(
         suffix_labels.push("active plan");
         suffix.push(Message::text(Role::System, plan.render(), Trust::External));
     }
+    // Post-fold re-attachment: bounded slices of recent files from the folded span,
+    // revalidated against disk stamps, volatile suffix only and never journaled.
+    if let Some(attachment) = session.validated_post_fold(&context_root) {
+        suffix_labels.push("post-compact files");
+        suffix.push(Message::text(
+            Role::System,
+            attachment.render(),
+            Trust::External,
+        ));
+    }
     // Code-index ranked context: definitions/references for the user's request,
     // falling back to a grep slice when no index exists. Bounded and labelled.
     {
@@ -6799,42 +7566,59 @@ async fn build_completion_request(
     prefix_len: usize,
     volatile_start: usize,
 ) -> Result<CompletionRequest, String> {
-    // An explicit session model wins outright. Without one, the agent's own recorded
-    // outcomes route the turn — but only to a model the endpoint says it serves: experience
-    // outlives the provider it was recorded against, and a name the server does not list is a
-    // request that fails the same way every time. Anything unverifiable falls back to the
-    // runtime default rather than guessing.
-    let model = match session.model() {
-        Some(model) => model,
+    // An explicit session model wins — subject to the same served check as a routed
+    // candidate. A session pinned to a stale or removed model (created under an older
+    // config, or a picker choice the endpoint no longer lists) must not hard-fail
+    // every turn with a raw provider 400 and no fallback. Without an explicit model,
+    // the agent's own recorded outcomes route the turn, again only to a model the
+    // endpoint says it serves: experience outlives the provider it was recorded
+    // against, and a name the server does not list is a request that fails the same
+    // way every time. The live default itself gets a final guard below, so a stale
+    // persona/config name cannot ride the fallback either.
+    let chosen = match session.model() {
+        Some(model) => Some(model),
         None => {
             let agent_id = session
                 .bot()
                 .map(|id| id.to_string())
                 .unwrap_or_else(|| "main".to_owned());
-            let routed = routed_model(inner, &agent_id, session.id.as_str());
-            match routed {
-                // The configured choices need no listing: the provider was built to serve them.
-                Some(candidate) if servable_without_lookup(inner, &candidate) => candidate,
-                Some(candidate) => match served_models(inner).await {
-                    Some(models) if model_is_served(&models, &candidate) => candidate,
-                    outcome => {
-                        let reason = match outcome {
-                            Some(_) => format!("the endpoint does not list `{candidate}`"),
-                            None => "the endpoint's model list could not be read".to_owned(),
-                        };
-                        inner.emit(RuntimeEvent::Notice {
-                            level: NoticeLevel::Warn,
-                            text: format!(
-                                "{reason} — the turn runs on `{}` instead",
-                                inner.default_model()
-                            ),
-                        });
-                        inner.default_model()
-                    }
-                },
-                None => inner.default_model(),
-            }
+            routed_model(inner, &agent_id, session.id.as_str())
         }
+    };
+    let model = match chosen {
+        Some(candidate) if model_is_usable(inner, &candidate).await => candidate,
+        Some(candidate) => {
+            inner.emit(RuntimeEvent::Notice {
+                level: NoticeLevel::Warn,
+                text: format!(
+                    "model `{candidate}` is not served by this endpoint — the turn runs \
+                     on `{}` instead",
+                    inner.default_model()
+                ),
+            });
+            inner.default_model()
+        }
+        None => inner.default_model(),
+    };
+    // Final guard: the fallback above is itself just a name (a persona's declared
+    // model, or the live config model). When the endpoint's listing is readable and
+    // rejects it while naming the live configured model, run on the live model
+    // rather than sending a name guaranteed to be refused.
+    let model = match served_models(inner).await {
+        Some(models)
+            if !model_is_served(&models, &model) && model_is_served(&models, &inner.model()) =>
+        {
+            inner.emit(RuntimeEvent::Notice {
+                level: NoticeLevel::Warn,
+                text: format!(
+                    "model `{model}` is not served by this endpoint — the turn runs on \
+                     `{}` instead",
+                    inner.model()
+                ),
+            });
+            inner.model()
+        }
+        _ => model,
     };
     let model_hook = run_hook(
         inner,
@@ -7021,6 +7805,17 @@ async fn served_models(inner: &Arc<RuntimeInner>) -> Option<Vec<String>> {
         fetched: Instant::now(),
     });
     fetched
+}
+
+/// Whether `candidate` may be sent to this endpoint: when its model listing is
+/// readable, the listing decides — even for a configured name, so a stale live
+/// model (or session override) cannot pass merely by equalling itself. Only when
+/// no listing can be had does the configured-choice shortcut apply.
+async fn model_is_usable(inner: &Arc<RuntimeInner>, candidate: &str) -> bool {
+    match served_models(inner).await {
+        Some(models) => model_is_served(&models, candidate),
+        None => servable_without_lookup(inner, candidate),
+    }
 }
 
 /// Whether a routed candidate is one of the models this deployment is already configured to
@@ -7643,7 +8438,7 @@ fn summarize_arguments(arguments: &serde_json::Value) -> String {
         }
         other => other.to_string(),
     };
-    truncate(&text, 80)
+    truncate(&crate::redact::redact_secrets(&text), 80)
 }
 
 /// The first `limit` bytes of `text`, cut on a char boundary. The grep-fallback excerpt is

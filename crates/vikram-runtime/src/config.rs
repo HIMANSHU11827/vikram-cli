@@ -31,6 +31,13 @@ pub struct Config {
     /// so on. Entries whose `model` is empty or whose key cannot be resolved are skipped.
     #[serde(default)]
     pub fallback_endpoints: Vec<FallbackEndpoint>,
+    /// The providers the operator has added, by name. Empty in a file written before this
+    /// list existed — and kept empty on save — until an edit materializes it: see
+    /// [`Config::configured_providers`]. The single-provider fields above (`provider`,
+    /// `base_url`, `api_key_env`, `model`) stay the active copy of one entry; this list is
+    /// the catalogue `/provider` manages and `/models` aggregates over.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<ConfiguredProvider>,
     /// Which memory backend feeds recall and prompt hooks: "builtin" (default) or the name of
     /// another compiled-in provider. Unknown names are refused at startup.
     #[serde(default = "default_memory_provider")]
@@ -164,6 +171,11 @@ pub struct Config {
     /// prices, so a model with no entry simply shows no cost rather than a guessed one.
     #[serde(default)]
     pub pricing: std::collections::HashMap<String, ModelPrice>,
+    /// Cumulative per-session estimated cost (USD) at which turn finish warns
+    /// once. `None` disables the warning; the per-turn `cost_usd` journal field
+    /// still appears whenever the turn's model is priced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cost_warn_usd: Option<f64>,
 }
 
 /// Who the browser surface is for. The mode is the single switch: it decides which roles may
@@ -302,6 +314,75 @@ pub struct FallbackEndpoint {
     pub context_window: Option<u64>,
 }
 
+/// One provider the operator added, kept in [`Config::providers`].
+///
+/// This is an endpoint identity — name, kind, base URL and the *name* of the key variable —
+/// plus an optional default model. It deliberately carries no chosen model of its own beyond
+/// that default: which model runs is a `/models` decision, and activating a provider here
+/// never silently picks one. The active provider's entry is copied into the single-provider
+/// fields at the top of [`Config`]; the rest of the list is what its models are read from.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConfiguredProvider {
+    /// Human-facing name (`OpenCode Go`, `NVIDIA NIM`, a host name for a custom endpoint).
+    pub name: String,
+    /// Provider kind: `openai` (any `/chat/completions` endpoint) or `anthropic`.
+    #[serde(default = "default_provider_kind")]
+    pub provider: String,
+    /// Endpoint base URL, without a trailing slash once normalized.
+    pub base_url: String,
+    /// Environment variable holding this provider's key. Empty is the keyless-local sentinel
+    /// for the `openai` kind, exactly as on [`Config::api_key_env`].
+    pub api_key_env: String,
+    /// Suggested first model for this endpoint. Empty means the endpoint's own listing
+    /// decides; it is a suggestion for the catalogue, not the model in force.
+    pub model: String,
+    /// Context window this provider's default model advertises, if the operator knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+}
+
+fn normalized_base_url(base_url: &str) -> String {
+    base_url.trim().trim_end_matches('/').to_owned()
+}
+
+fn normalized_provider_kind(kind: &str) -> String {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "" | "openai" => "openai".to_owned(),
+        "claude" | "anthropic" => "anthropic".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+impl ConfiguredProvider {
+    /// Trimmed, canonical-kinded copy with a usable name: an unnamed entry takes the name
+    /// the preset table gives its endpoint, or `default` when even that has nothing to say.
+    pub fn normalized(mut self) -> Self {
+        self.provider = normalized_provider_kind(&self.provider);
+        self.base_url = normalized_base_url(&self.base_url);
+        self.api_key_env = self.api_key_env.trim().to_owned();
+        self.model = self.model.trim().to_owned();
+        self.name = self.name.trim().to_owned();
+        if self.name.is_empty() {
+            let named = crate::providers::display_name(&self.provider, &self.base_url);
+            self.name = if named.is_empty() {
+                "default".to_owned()
+            } else {
+                named
+            };
+        }
+        self
+    }
+
+    /// Whether both entries name the same endpoint: same kind, URL and key variable. The
+    /// display name is not part of identity — two spellings of one endpoint are one provider.
+    pub fn same_endpoint(&self, other: &ConfiguredProvider) -> bool {
+        normalized_provider_kind(&self.provider) == normalized_provider_kind(&other.provider)
+            && normalized_base_url(&self.base_url) == normalized_base_url(&other.base_url)
+            && self.api_key_env.trim() == other.api_key_env.trim()
+    }
+}
+
 /// One model's price in [`Config::pricing`]: USD per million tokens, as the operator's
 /// provider bills them. `input_per_mtok`/`output_per_mtok` are required — an entry that
 /// silently priced a slice at 0 would understate the total — while the cache rates are
@@ -319,6 +400,36 @@ pub struct ModelPrice {
     /// Cache-write tokens, USD per million. Unset falls back to `input_per_mtok`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_per_mtok: Option<f64>,
+}
+
+impl ModelPrice {
+    /// Estimated USD for one token slice set at this price's per-million rates.
+    ///
+    /// `prompt_tokens` is the whole prompt on both wires (see the usage ledger's
+    /// convention in `vikram-cli`'s usage view, whose formula this mirrors):
+    /// cache reads and writes are subsets of it, so the plain slice is
+    /// `prompt - cache_read - cache_write` saturating, and each cache slice
+    /// falls back to the input rate when no cache rate was configured. One
+    /// cache-write rate is an approximation across provider tiers; read the
+    /// result as an estimate, not a bill.
+    pub fn estimated_cost_usd(
+        &self,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+    ) -> f64 {
+        const PER_MTOK: f64 = 1_000_000.0;
+        let billable_input = prompt_tokens
+            .saturating_sub(cache_read_tokens)
+            .saturating_sub(cache_write_tokens) as f64;
+        billable_input / PER_MTOK * self.input_per_mtok
+            + cache_read_tokens as f64 / PER_MTOK
+                * self.cache_read_per_mtok.unwrap_or(self.input_per_mtok)
+            + cache_write_tokens as f64 / PER_MTOK
+                * self.cache_write_per_mtok.unwrap_or(self.input_per_mtok)
+            + completion_tokens as f64 / PER_MTOK * self.output_per_mtok
+    }
 }
 
 /// The desktop companion's placement, as the operator last chose it in `/settings`.
@@ -1022,6 +1133,7 @@ impl Default for Config {
             provider: default_provider_kind(),
             fallback_model: String::new(),
             fallback_endpoints: Vec::new(),
+            providers: Vec::new(),
             memory_provider: default_memory_provider(),
             base_url: "https://api.openai.com/v1".into(),
             model: String::new(),
@@ -1056,6 +1168,7 @@ impl Default for Config {
             usage_mode: UsageMode::default(),
             web: WebConfig::default(),
             pricing: std::collections::HashMap::new(),
+            session_cost_warn_usd: None,
         }
     }
 }
@@ -1150,6 +1263,182 @@ impl Config {
             return true;
         }
         self.api_key_env.trim().is_empty() && matches!(self.provider.trim(), "" | "openai")
+    }
+
+    /// Resolve the key named by any provider's `api_key_env`, the same way [`Self::api_key`]
+    /// resolves the primary's. `/models` aggregation reads each configured provider's key by
+    /// its own variable name; the secret itself is never stored or returned to a picker.
+    pub fn key_for_env(env: &str) -> Option<String> {
+        key_with_source(env).map(|(value, _)| value)
+    }
+
+    /// The single-provider fields as one provider entry: the active endpoint, named by its
+    /// preset or host, carrying the model in force as its default.
+    fn primary_provider(&self) -> ConfiguredProvider {
+        ConfiguredProvider {
+            name: String::new(),
+            provider: self.provider.clone(),
+            base_url: self.base_url.clone(),
+            api_key_env: self.api_key_env.clone(),
+            model: self.model.clone(),
+            context_window: self.context_window,
+        }
+        .normalized()
+    }
+
+    /// One `fallback_endpoints` entry resolved against the primary, the way the provider
+    /// layer resolves it: empty fields inherit the primary's values.
+    fn fallback_provider(&self, endpoint: &FallbackEndpoint) -> ConfiguredProvider {
+        ConfiguredProvider {
+            name: String::new(),
+            provider: if endpoint.provider.trim().is_empty() {
+                self.provider.clone()
+            } else {
+                endpoint.provider.clone()
+            },
+            base_url: if endpoint.base_url.trim().is_empty() {
+                self.base_url.clone()
+            } else {
+                endpoint.base_url.clone()
+            },
+            api_key_env: if endpoint.api_key_env.trim().is_empty() {
+                self.api_key_env.clone()
+            } else {
+                endpoint.api_key_env.clone()
+            },
+            model: endpoint.model.clone(),
+            context_window: endpoint.context_window.or(self.context_window),
+        }
+        .normalized()
+    }
+
+    /// Every provider `/provider` manages and `/models` reads models from, in order.
+    ///
+    /// A file written before the list existed has `providers == []`; this is its in-memory
+    /// migration — the primary becomes one entry named for its endpoint (`default` when the
+    /// endpoint has no name), its model preserved as that entry's default, and no file is
+    /// rewritten by reading. Hand-written or previously-added entries lead, the active
+    /// primary is always present (appended when a hand edit pointed it somewhere new), and
+    /// each `fallback_endpoints` entry that names a different endpoint joins as a provider
+    /// too, deduped against what is already listed by endpoint — same kind, URL and key
+    /// variable, or same URL under the same name. Persisting this view is
+    /// [`Self::materialize_providers`], and it happens only on an actual provider edit.
+    pub fn configured_providers(&self) -> Vec<ConfiguredProvider> {
+        fn push_merged(out: &mut Vec<ConfiguredProvider>, entry: ConfiguredProvider) {
+            let entry = entry.clone().normalized();
+            if entry.base_url.is_empty() && entry.name == "default" {
+                return;
+            }
+            if let Some(existing) = out.iter_mut().find(|listed| {
+                listed.same_endpoint(&entry)
+                    || (normalized_base_url(&listed.base_url) == entry.base_url
+                        && listed.name.eq_ignore_ascii_case(&entry.name))
+            }) {
+                if existing.model.is_empty() {
+                    existing.model = entry.model;
+                }
+                if existing.context_window.is_none() {
+                    existing.context_window = entry.context_window;
+                }
+                return;
+            }
+            out.push(entry);
+        }
+
+        let mut out: Vec<ConfiguredProvider> = Vec::new();
+        for entry in &self.providers {
+            push_merged(&mut out, entry.clone());
+        }
+        push_merged(&mut out, self.primary_provider());
+        for endpoint in &self.fallback_endpoints {
+            push_merged(&mut out, self.fallback_provider(endpoint));
+        }
+        out
+    }
+
+    /// Write the migrated view into [`Config::providers`]. Call this only when the operator
+    /// actually edits providers (add, remove, activate, switch a model onto another entry):
+    /// a plain load followed by an unrelated save keeps the old file shape byte for byte,
+    /// because an empty list serializes to nothing.
+    pub fn materialize_providers(&mut self) {
+        self.providers = self.configured_providers();
+    }
+
+    /// Whether `entry` is the provider the single-provider fields currently name.
+    pub fn is_active_provider(&self, entry: &ConfiguredProvider) -> bool {
+        entry.same_endpoint(&self.primary_provider())
+    }
+
+    /// Add a provider, or replace the listed entry for the same endpoint and name. The list
+    /// is materialized first, so adding to a legacy single-provider file keeps that provider
+    /// as its first entry rather than replacing the file around it. An incoming entry with
+    /// no default model does not erase one the listed entry already carries.
+    pub fn upsert_provider(&mut self, entry: ConfiguredProvider) -> ConfiguredProvider {
+        self.materialize_providers();
+        let mut entry = entry.normalized();
+        if let Some(existing) = self.providers.iter_mut().find(|listed| {
+            listed.same_endpoint(&entry)
+                || (normalized_base_url(&listed.base_url) == entry.base_url
+                    && listed.name.eq_ignore_ascii_case(&entry.name))
+        }) {
+            if entry.model.is_empty() {
+                entry.model = existing.model.clone();
+            }
+            if entry.context_window.is_none() {
+                entry.context_window = existing.context_window;
+            }
+            *existing = entry;
+            return existing.clone();
+        }
+        self.providers.push(entry.clone());
+        entry
+    }
+
+    /// Remove the provider `name` (or its base URL) from the list. The active provider is
+    /// refused: it is still the endpoint the primary fields name, so removing its listing
+    /// would read as removal while the process kept using it — activate another provider
+    /// first. Matching fallback entries are dropped with it, or the failover list would
+    /// resurrect the provider in [`Self::configured_providers`] on the next read.
+    pub fn remove_provider(&mut self, name: &str) -> Result<bool, String> {
+        self.materialize_providers();
+        let wanted = name.trim();
+        let Some(target) = self
+            .providers
+            .iter()
+            .find(|entry| {
+                entry.name.eq_ignore_ascii_case(wanted)
+                    || normalized_base_url(&entry.base_url) == normalized_base_url(wanted)
+            })
+            .cloned()
+        else {
+            return Ok(false);
+        };
+        if self.is_active_provider(&target) {
+            return Err(format!(
+                "`{}` is the active provider; activate another provider before removing it",
+                target.name
+            ));
+        }
+        self.providers.retain(|entry| !entry.same_endpoint(&target));
+        let mut keep: std::collections::VecDeque<bool> = self
+            .fallback_endpoints
+            .iter()
+            .map(|e| !self.fallback_provider(e).same_endpoint(&target))
+            .collect();
+        self.fallback_endpoints
+            .retain(|_| keep.pop_front().unwrap_or(true));
+        Ok(true)
+    }
+
+    /// Point the single-provider fields at `entry` — and nothing else. In particular the
+    /// model in force is left exactly as it is: choosing a model is `/models`' decision,
+    /// and `/provider` activating an endpoint must not silently substitute the entry's
+    /// suggested default for the operator's current model.
+    pub fn activate_provider(&mut self, entry: &ConfiguredProvider) {
+        let entry = entry.clone().normalized();
+        self.provider = entry.provider;
+        self.base_url = entry.base_url;
+        self.api_key_env = entry.api_key_env;
     }
 }
 
@@ -2030,6 +2319,141 @@ mod tests {
     }
 
     #[test]
+    fn a_legacy_single_provider_file_migrates_in_memory_to_one_entry() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"provider":"openai","base_url":"https://api.openai.com/v1","api_key_env":"OPENAI_API_KEY","model":"gpt-4o"}"#,
+        )
+        .unwrap();
+        assert!(
+            cfg.providers.is_empty(),
+            "the stored list stays empty until an edit"
+        );
+        let listed = cfg.configured_providers();
+        assert_eq!(listed.len(), 1, "one provider, listed once: {listed:?}");
+        assert_eq!(listed[0].name, "OpenAI");
+        assert_eq!(listed[0].provider, "openai");
+        assert_eq!(listed[0].base_url, "https://api.openai.com/v1");
+        assert_eq!(listed[0].api_key_env, "OPENAI_API_KEY");
+        assert_eq!(listed[0].model, "gpt-4o", "the model in force is preserved");
+        assert!(cfg.is_active_provider(&listed[0]));
+        assert!(
+            !serde_json::to_string(&cfg)
+                .unwrap()
+                .contains("\"providers\""),
+            "reading never rewrites the file into the new shape"
+        );
+    }
+
+    #[test]
+    fn providers_materialize_only_on_edit_and_round_trip() {
+        let mut cfg: Config = serde_json::from_str(
+            r#"{"provider":"openai","base_url":"https://api.openai.com/v1","api_key_env":"OPENAI_API_KEY","model":"gpt-4o"}"#,
+        )
+        .unwrap();
+        let added = cfg.upsert_provider(ConfiguredProvider {
+            name: "NVIDIA NIM".to_owned(),
+            provider: "openai".to_owned(),
+            base_url: "https://integrate.api.nvidia.com/v1".to_owned(),
+            api_key_env: "NVIDIA_API_KEY".to_owned(),
+            model: "z-ai/glm-5.3-flash".to_owned(),
+            context_window: None,
+        });
+        assert_eq!(added.name, "NVIDIA NIM");
+        assert_eq!(
+            cfg.providers.len(),
+            2,
+            "legacy primary kept, new provider added"
+        );
+        assert_eq!(cfg.providers[0].model, "gpt-4o");
+        // Upserting the same endpoint again replaces rather than duplicates, and an empty
+        // incoming model keeps the listed default.
+        cfg.upsert_provider(ConfiguredProvider {
+            name: "NVIDIA NIM".to_owned(),
+            provider: "openai".to_owned(),
+            base_url: "https://integrate.api.nvidia.com/v1/".to_owned(),
+            api_key_env: "NVIDIA_API_KEY".to_owned(),
+            model: String::new(),
+            context_window: None,
+        });
+        assert_eq!(cfg.providers.len(), 2);
+        assert_eq!(cfg.providers[1].model, "z-ai/glm-5.3-flash");
+
+        let body = serde_json::to_string(&cfg).unwrap();
+        assert!(
+            body.contains("\"providers\""),
+            "an edited list is written: {body}"
+        );
+        let again: Config = serde_json::from_str(&body).unwrap();
+        assert_eq!(again.providers, cfg.providers);
+        assert_eq!(again.configured_providers().len(), 2);
+    }
+
+    #[test]
+    fn fallback_endpoints_join_the_provider_list_once() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"provider":"openai","base_url":"https://api.openai.com/v1","api_key_env":"OPENAI_API_KEY","model":"gpt-4o","fallback_endpoints":[
+                {"model":"gpt-4o-mini"},
+                {"provider":"anthropic","base_url":"https://proxy.example.com","model":"claude-haiku","api_key_env":"ANTHROPIC_API_KEY"}
+            ]}"#,
+        )
+        .unwrap();
+        let listed = cfg.configured_providers();
+        assert_eq!(
+            listed.len(),
+            2,
+            "the same-endpoint fallback merges into the primary; the other endpoint joins: {listed:?}"
+        );
+        assert_eq!(listed[0].model, "gpt-4o");
+        assert_eq!(listed[1].provider, "anthropic");
+        assert_eq!(listed[1].model, "claude-haiku");
+        assert_eq!(listed[1].api_key_env, "ANTHROPIC_API_KEY");
+    }
+
+    #[test]
+    fn removing_the_active_provider_is_refused_and_other_removals_stick() {
+        let mut cfg: Config = serde_json::from_str(
+            r#"{"provider":"openai","base_url":"https://api.openai.com/v1","api_key_env":"OPENAI_API_KEY","model":"gpt-4o","fallback_endpoints":[
+                {"provider":"openai","base_url":"https://integrate.api.nvidia.com/v1","model":"z-ai/glm-5.3-flash","api_key_env":"NVIDIA_API_KEY"}
+            ]}"#,
+        )
+        .unwrap();
+        let error = cfg.remove_provider("OpenAI").unwrap_err();
+        assert!(error.contains("active provider"), "{error}");
+
+        assert!(cfg.remove_provider("nvidia nim").unwrap());
+        assert!(
+            cfg.configured_providers()
+                .iter()
+                .all(|entry| entry.name != "NVIDIA NIM"),
+            "a removed fallback provider does not reappear from the failover list"
+        );
+        assert!(cfg.fallback_endpoints.is_empty());
+        assert!(!cfg.remove_provider("nope").unwrap());
+    }
+
+    #[test]
+    fn activating_a_provider_changes_the_endpoint_and_never_the_model() {
+        let mut cfg: Config = serde_json::from_str(
+            r#"{"provider":"openai","base_url":"https://api.openai.com/v1","api_key_env":"OPENAI_API_KEY","model":"gpt-4o"}"#,
+        )
+        .unwrap();
+        let nvidia = ConfiguredProvider {
+            name: "NVIDIA NIM".to_owned(),
+            provider: "openai".to_owned(),
+            base_url: "https://integrate.api.nvidia.com/v1".to_owned(),
+            api_key_env: "NVIDIA_API_KEY".to_owned(),
+            model: "z-ai/glm-5.3-flash".to_owned(),
+            context_window: None,
+        };
+        cfg.upsert_provider(nvidia.clone());
+        cfg.activate_provider(&nvidia);
+        assert_eq!(cfg.base_url, "https://integrate.api.nvidia.com/v1");
+        assert_eq!(cfg.api_key_env, "NVIDIA_API_KEY");
+        assert_eq!(cfg.model, "gpt-4o", "activation does not pick a model");
+        assert!(cfg.is_active_provider(&nvidia));
+    }
+
+    #[test]
     fn pricing_defaults_to_empty_and_round_trips() {
         assert!(Config::default().pricing.is_empty(), "no built-in prices");
         let older: Config = serde_json::from_str(r#"{"model":"m","api_key_env":"K"}"#).unwrap();
@@ -2059,6 +2483,35 @@ mod tests {
         let body = serde_json::to_string(&cfg).unwrap();
         let again: Config = serde_json::from_str(&body).unwrap();
         assert_eq!(again.pricing, cfg.pricing);
+        assert_eq!(
+            cfg.session_cost_warn_usd, None,
+            "no warning until configured"
+        );
+    }
+
+    #[test]
+    fn estimated_cost_subtracts_cache_slices_and_falls_back_to_input_rate() {
+        let priced = ModelPrice {
+            input_per_mtok: 2.0,
+            output_per_mtok: 8.0,
+            cache_read_per_mtok: Some(0.5),
+            cache_write_per_mtok: Some(4.0),
+        };
+        // Plain slice 1M of a 1.5M prompt: 2 + 0.125 + 1 + 4 = 7.125.
+        let cost = priced.estimated_cost_usd(1_500_000, 500_000, 250_000, 250_000);
+        assert!((cost - 7.125).abs() < 1e-9, "{cost}");
+        let plain = ModelPrice {
+            input_per_mtok: 2.0,
+            output_per_mtok: 8.0,
+            cache_read_per_mtok: None,
+            cache_write_per_mtok: None,
+        };
+        // Cache slices at the input rate: 2 + 0.5 + 0.5 + 4 = 7.0.
+        let cost = plain.estimated_cost_usd(1_500_000, 500_000, 250_000, 250_000);
+        assert!((cost - 7.0).abs() < 1e-9, "{cost}");
+        // Saturating: cache slices larger than the prompt never go negative.
+        let cost = plain.estimated_cost_usd(10, 0, 999, 999);
+        assert!((cost - 0.003996).abs() < 1e-12, "{cost}");
     }
 
     #[test]

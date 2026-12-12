@@ -119,6 +119,25 @@ impl Harness {
             .secret
     }
 
+    /// A token that is already expired at mint time: its 1s life is backdated by 2s, so the
+    /// rejection does not depend on how long the machine takes to make the first request.
+    fn mint_expired(&self, name: &str, tier: &str) -> String {
+        let mut store = TokenStore::at_home().unwrap();
+        store
+            .add(
+                AddRequest {
+                    name: name.into(),
+                    tier: tier.into(),
+                    lifetime: Lifetime::For("1s".into()),
+                    owner: false,
+                },
+                vikram_link::time::now_ms() - 2_000,
+                vikram_link::token::DEFAULT_MAX_TEMP_MS,
+            )
+            .unwrap()
+            .secret
+    }
+
     fn serve(mut self) -> Harness {
         let sink = Arc::new(RecordingSink {
             fired: Mutex::new(Vec::new()),
@@ -334,14 +353,17 @@ fn a_revoked_token_is_refused_with_401() {
 #[test]
 fn an_expired_token_is_refused_with_401_naming_the_expiry() {
     let h = Harness::start();
-    let secret = h.mint("temporary", "admin", Lifetime::For("1s".into()));
+    // Two tokens, so no assertion depends on wall-clock: the fresh one proves a temporary
+    // token still works, the backdated one is expired by construction. Sleeping past a 1s
+    // life instead raced the first request under load (the "works" check came back 401).
+    let fresh = h.mint("temporary", "admin", Lifetime::For("30m".into()));
+    let expired = h.mint_expired("already-expired", "admin");
     let h = h.serve();
 
-    let (status, _) = request(h.addr, "GET", "/sessions", Some(&secret), None);
+    let (status, _) = request(h.addr, "GET", "/sessions", Some(&fresh), None);
     assert_eq!(status, 200, "a temporary token works until it expires");
 
-    std::thread::sleep(Duration::from_millis(1_200));
-    let (status, body) = request(h.addr, "GET", "/sessions", Some(&secret), None);
+    let (status, body) = request(h.addr, "GET", "/sessions", Some(&expired), None);
     assert_eq!(status, 401);
     let error = body["error"].as_str().unwrap();
     assert!(error.contains("expired at"), "{error}");

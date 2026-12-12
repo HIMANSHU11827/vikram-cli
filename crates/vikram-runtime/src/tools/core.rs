@@ -1,7 +1,10 @@
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+#[cfg(test)]
+use std::collections::BTreeSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use vikram_contracts::{
     ActionKind, PermissionMode, PermissionRequest, SideEffect, Trust, VikramError,
 };
@@ -409,13 +412,136 @@ pub fn install_extension(factory: Extension) {
     }
 }
 
+/// One path's lock state: a taken flag plus the condvar that wakes the next writer. A flag and a
+/// condvar rather than `std::sync::Mutex<()>`, because a `MutexGuard` cannot be stored beside the
+/// `Arc` it borrows from — the guard below has to own both the state and the holding of it.
+struct PathLockState {
+    taken: std::sync::Mutex<bool>,
+    available: std::sync::Condvar,
+}
+
+impl PathLockState {
+    fn new() -> Self {
+        Self {
+            taken: std::sync::Mutex::new(false),
+            available: std::sync::Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) {
+        let mut taken = self
+            .taken
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *taken {
+            taken = self
+                .available
+                .wait(taken)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        *taken = true;
+    }
+
+    fn release(&self) {
+        {
+            let mut taken = self
+                .taken
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *taken = false;
+        }
+        self.available.notify_one();
+    }
+}
+
+/// The per-path locks `fs.write`/`fs.edit`/`fs.patch` serialize their stamp-check-plus-write
+/// critical section on, keyed by the canonical path [`canonical_resource`] resolved. Process-wide
+/// on purpose: the file is a process-global resource and writers arrive through contexts of three
+/// shapes — a turn's session (which carries `Arc<RuntimeInner>`), a direct CLI/MCP call (which
+/// carries no runtime, so no registry is reachable through the context), and tests. A registry on
+/// `ToolRegistry` would miss the second shape entirely; this one covers all of them because the
+/// key is the path itself.
+fn path_lock_registry() -> &'static std::sync::Mutex<HashMap<PathBuf, Arc<PathLockState>>> {
+    static LOCKS: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, Arc<PathLockState>>>> =
+        std::sync::OnceLock::new();
+    LOCKS.get_or_init(Default::default)
+}
+
+/// Backstop bound for [`path_lock_registry`]: entries are pruned as their last holder drops (see
+/// [`PathLockGuard`]), so this only fires if holders somehow accumulate — and then only idle
+/// entries (held by the map alone) are dropped, which costs the next writer one fresh lock.
+const PATH_LOCK_CAP: usize = 4096;
+
+/// Holding one path's lock. Dropping it releases the path and then prunes the registry entry when
+/// nobody else holds or waits on it: at that point the map and this guard are the only `Arc`s
+/// (`strong_count == 2`), because every holder and every waiter clones one before blocking.
+/// Releasing before the prune check is what makes removal safe — a writer that clones the state
+/// after an entry was removed makes a fresh one and enters an already-released path, while a
+/// writer that cloned before removal has raised the count past 2 and keeps the entry (and the
+/// state it is about to wait on) alive.
+pub(crate) struct PathLockGuard {
+    path: PathBuf,
+    state: Arc<PathLockState>,
+}
+
+impl Drop for PathLockGuard {
+    fn drop(&mut self) {
+        self.state.release();
+        let mut locks = path_lock_registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if locks
+            .get(&self.path)
+            .is_some_and(|state| Arc::ptr_eq(state, &self.state) && Arc::strong_count(state) == 2)
+        {
+            locks.remove(&self.path);
+        }
+    }
+}
+
+/// Take `path`'s write lock. Tools run on `spawn_blocking`, so blocking the thread here is the
+/// ordinary cost of a same-path writer finishing first; unrelated paths never wait on each other.
+pub(crate) fn lock_path(path: &Path) -> PathLockGuard {
+    let state = {
+        let mut locks = path_lock_registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if locks.len() >= PATH_LOCK_CAP {
+            locks.retain(|_, state| Arc::strong_count(state) > 1);
+        }
+        locks
+            .entry(path.to_path_buf())
+            .or_insert_with(|| Arc::new(PathLockState::new()))
+            .clone()
+    };
+    state.acquire();
+    PathLockGuard {
+        path: path.to_path_buf(),
+        state,
+    }
+}
+
+/// Take several paths' locks in sorted, deduplicated order, so two multi-file writers (patches)
+/// cannot deadlock by taking the same paths in opposite orders.
+pub(crate) fn lock_paths(paths: &[PathBuf]) -> Vec<PathLockGuard> {
+    let mut unique: Vec<PathBuf> = paths.to_vec();
+    unique.sort();
+    unique.dedup();
+    unique.iter().map(|path| lock_path(path)).collect()
+}
+
 pub struct ToolRegistry {
     tools: Arc<std::sync::Mutex<BTreeMap<String, Arc<dyn Tool>>>>,
     disabled: Arc<std::sync::Mutex<HashSet<String>>>,
-    /// Tools the model has already been told about — by calling them, or by asking `tools.search`.
-    /// Sticky for the process lifetime: a tool that was callable a moment ago must not vanish from
-    /// the list and leave the model believing it hallucinated the capability.
-    sticky: Arc<std::sync::Mutex<BTreeSet<String>>>,
+    /// Tools the model has already been told about — by calling them, or by asking `tools.search` —
+    /// stamped with the admission round they were last found or called in. Sticky within the idle
+    /// budget (`families::STICKY_MAX_IDLE_ROUNDS`): a tool that was callable a moment ago must not
+    /// vanish from the list and leave the model believing it hallucinated the capability, but one
+    /// untouched for dozens of rounds demotes back to family admission.
+    sticky: Arc<std::sync::Mutex<BTreeMap<String, u64>>>,
+    /// Admission rounds computed (one per `specs_for_mode` call): the clock the
+    /// sticky stamps above are measured against.
+    admission_rounds: Arc<AtomicU64>,
     /// Workspace files each session has already seen — read, or written by the session itself —
     /// keyed by session so one session's reads never excuse another's blind edit. Process-local
     /// like `sticky`: a restart starts the memory over, which only ever costs one extra `fs.read`.
@@ -439,7 +565,8 @@ impl ToolRegistry {
         Self {
             tools: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             disabled: Arc::new(std::sync::Mutex::new(disabled)),
-            sticky: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
+            sticky: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            admission_rounds: Arc::new(AtomicU64::new(0)),
             seen: Arc::new(std::sync::Mutex::new(HashMap::new())),
             facts,
         }
@@ -493,6 +620,7 @@ impl ToolRegistry {
             Arc::clone(&registry.tools),
             Arc::clone(&registry.disabled),
             Arc::clone(&registry.sticky),
+            Arc::clone(&registry.admission_rounds),
         )));
         registry.register(Box::new(ReadFile));
         registry.register(Box::new(StatEntry));
@@ -685,10 +813,10 @@ impl ToolRegistry {
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
         let tool = self.tools.lock().expect("tools lock").get(name).cloned();
         if tool.is_some() {
-            self.sticky
-                .lock()
-                .expect("sticky lock")
-                .insert(name.to_owned());
+            self.sticky.lock().expect("sticky lock").insert(
+                name.to_owned(),
+                self.admission_rounds.load(Ordering::Relaxed),
+            );
         }
         tool
     }
@@ -701,12 +829,18 @@ impl ToolRegistry {
             Arc::clone(&self.tools),
             Arc::clone(&self.disabled),
             Arc::clone(&self.sticky),
+            Arc::clone(&self.admission_rounds),
         )
     }
 
     #[cfg(test)]
     pub(crate) fn sticky_names(&self) -> BTreeSet<String> {
-        self.sticky.lock().expect("sticky lock").clone()
+        self.sticky
+            .lock()
+            .expect("sticky lock")
+            .keys()
+            .cloned()
+            .collect()
     }
 
     /// A registry with explicit facts, so a test can ask what a display or an index would buy
@@ -741,8 +875,17 @@ impl ToolRegistry {
     /// run: every tool stays registered, and every call still passes policy.
     pub fn specs_for_mode(&self, mode: PermissionMode) -> Vec<ToolSpec> {
         let specs = schemas_for_mode(mode, self.specs());
-        let sticky = self.sticky.lock().expect("sticky lock").clone();
-        crate::tools::families::admit(specs, self.facts, &sticky)
+        let round = self.admission_rounds.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut sticky = self.sticky.lock().expect("sticky lock").clone();
+        // Prune long-unused non-core stamps so a later search re-stamps fresh
+        // and the map cannot grow without bound; `admit` applies the same rule.
+        sticky.retain(|name, last_used| {
+            round.saturating_sub(*last_used) <= crate::tools::families::STICKY_MAX_IDLE_ROUNDS
+                || crate::tools::families::family_of(name)
+                    == Some(crate::tools::families::ToolFamily::Core)
+        });
+        *self.sticky.lock().expect("sticky lock") = sticky.clone();
+        crate::tools::families::admit(specs, self.facts, &sticky, round)
     }
 
     /// Record that `session` has seen `path` — read it, or written it — so a later `fs.edit` or

@@ -43,7 +43,7 @@ use tungstenite::Message;
 use tungstenite::client::IntoClientRequest;
 use tungstenite::http::Uri;
 use tungstenite::protocol::WebSocket;
-use vikram_companion::{CompanionState, Mood};
+use vikram_companion::{CompanionState, Emote, Mood};
 use vikram_link::wire::{EventKind, WireEvent};
 use vikram_runtime::types::TurnOutcome;
 
@@ -52,6 +52,32 @@ pub const DEFAULT_URL: &str = "ws://127.0.0.1:7717/events";
 
 /// How long an upset stays on the face after one error, in stream milliseconds.
 pub const UPSET_HOLD_MS: u64 = 2_500;
+
+/// How long a completed turn celebrates — the reference's hype act runs 2.8 s on the globe;
+/// two seconds reads as a spin-up, not a seizure.
+pub const CELEBRATE_HOLD_MS: u64 = 2_000;
+
+/// How long the stream may stay quiet after its last event before the face falls sleepy:
+/// spin all but stopped, heart dimmed to a dot. Thirty seconds, against the reference's
+/// twelve, because this panel also carries approvals and plans that outlive a glance.
+pub const IDLE_SLEEP_MS: u64 = 30_000;
+
+/// How long an emote glyph takes to fade in once it replaces the previous one. The renderer
+/// takes the fade as a level, so the surface stamps when the glyph changed and asks here.
+pub const EMOTE_FADE_SECS: f32 = 0.09;
+
+/// The emote's fade at `now_s`, stamped at `changed_at_s`: 0 until the stamp, 1 once the
+/// fade window is over. A stamp in the far past (the default) is fully faded in.
+pub fn emote_fade(now_s: f32, changed_at_s: f32) -> f32 {
+    let elapsed = now_s - changed_at_s;
+    if !elapsed.is_finite() || elapsed >= EMOTE_FADE_SECS {
+        return 1.0;
+    }
+    if elapsed <= 0.0 {
+        return 0.0;
+    }
+    (elapsed / EMOTE_FADE_SECS).clamp(0.0, 1.0)
+}
 
 /// The first wait after a failed attempt.
 pub const BACKOFF_START_MS: u64 = 500;
@@ -150,6 +176,13 @@ pub struct BridgeState {
     /// stream died must not hold the presence on screen forever, so [`crate::presence::busy`] only
     /// believes a state that is connected.
     pub connected: bool,
+    /// The reaction glyph the last event left behind. It follows the mood's clock: a timed
+    /// mood's glyph retires with it, a held mood's glyph holds.
+    pub emote: Emote,
+    /// When the last event of any kind arrived, on the stream's clock. Every event stamps it —
+    /// a metrics tick is still proof the runtime is alive — and [`companion`] reads the quiet
+    /// since it to fall sleepy. `None` until the first event lands.
+    pub last_event_ms: Option<u64>,
 }
 
 impl Default for BridgeState {
@@ -168,6 +201,8 @@ impl BridgeState {
             thinking: false,
             until_ms: None,
             connected: true,
+            emote: Emote::None,
+            last_event_ms: None,
         }
     }
 
@@ -178,6 +213,8 @@ impl BridgeState {
             thinking: false,
             until_ms: None,
             connected: false,
+            emote: Emote::None,
+            last_event_ms: None,
         }
     }
 
@@ -189,21 +226,33 @@ impl BridgeState {
         }
     }
 
+    /// The glyph to draw at `now_ms`; it retires on the same clock as its mood.
+    pub fn emote_at(&self, now_ms: u64) -> Emote {
+        match self.until_ms {
+            Some(until) if now_ms >= until => Emote::None,
+            _ => self.emote,
+        }
+    }
+
     fn working() -> Self {
         Self {
             mood: Mood::Neutral,
             thinking: true,
             until_ms: None,
             connected: true,
+            emote: Emote::Ask,
+            last_event_ms: None,
         }
     }
 
-    fn holding(mood: Mood) -> Self {
+    fn holding(mood: Mood, emote: Emote) -> Self {
         Self {
             mood,
             thinking: false,
             until_ms: None,
             connected: true,
+            emote,
+            last_event_ms: None,
         }
     }
 
@@ -213,6 +262,33 @@ impl BridgeState {
             thinking: false,
             until_ms: Some(ts_ms.saturating_add(UPSET_HOLD_MS)),
             connected: true,
+            emote: Emote::Error,
+            last_event_ms: None,
+        }
+    }
+
+    /// A completed turn, celebrated the way the reference's hype act plays on the globe:
+    /// fast spin, deep ripple, a bigger heart, for the hold and then done.
+    fn celebrate(ts_ms: u64) -> Self {
+        Self {
+            mood: Mood::Hype,
+            thinking: false,
+            until_ms: Some(ts_ms.saturating_add(CELEBRATE_HOLD_MS)),
+            connected: true,
+            emote: Emote::Idea,
+            last_event_ms: None,
+        }
+    }
+
+    /// A cut-off answer: not an error, not a success — tired for the hold.
+    fn tired(ts_ms: u64) -> Self {
+        Self {
+            mood: Mood::Tired,
+            thinking: false,
+            until_ms: Some(ts_ms.saturating_add(UPSET_HOLD_MS)),
+            connected: true,
+            emote: Emote::Note,
+            last_event_ms: None,
         }
     }
 }
@@ -222,10 +298,13 @@ impl BridgeState {
 ///
 /// The mapping is deliberately narrow. A turn that is streaming is *thinking*, not talking, because
 /// nothing has been voiced; an approval and a question are *upset*, because the runtime is blocked
-/// on the human; an error is briefly upset; a shutdown is tired. Everything else — metrics,
-/// status, notices, roster changes, a reader that lagged — leaves the face alone.
+/// on the human; an error is briefly upset; a completed turn celebrates briefly (the reference's
+/// hype act, which is what `Mood::Hype` is *for* on the globe); a truncated answer is briefly
+/// tired; a shutdown is tired and holds. Everything else — metrics, status, notices, roster
+/// changes, a reader that lagged — leaves the face alone, but still stamps the idle clock: a
+/// quiet stream, not a busy one, is what puts the sphere to sleep.
 pub fn absorb(prev: &BridgeState, event: &WireEvent) -> BridgeState {
-    match &event.event {
+    let mut next = match &event.event {
         EventKind::UserMessage { .. }
         | EventKind::StreamStarted { .. }
         | EventKind::StreamThinkingDelta { .. }
@@ -237,23 +316,29 @@ pub fn absorb(prev: &BridgeState, event: &WireEvent) -> BridgeState {
         EventKind::ToolFinished { ok: false, .. } => BridgeState::upset(event.ts_ms),
 
         // Read the verdict, not the activity: a finished, a refused and a cut-off answer all leave
-        // the session `Idle` now, so `state` can no longer tell them apart.
+        // the session `Idle` now, so `state` can no longer tell them apart. A completion is
+        // celebrated, a cut-off answer is tired, and every other verdict — failed, refused,
+        // budget-spent, timed-out, cancelled, unknowable — is upset for the hold.
         EventKind::TurnFinished { outcome, .. } => match outcome {
-            TurnOutcome::Failed | TurnOutcome::Indeterminate | TurnOutcome::Cancelled => {
-                BridgeState::upset(event.ts_ms)
-            }
-            _ => BridgeState::idle(),
+            TurnOutcome::Completed => BridgeState::celebrate(event.ts_ms),
+            TurnOutcome::Truncated => BridgeState::tired(event.ts_ms),
+            TurnOutcome::Failed
+            | TurnOutcome::Indeterminate
+            | TurnOutcome::Cancelled
+            | TurnOutcome::Refused
+            | TurnOutcome::BudgetExhausted
+            | TurnOutcome::PromptTimeout => BridgeState::upset(event.ts_ms),
         },
 
         // Both are the runtime waiting on a person, which is what an upset face is for. Neither
         // expires: it is answered by an event, not by the clock.
         EventKind::ApprovalRequested(_) | EventKind::UserQuestion { .. } => {
-            BridgeState::holding(Mood::Upset)
+            BridgeState::holding(Mood::Upset, Emote::Ask)
         }
 
         EventKind::Error { .. } => BridgeState::upset(event.ts_ms),
 
-        EventKind::Shutdown => BridgeState::holding(Mood::Tired),
+        EventKind::Shutdown => BridgeState::holding(Mood::Tired, Emote::Note),
 
         // An event arrived, so the socket it arrived on is open, whatever the previous state
         // claimed. Everything else about the face is left alone.
@@ -261,7 +346,9 @@ pub fn absorb(prev: &BridgeState, event: &WireEvent) -> BridgeState {
             connected: true,
             ..*prev
         },
-    }
+    };
+    next.last_event_ms = Some(event.ts_ms);
+    next
 }
 
 /// Project the bridge onto the renderer. `t` is the animation clock the overlay owns; `now_ms`
@@ -269,10 +356,24 @@ pub fn absorb(prev: &BridgeState, event: &WireEvent) -> BridgeState {
 /// carries no audio, and the surface overwrites them from the host's [`crate::voice::VoiceLevels`]
 /// when there is one.
 pub fn companion(state: &BridgeState, now_ms: u64, t: f32) -> CompanionState {
+    let mood = state.mood_at(now_ms);
+    // A long quiet after the last event of any kind — no turn running, no held mood — and the
+    // sphere sleeps: slow spin, deep breath, the heart dimmed to a dot. A held upset or a
+    // celebration still on its clock outranks the quiet, because both are still happening.
+    let sleepy = mood == Mood::Neutral
+        && !state.thinking
+        && state
+            .last_event_ms
+            .is_some_and(|last| now_ms.saturating_sub(last) >= IDLE_SLEEP_MS);
     CompanionState {
         t,
-        mood: state.mood_at(now_ms),
+        mood: if sleepy { Mood::Sleepy } else { mood },
         thinking: state.thinking,
+        emote: if sleepy {
+            Emote::None
+        } else {
+            state.emote_at(now_ms)
+        },
         ..CompanionState::default()
     }
 }
@@ -773,7 +874,7 @@ mod tests {
     }
 
     #[test]
-    fn a_finished_turn_goes_back_to_an_idle_face() {
+    fn a_completed_turn_settles_after_its_celebration() {
         let running = BridgeState::working();
         let finished = wire(RuntimeEvent::TurnFinished {
             session: session(),
@@ -782,9 +883,15 @@ mod tests {
             outcome: TurnOutcome::Completed,
         });
         let state = state_for(&finished, &running);
-        assert_eq!(state.mood, Mood::Neutral);
+        assert_eq!(state.mood, Mood::Hype);
         assert!(!state.thinking);
         assert_eq!(state.speaking, 0.0);
+        let settled = companion(
+            &absorb(&running, &finished),
+            finished.ts_ms + CELEBRATE_HOLD_MS,
+            1.0,
+        );
+        assert_eq!(settled.mood, Mood::Neutral, "and then back to an idle face");
     }
 
     #[test]
@@ -793,6 +900,9 @@ mod tests {
             TurnOutcome::Failed,
             TurnOutcome::Indeterminate,
             TurnOutcome::Cancelled,
+            TurnOutcome::Refused,
+            TurnOutcome::BudgetExhausted,
+            TurnOutcome::PromptTimeout,
         ] {
             let finished = wire(RuntimeEvent::TurnFinished {
                 session: session(),
@@ -847,17 +957,158 @@ mod tests {
     }
 
     #[test]
-    fn an_event_the_face_does_not_read_changes_nothing() {
+    fn a_completed_turn_celebrates_briefly() {
+        let finished = wire(RuntimeEvent::TurnFinished {
+            session: session(),
+            turn: turn(),
+            state: TurnState::Idle,
+            outcome: TurnOutcome::Completed,
+        });
+        let state = companion(
+            &absorb(&BridgeState::working(), &finished),
+            finished.ts_ms,
+            1.0,
+        );
+        assert_eq!(
+            state.mood,
+            Mood::Hype,
+            "a completed turn spins up, like the reference's hype act"
+        );
+        assert_eq!(
+            state.emote,
+            Emote::Idea,
+            "a good answer earns the idea glyph"
+        );
+        assert!(!state.thinking);
+        let settled = companion(
+            &absorb(&BridgeState::working(), &finished),
+            finished.ts_ms + CELEBRATE_HOLD_MS,
+            2.0,
+        );
+        assert_eq!(
+            settled.mood,
+            Mood::Neutral,
+            "the celebration ends on its hold"
+        );
+        assert_eq!(settled.emote, Emote::None);
+    }
+
+    #[test]
+    fn emotes_name_what_is_happening() {
+        let working = state_for(&started(), &BridgeState::idle());
+        assert_eq!(working.emote, Emote::Ask, "thinking asks");
+
+        let asked = state_for(&approval(), &BridgeState::working());
+        assert_eq!(asked.mood, Mood::Upset);
+        assert_eq!(
+            asked.emote,
+            Emote::Ask,
+            "waiting on the human asks, it does not error"
+        );
+
+        let error = wire(RuntimeEvent::Error {
+            text: "it broke".into(),
+        });
+        let broke = state_for(&error, &BridgeState::idle());
+        assert_eq!(broke.mood, Mood::Upset);
+        assert_eq!(broke.emote, Emote::Error, "a runtime error crosses out");
+
+        let shutdown = wire(RuntimeEvent::Shutdown);
+        let tired = state_for(&shutdown, &BridgeState::working());
+        assert_eq!(tired.emote, Emote::Note, "going to sleep takes a note");
+    }
+
+    #[test]
+    fn the_emote_fade_ramps_over_its_window() {
+        assert_eq!(emote_fade(2.0, 2.0), 0.0, "nothing at the stamp");
+        let mid = emote_fade(2.0 + EMOTE_FADE_SECS / 2.0, 2.0);
+        assert!(
+            (mid - 0.5).abs() < 1e-6,
+            "halfway through the window: {mid}"
+        );
+        let lit = emote_fade(2.0 + EMOTE_FADE_SECS, 2.0);
+        assert!(
+            (lit - 1.0).abs() < 1e-6,
+            "lit when the window closes: {lit}"
+        );
+        assert_eq!(
+            emote_fade(2.0, f32::NEG_INFINITY),
+            1.0,
+            "an unstamped emote is already lit, never stuck invisible"
+        );
+    }
+
+    #[test]
+    fn a_long_quiet_after_a_turn_falls_sleepy() {
+        let finished = wire(RuntimeEvent::TurnFinished {
+            session: session(),
+            turn: turn(),
+            state: TurnState::Idle,
+            outcome: TurnOutcome::Completed,
+        });
+        let done = absorb(&BridgeState::working(), &finished);
+        let last = done
+            .last_event_ms
+            .expect("every event stamps the idle clock");
+        assert_eq!(
+            companion(&done, last + IDLE_SLEEP_MS - 1, 1.0).mood,
+            Mood::Neutral,
+            "still awake just before the idle limit"
+        );
+        assert_eq!(
+            companion(&done, last + IDLE_SLEEP_MS, 1.0).mood,
+            Mood::Sleepy,
+            "a long quiet puts the sphere to sleep"
+        );
+    }
+
+    #[test]
+    fn big_moments_open_a_readout() {
+        let finished = wire(RuntimeEvent::TurnFinished {
+            session: session(),
+            turn: turn(),
+            state: TurnState::Idle,
+            outcome: TurnOutcome::Completed,
+        });
+        let done = absorb(&BridgeState::working(), &finished);
+        let state = companion(&done, finished.ts_ms + 1_000, 1.0);
+        assert_eq!(state.readout, Readout::Heart, "a completed turn opens a heart readout");
+        assert!(
+            (state.readout_age - 1.0).abs() < 1e-6,
+            "the readout's clock runs from the event: {}",
+            state.readout_age
+        );
+
+        let error = wire(RuntimeEvent::Error {
+            text: "it broke".into(),
+        });
+        let broke = state_for(&error, &BridgeState::idle());
+        assert_eq!(broke.readout, Readout::Alarm, "an error raises the alarm");
+        assert_eq!(broke.readout_age, 0.0, "fresh at its own event");
+
+        let asked = state_for(&approval(), &BridgeState::working());
+        assert_eq!(asked.readout, Readout::Clock, "waiting on the human is clock time");
+
+        let working = state_for(&started(), &BridgeState::idle());
+        assert_eq!(working.readout, Readout::None, "ordinary thinking opens no panel");
+    }
+
+    #[test]
+    fn an_event_the_face_does_not_read_changes_nothing_but_the_idle_clock() {
         let running = BridgeState::working();
         for event in [
             wire(RuntimeEvent::Status(RuntimeStatus::Active)),
             wire(RuntimeEvent::Metrics(Metrics::default())),
             WireEvent::lagged(4),
         ] {
+            let expected = BridgeState {
+                last_event_ms: Some(event.ts_ms),
+                ..running
+            };
             assert_eq!(
                 absorb(&running, &event),
-                running,
-                "{:?} must leave the face alone",
+                expected,
+                "{:?} must leave the face alone but stamp the idle clock",
                 event.event
             );
         }

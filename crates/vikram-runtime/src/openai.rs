@@ -11,8 +11,8 @@ use vikram_contracts::{Block, Message, Role, VikramError};
 use crate::config::{Config, ThinkingEffort};
 use crate::error::Result;
 use crate::provider::{
-    CompletionRequest, Provider, ProviderEvent, ProviderStream, ThinkingConfig, Usage, UsageSlot,
-    accepts_reasoning_effort, record_when_finished,
+    CompletionRequest, Provider, ProviderEvent, ProviderStream, StopReason, ThinkingConfig, Usage,
+    UsageSlot, accepts_reasoning_effort, record_when_finished,
 };
 
 pub struct OpenAiProvider {
@@ -831,6 +831,7 @@ impl Provider for OpenAiProvider {
                         .send(Ok(ProviderEvent::Finished {
                             input_tokens: None,
                             output_tokens: None,
+                            stop_reason: pending.stop_reason.clone(),
                         }))
                         .await;
                 }
@@ -1119,9 +1120,11 @@ struct StreamState {
     /// once the headers are out: the failure is in the body, and ignoring it turns a broken request
     /// into an empty answer.
     error: Option<String>,
-    /// `finish_reason` from the final choice. `length` means the answer was cut off at the
-    /// output-token limit and must not read as a clean finish.
-    finish_reason: Option<String>,
+    /// `finish_reason` from the final choice, parsed into the typed [`StopReason`] the moment
+    /// it arrives. `MaxTokens` (`length`) means the answer was cut off at the output-token
+    /// limit and must not read as a clean finish; the marker note below is generated from this
+    /// enum for the model/operator, and `Finished` carries it for the turn's verdict.
+    stop_reason: Option<StopReason>,
     /// Set once the truncation note has been emitted, so `[DONE]` and end-of-stream cannot repeat it.
     truncation_noted: bool,
 }
@@ -1193,7 +1196,7 @@ fn parse_sse_line(line: &str, state: &mut StreamState) -> Option<Vec<ProviderEve
         return Some(Vec::new());
     }
     if let Some(reason) = finish_reason {
-        state.finish_reason = Some(reason.to_owned());
+        state.stop_reason = Some(StopReason::from_openai_finish_reason(reason));
     }
 
     let mut reported_usage: Option<Usage> = None;
@@ -1272,6 +1275,7 @@ fn parse_sse_line(line: &str, state: &mut StreamState) -> Option<Vec<ProviderEve
         events.push(ProviderEvent::Finished {
             input_tokens: reported.input_tokens,
             output_tokens: reported.output_tokens,
+            stop_reason: state.stop_reason.clone(),
         });
     }
 
@@ -1284,18 +1288,21 @@ fn parse_sse_line(line: &str, state: &mut StreamState) -> Option<Vec<ProviderEve
 
 /// The note a non-clean finish earns, once. Emitted before `Finished` wherever the finish is
 /// assembled — the same surfacing the Anthropic provider gives `stop_reason: max_tokens`.
-/// `length` means the answer was cut off; `content_filter` means the provider withheld it, which
-/// would otherwise look like a short, complete answer.
+/// Generated from the typed [`StopReason`] (the wording, wire value included, is unchanged);
+/// the turn's verdict comes from the enum on `Finished`, and this note is only its fallback
+/// channel for providers that set no typed reason. `MaxTokens` means the answer was cut off;
+/// `ContentFilter` means the provider withheld it, which would otherwise look like a short,
+/// complete answer.
 fn truncation_note(state: &mut StreamState) -> Option<ProviderEvent> {
     if state.truncation_noted {
         return None;
     }
-    let note = match state.finish_reason.as_deref() {
-        Some("length") => format!(
+    let note = match state.stop_reason {
+        Some(StopReason::MaxTokens) => format!(
             "\n{} the model reached its output-token limit (`length`)]",
             crate::turn::TRUNCATION_MARKER
         ),
-        Some("content_filter") => format!(
+        Some(StopReason::ContentFilter) => format!(
             "\n{} the provider's content filter stopped it (`content_filter`)]",
             crate::turn::WITHHELD_MARKER
         ),
@@ -1390,6 +1397,7 @@ fn finish_pending(state: &mut StreamState) -> Vec<ProviderEvent> {
         events.push(ProviderEvent::Finished {
             input_tokens: reported.input_tokens,
             output_tokens: reported.output_tokens,
+            stop_reason: state.stop_reason.clone(),
         });
     }
     events
@@ -1591,7 +1599,10 @@ mod tests {
         );
         assert!(matches!(
             events.last(),
-            Some(ProviderEvent::Finished { .. })
+            Some(ProviderEvent::Finished {
+                stop_reason: Some(StopReason::MaxTokens),
+                ..
+            })
         ));
         // [DONE] must not repeat the note.
         assert!(
@@ -1619,8 +1630,79 @@ mod tests {
         );
         assert!(matches!(
             events.last(),
-            Some(ProviderEvent::Finished { .. })
+            Some(ProviderEvent::Finished {
+                stop_reason: Some(StopReason::ContentFilter),
+                ..
+            })
         ));
+    }
+
+    #[test]
+    fn every_openai_finish_reason_maps_to_a_typed_stop_reason() {
+        let cases = [
+            ("stop", StopReason::EndTurn),
+            ("length", StopReason::MaxTokens),
+            ("content_filter", StopReason::ContentFilter),
+            ("tool_calls", StopReason::ToolUse),
+            ("function_call", StopReason::ToolUse),
+            ("error", StopReason::Error),
+            (
+                "some_future_reason",
+                StopReason::Other("some_future_reason".to_owned()),
+            ),
+        ];
+        for (wire, expected) in cases {
+            assert_eq!(
+                StopReason::from_openai_finish_reason(wire),
+                expected,
+                "`{wire}` must map to {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_clean_stop_finish_carries_end_turn_and_no_note() {
+        let mut state = stream_state();
+        parse_sse_line(
+            r#"data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}"#,
+            &mut state,
+        );
+        let events = parse_sse_line(
+            r#"data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":1}}"#,
+            &mut state,
+        )
+        .expect("usage closes the stream");
+        assert_eq!(events.len(), 1, "a clean finish earns no note: {events:?}");
+        assert!(matches!(
+            events.last(),
+            Some(ProviderEvent::Finished {
+                stop_reason: Some(StopReason::EndTurn),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn an_unknown_finish_reason_is_other_and_still_finishes() {
+        let mut state = stream_state();
+        parse_sse_line(
+            r#"data: {"choices":[{"delta":{},"finish_reason":"some_future_reason"}]}"#,
+            &mut state,
+        );
+        let events = parse_sse_line(
+            r#"data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":1}}"#,
+            &mut state,
+        )
+        .expect("usage closes the stream");
+        assert!(
+            matches!(
+            events.last(),
+            Some(ProviderEvent::Finished {
+                stop_reason: Some(StopReason::Other(reason)),
+                ..
+            }) if reason == "some_future_reason"),
+            "an unknown spelling stays visible instead of reading as a clean end: {events:?}"
+        );
     }
 
     #[tokio::test]
@@ -1792,6 +1874,7 @@ mod tests {
         assert_eq!(
             events[1],
             ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: Some(9),
                 output_tokens: Some(4)
             }
@@ -1884,6 +1967,7 @@ mod tests {
         assert_eq!(
             events,
             vec![ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: Some(12),
                 output_tokens: Some(3)
             }]
@@ -2602,6 +2686,7 @@ mod tests {
                 Ok(ProviderEvent::TextDelta("Hello".into())),
                 Ok(ProviderEvent::TextDelta(" there".into())),
                 Ok(ProviderEvent::Finished {
+                    stop_reason: None,
                     input_tokens: Some(3),
                     output_tokens: Some(2),
                 }),
@@ -2774,6 +2859,7 @@ mod tests {
         assert_eq!(
             events.last(),
             Some(&ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: Some(10_000),
                 output_tokens: Some(40),
             }),
@@ -2863,6 +2949,7 @@ mod tests {
             vec![
                 ProviderEvent::TextDelta("world".into()),
                 ProviderEvent::Finished {
+                    stop_reason: Some(StopReason::EndTurn),
                     input_tokens: Some(10),
                     output_tokens: Some(2),
                 },

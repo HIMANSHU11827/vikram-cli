@@ -23,10 +23,11 @@
 //! # What drives the body
 //!
 //! [`CompanionState`] is the whole input. The reference reads a wider object — a pointer position
-//! to look at, a squash spring from bounces, an act with its own clock — and this API has no
-//! pointer, no locomotion and no performance script, so those terms are constant here: the
-//! globe looks straight ahead (the look terms are zero), it is never squashed, and a mood stands
-//! in for the act that would have produced it.
+//! to look at, a squash spring from bounces, an act with its own clock — and this API compresses
+//! those into the look terms ([`CompanionState::look_x`]/[`CompanionState::look_y`], clamped to
+//! `-1..=1`): the globe yaws and pitches toward the look and its heart sits offset that way, the
+//! same `0.5`/`0.25` rad and `0.18`/`0.14` heart offsets the reference uses. Squash and the act
+//! clock still have no API here: a mood stands in for the act that would have produced it.
 
 #![forbid(unsafe_code)]
 
@@ -37,6 +38,7 @@ mod entrance;
 mod font;
 mod grid;
 mod mood;
+mod readout;
 mod sphere;
 
 pub mod bubble;
@@ -46,16 +48,22 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
-pub use bubble::{BubbleSize, BubbleState, TailSide, bubble_size, render_bubble};
+pub use bubble::{
+    BubbleSize, BubbleState, TailSide, bubble_size, fit_text, render_bubble, render_bubble_fitted,
+    text_columns,
+};
 pub use card::{CardBody, CardRects, CardState, Rect, card_rects, render_card};
 pub use mood::Mood;
+pub use readout::{DUR as READOUT_DUR, Readout};
 
 use grid::Grid;
 
 /// Device pixels per cell for the companion panels. The sphere derives its pitch from the caller's
 /// UI unit and lands here at the typical desktop scale, so a panel and the sphere share an LED
-/// size on screen.
-pub const PANEL_CELL: u16 = 4;
+/// size on screen. Two pixels, not four: at four the 7×14 face drew each glyph 28×56 px —
+/// larger than half the sphere's radius — and only eight columns fit a bubble. At two a glyph
+/// is 14×28 px and the bubble/card cell widths below are doubled to keep their pixel footprint.
+pub const PANEL_CELL: u16 = 2;
 
 /// The five LED levels, darkest first. Nothing else is ever written to a frame.
 pub const PALETTE: [[u8; 3]; 5] = [
@@ -159,6 +167,14 @@ pub struct CompanionState {
     pub speaking: f32,
     /// The microphone's envelope, 0..1. Above zero (and with nobody talking) the body listens.
     pub listening: f32,
+    /// Where the globe looks, `-1..=1` each axis: positive x is to the caller's right, positive
+    /// y is down (toward the pointer when it sits below the sphere). The yaw takes `0.5 · look_x`
+    /// rad, the pitch `0.25 · look_y`, and the heart sits at `0.18`/`0.14` of the radius along
+    /// the look — the reference's terms, clamped here so a wild caller input cannot spin the
+    /// globe. Zero is straight ahead, the pre-look behaviour.
+    pub look_x: f32,
+    /// The vertical half of [`CompanionState::look_x`].
+    pub look_y: f32,
     /// The thinking flag: spin 1.6 rad/s, level 0.25 and the ten-cell scan arc.
     pub thinking: bool,
     /// One frame with the lid fully shut, kept for callers that only have a flag. A non-zero
@@ -175,6 +191,15 @@ pub struct CompanionState {
     pub emote: Emote,
     /// The glyph's fade, 0 invisible → 1 fully lit. Fade in over 90 ms, out over 150 ms.
     pub emote_t: f32,
+    /// The big-moment HUD panel above the sphere: corner brackets around a glyph, opened and
+    /// closed by [`CompanionState::readout_age`]. `None` (the default) draws nothing. The sphere
+    /// form only: the cursor ignores it.
+    pub readout: Readout,
+    /// Seconds since the readout was triggered; the caller owns this clock and the renderer
+    /// derives the open, scan, flicker and timer phases from it against [`READOUT_DUR`]. At or
+    /// past that duration nothing is drawn. Under `reduced_motion` a live readout is frozen
+    /// fully open (as if at half its duration); an expired one stays expired.
+    pub readout_age: f32,
     /// The value of `t` on the frame the mood changed. A caller that switches mood MUST stamp
     /// this (and set [`CompanionState::prev_mood`]) so the heart, scale and ripple blend instead of
     /// jumping. Left at its default, no blending happens.
@@ -196,6 +221,8 @@ impl Default for CompanionState {
             mood: Mood::Neutral,
             speaking: 0.0,
             listening: 0.0,
+            look_x: 0.0,
+            look_y: 0.0,
             thinking: false,
             blink: false,
             blink_t: 0.0,
@@ -203,6 +230,8 @@ impl Default for CompanionState {
             entrance_t: 1.0,
             emote: Emote::None,
             emote_t: 0.0,
+            readout: Readout::None,
+            readout_age: 0.0,
             mood_changed_at: f32::NEG_INFINITY,
             prev_mood: Mood::Neutral,
             reduced_motion: false,
@@ -260,6 +289,7 @@ pub fn render(state: &CompanionState, width: u32, height: u32, unit: f32) -> Fra
             sphere::draw(&mut grid, &scene);
             entrance::apply(&mut grid, &scene);
             emote::draw(&mut grid, &scene);
+            readout::draw(&mut grid, &scene);
         }
         Form::Cursor => cursor::draw(&mut grid, &scene),
     }
@@ -288,12 +318,19 @@ pub(crate) struct Scene {
     /// The globe's radius in cells.
     pub(crate) radius: f32,
     pub(crate) spin: f32,
+    /// `spin + 0.5 · look_x`: the yaw the globe is actually drawn at, so looking aside turns
+    /// the point field instead of only moving the heart.
+    pub(crate) yaw: f32,
     pub(crate) pitch: f32,
     /// How deep the ripple runs: the voice level while talking or listening, 0.7 while hyped,
     /// 0.12 at rest.
     pub(crate) wavy: f32,
     /// Radians per second of the pole-to-pole ripple band: 9 while talking, 3 otherwise.
     pub(crate) ripple_speed: f32,
+    /// The caller's look, clamped to `-1..=1` per axis. Yaw and pitch offsets and the heart's
+    /// seat are all read from this one pair.
+    pub(crate) look_x: f32,
+    pub(crate) look_y: f32,
     /// The voice level `v`, 0..1.
     pub(crate) level: f32,
     pub(crate) thinking: bool,
@@ -307,6 +344,10 @@ pub(crate) struct Scene {
     pub(crate) entrance_t: f32,
     pub(crate) emote: Emote,
     pub(crate) emote_t: f32,
+    pub(crate) readout: Readout,
+    /// The readout's effective age: the caller's age sanitised (negative or non-finite reads as
+    /// zero), or frozen mid-moment under reduced motion for a readout that has not expired.
+    pub(crate) readout_age: f32,
     pub(crate) tweaks: mood::Tweaks,
 }
 
@@ -376,22 +417,59 @@ impl Scene {
             * if state.size == Size::Small { 0.5 } else { 1.0 }
             / cell as f32;
 
-        // Dizzy is a wobble in the pitch, not a faster spin.
-        let pitch = if tweaks.wobble == 0.0 || state.reduced_motion {
-            sphere::PITCH
+        // The look, clamped so one wild caller value cannot throw the globe's face away. A
+        // non-finite look is no look, the same silence the voice envelopes keep.
+        let look_x = if state.look_x.is_finite() {
+            state.look_x.clamp(-1.0, 1.0)
         } else {
-            sphere::PITCH + (animation_t * 9.0).sin() * tweaks.wobble
+            0.0
+        };
+        let look_y = if state.look_y.is_finite() {
+            state.look_y.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let spin = if state.reduced_motion {
+            0.0
+        } else {
+            rate * animation_t
+        };
+
+        // Dizzy is a wobble in the pitch, not a faster spin. The look tips the globe a
+        // quarter radian either way on top of whichever base pitch stands.
+        let pitch = sphere::PITCH
+            + look_y * 0.25
+            + if tweaks.wobble == 0.0 || state.reduced_motion {
+                0.0
+            } else {
+                (animation_t * 9.0).sin() * tweaks.wobble
+            };
+
+        // The readout age is caller state, not the animation clock, so reduced motion freezes
+        // it mid-moment rather than at zero: the panel stands fully open and still. An age the
+        // caller has already run past the duration stays past it — expiry is state, not motion.
+        let readout_age = if state.readout == Readout::None {
+            0.0
+        } else if state.reduced_motion {
+            if state.readout_age.is_finite() && state.readout_age >= readout::DUR {
+                readout::DUR
+            } else {
+                readout::DUR * 0.5
+            }
+        } else if state.readout_age.is_finite() {
+            state.readout_age.max(0.0)
+        } else {
+            0.0
         };
 
         Self {
             t: animation_t,
             radius,
-            spin: if state.reduced_motion {
-                0.0
-            } else {
-                rate * animation_t
-            },
+            yaw: spin + look_x * 0.5,
+            spin,
             pitch,
+            look_x,
+            look_y,
             wavy,
             ripple_speed: if talking { 9.0 } else { 3.0 },
             level,
@@ -408,6 +486,8 @@ impl Scene {
             entrance_t: state.entrance_t,
             emote: state.emote,
             emote_t: state.emote_t,
+            readout: state.readout,
+            readout_age,
             tweaks,
         }
     }

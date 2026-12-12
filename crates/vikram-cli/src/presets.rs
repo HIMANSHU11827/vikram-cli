@@ -27,8 +27,8 @@ use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use vikram_contracts::PermissionMode;
 use vikram_runtime::config::{
-    CompanionMode, Config, FallbackEndpoint, SearchBackend, ThinkingEffort, config_path,
-    vikram_home,
+    CompanionMode, Config, ConfiguredProvider, FallbackEndpoint, SearchBackend, ThinkingEffort,
+    config_path, vikram_home,
 };
 
 use crate::provider_registry::{self, CustomProvider, ProviderEntry};
@@ -276,6 +276,9 @@ pub struct PresetConfig {
     /// inherit the primary's empty fields at provider build time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_endpoints: Option<Vec<FallbackEndpoint>>,
+    /// The operator-added providers list, applied wholesale like `fallback_endpoints`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub providers: Option<Vec<ConfiguredProvider>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -445,6 +448,7 @@ fn capture(config: &Config) -> PresetConfig {
         provider: Some(config.provider.clone()),
         fallback_model: Some(config.fallback_model.clone()),
         fallback_endpoints: Some(config.fallback_endpoints.clone()),
+        providers: Some(config.providers.clone()),
         memory_provider: Some(config.memory_provider.clone()),
         model: Some(config.model.clone()),
         api_key_env: Some(config.api_key_env.clone()),
@@ -508,6 +512,9 @@ fn apply_to(config: &mut Config, preset: &PresetConfig) {
     }
     if let Some(v) = &preset.fallback_endpoints {
         config.fallback_endpoints = v.clone();
+    }
+    if let Some(v) = &preset.providers {
+        config.providers = v.clone();
     }
     if let Some(v) = &preset.memory_provider {
         config.memory_provider = v.clone();
@@ -758,6 +765,9 @@ fn set_field(pc: &mut PresetConfig, key: &str, raw: &str) -> Result<(), String> 
         "fallback_model" => pc.fallback_model = Some(raw.to_owned()),
         "fallback_endpoints" => {
             pc.fallback_endpoints = Some(crate::settings::parse_fallback_endpoints(raw)?);
+        }
+        "providers" => {
+            pc.providers = Some(crate::settings::parse_providers(raw)?);
         }
         "memory_provider" => pc.memory_provider = Some(raw.to_owned()),
         "api_key_env" => pc.api_key_env = Some(raw.to_owned()),

@@ -16,7 +16,7 @@
 //! so a tool that did not ride the request is one search away, and finding it puts it in the sticky
 //! bucket, which outranks every inference on the next request.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use vikram_contracts::ActionKind;
@@ -901,17 +901,30 @@ pub(crate) fn alias_canonical(name: &str) -> Option<&'static str> {
 /// A `Meta` tool is in none of them by design — the ledger, the permission probe and the skill
 /// browser are paid for only by the requests that reached for them through `tools.search`, and a
 /// discovery makes them sticky, which is bucket 2.
+/// How many admission rounds a sticky tool may sit unused before it drops back
+/// to normal family admission. Core tools are exempt (bucket 1 pins them anyway);
+/// a demoted tool stays registered and `tools.search` makes it sticky again.
+pub const STICKY_MAX_IDLE_ROUNDS: u64 = 25;
+
 pub fn admit(
     specs: Vec<ToolSpec>,
     facts: SessionFacts,
-    sticky: &BTreeSet<String>,
+    sticky: &BTreeMap<String, u64>,
+    round: u64,
 ) -> Vec<ToolSpec> {
     let families = families_for(facts);
     let mut taken: BTreeSet<usize> = BTreeSet::new();
     taken.extend(indices(&specs, is_core));
 
-    for name in sticky {
+    for (name, last_used) in sticky {
         let found = indices(&specs, |spec| &spec.name == name);
+        if found.is_empty() {
+            continue;
+        }
+        let core = found.iter().any(|index| is_core(&specs[*index]));
+        if !core && round.saturating_sub(*last_used) > STICKY_MAX_IDLE_ROUNDS {
+            continue;
+        }
         if fits(&specs, &taken, found.iter().copied()) {
             taken.extend(found);
         }
@@ -1206,7 +1219,7 @@ mod tests {
     #[test]
     fn a_name_this_build_cannot_classify_still_rides_a_request_with_room() {
         let specs = vec![spec("fs.read"), spec("schedule.add")];
-        let kept = admit(specs, SessionFacts::default(), &BTreeSet::new());
+        let kept = admit(specs, SessionFacts::default(), &BTreeMap::new(), 0);
 
         assert!(names(&kept).contains(&"schedule.add"));
     }
@@ -1218,7 +1231,7 @@ mod tests {
             specs.push(spec(&format!("mcp.remote.tool{index}")));
         }
 
-        let kept = admit(specs, SessionFacts::default(), &BTreeSet::new());
+        let kept = admit(specs, SessionFacts::default(), &BTreeMap::new(), 0);
 
         assert_eq!(
             kept.len(),
@@ -1233,11 +1246,12 @@ mod tests {
     #[test]
     fn a_meta_tool_rides_a_request_only_once_discovery_made_it_sticky() {
         let specs = vec![spec("fs.read"), spec("skill.read"), spec("verify.status")];
-        let nothing = admit(specs.clone(), SessionFacts::default(), &BTreeSet::new());
+        let nothing = admit(specs.clone(), SessionFacts::default(), &BTreeMap::new(), 0);
         assert_eq!(names(&nothing), vec!["fs.read"]);
 
-        let discovered: BTreeSet<String> = ["skill.read".to_owned()].into_iter().collect();
-        let after = admit(specs, SessionFacts::default(), &discovered);
+        let discovered: BTreeMap<String, u64> =
+            [("skill.read".to_owned(), 0)].into_iter().collect();
+        let after = admit(specs, SessionFacts::default(), &discovered, 0);
 
         assert!(
             names(&after).contains(&"skill.read"),
@@ -1252,7 +1266,7 @@ mod tests {
     #[test]
     fn a_fact_admits_an_entry_point_not_a_whole_family() {
         let specs = vec![spec("fs.read"), spec("computer.click"), spec("media.play")];
-        let kept = admit(specs.clone(), SessionFacts::default(), &BTreeSet::new());
+        let kept = admit(specs.clone(), SessionFacts::default(), &BTreeMap::new(), 0);
         assert_eq!(names(&kept), vec!["fs.read"]);
 
         // The display fact opens the desktop family but does not spend a schema on every tool in
@@ -1263,12 +1277,14 @@ mod tests {
                 display: true,
                 ..Default::default()
             },
-            &BTreeSet::new(),
+            &BTreeMap::new(),
+            0,
         );
         assert_eq!(names(&kept), vec!["fs.read"]);
 
-        let sticky: BTreeSet<String> = ["computer.click".to_owned()].into_iter().collect();
-        let kept = admit(specs, SessionFacts::default(), &sticky);
+        let sticky: BTreeMap<String, u64> =
+            [("computer.click".to_owned(), 0)].into_iter().collect();
+        let kept = admit(specs, SessionFacts::default(), &sticky, 0);
         assert_eq!(names(&kept), vec!["fs.read", "computer.click"]);
     }
 
@@ -1286,7 +1302,8 @@ mod tests {
                 code_index: true,
                 ..Default::default()
             },
-            &BTreeSet::new(),
+            &BTreeMap::new(),
+            0,
         );
         assert_eq!(
             names(&kept),
@@ -1308,7 +1325,7 @@ mod tests {
             ..Default::default()
         };
 
-        let kept = admit(specs, facts, &BTreeSet::new());
+        let kept = admit(specs, facts, &BTreeMap::new(), 0);
 
         assert!(kept.len() <= MAX_TOOLS, "{} tools admitted", kept.len());
         assert!(names(&kept).contains(&"fs.read"));
@@ -1325,7 +1342,7 @@ mod tests {
         for index in 0..60 {
             specs.push(spec(&format!("media.track{index}")));
         }
-        let sticky: BTreeSet<String> = ["media.track7".to_owned()].into_iter().collect();
+        let sticky: BTreeMap<String, u64> = [("media.track7".to_owned(), 0)].into_iter().collect();
 
         let kept = admit(
             specs,
@@ -1334,10 +1351,41 @@ mod tests {
                 ..Default::default()
             },
             &sticky,
+            0,
         );
 
         assert!(names(&kept).contains(&"media.track7"));
         assert!(kept.len() <= MAX_TOOLS);
+    }
+
+    #[test]
+    fn a_stale_sticky_tool_is_demoted_after_the_idle_budget() {
+        let specs = vec![spec("fs.read"), spec("media.play"), spec("skill.read")];
+        let at = |round: u64, last_used: u64| {
+            let sticky: BTreeMap<String, u64> =
+                [("media.play".to_owned(), last_used)].into_iter().collect();
+            admit(specs.clone(), SessionFacts::default(), &sticky, round)
+                .iter()
+                .any(|spec| spec.name == "media.play")
+        };
+        // Just-used and at-the-budget sticky tools ride; past it, demoted.
+        assert!(at(10, 10), "just used");
+        assert!(
+            at(STICKY_MAX_IDLE_ROUNDS, 0),
+            "idle exactly the budget is still sticky"
+        );
+        assert!(
+            !at(STICKY_MAX_IDLE_ROUNDS + 1, 0),
+            "idle past the budget drops back to family admission"
+        );
+        // Core never demotes, however old its stamp.
+        let core_sticky: BTreeMap<String, u64> = [("fs.read".to_owned(), 0)].into_iter().collect();
+        let kept = admit(specs.clone(), SessionFacts::default(), &core_sticky, 10_000);
+        assert!(
+            names(&kept).contains(&"fs.read"),
+            "core is pinned: {:?}",
+            names(&kept)
+        );
     }
 
     #[test]
@@ -1349,12 +1397,12 @@ mod tests {
             spec("test.run"),
             spec("test_run"),
         ];
-        let sticky: BTreeSet<String> = ["git.commit", "git_commit", "test.run", "test_run"]
+        let sticky: BTreeMap<String, u64> = ["git.commit", "git_commit", "test.run", "test_run"]
             .iter()
-            .map(|name| name.to_string())
+            .map(|name| (name.to_string(), 0))
             .collect();
 
-        let kept = admit(specs.clone(), SessionFacts::default(), &sticky);
+        let kept = admit(specs.clone(), SessionFacts::default(), &sticky, 0);
         let names = names(&kept);
 
         assert!(names.contains(&"git.commit"), "{names:?}");
@@ -1368,9 +1416,9 @@ mod tests {
     #[test]
     fn an_alias_discovered_alone_still_rides_the_request() {
         let specs = vec![spec("fs.read"), spec("git.commit"), spec("git_commit")];
-        let sticky: BTreeSet<String> = ["git_commit".to_owned()].into_iter().collect();
+        let sticky: BTreeMap<String, u64> = [("git_commit".to_owned(), 0)].into_iter().collect();
 
-        let kept = admit(specs, SessionFacts::default(), &sticky);
+        let kept = admit(specs, SessionFacts::default(), &sticky, 0);
 
         assert!(
             names(&kept).contains(&"git_commit"),
@@ -1443,7 +1491,7 @@ mod tests {
         for index in 0..60 {
             flood.push(spec(&format!("mcp.remote.tool{index}")));
         }
-        let kept = admit(flood, SessionFacts::default(), &BTreeSet::new());
+        let kept = admit(flood, SessionFacts::default(), &BTreeMap::new(), 0);
         assert!(kept.len() <= MAX_TOOLS, "{} tools admitted", kept.len());
         assert!(schema_tokens(&kept) <= MAX_SCHEMA_TOKENS);
         assert!(names(&kept).contains(&"fs.read"), "core is pinned");

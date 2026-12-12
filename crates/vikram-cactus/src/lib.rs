@@ -21,14 +21,27 @@
 //!
 //! Nothing here invents a model file, a checksum or a version. When the binary or a weight
 //! file is absent, the crate says so with an install hint and the caller degrades.
+//!
+//! Downloads are external by design: the engine archive and each model's
+//! weights come from the publisher's own Hugging Face repositories, pinned by exact size and
+//! SHA-256, and are fetched engine-first by `vikram voice model pull`. This crate only names
+//! the sources and verifies what landed; the HTTP fetch lives in `vikram-voice`.
 
 mod cactus;
+mod download;
 mod engine;
 mod model;
 mod route;
 
 pub use cactus::{Cactus, ENGINE_VERSION, Transcript};
-pub use engine::{CactusError, ENGINE_ENV, Engine};
+pub use download::{
+    ENGINE_SOURCE, LINKER_PROGRAMS, Sha256, Source, download_platform_error, is_x86_64_elf_header,
+    link_library_args, model_source, verify_downloaded_file,
+};
+pub use engine::{
+    CactusError, ENGINE_ENV, ENGINE_LIBRARY_MIN_BYTES, Engine, LIBRARY_ENV, engine_archive_path,
+    engine_cache_root, engine_library_path, resolve_engine_library,
+};
 pub use model::{
     Availability, DEFAULT_DIR_ENV, ModelFile, ModelKind, models_root, resolve_model, weights_env,
 };

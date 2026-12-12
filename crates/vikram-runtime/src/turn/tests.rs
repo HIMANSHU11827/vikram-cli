@@ -348,6 +348,12 @@ struct ScriptedProvider {
     models: Mutex<Vec<String>>,
     usages: Mutex<VecDeque<Option<Usage>>>,
     reported_usage: Mutex<Option<Usage>>,
+    /// Signalled on every `stream()` entry: a test that must act only once the turn is
+    /// actually awaiting its provider waits on this instead of guessing a startup delay.
+    started: Arc<tokio::sync::Notify>,
+    /// Test-only stalled endpoint: the stream pends forever after signalling `started`,
+    /// the shape a dead-but-connected provider takes. Off for every scripted replay.
+    hold_open: bool,
 }
 
 impl ScriptedProvider {
@@ -362,6 +368,8 @@ impl ScriptedProvider {
             models: Mutex::new(Vec::new()),
             usages: Mutex::new(usages.into()),
             reported_usage: Mutex::new(None),
+            started: Arc::new(tokio::sync::Notify::new()),
+            hold_open: false,
         }
     }
 
@@ -389,6 +397,7 @@ impl Provider for ScriptedProvider {
     }
 
     fn stream(&self, request: CompletionRequest) -> ProviderStream {
+        self.started.notify_one();
         self.models
             .lock()
             .expect("models lock")
@@ -397,6 +406,11 @@ impl Provider for ScriptedProvider {
             .lock()
             .expect("requests lock")
             .push(request.messages);
+        if self.hold_open {
+            return Box::pin(futures_util::stream::pending::<
+                Result<ProviderEvent, VikramError>,
+            >());
+        }
         // Rounds are requested one at a time, so the usage scripted for this batch is
         // the slot's contents by the time its `Finished` event is read.
         *self.reported_usage.lock().expect("reported usage lock") = self
@@ -658,6 +672,187 @@ fn named_session(handle: &crate::runtime::RuntimeHandle) -> vikram_contracts::Se
     id
 }
 
+#[test]
+fn verify_evidence_journal_payload_redacts_command_and_output() {
+    let attempt = VerifyAttempt {
+        turn: TurnId::new("turn-secret"),
+        tool: "shell.run".to_owned(),
+        command: "curl -H \"Authorization: Bearer secret-token-123\" https://x".to_owned(),
+        ok: true,
+        ts_ms: 7,
+    };
+    let claim = Claim::new(
+        ArtifactId::session_wide(),
+        AttemptId::new(1),
+        &attempt.command,
+        0,
+        "api_key=sk-live-supersecret99 printed",
+    );
+    let payload = verify_evidence_payload(1, &attempt, Some(&claim));
+    let text = payload.to_string();
+    assert!(!text.contains("secret-token-123"), "{text}");
+    assert!(!text.contains("sk-live-supersecret99"), "{text}");
+    assert!(text.contains("[redacted]"), "{text}");
+}
+
+/// A `shell.run`-named tool that always succeeds, so an event test can drive a
+/// credential-bearing call through the real gate without executing anything.
+struct EventProbeTool;
+
+impl Tool for EventProbeTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "shell.run".into(),
+            description: "event probe".into(),
+            schema: serde_json::json!({"type": "object", "properties": {}}),
+        }
+    }
+
+    fn permission(&self, _args: &serde_json::Value) -> Result<PermissionRequest, VikramError> {
+        Ok(PermissionRequest::new(
+            ActionKind::Read,
+            "shell.run",
+            "probe",
+            SideEffect::None,
+            Trust::Model,
+        ))
+    }
+
+    fn run(
+        &self,
+        _args: &serde_json::Value,
+        _ctx: &ToolContext,
+    ) -> Result<ToolOutput, VikramError> {
+        Ok(ToolOutput {
+            content: "probe: done".into(),
+            ok: true,
+        })
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn tool_events_carry_redacted_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let _home = isolated_home(dir.path());
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![
+            ProviderEvent::ToolCall(ToolCall::new(
+                "shell.run",
+                serde_json::json!({
+                    "command": "curl -H \"Authorization: Bearer secret-token-123\" https://example.invalid",
+                    "api_key": "sk-live-supersecret99",
+                }),
+            )),
+            finished(),
+        ],
+        vec![ProviderEvent::TextDelta("done".into()), finished()],
+    ]));
+    let model: Arc<dyn Provider> = provider.clone();
+    let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
+        .await
+        .expect("runtime starts");
+    let handle = runtime.handle();
+    handle.inner.tools.register(Box::new(EventProbeTool));
+    let mut events = handle.events();
+    let session = named_session(&handle);
+    handle
+        .submit(&session, "run it".into())
+        .expect("the turn is accepted");
+
+    let mut seen_arguments: Vec<String> = Vec::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the turn never finished; saw {seen_arguments:?}"
+        );
+        let Ok(Ok(event)) =
+            tokio::time::timeout(std::time::Duration::from_millis(100), events.recv()).await
+        else {
+            continue;
+        };
+        match event {
+            RuntimeEvent::ToolStarted { arguments, .. }
+            | RuntimeEvent::ToolFinished { arguments, .. } => {
+                seen_arguments.push(arguments);
+            }
+            RuntimeEvent::TurnFinished { .. } => break,
+            _ => {}
+        }
+    }
+    assert!(!seen_arguments.is_empty(), "tool events were emitted");
+    for arguments in &seen_arguments {
+        assert!(
+            !arguments.contains("secret-token-123"),
+            "events must not carry the bearer token verbatim: {arguments}"
+        );
+        assert!(
+            !arguments.contains("sk-live-supersecret99"),
+            "events must not carry the api key verbatim: {arguments}"
+        );
+    }
+    assert!(
+        seen_arguments.iter().any(|a| a.contains("[redacted]")),
+        "the redaction marker reaches the event stream: {seen_arguments:?}"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn assemble_context_injects_post_fold_files_as_volatile_suffix() {
+    let dir = tempfile::tempdir().unwrap();
+    let _home = isolated_home(dir.path());
+    std::fs::write(dir.path().join("note.txt"), "assembled slice content\n").unwrap();
+    let runtime = Runtime::start(config_for(dir.path())).await.unwrap();
+    let handle = runtime.handle();
+    let id = handle.snapshot().sessions[0].id.clone();
+    let session = handle.inner.session(&id).expect("session is live");
+    let turn = TurnId::new("post-fold-turn");
+
+    let (_, _, _suffix, labels) = assemble_context(
+        &handle.inner,
+        &session,
+        &turn,
+        "continue the work",
+        Vec::new(),
+        None,
+        None,
+    )
+    .await
+    .expect("context assembles");
+    assert!(
+        !labels.contains(&"post-compact files"),
+        "no fold means no attachment: {labels:?}"
+    );
+
+    let attachment =
+        crate::session::PostFoldAttachment::build(&["note.txt".to_owned()], dir.path())
+            .expect("file slices");
+    session.set_post_fold(Some(attachment));
+
+    let (_, _, suffix, labels) = assemble_context(
+        &handle.inner,
+        &session,
+        &turn,
+        "continue the work",
+        Vec::new(),
+        None,
+        None,
+    )
+    .await
+    .expect("context assembles");
+    assert!(labels.contains(&"post-compact files"), "{labels:?}");
+    let joined = suffix
+        .iter()
+        .map(|m| m.text_body())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("assembled slice content"), "{joined}");
+    assert!(joined.contains("may be stale"), "{joined}");
+    let _ = suffix;
+}
+
 /// Drain one turn's events into the sequence the interface would draw, stopping at the end of
 /// the turn. Five seconds bounds a hung loop instead of letting the test hang with it.
 async fn record(events: &mut broadcast::Receiver<RuntimeEvent>) -> Vec<Seen> {
@@ -912,6 +1107,7 @@ async fn a_screenshot_artifact_rides_the_reply_that_follows_its_result() {
             vec![
                 ProviderEvent::ToolCall(ToolCall::new("browser.screenshot", serde_json::json!({}))),
                 ProviderEvent::Finished {
+                    stop_reason: None,
                     input_tokens: None,
                     output_tokens: None,
                 },
@@ -919,6 +1115,7 @@ async fn a_screenshot_artifact_rides_the_reply_that_follows_its_result() {
             vec![
                 ProviderEvent::TextDelta("here is the shot".into()),
                 ProviderEvent::Finished {
+                    stop_reason: None,
                     input_tokens: None,
                     output_tokens: None,
                 },
@@ -958,6 +1155,7 @@ async fn an_image_marker_from_an_unlisted_tool_is_never_honored() {
             vec![
                 ProviderEvent::ToolCall(ToolCall::new("marker", serde_json::json!({}))),
                 ProviderEvent::Finished {
+                    stop_reason: None,
                     input_tokens: None,
                     output_tokens: None,
                 },
@@ -965,6 +1163,7 @@ async fn an_image_marker_from_an_unlisted_tool_is_never_honored() {
             vec![
                 ProviderEvent::TextDelta("done".into()),
                 ProviderEvent::Finished {
+                    stop_reason: None,
                     input_tokens: None,
                     output_tokens: None,
                 },
@@ -1501,6 +1700,7 @@ async fn a_turn_writes_a_durable_usage_ledger_entry() {
         Arc::new(ScriptedProvider::new(vec![vec![
             ProviderEvent::TextDelta("done".into()),
             ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: Some(10),
                 output_tokens: Some(8),
             },
@@ -1540,6 +1740,309 @@ async fn a_turn_writes_a_durable_usage_ledger_entry() {
     assert_eq!(totals.total_tokens, 18);
 }
 
+#[test]
+fn synthesized_preview_covers_command_path_and_generic_calls() {
+    use crate::types::ApprovalPreview;
+    let ctx = ToolContext {
+        workspace_root: Path::new("/ws").to_path_buf(),
+        ..ToolContext::default()
+    };
+
+    let command = synthesized_preview(
+        &call(
+            "deploy.run",
+            serde_json::json!({"command": "make deploy now"}),
+        ),
+        &ctx,
+    );
+    assert_eq!(
+        command,
+        ApprovalPreview::Command {
+            program: "make".to_owned(),
+            args: vec!["deploy".to_owned(), "now".to_owned()],
+            cwd: "/ws".to_owned(),
+        }
+    );
+
+    let by_path = synthesized_preview(
+        &call(
+            "memory.save",
+            serde_json::json!({"path": "notes/today.md", "content": "hello"}),
+        ),
+        &ctx,
+    );
+    match by_path {
+        ApprovalPreview::Body { text, .. } => {
+            assert!(text.starts_with("path: notes/today.md"), "{text}");
+        }
+        other => panic!("expected a Body preview, got {other:?}"),
+    }
+
+    let generic = synthesized_preview(
+        &call("web.search", serde_json::json!({"query": "harbour crane"})),
+        &ctx,
+    );
+    match generic {
+        ApprovalPreview::Body { title, text } => {
+            assert_eq!(title, "web.search");
+            assert!(text.contains("harbour crane"), "{text}");
+        }
+        other => panic!("expected a Body preview, got {other:?}"),
+    }
+
+    let long = "x".repeat(900);
+    let truncated = synthesized_preview(
+        &call("web.search", serde_json::json!({"query": long})),
+        &ctx,
+    );
+    match truncated {
+        ApprovalPreview::Body { text, .. } => {
+            assert!(text.contains("truncated"), "{text}");
+            assert!(text.chars().count() <= 525, "{}", text.chars().count());
+        }
+        other => panic!("expected a Body preview, got {other:?}"),
+    }
+}
+
+#[test]
+fn approval_preview_synthesizes_only_when_the_tool_has_none() {
+    use crate::types::ApprovalPreview;
+    let ctx = ToolContext::default();
+    let no_preview: Arc<dyn Tool> = Arc::new(ProbeTool);
+    let synthesized = approval_preview(
+        &no_preview,
+        &call("probe", serde_json::json!({"path": "a.txt"})),
+        &ctx,
+    )
+    .expect("a no-preview tool still previews at the gate");
+    assert!(
+        matches!(synthesized, ApprovalPreview::Body { .. }),
+        "{synthesized:?}"
+    );
+
+    // A tool with its own preview keeps it verbatim: shell.run's preview is the
+    // actual invocation, not the synthesized first-token split.
+    let registry = crate::tools::ToolRegistry::with_builtins_ignoring_home();
+    let shell_tool = registry.get("shell.run").expect("shell.run registers");
+    let own = shell_tool.preview(
+        &call("shell.run", serde_json::json!({"command": "echo hi"})),
+        &ctx,
+    );
+    let through_gate = approval_preview(
+        &shell_tool,
+        &call("shell.run", serde_json::json!({"command": "echo hi"})),
+        &ctx,
+    );
+    assert_eq!(through_gate, own);
+    assert!(matches!(
+        through_gate,
+        Some(ApprovalPreview::Command { .. })
+    ));
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn a_finished_turn_journals_a_session_checkpoint() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let _home = isolated_home(dir.path());
+    let provider = Arc::new(ScriptedProvider::with_usages(
+        vec![vec![
+            ProviderEvent::TextDelta("done".into()),
+            ProviderEvent::Finished {
+                stop_reason: None,
+                input_tokens: Some(120),
+                output_tokens: Some(10),
+            },
+        ]],
+        vec![Some(Usage {
+            input_tokens: Some(120),
+            output_tokens: Some(10),
+            ..Usage::default()
+        })],
+    ));
+    let model: Arc<dyn Provider> = provider.clone();
+    let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
+        .await
+        .expect("runtime starts");
+    let handle = runtime.handle();
+    let mut events = handle.events();
+    let session = named_session(&handle);
+    handle
+        .submit(&session, "answer".into())
+        .expect("the turn is accepted");
+    let _ = record(&mut events).await;
+
+    let finishes = finish_payloads(&handle, &session);
+    assert_eq!(finishes.len(), 1, "{finishes:?}");
+    let checkpoint = &finishes[0]["session_checkpoint"];
+    assert!(
+        checkpoint.get("estimator_observations").is_some(),
+        "{checkpoint}"
+    );
+    assert!(checkpoint.get("anchor_messages").is_some(), "{checkpoint}");
+    assert_eq!(checkpoint["prompt_total"], serde_json::json!(120));
+    assert_eq!(checkpoint["completion_total"], serde_json::json!(10));
+    assert_eq!(checkpoint["folds"], serde_json::json!(0));
+}
+
+fn priced_usage() -> Usage {
+    Usage {
+        input_tokens: Some(1_000_000),
+        output_tokens: Some(500_000),
+        cache_read_tokens: Some(250_000),
+        cache_creation_tokens: Some(250_000),
+        cached_prompt_tokens: None,
+    }
+}
+
+fn priced_config(dir: &Path, warn_usd: Option<f64>) -> Config {
+    let mut config = config_for(dir);
+    config.pricing.insert(
+        "test-model".to_owned(),
+        crate::config::ModelPrice {
+            input_per_mtok: 2.0,
+            output_per_mtok: 8.0,
+            cache_read_per_mtok: Some(0.5),
+            cache_write_per_mtok: Some(4.0),
+        },
+    );
+    config.session_cost_warn_usd = warn_usd;
+    config
+}
+
+fn finish_payloads(
+    handle: &crate::runtime::RuntimeHandle,
+    session: &SessionId,
+) -> Vec<serde_json::Value> {
+    journaled(handle, session, RecordKind::Status)
+        .into_iter()
+        .filter(|payload| payload.get("turn_outcome").is_some())
+        .collect()
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn a_priced_turn_journals_its_hand_computed_cost() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let _home = isolated_home(dir.path());
+    let provider = Arc::new(ScriptedProvider::with_usages(
+        vec![vec![
+            ProviderEvent::TextDelta("done".into()),
+            ProviderEvent::Finished {
+                stop_reason: None,
+                input_tokens: Some(1_000_000),
+                output_tokens: Some(500_000),
+            },
+        ]],
+        vec![Some(priced_usage())],
+    ));
+    let model: Arc<dyn Provider> = provider.clone();
+    let runtime = Runtime::start_with_provider(priced_config(dir.path(), None), model)
+        .await
+        .expect("runtime starts");
+    let handle = runtime.handle();
+    let mut events = handle.events();
+    let session = named_session(&handle);
+    handle
+        .submit(&session, "answer".into())
+        .expect("the turn is accepted");
+    let _ = record(&mut events).await;
+
+    // Hand-computed: prompt 1.5M (1M plain + 250k read + 250k write), so the
+    // plain slice is 1M: 1M*$2 + 250k*$0.5 + 250k*$4 + 500k*$8, per million-token
+    // rates = 2 + 0.125 + 1 + 4 = 7.125.
+    let finishes = finish_payloads(&handle, &session);
+    assert_eq!(finishes.len(), 1, "{finishes:?}");
+    let cost = finishes[0]["cost_usd"].as_f64().expect("cost journaled");
+    assert!((cost - 7.125).abs() < 1e-9, "cost {cost}, expected 7.125");
+    let live = handle.inner.session(&session).expect("session is live");
+    assert!((live.cumulative_cost_usd() - 7.125).abs() < 1e-9);
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn session_cost_threshold_warns_once_and_unpriced_turns_stay_cost_free() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let _home = isolated_home(dir.path());
+    let batch = || {
+        vec![
+            ProviderEvent::TextDelta("done".into()),
+            ProviderEvent::Finished {
+                stop_reason: None,
+                input_tokens: Some(1_000_000),
+                output_tokens: Some(500_000),
+            },
+        ]
+    };
+    let provider = Arc::new(ScriptedProvider::with_usages(
+        vec![batch(), batch()],
+        vec![Some(priced_usage()), Some(priced_usage())],
+    ));
+    let model: Arc<dyn Provider> = provider.clone();
+    let runtime = Runtime::start_with_provider(priced_config(dir.path(), Some(5.0)), model)
+        .await
+        .expect("runtime starts");
+    let handle = runtime.handle();
+    let mut events = handle.events();
+    let session = named_session(&handle);
+
+    handle
+        .submit(&session, "first".into())
+        .expect("the turn is accepted");
+    let (_, _, first_notices) = run_to_outcome(&mut events).await;
+    handle
+        .submit(&session, "second".into())
+        .expect("the turn is accepted");
+    let (_, _, second_notices) = run_to_outcome(&mut events).await;
+
+    let crossed = |notices: &[String]| {
+        notices
+            .iter()
+            .filter(|text| text.contains("session cost"))
+            .count()
+    };
+    assert_eq!(crossed(&first_notices), 1, "{first_notices:?}");
+    assert_eq!(
+        crossed(&second_notices),
+        0,
+        "the warning fires once per session: {second_notices:?}"
+    );
+    let live = handle.inner.session(&session).expect("session is live");
+    assert!((live.cumulative_cost_usd() - 14.25).abs() < 1e-9);
+
+    // Unpriced: the same turn carries no cost field at all. The first runtime
+    // and its home are gone before the second starts, so the process-global
+    // VIKRAM_HOME cannot hand the second runtime the first one's store.
+    drop(events);
+    drop(handle);
+    drop(runtime);
+    let dir2 = tempfile::tempdir().expect("temp dir");
+    unsafe {
+        std::env::set_var("VIKRAM_HOME", dir2.path().join("home"));
+    }
+    let provider2 = Arc::new(ScriptedProvider::with_usages(
+        vec![batch()],
+        vec![Some(priced_usage())],
+    ));
+    let model2: Arc<dyn Provider> = provider2.clone();
+    let runtime2 = Runtime::start_with_provider(config_for(dir2.path()), model2)
+        .await
+        .expect("runtime starts");
+    let handle2 = runtime2.handle();
+    let mut events2 = handle2.events();
+    let session2 = named_session(&handle2);
+    handle2
+        .submit(&session2, "answer".into())
+        .expect("the turn is accepted");
+    let _ = record(&mut events2).await;
+    let finishes = finish_payloads(&handle2, &session2);
+    assert_eq!(finishes.len(), 1, "{finishes:?}");
+    assert!(
+        finishes[0].get("cost_usd").is_none(),
+        "unpriced means no cost field: {finishes:?}"
+    );
+}
+
 /// A multi-round turn bills every round's prompt: the durable row sums what the provider
 /// reported per round instead of keeping only the last round's figures.
 #[tokio::test]
@@ -1554,6 +2057,7 @@ async fn a_multi_round_turn_accounts_every_round_in_the_usage_ledger() {
                 vec![
                     ProviderEvent::ToolCall(read),
                     ProviderEvent::Finished {
+                        stop_reason: None,
                         input_tokens: Some(10),
                         output_tokens: Some(8),
                     },
@@ -1561,6 +2065,7 @@ async fn a_multi_round_turn_accounts_every_round_in_the_usage_ledger() {
                 vec![
                     ProviderEvent::TextDelta("done".into()),
                     ProviderEvent::Finished {
+                        stop_reason: None,
                         input_tokens: Some(20),
                         output_tokens: Some(5),
                     },
@@ -1679,6 +2184,7 @@ async fn an_unreported_turn_is_still_accounted_but_not_marked_measured() {
         Arc::new(ScriptedProvider::new(vec![vec![
             ProviderEvent::TextDelta("a reasonably long answer to estimate".into()),
             ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: None,
                 output_tokens: None,
             },
@@ -1727,6 +2233,7 @@ async fn a_tool_only_step_still_records_the_call_it_made() {
         vec![
             ProviderEvent::ToolCall(call),
             ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: None,
                 output_tokens: None,
             },
@@ -1734,6 +2241,7 @@ async fn a_tool_only_step_still_records_the_call_it_made() {
         vec![
             ProviderEvent::TextDelta("done".into()),
             ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: None,
                 output_tokens: None,
             },
@@ -1778,6 +2286,7 @@ async fn speech_arriving_before_a_tool_call_is_committed_before_the_call_runs() 
             ProviderEvent::TextDelta(" in the background.".into()),
             ProviderEvent::ToolCall(call),
             ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: Some(10),
                 output_tokens: Some(8),
             },
@@ -1785,6 +2294,7 @@ async fn speech_arriving_before_a_tool_call_is_committed_before_the_call_runs() 
         vec![
             ProviderEvent::TextDelta("It found nothing.".into()),
             ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: None,
                 output_tokens: None,
             },
@@ -1836,6 +2346,7 @@ async fn every_batch_that_calls_tools_commits_its_own_sentence_first() {
             ProviderEvent::TextDelta("Checking the dependencies.".into()),
             ProviderEvent::ToolCall(first),
             ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: None,
                 output_tokens: None,
             },
@@ -1844,6 +2355,7 @@ async fn every_batch_that_calls_tools_commits_its_own_sentence_first() {
             ProviderEvent::TextDelta("Checking the tests.".into()),
             ProviderEvent::ToolCall(second),
             ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: None,
                 output_tokens: None,
             },
@@ -1851,6 +2363,7 @@ async fn every_batch_that_calls_tools_commits_its_own_sentence_first() {
         vec![
             ProviderEvent::TextDelta("Both are clean.".into()),
             ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: None,
                 output_tokens: None,
             },
@@ -2262,6 +2775,7 @@ async fn a_turn_that_ends_in_speech_commits_it_once() {
     let (seen, messages) = run_scripted(vec![vec![
         ProviderEvent::TextDelta("Nothing to do.".into()),
         ProviderEvent::Finished {
+            stop_reason: None,
             input_tokens: None,
             output_tokens: None,
         },
@@ -2280,11 +2794,13 @@ async fn a_batch_with_no_text_publishes_no_speech() {
         vec![
             ProviderEvent::ToolCall(call),
             ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: None,
                 output_tokens: None,
             },
         ],
         vec![ProviderEvent::Finished {
+            stop_reason: None,
             input_tokens: None,
             output_tokens: None,
         }],
@@ -2378,11 +2894,13 @@ async fn an_over_budget_transcript_folds_before_the_request_leaves() {
                 "Folded: each item reads a file and returns its first line.".into(),
             ),
             ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: Some(400),
                 output_tokens: Some(20),
             },
         ],
         vec![ProviderEvent::Finished {
+            stop_reason: None,
             input_tokens: Some(1_200),
             output_tokens: Some(20),
         }],
@@ -2515,6 +3033,7 @@ async fn an_oversized_tool_result_is_spooled_and_read_back() {
     let dir = tempfile::tempdir().expect("temp dir");
     let _home = isolated_home(dir.path());
     let provider = Arc::new(ScriptedProvider::new(vec![vec![ProviderEvent::Finished {
+        stop_reason: None,
         input_tokens: None,
         output_tokens: None,
     }]]));
@@ -2671,6 +3190,7 @@ async fn a_delegated_agent_starts_from_a_brief_and_answers_its_parent() {
     let provider = Arc::new(ScriptedProvider::new(vec![vec![
         ProviderEvent::TextDelta("Reviewed it: the gate is wired before the request.".into()),
         ProviderEvent::Finished {
+            stop_reason: None,
             input_tokens: None,
             output_tokens: Some(9),
         },
@@ -2877,6 +3397,15 @@ impl Tool for FailedProbeTool {
 
 fn finished() -> ProviderEvent {
     ProviderEvent::Finished {
+        stop_reason: None,
+        input_tokens: None,
+        output_tokens: None,
+    }
+}
+
+fn finished_with(stop_reason: StopReason) -> ProviderEvent {
+    ProviderEvent::Finished {
+        stop_reason: Some(stop_reason),
         input_tokens: None,
         output_tokens: None,
     }
@@ -4897,6 +5426,86 @@ async fn an_unverifiable_model_list_falls_back_to_the_default() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn an_unserved_session_override_falls_back_with_a_warning() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let _home = isolated_home(dir.path());
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![
+        ProviderEvent::TextDelta("ok".into()),
+        finished(),
+    ]]));
+    let runtime = Runtime::start_with_provider(
+        config_for(dir.path()),
+        Arc::clone(&provider) as Arc<dyn Provider>,
+    )
+    .await
+    .expect("runtime starts");
+    let handle = runtime.handle();
+    let id = handle
+        .create_session(Some("Stale probe".into()))
+        .expect("the session is created");
+    handle
+        .inner
+        .session(&id)
+        .expect("the session exists")
+        .set_model(Some("stale-model".into()), now_ms());
+    serve_models(&handle, &["test-model", "other-model"]);
+    let mut events = handle.events();
+    handle
+        .submit(&id, "run it".into())
+        .expect("the turn is accepted");
+    let (_, _, notices) = run_to_outcome(&mut events).await;
+    assert_eq!(
+        provider.models(),
+        vec!["test-model".to_owned()],
+        "an unserved session override falls back to the default instead of 400ing"
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|text| text.contains("stale-model") && text.contains("not served")),
+        "the operator is told: {notices:?}"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn a_served_session_override_is_used_as_chosen() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let _home = isolated_home(dir.path());
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![
+        ProviderEvent::TextDelta("ok".into()),
+        finished(),
+    ]]));
+    let runtime = Runtime::start_with_provider(
+        config_for(dir.path()),
+        Arc::clone(&provider) as Arc<dyn Provider>,
+    )
+    .await
+    .expect("runtime starts");
+    let handle = runtime.handle();
+    let id = handle
+        .create_session(Some("Served probe".into()))
+        .expect("the session is created");
+    handle
+        .inner
+        .session(&id)
+        .expect("the session exists")
+        .set_model(Some("explicit-model".into()), now_ms());
+    serve_models(&handle, &["test-model", "explicit-model"]);
+    let mut events = handle.events();
+    handle
+        .submit(&id, "run it".into())
+        .expect("the turn is accepted");
+    let _ = record(&mut events).await;
+    assert_eq!(
+        provider.models(),
+        vec!["explicit-model".to_owned()],
+        "a served session override rides the request unchanged"
+    );
+}
+
+#[tokio::test]
 async fn a_session_routes_on_its_own_last_task_not_another_sessions() {
     let dir = tempfile::tempdir().expect("temp dir");
     let _home = isolated_home(dir.path());
@@ -5466,6 +6075,95 @@ async fn a_refusal_is_surfaced_as_refused_and_not_retried() {
         .find(|message| message.role == Role::Assistant)
         .expect("the note is committed");
     assert!(answer.text_body().contains(REFUSAL_MARKER), "{answer:?}");
+}
+
+/// The typed channel needs no note text at all: a `MaxTokens` finish alone (no truncation
+/// marker anywhere in the stream) continues the cut-off answer the bounded number of times,
+/// exactly as the note-driven path did.
+#[tokio::test]
+async fn a_max_tokens_finish_reason_continues_without_a_note() {
+    let truncated_round = || {
+        vec![
+            ProviderEvent::TextDelta("half an ans".into()),
+            finished_with(StopReason::MaxTokens),
+        ]
+    };
+    let (_, messages, _, provider, (_, outcome)) = run_for_stop(vec![
+        truncated_round(),
+        truncated_round(),
+        truncated_round(),
+    ])
+    .await;
+
+    assert_eq!(outcome, TurnOutcome::Truncated);
+    assert_eq!(
+        provider.taken().len(),
+        3,
+        "the first round plus the two bounded continues: {:?}",
+        provider.taken().len()
+    );
+    let second_request = provider.taken()[1]
+        .iter()
+        .map(|message| message.text_body())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        second_request.contains("Continue exactly where it left off"),
+        "the continue instruction rides the next request: {second_request:?}"
+    );
+    let answer = messages
+        .iter()
+        .rev()
+        .find(|message| message.role == Role::Assistant)
+        .expect("the partial answer is committed");
+    assert!(
+        !answer.text_body().contains(TRUNCATION_MARKER),
+        "no note text was sent, so none is committed: {answer:?}"
+    );
+}
+
+/// An unrecognised wire value arrives as `Other(_)`, which says nothing by itself — so the
+/// fallback note parsing still drives the verdict for exactly that case.
+#[tokio::test]
+async fn an_unknown_stop_reason_falls_back_to_the_note() {
+    let truncated_round = || {
+        vec![
+            ProviderEvent::TextDelta("half an ans".into()),
+            truncation_note(),
+            finished_with(StopReason::Other("some_future_reason".to_owned())),
+        ]
+    };
+    let (_, _, _, provider, (_, outcome)) = run_for_stop(vec![
+        truncated_round(),
+        truncated_round(),
+        truncated_round(),
+    ])
+    .await;
+
+    assert_eq!(
+        outcome,
+        TurnOutcome::Truncated,
+        "Other(_) must not read as a clean end when the note says cut off"
+    );
+    assert_eq!(provider.taken().len(), 3);
+}
+
+/// A typed `Refused` finish with no note text still ends the turn refused and unretried —
+/// the Anthropic `refusal` path through the enum.
+#[tokio::test]
+async fn a_refused_finish_reason_is_refused_without_a_note() {
+    let (notices, _, _, provider, (_, outcome)) = run_for_stop(vec![vec![
+        ProviderEvent::TextDelta("I cannot help with that.".into()),
+        finished_with(StopReason::Refused),
+    ]])
+    .await;
+
+    assert_eq!(outcome, TurnOutcome::Refused);
+    assert_eq!(provider.taken().len(), 1, "a refusal is never retried");
+    assert!(
+        notices.iter().any(|notice| notice.contains("declined")),
+        "{notices:?}"
+    );
 }
 
 // ---- a failed verification is surfaced, not just failed ---------------------------------
@@ -8600,8 +9298,60 @@ async fn the_turn_wide_cap_bounds_the_chain_across_gates() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn a_turn_deadline_ends_the_turn_and_keeps_the_held_answer() {
-    /// Runs long enough to outlive the deadline set below.
-    struct SlowTool;
+    /// The turn's first tool (`fs.write`, as in `NamedProbeTool`): records when the turn
+    /// first reached tool dispatch and signals it. The deadline clock runs from turn
+    /// start, assembly included, so the slow tool anchors its sleep to this entry — the
+    /// first moment the test can observe — instead of to its own dispatch.
+    struct RecordingProbe {
+        first_entry: Arc<Mutex<Option<Instant>>>,
+        entered: Arc<tokio::sync::Notify>,
+    }
+
+    impl Tool for RecordingProbe {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "fs.write".into(),
+                description: "records that it ran".into(),
+                schema: serde_json::json!({"type": "object", "properties": {}}),
+            }
+        }
+
+        fn permission(&self, _args: &serde_json::Value) -> Result<PermissionRequest, VikramError> {
+            Ok(PermissionRequest::new(
+                ActionKind::Read,
+                "probe.run",
+                "fs.write",
+                SideEffect::None,
+                Trust::Model,
+            ))
+        }
+
+        fn run(
+            &self,
+            _args: &serde_json::Value,
+            _ctx: &ToolContext,
+        ) -> Result<ToolOutput, VikramError> {
+            let mut slot = self.first_entry.lock().expect("first entry lock");
+            if slot.is_none() {
+                *slot = Some(Instant::now());
+            }
+            drop(slot);
+            self.entered.notify_one();
+            Ok(ToolOutput {
+                content: "fs.write: done".into(),
+                ok: true,
+            })
+        }
+    }
+
+    /// Runs until shortly after the turn deadline: its sleep ends at
+    /// (first tool entry + deadline + margin), so it is still running when the deadline
+    /// instant passes no matter how long assembly before it took. The turn abandons the
+    /// call at the deadline rather than waiting this out.
+    struct SlowTool {
+        first_entry: Arc<Mutex<Option<Instant>>>,
+        deadline: std::time::Duration,
+    }
 
     impl Tool for SlowTool {
         fn spec(&self) -> ToolSpec {
@@ -8627,7 +9377,19 @@ async fn a_turn_deadline_ends_the_turn_and_keeps_the_held_answer() {
             _args: &serde_json::Value,
             _ctx: &ToolContext,
         ) -> Result<ToolOutput, VikramError> {
-            std::thread::sleep(std::time::Duration::from_millis(2500));
+            let entry = Instant::now();
+            let anchor = self
+                .first_entry
+                .lock()
+                .expect("first entry lock")
+                .unwrap_or(entry);
+            let until = anchor + self.deadline + std::time::Duration::from_millis(500);
+            let wait = if until > entry {
+                until - entry
+            } else {
+                std::time::Duration::from_millis(200)
+            };
+            std::thread::sleep(wait);
             Ok(ToolOutput {
                 content: "probe.slow: done".into(),
                 ok: true,
@@ -8640,6 +9402,8 @@ async fn a_turn_deadline_ends_the_turn_and_keeps_the_held_answer() {
     let write = ToolCall::new("fs.write", serde_json::json!({"path": "src/lib.rs"}));
     let slow = ToolCall::new("probe.slow", serde_json::json!({}));
     let provider = Arc::new(ScriptedProvider::new(vec![
+        // The warmup turn's round (see below); consumed before the assessed turn starts.
+        vec![ProviderEvent::TextDelta("warmup answer".into()), finished()],
         vec![ProviderEvent::ToolCall(write), finished()],
         vec![
             ProviderEvent::TextDelta("held answer one".into()),
@@ -8653,26 +9417,54 @@ async fn a_turn_deadline_ends_the_turn_and_keeps_the_held_answer() {
     ]));
     let model: Arc<dyn Provider> = provider.clone();
     let mut config = config_for(dir.path());
-    // 2s, not 1s: cold first-round assembly (skill fingerprints, codeindex
-    // lookups) alone can approach a second on a loaded box, and this test is
-    // about the deadline firing after the slow round — not about round speed.
-    // The slow tool sleeps 2.5s so the deadline still fires after it, and the
-    // whole turn stays inside run_to_outcome's 5s bound.
-    config.turn_deadline_secs = Some(2);
+    // The deadline is measured from turn start, assembly included, and no test-side hook
+    // can move that clock — so the test stops asking cold assembly to fit inside it. A
+    // warmup turn on a separate session absorbs the one-time costs (skill catalogue
+    // discovery/fingerprints, codeindex build) on this runtime first; the assessed turn's
+    // assembly is then the steady-state path. The slow tool's anchored sleep (above)
+    // guarantees it outlives the deadline whenever it is dispatched, and 3s (not the old
+    // 2s, which a cold first round alone could exceed) keeps the whole turn inside
+    // run_to_outcome's 5s bound with room for the finish to be observed.
+    let deadline = std::time::Duration::from_secs(3);
+    config.turn_deadline_secs = Some(3);
     let runtime = Runtime::start_with_provider(config, model)
         .await
         .expect("runtime starts");
     let handle = runtime.handle();
-    handle
-        .inner
-        .tools
-        .register(Box::new(NamedProbeTool("fs.write")));
-    handle.inner.tools.register(Box::new(SlowTool));
+    let first_entry = Arc::new(Mutex::new(None::<Instant>));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    handle.inner.tools.register(Box::new(RecordingProbe {
+        first_entry: Arc::clone(&first_entry),
+        entered: Arc::clone(&entered),
+    }));
+    handle.inner.tools.register(Box::new(SlowTool {
+        first_entry: Arc::clone(&first_entry),
+        deadline,
+    }));
     let mut events = handle.events();
     let session = named_session(&handle);
+    let warmup = handle
+        .create_session(Some("Warmup probe".into()))
+        .expect("the warmup session");
+    handle
+        .submit(&warmup, "warm the parser catalogue caches".into())
+        .expect("the warmup turn is accepted");
+    let (_, warmup_outcome, _) = run_to_outcome(&mut events).await;
+    assert_eq!(
+        warmup_outcome,
+        TurnOutcome::Completed,
+        "the warmup turn (not the turn under test) finishes"
+    );
+    wait_until_released(&handle, &warmup).await;
     handle
         .submit(&session, "write the parser".into())
         .expect("the turn is accepted");
+    // The gate: the turn has reached tool dispatch (past assembly) before we drain its
+    // outcome — if the deadline ever fires before dispatch, this wait times out and says
+    // so, instead of a downstream round-count mismatch.
+    tokio::time::timeout(std::time::Duration::from_secs(30), entered.notified())
+        .await
+        .expect("the turn reached its first tool call");
     let (state, outcome, notices) = run_to_outcome(&mut events).await;
     wait_until_released(&handle, &session).await;
 
@@ -8686,10 +9478,14 @@ async fn a_turn_deadline_ends_the_turn_and_keeps_the_held_answer() {
         TurnState::Idle,
         "and it does not look like a failure the operator can retry"
     );
+    assert!(
+        first_entry.lock().expect("first entry lock").is_some(),
+        "the first tool call anchored the slow tool's sleep"
+    );
     assert_eq!(
         provider.taken().len(),
-        3,
-        "the round after the slow one is never asked for"
+        4,
+        "the round after the slow one is never asked for (the fourth request is the warmup turn's)"
     );
     assert_eq!(
         assistant_texts(&handle, &session),
@@ -8699,7 +9495,7 @@ async fn a_turn_deadline_ends_the_turn_and_keeps_the_held_answer() {
     assert!(
         notices
             .iter()
-            .any(|notice| notice.contains("turn deadline reached") && notice.contains("2s limit")),
+            .any(|notice| notice.contains("turn deadline reached") && notice.contains("3s limit")),
         "the operator is told the elapsed time and the limit: {notices:?}"
     );
     let records = journaled(&handle, &session, RecordKind::Status);
@@ -8707,7 +9503,7 @@ async fn a_turn_deadline_ends_the_turn_and_keeps_the_held_answer() {
         records.iter().any(|payload| payload
             .get("turn_deadline_secs")
             .and_then(serde_json::Value::as_u64)
-            == Some(2)),
+            == Some(3)),
         "the deadline is durable: {records:?}"
     );
 }
@@ -8851,9 +9647,13 @@ async fn a_hung_tool_is_timed_out_centrally_and_the_turn_continues() {
 async fn a_hung_tool_is_abandoned_at_the_turn_deadline_and_the_turn_ends() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// Ignores `ctx.cancel` entirely and sleeps well past the 2s deadline set below.
+    /// Ignores `ctx.cancel` entirely and sleeps well past the 3s deadline set below: until
+    /// (its own entry + deadline + 4s), anchored at entry so it outlives the deadline
+    /// whenever assembly let it dispatch. Signals entry so the test can gate on dispatch.
     struct HungTool {
         runs: Arc<AtomicUsize>,
+        entered: Arc<tokio::sync::Notify>,
+        deadline: std::time::Duration,
     }
 
     impl Tool for HungTool {
@@ -8881,7 +9681,10 @@ async fn a_hung_tool_is_abandoned_at_the_turn_deadline_and_the_turn_ends() {
             _ctx: &ToolContext,
         ) -> Result<ToolOutput, VikramError> {
             self.runs.fetch_add(1, Ordering::SeqCst);
-            std::thread::sleep(std::time::Duration::from_secs(6));
+            let entry = Instant::now();
+            self.entered.notify_one();
+            let until = entry + self.deadline + std::time::Duration::from_secs(4);
+            std::thread::sleep(until - Instant::now());
             Ok(ToolOutput {
                 content: "probe.hung: done".into(),
                 ok: true,
@@ -8893,6 +9696,8 @@ async fn a_hung_tool_is_abandoned_at_the_turn_deadline_and_the_turn_ends() {
     let _home = isolated_home(dir.path());
     let hung = ToolCall::new("probe.hung", serde_json::json!({}));
     let provider = Arc::new(ScriptedProvider::new(vec![
+        // The warmup turn's round (see below); consumed before the assessed turn starts.
+        vec![ProviderEvent::TextDelta("warmup answer".into()), finished()],
         vec![ProviderEvent::ToolCall(hung), finished()],
         vec![
             ProviderEvent::TextDelta("a second batch that must never be sent".into()),
@@ -8901,7 +9706,12 @@ async fn a_hung_tool_is_abandoned_at_the_turn_deadline_and_the_turn_ends() {
     ]));
     let model: Arc<dyn Provider> = provider.clone();
     let mut config = config_for(dir.path());
-    config.turn_deadline_secs = Some(2);
+    // 3s, with a warmup turn absorbing cold first-round assembly on a separate session
+    // (the deadline clock includes assembly; see the slow-tool deadline test above).
+    // The hung tool's entry-anchored sleep outlives the deadline by 4s, so the elapsed
+    // bound below still tells abandonment from being waited out.
+    let deadline = std::time::Duration::from_secs(3);
+    config.turn_deadline_secs = Some(3);
     // `tool_timeout_secs` stays at its large default: only the turn deadline
     // can abandon this call inside the test's bound.
     let runtime = Runtime::start_with_provider(config, model)
@@ -8909,15 +9719,36 @@ async fn a_hung_tool_is_abandoned_at_the_turn_deadline_and_the_turn_ends() {
         .expect("runtime starts");
     let handle = runtime.handle();
     let runs = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
     handle.inner.tools.register(Box::new(HungTool {
         runs: Arc::clone(&runs),
+        entered: Arc::clone(&entered),
+        deadline,
     }));
     let mut events = handle.events();
     let session = named_session(&handle);
+    let warmup = handle
+        .create_session(Some("Warmup probe".into()))
+        .expect("the warmup session");
+    handle
+        .submit(&warmup, "warm the parser catalogue caches".into())
+        .expect("the warmup turn is accepted");
+    let (_, warmup_outcome, _) = run_to_outcome(&mut events).await;
+    assert_eq!(
+        warmup_outcome,
+        TurnOutcome::Completed,
+        "the warmup turn (not the turn under test) finishes"
+    );
+    wait_until_released(&handle, &warmup).await;
     let started = Instant::now();
     handle
         .submit(&session, "ask the hung tool".into())
         .expect("the turn is accepted");
+    // Gate on dispatch: if cold assembly ever ate the whole budget again, the deadline
+    // would fire before this tool ran and the wait — not a downstream count — says so.
+    tokio::time::timeout(std::time::Duration::from_secs(30), entered.notified())
+        .await
+        .expect("the hung tool was dispatched");
     let (state, outcome, notices) = tokio::time::timeout(
         std::time::Duration::from_secs(30),
         run_to_outcome(&mut events),
@@ -8927,16 +9758,16 @@ async fn a_hung_tool_is_abandoned_at_the_turn_deadline_and_the_turn_ends() {
     wait_until_released(&handle, &session).await;
 
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(5),
-        "the call was abandoned at the 2s turn deadline, not waited out for its 6s: {:?}",
+        started.elapsed() < std::time::Duration::from_secs(6),
+        "the call was abandoned at the 3s turn deadline, not waited out for its 7s: {:?}",
         started.elapsed()
     );
     assert_eq!(outcome, TurnOutcome::BudgetExhausted, "{notices:?}");
     assert_eq!(state, TurnState::Idle);
     assert_eq!(
         provider.taken().len(),
-        1,
-        "the turn ends at the deadline without another provider round"
+        2,
+        "the turn ends at the deadline without another provider round (the other request is the warmup turn's)"
     );
     assert_eq!(
         runs.load(Ordering::SeqCst),
@@ -9686,7 +10517,13 @@ async fn a_finished_turn_leaves_a_durable_outcome_record() {
 async fn a_cancelled_turn_writes_a_cancellation_record() {
     let dir = tempfile::tempdir().expect("temp dir");
     let _home = isolated_home(dir.path());
-    let runtime = Runtime::start_with_provider(config_for(dir.path()), Arc::new(SilentProvider))
+    // A provider that signals it was entered and then never speaks: the turn is spinning
+    // on a stalled stream, which is the only state a cancel can be meaningfully raced
+    // against. (SilentProvider has the shape but no signal; this is it, plus the signal.)
+    let mut scripted = ScriptedProvider::new(vec![]);
+    scripted.hold_open = true;
+    let started = Arc::clone(&scripted.started);
+    let runtime = Runtime::start_with_provider(config_for(dir.path()), Arc::new(scripted))
         .await
         .expect("runtime starts");
     let handle = runtime.handle();
@@ -9695,7 +10532,11 @@ async fn a_cancelled_turn_writes_a_cancellation_record() {
     handle
         .submit(&session, "say something".into())
         .expect("the turn is accepted");
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    // Cancel once the turn is actually awaiting its stream — not after a guessed 80ms,
+    // which under load could land before the turn spun up at all (and write no record).
+    tokio::time::timeout(std::time::Duration::from_secs(30), started.notified())
+        .await
+        .expect("the turn reached its provider stream");
     handle.cancel(&session).expect("the stop is accepted");
     let (_state, outcome, _) = run_to_outcome(&mut events).await;
 
@@ -9843,6 +10684,212 @@ async fn a_turn_end_hook_that_refuses_completion_is_recorded_not_ignored() {
 
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
+async fn a_stop_hook_can_force_one_more_round_with_a_reason() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ForceOnceHook {
+        seen: Arc<AtomicUsize>,
+    }
+
+    impl crate::hooks::Hook for ForceOnceHook {
+        fn plugin(&self) -> &str {
+            "stop-plugin"
+        }
+        fn kind(&self) -> &'static str {
+            "test"
+        }
+        fn priority(&self) -> i32 {
+            0
+        }
+        fn points(&self) -> &[crate::hooks::HookPoint] {
+            &[crate::hooks::HookPoint::Stop]
+        }
+        fn describe(&self) -> String {
+            "forces the first stop it sees".into()
+        }
+        fn run(
+            &self,
+            _ctx: &crate::hooks::HookContext,
+        ) -> Result<crate::hooks::HookEffect, String> {
+            if self.seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(crate::hooks::HookEffect::force_continue(
+                    "also summarise the risks before finishing",
+                ))
+            } else {
+                Ok(crate::hooks::HookEffect::default())
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let _home = isolated_home(dir.path());
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ProviderEvent::TextDelta("first answer".into()), finished()],
+        vec![ProviderEvent::TextDelta("second answer".into()), finished()],
+    ]));
+    let model: Arc<dyn Provider> = provider.clone();
+    let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
+        .await
+        .expect("runtime starts");
+    let handle = runtime.handle();
+    let seen = Arc::new(AtomicUsize::new(0));
+    handle
+        .inner
+        .hooks
+        .write()
+        .expect("hooks lock")
+        .register(Arc::new(ForceOnceHook {
+            seen: Arc::clone(&seen),
+        }));
+    let mut events = handle.events();
+    let session = named_session(&handle);
+    handle
+        .submit(&session, "explain the parser".into())
+        .expect("the turn is accepted");
+
+    let (_state, outcome, notices) = run_to_outcome(&mut events).await;
+
+    assert_eq!(outcome, TurnOutcome::Completed);
+    assert_eq!(
+        provider.taken().len(),
+        2,
+        "the forced continuation buys exactly one more provider round"
+    );
+    let second_request = provider.taken()[1]
+        .iter()
+        .map(|message| message.text_body())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        second_request.contains("also summarise the risks before finishing"),
+        "the hook's reason rides the next request as a host instruction: {second_request:?}"
+    );
+    let messages = handle
+        .inner
+        .session(&session)
+        .expect("the session survives the turn")
+        .messages();
+    let answer = messages
+        .iter()
+        .rev()
+        .find(|message| message.role == Role::Assistant)
+        .expect("the delivered answer is committed");
+    assert!(
+        answer.text_body().contains("second answer"),
+        "the round the hook bought is the answer delivered: {answer:?}"
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.contains("stop_hook")
+                && notice.contains("also summarise the risks")),
+        "the operator sees the force and its reason: {notices:?}"
+    );
+    let statuses = journaled(&handle, &session, RecordKind::Status);
+    assert!(
+        statuses.iter().any(|payload| {
+            payload.get("stop_gate").and_then(|v| v.as_str()) == Some("stop_hook")
+                && payload.get("gate_count").and_then(|v| v.as_u64()) == Some(1)
+                && payload.get("total").and_then(|v| v.as_u64()) == Some(1)
+        }),
+        "the force is charged to the stop budget exactly once: {statuses:?}"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn a_stop_hook_force_past_the_stop_budget_is_ignored() {
+    struct AlwaysForceHook;
+
+    impl crate::hooks::Hook for AlwaysForceHook {
+        fn plugin(&self) -> &str {
+            "greedy-stop-plugin"
+        }
+        fn kind(&self) -> &'static str {
+            "test"
+        }
+        fn priority(&self) -> i32 {
+            0
+        }
+        fn points(&self) -> &[crate::hooks::HookPoint] {
+            &[crate::hooks::HookPoint::Stop]
+        }
+        fn describe(&self) -> String {
+            "forces every stop it sees".into()
+        }
+        fn run(
+            &self,
+            _ctx: &crate::hooks::HookContext,
+        ) -> Result<crate::hooks::HookEffect, String> {
+            Ok(crate::hooks::HookEffect::force_continue("keep going"))
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let _home = isolated_home(dir.path());
+    let mut config = config_for(dir.path());
+    config.verification_nudge_limit = 1;
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ProviderEvent::TextDelta("first answer".into()), finished()],
+        vec![ProviderEvent::TextDelta("second answer".into()), finished()],
+    ]));
+    let model: Arc<dyn Provider> = provider.clone();
+    let runtime = Runtime::start_with_provider(config, model)
+        .await
+        .expect("runtime starts");
+    let handle = runtime.handle();
+    handle
+        .inner
+        .hooks
+        .write()
+        .expect("hooks lock")
+        .register(Arc::new(AlwaysForceHook));
+    let mut events = handle.events();
+    let session = named_session(&handle);
+    handle
+        .submit(&session, "explain the parser".into())
+        .expect("the turn is accepted");
+
+    let (_state, outcome, notices) = run_to_outcome(&mut events).await;
+
+    assert_eq!(outcome, TurnOutcome::Completed);
+    assert_eq!(
+        provider.taken().len(),
+        2,
+        "one force is bought (the whole budget of 1), the next is ignored — no loop"
+    );
+    let messages = handle
+        .inner
+        .session(&session)
+        .expect("the session survives the turn")
+        .messages();
+    let answer = messages
+        .iter()
+        .rev()
+        .find(|message| message.role == Role::Assistant)
+        .expect("the delivered answer is committed");
+    assert!(
+        answer.text_body().contains("second answer"),
+        "delivery proceeds with the current reply once the budget is gone: {answer:?}"
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.contains("budget is exhausted")),
+        "the ignored force is visible to the operator: {notices:?}"
+    );
+    let statuses = journaled(&handle, &session, RecordKind::Status);
+    assert!(
+        statuses
+            .iter()
+            .any(|payload| payload.get("stop_hook").and_then(|v| v.as_str())
+                == Some("ignored_budget_exhausted")),
+        "the ignored force is journaled: {statuses:?}"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn a_turn_end_hook_that_errors_is_reported_as_a_failed_hook() {
     struct BrokenHook;
 
@@ -9898,5 +10945,622 @@ async fn a_turn_end_hook_that_errors_is_reported_as_a_failed_hook() {
         blocked.as_deref(),
         Some("broken-plugin: failed: the check server is unreachable"),
         "a hook that never ran is not the same as a hook that approved"
+    );
+}
+
+/// P1-A — Resume mid-tool: a turn whose tool is still running when the runtime is
+/// dropped leaves a pending call in the journal; a fresh runtime on the same
+/// `VIKRAM_HOME` finds it interrupted, `recover_session` answers it synthetically,
+/// a resumed turn sees that answer, and the tool's side effect happened exactly once.
+///
+/// Semantics pinned (read, not assumed):
+/// * The `ToolCall` journal row lands before dispatch (`turn/mod.rs:6200`), so a
+///   tool still running at drop time is detectable as pending.
+/// * A plain drop no longer leaves the turn parked: `Runtime`'s `Drop` cancels live
+///   sessions' turn tokens (see `dropping_the_runtime_cancels_a_turn_blocked_in_a_tool`),
+///   the dispatch poll journals a cancelled result, and the pending call is answered
+///   long before a second life could see it. A real crash runs no destructors at
+///   all, so this test's first life ends with `forget` — the in-process analogue of
+///   process death — and the turn task keeps its `Arc<RuntimeInner>` parked on the
+///   blocking tool until the probe's release latch is opened after every assertion,
+///   then finishes inertly.
+/// * Boot does not auto-recover: the restored runtime reports the session via
+///   `interrupted_sessions()` until `recover_session` is called (`runtime.rs:6071`).
+/// * Recovery appends a synthetic tool result (`ok: false`,
+///   "the run ended before this call finished") plus a `recovery` status marker,
+///   never rewrites the journal (`vikram-store/src/lib.rs:1613`). That synthetic
+///   result — not a `Notice` event — is the model-visible interrupt signal: the
+///   resumed turn's first request carries it.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn a_turn_dropped_mid_tool_recovers_synthetically_and_never_reruns_the_tool() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Appends one line to `counter` per run (the side effect), then blocks until
+    /// the test releases it — ignoring `ctx.cancel`, like `HungTool` above.
+    struct BlockingProbe {
+        counter: std::path::PathBuf,
+        release: Arc<AtomicBool>,
+    }
+
+    impl Tool for BlockingProbe {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "probe.blocking".into(),
+                description: "records its run, then blocks".into(),
+                schema: serde_json::json!({"type": "object", "properties": {}}),
+            }
+        }
+
+        fn permission(&self, _args: &serde_json::Value) -> Result<PermissionRequest, VikramError> {
+            Ok(PermissionRequest::new(
+                ActionKind::Read,
+                "probe.run",
+                "probe.blocking",
+                SideEffect::None,
+                Trust::Model,
+            ))
+        }
+
+        fn run(
+            &self,
+            _args: &serde_json::Value,
+            _ctx: &ToolContext,
+        ) -> Result<ToolOutput, VikramError> {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.counter)
+                .expect("counter opens");
+            writeln!(file, "ran").expect("counter appends");
+            while !self.release.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Ok(ToolOutput {
+                content: "probe.blocking: done".into(),
+                ok: true,
+            })
+        }
+    }
+
+    fn counter_lines(path: &Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let _home = isolated_home(dir.path());
+    let counter = dir.path().join("counter.txt");
+    let release = Arc::new(AtomicBool::new(false));
+    // Opens the latch even when an assertion panics: the probe runs on a detached
+    // `spawn_blocking` thread and this test's runtime drop waits for that thread, so a
+    // panicked test that never reached the explicit release below would hang the
+    // harness instead of failing.
+    struct ReleaseOnDrop(Arc<AtomicBool>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let _release_on_drop = ReleaseOnDrop(Arc::clone(&release));
+
+    // First life: submit a turn whose only tool blocks after recording its run.
+    let session_id = {
+        let probe = ToolCall::new("probe.blocking", serde_json::json!({}));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ProviderEvent::ToolCall(probe), finished()],
+            vec![
+                ProviderEvent::TextDelta("first life carried on".into()),
+                finished(),
+            ],
+        ]));
+        let model: Arc<dyn Provider> = provider.clone();
+        let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
+            .await
+            .expect("first life starts");
+        let handle = runtime.handle();
+        handle.inner.tools.register(Box::new(BlockingProbe {
+            counter: counter.clone(),
+            release: Arc::clone(&release),
+        }));
+        let session = named_session(&handle);
+        handle
+            .submit(&session, "run the blocking probe".into())
+            .expect("the turn is accepted");
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while counter_lines(&counter) != ["ran".to_owned()] {
+            assert!(
+                Instant::now() < deadline,
+                "the blocking probe never recorded its run"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // The tool is now blocked inside `run`; its ToolCall row is already
+        // journaled. End the first life mid-tool WITHOUT running destructors —
+        // `forget`, not `drop`: dropping `Runtime` cancels the turn (FIX3), which
+        // journals a cancelled result and answers the pending call, while a crash
+        // (what synthetic recovery exists for) runs no `Drop` at all. The leaked
+        // runtime/handle are this test's crash site; the turn task inside stays
+        // parked on the probe holding its `Arc<RuntimeInner>`.
+        std::mem::forget(runtime);
+        std::mem::forget(handle);
+        session
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    // Second life on the same VIKRAM_HOME/store. The probe is registered again
+    // (sharing the counter) so a re-run would be visible as a second line.
+    let provider2 = Arc::new(ScriptedProvider::new(vec![vec![
+        ProviderEvent::TextDelta("resumed after recovery".into()),
+        finished(),
+    ]]));
+    let model2: Arc<dyn Provider> = provider2.clone();
+    let _runtime2 = Runtime::start_with_provider(config_for(dir.path()), model2)
+        .await
+        .expect("second life starts");
+    let handle2 = _runtime2.handle();
+    handle2.inner.tools.register(Box::new(BlockingProbe {
+        counter: counter.clone(),
+        release: Arc::clone(&release),
+    }));
+
+    let interrupted = handle2
+        .interrupted_sessions()
+        .expect("interrupted sessions list");
+    assert_eq!(
+        interrupted.len(),
+        1,
+        "one interrupted session: {interrupted:?}"
+    );
+    assert_eq!(interrupted[0].id, session_id);
+    assert_eq!(
+        interrupted[0].pending_calls.len(),
+        1,
+        "the blocking call is the one pending call"
+    );
+    assert_eq!(
+        interrupted[0].tool_preview.as_deref(),
+        Some("probe.blocking"),
+        "the pending call names the blocking tool"
+    );
+
+    let answered = handle2
+        .recover_session(&session_id)
+        .expect("the session recovers");
+    assert_eq!(
+        answered, interrupted[0].pending_calls,
+        "recovery answers exactly the pending call"
+    );
+    assert!(
+        handle2
+            .interrupted_sessions()
+            .expect("interrupted sessions list")
+            .is_empty(),
+        "after recovery nothing is pending"
+    );
+    assert!(
+        handle2
+            .recover_session(&session_id)
+            .expect("recovery is idempotent")
+            .is_empty(),
+        "a second recovery is a no-op"
+    );
+
+    let tool_results = journaled(&handle2, &session_id, RecordKind::ToolResult);
+    let synthetic: Vec<&serde_json::Value> = tool_results
+        .iter()
+        .filter(|payload| {
+            payload.get("content").and_then(|v| v.as_str())
+                == Some("the run ended before this call finished")
+        })
+        .collect();
+    assert_eq!(
+        synthetic.len(),
+        1,
+        "exactly one synthetic tool result was journaled (idempotent recovery)"
+    );
+    assert_eq!(
+        synthetic[0].get("ok").and_then(|v| v.as_bool()),
+        Some(false),
+        "the synthetic result is a failure, not a fake success"
+    );
+    let markers = journaled(&handle2, &session_id, RecordKind::Status);
+    assert!(
+        markers
+            .iter()
+            .any(|payload| payload.get("recovery").and_then(|v| v.as_str())
+                == Some("interrupted_session")
+                && payload.get("answered").and_then(|v| v.as_u64()) == Some(1)),
+        "the recovery marker was journaled: {markers:?}"
+    );
+    assert_eq!(
+        counter_lines(&counter),
+        ["ran".to_owned()],
+        "the side effect happened exactly once before the resume"
+    );
+
+    // Resume on the recovered session: a plain text turn completes, and its first
+    // request carries the synthetic result — the model-visible interrupt notice.
+    let mut events2 = handle2.events();
+    handle2
+        .submit(&session_id, "continue after the interruption".into())
+        .expect("the resume turn is accepted");
+    let (state, outcome, notices) = run_to_outcome(&mut events2).await;
+    wait_until_released(&handle2, &session_id).await;
+    assert_eq!(outcome, TurnOutcome::Completed, "{notices:?}");
+    assert_eq!(state, TurnState::Idle);
+    assert_eq!(
+        assistant_texts(&handle2, &session_id),
+        ["resumed after recovery".to_owned()]
+    );
+    let first_request = &provider2.taken()[0];
+    let synthetic_visible = first_request.iter().flat_map(|m| &m.blocks).any(|block| {
+        matches!(block, Block::ToolResult { content, ok: false, .. } if content == "the run ended before this call finished")
+    });
+    assert!(
+        synthetic_visible,
+        "the resumed request must carry the synthetic interrupt result: {first_request:?}"
+    );
+    assert_eq!(
+        counter_lines(&counter),
+        ["ran".to_owned()],
+        "the tool ran exactly once across both lives — recovery never re-executes it"
+    );
+
+    // Only now let the zombie first-life turn unwind; its late journal writes are
+    // post-assertion in this in-process analogue of a crash.
+    release.store(true, Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+}
+
+/// Dropping `Runtime` cancels live sessions' turns: a turn parked in a tool that ignores
+/// its cancellation token settles `Cancelled` promptly after the drop — the dispatch
+/// poll aborts the blocking task and journals the cancellation — instead of outliving
+/// the runtime as a zombie holding `Arc<RuntimeInner>` until the tool happens to
+/// return. The detached tool thread itself keeps running until released below; what
+/// settles is the turn.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn dropping_the_runtime_cancels_a_turn_blocked_in_a_tool() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Records that it started, then blocks until released — ignoring `ctx.cancel`.
+    struct BlockingProbe {
+        entered: Arc<AtomicBool>,
+        release: Arc<AtomicBool>,
+    }
+
+    impl Tool for BlockingProbe {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "probe.blocking".into(),
+                description: "records its start, then blocks".into(),
+                schema: serde_json::json!({"type": "object", "properties": {}}),
+            }
+        }
+
+        fn permission(&self, _args: &serde_json::Value) -> Result<PermissionRequest, VikramError> {
+            Ok(PermissionRequest::new(
+                ActionKind::Read,
+                "probe.run",
+                "probe.blocking",
+                SideEffect::None,
+                Trust::Model,
+            ))
+        }
+
+        fn run(
+            &self,
+            _args: &serde_json::Value,
+            _ctx: &ToolContext,
+        ) -> Result<ToolOutput, VikramError> {
+            self.entered.store(true, Ordering::SeqCst);
+            while !self.release.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Ok(ToolOutput {
+                content: "probe.blocking: done".into(),
+                ok: true,
+            })
+        }
+    }
+
+    /// Opens the latch on drop (panic included): the probe thread is a detached
+    /// `spawn_blocking` and this test's runtime drop waits for it, so a failed
+    /// assertion must fail the test, not hang the harness.
+    struct ReleaseOnDrop(Arc<AtomicBool>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let _home = isolated_home(dir.path());
+    let entered = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let _release_on_drop = ReleaseOnDrop(Arc::clone(&release));
+
+    let probe = ToolCall::new("probe.blocking", serde_json::json!({}));
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ProviderEvent::ToolCall(probe), finished()],
+        vec![
+            ProviderEvent::TextDelta("a round that must never be sent".into()),
+            finished(),
+        ],
+    ]));
+    let model: Arc<dyn Provider> = provider.clone();
+    let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
+        .await
+        .expect("runtime starts");
+    let handle = runtime.handle();
+    handle.inner.tools.register(Box::new(BlockingProbe {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    }));
+    let mut events = handle.events();
+    let session = named_session(&handle);
+    handle
+        .submit(&session, "run the blocking probe".into())
+        .expect("the turn is accepted");
+
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while !entered.load(Ordering::SeqCst) {
+        assert!(
+            Instant::now() < deadline,
+            "the blocking probe never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    drop(runtime);
+    let (_state, outcome, notices) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run_to_outcome(&mut events),
+    )
+    .await
+    .expect("the turn settles promptly after the runtime is dropped");
+    assert_eq!(outcome, TurnOutcome::Cancelled, "{notices:?}");
+    assert!(
+        !release.load(Ordering::SeqCst),
+        "the turn settled while the tool was still blocked, not after its release"
+    );
+
+    release.store(true, Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+}
+
+#[test]
+fn schema_validation_names_a_missing_required_argument() {
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {"path": {"type": "string"}},
+        "required": ["path"]
+    });
+    let problems = schema_argument_problems(&schema, &serde_json::json!({}));
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("missing required argument `path`"),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn schema_validation_names_a_wrong_typed_argument() {
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {"limit": {"type": "integer"}, "ratio": {"type": "number"}}
+    });
+    let problems =
+        schema_argument_problems(&schema, &serde_json::json!({"limit": "eight", "ratio": 2}));
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("argument `limit` must be an integer, not a string"),
+        "{problems:?}"
+    );
+    // An integral float is an integer; a plain integer is a number.
+    assert!(
+        schema_argument_problems(&schema, &serde_json::json!({"limit": 8.0, "ratio": 2}))
+            .is_empty()
+    );
+}
+
+#[test]
+fn schema_validation_names_an_enum_violation() {
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {"action": {"type": "string", "enum": ["read", "write"]}}
+    });
+    let problems = schema_argument_problems(&schema, &serde_json::json!({"action": "delete"}));
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("argument `action` must be one of"),
+        "{problems:?}"
+    );
+    assert!(schema_argument_problems(&schema, &serde_json::json!({"action": "read"})).is_empty());
+}
+
+#[test]
+fn schema_validation_rejects_unknown_keys_when_additional_properties_is_false() {
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {"path": {"type": "string"}},
+        "additionalProperties": false
+    });
+    let problems =
+        schema_argument_problems(&schema, &serde_json::json!({"path": "a.txt", "bogus": 1}));
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("unknown argument `bogus`"),
+        "{problems:?}"
+    );
+    // Without `additionalProperties: false` the same key is allowed.
+    let open = serde_json::json!({
+        "type": "object",
+        "properties": {"path": {"type": "string"}}
+    });
+    assert!(
+        schema_argument_problems(&open, &serde_json::json!({"path": "a.txt", "bogus": 1}))
+            .is_empty()
+    );
+}
+
+#[test]
+fn schema_validation_passes_schemas_it_does_not_understand() {
+    // Vendor keywords, `format`, `$defs` and combinators are skipped, not guessed at: a
+    // wrong-typed value inside a combinator subschema passes rather than false-refusing.
+    let schema = serde_json::json!({
+        "type": "object",
+        "$defs": {"thing": {"type": "string"}},
+        "properties": {
+            "when": {"type": "string", "format": "date-time", "x-vendor": 1},
+            "anything": {"anyOf": [{"type": "string"}]},
+            "refd": {"$ref": "#/$defs/thing"}
+        }
+    });
+    let problems = schema_argument_problems(
+        &schema,
+        &serde_json::json!({"when": "soon", "anything": 42, "refd": true}),
+    );
+    assert!(problems.is_empty(), "{problems:?}");
+}
+
+#[test]
+fn schema_validation_checks_nested_object_properties() {
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "config": {
+                "type": "object",
+                "properties": {"retries": {"type": "integer"}},
+                "required": ["retries"]
+            }
+        }
+    });
+    let wrong_type = schema_argument_problems(
+        &schema,
+        &serde_json::json!({"config": {"retries": "three"}}),
+    );
+    assert_eq!(wrong_type.len(), 1, "{wrong_type:?}");
+    assert!(
+        wrong_type[0].contains("argument `config.retries` must be an integer"),
+        "{wrong_type:?}"
+    );
+    let missing = schema_argument_problems(&schema, &serde_json::json!({"config": {}}));
+    assert_eq!(missing.len(), 1, "{missing:?}");
+    assert!(
+        missing[0].contains("missing required argument `config.retries`"),
+        "{missing:?}"
+    );
+}
+
+#[test]
+fn schema_validation_requires_object_arguments() {
+    let schema = serde_json::json!({"type": "object"});
+    let problems = schema_argument_problems(&schema, &serde_json::json!("not an object"));
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("must be a JSON object"),
+        "{problems:?}"
+    );
+}
+
+/// A typed probe for schema validation: `count` must be an integer, and the counter proves
+/// whether the tool body ever ran.
+struct CountingTypedProbe {
+    runs: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Tool for CountingTypedProbe {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "typed-probe".into(),
+            description: "counts its runs".into(),
+            schema: serde_json::json!({
+                "type": "object",
+                "properties": {"count": {"type": "integer"}},
+                "required": ["count"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn permission(&self, _args: &serde_json::Value) -> Result<PermissionRequest, VikramError> {
+        Ok(PermissionRequest::new(
+            ActionKind::Read,
+            "typed-probe.run",
+            "typed-probe",
+            SideEffect::None,
+            Trust::Model,
+        ))
+    }
+
+    fn run(
+        &self,
+        _args: &serde_json::Value,
+        _ctx: &ToolContext,
+    ) -> Result<ToolOutput, VikramError> {
+        self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(ToolOutput {
+            content: "typed-probe: done".into(),
+            ok: true,
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_wrong_typed_argument_is_refused_before_the_tool_runs() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let _home = isolated_home(dir.path());
+    let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let turn = start_sight_turn(
+        dir.path(),
+        "gpt-4o",
+        vec![
+            vec![
+                ProviderEvent::ToolCall(ToolCall::new(
+                    "typed-probe",
+                    serde_json::json!({"count": "three"}),
+                )),
+                finished(),
+            ],
+            vec![
+                ProviderEvent::TextDelta("i will fix the count".into()),
+                finished(),
+            ],
+        ],
+        vec![Box::new(CountingTypedProbe {
+            runs: std::sync::Arc::clone(&runs),
+        })],
+    )
+    .await;
+
+    let messages = turn
+        .handle
+        .inner
+        .session(&turn.session)
+        .expect("the session survives the turn")
+        .messages();
+    let result = messages
+        .iter()
+        .find_map(|message| match message.blocks.first() {
+            Some(Block::ToolResult { content, ok, .. }) => Some((content.clone(), *ok)),
+            _ => None,
+        })
+        .expect("the call is answered");
+    assert!(!result.1, "a schema refusal is a failed result: {result:?}");
+    assert!(
+        result.0.contains("`count`") && result.0.contains("integer"),
+        "the refusal names the field and its expected type: {}",
+        result.0
+    );
+    assert_eq!(
+        runs.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the tool body never ran"
     );
 }

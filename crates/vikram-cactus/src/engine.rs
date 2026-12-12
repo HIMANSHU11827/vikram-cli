@@ -1,10 +1,17 @@
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use crate::Availability;
 use crate::DEFAULT_ENGINE_NAME;
 use crate::cactus::ENGINE_VERSION;
+use crate::download::is_x86_64_elf_header;
 
 /// Points at the engine binary when it is not on `PATH`.
 pub const ENGINE_ENV: &str = "CACTUS_BIN";
+
+/// Points at a `libcactus.so` explicitly; the variable the in-process
+/// bindings search first.
+pub const LIBRARY_ENV: &str = vikram_cactus_sys::LIB_ENV;
 
 /// Everything that can stop the engine from being usable. Every variant carries the reason a
 /// person can act on; none of them pretend the engine is present.
@@ -152,6 +159,89 @@ impl Engine {
     }
 }
 
+/// Where the downloaded engine lives: `~/.cache/cactus/engine/<version>`,
+/// the engine-cache layout the in-process bindings search.
+pub fn engine_cache_root(home: Option<&Path>) -> Option<PathBuf> {
+    home.map(|home| {
+        home.join(".cache")
+            .join("cactus")
+            .join("engine")
+            .join(ENGINE_VERSION)
+    })
+}
+
+/// The shared library the bindings load, inside [`engine_cache_root`].
+pub fn engine_library_path(home: Option<&Path>) -> Option<PathBuf> {
+    engine_cache_root(home).map(|root| root.join(vikram_cactus_sys::LIB_FILE_NAME))
+}
+
+/// The downloaded engine archive the library was linked from, kept beside
+/// the library as provenance.
+pub fn engine_archive_path(home: Option<&Path>) -> Option<PathBuf> {
+    engine_cache_root(home).map(|root| root.join("libcactus.a"))
+}
+
+/// The smallest plausible engine library. The published 4.1.4 build links
+/// to about 1.7 MB; the floor sits far below it so a truncated link is
+/// refused while a real build never trips it.
+pub const ENGINE_LIBRARY_MIN_BYTES: u64 = 100_000;
+
+/// Resolve the engine library: an explicit override file wins, then the
+/// cached one. A candidate that exists but is implausible — truncated, or
+/// not an x86-64 ELF object — is reported as itself rather than accepted,
+/// the same discipline [`crate::resolve_model`] applies to weights.
+pub fn resolve_engine_library(
+    home: Option<&Path>,
+    override_file: Option<&Path>,
+) -> Availability<PathBuf> {
+    if let Some(path) = override_file {
+        return match check_engine_library(path) {
+            Ok(()) => Availability::Ready(path.to_path_buf()),
+            Err(reason) => {
+                Availability::Missing(format!("{}: {reason}", vikram_cactus_sys::LIB_ENV))
+            }
+        };
+    }
+
+    let Some(path) = engine_library_path(home) else {
+        return Availability::Missing(
+            "no home directory to anchor the engine cache; set HOME or CACTUS_LIB_PATH".to_string(),
+        );
+    };
+    match check_engine_library(&path) {
+        Ok(()) => Availability::Ready(path),
+        Err(reason) if path.exists() => {
+            Availability::Missing(format!("{}: {reason}", path.display()))
+        }
+        Err(_) => Availability::Missing(format!(
+            "{} is not downloaded; download the engine first: vikram voice model pull whistle",
+            path.display()
+        )),
+    }
+}
+
+fn check_engine_library(path: &Path) -> Result<(), String> {
+    let meta = std::fs::metadata(path).map_err(|_| "not found".to_string())?;
+    if !meta.is_file() {
+        return Err("not a file".to_string());
+    }
+    if meta.len() < ENGINE_LIBRARY_MIN_BYTES {
+        return Err(format!(
+            "truncated: {} bytes, expected at least {ENGINE_LIBRARY_MIN_BYTES}",
+            meta.len()
+        ));
+    }
+    let mut header = [0u8; 20];
+    let mut file = std::fs::File::open(path)
+        .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+    file.read_exact(&mut header)
+        .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+    if !is_x86_64_elf_header(&header) {
+        return Err("not an x86-64 ELF shared object".to_string());
+    }
+    Ok(())
+}
+
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
 
@@ -246,6 +336,78 @@ mod tests {
 
         assert_eq!(engine.version(), ENGINE_VERSION);
         assert_eq!(crate::EXPECTED_ENGINE_VERSION, "4.1.4");
+    }
+
+    fn elf_library(dir: &Path, bytes: u64) -> PathBuf {
+        let root = engine_cache_root(Some(dir)).expect("cache root");
+        std::fs::create_dir_all(&root).expect("create engine cache");
+        let path = root.join(vikram_cactus_sys::LIB_FILE_NAME);
+        let mut header = [0u8; 20];
+        header[..4].copy_from_slice(b"\x7fELF");
+        header[4] = 2;
+        header[5] = 1;
+        header[18] = 62;
+        let mut body = header.to_vec();
+        body.resize(bytes as usize, 0);
+        std::fs::write(&path, body).expect("write library");
+        path
+    }
+
+    #[test]
+    fn the_engine_cache_paths_follow_the_pinned_layout() {
+        let home = Path::new("/home/someone");
+        assert_eq!(
+            engine_cache_root(Some(home)),
+            Some(PathBuf::from("/home/someone/.cache/cactus/engine/4.1.4"))
+        );
+        assert_eq!(
+            engine_library_path(Some(home))
+                .expect("library path")
+                .file_name()
+                .expect("name"),
+            "libcactus.so"
+        );
+        assert_eq!(engine_cache_root(None), None);
+        assert_eq!(engine_library_path(None), None);
+        assert_eq!(
+            engine_archive_path(Some(home))
+                .expect("archive path")
+                .file_name()
+                .expect("name"),
+            "libcactus.a"
+        );
+    }
+
+    #[test]
+    fn a_linked_engine_library_is_ready_and_a_missing_one_names_the_download() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = resolve_engine_library(Some(dir.path()), None);
+        let reason = missing.reason().expect("missing");
+        assert!(reason.contains("libcactus.so"), "{reason}");
+        assert!(reason.contains("vikram voice model pull"), "{reason}");
+
+        let path = elf_library(dir.path(), 200_000);
+        assert_eq!(
+            resolve_engine_library(Some(dir.path()), None),
+            Availability::Ready(path)
+        );
+    }
+
+    #[test]
+    fn a_truncated_or_non_elf_engine_library_is_refused_with_its_reason() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        elf_library(dir.path(), 4096);
+        let truncated = resolve_engine_library(Some(dir.path()), None);
+        let reason = truncated.reason().expect("truncated is missing");
+        assert!(reason.contains("truncated"), "{reason}");
+        assert!(reason.contains("4096"), "{reason}");
+
+        let plain = dir.path().join("plain.so");
+        std::fs::write(&plain, vec![b'x'; 200_000]).expect("write");
+        let rejected = resolve_engine_library(None, Some(&plain));
+        let reason = rejected.reason().expect("a text file is not an engine");
+        assert!(reason.contains("CACTUS_LIB_PATH"), "{reason}");
+        assert!(reason.contains("ELF"), "{reason}");
     }
 
     #[test]

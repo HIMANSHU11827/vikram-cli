@@ -152,8 +152,10 @@ pub fn resolve_model(
         format!("searched {searched}")
     };
     Availability::Missing(format!(
-        "{} is not downloaded ({where_}); run `cactus download {}` or set {}",
+        "{} is not downloaded ({where_}); run `cactus download {}` or \
+         `vikram voice model pull {}`, or set {}",
         kind.file_name(),
+        kind.slug(),
         kind.slug(),
         kind.weights_env()
     ))

@@ -36,6 +36,9 @@ pub enum Action {
     /// Submit a whole message, attachments included. The same reach as [`Action::Submit`];
     /// a distinct action so the audit can tell a text turn from an image-bearing one.
     SubmitMessage,
+    /// Post a host message into a session without starting a turn (imports, reports).
+    /// Same reach as [`Action::Submit`].
+    PostMessage,
     /// Stop the turn running in a session. It is the same reach as submitting one: whoever may
     /// steer a conversation may also halt it.
     Cancel,
@@ -136,6 +139,7 @@ impl Action {
             Action::Feedback => "feedback",
             Action::Submit => "submit",
             Action::SubmitMessage => "submit-message",
+            Action::PostMessage => "post-message",
             Action::Cancel => "cancel",
             Action::OpenSession => "open-session",
             Action::Steer => "steer",
@@ -188,6 +192,7 @@ impl Action {
             Action::Feedback => "annotate a turn's experience",
             Action::Submit => "submit a turn",
             Action::SubmitMessage => "submit a turn with attachments",
+            Action::PostMessage => "post a host message",
             Action::Cancel => "stop a turn",
             Action::OpenSession => "open a session",
             Action::Steer => "steer a turn",
@@ -288,6 +293,7 @@ pub fn authorize(
         },
         Action::Submit
         | Action::SubmitMessage
+        | Action::PostMessage
         | Action::Cancel
         | Action::SetVerify
         | Action::Feedback

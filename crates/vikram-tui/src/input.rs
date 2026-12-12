@@ -420,6 +420,23 @@ fn handle_question(app: &mut App, key: KeyEvent) -> bool {
 }
 
 fn handle_input(app: &mut App, key: KeyEvent) -> bool {
+    // A key that changes the draft text is the operator typing over a live voice partial:
+    // stop draft injection for the rest of that utterance (see `App::apply_voice_partial`).
+    // Cursor-only keys change nothing and leave the partial flowing.
+    let before = app.display_session().map(|session| session.editor.text());
+    let handled = handle_input_inner(app, key);
+    if handled
+        && before.is_some_and(|before| {
+            app.display_session()
+                .is_some_and(|session| session.editor.text() != before)
+        })
+    {
+        app.mark_voice_partial_blocked();
+    }
+    handled
+}
+
+fn handle_input_inner(app: &mut App, key: KeyEvent) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
@@ -2470,6 +2487,9 @@ pub fn handle_paste(app: &mut App, text: &str) -> bool {
     }
     if let Some(session) = app.display_session_mut() {
         session.editor.insert_str(text);
+        // A paste is manual editing like a keystroke: a live voice partial must not
+        // overwrite or follow text that landed from the clipboard mid-utterance.
+        app.mark_voice_partial_blocked();
         return true;
     }
     false
@@ -4114,5 +4134,40 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let resolved = resolve_references("read @nope.txt", dir.path().to_path_buf());
         assert_eq!(resolved, "read @nope.txt");
+    }
+
+    #[test]
+    fn typing_over_a_voice_partial_stops_live_injection_for_the_utterance() {
+        let mut app = app_with_session();
+        assert!(app.apply_voice_partial("hello"));
+        // A cursor move is not an edit: the partial keeps flowing.
+        handle_key(&mut app, key(KeyCode::Left));
+        assert!(app.apply_voice_partial("hello vikram"));
+        assert_eq!(app.display_session().unwrap().editor.text(), "hello vikram");
+        // Typing is: the next partial must not replace or extend the operator's text.
+        handle_key(&mut app, key(KeyCode::Char('!')));
+        assert!(app.apply_voice_partial("hello vikram again"));
+        assert_eq!(
+            app.display_session().unwrap().editor.text(),
+            "hello vikram!",
+            "the blocked partial left the typed draft exactly as it stood"
+        );
+        assert_eq!(
+            app.finish_voice_partial("hello vikram again"),
+            "hello vikram again"
+        );
+        assert_eq!(
+            app.display_session().unwrap().editor.text(),
+            "hello vikram!"
+        );
+    }
+
+    #[test]
+    fn a_paste_over_a_voice_partial_also_stops_injection() {
+        let mut app = app_with_session();
+        assert!(app.apply_voice_partial("hello"));
+        assert!(handle_paste(&mut app, " pasted"));
+        assert!(app.apply_voice_partial("hello vikram"));
+        assert_eq!(app.display_session().unwrap().editor.text(), "hello pasted");
     }
 }

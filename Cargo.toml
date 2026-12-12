@@ -24,6 +24,7 @@ members = [
     "crates/vikram-companion",
     "crates/vikram-companion-overlay",
     "crates/vikram-gpu",
+    "crates/vikram-desktop",
 ]
 
 [workspace.package]

@@ -4,7 +4,10 @@
 
 use crate::cursor::{BRACKET_FROM, BRACKET_TO, RING, SEGMENTS, TIP, segment_lit};
 use crate::sphere::{DOTS, DOTS_SMALL, SMALL_DOT_GATE, dither_pass, heart_shape, points};
-use crate::{CompanionState, Emote, Entrance, Form, Frame, Mood, PALETTE, Scene, Size, render};
+use crate::{
+    CompanionState, Emote, Entrance, Form, Frame, Mood, PALETTE, READOUT_DUR, Readout, Scene, Size,
+    render,
+};
 
 const W: u32 = 480;
 const H: u32 = 480;
@@ -319,6 +322,72 @@ fn the_heart_is_the_brightest_thing_in_the_frame() {
             );
         }
     }
+}
+
+#[test]
+fn the_heart_follows_the_look() {
+    fn heart_centroid_x(state: &CompanionState) -> f32 {
+        let frame = frame_of(state);
+        let half = (frame.width as i32 / CELL) / 2;
+        let (mut total, mut count) = (0i32, 0i32);
+        for y in -half..half {
+            for x in -half..half {
+                if cell_of(&frame, x, y) == Some(4) {
+                    total += x;
+                    count += 1;
+                }
+            }
+        }
+        assert!(count > 0, "the heart must be drawn");
+        total as f32 / count as f32
+    }
+    let right = CompanionState {
+        t: 1.0,
+        look_x: 1.0,
+        ..Default::default()
+    };
+    let left = CompanionState {
+        t: 1.0,
+        look_x: -1.0,
+        ..Default::default()
+    };
+    let centred = CompanionState {
+        t: 1.0,
+        ..Default::default()
+    };
+    assert!(
+        heart_centroid_x(&right) > 1.0,
+        "looking right moves the heart right of centre"
+    );
+    assert!(
+        heart_centroid_x(&left) < -1.0,
+        "looking left moves the heart left of centre"
+    );
+    assert!(
+        heart_centroid_x(&centred).abs() < 0.5,
+        "no look keeps the heart centred"
+    );
+}
+
+#[test]
+fn the_globe_turns_toward_the_look() {
+    let right = CompanionState {
+        t: 1.0,
+        look_x: 1.0,
+        look_y: 1.0,
+        ..Default::default()
+    };
+    let left = CompanionState {
+        t: 1.0,
+        look_x: -1.0,
+        look_y: -1.0,
+        ..Default::default()
+    };
+    let differing = changed_pixels(&frame_of(&right), &frame_of(&left));
+    assert!(
+        differing > 100,
+        "opposite looks turn the globe to a visibly different frame ({differing} pixels)"
+    );
 }
 
 #[test]
@@ -1251,6 +1320,160 @@ fn an_emote_glyph_fades_in_above_the_sphere() {
 }
 
 #[test]
+fn a_readout_draws_a_panel_above_the_sphere() {
+    // The panel lives above the globe's top edge (radius 12.75 cells at this scale, so every
+    // row from -14 up is clear of the disc) and well clear of the rim a poking dot might reach.
+    let plain = CompanionState {
+        t: 1.0,
+        ..Default::default()
+    };
+    let heart = CompanionState {
+        readout: Readout::Heart,
+        readout_age: 0.3,
+        ..plain
+    };
+    let plain_frame = frame_of(&plain);
+    let heart_frame = frame_of(&heart);
+    let plain_lit = lit_in_rows(&plain_frame, -40, -14, 1);
+    let heart_lit = lit_in_rows(&heart_frame, -40, -14, 1);
+    assert!(
+        heart_lit > plain_lit + 10,
+        "a heart readout lights cells above the globe that are absent without it: \
+         {plain_lit} without, {heart_lit} with"
+    );
+    assert_ne!(heart_frame, plain_frame, "the readout changes the frame");
+}
+
+#[test]
+fn a_readout_is_gone_once_its_duration_has_elapsed() {
+    let plain = CompanionState {
+        t: 1.0,
+        ..Default::default()
+    };
+    let plain_frame = frame_of(&plain);
+    for age in [READOUT_DUR, READOUT_DUR + 0.5] {
+        let expired = CompanionState {
+            readout: Readout::Heart,
+            readout_age: age,
+            ..plain
+        };
+        let expired_frame = frame_of(&expired);
+        assert_eq!(
+            lit_in_rows(&expired_frame, -40, -14, 1),
+            lit_in_rows(&plain_frame, -40, -14, 1),
+            "at age {age} no lit cells remain in the readout zone"
+        );
+        assert_eq!(
+            expired_frame, plain_frame,
+            "at age {age} the frame is back to the no-readout frame exactly"
+        );
+    }
+}
+
+#[test]
+fn different_readouts_draw_different_glyphs() {
+    let plain = CompanionState {
+        t: 1.0,
+        ..Default::default()
+    };
+    let plain_lit = lit_in_rows(&frame_of(&plain), -40, -14, 1);
+    let at = |readout: Readout| {
+        frame_of(&CompanionState {
+            readout,
+            readout_age: 1.0,
+            ..plain
+        })
+    };
+    let heart = at(Readout::Heart);
+    let flame = at(Readout::Flame);
+    assert_ne!(heart, flame, "heart and flame are different pictures");
+    let changed = changed_pixels(&heart, &flame);
+    assert!(
+        changed > 40,
+        "heart and flame differ in their glyph cells, not just a stray pixel: {changed} px"
+    );
+    for readout in [
+        Readout::Bolt,
+        Readout::Alarm,
+        Readout::Clock,
+        Readout::Anger,
+    ] {
+        assert!(
+            lit_in_rows(&at(readout), -40, -14, 1) > plain_lit,
+            "{readout:?} draws a panel above the globe"
+        );
+    }
+}
+
+#[test]
+fn no_readout_is_the_default_frame() {
+    let plain = CompanionState {
+        t: 1.0,
+        ..Default::default()
+    };
+    assert_eq!(
+        plain.readout,
+        Readout::None,
+        "the default state carries no readout"
+    );
+    assert_eq!(plain.readout_age, 0.0, "the default readout age is zero");
+    assert!(
+        (READOUT_DUR - 2.8).abs() < 1e-6,
+        "a readout moment lasts 2.8 seconds, saw {READOUT_DUR}"
+    );
+    let explicit = CompanionState {
+        readout: Readout::None,
+        readout_age: 0.3,
+        ..plain
+    };
+    assert_eq!(
+        frame_of(&explicit),
+        frame_of(&plain),
+        "Readout::None is byte-identical to the default frame, age and all"
+    );
+}
+
+#[test]
+fn reduced_motion_freezes_a_readout_open() {
+    // Reduced motion freezes the readout's own clock mid-moment: the panel stands fully open
+    // and still whatever age the caller hands it, until the caller lets the moment expire.
+    let plain = CompanionState {
+        t: 0.0,
+        reduced_motion: true,
+        ..Default::default()
+    };
+    let early = CompanionState {
+        readout: Readout::Heart,
+        readout_age: 0.0,
+        ..plain
+    };
+    let later = CompanionState {
+        t: 10.0,
+        readout_age: 1.9,
+        ..early
+    };
+    assert_eq!(
+        frame_of(&early),
+        frame_of(&later),
+        "the frozen panel does not move with the caller's age or clock"
+    );
+    assert!(
+        lit_in_rows(&frame_of(&early), -40, -14, 1)
+            > lit_in_rows(&frame_of(&plain), -40, -14, 1) + 10,
+        "the frozen panel is still drawn above the globe"
+    );
+    let expired = CompanionState {
+        readout_age: READOUT_DUR,
+        ..early
+    };
+    assert_eq!(
+        frame_of(&expired),
+        frame_of(&plain),
+        "an expired readout stays expired under reduced motion"
+    );
+}
+
+#[test]
 fn a_mood_change_blends_instead_of_jumping() {
     let scene_at = |t: f32| {
         scene_of(&CompanionState {
@@ -1339,12 +1562,13 @@ mod companion_panels {
     };
     use crate::font::GLYPH_H;
 
-    /// The palette level of a panel cell, read from the middle of its dot. A panel's cell `(0, 0)`
-    /// starts at the frame's top-left pixel.
+    /// The palette level of a panel cell, read at its dot's top-left pixel. A panel's cell
+    /// `(0, 0)` starts at the frame's top-left pixel, and the dot starts at the cell's own
+    /// corner — at a 2 px pitch the cell's middle is its gap, not its dot.
     fn panel_cell(frame: &Frame, x: i32, y: i32) -> Option<u8> {
         let pitch = i32::from(PANEL_CELL);
-        let px = x * pitch + pitch / 2;
-        let py = y * pitch + pitch / 2;
+        let px = x * pitch;
+        let py = y * pitch;
         if px < 0 || py < 0 || px >= frame.width as i32 || py >= frame.height as i32 {
             return None;
         }

@@ -41,8 +41,8 @@ pub struct Command {
 pub const COMMANDS: &[Command] = &[
     Command {
         name: "model",
-        aliases: &[],
-        description: "Choose the model this session runs on",
+        aliases: &["models"],
+        description: "Choose a model from every provider you added (/models)",
         outcome: Outcome::Picker(PickerKind::Model),
     },
     Command {
@@ -60,7 +60,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "provider",
         aliases: &[],
-        description: "Choose the endpoint this session runs on",
+        description: "Add, remove or activate providers; models are chosen with /models",
         outcome: Outcome::Picker(PickerKind::Provider),
     },
     Command {
@@ -336,7 +336,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "companion",
         aliases: &["sphere"],
-        description: "Desktop companion: on, off, docked or beside the pointer",
+        description: "Desktop companion (+ voice stack): on, off, docked or beside the pointer",
         outcome: Outcome::Action,
     },
 ];
@@ -516,6 +516,12 @@ mod tests {
     fn a_command_that_was_never_declared_is_not_offered_anywhere() {
         assert!(find("nonsense").is_none());
         assert!(starting_with("nonsense").is_empty());
+    }
+
+    #[test]
+    fn models_is_the_plural_spelling_of_the_model_command() {
+        assert_eq!(find("models").map(|c| c.name), Some("model"));
+        assert_eq!(find("/models").map(|c| c.name), Some("model"));
     }
 
     #[test]

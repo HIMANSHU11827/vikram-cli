@@ -135,6 +135,25 @@ the honest mechanism); shipped default posture beyond the Destructive tier.
 | R4-E | Shell-parse cluster (324 lines) extracted to `turn/shell_parse.rs` (orchestrator) | DONE, detector tests pass from new home |
 | INT-4 | fmt clean; clippy no new warnings; workspace: **5,977 passed**, 56 wavo-env failures + 1 known hub-discovery flake under full-suite load only (passes alone 0.22s; full vikram-link suite green standalone) | DONE |
 
+## Round 9 — dispatched (turn extraction 3–5 + D-1, testing P1, snapshot-skills + D-5)
+
+| Batch | Work | Status |
+|---|---|---|
+| R9-EXT | run_turn phases 3–5 (decide_stop, ingestion, Step enum) then D-1 schema validation layer | running (continuation of extraction session) |
+| R9-TEST | P1 scenarios: resume-mid-tool, concurrent same-file workers, large-output stress | running |
+| R9-PERF | snapshot() skills from TTL catalog; interrupt classification on resume (D-5) | DONE (2001 lib pass at agent gate; 1 orchestrator timeout flake under load) |
+| R9-IMP | Secure fixes S-1..S-4 + batches 1–6 + batch 7 model resolution | DONE — see UPGRADE_REPORT §15 |
+| R9-TEST | P1 scenarios (resume-mid-tool, concurrent same-file, 20MB spill) | DONE — 3 prod findings (TOCTOU, capture elision, drop-zombie) fixed in R9-FIX |
+| R9-FIX | fs per-path locks, capture elision marker, Drop cancels turns | DONE (runtime lib 2014 pass) |
+| R9-VOICE | Typing-cancel chain A (submit hush killing listen) + idle-death retry + BargeGate | DONE (tui 382, voice 250, cli 479 pass) |
+| R9-COMP | Companion bubble fit (PANEL_CELL 4→2, fit_text, never clip) + reaper/guard/blit fixes; double-TTS reported | DONE (companion 58, overlay 211 pass) |
+| R10-PROV | Multi-provider /models aggregation + /provider add/remove only | running |
+| R10-DRAG | Companion drag: region coverage + anchor-fighting fix | running |
+| R10-VOICE2 | Double-TTS gate (companion speaker owns playback) | running |
+| R10-STOP | Typed stop reasons + external Stop hook (H-9/H-10) | running |
+| R10-D2 | Frozen spill decisions for cache-stable replay | running |
+| R10-FLAKE | F1/F2/F5/F6 test hardening | running |
+
 ## Round 5 (user: "continue" again) — DONE + integrated
 
 | Batch | Fix | Status |
@@ -152,14 +171,64 @@ the honest mechanism); shipped default posture beyond the Destructive tier.
 | R6-B | Memoize `instruction_dirs()` in ContextLoader | DONE — lifetime memo, 64 context tests pass |
 | INT-6 | fmt clean; clippy no new warnings; workspace **5,990 passed**, 56 wavo-env only | DONE |
 
+## Round 7 (user: "continue" again) — DONE + integrated + COMMITTED by operator (`2506cfc`)
+
+| Batch | Fix | Status |
+|---|---|---|
+| R7-A | Locked `transcript_estimates()` accessor (no clone-to-price) + prepare `unchanged` flag with estimator-identity guard for metering reuse | DONE |
+| R7-B | Memory-recall extraction → `runtime/memory_recall.rs` (249 lines, 1 adjustment line; seam analysis first, move after R7-A landed) | DONE |
+| INT-7 | fmt clean; clippy: new warnings only in operator's own gateway commits; workspace **6,001 passed**, 56 wavo-env only. Operator committed rounds 1–7 as `2506cfc` (37 files) | DONE |
+
+## Round 8 — A–Z mission (operator brief 2026-12-12, phases 1–10)
+
+Comparison doc: `VIKRAM_VS_CLAUDE_CODE.md`. In flight:
+
+| Batch | Work | Status |
+|---|---|---|
+| R8-IMP | Implement 6 CC-gap fixes sequentially: post-fold file pinning, live per-turn cost + threshold, default approval previews, session checkpoint, bot→WorkerBrief unify, sticky demotion | running (ses_d95b2eba) |
+| R8-A1 | Runtime Architect: run_turn modularization verdict (QueryEngine-style or not) + phased plan | DONE — verdict EXTRACT-ONLY (reject QueryEngine rewrite; seams exist: SessionRuntime/provider trait/pipeline). 5-phase plan: TurnState+fail_turn → stream_round → decide_stop → ingestion → internal Step enum; later: typed stop_reason (FIX), external Stop hook (ADD, bounded by StopChain), Indeterminate assignment (FIX). Queued behind R8-IMP |
+| R8-A8 | Performance Engineer: bench baseline measurement + remaining hotspots | running (read-only) |
+| R8-A4 | Security Engineer: re-audit invariants post rounds 1–7 | running (read-only) |
+| R8-A10 | Testing Engineer: coverage map, stress-test backlog, flake register | running (read-only) |
+| R8-A2/3/5/6/7/9 | Tooling/Context/Subagent/Memory/Reliability/TUI deep-dive | queued behind R8-IMP landing |
+| R8-CC-DEEP | Source-level mechanism trace of reference (tool/compaction/delegation/resume paths, principle-level, no copying) | DONE — 4 paths traced; findings D-1…D-9 in registry. Headlines: schema-validation layer absent in Vikram (D-1 HIGH), frozen truncation decisions (D-2), sibling shell abort (D-3), agent presets (D-4), interrupt classification (D-5) |
+| R8-IMP | 6 batches + S-1…S-4 + batch 7 (test-model root cause: fold summarizers used boot-time provider.model(); session override now served-checked) | DONE — agent-verified runtime lib 1990 pass; orchestrator integration fixes: docs_truth crate count 24 (operator's vikram-desktop), agent_tasks harness /models queue-consumption fix; photon flake load-only |
+| INT-8 | fmt clean; clippy no new warnings in touched code (gateway warnings are operator's commits); workspace **6,050 passed**, failures: 56 wavo-env + photon load-flake (passes alone) | DONE |
+| R8-EXTRACT | run_turn phases 1–2 (TurnState+fail_turn, stream_round) per R8-A1 | running |
+| R8-TEST | P0 tests: overflow recovery e2e, permission-deny e2e, checkpoint/post-fold-on-wire | running |
+| R8-PERF2 | Per-session caches (persona/project/root) + fingerprint TTL 30s | running |
+| R8-PRESET | Worker preset briefs explore/plan/verify (D-4) | DONE (+catalogue refinement & WORK_CONTRACT line by orchestrator) |
+| R8-IMP | 6 batches + S-1…S-4 + batch 7 (model resolution) | DONE — runtime lib 1990 pass at agent gate |
+| INT-8 | fmt clean; clippy no new warnings in touched code; workspace **6,072 passed** (56 wavo-env + photon key-order fixed after); orchestrator fixes: docs_truth 24 crates, agent_tasks /models queue fix, photon sort | DONE |
+| R8-EXTRACT-12 | run_turn phases 1–2: TurnLocalState (40 fields) + fail_turn (5 sites), stream_round extracted verbatim; 182 turn tests green unmodified per phase | DONE |
+| R8-PERF2 | session_root memo (turn-boundary sync invalidation) + fingerprint TTL 30s; persona/project/machine caches skipped with evidence | DONE |
+| R8-EXTRACT | run_turn factorization per R8-A1 verdict: TurnState+fail_turn → stream_round → decide_stop → ingestion → internal Step enum; then typed stop_reason + external Stop hook as separate PRs | queued behind R8-IMP |
+
+Reference repo: `/home/himanshu/Work/claude-code` (cloned 2026-12-12, leaked Mar-2026 snapshot, UNLICENSED — principle-level research only, no code copied into Vikram). Comparison doc: `VIKRAM_VS_CLAUDE_CODE.md`.
+
+## Round 10 — DONE + integrated (2026-12-13)
+
+| Batch | Work | Status |
+|---|---|---|
+| R10-PROV | Multi-provider /models aggregation; /provider add/remove/activate only; set_model_with_provider | DONE (tui 385, cli 483) |
+| R10-DRAG | Companion drag: anchor precedence pin>hold>placement, proximity freeze, Leave-surviving drags, region union + bubble tail, slop 6px | DONE (overlay 221) — on-device verify pending |
+| R10-VOICE2 | Double-TTS gate (process-local speaker presence, RAII latch) | DONE |
+| R10-STOP | Typed StopReason end-to-end + HookPoint::Stop force_continue charged to StopChain budget | DONE (runtime 2038); hook docs 17→18 fixed by orchestrator |
+| R10-D2 | Frozen spill decisions + runtime hook (spool freeze, replay_with_spill, microcompact/prune_with_spill) | DONE (orchestrator-applied hook) |
+| R10-FLAKE | F1 discover+events handshake retries (prod races fixed), F2 warmup+anchored deadlines, F5 Notify, F6 expired-token | DONE (5/5 repeats) |
+| R10-WAVO | vendor wavo 0.6.0→0.9.0 wholesale (K-quant mods dropped per operator), Q8-only; small.en + gigaam-v4 Q8 pulled & transcribed | DONE (voice 250 pass) |
+| R10-CACTUS | Cactus engine-as-plugin: engine-first verified download (size+SHA256+ELF probe), then whistle/mirage/needle3 weights; `voice model pull <slug>`; download ≠ activate | DONE (cactus 46, voice 257 pass; live sandbox pull proven) |
+| INT-10 | fmt clean; clippy no new warnings in touched code; workspace **6,240 passed** (65 vendored-wavo fixture failures = env; photon key-order fixed; machine-line flake passes alone) | DONE |
+
+Operator voice state now: STT = gigaam-v4 Q8 (operator choice), whisper-small.en Q8 downloaded,
+Whistle weights+engine downloaded but NOT active (cactus_enabled false).
+
 ## Next actions (operator decisions / future batches)
 
-1. Decide: release `panic="abort"` → `"unwind"` (TurnGuard/catch_unwind assume
-   unwinding; ~90 `lock().expect` sites currently abort the process on poison).
-2. Decide: shipped default posture (`Allow Execute *` quiet shell) — mitigations
-   landed; tightening is a UX/product call (`security.ask_for_every_command`).
-3. Next P0s: central per-tool timeout; worker wall-clock deadline + heartbeat watchdog.
-4. Run env-gated real-model eval (`agent_tasks::real_model_runs_all_scenarios`)
+1. Run env-gated real-model eval (`agent_tasks::real_model_runs_all_scenarios`)
    for first model+harness before/after numbers.
-5. Monolith split of `turn/mod.rs` / `runtime.rs` as its own tested refactor.
-6. Commit when ready (agents made no commits; user's staged companion work untouched).
+2. Remaining extraction: none — phases 1–5 done. Optional: split runtime.rs further (memory_recall done r7).
+3. Snapshot delta redesign (P-1 remainder), boot deferrals (P-4), TUI frame coalescing (P-5).
+4. D-3 sibling shell abort; D-6 post-fold agent-status attachments; streaming tool execution (D-7, investigate).
+5. Desktop cactus_models.rs repoint to `vikram_voice::pull_cactus` (flagged by R10-CACTUS agent).
+6. Commit when ready (agents made no commits; operator's desktop crate + gateway work in tree untouched).

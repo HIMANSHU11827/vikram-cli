@@ -211,6 +211,54 @@ Grand totals across all rounds (incl. round 4, §10): 30 modified files plus
 commits by agents. (`git diff` line counts are dominated by the test
 extractions moving ~14k lines into their new files.)
 
+## 15. Round 8 — CC-gap implementation + deep audits
+
+Comparison: `VIKRAM_VS_CLAUDE_CODE.md` (A–Z, micro/major). Registry:
+`VIKRAM_IMPROVEMENT_REGISTRY.md`. Reference trace at principle level only;
+nothing copied from the leaked source (UNLICENSED).
+
+**Security fixes (from re-audit, landed first):** post-fold attachments
+contained to workspace via canonical resolver + successful-results-only
+provenance + redaction (C-0); journal/event argument redaction incl. link
+wire (C-0b); worker `verify_command` judged under brief scope, fail-closed
+without judge (C-0c).
+
+**Batches:** (1) post-fold file pinning w/ drift rebuild; (2) live per-turn
+cost in finish journal + once-per-session threshold warn; (3) gate-synthesized
+approval previews (Command/Body fallback); (4) session checkpoint
+(anchor/estimator/totals journaled at finish, applied on hydrate when replay
+len ≥ anchor); (5) bot delegation brief gains parent-plan acceptance +
+session verify_command, delivery shows plan progress; (6) sticky-tool
+demotion after 25 idle admission rounds (core exempt); (7) model resolution:
+fold summarizers + session overrides now live-model/served-checked with
+fallback — root cause of the operator's `test-model` 400 (boot-time
+`provider.model()` in summarizers while chat used the switched model).
+
+**Audits:** Runtime Architect verdict EXTRACT-ONLY (reject QueryEngine
+rewrite) with 5-phase plan; phases 1–2 implemented (TurnLocalState bundle
+40 fields + `fail_turn` helper at 5 sites, `stream_round` extracted verbatim;
+182 turn tests green unmodified at each gate; phases 3–5 queued).
+Performance: release bench baseline recorded (journal 29µs, recall 2.25ms);
+session_root memoized + fingerprint TTL 30s (persona/project caches
+deliberately skipped — cross-process invalidation hazards documented).
+Testing: 4 new e2e scenarios in `agent_tasks.rs` (overflow recovery,
+approval-denial over HTTP, post-fold-on-wire, checkpoint-after-restart).
+Presets: `spawn_worker` explore/plan/verify briefs (registry-derived
+read-only sets; verify adds check tools + PASS/FAIL contract) + catalogue
+refinement + WORK_CONTRACT line.
+
+**Integration fixes by orchestrator:** docs-truth crate count 23→24
+(operator's `vikram-desktop` crate); agent_tasks harness now serves `/models`
+without consuming scripted rounds (batch-7 probe interaction); photon test
+key-order sort (serde_json `preserve_order` feature unification made the
+assertion build-dependent).
+
+**Round-8 integration:** fmt clean; clippy no new warnings in touched code
+(gateway warnings are the operator's concurrent commits);
+`cargo test --workspace --no-fail-fast` — **6,072 passed**, failures only
+vendored-wavo environmental (56) at that point; photon fixed after.
+Uncommitted in working tree at report time (operator commits between rounds).
+
 ## 12. Round 5
 
 | # | Fix | Files |
@@ -242,3 +290,19 @@ pricing clones `session.messages()` (a clone-free locked-estimates accessor
 on SessionRuntime would remove it); fold rounds still re-estimate on the
 folded transcript (rare by design); `maybe_speculate_fold` stays on the
 plain `should_compact` path.
+
+## 14. Round 7
+
+| # | Fix | Files |
+|---|---|---|
+| R7-1 | `SessionRuntime::transcript_estimates()` locked accessor — pre-prepare pricing no longer clones the transcript; `prepare_context_with_model_with_estimates` returns an `unchanged` flag and turn reuses pre-prepare estimates for metering when unchanged (estimator-identity guard: ratio/observations bits must match, else recompute) | `session.rs`, `runtime.rs`, `turn/mod.rs` |
+| R7-2 | Production extraction: memory-recall impl block (249 lines, 4 methods) → `runtime/memory_recall.rs`; 1 adjustment line total, zero caller/visibility changes | `runtime.rs`, `runtime/memory_recall.rs` (new) |
+
+Round-7 integration (orchestrator-run, after a server restart):
+fmt clean; clippy — no new warnings in touched code (the only new warnings
+vs round 6 are in `vikram-gateway` from the operator's own concurrent
+commits `01d37fd`–`e3a67ae`, untouched here);
+`cargo test --workspace --no-fail-fast` — **6,001 passed**, only the 56
+vendored-wavo environmental failures. The operator committed rounds 1–7 as
+`2506cfc` ("refactor(runtime): split runtime and turn, cache-aware usage,
+destructive prompts", 37 files) during this session.

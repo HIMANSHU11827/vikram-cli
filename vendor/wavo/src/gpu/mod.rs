@@ -265,6 +265,30 @@ struct Portable {
   gemm_module: wgpu::ShaderModule,
   /// Compiled on first use: only encoder–decoder models need them.
   decoder: OnceLock<Decoder>,
+  /// Compiled on first use: only GigaAM's Zapformer needs them.
+  zap: OnceLock<Zap>,
+  /// Compiled on first use: only Cohere Transcribe needs them.
+  cohere: OnceLock<Cohere>,
+}
+
+/// `zap.wgsl`.
+struct Zap {
+  im2col2d: Pipeline,
+  dw2d: Pipeline,
+  rms_norm: Pipeline,
+  mix_norm: Pipeline,
+  gate: Pipeline,
+  col_mean: Pipeline,
+  conv: Pipeline,
+  scale2: Pipeline,
+  zero: Pipeline,
+  rope: Pipeline,
+}
+
+/// `cohere.wgsl`.
+struct Cohere {
+  head_norm: Pipeline,
+  swiglu_rows: Pipeline,
 }
 
 impl Portable {
@@ -307,6 +331,8 @@ impl Portable {
       mark: pipeline(device, &ops, "mark", &[]),
       gemm_module: gemm,
       decoder: OnceLock::new(),
+      zap: OnceLock::new(),
+      cohere: OnceLock::new(),
     }
   }
 }
@@ -397,7 +423,7 @@ pub struct Linear {
   k: usize,
   /// Outputs written a second time after the `cols` others, with their own bias.
   dual: usize,
-  /// GEMM pipeline index: 0: F32, 1: F16, 2: Q8_0. The K-quants are stored and read as F16.
+  /// GEMM pipeline index: 0: F32, 1: F16, 2: Q8_0
   ty: usize,
   weight: Buffer,
   scales: Option<Buffer>,
@@ -438,6 +464,11 @@ pub enum Epilogue {
   /// `c += GELU(a·Wᵀ + b)`
   GeluResidual,
   Tanh,
+  /// GigaAM Zapformer's SwishR: `silu(0.6832·v − 0.3160) − 0.01290·v + 0.1332`.
+  SwishR,
+  /// GigaAM Zapformer's SwishL (its ConvNeXt block): `silu(0.6395·v − 2.0870) − 0.02101·v +
+  /// 0.2303`.
+  SwishL,
 }
 
 impl Epilogue {
@@ -451,6 +482,8 @@ impl Epilogue {
       Epilogue::Gelu => [4, 0],
       Epilogue::GeluResidual => [5, 0],
       Epilogue::Tanh => [6, 0],
+      Epilogue::SwishR => [7, 0],
+      Epilogue::SwishL => [8, 0],
     }
   }
 }
@@ -750,13 +783,11 @@ impl Gpu {
   }
 
   /// Uploads weights `[.., n_i]` of one type and inner size, stacked along n, with the bias of
-  /// the stacked rows, or zeros when `bias` is empty. Weights keep their file type in the buffer:
-  /// F32 and F16 as they are, Q8_0 as its 34-byte blocks (1 byte per weight plus 2 bytes per 32),
-  /// and the K-quants dequantized to f16 — never f32, which no kernel reads for them. The GEMM
-  /// computes 64 outputs at a time, so the rows are padded with zeros to a multiple of 64. Outputs
-  /// past the rows are not written when the rows are a multiple of 32 (d 288), else they are
-  /// `epilogue(0)` up to the padding. A bias with `dual` more values has the first `dual` outputs
-  /// written again after the others with those biases (one q with two position biases).
+  /// the stacked rows, or zeros when `bias` is empty. The GEMM computes 64 outputs at a time, so
+  /// the rows are padded with zeros to a multiple of 64. Outputs past the rows are not written
+  /// when the rows are a multiple of 32 (d 288), else they are `epilogue(0)` up to the padding. A
+  /// bias with `dual` more values has the first `dual` outputs written again after the others
+  /// with those biases (one q with two position biases).
   pub fn linear(&self, weights: &[Tensor], bias: &[f32]) -> Result<Linear> {
     self.upload_linear(weights, bias, false)
   }
@@ -823,20 +854,6 @@ impl Gpu {
         }
         (2, self.filled(dv), Some(self.filled(sv)))
       }
-      // The K-quants are dequantized at load, but to f16 and never f32: the GEMM rounds W to f16
-      // before it multiplies (`to_half`), so f16 is the weight the kernel would read anyway, at
-      // half the bytes. Keeping their blocks in the buffer would need the GEMM's 32-wide K step
-      // to line up with their 64-weight chunks (a repack at load), so they stay dequantized here.
-      _ => {
-        let mut f = self.fill(n * k * 2, rows * k * 2)?;
-        let mut at = 0;
-        for w in weights {
-          let h = w.to_f16()?;
-          f.slice(at..at + h.len()).copy_from_slice(&h);
-          at += h.len();
-        }
-        (1, self.filled(f), None)
-      }
     };
     let dual = bias.len().saturating_sub(rows);
     if !bias.is_empty() && bias.len() < rows || dual > rows {
@@ -876,6 +893,34 @@ impl Gpu {
     })
   }
 
+  fn zap(&self) -> &Zap {
+    self.kernels.zap.get_or_init(|| {
+      let device = &self.device;
+      let m = module(device, include_str!("zap.wgsl"));
+      let k = |entry: &str| pipeline(device, &m, entry, &[]);
+      Zap {
+        im2col2d: k("im2col2d"),
+        dw2d: k("dw2d"),
+        rms_norm: k("rms_norm"),
+        mix_norm: k("mix_norm"),
+        gate: k("gate"),
+        col_mean: k("col_mean"),
+        conv: k("zap_conv"),
+        scale2: k("scale2"),
+        zero: k("zero"),
+        rope: k("rope_pairs"),
+      }
+    })
+  }
+
+  fn cohere(&self) -> &Cohere {
+    self.kernels.cohere.get_or_init(|| {
+      let m = module(&self.device, include_str!("cohere.wgsl"));
+      let k = |entry: &str| pipeline(&self.device, &m, entry, &[]);
+      Cohere { head_norm: k("head_norm"), swiglu_rows: k("swiglu_rows") }
+    })
+  }
+
   /// The rows of the fast GEMM's tile for `m` rows of `n` outputs, or `None` for the portable GEMM.
   fn tile_rows(&self, n: usize, m: usize) -> Option<usize> {
     self.fast.gemm.as_ref()?;
@@ -896,7 +941,9 @@ impl Gpu {
       (false, 8) => (&self.fast.attention, 32, 64, 4),
       (false, _) => (&self.fast.attention, 4, 64, 4),
     };
-    k.as_ref().filter(|_| (min..=max).contains(&head_dim) && head_dim.is_multiple_of(step))
+    // Apple's kernel takes wider heads in blocks of 64 v columns.
+    let wide = !relative && self.fast.attention_size == 8 && head_dim.is_multiple_of(32);
+    k.as_ref().filter(|_| wide || (min..=max).contains(&head_dim) && head_dim.is_multiple_of(step))
   }
 
   /// Whether the portable path has a flash kernel for heads of `head_dim`.
@@ -1498,7 +1545,9 @@ impl<'a> Pass<'a> {
   }
 
   /// Attention of one query per head, `q` `[heads · head_dim]`, over keys 0..n of an F16 cache of
-  /// `cols` positions (see `pack`) into `o`, through `part` (`attend_len` floats).
+  /// `cols` positions (see `pack`) into `o`, through `part` (`attend_len` floats). With `group`
+  /// query heads per K/V head (grouped-query attention), the cache holds heads / group heads and
+  /// query head h reads head h / group; 1 for one each.
   #[allow(clippy::too_many_arguments)]
   pub fn attend(
     &mut self,
@@ -1510,9 +1559,10 @@ impl<'a> Pass<'a> {
     cols: usize,
     heads: usize,
     hd: usize,
+    group: usize,
   ) {
     let scale = (1.0 / (hd as f32).sqrt()).to_bits();
-    let params = [n as u32, hd as u32, scale, cols as u32];
+    let params = [n as u32, hd as u32, scale, cols as u32, group as u32];
     let k = self.gpu.decoder();
     self.run(&k.attend, &[q, kv, part], &params, [n.div_ceil(ATTEND_KEYS), heads, 1]);
     self.run(&k.combine, &[part, o], &params, [heads, 1, 1]);
@@ -1604,7 +1654,9 @@ impl<'a> Pass<'a> {
     let pos = pos.unwrap_or(qk);
     if let Some(k) = self.gpu.flash(head_dim, d == 1) {
       let buffers: &[&Buffer] = if d == 1 { &[qk, v, pos, o] } else { &[qk, v, o] };
-      return self.run(k, buffers, &params[..7 + d as usize], [t.div_ceil(queries), heads, 1]);
+      let blocks = if d == 1 { 1 } else { head_dim.div_ceil(64) };
+      let size = [t.div_ceil(queries), heads, blocks];
+      return self.run(k, buffers, &params[..7 + d as usize], size);
     }
     let (k, tiles) = (&self.gpu.kernels, t.div_ceil(16));
     if Gpu::portable_flash(head_dim, d == 1) {
@@ -1618,15 +1670,15 @@ impl<'a> Pass<'a> {
 
   /// Depthwise 3×3 conv, stride 2, padding 1, + bias (weight `[9][ch]`) over the image
   /// `[t][f][ch]` into output rows t0..t0 + rows of `y` `[⌈t/2⌉][⌈f/2⌉][ch]`; `x` holds the
-  /// image's rows from 2·t0 − 1 on. With `first` the image is ReLU(`first` + bias), a 3×3
-  /// stride-2 conv from the one-channel image `x` `[t][f]` to ch channels that is never stored,
-  /// and `y` gets `rows` rows of `[⌈f/4⌉][ch]`, the output rows from 2·t0 − 1 on, those from
-  /// ⌈t/4⌉ on zero.
+  /// image's rows from 2·t0 − 1 on. With `first` the image is ReLU(`first` + bias), or SiLU with
+  /// its `true`, a 3×3 stride-2 conv from the one-channel image `x` `[t][f]` to ch channels that
+  /// is never stored, and `y` gets `rows` rows of `[⌈f/4⌉][ch]`, the output rows from 2·t0 − 1 on,
+  /// those from ⌈t/4⌉ on zero.
   #[allow(clippy::too_many_arguments)]
   pub fn depthwise(
     &mut self,
     x: &Buffer,
-    first: Option<&Channels>,
+    first: Option<(&Channels, bool)>,
     dw: &Channels,
     y: &Buffer,
     image: [usize; 3],
@@ -1635,10 +1687,13 @@ impl<'a> Pass<'a> {
   ) {
     let k = &self.gpu.kernels;
     let [t, f, ch] = image.map(|v| v as u32);
-    let params = [t, f, ch, t0 as u32];
     match first {
-      None => self.run(&k.depthwise, &[x, &dw.w, &dw.b, y], &params, [half(image[1]), rows, 1]),
-      Some(c) => {
+      None => {
+        let params = [t, f, ch, t0 as u32];
+        self.run(&k.depthwise, &[x, &dw.w, &dw.b, y], &params, [half(image[1]), rows, 1])
+      }
+      Some((c, silu)) => {
+        let params = [t, f, ch, t0 as u32, silu as u32];
         let buffers = [x, &dw.w, &dw.b, y, &c.w, &c.b];
         self.run(&k.first_depthwise, &buffers, &params, [half(half(image[1])), rows, 1]);
       }
@@ -1682,9 +1737,177 @@ impl<'a> Pass<'a> {
     self.run(&self.gpu.kernels.relu, &[x], &[n as u32], [n.div_ceil(256), 1, 1]);
   }
 
-  /// The index of the largest of `x[..n]` (the lowest on a tie), as the bits of `out[0]`.
-  pub fn argmax(&mut self, x: &Buffer, out: &Buffer, n: usize) {
-    self.run(&self.gpu.kernels.argmax, &[x, out], &[n as u32], [1, 1, 1]);
+  /// The index of the largest of `x[..n]` (the lowest on a tie), as the bits of `out[i]`.
+  pub fn argmax(&mut self, x: &Buffer, (out, i): (&Buffer, usize), n: usize) {
+    self.run(&self.gpu.kernels.argmax, &[x, out], &[n as u32, i as u32], [1, 1, 1]);
+  }
+
+  /// Columns of a 3×3 conv with `stride` over `x` `[t][f][ch]` (pixels `cs` floats apart: a GEMM's
+  /// output width), `pt` zero frames before and `pb` after, `pf` bands on both sides: rows
+  /// `[t'][f']` of `ch · 9` (column c·9 + 3a + b), padded with zeros to a multiple of 32 as
+  /// `Gpu::conv` pads W. Returns `[t', f']`.
+  pub fn im2col2d(
+    &mut self,
+    x: &Buffer,
+    col: &Buffer,
+    [t, f, ch, cs]: [usize; 4],
+    stride: usize,
+    [pt, pb, pf]: [usize; 3],
+  ) -> [usize; 2] {
+    let to = (t + pt + pb - 3) / stride + 1;
+    let fo = (f + 2 * pf - 3) / stride + 1;
+    let width = (ch * 9).next_multiple_of(32);
+    let params = [t, f, ch, stride, pt | pf << 16, cs, fo, width].map(|v| v as u32);
+    self.run(&self.gpu.zap().im2col2d, &[x, col], &params, [(fo * width).div_ceil(256), to, 1]);
+    [to, fo]
+  }
+
+  /// The causal depthwise 3×3 conv of GigaAM's ConvNeXt block (2 frames before, 1 band each
+  /// side) + bias over `x` `[t][f][ch]` into `y`; `dw` holds the taps `[ch][3][3]`.
+  pub fn dw2d(&mut self, x: &Buffer, dw: &Channels, y: &Buffer, [t, f, ch]: [usize; 3]) {
+    let params = [t, f, ch].map(|v| v as u32);
+    self.run(&self.gpu.zap().dw2d, &[x, &dw.w, &dw.b, y], &params, [(f * ch).div_ceil(256), t, 1]);
+  }
+
+  /// RMS norm over `rows` rows of `cols`: `x · n.w / √(mean(x²) + eps)` into `y`, and the rows
+  /// copied to `copy`.
+  #[allow(clippy::too_many_arguments)]
+  pub fn rms_norm(
+    &mut self,
+    x: &Buffer,
+    n: &Channels,
+    y: &Buffer,
+    copy: Option<&Buffer>,
+    rows: usize,
+    cols: usize,
+    eps: f32,
+  ) {
+    let params = [cols as u32, eps.to_bits(), copy.is_some() as u32];
+    let c = copy.unwrap_or(&self.gpu.spare);
+    self.run(&self.gpu.zap().rms_norm, &[x, &n.w, y, c], &params, [rows, 1, 1]);
+  }
+
+  /// A Zapformer layer's end in place over its input `x`: `x = RMS(x + ¼(y − x))·n.w + n.b`,
+  /// then `bypass += alpha · x`.
+  #[allow(clippy::too_many_arguments)]
+  pub fn mix_norm(
+    &mut self,
+    x: &Buffer,
+    y: &Buffer,
+    n: &Channels,
+    bypass: &Buffer,
+    alpha: f32,
+    rows: usize,
+    cols: usize,
+  ) {
+    let params = [cols as u32, alpha.to_bits()];
+    self.run(&self.gpu.zap().mix_norm, &[x, y, &n.w, &n.b, bypass], &params, [rows, 1, 1]);
+  }
+
+  /// `o[r][c] = x[r][ox + c] · sigmoid(g[r][og + c])` for `rows` rows and `cols` columns, rows of
+  /// `x`, `g` and `o` `[sx, sg, so]` floats apart.
+  #[allow(clippy::too_many_arguments)]
+  pub fn gate(
+    &mut self,
+    (x, ox): (&Buffer, usize),
+    (g, og): (&Buffer, usize),
+    o: &Buffer,
+    [sx, sg, so]: [usize; 3],
+    rows: usize,
+    cols: usize,
+  ) {
+    let params = [cols, sx, ox, sg, og, so].map(|v| v as u32);
+    self.run(&self.gpu.zap().gate, &[x, g, o], &params, [cols.div_ceil(256), rows, 1]);
+  }
+
+  /// `m[c] = w.w[c] · mean(a[..rows][c])`, rows of `a` `stride` floats apart.
+  pub fn col_mean(
+    &mut self,
+    a: &Buffer,
+    w: &Channels,
+    m: &Buffer,
+    rows: usize,
+    cols: usize,
+    stride: usize,
+  ) {
+    let params = [rows, cols, stride].map(|v| v as u32);
+    self.run(&self.gpu.zap().col_mean, &[a, &w.w, m], &params, [cols.div_ceil(64), 1, 1]);
+  }
+
+  /// GigaAM's Zapformer conv module between its linear layers over `a` `[t][x | gate]` of 2·`ch`:
+  /// `act((dw(x) + dw.b + m) · sigmoid(gate))` into `z` `[t][ch]`, the taps `[kernel][ch]`
+  /// centred; `act` 0: SiLU, 1: SwishR, 2: SwishL.
+  #[allow(clippy::too_many_arguments)]
+  pub fn zap_conv(
+    &mut self,
+    a: &Buffer,
+    dw: &Channels,
+    m: &Buffer,
+    z: &Buffer,
+    t: usize,
+    ch: usize,
+    kernel: usize,
+    act: u32,
+  ) {
+    let params = [t as u32, ch as u32, kernel as u32, act];
+    self.run(&self.gpu.zap().conv, &[a, &dw.w, &dw.b, m, z], &params, [ch.div_ceil(256), t, 1]);
+  }
+
+  /// `x = s1 · h`, then `h = s0 · h`, over `n` floats.
+  pub fn scale2(&mut self, h: &Buffer, x: &Buffer, n: usize, s0: f32, s1: f32) {
+    let params = [n as u32, s0.to_bits(), s1.to_bits()];
+    let groups = n.div_ceil(256);
+    let size = [groups.min(65535), groups.div_ceil(65535), 1];
+    self.run(&self.gpu.zap().scale2, &[h, x], &params, size);
+  }
+
+  /// Zeros `x[start..start + n]`.
+  pub fn zero(&mut self, x: &Buffer, start: usize, n: usize) {
+    let params = [start as u32, n as u32];
+    self.run(&self.gpu.zap().zero, &[x], &params, [n.div_ceil(256).max(1), 1, 1]);
+  }
+
+  /// Interleaved rotary embedding in place over the first `heads` heads of `hd` of `rows` rows of
+  /// `x`, `stride` floats apart: pairs (2i, 2i + 1) rotate by the table's per-position `hd` / 2
+  /// cosines, then as many sines.
+  pub fn rope_pairs(
+    &mut self,
+    table: &Buffer,
+    x: &Buffer,
+    rows: usize,
+    stride: usize,
+    heads: usize,
+    hd: usize,
+  ) {
+    let params = [stride, hd, heads].map(|v| v as u32);
+    self.run(&self.gpu.zap().rope, &[table, x], &params, [(heads * hd / 2).div_ceil(256), rows, 1]);
+  }
+
+  /// The RMS norm of each attention head in place, `x · w / √(mean(x²) + eps)` over its `hd`
+  /// values with `w` from `w[offset..]`: `heads` heads from float `first` of each of `rows` rows
+  /// `stride` floats apart. With `rope` (a table and the first row's position) the pairs (i, i +
+  /// hd/2) then rotate as GPT-NeoX does, the table holding per position hd/2 cosines, then as
+  /// many sines.
+  #[allow(clippy::too_many_arguments)]
+  pub fn head_norm(
+    &mut self,
+    x: &Buffer,
+    (w, offset): (&Buffer, usize),
+    rows: usize,
+    [stride, first, heads, hd]: [usize; 4],
+    eps: f32,
+    rope: Option<(&Buffer, usize)>,
+  ) {
+    let (table, pos) = rope.unwrap_or((w, 0));
+    let params = [stride, first, hd, eps.to_bits() as usize, offset, pos, rope.is_some() as usize]
+      .map(|v| v as u32);
+    self.run(&self.gpu.cohere().head_norm, &[x, w, table], &params, [heads, rows, 1]);
+  }
+
+  /// SwiGLU over `rows` rows of `h` `[x | gate]` 2·`ch` wide: `y` `[rows][ch]` = SiLU(gate) · x.
+  pub fn swiglu_rows(&mut self, h: &Buffer, y: &Buffer, rows: usize, ch: usize) {
+    let k = &self.gpu.cohere().swiglu_rows;
+    self.run(k, &[h, y], &[ch as u32], [ch.div_ceil(256), rows, 1]);
   }
 
   /// `x` `[t][f][ch]` to `y` `[t][ch · f]`, channel-major.
@@ -1799,10 +2022,12 @@ mod tests {
       Epilogue::Gelu => gelu(v),
       Epilogue::GeluResidual => c + gelu(v),
       Epilogue::Tanh => v.tanh(),
+      Epilogue::SwishR => crate::cpu::ops::swish_r(v),
+      Epilogue::SwishL => crate::cpu::ops::swish_l(v),
     }
   }
 
-  const EPILOGUES: [Epilogue; 7] = [
+  const EPILOGUES: [Epilogue; 9] = [
     Epilogue::Bias,
     Epilogue::Silu,
     Epilogue::Relu,
@@ -1810,6 +2035,8 @@ mod tests {
     Epilogue::Gelu,
     Epilogue::GeluResidual,
     Epilogue::Tanh,
+    Epilogue::SwishR,
+    Epilogue::SwishL,
   ];
 
   /// A random [n][k] weight as F32, F16 and Q8_0 GGUF tensor data.
@@ -1957,79 +2184,6 @@ mod tests {
           }
         }
       }
-    }
-  }
-
-  /// A Q4_K block of 256 weights with scale `d`, min `dmin` and varying scales and quants.
-  fn q4_k_block() -> Vec<u8> {
-    let mut b = vec![0u8; 144];
-    b[..2].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
-    b[2..4].copy_from_slice(&f16::from_f32(0.25).to_le_bytes());
-    for (i, s) in b[4..16].iter_mut().enumerate() {
-      *s = (i as u8 * 7 + 3) & 63;
-    }
-    for (i, q) in b[16..].iter_mut().enumerate() {
-      *q = (i as u8).wrapping_mul(37) ^ 0x5a;
-    }
-    b
-  }
-
-  #[test]
-  fn q8_0_weights_stay_quantized_in_vram() {
-    // 64 rows of 256: the 34-byte Q8_0 blocks and their f16 scales, never f32 values.
-    let (k, n) = (256, 64);
-    let w = random(n * k, 21);
-    let q8: Vec<u8> = (w.chunks(32))
-      .flat_map(|block| {
-        let d = block.iter().fold(0f32, |m, x| m.max(x.abs())) / 127.0;
-        let q = block.iter().map(move |x| (x / d).round() as i8 as u8);
-        f16::from_f32(d).to_le_bytes().into_iter().chain(q)
-      })
-      .collect();
-    let file = Gguf::with_tensors(&[("w", &[k, n], Type::Q8_0, &q8)]);
-    let t = || file.tensor("w", &[k, n]).unwrap();
-    for gpu in gpus() {
-      let l = gpu.linear(&[t()], &[]).unwrap();
-      assert_eq!(l.ty, 2);
-      // 1 byte a weight and 2 bytes a block of 32, where f32 took 4 bytes a weight.
-      assert_eq!(l.weight.size(), (n * k) as u64);
-      assert_eq!(l.scales.as_ref().unwrap().size(), (n * k / 16) as u64);
-    }
-  }
-
-  #[test]
-  fn k_quant_weights_are_f16_in_vram() {
-    // Two Q4_K tensors of 32 rows × 256 (one 144-byte block a row), stacked: f16 in the buffer,
-    // half the bytes f32 took, and the GEMM reads the halves it would have rounded f32 to anyway.
-    let (k, rows) = (256, 32);
-    let bytes = q4_k_block().repeat(rows);
-    let dims = [k, rows];
-    let file =
-      Gguf::with_tensors(&[("w1", &dims, Type::Q4_K, &bytes), ("w2", &dims, Type::Q4_K, &bytes)]);
-    let t = |name| file.tensor(name, &dims).unwrap();
-    let half = |x: &f32| f16::from_f32(*x).to_f32();
-    let wf: Vec<f32> = [t("w1").to_f32().unwrap(), t("w2").to_f32().unwrap()].concat();
-    let wf: Vec<f32> = wf.iter().map(half).collect();
-
-    for gpu in gpus() {
-      let l = gpu.linear(&[t("w1"), t("w2")], &[]).unwrap();
-      assert_eq!(l.ty, 1);
-      assert_eq!(l.weight.size(), (2 * rows * k * 2) as u64);
-      assert!(l.scales.is_none());
-
-      let m = 37;
-      let a = random(m * k, 11);
-      let ar: Vec<f32> = a.iter().map(half).collect();
-      let c = random(m * l.width() + 1, 12);
-      let ab = up(gpu, &a);
-      let want: Vec<f32> = (0..c.len())
-        .map(|i| {
-          let (r, j) = (i / l.width(), i % l.width());
-          if r == m { c[i] } else { (0..k).map(|x| ar[r * k + x] * wf[j * k + x]).sum() }
-        })
-        .collect();
-      let got = run(gpu, &c, |p, out| p.gemm(&ab, &l, out, m, Epilogue::Bias));
-      assert_close(&got, &want);
     }
   }
 
@@ -2188,7 +2342,7 @@ mod tests {
           }
           let got = run(gpu, &vec![0.0; d], |p, o| {
             p.pack(&xb, [0, 2 * d], &cache, keys, d, [keys, 0]);
-            p.attend(&qb, &cache, &part, o, n, keys, heads, hd);
+            p.attend(&qb, &cache, &part, o, n, keys, heads, hd, 1);
           });
           assert_close(&got, &want);
         }
@@ -2370,7 +2524,7 @@ mod tests {
         let chunk = gpu.buffer(5 * f2 * ch);
         let got = run(gpu, &vec![0.0; want.len()], |p, y| {
           for t0 in [0, 2] {
-            p.depthwise(&mb, Some(&c0), &c2, &chunk, [valid, f, ch], t0, 5);
+            p.depthwise(&mb, Some((&c0, false)), &c2, &chunk, [valid, f, ch], t0, 5);
             p.depthwise(&chunk, None, &c5, y, [t2, f2, ch], t0, 2);
           }
         });
@@ -2441,10 +2595,10 @@ mod tests {
       assert_close(&run(gpu, &x, |p, xb| p.group_norm(xb, &c, t, ch, 1e-5)), &norm);
       assert_close(&run(gpu, h, |p, hb| p.swiglu(hb, 300)), &glu);
       let lb = up(gpu, &logits);
-      let got = run(gpu, &[0.0], |p, out| p.argmax(&lb, out, 1000));
+      let got = run(gpu, &[0.0], |p, out| p.argmax(&lb, (out, 0), 1000));
       assert_eq!(got[0].to_bits(), 300);
-      let got = run(gpu, &[0.0], |p, out| p.argmax(&lb, out, 500));
-      assert_eq!(got[0].to_bits(), 300);
+      let got = run(gpu, &[0.0; 3], |p, out| p.argmax(&lb, (out, 2), 500));
+      assert_eq!((got[0], got[1], got[2].to_bits()), (0.0, 0.0, 300));
     }
   }
 }

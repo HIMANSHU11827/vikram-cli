@@ -78,6 +78,14 @@ pub enum HookPoint {
     ToolResult,
     /// Assistant prose is about to be committed to the transcript. May rewrite or withhold it.
     ResponseDelivery,
+    /// A text-only reply is about to end the turn: the built-in stop gates have allowed it and
+    /// the runtime asks once before delivering. The only effect honoured here is
+    /// [`HookEffect::force_continue`], which holds the reply and buys one more provider round
+    /// with the hook's reason as a host instruction; it is charged against the turn's stop
+    /// budget, so a hook that always forces cannot loop a turn forever. Unlike `turn_end`
+    /// (where the outcome is already decided and a denial is only recorded), this point is
+    /// consulted *at* the stop decision, while continuation is still possible.
+    Stop,
     /// The turn has finished or failed, before `TurnFinished` is published.
     TurnEnd,
     /// A delegated run is about to be spawned.
@@ -90,7 +98,7 @@ pub enum HookPoint {
 
 impl HookPoint {
     /// Every point, in the order a session or turn reaches them.
-    pub const ALL: [HookPoint; 17] = [
+    pub const ALL: [HookPoint; 18] = [
         HookPoint::SessionStart,
         HookPoint::UserInput,
         HookPoint::TurnStart,
@@ -104,6 +112,7 @@ impl HookPoint {
         HookPoint::MemoryWrite,
         HookPoint::ToolResult,
         HookPoint::ResponseDelivery,
+        HookPoint::Stop,
         HookPoint::TurnEnd,
         HookPoint::DelegationStart,
         HookPoint::DelegationEnd,
@@ -125,6 +134,7 @@ impl HookPoint {
             HookPoint::MemoryWrite => "memory_write",
             HookPoint::ToolResult => "tool_result",
             HookPoint::ResponseDelivery => "response_delivery",
+            HookPoint::Stop => "stop",
             HookPoint::TurnEnd => "turn_end",
             HookPoint::DelegationStart => "delegation_start",
             HookPoint::DelegationEnd => "delegation_end",
@@ -149,6 +159,7 @@ impl HookPoint {
             "memory_write" => Some(HookPoint::MemoryWrite),
             "tool_result" => Some(HookPoint::ToolResult),
             "response_delivery" | "response" => Some(HookPoint::ResponseDelivery),
+            "stop" => Some(HookPoint::Stop),
             "turn_end" => Some(HookPoint::TurnEnd),
             "delegation_start" | "delegate_start" => Some(HookPoint::DelegationStart),
             "delegation_end" | "delegate_end" => Some(HookPoint::DelegationEnd),
@@ -200,11 +211,12 @@ pub struct HookResult {
 /// Everything a hook is given at one point.
 ///
 /// `text` is the notable prose for the point: the user's request at `user_input`, `turn_start`,
-/// `context_build`, `memory_recall` and `model_request`, the assistant prose at
-/// `response_delivery`, the outcome name at `turn_end`, empty at `tool_call`/`tool_result`
-/// (`tool`/`result` carry the structured view). `details` carries point-specific structured
-/// payload — a turn's outcome/steps/tokens at `turn_end`, a delegation's bot and task at
-/// `delegation_*` — so process hooks receive it without a schema change per point.
+/// `context_build`, `memory_recall` and `model_request`, the candidate assistant reply at
+/// `response_delivery` and at `stop`, the outcome name at `turn_end`, empty at
+/// `tool_call`/`tool_result` (`tool`/`result` carry the structured view). `details` carries
+/// point-specific structured payload — a turn's outcome/steps/tokens at `turn_end`, a
+/// `stop_chain` stop-budget snapshot at `stop`, a delegation's bot and task at `delegation_*` —
+/// so process hooks receive it without a schema change per point.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HookContext {
     pub point: HookPoint,
@@ -322,6 +334,15 @@ pub struct HookEffect {
     /// Replacement prose for the point's `text` — the user input at `user_input`, the assistant
     /// reply at `response_delivery`. Points that carry no rewritable prose ignore it.
     pub text: Option<String>,
+    /// Force one more provider round instead of ending the turn, with this reason handed to
+    /// the model as a host instruction on the next request. Honoured only at
+    /// [`HookPoint::Stop`], and only while the turn's stop budget (`StopChain`) can pay for the
+    /// round: each forced continuation is charged to that same total budget as a built-in
+    /// gate veto, so a hook that forces at every stop decision exhausts the budget and its
+    /// later forces are ignored — the held reply is then delivered. Every other point ignores
+    /// it, as does `stop` when the reply already ended truncated/refused (there is no clean
+    /// stop to veto there).
+    pub force_continue: Option<String>,
 }
 
 impl HookEffect {
@@ -339,6 +360,14 @@ impl HookEffect {
         }
     }
 
+    /// Force another round at [`HookPoint::Stop`], for the reason the model is handed.
+    pub fn force_continue(reason: impl Into<String>) -> Self {
+        Self {
+            force_continue: Some(reason.into()),
+            ..Self::default()
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.deny.is_none()
             && self.prepend.is_empty()
@@ -348,6 +377,7 @@ impl HookEffect {
             && self.ok.is_none()
             && self.max_output_tokens.is_none()
             && self.text.is_none()
+            && self.force_continue.is_none()
     }
 
     /// Merge another effect into this one, later values winning where a field is a single value.
@@ -371,6 +401,9 @@ impl HookEffect {
         }
         if other.text.is_some() {
             self.text = other.text;
+        }
+        if other.force_continue.is_some() {
+            self.force_continue = other.force_continue;
         }
     }
 
@@ -401,6 +434,9 @@ impl HookEffect {
         if self.text.is_some() {
             parts.push("rewrite text".to_owned());
         }
+        if let Some(reason) = &self.force_continue {
+            parts.push(format!("force continue: {reason}"));
+        }
         if parts.is_empty() {
             "allow".to_owned()
         } else {
@@ -421,6 +457,16 @@ impl HookEffect {
                         .get("reason")
                         .and_then(Value::as_str)
                         .unwrap_or("denied by plugin")
+                        .to_owned(),
+                );
+            }
+            Some("force_continue") => {
+                effect.force_continue = Some(
+                    object
+                        .get("force_continue")
+                        .and_then(Value::as_str)
+                        .or_else(|| object.get("reason").and_then(Value::as_str))
+                        .unwrap_or("continue with the task")
                         .to_owned(),
                 );
             }
@@ -451,6 +497,9 @@ impl HookEffect {
         }
         if let Some(text) = object.get("text").and_then(Value::as_str) {
             effect.text = Some(text.to_owned());
+        }
+        if let Some(reason) = object.get("force_continue").and_then(Value::as_str) {
+            effect.force_continue = Some(reason.to_owned());
         }
         Ok(effect)
     }
@@ -497,6 +546,9 @@ pub struct HookRule {
     /// Replacement prose for the point's text; only `user_input` and `response_delivery` carry
     /// rewritable prose.
     pub replace_text: Option<String>,
+    /// Force one more round at `stop` with this reason; only `stop` has a stop decision to
+    /// veto (see [`HookEffect::force_continue`]).
+    pub force_continue: Option<String>,
 }
 
 impl HookRule {
@@ -514,6 +566,7 @@ impl HookRule {
             || self.arguments_set.is_some()
             || self.max_output_tokens.is_some()
             || self.replace_text.is_some()
+            || self.force_continue.is_some()
     }
 
     /// Check the rule against its own point. An invalid rule is reported, never registered.
@@ -554,6 +607,12 @@ impl HookRule {
         {
             return Err(format!(
                 "`replace_text` does not apply to `{}`",
+                point.as_str()
+            ));
+        }
+        if self.force_continue.is_some() && point != HookPoint::Stop {
+            return Err(format!(
+                "`force_continue` does not apply to `{}`",
                 point.as_str()
             ));
         }
@@ -646,6 +705,9 @@ impl HookRule {
         }
         if let Some(text) = &self.replace_text {
             effect.text = Some(text.clone());
+        }
+        if let Some(reason) = &self.force_continue {
+            effect.force_continue = Some(reason.clone());
         }
         effect
     }
@@ -1715,6 +1777,52 @@ mod tests {
                 ..HookRule::default()
             };
             assert!(rule.validate().is_err(), "{point} has no rewritable prose");
+        }
+    }
+
+    #[test]
+    fn force_continue_is_a_stop_only_effect_in_every_spelling() {
+        // The process-hook JSON: a bare field, and the action form.
+        let bare = HookEffect::from_json(&json!({"force_continue": "check the build first"}))
+            .expect("a force_continue field parses");
+        assert_eq!(
+            bare.force_continue.as_deref(),
+            Some("check the build first")
+        );
+        assert!(!bare.is_empty());
+        assert!(
+            bare.summary()
+                .contains("force continue: check the build first")
+        );
+
+        let acted =
+            HookEffect::from_json(&json!({"action": "force_continue", "reason": "not done yet"}))
+                .expect("the action form parses");
+        assert_eq!(acted.force_continue.as_deref(), Some("not done yet"));
+
+        // Absorb: a later hook's force replaces an earlier one's, like every single-value field.
+        let mut merged = HookEffect::force_continue("first");
+        merged.absorb(HookEffect::force_continue("second"));
+        assert_eq!(merged.force_continue.as_deref(), Some("second"));
+
+        // The declarative rule form validates only at `stop` — the one point with a stop
+        // decision to veto — and refuses to be silently inert anywhere else.
+        let rule = HookRule {
+            point: "stop".to_owned(),
+            force_continue: Some("run the check".to_owned()),
+            ..HookRule::default()
+        };
+        assert!(rule.validate().is_ok());
+        let effect = rule.effect(&HookContext::new(HookPoint::Stop));
+        assert_eq!(effect.force_continue.as_deref(), Some("run the check"));
+
+        for point in ["turn_start", "response_delivery", "turn_end", "tool_call"] {
+            let rule = HookRule {
+                point: point.to_owned(),
+                force_continue: Some("keep going".to_owned()),
+                ..HookRule::default()
+            };
+            assert!(rule.validate().is_err(), "{point} has no stop decision");
         }
     }
 

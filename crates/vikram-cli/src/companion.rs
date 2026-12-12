@@ -352,21 +352,115 @@ fn own_voice_audible(levels: &VoiceLevels) -> bool {
     levels.speaking() > 0.0
 }
 
-/// The listening envelope while the microphone is open. Below full: the ears hear whether or not
-/// anybody is talking, so a mid level reads as "listening" without claiming speech.
+/// Map a microphone chunk's RMS onto the renderer's 0..1 listening envelope.
+///
+/// Speech chunks sit around 0.02-0.3 RMS (`rms_threshold` defaults to 0.01 in
+/// `vikram-voice`), so a ×3 gain — the same gain the player's `rms_level` uses for
+/// output — puts ordinary speech mid-envelope and saturates loud speech, while
+/// threshold-level noise stays near silence. A non-finite RMS is silence.
 #[cfg(target_os = "linux")]
-const LISTENING_LEVEL: f32 = 0.6;
+fn listening_level(rms: f32) -> f32 {
+    if rms.is_finite() {
+        (rms * 3.0).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
 
-/// The speaking envelope while a reply is being read. Full: the session knows only that speech
-/// is in progress — it plays the whole clip before `speak` returns — not its amplitude, and a
-/// square honest level beats an invented curve.
+/// Roamies voice-out smoothing: attack fast (step halfway to a louder raw level),
+/// release slow (step a tenth of the way down), clamped to 0..1. A non-finite
+/// `raw` decays toward silence; a non-finite `prev` restarts from silence.
 #[cfg(target_os = "linux")]
-const SPEAKING_LEVEL: f32 = 1.0;
+fn smooth_level(prev: f32, raw: f32) -> f32 {
+    let prev = if prev.is_finite() {
+        prev.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let raw = if raw.is_finite() {
+        raw.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let step = if raw > prev { 0.5 } else { 0.1 };
+    (prev + (raw - prev) * step).clamp(0.0, 1.0)
+}
 
-/// How long microphone energy must stay over the barge gate before it counts as the
-/// operator talking over the reply shaped like a word, not a cough or a keypress.
+/// The Roamies `jarvis.js` talk fallback, for when the player reports no level
+/// of its own (the helper playback path): a livelier curve than silence, but
+/// still an invention — used only while a reply is busy, never as a measurement.
+#[cfg(target_os = "linux")]
+fn synthetic_talk_level(t_secs: f32) -> f32 {
+    if !t_secs.is_finite() {
+        return 0.0;
+    }
+    (0.45
+        + 0.35 * (t_secs * 11.3).sin().abs() * (t_secs * 2.9 + 1.0).sin().abs()
+        + 0.2 * (t_secs * 23.0).sin())
+    .clamp(0.0, 1.0)
+}
+
+/// How much accumulated microphone energy over the barge gate (quiet time drains the
+/// credit, see [`vikram_voice::BargeGate`]) counts as the operator talking over the
+/// reply shaped like a word, not a cough or a keypress.
 #[cfg(target_os = "linux")]
 const BARGE_SUSTAIN: Duration = Duration::from_millis(200);
+
+/// Marks the speaker busy for the length of a reply — including by unwinding out of a
+/// panicking `speak`. The level pump reads the flag and writes the envelope, so
+/// clearing it on drop is what stops the pump: without it a stuck busy flag leaves
+/// the ears inside their wait-while-speaking loop for the rest of the run.
+#[cfg(target_os = "linux")]
+struct SpeakingGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+#[cfg(target_os = "linux")]
+impl<'a> SpeakingGuard<'a> {
+    fn new(busy: &'a std::sync::atomic::AtomicBool) -> Self {
+        busy.store(true, std::sync::atomic::Ordering::SeqCst);
+        Self(busy)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SpeakingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Whether this process's companion speaker owns reply playback right now.
+///
+/// `shared`/`shared_attached` run the speaker thread and the terminal in one process
+/// (see the module docs), so a process-local flag is the honest scope: the terminal's
+/// voice worker reads it to stay silent while the sphere is already reading the same
+/// replies aloud. A standalone companion process has no terminal voice worker to
+/// double with, and never sets this in a process that also runs the TUI.
+static SPEAKER_PRESENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn speaker_present() -> bool {
+    SPEAKER_PRESENT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Marks the speaker present for the guard's whole life — the thread's run, including
+/// early exits and unwinds (the [`SpeakingGuard`] pattern above) — so a companion
+/// speaker that dies mid-session hands playback back to the terminal by itself.
+#[cfg(target_os = "linux")]
+struct SpeakerPresence;
+
+#[cfg(target_os = "linux")]
+impl SpeakerPresence {
+    fn new() -> Self {
+        SPEAKER_PRESENT.store(true, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SpeakerPresence {
+    fn drop(&mut self) {
+        SPEAKER_PRESENT.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 /// The companion's voice: every committed assistant reply on the bus is read out by the same local
 /// engine the terminal uses, so the sphere is something you talk to and not only a thing you watch.
@@ -377,9 +471,11 @@ const BARGE_SUSTAIN: Duration = Duration::from_millis(200);
 /// Speech is best-effort on purpose. A host with no piper voice keeps a silent sphere instead of
 /// refusing to open one, so a failure is reported once and ends this thread rather than the run.
 ///
-/// `voice` is the surface's speaking envelope: raised for the length of each `speak` — the honest
-/// start/stop fact, since the session plays the whole clip before it returns — and lowered again
-/// on every exit from it, so a cancelled or failed reply never leaves the sphere mid-word.
+/// `voice` is the surface's speaking envelope: a level pump writes it from the player's
+/// live output RMS while a reply is busy (floored, so synthesis pauses still read as
+/// speaking), or from a synthetic talk curve on the helper playback path, and zeroes it
+/// whenever no reply is busy — so a cancelled or failed reply never leaves the sphere
+/// mid-word.
 /// The speaker session's cancel token, shared with the controller so its Stop can hush a
 /// reply still being read aloud — the gesture barge-in a tap on the sphere can honestly
 /// offer, since the microphone cannot tell the operator from the reply's own echo.
@@ -415,6 +511,7 @@ fn speaker_thread(
     std::thread::Builder::new()
         .name("vikram-companion-voice".to_owned())
         .spawn(move || {
+            let _presence = SpeakerPresence::new();
             let config = match vikram_voice::VoiceConfig::load() {
                 Ok(config) => config,
                 Err(error) => {
@@ -433,7 +530,57 @@ fn speaker_thread(
                     return;
                 }
             };
+            let output_level = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            session.set_output_level(Arc::clone(&output_level));
+            let reports_output = session.reports_output_level();
             *speech_cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(session.cancel_token());
+            // The level pump: `speak` blocks this thread for a whole reply, so the
+            // envelope is written from here — smoothed live RMS while busy, floored
+            // at 0.18 so the ears' own-voice gate stays raised through synthesis and
+            // pauses, and the synthetic talk curve where the player itself reports
+            // no level. It ends with this thread: the stop flag is set after the
+            // loop and the pump joined.
+            let busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let pump_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let pump = {
+                let busy = Arc::clone(&busy);
+                let pump_stop = Arc::clone(&pump_stop);
+                let output_level = Arc::clone(&output_level);
+                let voice = Arc::clone(&voice);
+                match std::thread::Builder::new()
+                    .name("vikram-companion-levels".to_owned())
+                    .spawn(move || {
+                        let mut smoothed = 0.0f32;
+                        let mut busy_since: Option<std::time::Instant> = None;
+                        while !pump_stop.load(std::sync::atomic::Ordering::SeqCst) {
+                            if busy.load(std::sync::atomic::Ordering::SeqCst) {
+                                let started =
+                                    busy_since.get_or_insert_with(std::time::Instant::now);
+                                let level = if reports_output {
+                                    let raw = f32::from_bits(
+                                        output_level.load(std::sync::atomic::Ordering::Relaxed),
+                                    );
+                                    smoothed = smooth_level(smoothed, raw);
+                                    smoothed.max(0.18)
+                                } else {
+                                    synthetic_talk_level(started.elapsed().as_secs_f32())
+                                };
+                                voice.set_speaking(level);
+                            } else {
+                                busy_since = None;
+                                smoothed = 0.0;
+                                voice.set_speaking(0.0);
+                            }
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                    }) {
+                    Ok(handle) => Some(handle),
+                    Err(error) => {
+                        eprintln!("companion: voice levels off ({error})");
+                        None
+                    }
+                }
+            };
             while let Ok(wire) = events.recv() {
                 let EventKind::MessageCommitted { message, .. } = wire.event else {
                     continue;
@@ -447,15 +594,20 @@ fn speaker_thread(
                 }
                 // A cancel from the previous reply must not silence this one.
                 session.cancel_token().reset();
-                voice.set_speaking(SPEAKING_LEVEL);
-                let spoke = session.speak(&spoken);
-                voice.set_speaking(0.0);
+                let spoke = {
+                    let _speaking = SpeakingGuard::new(&busy);
+                    session.speak(&spoken)
+                };
                 match spoke {
                     Ok(()) => {}
                     // Asked for by the operator's Stop: not a fault, and not worth a line.
                     Err(vikram_voice::VoiceError::Cancelled) => {}
                     Err(error) => eprintln!("companion: speech skipped ({error})"),
                 }
+            }
+            pump_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(pump) = pump {
+                let _ = pump.join();
             }
         })
         .map_err(|error| format!("cannot start the companion voice thread: {error}"))
@@ -548,9 +700,9 @@ fn presence_for(config: &Config) -> Option<crate::presence::Presence> {
 /// answers what it is sent, and the reason is printed once instead of opening a window that
 /// cannot listen.
 ///
-/// `levels` is the surface's listening envelope: raised for the length of each `listen_live` —
-/// the microphone is open for that whole call — and lowered when it returns, including on error
-/// and on the backoff sleep, when nothing is being captured.
+/// `levels` is the surface's listening envelope: fed the smoothed RMS of every captured
+/// chunk while a `listen_live` take runs, and lowered to silence when it returns,
+/// including on error and on the backoff sleep, when nothing is being captured.
 ///
 /// The session a heard sentence is submitted to is the presence session — "Talk to Vikram" is one
 /// designated conversation — resolved the same way `vikram voice chat` resolves it. When presence
@@ -646,44 +798,56 @@ fn ears_backend(
                 while !barge_in && own_voice_audible(&levels) {
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                levels.set_listening(LISTENING_LEVEL);
                 // Latched during capture: speech can start and finish inside one
-                // utterance, so checking only afterwards would miss the overlap.
-                let mut overlapped = false;
+                // utterance, so checking only afterwards would miss the overlap. A
+                // Cell, because both tap closures must latch it per chunk and neither
+                // may borrow it mutably while the other exists. Partial captions alone
+                // fire only on text changes, so they miss a reply that starts and
+                // finishes between them; the level tap sees every chunk. The same
+                // Cell shape carries the listening envelope's smoothing state.
+                let overlapped = std::cell::Cell::new(false);
+                let listen_prev = std::cell::Cell::new(0.0f32);
                 let mut barged = false;
-                let mut above_since: Option<std::time::Instant> = None;
+                let mut gate = vikram_voice::BargeGate::new(barge_gate, BARGE_SUSTAIN);
+                let latch = |overlapped: &std::cell::Cell<bool>| {
+                    if own_voice_audible(&levels) {
+                        overlapped.set(true);
+                    }
+                };
                 let heard = if barge_in {
                     voice.listen_live_tapped(
-                        |_| {
-                            overlapped |= own_voice_audible(&levels);
-                        },
+                        |_| latch(&overlapped),
                         |rms| {
+                            latch(&overlapped);
+                            let smoothed = smooth_level(listen_prev.get(), listening_level(rms));
+                            listen_prev.set(smoothed);
+                            levels.set_listening(smoothed);
                             if barged || !own_voice_audible(&levels) {
                                 return;
                             }
-                            if rms > barge_gate {
-                                let started =
-                                    above_since.get_or_insert_with(std::time::Instant::now);
-                                if started.elapsed() >= BARGE_SUSTAIN {
-                                    if let Some(token) = speech_cancel
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .clone()
-                                    {
-                                        token.cancel();
-                                    }
-                                    barged = true;
-                                    eprintln!("companion: barge-in — reply stopped, listening");
+                            if gate.feed(rms, std::time::Instant::now()) {
+                                if let Some(token) = speech_cancel
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone()
+                                {
+                                    token.cancel();
                                 }
-                            } else {
-                                above_since = None;
+                                barged = true;
+                                eprintln!("companion: barge-in — reply stopped, listening");
                             }
                         },
                     )
                 } else {
-                    voice.listen_live(|_| {
-                        overlapped |= own_voice_audible(&levels);
-                    })
+                    voice.listen_live_tapped(
+                        |_| latch(&overlapped),
+                        |rms| {
+                            latch(&overlapped);
+                            let smoothed = smooth_level(listen_prev.get(), listening_level(rms));
+                            listen_prev.set(smoothed);
+                            levels.set_listening(smoothed);
+                        },
+                    )
                 };
                 levels.set_listening(0.0);
                 match heard {
@@ -694,7 +858,7 @@ fn ears_backend(
                         // dropped rather than answered — unless this take barged in, in
                         // which case the energy that stopped the reply is the operator
                         // by definition of the opt-in, and the take is theirs.
-                        if !barged && (overlapped || own_voice_audible(&levels)) {
+                        if !barged && (overlapped.get() || own_voice_audible(&levels)) {
                             eprintln!(
                                 "companion: speech heard over Vikram's own voice; not submitting it"
                             );
@@ -1681,12 +1845,131 @@ mod companion_voice_tests {
     fn the_ears_gate_on_the_speaking_envelope() {
         let levels = VoiceLevels::shared();
         assert!(!own_voice_audible(&levels), "silent at rest");
-        levels.set_speaking(SPEAKING_LEVEL);
+        levels.set_speaking(0.5);
         assert!(
             own_voice_audible(&levels),
             "audible while a reply is read out"
         );
         levels.set_speaking(0.0);
         assert!(!own_voice_audible(&levels), "and clear again afterwards");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_speaker_presence_latch_clears_when_the_speaker_ends() {
+        assert!(!speaker_present(), "absent before any speaker thread runs");
+        {
+            let _presence = SpeakerPresence::new();
+            assert!(
+                speaker_present(),
+                "present while the speaker thread lives, so the TUI does not double-speak"
+            );
+        }
+        assert!(
+            !speaker_present(),
+            "cleared on drop (early exit or unwind), handing playback back to the TUI"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_speaking_guard_sets_and_clears_the_busy_flag_on_drop() {
+        let levels = VoiceLevels::shared();
+        let busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let _guard = SpeakingGuard::new(&busy);
+            assert!(
+                busy.load(std::sync::atomic::Ordering::SeqCst),
+                "busy while a reply is read out, so the level pump keeps the \
+                 speaking envelope (and the ears' gate) raised"
+            );
+            assert!(
+                !own_voice_audible(&levels),
+                "the guard itself writes no envelope; the pump does"
+            );
+        }
+        assert!(
+            !busy.load(std::sync::atomic::Ordering::SeqCst),
+            "cleared when the guard drops, so the ears never wait on a stuck level"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn listening_level_maps_mic_rms_onto_the_envelope() {
+        assert_eq!(listening_level(0.0), 0.0);
+        // The rms_threshold default (0.01) is barely above silence.
+        assert!((listening_level(0.01) - 0.03).abs() < 1e-6);
+        assert!((listening_level(0.1) - 0.3).abs() < 1e-6);
+        assert!((listening_level(0.3) - 0.9).abs() < 1e-6);
+        assert_eq!(listening_level(1.0), 1.0, "loud speech saturates");
+        assert_eq!(listening_level(2.0), 1.0);
+        assert_eq!(listening_level(-0.5), 0.0);
+        assert_eq!(listening_level(f32::NAN), 0.0, "non-finite is silence");
+        assert_eq!(listening_level(f32::INFINITY), 0.0);
+        assert_eq!(listening_level(f32::NEG_INFINITY), 0.0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn smooth_level_attacks_fast_and_releases_slow() {
+        assert!(
+            (smooth_level(0.0, 1.0) - 0.5).abs() < 1e-6,
+            "attack moves halfway in one step"
+        );
+        assert!((smooth_level(0.0, 0.8) - 0.4).abs() < 1e-6);
+        assert!(
+            (smooth_level(1.0, 0.0) - 0.9).abs() < 1e-6,
+            "release keeps most of the level in one step"
+        );
+        assert!((smooth_level(0.8, 0.0) - 0.72).abs() < 1e-6);
+        assert!((smooth_level(0.4, 0.4) - 0.4).abs() < 1e-6);
+        assert!(
+            (smooth_level(0.5, f32::NAN) - 0.45).abs() < 1e-6,
+            "a non-finite raw decays toward silence"
+        );
+        assert!(
+            (smooth_level(0.0, 5.0) - 0.5).abs() < 1e-6,
+            "raw is clamped"
+        );
+        assert!(
+            (smooth_level(1.0, -5.0) - 0.9).abs() < 1e-6,
+            "a negative raw is clamped to silence and releases from there"
+        );
+        assert!(
+            (smooth_level(f32::NAN, 1.0) - 0.5).abs() < 1e-6,
+            "a non-finite prev restarts from silence"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn synthetic_talk_level_matches_the_roamies_fallback_and_stays_in_range() {
+        assert!((synthetic_talk_level(0.0) - 0.45).abs() < 1e-6);
+        for t in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(synthetic_talk_level(t), 0.0, "non-finite t is silence");
+        }
+        let mut low = f32::INFINITY;
+        let mut high = f32::NEG_INFINITY;
+        for step in 0..=1000 {
+            let t = step as f32 * 0.01;
+            let value = synthetic_talk_level(t);
+            assert!(
+                value.is_finite() && (0.0..=1.0).contains(&value),
+                "t={t} gave {value}"
+            );
+            assert!(
+                value >= 0.25 - 1e-6,
+                "the fallback never drops to silence mid-reply: t={t} gave {value}"
+            );
+            let expected = (0.45
+                + 0.35 * (t * 11.3).sin().abs() * (t * 2.9 + 1.0).sin().abs()
+                + 0.2 * (t * 23.0).sin())
+            .clamp(0.0, 1.0);
+            assert!((value - expected).abs() < 1e-6, "t={t}");
+            low = low.min(value);
+            high = high.max(value);
+        }
+        assert!(high - low > 0.1, "the fallback moves, it is not a constant");
     }
 }

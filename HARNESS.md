@@ -4,7 +4,7 @@
 
 ## Overview
 
-Vikram CLI is a terminal AI runtime built as a Rust workspace of 23 crates. It is a multi-user,
+Vikram CLI is a terminal AI runtime built as a Rust workspace of 24 crates. It is a multi-user,
 multi-entity harness supporting a Main Agent (Vikram), delegated Agents (sub-agents), dedicated
 Bots, Hives, and a durable work board.
 
@@ -13,7 +13,7 @@ Bots, Hives, and a durable work board.
 - `vikram-contracts`: stable typed contracts (IDs, messages, policy, journal, trust, versioning, tickets).
 - `vikram-policy`: deny-first permission evaluation with a non-widenable mandatory floor.
 - `vikram-store`: SQLite durable state (sessions, bots, hive rosters, journal, users, profiles, entities, active identity, hive sessions/participants/messages, projects, session workspaces, artifacts, file changes, tickets and their participants/messages/assignments/events, relations, workers, kanban cards, usage, compaction markers).
-- `vikram-runtime`: central process state, sessions, sub-agents, bots, hive rosters, providers, tools, memory, skills, MCP, plugins, hook registry (`hooks.rs`, 17 hook points), context loader, hive manager, ticket manager, sandbox integration, orchestrator/worker store, verification and cross-check.
+- `vikram-runtime`: central process state, sessions, sub-agents, bots, hive rosters, providers, tools, memory, skills, MCP, plugins, hook registry (`hooks.rs`, 18 hook points), context loader, hive manager, ticket manager, sandbox integration, orchestrator/worker store, verification and cross-check.
 - `vikram-gateway`: 28 platform modules + access control + ingress + delivery ledger.
 - `vikram-daemon`: scheduled jobs — cron + event triggers, retries, delivery targets, heartbeats, quiet hours.
 - `vikram-sandbox`: OS-level isolation (bubblewrap on Linux, Seatbelt on macOS; honest pass-through where neither is available — Windows has a Job-Objects stub only, and Landlock is detected but not applied).

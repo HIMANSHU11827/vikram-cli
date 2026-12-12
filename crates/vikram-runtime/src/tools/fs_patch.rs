@@ -753,11 +753,23 @@ impl Tool for PatchFiles {
             ));
         }
 
-        // Resolve and read every target first: a patch that names a file it may not reach is
+        // Resolve every target's path, then take their locks (in sorted order, see
+        // `lock_paths`) before reading any of them: the bytes a hunk is verified against in
+        // `plan` and the bytes `write_atomic` later replaces must be the same bytes, or a
+        // concurrent `fs.write`/`fs.edit` lands between the check and the rename and is
+        // overwritten by a patch computed from older content (the shared `.vikram-tmp` sibling
+        // would collide, too). The guards live until this `run` returns, refusals included.
+        let mut paths: Vec<PathBuf> = Vec::with_capacity(files.len());
+        for file in &files {
+            let (path, _) = canonical_resource(&ctx.workspace_root, &file.raw)?;
+            paths.push(path);
+        }
+        let _locks = lock_paths(&paths);
+
+        // Read every target next: a patch that names a file it may not reach is
         // refused whole, so nothing is written for the files that came before it.
         let mut targets: Vec<Target> = Vec::with_capacity(files.len());
-        for file in files {
-            let (path, _) = canonical_resource(&ctx.workspace_root, &file.raw)?;
+        for (file, path) in files.into_iter().zip(paths) {
             let before = match std::fs::read(&path) {
                 Ok(bytes) => Some(bytes),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,

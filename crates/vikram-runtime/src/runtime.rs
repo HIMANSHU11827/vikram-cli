@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, oneshot};
 use vikram_contracts::journal::JournalSink;
 use vikram_contracts::{
-    ActionKind, ApprovalId, BotId, Decision, Message, PermissionMode, PermissionRequest, Posture,
-    RecordKind, Role, SessionId, TurnId,
+    ActionKind, ApprovalId, Block, BotId, Decision, Message, PermissionMode, PermissionRequest,
+    Posture, RecordKind, Role, SessionId, TurnId,
 };
 use vikram_policy::{CapabilityScope, Conventions, MandatoryFloor, Policy, ResourcePattern, Rule};
 use vikram_store::Store;
@@ -129,10 +129,12 @@ const HIVE_LESSON_CONTEXT: usize = 3;
 /// How long a computed skill-root fingerprint is memoized before the roots are
 /// walked again. Staleness bound: a skill added, removed or edited within this
 /// window is invisible to the catalogue until the first check after it
-/// expires, so it appears on a later provider round (turns are multi-second;
-/// acceptable) — the pre-existing catalogue cache already tolerates
-/// mtime-granularity misses of the same kind.
-const SKILL_FINGERPRINT_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+/// expires, so it appears on a later provider round (at most ~30s later;
+/// turns are multi-second, and the walk this avoids is a full stat sweep of
+/// every skill root that otherwise lands whole on one round per window) —
+/// the pre-existing catalogue cache already tolerates mtime-granularity
+/// misses of the same kind.
+const SKILL_FINGERPRINT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Hive group-chat concerns (canonical: `hive_chat::HiveManager` over
 /// `vikram-store`). Extracted from the god struct so hive construction
@@ -784,6 +786,13 @@ pub(crate) struct RuntimeInner {
     pub tools: ToolRegistry,
     pub provider: std::sync::RwLock<Option<Arc<dyn Provider>>>,
     pub sessions: Mutex<Vec<Arc<SessionRuntime>>>,
+    /// Memoized [`RuntimeInner::session_root`] resolutions, keyed by session. A resolution is
+    /// two store reads plus `is_dir` stats, and the turn loop asks for the root per provider
+    /// round and per tool call, so the value is resolved once and reused until
+    /// [`RuntimeInner::sync_session_root`] — the turn-start refresh — drops it. Cleared
+    /// wholesale past the same bound the sibling turn caches use, so it cannot grow over a
+    /// long-lived process; a clear only costs one re-resolution per live session.
+    pub session_roots: Mutex<HashMap<SessionId, PathBuf>>,
     pub bots: BotManager,
     pub tasks: TaskManager,
     pub rosters: HiveRosterManager,
@@ -1018,12 +1027,101 @@ fn replay_boot_transcript(
     }
 }
 
+/// How a replayed transcript ended, judged on the repaired tail the model will see.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResumeTail {
+    Completed,
+    InterruptedPrompt,
+    InterruptedTurn,
+}
+
+impl ResumeTail {
+    fn as_str(self) -> &'static str {
+        match self {
+            ResumeTail::Completed => "completed",
+            ResumeTail::InterruptedPrompt => "interrupted_prompt",
+            ResumeTail::InterruptedTurn => "interrupted_turn",
+        }
+    }
+}
+
+const INTERRUPTED_TURN_CONTINUATION: &str = "Previous turn was interrupted mid-work; its last \
+    tool results are above. Continue the task, but confirm before repeating any side-effecting \
+    (non-idempotent) step — one may already have completed before the interruption.";
+
+/// Classify the tail of an already-repaired transcript. Repair happens before this sees the
+/// messages on both resume paths: the store's `recover_interrupted_session` journals a synthetic
+/// result per orphaned call, and `replay_transcript` appends the same synthetic result for a
+/// call the journal never answered, so either way an orphaned call arrives here as a trailing
+/// tool result rather than a dangling call.
+fn classify_resume_tail(messages: &[Message]) -> ResumeTail {
+    let Some(last) = messages.last() else {
+        return ResumeTail::Completed;
+    };
+    if last
+        .blocks
+        .iter()
+        .any(|block| matches!(block, Block::ToolResult { .. }))
+    {
+        return ResumeTail::InterruptedTurn;
+    }
+    if last.role == Role::User {
+        return ResumeTail::InterruptedPrompt;
+    }
+    ResumeTail::Completed
+}
+
+/// Journal and surface one resume classification. The turn continuation itself is pushed by
+/// [`hydrate_transcript`]; a prompt gets only the notice, never a fabricated user message.
+fn apply_resume_tail(
+    inner: &RuntimeInner,
+    session: &SessionRuntime,
+    tail: ResumeTail,
+    already_recorded: bool,
+) {
+    if already_recorded {
+        return;
+    }
+    let text = match tail {
+        ResumeTail::Completed => return,
+        ResumeTail::InterruptedPrompt => format!(
+            "session {} was interrupted before its last prompt was answered; send it again to \
+             continue",
+            session.id
+        ),
+        ResumeTail::InterruptedTurn => format!(
+            "session {} was interrupted mid-turn; its last tool results are in the transcript \
+             with a note to confirm before repeating side-effecting steps",
+            session.id
+        ),
+    };
+    inner.journal(
+        &session.id,
+        RecordKind::Status,
+        serde_json::json!({"kind": tail.as_str(), "source": "resume_hydrate"}),
+    );
+    inner.emit(RuntimeEvent::Notice {
+        level: NoticeLevel::Warn,
+        text,
+    });
+}
+
 /// Put a stored session's transcript back on its runtime, receipts included.
 ///
 /// Journal replay restores the conversation without re-applying any effect: the journal is a
 /// record, not a queue. The turn durations ride along because a receipt outlives the process that
 /// measured it and the journal is the only place that outlives the process.
-fn hydrate_transcript(session: &SessionRuntime, records: Vec<vikram_contracts::JournalRecord>) {
+///
+/// Returns the repaired tail's classification and whether that same classification is already
+/// journaled after the last message-bearing record, so a restart that changes nothing does not
+/// journal it again. An interrupted turn gains the continuation note in the live transcript
+/// only — never as a journaled message — mirroring the ephemeral instruction pattern the turn
+/// loop uses for its nudges.
+fn hydrate_transcript(
+    session: &SessionRuntime,
+    records: Vec<vikram_contracts::JournalRecord>,
+    home: &std::path::Path,
+) -> (ResumeTail, bool) {
     // Verification evidence rides the same journal: rebuild the bounded ledger before the
     // transcript projection consumes the records. `replay_transcript` ignores the kind.
     crate::turn::replay_verify_evidence(&session.id, &records);
@@ -1044,13 +1142,44 @@ fn hydrate_transcript(session: &SessionRuntime, records: Vec<vikram_contracts::J
         session.set_declared_category(Some(category));
     }
     if records.is_empty() {
-        return;
+        return (ResumeTail::Completed, false);
     }
-    let (messages, durations) = crate::compaction::replay_transcript(
+    let prior_tail_kind = records
+        .iter()
+        .rposition(|record| {
+            matches!(
+                record.kind,
+                RecordKind::Message | RecordKind::ToolCall | RecordKind::ToolResult
+            )
+        })
+        .and_then(|at| {
+            records[at + 1..].iter().find_map(|record| {
+                if record.kind != RecordKind::Status {
+                    return None;
+                }
+                record
+                    .payload
+                    .get("kind")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_owned)
+            })
+        });
+    // The latest resume checkpoint rides finish records (Status, or Cancellation
+    // for a cancelled turn); it is applied after the replay below knows the
+    // transcript length it must be checked against.
+    let checkpoint = records.iter().rev().find_map(|record| {
+        if record.kind != RecordKind::Status && record.kind != RecordKind::Cancellation {
+            return None;
+        }
+        record.payload.get("session_checkpoint").cloned()
+    });
+    let (messages, durations) = crate::compaction::replay_transcript_with_spill(
         records
             .into_iter()
             .map(|record| (record.seq, record.ts_ms, record.kind, record.payload)),
+        &session.spill(home),
     );
+    let tail = classify_resume_tail(&messages);
     *session.messages.lock().unwrap_or_else(|e| {
         eprintln!("vikram: runtime messages lock mutex poisoned; recovering");
         e.into_inner()
@@ -1059,6 +1188,24 @@ fn hydrate_transcript(session: &SessionRuntime, records: Vec<vikram_contracts::J
         eprintln!("vikram: runtime turn times lock mutex poisoned; recovering");
         e.into_inner()
     }) = durations;
+    if let Some(checkpoint) = &checkpoint {
+        // Applies only when the replayed transcript is at least as long as the
+        // anchor counted; a fold-shortened replay keeps today's defaults.
+        session.apply_session_checkpoint(checkpoint, session.message_count());
+    }
+    if tail == ResumeTail::InterruptedTurn {
+        let mut guard = session.messages.lock().unwrap_or_else(|e| {
+            eprintln!("vikram: runtime messages lock mutex poisoned; recovering");
+            e.into_inner()
+        });
+        let already_noted = guard.last().is_some_and(|message| {
+            message.role == Role::System && message.text_body() == INTERRUPTED_TURN_CONTINUATION
+        });
+        if !already_noted {
+            guard.push(Message::system(INTERRUPTED_TURN_CONTINUATION));
+        }
+    }
+    (tail, prior_tail_kind.as_deref() == Some(tail.as_str()))
 }
 
 fn dispatch_lifecycle_stage(
@@ -2020,9 +2167,10 @@ impl RuntimeInner {
                 transcript_estimates.unwrap_or(&[]),
                 &budget,
                 crate::compaction::MICROCOMPACT_TRIGGER,
-            ) && let Some((compacted, cleared)) = crate::compaction::microcompact(
+            ) && let Some((compacted, cleared)) = crate::compaction::microcompact_with_spill(
                 &transcript,
                 crate::compaction::MICROCOMPACT_KEEP_RESULTS,
+                &session.spill(self.workspace.home()),
             ) {
                 let before = match transcript_estimates {
                     Some(estimates) => estimates.iter().sum::<u64>(),
@@ -2205,7 +2353,9 @@ impl RuntimeInner {
         policy: &crate::compaction::CompactionPolicy,
         estimates: Option<&[u64]>,
     ) -> (Vec<Message>, bool) {
-        use crate::compaction::{prune_transcript, prune_transcript_with_estimates};
+        use crate::compaction::{
+            prune_transcript_with_estimates_and_spill, prune_transcript_with_spill,
+        };
 
         let usable = budget.usable_input();
         // Defensive alignment, mirroring `active_context_tokens_with_estimates`: a
@@ -2215,16 +2365,21 @@ impl RuntimeInner {
 
         if transcript.len() > policy.keep_recent
             && let Some((pruned, replaced)) = match estimates {
-                Some(estimates) => prune_transcript_with_estimates(
+                Some(estimates) => prune_transcript_with_estimates_and_spill(
                     estimator,
                     budget,
                     &transcript,
                     estimates,
                     policy.tool_output_ceiling,
+                    &session.spill(self.workspace.home()),
                 ),
-                None => {
-                    prune_transcript(estimator, budget, &transcript, policy.tool_output_ceiling)
-                }
+                None => prune_transcript_with_spill(
+                    estimator,
+                    budget,
+                    &transcript,
+                    policy.tool_output_ceiling,
+                    &session.spill(self.workspace.home()),
+                ),
             }
         {
             let before = match estimates {
@@ -2390,7 +2545,10 @@ impl RuntimeInner {
             .flatten()
             .unwrap_or(0);
         let length_before = transcript.len();
-        let model = provider.model().to_owned();
+        // The live configured model, not the provider object's boot-time name:
+        // a provider built under an older config would otherwise summarise with
+        // a model the endpoint dropped long after the switch (a mid-turn 400).
+        let model = self.model();
 
         let outcome = compact_with_summarizer(
             estimator,
@@ -2449,6 +2607,19 @@ impl RuntimeInner {
         let summary = folded.first()?.clone();
         self.journal_compaction(session, &summary, report);
         live.replace_messages(folded.to_vec(), now_ms());
+        // Re-attach bounded slices of the folded span's most recent files, in memory
+        // only: a new fold replaces any previous attachment, and an empty build clears it.
+        let base = self.session_root(session);
+        let attachment = crate::session::PostFoldAttachment::build(&report.recent_files, &base)
+            .or_else(|| {
+                let cwd = live.cwd();
+                if cwd != base {
+                    crate::session::PostFoldAttachment::build(&report.recent_files, &cwd)
+                } else {
+                    None
+                }
+            });
+        live.set_post_fold(attachment);
         self.emit(RuntimeEvent::ContextCompacted {
             session: session.clone(),
             folded: report.folded,
@@ -2527,7 +2698,9 @@ impl RuntimeInner {
         else {
             return;
         };
-        let model = provider.model().to_owned();
+        // Live configured model, as in `fold_once_with_model` — never the
+        // provider object's boot-time snapshot.
+        let model = self.model();
         let handle = self.executor.spawn(async move {
             crate::compaction::speculate_fold(
                 &estimator,
@@ -2684,9 +2857,55 @@ impl RuntimeInner {
 
     /// The root a session's tools, policy and checkpoints use. An explicitly selected project
     /// wins; otherwise the session keeps the directory it was opened in, and only a session with
-    /// neither falls back to the runtime's boot root. The store is read on demand so a
-    /// `project select` from another process takes effect without a restart.
+    /// neither falls back to the runtime's boot root.
+    ///
+    /// The resolution — two store reads plus `is_dir` stats — is memoized per session (see
+    /// `session_roots`), because the turn loop asks for the root on every provider round and
+    /// tool call. The memo is dropped by [`Self::sync_session_root`], which the turn loop runs
+    /// before a turn's first provider step specifically so a `project select` from another
+    /// process (the CLI's `vikram project select` writes the same store from a separate
+    /// process; `WorkspaceManager` holds no reference back to this runtime, so that boundary
+    /// is the only invalidation point there is) takes effect without a restart. The root
+    /// therefore cannot move mid-turn, and a select made between turns is honoured from the
+    /// next turn on.
     pub fn session_root(&self, session: &SessionId) -> PathBuf {
+        {
+            let memo = self.session_roots.lock().unwrap_or_else(|e| {
+                eprintln!("vikram: session roots lock mutex poisoned; recovering");
+                e.into_inner()
+            });
+            if let Some(root) = memo.get(session) {
+                return root.clone();
+            }
+        }
+        let root = self.resolve_session_root(session);
+        let mut memo = self.session_roots.lock().unwrap_or_else(|e| {
+            eprintln!("vikram: session roots lock mutex poisoned; recovering");
+            e.into_inner()
+        });
+        if memo.len() >= 64 {
+            memo.clear();
+        }
+        memo.insert(session.clone(), root.clone());
+        root
+    }
+
+    /// Drop one session's memoized root, so the next [`Self::session_root`] re-reads the store.
+    /// Called by [`Self::sync_session_root`] and when a session leaves the live set.
+    pub(crate) fn forget_session_root(&self, session: &SessionId) {
+        self.session_roots
+            .lock()
+            .unwrap_or_else(|e| {
+                eprintln!("vikram: session roots lock mutex poisoned; recovering");
+                e.into_inner()
+            })
+            .remove(session);
+    }
+
+    /// The uncached resolution behind [`Self::session_root`]: the durable project binding
+    /// first, then the stored cwd, then the live session's cwd, then the boot root — each
+    /// candidate only while it still names a directory.
+    fn resolve_session_root(&self, session: &SessionId) -> PathBuf {
         if let Ok(Some(row)) = self.store.get_session(session) {
             if let Some(project_id) = &row.project_id
                 && let Ok(Some(project)) = self.store.get_project(project_id)
@@ -2709,8 +2928,12 @@ impl RuntimeInner {
 
     /// Mirror a durable `project select`/`disconnect` into the live session's displayed cwd. The
     /// store stays authoritative; this only keeps the status bar and the live snapshot from naming
-    /// a directory the session no longer works in.
+    /// a directory the session no longer works in. It is also the refresh point for the
+    /// `session_roots` memo: run before a turn's first provider step, it drops the memoized
+    /// root so the resolution below re-reads the store — the one boundary at which a select
+    /// made by another process becomes visible.
     pub fn sync_session_root(&self, session: &SessionId) {
+        self.forget_session_root(session);
         let root = self.session_root(session);
         if let Some(live) = self.session(session)
             && live.cwd() != root
@@ -2814,6 +3037,17 @@ impl RuntimeInner {
                         outcome.note().unwrap_or("the turn did not complete")
                     )
                 };
+                if let Some(plan) = crate::tools::plan_for(parent) {
+                    let total = plan.steps.len();
+                    if total > 0 {
+                        let done = plan
+                            .steps
+                            .iter()
+                            .filter(|step| step.status == crate::tools::PlanStatus::Done)
+                            .count();
+                        text.push_str(&format!("\n\nparent plan: {done}/{total} steps done"));
+                    }
+                }
                 let outstanding = self.outstanding_workers_below(&child.id);
                 if !outstanding.is_empty() {
                     text.push_str("\n\nStill running below this agent:");
@@ -2871,6 +3105,7 @@ impl RuntimeInner {
                 .lock()
                 .expect("sessions lock")
                 .retain(|s| s.id != child.id);
+            self.forget_session_root(&child.id);
             self.emit(RuntimeEvent::SessionClosed(child.id.clone()));
             self.dispatch_hook_journaled(
                 &child.id,
@@ -2944,10 +3179,15 @@ impl RuntimeInner {
         }
         // Persist first: the handle is part of the digest's *first* line, and a marker that names
         // an unwritten copy would be a promise with nothing behind it.
-        match crate::spill::Spill::for_session(self.workspace.home(), session)
-            .write(call_id, &content)
-        {
-            Some(handle) => digest_spooled_output(&content, ceiling, &handle),
+        let spill = crate::spill::Spill::for_session(self.workspace.home(), session);
+        match spill.write(call_id, &content) {
+            Some(handle) => {
+                let preview = digest_spooled_output(&content, ceiling, &handle);
+                // Freeze the first preview verbatim: later digests/replays at other
+                // ceilings reuse it instead of re-cutting (cache-stable resume).
+                let _ = spill.record_decision(call_id, &preview, Some(&handle), Some(ceiling));
+                preview
+            }
             None => format!(
                 "{}\n\n[{} characters elided; no spool was available for this session]",
                 digest_tool_output(&content, ceiling),
@@ -3142,11 +3382,15 @@ impl RuntimeInner {
             tasks: self.tasks.list(),
             workers: self.worker_snapshots(),
             approvals: self.approvals(),
-            skills: crate::skills::SkillRegistry::for_workspace(&self.workspace_root)
-                .skills()
-                .into_iter()
-                .map(|s| s.name)
-                .collect(),
+            skills: {
+                let persona = self.active_persona_skills();
+                self.skill_catalog(persona.as_ref().map(|(slug, kind)| (slug.as_str(), *kind)))
+                    .registry
+                    .skills()
+                    .into_iter()
+                    .map(|s| s.name)
+                    .collect()
+            },
             workspace_root: self.workspace_root(),
             mode: self.mode(),
         }
@@ -4224,6 +4468,7 @@ impl Runtime {
             tools: ToolRegistry::with_plugins(&workspace_root),
             provider: std::sync::RwLock::new(provider),
             sessions: Mutex::new(Vec::new()),
+            session_roots: Mutex::new(HashMap::new()),
             bots,
             tasks: TaskManager::new(),
             rosters: HiveRosterManager::load(),
@@ -4433,7 +4678,9 @@ impl Runtime {
                         Vec::new()
                     }
                 };
-            hydrate_transcript(&session, records);
+            let (resume_tail, resume_recorded) =
+                hydrate_transcript(&session, records, inner.workspace.home());
+            apply_resume_tail(&inner, &session, resume_tail, resume_recorded);
             inner.memory_providers().initialize_all(session.id.as_str());
             inner
                 .sessions
@@ -5145,6 +5392,10 @@ impl RuntimeHandle {
             .clone();
         config.model = model.clone();
         config.save()?;
+        // Keep the in-process config copy in step with the file just written, so
+        // readers of `inner.config` (title model, served-list base, pricing) see
+        // the switch now instead of at some later reload.
+        *self.inner.config.write().unwrap_or_else(|e| e.into_inner()) = config.clone();
 
         self.inner.journal(
             &session.id,
@@ -5209,7 +5460,15 @@ impl RuntimeHandle {
             ));
         }
         let api_key_env = api_key_env.trim().to_owned();
-        if api_key_env.is_empty() {
+        let kind = if provider.trim().is_empty() {
+            "openai".to_owned()
+        } else {
+            provider.trim().to_owned()
+        };
+        // An empty key variable is the keyless-local sentinel, honest only for the
+        // openai-compatible kind: Ollama, LM Studio and friends take no bearer token, while
+        // the anthropic kind cannot be built without one.
+        if api_key_env.is_empty() && kind != "openai" {
             return Err(RuntimeError::InvalidState(
                 "a key variable cannot be empty".into(),
             ));
@@ -5220,11 +5479,22 @@ impl RuntimeHandle {
         let mut config = self.config();
         config.base_url = base_url.clone();
         config.api_key_env = api_key_env.clone();
-        config.provider = if provider.trim().is_empty() {
-            "openai".to_owned()
-        } else {
-            provider.trim().to_owned()
-        };
+        config.provider = kind.clone();
+        // Activating an endpoint is also adding it: the switch is kept in the providers
+        // list (materializing a legacy single-provider file on this first provider edit),
+        // so `/models` keeps reading this endpoint's models after the next switch away.
+        // The model in force is deliberately not touched — `/provider` activates,
+        // `/models` chooses.
+        config.upsert_provider(crate::config::ConfiguredProvider {
+            name: crate::providers::display_name(&kind, &base_url),
+            provider: kind.clone(),
+            base_url: base_url.clone(),
+            api_key_env: api_key_env.clone(),
+            // Empty keeps any default the listed entry already carries; activation must
+            // not overwrite one endpoint's suggestion with another endpoint's model.
+            model: String::new(),
+            context_window: None,
+        });
         config.save()?;
         self.reload_config()?;
 
@@ -5302,6 +5572,222 @@ impl RuntimeHandle {
                 Err(err) => (Vec::new(), Some(err)),
             };
             inner.emit(RuntimeEvent::ModelsListed { models, error });
+        });
+    }
+
+    /// Add a provider to the configured list, without activating it and without touching
+    /// the model in force. `/provider`'s catalogue rows land here; `/models` then reads
+    /// this endpoint's models alongside every other added provider's, and choosing one of
+    /// them is what switches.
+    pub fn add_provider(&self, provider: crate::config::ConfiguredProvider) -> Result<()> {
+        let mut config = self.config();
+        config.upsert_provider(provider);
+        config.save()?;
+        self.reload_config()
+    }
+
+    /// Remove a provider from the configured list. Refuses the active provider (see
+    /// [`crate::config::Config::remove_provider`]) so the listing can never claim an
+    /// endpoint is gone while the process still runs on it.
+    pub fn remove_provider(&self, name: &str) -> Result<()> {
+        let mut config = self.config();
+        match config.remove_provider(name) {
+            Ok(true) => {
+                config.save()?;
+                self.reload_config()
+            }
+            Ok(false) => Err(RuntimeError::InvalidState(format!(
+                "no configured provider `{name}`"
+            ))),
+            Err(error) => Err(RuntimeError::InvalidState(error)),
+        }
+    }
+
+    /// Choose a model on another provider: switch the endpoint and the model together.
+    ///
+    /// This is `/models`' selection path. The endpoint triple is upserted into the
+    /// providers list and made active, then the choice goes through [`Self::set_model`]
+    /// so the session row, the journal and the persisted config move the same way a
+    /// same-endpoint switch moves them. One gap `set_model` cannot see: it skips the
+    /// provider rebuild when the live provider already carries this model name — right
+    /// within one endpoint, wrong across two that happen to share a name. When the
+    /// endpoint changed, the provider is rebuilt from the switched config here regardless,
+    /// and a rebuild that cannot start (no key yet) drops the stale slot rather than
+    /// leaving the old endpoint answering under the new name.
+    pub fn set_model_with_provider(
+        &self,
+        session: &SessionId,
+        provider: crate::config::ConfiguredProvider,
+        model: String,
+    ) -> Result<()> {
+        let model = model.trim().to_owned();
+        if model.is_empty() {
+            return Err(RuntimeError::InvalidState(
+                "a model name cannot be empty".into(),
+            ));
+        }
+        if self.inner.session(session).is_none() {
+            return Err(RuntimeError::SessionNotFound(session.clone()));
+        }
+        let provider = provider.normalized();
+        if provider.base_url.is_empty() {
+            return Err(RuntimeError::InvalidState(
+                "a provider without an endpoint cannot serve a model".into(),
+            ));
+        }
+        let before = self.config();
+        let endpoint_changed = before.provider != provider.provider
+            || before.base_url.trim_end_matches('/') != provider.base_url
+            || before.api_key_env != provider.api_key_env;
+        let rebuild_by_model = {
+            let slot = self
+                .inner
+                .provider
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            match slot.as_ref() {
+                None => true,
+                Some(live) => live.model() != model,
+            }
+        };
+
+        let mut config = before.clone();
+        config.activate_provider(&provider);
+        if endpoint_changed {
+            config.upsert_provider(provider.clone());
+        }
+        config.model = model.clone();
+        config.save()?;
+        *self.inner.config.write().unwrap_or_else(|e| e.into_inner()) = config;
+
+        self.set_model(session, model.clone())?;
+
+        if endpoint_changed && !rebuild_by_model {
+            let current = self.config();
+            let built = crate::provider::for_config(&current);
+            let mut slot = self.inner.provider.write().unwrap_or_else(|e| {
+                eprintln!("vikram: runtime provider lock rwlock poisoned; recovering");
+                e.into_inner()
+            });
+            match built {
+                Ok(Some(live)) => {
+                    *slot = Some(live);
+                    self.inner.emit(RuntimeEvent::Notice {
+                        level: NoticeLevel::Info,
+                        text: format!("provider connected for `{model}`; turns can start now"),
+                    });
+                }
+                _ => {
+                    *slot = None;
+                    self.inner.emit(RuntimeEvent::Notice {
+                        level: NoticeLevel::Warn,
+                        text: format!(
+                            "model set to `{model}` on {}; no provider could start there yet",
+                            provider.name
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Read every configured provider's model list and fold them into one aggregate.
+    ///
+    /// Providers are asked in parallel; each answer — models or its own failure — arrives
+    /// as its tagged row of the single [`RuntimeEvent::ModelsListed`] the surfaces already
+    /// handle, so one endpoint refusing never blanks the others. A successful listing is
+    /// cached per provider for two minutes (the same trust window `served_models` gives
+    /// the active endpoint's list); failures are not cached, so reopening `/models`
+    /// retries the provider that could not answer.
+    pub fn refresh_models_all(&self) {
+        let providers = self.config().configured_providers();
+        let inner = Arc::clone(&self.inner);
+        tokio::spawn(async move {
+            const TTL: std::time::Duration = std::time::Duration::from_secs(120);
+            type ListingCache = std::sync::Mutex<
+                std::collections::HashMap<String, (std::time::Instant, Vec<String>)>,
+            >;
+            static CACHE: std::sync::OnceLock<ListingCache> = std::sync::OnceLock::new();
+            let cache =
+                CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+            let listings = futures_util::future::join_all(providers.iter().map(|provider| {
+                let cache_key = format!(
+                    "{}\u{1e}{}\u{1e}{}",
+                    provider.provider, provider.base_url, provider.api_key_env
+                );
+                let cached = cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&cache_key)
+                    .filter(|(fetched, _)| fetched.elapsed() < TTL)
+                    .map(|(_, models)| models.clone());
+                async move {
+                    if let Some(models) = cached {
+                        return (provider.clone(), Ok(models));
+                    }
+                    let listing_base = if provider.provider == "anthropic" {
+                        format!("{}/v1", provider.base_url)
+                    } else {
+                        provider.base_url.clone()
+                    };
+                    let keyless =
+                        provider.api_key_env.trim().is_empty() && provider.provider != "anthropic";
+                    let result = if provider.base_url.trim().is_empty() {
+                        Err("no endpoint is configured (`base_url`)".to_owned())
+                    } else {
+                        match crate::config::Config::key_for_env(&provider.api_key_env)
+                            .or_else(|| keyless.then(String::new))
+                        {
+                            None => Err(format!(
+                                "no key found: `${}` is empty",
+                                provider.api_key_env
+                            )),
+                            Some(key) => {
+                                let mut attempt = 0u32;
+                                loop {
+                                    match crate::openai::list_models(&listing_base, &key).await {
+                                        Err(err)
+                                            if attempt == 0
+                                                && err.starts_with("could not reach") =>
+                                        {
+                                            attempt += 1;
+                                            tokio::time::sleep(std::time::Duration::from_millis(
+                                                400,
+                                            ))
+                                            .await;
+                                        }
+                                        outcome => break outcome,
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    if let Ok(models) = &result {
+                        cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(cache_key, (std::time::Instant::now(), models.clone()));
+                    }
+                    (provider.clone(), result)
+                }
+            }))
+            .await;
+            let listings: Vec<crate::providers::ProviderModelListing> = listings
+                .into_iter()
+                .map(
+                    |(provider, result)| crate::providers::ProviderModelListing {
+                        provider,
+                        result,
+                    },
+                )
+                .collect();
+            let models = crate::providers::aggregate_model_listings(&listings);
+            inner.emit(RuntimeEvent::ModelsListed {
+                models,
+                error: None,
+            });
         });
     }
 
@@ -5642,6 +6128,7 @@ impl RuntimeHandle {
             .lock()
             .expect("sessions lock")
             .retain(|s| s.id != session.id);
+        self.inner.forget_session_root(&session.id);
         // The close has to reach the store, or it only lasts until the process exits: startup
         // rehydrates every row that is still `active`, so a tab the operator dismissed came back on
         // the next launch. Nothing is deleted here — the row and its transcript stay, and
@@ -5734,6 +6221,7 @@ impl RuntimeHandle {
             .lock()
             .expect("sessions lock")
             .retain(|s| &s.id != session);
+        self.inner.forget_session_root(session);
         self.inner
             .emit(RuntimeEvent::SessionClosed(session.clone()));
         self.inner.dispatch_hook_journaled(
@@ -5789,7 +6277,9 @@ impl RuntimeHandle {
                 Vec::new()
             }
         };
-        hydrate_transcript(&live, records);
+        let (resume_tail, resume_recorded) =
+            hydrate_transcript(&live, records, self.inner.workspace.home());
+        apply_resume_tail(&self.inner, &live, resume_tail, resume_recorded);
         self.inner
             .sessions
             .lock()
@@ -5912,7 +6402,10 @@ impl RuntimeHandle {
                 Vec::new()
             }
         };
-        hydrate_transcript(&live, records);
+        // A fork replays the source's journal, so it takes the live continuation note for a
+        // mid-turn tail but journals no classification of its own: the source's resume already
+        // recorded it, and the copied journal's next append must continue its seqs.
+        let _ = hydrate_transcript(&live, records, self.inner.workspace.home());
         self.inner
             .sessions
             .lock()
@@ -6130,6 +6623,37 @@ impl RuntimeHandle {
                 .context
                 .delegation_budget_tokens,
         );
+        // Structured acceptance evidence, the same shape a worker brief carries:
+        // the parent's unfinished plan steps as acceptance criteria and its
+        // declared verify command, when either exists. Bounded per step/step count.
+        let mut structured = String::new();
+        if let Some(plan) = crate::tools::plan_for(&parent.id) {
+            let unfinished: Vec<String> = plan
+                .steps
+                .iter()
+                .filter(|step| step.status != crate::tools::PlanStatus::Done)
+                .take(10)
+                .map(|step| step.text.chars().take(200).collect())
+                .collect();
+            if !unfinished.is_empty() {
+                structured.push_str("\n\nAcceptance criteria (parent plan, unfinished steps):");
+                for step in &unfinished {
+                    structured.push_str(&format!("\n- {step}"));
+                }
+            }
+        }
+        if let Some(verify) = parent.verify_command().filter(|v| !v.trim().is_empty()) {
+            structured.push_str(&format!(
+                "\n\nVerify command: {}",
+                verify.chars().take(300).collect::<String>()
+            ));
+        }
+        let brief = match (brief, structured.is_empty()) {
+            (Some(brief), false) => Some(format!("{brief}{structured}")),
+            (Some(brief), true) => Some(brief),
+            (None, false) => Some(format!("[VIKRAM delegation brief]{structured}")),
+            (None, true) => None,
+        };
         if let Some(brief) = brief {
             let message = vikram_contracts::Message::text(
                 vikram_contracts::Role::System,
@@ -7478,6 +8002,22 @@ impl Drop for Runtime {
         // `shutdown` still stops the self-check, so a short-lived runtime (one daemon job) cannot
         // leave the task holding its stores. Non-blocking on purpose.
         self.handle.inner.begin_shutdown();
+        // Cancelling live turns is Drop's alone, not `begin_shutdown`'s: that flag is the soft
+        // half of shutdown (it only stops the self-check), and `RuntimeHandle::shutdown` layers
+        // the session cancels on top of it when shutdown is the caller's intent. Drop mirrors
+        // those cancels — without the status events — because a dropped runtime's turns would
+        // otherwise keep running as zombies holding `Arc<RuntimeInner>` (a tool parked in
+        // `spawn_blocking` settles its turn as cancelled at the next dispatch poll instead of
+        // outliving the runtime that owned it). Every lock taken here already recovers from
+        // poisoning (`session_list`, `BotManager::list`, `cancel_handle`) and `cancel()` is an
+        // atomic store, so this cannot panic while unwinding. `RuntimeHandle` deliberately has
+        // no `Drop`: it is cloned freely, and losing one clone must not cancel anyone's turn.
+        for session in self.handle.inner.session_list() {
+            session.cancel_handle().cancel();
+        }
+        for agent in self.handle.inner.bots.list() {
+            agent.cancel_handle().cancel();
+        }
     }
 }
 
@@ -7601,5 +8141,60 @@ mod direct_accessor_tests {
             "only the pending approval is reported"
         );
         assert_eq!(handle.approvals(), handle.snapshot().approvals);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn set_model_with_provider_switches_endpoint_and_model_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = crate::config::lock_security_env();
+        unsafe { std::env::set_var("VIKRAM_HOME", dir.path().join("home")) };
+        let runtime = Runtime::start(crate::config::Config {
+            model: "test-model".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            api_key_env: "OPENAI_API_KEY".into(),
+            workspace_root: Some(dir.path().to_path_buf()),
+            ..crate::config::Config::default()
+        })
+        .await
+        .unwrap();
+        let handle = runtime.handle();
+        let session = handle.create_session(Some("switch probe".into())).unwrap();
+
+        handle
+            .set_model_with_provider(
+                &session,
+                crate::config::ConfiguredProvider {
+                    name: "NVIDIA NIM".to_owned(),
+                    provider: "openai".to_owned(),
+                    base_url: "https://integrate.api.nvidia.com/v1".to_owned(),
+                    api_key_env: "NVIDIA_API_KEY".to_owned(),
+                    model: "z-ai/glm-5.3-flash".to_owned(),
+                    context_window: None,
+                },
+                "nvidia/nemotron-3.5-super-vl-120b-a12b".into(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            handle.inner.model(),
+            "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        );
+        let live = handle.config();
+        assert_eq!(live.base_url, "https://integrate.api.nvidia.com/v1");
+        assert_eq!(live.api_key_env, "NVIDIA_API_KEY");
+        assert_eq!(live.provider, "openai");
+        assert_eq!(live.model, "nvidia/nemotron-3.5-super-vl-120b-a12b");
+        assert!(
+            live.providers
+                .iter()
+                .any(|entry| entry.name == "NVIDIA NIM"),
+            "the switched-to provider stays configured: {:?}",
+            live.providers
+        );
+        let saved = crate::config::Config::load().unwrap();
+        assert_eq!(saved.base_url, live.base_url);
+        assert_eq!(saved.model, live.model);
+        assert_eq!(saved.providers, live.providers);
     }
 }

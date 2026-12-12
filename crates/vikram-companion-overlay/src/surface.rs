@@ -38,7 +38,7 @@ use smithay_client_toolkit::{
     delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
     delegate_registry, delegate_seat, delegate_shm, registry_handlers,
 };
-use vikram_companion::{CompanionState, Frame, Mood};
+use vikram_companion::{CompanionState, Emote, Frame, Mood};
 use vikram_link::wire::{ApprovalRow, EventKind, WireEvent};
 
 use crate::buffer;
@@ -391,6 +391,10 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
         input_key: None,
         cleared: false,
         last_mood: Mood::Neutral,
+        last_emote: Emote::None,
+        emote_changed_at: f32::NEG_INFINITY,
+        look_x: 0.0,
+        look_y: 0.0,
         tracker,
         cursor_note,
         output: None,
@@ -409,6 +413,9 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
         hits: panel::Hits::default(),
         input: Rect::default(),
         drag: None,
+        bubble_click: false,
+        button_down: false,
+        cursor_frozen: false,
         clicks: Clicks::default(),
         last_margins: None,
         pinned: match spec.mode {
@@ -540,6 +547,37 @@ fn tracking_mode_for(visible: bool, mode: Mode, pinned: bool, has_control: bool)
     }
 }
 
+/// Whether cursor-follow should hold still this frame because the pointer is near the sphere.
+///
+/// At follow equilibrium the pointer rests `radius + gap` from the centre — outside the grab
+/// rect (`radius + GRAB_MARGIN`) — so the sphere retreated from every press and could never be
+/// clicked or dragged. Within the same `radius + 60` reach that raises the proximity menu the
+/// sphere stops following instead, and the press lands on a still sphere. Hysteresis: once
+/// frozen it stays frozen out to 30 px further, so a pointer resting at the boundary does not
+/// make the sphere flicker between following and standing still. Ineligible frames (pinned,
+/// dragging, docked, not yet placed, no cursor sample) are never frozen.
+fn proximity_frozen(
+    frozen: bool,
+    eligible: bool,
+    cursor: Option<Point>,
+    centre: Point,
+    radius: f64,
+) -> bool {
+    if !eligible {
+        return false;
+    }
+    let Some(cursor) = cursor else {
+        return false;
+    };
+    let distance = (cursor.x - centre.x).hypot(cursor.y - centre.y);
+    let reach = radius + 60.0;
+    if frozen {
+        distance <= reach + 30.0
+    } else {
+        distance <= reach
+    }
+}
+
 /// Wayland `wl_surface.frame` and idle redraw pacer.
 #[derive(Clone, Copy, Debug)]
 struct FramePacer {
@@ -667,6 +705,14 @@ struct Overlay {
     cleared: bool,
     /// The mood drawn last frame, so a change can be stamped for the renderer's blend.
     last_mood: Mood,
+    /// The emote drawn last frame, and when it changed on the animation clock, so its fade-in
+    /// can be stamped the same way the mood's blend is.
+    last_emote: Emote,
+    emote_changed_at: f32,
+    /// The look drawn last frame, smoothed toward where the pointer is so the globe's gaze
+    /// travels instead of snapping with every cursor sample.
+    look_x: f32,
+    look_y: f32,
     tracker: Option<CursorTracker>,
     cursor_note: Option<String>,
     output: Option<wl_output::WlOutput>,
@@ -724,6 +770,15 @@ struct Overlay {
     input_key: Option<Vec<(i32, i32, i32, i32)>>,
     /// The drag in progress, when the left button is held on the sphere.
     drag: Option<Drag>,
+    /// The press in progress started on the bubble: a click (no travel) hands off to the
+    /// terminal on release, as a bubble press always did; travel makes it a drag instead.
+    bubble_click: bool,
+    /// The left button is down on this surface, as far as events delivered here (or a release
+    /// delivered anywhere) have said. A release that arrives off-surface still ends the drag.
+    button_down: bool,
+    /// Cursor mode: the pointer is near enough that the sphere has stopped following it, so it
+    /// can actually be pressed. Cleared by distance, by a pin, or by a drag.
+    cursor_frozen: bool,
     /// The last press of the sphere, for the double click that resets the pin.
     clicks: Clicks,
     /// The margins last sent to the compositor, so a frame that did not move the panel does not
@@ -806,68 +861,47 @@ impl Overlay {
         self.exit = true;
     }
 
-    /// State the surface's input region: the sphere's rect when a pointer can use it, nothing at
-    /// all otherwise.
+    /// State the surface's input region: every rect [`drag::region_rects`] names for this frame
+    /// — the sphere's grab rect when a pointer can use it, the whole panel while a drag owns it,
+    /// plus the bubble (tail included), the card's close cross and any visible menu rows.
     ///
-    /// Called before the first commit, on every pointer capability change, and again whenever the
-    /// panel is reconfigured, because a configure can change the surface's size and the sphere's
-    /// rect moves with it. It commits, so the region takes effect whether or not a frame is being
+    /// Called before the first commit, on every pointer capability change, whenever the panel is
+    /// reconfigured, and after every composed frame, so a bubble that appears or vanishes, a
+    /// bounce that lifts the sphere, or a menu that opens or closes restates the region the same
+    /// frame it is drawn. It commits, so the region takes effect whether or not a frame is being
     /// drawn — a hidden presence draws nothing.
     fn apply_input_region(&mut self) -> Result<(), String> {
-        let sphere = drag::sphere_input(self.panel, self.sphere_side, self.radius);
-        let mut rects = Vec::new();
-        let mut key = Vec::new();
-        // No pointer is no interaction: an empty region keeps the whole panel click-through.
-        if self.pointer.is_some() {
-            if self.drag.is_some() {
-                // A drag owns the whole panel until release. The hand leaves the sphere's small rect
-                // on the first few pixels; a compositor that routes motion by input region would
-                // otherwise stop sending it and the sphere would stall short of the edge.
-                let panel = Rect::new(0.0, 0.0, f64::from(self.panel.0), f64::from(self.panel.1));
-                rects.push(panel);
-                key.push((0, 0, self.panel.0 as i32, self.panel.1 as i32));
-            } else if sphere.w >= 1.0 && sphere.h >= 1.0 {
-                rects.push(sphere);
-                key.push((
-                    sphere.x.round() as i32,
-                    sphere.y.round() as i32,
-                    sphere.w.round() as i32,
-                    sphere.h.round() as i32,
-                ));
-            }
-        }
-        if self.menu_visible {
-            for row in self.hits.menu_rows.iter().flatten() {
-                rects.push(*row);
-                key.push((
-                    row.x.round() as i32,
-                    row.y.round() as i32,
-                    row.w.round() as i32,
-                    row.h.round() as i32,
-                ));
-            }
-        }
-        // The bubble takes clicks even with no composer open: it is the handoff into the
-        // terminal interface (see `pointer_press`). Same for the card's close cross.
-        if let Some(bubble) = self.hits.bubble {
-            rects.push(bubble);
-            key.push((
-                bubble.x.round() as i32,
-                bubble.y.round() as i32,
-                bubble.w.round() as i32,
-                bubble.h.round() as i32,
-            ));
-        }
-        if let Some(close) = self.hits.card_close {
-            rects.push(close);
-            key.push((
-                close.x.round() as i32,
-                close.y.round() as i32,
-                close.w.round() as i32,
-                close.h.round() as i32,
-            ));
-        }
-        self.input = sphere;
+        let menu_rows: Vec<Rect> = if self.menu_visible {
+            self.hits.menu_rows.iter().flatten().copied().collect()
+        } else {
+            Vec::new()
+        };
+        let lift = self.presence.lift(Instant::now());
+        let spec = drag::RegionSpec {
+            panel_size: self.panel,
+            sphere_side: self.sphere_side,
+            radius: self.radius,
+            lift,
+            has_pointer: self.pointer.is_some(),
+            dragging: self.drag.is_some(),
+            menu_visible: self.menu_visible,
+            bubble: self.hits.bubble,
+            card_close: self.hits.card_close,
+            menu_rows: &menu_rows,
+        };
+        let rects = drag::region_rects(&spec);
+        let key: Vec<(i32, i32, i32, i32)> = rects
+            .iter()
+            .map(|rect| {
+                (
+                    rect.x.round() as i32,
+                    rect.y.round() as i32,
+                    rect.w.round() as i32,
+                    rect.h.round() as i32,
+                )
+            })
+            .collect();
+        self.input = drag::grab_rect(self.panel, self.sphere_side, self.radius, lift);
         if self.input_key.as_ref() == Some(&key) {
             return Ok(());
         }
@@ -892,6 +926,7 @@ impl Overlay {
         // A press is the one input that can arrive while the sphere is faded out, so it is what
         // wakes the presence. Nothing else is needed for an entrance: `activity` starts one.
         self.presence.activity(Instant::now());
+        self.bubble_click = false;
         // The menu is hit-tested before the sphere: a row is a button, not a drag handle.
         if self.menu_visible {
             for (row, rect) in self.hits.menu_rows.iter().flatten().copied().enumerate() {
@@ -927,15 +962,22 @@ impl Overlay {
             return;
         }
         // A click on the bubble is the way in: focus the terminal the interface runs in
-        // (or open one). With the composer open the bubble is a text field instead.
+        // (or open one). The press starts a potential drag here too, tail included: travel
+        // makes it a drag, and a click that never travelled hands off on release instead (see
+        // `pointer_release`). With the composer open the bubble is a text field instead.
         if self.composer.is_none()
             && let Some(bubble) = self.hits.bubble
             && local.x >= bubble.x
             && local.x < bubble.x + bubble.w
             && local.y >= bubble.y
-            && local.y < bubble.y + bubble.h
+            && local.y < bubble.y + bubble.h + f64::from(panel::TAIL_PX)
         {
-            self.handoff();
+            self.bubble_click = true;
+            self.drag = Some(Drag::start(local));
+            if let Err(error) = self.apply_input_region() {
+                eprintln!("vikram-companion-overlay: {error}");
+            }
+            self.request_redraw();
             return;
         }
         // A click inside the composer is for the text field, never a drag.
@@ -944,7 +986,7 @@ impl Overlay {
             && local.x >= bubble.x
             && local.x < bubble.x + bubble.w
             && local.y >= bubble.y
-            && local.y < bubble.y + bubble.h
+            && local.y < bubble.y + bubble.h + f64::from(panel::TAIL_PX)
         {
             return;
         }
@@ -989,16 +1031,25 @@ impl Overlay {
         self.request_redraw();
     }
 
-    /// The left button came up, or the pointer left the surface mid-drag.
+    /// The left button came up on the sphere or the bubble — on this surface, or anywhere at
+    /// all: the frame handler ends the drag on a release delivered off-surface too.
     ///
-    /// A press that never moved is a click and pins nothing; a drag writes its drop point to the
-    /// pin file, so the next run can start there. Without a pointer grab (`zwp_pointer_constraints`
-    /// is not bound) no motion arrives outside the panel, so leaving ends the drag at the edge.
+    /// A press that never moved is a click and pins nothing: on the bubble it hands off to the
+    /// terminal, on the sphere it opens the menu. A drag writes its drop point to the pin file,
+    /// so the next run can start there. Leaving the surface is *not* a release — see
+    /// [`Self::pointer_leave`].
     fn pointer_release(&mut self) {
+        let bubble_click = std::mem::take(&mut self.bubble_click);
         let Some(drag) = self.drag.take() else {
             return;
         };
         if !drag.moved() {
+            if bubble_click {
+                // A bubble click that never travelled is the handoff, exactly as a bubble
+                // press behaved before a bubble press could become a drag.
+                self.handoff();
+                return;
+            }
             // A click without travel is the universal way in, for compositors where the global
             // pointer is not readable (hover is the Hyprland path).
             if self.control.is_some() && !self.menu_visible && self.composer.is_none() {
@@ -1014,6 +1065,33 @@ impl Overlay {
         }
         if let Some(centre) = self.pinned {
             self.save_pin(centre);
+        }
+        self.request_redraw();
+    }
+
+    /// The pointer left the surface. A drag that has travelled survives it: the sphere sits in
+    /// the panel's bottom-right corner, so dragging right or down outruns the panel edge within
+    /// a few pixels of frame lag, and ending the drag there made most real drags die at the
+    /// edge, a few pixels from where they started. The panel (and `pinned`) does not move while
+    /// the pointer is outside, so the next enter — delivered to `pointer_motion` like any
+    /// motion — resumes it at exactly the hand's position.
+    ///
+    /// A press that never travelled is an aborted click, not a drag and not a menu: it is
+    /// cancelled outright, and the input region shrinks back to the sphere's rect.
+    fn pointer_leave(&mut self) {
+        let Some(drag) = self.drag else {
+            return;
+        };
+        if drag.moved() {
+            self.presence.activity(Instant::now());
+            return;
+        }
+        self.drag = None;
+        self.bubble_click = false;
+        self.button_down = false;
+        self.clicks.cancel();
+        if let Err(error) = self.apply_input_region() {
+            eprintln!("vikram-companion-overlay: {error}");
         }
         self.request_redraw();
     }
@@ -1089,7 +1167,10 @@ impl Overlay {
             command.process_group(0);
         }
         match command.spawn() {
-            Ok(_) => true,
+            Ok(child) => {
+                reap_in_background(child);
+                true
+            }
             Err(error) => {
                 eprintln!("vikram-companion-overlay: cannot open {url} ({error})");
                 false
@@ -1126,11 +1207,16 @@ impl Overlay {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
-        if let Err(error) = command.spawn() {
-            eprintln!(
-                "vikram-companion-overlay: cannot open {} ({error})",
-                terminal.display()
-            );
+        match command.spawn() {
+            Ok(child) => {
+                reap_in_background(child);
+            }
+            Err(error) => {
+                eprintln!(
+                    "vikram-companion-overlay: cannot open {} ({error})",
+                    terminal.display()
+                );
+            }
         }
     }
 
@@ -1371,7 +1457,10 @@ impl Overlay {
         // hidden presence costs nothing however long the last answer was. Nothing below the hidden
         // return runs while hidden — no typing head, no window, no buffers, no margins.
         let now_ms = bridge::now_ms();
-        let busy = presence::busy(self.link_state.as_ref(), self.stream.open(now_ms), now_ms);
+        // A hand holding the sphere still counts as busy: motion events refresh the idle clock,
+        // a held-still drag sends none, and the sphere must not fade out from under the hand.
+        let busy = presence::busy(self.link_state.as_ref(), self.stream.open(now_ms), now_ms)
+            || self.drag.is_some();
         let presence = self.presence.observe(now, busy);
 
         if let Some(tracker) = &self.tracker {
@@ -1419,15 +1508,39 @@ impl Overlay {
             self.radius,
             &mut self.side_memory,
         );
+        // Cursor mode stops following once the pointer is near enough to press the sphere (see
+        // `proximity_frozen`): at follow equilibrium the pointer rests `radius + gap` from the
+        // centre, outside the grab rect, so the sphere evaded every press. Frozen, it stands
+        // still for the press; a drag then pins it where it was dropped.
+        self.cursor_frozen = proximity_frozen(
+            self.cursor_frozen,
+            self.mode == Mode::Cursor
+                && self.pinned.is_none()
+                && self.drag.is_none()
+                && self.placed,
+            cursor,
+            self.sphere_centre(),
+            self.radius,
+        );
         // A pin outranks the mode: docked placement at the saved spot, or at the spot a drag just
-        // dropped the sphere on. The centre is clamped first so the whole panel stays on the
-        // output even when the monitors changed under an older pin.
-        let (target, mode) = match self.pinned {
-            Some(centre) => (
-                drag::clamp_centre(centre, self.config.window, self.panel, screen),
-                Mode::Docked,
-            ),
-            None => (placement.rect.centre(), placement.mode),
+        // dropped the sphere on. A drag in progress or the proximity freeze outranks cursor
+        // placement next: the sphere stays at the centre of the panel it already has until the
+        // hand moves it (see `drag::anchor_centre`). The centre is clamped first so the whole
+        // sphere stays on the output even when the monitors changed under an older pin.
+        let hold = self.drag.is_some() || self.cursor_frozen;
+        let target = drag::anchor_centre(
+            self.pinned,
+            hold,
+            self.window,
+            placement.rect.centre(),
+            self.config.window,
+            self.panel,
+            screen,
+        );
+        let mode = if self.pinned.is_some() {
+            Mode::Docked
+        } else {
+            placement.mode
         };
         if mode != self.placed_mode {
             // A mode change — the launch flag, a pin, or cursor mode degrading to docked because
@@ -1552,6 +1665,20 @@ impl Overlay {
         state.entrance = self.presence.entrance().render();
         state.entrance_t = presence.entrance_t;
         state.reduced_motion = self.reduced_motion;
+        // The emote's fade-in is stamped on the animation clock, like the mood blend above.
+        if state.emote != self.last_emote {
+            self.last_emote = state.emote;
+            self.emote_changed_at = t;
+        }
+        state.emote_t = bridge::emote_fade(t, self.emote_changed_at);
+        // The globe looks at the pointer: the raw look, smoothed per drawn frame so the gaze
+        // travels toward the cursor instead of teleporting with each Hyprland sample. No
+        // pointer sample (non-Hyprland wlroots) decays the look back to straight ahead.
+        let (look_x, look_y) = layout::look_at(position, cursor);
+        self.look_x += (look_x - self.look_x) * 0.3;
+        self.look_y += (look_y - self.look_y) * 0.3;
+        state.look_x = self.look_x;
+        state.look_y = self.look_y;
         // The voice envelopes are the host's, not the feed's: `vikram companion` raises them from
         // its speaker and ears threads, and a run with no audio leaves both at zero. Read every
         // frame so a level that drops mid-word is seen on the next one.
@@ -1905,6 +2032,20 @@ fn margins_for(panel: Rect, screen: Rect) -> (i32, i32) {
     (top, left)
 }
 
+/// Wait for a detached child on a thread of its own, so it does not linger as a zombie
+/// under this long-lived process. The child keeps its own process group (set by the
+/// caller), so reaping it here never hangs the overlay on a terminal the operator is
+/// still using. `None` when the thread itself could not start: the child is dropped,
+/// which is the pre-existing behaviour.
+fn reap_in_background(
+    mut child: std::process::Child,
+) -> Option<std::thread::JoinHandle<std::io::Result<std::process::ExitStatus>>> {
+    std::thread::Builder::new()
+        .name("vikram-companion-child".to_owned())
+        .spawn(move || child.wait())
+        .ok()
+}
+
 /// The bytes a buffer pool needs for `panel`, or `None` when the product does not fit in a
 /// `usize`. Checked so a huge side cannot wrap into a small allocation the compositor is then
 /// asked to display.
@@ -2156,6 +2297,8 @@ impl SeatHandler for Overlay {
         {
             pointer.release();
             self.drag = None;
+            self.bubble_click = false;
+            self.button_down = false;
             self.clicks.cancel();
             // Back to a wholly click-through panel: there is no longer anything that could use a
             // press.
@@ -2248,6 +2391,16 @@ impl PointerHandler for Overlay {
         events: &[PointerEvent],
     ) {
         for event in events {
+            // A left release ends the drag wherever the compositor delivers it. Without an
+            // implicit button grab a release off-surface arrives against the surface now under
+            // the pointer; dropping it on the surface filter left the drag alive on hover.
+            if matches!(event.kind, PointerEventKind::Release { button, .. } if button == BTN_LEFT)
+                && (self.button_down || self.drag.is_some())
+            {
+                self.button_down = false;
+                self.pointer_release();
+                continue;
+            }
             if &event.surface != self.layer.wl_surface() {
                 continue;
             }
@@ -2256,15 +2409,18 @@ impl PointerHandler for Overlay {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     self.pointer_motion(local);
                 }
-                // Only the left button moves the sphere; a right click on it does nothing, and
-                // keeps falling through to nothing rather than opening a menu there is not one of.
+                // Only the left button moves the sphere; a right click on it does nothing (the
+                // options a right-click seems to raise are the proximity menu, which needs no
+                // button at all), and there is no menu here for it to open instead.
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                    self.button_down = true;
                     self.pointer_press(local);
                 }
                 PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                    self.button_down = false;
                     self.pointer_release();
                 }
-                PointerEventKind::Leave { .. } => self.pointer_release(),
+                PointerEventKind::Leave { .. } => self.pointer_leave(),
                 _ => {}
             }
         }
@@ -2611,6 +2767,20 @@ mod tests {
     }
 
     #[test]
+    fn a_detached_child_is_reaped_in_the_background() {
+        let child = std::process::Command::new("true")
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .expect("true runs");
+        let reaper = reap_in_background(child).expect("the reaper thread starts");
+        let status = reaper
+            .join()
+            .expect("the reaper reports")
+            .expect("wait succeeds");
+        assert!(status.success(), "true exits 0: {status}");
+    }
+
+    #[test]
     fn the_margin_cache_sends_a_request_only_when_the_position_moves() {
         let mut last = None;
         assert!(
@@ -2734,6 +2904,40 @@ mod tests {
         pacer.on_frame_done();
         assert!(pacer.should_draw_on_frame_callback(FrameActivity::IdleAmbient));
         assert!(pacer.should_draw(t0 + FRAME_INTERVAL, FrameActivity::IdleAmbient, true));
+    }
+
+    #[test]
+    fn the_sphere_freezes_within_menu_reach_so_a_cursor_mode_press_can_land() {
+        // Cursor-follow equilibrium puts the pointer `radius + gap` (73 px at the default
+        // radius) from the centre, outside the grab rect — the sphere could never be pressed.
+        // Within `radius + 60` it holds still instead, hysteresis keeping the boundary steady.
+        let centre = Point::new(1000.0, 500.0);
+        let radius = 51.0;
+        let at = |distance: f64| Some(Point::new(centre.x + distance, centre.y));
+        assert!(
+            proximity_frozen(false, true, at(radius + 60.0), centre, radius),
+            "at the reach the sphere stops following"
+        );
+        assert!(
+            !proximity_frozen(false, true, at(radius + 61.0), centre, radius),
+            "outside the reach it still follows"
+        );
+        assert!(
+            proximity_frozen(true, true, at(radius + 85.0), centre, radius),
+            "once frozen it stays frozen past the entry reach (hysteresis)"
+        );
+        assert!(
+            !proximity_frozen(true, true, at(radius + 95.0), centre, radius),
+            "and releases 30 px further out, resuming follow"
+        );
+        assert!(
+            !proximity_frozen(false, false, at(0.0), centre, radius),
+            "ineligible (pinned, dragging, docked) never freezes"
+        );
+        assert!(
+            !proximity_frozen(true, true, None, centre, radius),
+            "no cursor sample means no freeze"
+        );
     }
 
     #[test]

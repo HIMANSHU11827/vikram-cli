@@ -8,7 +8,7 @@
 //! and a suggested first model. No secret is ever stored here; a preset carries the
 //! variable's name exactly like `config.api_key_env` does.
 
-use crate::config::Config;
+use crate::config::{Config, ConfiguredProvider};
 
 /// One row of [`PROVIDER_PRESETS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -320,6 +320,118 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     },
 ];
 
+/// Separates the fields of one aggregated model listing (see [`encode_listed_model`]). A
+/// control character no endpoint, provider name or model id contains, so splitting is exact.
+pub const MODEL_LISTING_SEPARATOR: char = '\u{1e}';
+
+/// One row of an aggregated `/models` listing, decoded: a model a provider serves, or the
+/// reason that provider's models could not be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedModel {
+    pub provider_name: String,
+    /// Provider kind (`openai` / `anthropic`): where a chosen model must be sent.
+    pub provider: String,
+    pub base_url: String,
+    pub api_key_env: String,
+    /// The model id. Empty exactly when `error` is `Some`.
+    pub model: String,
+    /// Why this provider's listing failed. One provider failing never blanks the others:
+    /// it arrives as its own row and the rest of the aggregate still lists.
+    pub error: Option<String>,
+}
+
+/// Encode one served model under its provider, so an aggregate list of plain strings (the
+/// shape [`crate::types::RuntimeEvent::ModelsListed`] already carries to every surface)
+/// still says which endpoint a choice must switch to. The picker shows the model and the
+/// provider name; the value it hands back is this string, decoded by the host that switches.
+pub fn encode_listed_model(provider: &ConfiguredProvider, model: &str) -> String {
+    let provider = provider.clone().normalized();
+    [
+        provider.name.as_str(),
+        provider.provider.as_str(),
+        provider.base_url.as_str(),
+        provider.api_key_env.as_str(),
+        model.trim(),
+        "",
+    ]
+    .join(&MODEL_LISTING_SEPARATOR.to_string())
+}
+
+/// Encode one provider's listing failure as a row of the same aggregate.
+pub fn encode_listing_error(provider: &ConfiguredProvider, error: &str) -> String {
+    let provider = provider.clone().normalized();
+    [
+        provider.name.as_str(),
+        provider.provider.as_str(),
+        provider.base_url.as_str(),
+        provider.api_key_env.as_str(),
+        "",
+        error.trim(),
+    ]
+    .join(&MODEL_LISTING_SEPARATOR.to_string())
+}
+
+/// Decode a string from [`encode_listed_model`] / [`encode_listing_error`]. `None` for a
+/// plain model id from a single-endpoint listing, which carries no provider to switch to.
+pub fn decode_listed_model(raw: &str) -> Option<ListedModel> {
+    let mut parts = raw.split(MODEL_LISTING_SEPARATOR);
+    let provider_name = parts.next()?.to_owned();
+    let provider = parts.next()?.to_owned();
+    let base_url = parts.next()?.to_owned();
+    let api_key_env = parts.next()?.to_owned();
+    let model = parts.next()?.to_owned();
+    let error = parts.next()?.to_owned();
+    if parts.next().is_some() || (model.is_empty() && error.is_empty()) {
+        return None;
+    }
+    Some(ListedModel {
+        provider_name,
+        provider,
+        base_url,
+        api_key_env,
+        model,
+        error: (!error.is_empty()).then_some(error),
+    })
+}
+
+/// One provider's model listing attempt, before aggregation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderModelListing {
+    pub provider: ConfiguredProvider,
+    pub result: Result<Vec<String>, String>,
+}
+
+/// Fold every provider's listing into the one string list `/models` shows: each provider's
+/// models under its own tag, in provider order, duplicates within a provider removed, and a
+/// failure as that provider's error row — never as silence, and never at the cost of the
+/// providers that did answer.
+pub fn aggregate_model_listings(listings: &[ProviderModelListing]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for listing in listings {
+        match &listing.result {
+            Ok(models) => {
+                for model in models {
+                    let model = model.trim();
+                    if model.is_empty() {
+                        continue;
+                    }
+                    let encoded = encode_listed_model(&listing.provider, model);
+                    if !out.contains(&encoded) {
+                        out.push(encoded);
+                    }
+                }
+            }
+            Err(error) => {
+                let encoded = encode_listing_error(&listing.provider, error);
+                if !out.contains(&encoded) {
+                    out.push(encoded);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Look a preset up by id, ignoring case and surrounding whitespace.
 pub fn provider_preset(id: &str) -> Option<&'static ProviderPreset> {
     let id = id.trim();
@@ -474,5 +586,71 @@ mod tests {
         provider_preset("anthropic").unwrap().apply(&mut config);
         assert_eq!(config.provider, "anthropic");
         assert_eq!(config.base_url, "https://api.anthropic.com");
+    }
+
+    fn provider(name: &str, base_url: &str, api_key_env: &str) -> ConfiguredProvider {
+        ConfiguredProvider {
+            name: name.to_owned(),
+            provider: "openai".to_owned(),
+            base_url: base_url.to_owned(),
+            api_key_env: api_key_env.to_owned(),
+            model: String::new(),
+            context_window: None,
+        }
+    }
+
+    #[test]
+    fn aggregation_keeps_a_failing_provider_as_its_own_error_row() {
+        let opencode = provider(
+            "OpenCode Go",
+            "https://opencode.ai/inference/go/openai/v1",
+            "OPENCODE_API_KEY",
+        );
+        let nvidia = provider(
+            "NVIDIA NIM",
+            "https://integrate.api.nvidia.com/v1",
+            "NVIDIA_API_KEY",
+        );
+        let listings = vec![
+            ProviderModelListing {
+                provider: opencode.clone(),
+                result: Ok(vec![
+                    "glm-5.3-flash".to_owned(),
+                    "glm-5.3-flash".to_owned(),
+                    "kimi-k3".to_owned(),
+                ]),
+            },
+            ProviderModelListing {
+                provider: nvidia.clone(),
+                result: Err("could not reach https://integrate.api.nvidia.com/v1/models".to_owned()),
+            },
+        ];
+        let aggregated = aggregate_model_listings(&listings);
+        assert_eq!(
+            aggregated.len(),
+            3,
+            "two models (deduped) plus one error row: {aggregated:?}"
+        );
+
+        let first = decode_listed_model(&aggregated[0]).expect("tagged listing");
+        assert_eq!(first.provider_name, "OpenCode Go");
+        assert_eq!(first.base_url, "https://opencode.ai/inference/go/openai/v1");
+        assert_eq!(first.api_key_env, "OPENCODE_API_KEY");
+        assert_eq!(first.model, "glm-5.3-flash");
+        assert_eq!(first.error, None);
+
+        let failed = decode_listed_model(&aggregated[2]).expect("error row is tagged too");
+        assert_eq!(failed.provider_name, "NVIDIA NIM");
+        assert_eq!(failed.model, "");
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("could not reach https://integrate.api.nvidia.com/v1/models")
+        );
+        assert_eq!(failed.base_url, nvidia.base_url);
+
+        assert!(
+            decode_listed_model("gpt-4o").is_none(),
+            "a plain single-endpoint listing decodes as untagged, not as a providerless row"
+        );
     }
 }

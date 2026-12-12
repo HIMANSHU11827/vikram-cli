@@ -14,7 +14,9 @@
 //! `Meta` tools — is still findable by name and by purpose.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 use vikram_contracts::{ActionKind, PermissionRequest, SideEffect, Trust, VikramError};
@@ -217,7 +219,10 @@ const REFINEMENTS: &[Refinement] = &[
                       result with `worker.collect`. It cannot see this session, so the brief must \
                       stand alone. Use it for work that is separable, not for what needs this talk. \
                       `worker.status`/`worker.list` watch it, `worker.resume` continues a partial \
-                      one, `worker.stop` ends a stuck one.",
+                      one, `worker.stop` ends a stuck one. Optional `preset` (`explore`|`plan`|\
+                      `verify`) fills empty tool_allowlist/boundary/output_format/\
+                      acceptance_criteria with registry-derived read-only defaults (verify also \
+                      allows shell.run/verify/build.run/test.run); unknown names are refused.",
         params: &[
             (
                 "objective",
@@ -244,6 +249,11 @@ const REFINEMENTS: &[Refinement] = &[
                 "shell check the runtime runs after it reports done; non-zero resumes it once with the output, then degrades",
             ),
             ("max_turns", "turn budget before it is marked partial"),
+            (
+                "preset",
+                "role preset filling absent fields: explore/plan read-only, verify adds \
+                 shell.run/verify/build/test with a PASS/FAIL verdict; explicit fields win",
+            ),
         ],
     },
     Refinement {
@@ -715,19 +725,24 @@ pub(crate) fn refine(mut spec: ToolSpec) -> ToolSpec {
 pub(crate) struct ToolSearch {
     tools: Arc<Mutex<BTreeMap<String, Arc<dyn Tool>>>>,
     disabled: Arc<Mutex<HashSet<String>>>,
-    sticky: Arc<Mutex<BTreeSet<String>>>,
+    /// Sticky tools stamped with the admission round they were last found or
+    /// called in, so `families::admit` can demote the long-unused ones.
+    sticky: Arc<Mutex<BTreeMap<String, u64>>>,
+    admission_rounds: Arc<AtomicU64>,
 }
 
 impl ToolSearch {
     pub(crate) fn new(
         tools: Arc<Mutex<BTreeMap<String, Arc<dyn Tool>>>>,
         disabled: Arc<Mutex<HashSet<String>>>,
-        sticky: Arc<Mutex<BTreeSet<String>>>,
+        sticky: Arc<Mutex<BTreeMap<String, u64>>>,
+        admission_rounds: Arc<AtomicU64>,
     ) -> Self {
         Self {
             tools,
             disabled,
             sticky,
+            admission_rounds,
         }
     }
 
@@ -846,8 +861,9 @@ impl Tool for ToolSearch {
         let promoted = matches.len().min(PROMOTED);
         {
             let mut sticky = self.sticky.lock().expect("sticky lock");
+            let round = self.admission_rounds.load(Ordering::Relaxed);
             for spec in matches.iter().take(promoted) {
-                sticky.insert(spec.name.clone());
+                sticky.insert(spec.name.clone(), round);
             }
         }
         // The compact answer is the point: a match's schema is already on its way with the next

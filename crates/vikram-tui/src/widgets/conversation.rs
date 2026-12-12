@@ -2409,6 +2409,9 @@ fn push_activity(
             Some(false) => (theme.cross().to_owned(), Style::default().fg(theme.error)),
         },
         ActivityKind::Notice => (theme.bullet().to_owned(), theme.secondary()),
+        // A recovered error stays in the transcript as an error, but dimmed: the failure
+        // happened, and the suffix on its text says it no longer stands.
+        ActivityKind::Error if activity.recovered() => (theme.cross().to_owned(), theme.muted()),
         ActivityKind::Error => (theme.cross().to_owned(), Style::default().fg(theme.error)),
         ActivityKind::Agent => (theme.subagents_glyph().to_owned(), theme.secondary()),
     };
@@ -3827,6 +3830,62 @@ mod tests {
         assert!(
             all.contains("after retries"),
             "an error is never folded to its first line: {all}"
+        );
+    }
+
+    #[test]
+    fn a_recovered_error_draws_dimmed_and_a_live_one_stays_red() {
+        let app = App::new(false);
+        let mut session = sample_session();
+        session.messages.push(Message::user("go"));
+        session.activity.push(Activity {
+            kind: ActivityKind::Error,
+            text: "provider rejected the request: out of credit — recovered".into(),
+            call: None,
+            ok: Some(true),
+            expanded: false,
+        });
+        session.activity.push(Activity {
+            kind: ActivityKind::Error,
+            text: "provider still unreachable".into(),
+            call: None,
+            ok: Some(false),
+            expanded: false,
+        });
+        let theme = Theme::new(false);
+        let lines = shown(&app, &mut session, 76, &theme);
+        let all = transcript(&lines).join("\n");
+
+        assert!(all.contains("out of credit — recovered"), "{all}");
+        assert!(all.contains("provider still unreachable"), "{all}");
+
+        let line_with = |needle: &str| {
+            lines
+                .iter()
+                .find(|line| text_of(line).contains(needle))
+                .unwrap_or_else(|| panic!("no line containing {needle:?}: {all}"))
+        };
+        let recovered = line_with("out of credit");
+        assert!(
+            recovered
+                .spans
+                .iter()
+                .any(|span| span.style.fg == theme.muted().fg),
+            "the recovered error is dimmed, not red: {all}"
+        );
+        assert!(
+            !recovered
+                .spans
+                .iter()
+                .any(|span| span.style.fg == Some(theme.error)),
+            "a recovered error must not wear the live error colour: {all}"
+        );
+        let live = line_with("provider still unreachable");
+        assert!(
+            live.spans
+                .iter()
+                .any(|span| span.style.fg == Some(theme.error)),
+            "an unresolved error stays red: {all}"
         );
     }
 

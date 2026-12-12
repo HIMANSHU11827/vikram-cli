@@ -5,9 +5,9 @@
 //! observations and the UI tick are three independent sources.
 
 use std::io::{self, IsTerminal, Stdout, Write};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crossterm::event::{
@@ -679,6 +679,67 @@ impl TuiBackend {
         }
     }
 
+    /// `/models` selection: switch endpoint and model together. A hub host has no
+    /// combined route, so its two existing calls are made in switch order — endpoint
+    /// first, then the model on it.
+    fn set_model_with_provider(
+        &self,
+        session: &SessionId,
+        provider: vikram_runtime::config::ConfiguredProvider,
+        model: String,
+    ) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.set_model_with_provider(session, provider, model),
+            Self::Hub(client) => {
+                client
+                    .set_provider(
+                        &provider.base_url,
+                        &provider.api_key_env,
+                        &provider.provider,
+                    )
+                    .map_err(hub_err)?;
+                client.set_model(session, &model).map_err(hub_err)
+            }
+        }
+    }
+
+    /// Add a provider to the configured list without activating it. The hub route set has
+    /// no add-provider call, so a remote host's list is edited in the shared config file
+    /// (the same file `config()` already reads fresh for a hub) and then reloaded there.
+    fn add_provider(
+        &self,
+        provider: vikram_runtime::config::ConfiguredProvider,
+    ) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.add_provider(provider),
+            Self::Hub(client) => {
+                let mut config = Config::load()?;
+                config.upsert_provider(provider);
+                config.save()?;
+                client.reload_config().map_err(hub_err)
+            }
+        }
+    }
+
+    fn remove_provider(&self, name: &str) -> vikram_runtime::Result<()> {
+        match self {
+            Self::Local(handle) => handle.remove_provider(name),
+            Self::Hub(client) => {
+                let mut config = Config::load()?;
+                match config.remove_provider(name) {
+                    Ok(true) => {
+                        config.save()?;
+                        client.reload_config().map_err(hub_err)
+                    }
+                    Ok(false) => Err(vikram_runtime::RuntimeError::InvalidState(format!(
+                        "no configured provider `{name}`"
+                    ))),
+                    Err(error) => Err(vikram_runtime::RuntimeError::InvalidState(error)),
+                }
+            }
+        }
+    }
+
     fn config(&self) -> Config {
         match self {
             Self::Local(handle) => handle.config(),
@@ -694,9 +755,13 @@ impl TuiBackend {
         }
     }
 
-    fn refresh_models(&self) {
+    /// The aggregated `/models` read: every configured provider's listing in one answer.
+    /// A hub host only knows its active endpoint's list (its route set predates provider
+    /// lists), so a hub session keeps the single-endpoint listing — plain model ids the
+    /// picker reads as untagged — rather than pretending to aggregate.
+    fn refresh_models_all(&self) {
         match self {
-            Self::Local(handle) => handle.refresh_models(),
+            Self::Local(handle) => handle.refresh_models_all(),
             Self::Hub(client) => {
                 let _ = client.refresh_models();
             }
@@ -1228,7 +1293,10 @@ async fn event_loop(terminal: &mut Term, app: &mut App, handle: &TuiBackend) -> 
 
     // A companion turned on in an earlier session comes back with the interface that asked for
     // it. When it cannot, the notice names the reason and the sphere stays off. Attached, the
-    // companion belongs to the hosting surface: nothing to restore here.
+    // companion belongs to the hosting surface: nothing to restore here. A restored sphere
+    // deliberately does not claim voice: like a saved `voice.json`, it is remembered state,
+    // and opening the microphone is this session's explicit act — `/companion on` (the
+    // already-on placement) or `/voice` claims it then.
     if let Some(local) = handle.local()
         && let Some(err) = crate::settings::restore(local)
     {
@@ -1259,6 +1327,13 @@ async fn event_loop(terminal: &mut Term, app: &mut App, handle: &TuiBackend) -> 
                 toggle_voice_mode(app, &voice_mode_tx, &mut voice_mode);
                 continue;
             }
+            // A `/companion` action elsewhere in the dispatcher reports its outcome here,
+            // where the voice worker lives: the companion turning on brings the whole voice
+            // stack up with it, and turning it off releases only a worker it claimed.
+            if let UiCommand::CompanionVoiceSync { on } = command {
+                sync_voice_with_companion(app, &voice_mode_tx, &mut voice_mode, on);
+                continue;
+            }
             // The companion is a process, not a value: the key stops whatever sphere is on screen,
             // or draws the next placement when none is. Handled here because starting it needs the
             // runtime handle and the notice belongs on the same turn as the key.
@@ -1279,6 +1354,15 @@ async fn event_loop(terminal: &mut Term, app: &mut App, handle: &TuiBackend) -> 
                             },
                             text,
                         );
+                        // The key that brings the sphere up brings the voice stack with it;
+                        // a failed start reports `false`, so no worker is claimed for a
+                        // sphere that never appeared (see `sync_voice_with_companion`).
+                        sync_voice_with_companion(
+                            app,
+                            &voice_mode_tx,
+                            &mut voice_mode,
+                            ok && target.is_on(),
+                        );
                     }
                     None => app.push_notice(
                         NoticeLevel::Warn,
@@ -1289,7 +1373,10 @@ async fn event_loop(terminal: &mut Term, app: &mut App, handle: &TuiBackend) -> 
             }
             // A new turn is the operator talking over the answer. Stop the speaker first so the
             // microphone is free by the time the next reply is ready to be read.
-            if matches!(command, UiCommand::Submit { .. }) {
+            if matches!(command, UiCommand::Submit { .. } | UiCommand::Cancel { .. }) {
+                // A cancel (Esc/Ctrl+C stopping the turn) flushes the live speech queue
+                // the same way a typed submit does: the pending sentences are dropped,
+                // not read out behind the operator's stop.
                 hush(&mut voice_mode);
             }
             execute(handle, app, command);
@@ -1666,18 +1753,27 @@ struct VoiceMode {
     spoke: bool,
     /// How to stop the reply that is playing now, once the worker has handed its handle over.
     speaking: Option<vikram_voice::CancelToken>,
+    /// Whether the running worker was started by the companion turning on, rather than by an
+    /// explicit `/voice`. This provenance is the whole of [`sync_voice_with_companion`]'s
+    /// contract: companion-off stops the worker only when this is set, so a voice session the
+    /// operator turned on before `/companion` stays exactly as they set it. Every path that
+    /// ends the worker (stop, failure) clears it.
+    companion_claimed: bool,
 }
 
-/// Turn hands-free voice mode on or off. The worker owns the microphone and the model for the whole
-/// mode, so a session is not reopened for every utterance.
-fn toggle_voice_mode(app: &mut App, events: &Sender<VoiceEvent>, mode: &mut VoiceMode) {
-    if let Some(jobs) = mode.jobs.take() {
-        let _ = jobs.send(VoiceJob::Stop);
-        mode.awaiting = None;
-        app.voice_mode = false;
-        app.push_notice(NoticeLevel::Info, "voice mode off");
-        return;
-    }
+/// Start hands-free voice mode: the worker thread, the saved `enabled = true`, and the
+/// notice belong to the caller, because `/voice` and the companion announce the same start
+/// in different words. What does not differ is the start itself — the worker loads the
+/// operator's saved `voice.json` (model, devices, gate), so STT/VAD listening and TTS are
+/// exactly the session `/voice` has always opened.
+///
+/// The returned `Err` is only the save of `enabled = true` going wrong, already reported as
+/// a warning here; the mode still starts, on the settings it loaded.
+fn start_voice_mode(
+    app: &mut App,
+    events: &Sender<VoiceEvent>,
+    mode: &mut VoiceMode,
+) -> Result<std::path::PathBuf, String> {
     let (job_tx, job_rx) = std::sync::mpsc::channel::<VoiceJob>();
     let events = events.clone();
     app.voice_mode = true;
@@ -1692,22 +1788,139 @@ fn toggle_voice_mode(app: &mut App, events: &Sender<VoiceEvent>, mode: &mut Voic
         }
     };
     config.enabled = true;
-    let notice = match config.save() {
+    let saved = config.save().map_err(|err| {
+        app.push_notice(
+            NoticeLevel::Warn,
+            format!("voice: enabled=true not saved: {err}"),
+        );
+        err.to_string()
+    });
+    mode.jobs = Some(job_tx);
+    std::thread::spawn(move || voice_worker(job_rx, events));
+    saved
+}
+
+/// Stop the voice worker, if one is running, and unclaim it. The notice is this function's:
+/// every way the mode ends in front of the operator — `/voice` again, or the companion that
+/// claimed it going away — is the same sentence.
+fn stop_voice_mode(app: &mut App, mode: &mut VoiceMode) {
+    mode.companion_claimed = false;
+    let Some(jobs) = mode.jobs.take() else {
+        return;
+    };
+    // Leaving the mode flushes live speech at once; the queued Stop then ends the
+    // worker thread itself.
+    hush(mode);
+    let _ = jobs.send(VoiceJob::Stop);
+    mode.awaiting = None;
+    app.voice_mode = false;
+    // A partial still on screen is a guess with no final behind it now: roll the
+    // draft back to whatever was typed before the utterance.
+    app.cancel_voice_partial();
+    app.push_notice(NoticeLevel::Info, "voice mode off");
+}
+
+/// Turn hands-free voice mode on or off. The worker owns the microphone and the model for the whole
+/// mode, so a session is not reopened for every utterance.
+///
+/// An explicit `/voice` takes manual ownership either way: turning the mode on with it is the
+/// operator's own session (never the companion's to stop later), and turning it off unclaims
+/// a companion-started session, so companion-off afterwards has nothing left to stop.
+fn toggle_voice_mode(app: &mut App, events: &Sender<VoiceEvent>, mode: &mut VoiceMode) {
+    if mode.jobs.is_some() {
+        stop_voice_mode(app, mode);
+        return;
+    }
+    mode.companion_claimed = false;
+    let notice = match start_voice_mode(app, events, mode) {
         Ok(path) => format!(
             "voice mode on — speak; /voice stops it · enabled saved to {}",
             path.display()
         ),
-        Err(err) => {
-            app.push_notice(
-                NoticeLevel::Warn,
-                format!("voice: enabled=true not saved: {err}"),
-            );
-            "voice mode on — speak; /voice again stops it".to_owned()
-        }
+        Err(_) => "voice mode on — speak; /voice again stops it".to_owned(),
     };
     app.push_notice(NoticeLevel::Info, notice);
-    mode.jobs = Some(job_tx);
-    std::thread::spawn(move || voice_worker(job_rx, events));
+}
+
+/// What turning the companion on should do to voice mode, decided from the worker's state
+/// alone so the decision is testable without a microphone: starting the real worker is
+/// the one step no unit test may take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompanionOnVoice {
+    /// No worker is running: start one and claim it for the companion.
+    StartClaimed,
+    /// A worker is already running: leave it, and leave its provenance exactly as it is.
+    LeaveRunning,
+}
+
+fn companion_on_voice(mode: &VoiceMode) -> CompanionOnVoice {
+    if mode.jobs.is_some() {
+        CompanionOnVoice::LeaveRunning
+    } else {
+        CompanionOnVoice::StartClaimed
+    }
+}
+
+/// What turning the companion off (or its failed start, which leaves nothing on screen)
+/// should do to voice mode. Only a companion-claimed worker is stopped; a session the
+/// operator started with `/voice` is theirs and stays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompanionOffVoice {
+    /// The companion claimed this worker: stop it.
+    StopClaimed,
+    /// The running worker, if any, is the operator's own: leave it as they set it.
+    LeaveUnclaimed,
+}
+
+fn companion_off_voice(mode: &VoiceMode) -> CompanionOffVoice {
+    if mode.companion_claimed {
+        CompanionOffVoice::StopClaimed
+    } else {
+        CompanionOffVoice::LeaveUnclaimed
+    }
+}
+
+/// Bring voice mode in line with the companion after a `/companion` action in this
+/// interface (the slash command, Ctrl+J, or the settings row — all three report here).
+///
+/// `companion_on` is the placement in force after the attempt: the caller passes `false`
+/// for a failed start as well as for off, because `set_companion` leaves nothing on screen
+/// in both cases. That ordering is the rollback: the worker is claimed only after the
+/// companion's own start has succeeded, so a spawn error never leaves the microphone open
+/// for a sphere that is not there, and a failed mode change (which stopped the previous
+/// sphere first) still releases the worker that sphere claimed.
+///
+/// Provenance, in full: companion-on claims a worker only when none is running — if
+/// `/voice` was already on, nothing is restarted and the session stays the operator's, so
+/// companion-off later leaves it running. Companion-off stops the worker only when the
+/// companion claimed it. An explicit `/voice` off also stops a claimed worker (that is
+/// the operator taking manual control), and the worker dying on its own unclaims itself
+/// in [`drain_voice_mode`].
+///
+/// The speaker half needs no second gate: in a plain terminal the companion overlay is a
+/// separate sight-only process, so this worker is the one speaker; where a companion
+/// speaker does run in this process (`vikram companion --with-tui`), the existing
+/// `SPEAKER_PRESENT` gate already keeps this worker to listening only.
+fn sync_voice_with_companion(
+    app: &mut App,
+    events: &Sender<VoiceEvent>,
+    mode: &mut VoiceMode,
+    companion_on: bool,
+) {
+    if companion_on {
+        if companion_on_voice(mode) == CompanionOnVoice::StartClaimed {
+            let _ = start_voice_mode(app, events, mode);
+            mode.companion_claimed = true;
+            app.push_notice(
+                NoticeLevel::Info,
+                "companion voice on: listening + speaking",
+            );
+        }
+        return;
+    }
+    if companion_off_voice(mode) == CompanionOffVoice::StopClaimed {
+        stop_voice_mode(app, mode);
+    }
 }
 
 /// The worker's whole life: listen, report, wait to be told what to say, speak, listen again. It
@@ -1729,7 +1942,56 @@ fn vdebug(message: &str) {
     }
 }
 
+/// How long the worker waits between capture retries. Brief: a device suspended while
+/// idle usually answers a fresh stream within a cycle or two.
+const LISTEN_RETRY_BACKOFF: Duration = Duration::from_secs(1);
+
+/// What a failed listen means for the worker's life. Pure so the decision is testable
+/// without a microphone: silence or a typed submit must never be the end of the mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListenRecovery {
+    /// Start listening again at once, saying nothing (the typed-submit hush).
+    RestartSilent,
+    /// Start listening again after a note and a backoff (capture is temporarily gone).
+    RestartNoted,
+    /// The mode cannot run like this: report and end the worker.
+    End,
+}
+
+fn listen_recovery(err: &vikram_voice::VoiceError) -> ListenRecovery {
+    match err {
+        vikram_voice::VoiceError::Cancelled => ListenRecovery::RestartSilent,
+        vikram_voice::VoiceError::NoDevice(_) | vikram_voice::VoiceError::MissingHelper(_) => {
+            ListenRecovery::RestartNoted
+        }
+        _ => ListenRecovery::End,
+    }
+}
+
+/// Whether the host has stopped the mode (or gone) while the worker was between takes:
+/// a queued Stop, or every sender dropped. Speak/Done jobs are only ever queued while
+/// the worker waits after a take, never while it is listening, so consuming one here
+/// cannot lose a reply.
+fn stopped(jobs: &Receiver<VoiceJob>) -> bool {
+    matches!(
+        jobs.try_recv(),
+        Ok(VoiceJob::Stop) | Err(std::sync::mpsc::TryRecvError::Disconnected)
+    )
+}
+
+/// Whether the terminal's voice worker should voice a reply itself. When this
+/// process's companion speaker is alive it already reads every committed reply
+/// aloud, so the worker keeps only its listening half and the same words are not
+/// spoken twice over the same output device.
+fn tui_should_speak(companion_speaker_present: bool) -> bool {
+    !companion_speaker_present
+}
+
 fn voice_worker(jobs: Receiver<VoiceJob>, events: Sender<VoiceEvent>) {
+    // Shared behind a mutex for the worker's whole life: the live speaker's fragment
+    // pull runs on its synthesis thread, and a bare receiver cannot be shared by
+    // reference across threads. The lock is held only across one receive at a time.
+    let jobs = Arc::new(Mutex::new(jobs));
     // The mode runs on the operator's saved settings — language, devices, gate, voice — not on
     // defaults, or `/voice` would quietly undo everything `voice config set` recorded.
     let config = match VoiceConfig::load() {
@@ -1757,6 +2019,8 @@ fn voice_worker(jobs: Receiver<VoiceJob>, events: Sender<VoiceEvent>) {
         vdebug("worker: host gone before the handle was handed over");
         return;
     }
+    let mut last_error: Option<String> = None;
+    let mut companion_noted = false;
     loop {
         vdebug("worker: listening");
         // A cancel from the previous turn must not silence the one about to start.
@@ -1766,6 +2030,7 @@ fn voice_worker(jobs: Receiver<VoiceJob>, events: Sender<VoiceEvent>) {
         });
         match heard {
             Ok(Some(text)) if !text.trim().is_empty() => {
+                last_error = None;
                 vdebug(&format!("worker: heard {} chars", text.len()));
                 if events.send(VoiceEvent::Heard(text)).is_err() {
                     vdebug("worker: host gone while sending Heard");
@@ -1773,6 +2038,7 @@ fn voice_worker(jobs: Receiver<VoiceJob>, events: Sender<VoiceEvent>) {
                 }
             }
             Ok(_) => {
+                last_error = None;
                 if events.send(VoiceEvent::Empty).is_err() {
                     vdebug("worker: host gone while sending Empty");
                     return;
@@ -1780,38 +2046,103 @@ fn voice_worker(jobs: Receiver<VoiceJob>, events: Sender<VoiceEvent>) {
             }
             Err(err) => {
                 vdebug(&format!("worker: listen failed: {err}"));
-                let _ = events.send(VoiceEvent::Failed(err.to_string()));
-                return;
-            }
-        }
-        // A turn can speak several sentences as they stream, so wait for the host to say the turn
-        // is over instead of treating the first sentence as the whole answer.
-        let mut hushed = false;
-        loop {
-            match jobs.recv() {
-                Ok(VoiceJob::Speak(text)) => {
-                    // The rest of an interrupted answer is not read out sentence by sentence: the
-                    // operator has already moved on to the next turn.
-                    if hushed {
+                match listen_recovery(&err) {
+                    // A hush from a typed submit lands here when it catches the worker
+                    // listening rather than speaking: the submit must not kill the mode,
+                    // so listening simply starts again on a reset token.
+                    ListenRecovery::RestartSilent => continue,
+                    ListenRecovery::RestartNoted => {
+                        let text = err.to_string();
+                        if last_error.as_deref() != Some(text.as_str()) {
+                            let _ = events.send(VoiceEvent::Note(format!("{text}; retrying")));
+                            last_error = Some(text);
+                        }
+                        if stopped(&jobs.lock().unwrap_or_else(|err| err.into_inner())) {
+                            return;
+                        }
+                        std::thread::sleep(LISTEN_RETRY_BACKOFF);
                         continue;
                     }
-                    vdebug(&format!("worker: speaking {} bytes", text.len()));
-                    stop.reset();
-                    let spoken = session.speak_streaming(&text);
-                    vdebug(&format!("worker: spoke {spoken:?}"));
-                    hushed = matches!(spoken, Err(vikram_voice::VoiceError::Cancelled));
+                    ListenRecovery::End => {
+                        let _ = events.send(VoiceEvent::Failed(err.to_string()));
+                        return;
+                    }
                 }
-                Ok(VoiceJob::Done) => {
-                    vdebug("worker: turn done");
-                    break;
+            }
+        }
+        // A turn can speak several sentences as they stream, so feed the live speaker
+        // fragment by fragment until the host says the turn is over instead of treating
+        // the first sentence as the whole answer. The closure pulls Speak jobs off the
+        // channel as synthesis wants them: the first sentence readies playback while later
+        // sentences are still arriving, and the bounded WAV queue in the session keeps
+        // synthesis of the next sentence overlapped with playback of the current one.
+        // Polling the cancel token is what frees a producer blocked waiting for the next
+        // fragment when the operator hushes mid-turn.
+        stop.reset();
+        let turn_ended = AtomicBool::new(false);
+        let stop_requested = AtomicBool::new(false);
+        let events_tx = events.clone();
+        // The fragment pull runs on the session's synthesis thread, and a bare receiver
+        // cannot be shared by reference; the mutex lock is held only across one timed
+        // receive, and the playback thread never touches the channel during the call.
+        let spoken = session.speak_live_streaming(|| {
+            loop {
+                if stop.is_cancelled() {
+                    return None;
                 }
-                Ok(VoiceJob::Skip) => {
-                    vdebug("worker: skip");
-                    break;
+                match jobs
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .recv_timeout(Duration::from_millis(50))
+                {
+                    Ok(VoiceJob::Speak(text)) => {
+                        if stop.is_cancelled() {
+                            return None;
+                        }
+                        if !tui_should_speak(crate::companion::speaker_present()) {
+                            vdebug("worker: companion speaker owns playback; not speaking");
+                            if !companion_noted {
+                                companion_noted = true;
+                                let _ = events_tx.send(VoiceEvent::Note(
+                                    "companion is reading replies aloud; voice mode listens only"
+                                        .into(),
+                                ));
+                            }
+                            continue;
+                        }
+                        vdebug(&format!("worker: speaking {} bytes", text.len()));
+                        return Some(text);
+                    }
+                    Ok(VoiceJob::Done) | Ok(VoiceJob::Skip) => {
+                        turn_ended.store(true, Ordering::SeqCst);
+                        return None;
+                    }
+                    Ok(VoiceJob::Stop) => {
+                        stop_requested.store(true, Ordering::SeqCst);
+                        return None;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        stop_requested.store(true, Ordering::SeqCst);
+                        return None;
+                    }
                 }
-                Ok(VoiceJob::Stop) | Err(_) => {
-                    vdebug("worker: stop");
-                    return;
+            }
+        });
+        vdebug(&format!("worker: spoke {spoken:?}"));
+        if stop_requested.load(Ordering::SeqCst) {
+            vdebug("worker: stop");
+            return;
+        }
+        if !turn_ended.load(Ordering::SeqCst) {
+            // Interrupted (hushed) or failed before the host ended the turn: the rest of
+            // this answer is not read out sentence by sentence — the operator has already
+            // moved on. Discard Speak jobs until the host's Done/Skip releases the worker.
+            loop {
+                match jobs.lock().unwrap_or_else(|err| err.into_inner()).recv() {
+                    Ok(VoiceJob::Speak(_)) => continue,
+                    Ok(VoiceJob::Done) | Ok(VoiceJob::Skip) => break,
+                    Ok(VoiceJob::Stop) | Err(_) => return,
                 }
             }
         }
@@ -1840,6 +2171,7 @@ fn end_voice_turn(app: &mut App, mode: &mut VoiceMode) {
     if stopped {
         mode.jobs = None;
         mode.awaiting = None;
+        mode.companion_claimed = false;
         app.voice_mode = false;
         app.push_notice(NoticeLevel::Warn, "voice: the voice worker stopped");
     }
@@ -1853,6 +2185,10 @@ fn drain_voice_mode(app: &mut App, rx: &Receiver<VoiceEvent>, mode: &mut VoiceMo
                 if heard.is_empty() {
                     continue;
                 }
+                // The final transcript replaces the partial region live in the draft; a
+                // draft the operator typed over keeps their text and only the spoken
+                // words are submitted. Consumed drafts submit as a whole, prefix included.
+                let submission = app.finish_voice_partial(&heard);
                 let Some(session) = app.display_session().map(|view| view.id.clone()) else {
                     // Nothing can be submitted, so nothing will be spoken: end the turn here or
                     // the worker waits for an answer that is never coming.
@@ -1871,12 +2207,13 @@ fn drain_voice_mode(app: &mut App, rx: &Receiver<VoiceEvent>, mode: &mut VoiceMo
                 mode.spoke = false;
                 app.commands.push(UiCommand::Submit {
                     session,
-                    text: heard,
+                    text: submission,
                 });
             }
             // Silence between utterances is the normal state of a room, not news — but a take the
             // gate rejected must not look like a dead feature, so it says so once per turn.
             VoiceEvent::Empty => {
+                app.cancel_voice_partial();
                 app.push_notice(
                     NoticeLevel::Info,
                     "voice: nothing heard that turn — check the input level or speak closer",
@@ -1886,8 +2223,15 @@ fn drain_voice_mode(app: &mut App, rx: &Receiver<VoiceEvent>, mode: &mut VoiceMo
                 end_voice_turn(app, mode);
             }
             VoiceEvent::Partial(text) => {
+                // Live partials are draft text now, not notices: each one replaces the
+                // previous guess in the input box while the operator is still speaking.
+                // Injection stops for the utterance once the operator types over the
+                // draft, and a notice is only the fallback for having no session at all.
                 let text = text.trim();
-                if !text.is_empty() {
+                if !text.is_empty()
+                    && !app.apply_voice_partial(text)
+                    && app.display_session().is_none()
+                {
                     app.push_notice(NoticeLevel::Info, format!("voice: {text}"));
                 }
             }
@@ -1895,9 +2239,11 @@ fn drain_voice_mode(app: &mut App, rx: &Receiver<VoiceEvent>, mode: &mut VoiceMo
                 app.push_notice(NoticeLevel::Warn, format!("voice: {text}"));
             }
             VoiceEvent::Failed(err) => {
+                app.cancel_voice_partial();
                 mode.jobs = None;
                 mode.awaiting = None;
                 mode.speaking = None;
+                mode.companion_claimed = false;
                 app.voice_mode = false;
                 app.push_notice(NoticeLevel::Warn, format!("voice: {err}"));
             }
@@ -1962,6 +2308,7 @@ fn poll_voice_reply(app: &mut App, mode: &mut VoiceMode) {
     }
     if stopped {
         mode.jobs = None;
+        mode.companion_claimed = false;
         app.voice_mode = false;
         app.push_notice(NoticeLevel::Warn, "voice: the voice worker stopped");
     }
@@ -1990,32 +2337,36 @@ fn speak_stream(mode: &mut VoiceMode, event: &vikram_runtime::types::RuntimeEven
     }
 }
 
-/// Whole sentences from the front of `pending`, leaving the unterminated tail behind. A boundary
-/// is only taken when what follows looks like a new sentence — a capital letter or the end of the
-/// stream — and never inside the first `MIN_SENTENCE_CHARS`, so "1.5 seconds" and "e.g. on a cold
-/// cache" are read as one sentence instead of fragments.
+/// Whole sentences from the front of `pending`, leaving the unterminated tail behind, so the
+/// first complete sentence can be spoken while the rest of the reply is still streaming.
+/// A boundary needs what follows to look like a new sentence (an uppercase letter, a digit,
+/// or a caseless script's letter — never mind a lowercase continuation), except where the
+/// mark itself settles it: a line break, an ellipsis, a danda or a CJK terminator ends a
+/// sentence whatever follows. A period guarded by a decimal, an abbreviation, an initial or
+/// a list number is not a boundary, and a boundary at the very end of the buffer (nothing yet
+/// follows it) waits until the sentence is at least `MIN_END_CHARS` long, so a streamed
+/// fragment ending mid-thought is not read aloud as a complete sentence. A run with no
+/// boundary at all is cut at a word boundary once it passes `MAX_CHARS`, so a single
+/// unpunctuated paragraph still reaches the speaker instead of waiting for the turn to end.
 fn take_sentences(pending: &mut String) -> Vec<String> {
-    const MIN_SENTENCE_CHARS: usize = 24;
+    const MIN_END_CHARS: usize = 24;
+    const MAX_CHARS: usize = 120;
     let mut out = Vec::new();
     loop {
-        let mut cut = None;
-        for (index, character) in pending.char_indices() {
-            if !matches!(character, '.' | '!' | '?' | '\n') || index + 1 < MIN_SENTENCE_CHARS {
-                continue;
-            }
-            let after = index + character.len_utf8();
-            let ends_here = match pending[after..].trim_start().chars().next() {
-                None => true,
-                Some(next) => character == '\n' || next.is_uppercase(),
-            };
-            if ends_here {
-                cut = Some(after);
-                break;
-            }
-        }
-        let Some(cut) = cut else {
+        let chars: Vec<(usize, char)> = pending.char_indices().collect();
+        let boundary = sentence_boundary(&chars, MIN_END_CHARS);
+        let cap = (chars.len() > MAX_CHARS).then(|| capped_cut(&chars, MAX_CHARS));
+        let cut_chars = match (boundary, cap) {
+            (Some(b), Some(c)) => Some(b.min(c)),
+            (b, c) => b.or(c),
+        };
+        let Some(cut_chars) = cut_chars else {
             break;
         };
+        let cut = chars
+            .get(cut_chars)
+            .map(|(byte, _)| *byte)
+            .unwrap_or_else(|| pending.len());
         let sentence = pending[..cut].trim().to_owned();
         pending.drain(..cut);
         let trimmed = pending.trim_start().len();
@@ -2025,6 +2376,141 @@ fn take_sentences(pending: &mut String) -> Vec<String> {
         }
     }
     out
+}
+
+/// The char position just past the first sentence end in `chars`, if one is already visible.
+/// `min_end` is the length a sentence must reach before an end-of-buffer boundary counts.
+fn sentence_boundary(chars: &[(usize, char)], min_end: usize) -> Option<usize> {
+    // What follows position `at`: the next non-whitespace char, and whether anything follows.
+    let follows = |at: usize| -> Option<char> {
+        chars[at..]
+            .iter()
+            .map(|(_, c)| *c)
+            .find(|c| !c.is_whitespace())
+    };
+    let looks_like_start = |after: Option<char>, at: usize| -> bool {
+        match after {
+            None => at >= min_end,
+            Some(c) => {
+                c.is_uppercase() || c.is_ascii_digit() || is_caseless_letter(c) || {
+                    // A quoted sentence start: the letter after the opening quote decides.
+                    matches!(c, '"' | '\'' | '“' | '‘' | '(')
+                        && follows(at + 1)
+                            .is_some_and(|inner| inner.is_uppercase() || inner.is_ascii_digit())
+                }
+            }
+        }
+    };
+    for (pos, (_, c)) in chars.iter().enumerate() {
+        let end = pos + 1;
+        match c {
+            '\n' | '।' | '。' | '！' | '？' | '…' => return Some(end),
+            '!' | '?' => {
+                if looks_like_start(follows(end), end) {
+                    return Some(end);
+                }
+            }
+            '.' => {
+                // Inside an ellipsis run only its last dot decides, and a run of three or
+                // more dots is a boundary whatever follows — it is a pause by shape.
+                if chars.get(end).is_some_and(|(_, next)| *next == '.') {
+                    continue;
+                }
+                let dots = chars[..end]
+                    .iter()
+                    .rev()
+                    .take_while(|(_, prev)| *prev == '.')
+                    .count();
+                if dots >= 3 {
+                    return Some(end);
+                }
+                if is_guarded_period(chars, pos) {
+                    continue;
+                }
+                if looks_like_start(follows(end), end) {
+                    return Some(end);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether the period at `pos` is a decimal point, an abbreviation, an initial, or a list
+/// number — the shapes whose dot is punctuation inside a sentence, not its end.
+fn is_guarded_period(chars: &[(usize, char)], pos: usize) -> bool {
+    let before = chars.get(pos.wrapping_sub(1)).map(|(_, c)| *c);
+    let after = chars.get(pos + 1).map(|(_, c)| *c);
+    // A decimal: digit on both sides ("1.5").
+    if before.is_some_and(|c| c.is_ascii_digit()) && after.is_some_and(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    if pos == 0 {
+        return false;
+    }
+    // The letter/dot token immediately before the period, lowercased ("e.g", "dr", "u.s").
+    let mut start = pos;
+    while start > 0 {
+        let c = chars[start - 1].1;
+        if c.is_alphanumeric() || c == '.' {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    let token: String = chars[start..pos]
+        .iter()
+        .map(|(_, c)| c.to_ascii_lowercase())
+        .collect();
+    // "no" is deliberately absent: as a sentence ("No.") it is far commoner than the
+    // numero abbreviation, and a split there costs only a fragment of a list marker.
+    const ABBREVIATIONS: [&str; 22] = [
+        "mr", "mrs", "ms", "dr", "prof", "st", "vs", "etc", "e.g", "i.e", "approx", "dept", "est",
+        "fig", "inc", "ltd", "jr", "sr", "u.s", "u.k", "a.m", "p.m",
+    ];
+    if ABBREVIATIONS.contains(&token.as_str()) {
+        return true;
+    }
+    // An initial: one uppercase letter standing alone ("J. Smith").
+    if token.chars().count() == 1
+        && chars[start].1.is_uppercase()
+        && (start == 0 || chars[start - 1].1.is_whitespace())
+    {
+        return true;
+    }
+    // A list number at the start of the pending text ("1. First"): its digits run back to
+    // the buffer start, which is where a sentence extraction left the remainder.
+    if !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()) && start == 0 {
+        return true;
+    }
+    false
+}
+
+/// A letter from a script with no case, where "uppercase follows" can never fire: CJK
+/// ideographs, kana, hangul and jamo.
+fn is_caseless_letter(c: char) -> bool {
+    matches!(
+        c,
+        '\u{1100}'..='\u{11FF}'
+            | '\u{3040}'..='\u{30FF}'
+            | '\u{3400}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}'
+    )
+}
+
+/// Where to cut a run longer than `max` chars with no sentence end inside it: the last
+/// whitespace at or before `max` chars (never shallower than 40 chars in, so a leading long
+/// word is not stranded), else `max` chars itself — a spaceless script needs no word edge.
+fn capped_cut(chars: &[(usize, char)], max: usize) -> usize {
+    let limit = max.min(chars.len());
+    for pos in (40..limit).rev() {
+        if chars[pos].1.is_whitespace() {
+            return pos;
+        }
+    }
+    limit
 }
 
 /// Start one utterance in the background. A second request while the microphone is open is
@@ -2349,10 +2835,10 @@ fn execute(handle: &TuiBackend, app: &mut App, command: UiCommand) {
             let config = handle.config();
             match handle.set_provider(base_url, config.api_key_env, config.provider) {
                 Ok(()) => {
-                    app.models.clear();
+                    app.models = suggested_listed_models(&handle.config());
                     app.models_error = None;
                     app.models_loading = true;
-                    handle.refresh_models();
+                    handle.refresh_models_all();
                 }
                 Err(err) => report(app, err),
             }
@@ -2365,7 +2851,7 @@ fn execute(handle: &TuiBackend, app: &mut App, command: UiCommand) {
                         // suggestion without waiting for the next `/model`.
                         app.models_error = None;
                         app.models_loading = true;
-                        handle.refresh_models();
+                        handle.refresh_models_all();
                         app.push_notice(
                             vikram_runtime::types::NoticeLevel::Info,
                             format!("saved ${env} to {} (0600)", path.display()),
@@ -2494,6 +2980,9 @@ fn execute(handle: &TuiBackend, app: &mut App, command: UiCommand) {
         UiCommand::VoiceDictate => {}
         // Never reaches here: the event loop owns the voice worker, which lives across turns.
         UiCommand::VoiceToggle => {}
+        // Never reaches here: the event loop intercepts it for the same reason — bringing
+        // voice mode in line with the companion needs the worker's own state.
+        UiCommand::CompanionVoiceSync { .. } => {}
         // Never reaches here: the event loop intercepts it, because clearing a screen needs the
         // terminal handle and this dispatcher only holds the runtime.
         UiCommand::Redraw => {}
@@ -2963,11 +3452,18 @@ fn open_command(handle: &TuiBackend, app: &mut App, session: &SessionId, word: &
                 },
             ),
             // Asking for the placement already in force: say so rather than close the window the
-            // operator is watching and draw an identical one.
-            Ok(Some(target)) if target == current => app.push_notice(
-                NoticeLevel::Info,
-                format!("companion: already {}", target.as_str()),
-            ),
+            // operator is watching and draw an identical one. The voice stack is still brought
+            // in line, so re-affirming a sphere that was restored at launch (or whose sphere
+            // was closed on the desktop, leaving a claimed worker behind) ends with ears and
+            // speaker matching what is on screen.
+            Ok(Some(target)) if target == current => {
+                app.push_notice(
+                    NoticeLevel::Info,
+                    format!("companion: already {}", target.as_str()),
+                );
+                app.commands
+                    .push(UiCommand::CompanionVoiceSync { on: target.is_on() });
+            }
             Ok(Some(_)) if beside_this_command => app.push_notice(
                 NoticeLevel::Warn,
                 "companion: `vikram companion` is already drawing one — this interface would be \
@@ -2985,6 +3481,13 @@ fn open_command(handle: &TuiBackend, app: &mut App, session: &SessionId, word: &
                         },
                         text,
                     );
+                    // One action, whole stack: a sphere that is on screen claims the voice
+                    // worker (listening, speaking) in the same breath; a failed start
+                    // reports `false`, which claims nothing and releases a worker an
+                    // earlier sphere claimed — the rollback for a spawn error.
+                    app.commands.push(UiCommand::CompanionVoiceSync {
+                        on: ok && target.is_on(),
+                    });
                 }
                 None => app.push_notice(
                     NoticeLevel::Warn,
@@ -3087,10 +3590,42 @@ fn suggested_models_from(
         .collect()
 }
 
-fn suggested_models(config: &Config) -> Vec<String> {
+/// The offline stand-in for the aggregated listing: one suggested model per configured
+/// provider (its listed default, else the catalogue's for that endpoint), tagged with its
+/// provider exactly as a live listing is. The live read replaces these rows when it lands;
+/// until then `/models` already answers "what could I run where?" without a network.
+fn suggested_listed_models_from(
+    entries: &[crate::provider_registry::ProviderEntry],
+    config: &Config,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for provider in config.configured_providers() {
+        let mut model = provider.model.clone();
+        if model.is_empty() {
+            let probe = Config {
+                provider: provider.provider.clone(),
+                base_url: provider.base_url.clone(),
+                ..Config::default()
+            };
+            model = suggested_models_from(entries, &probe)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+        }
+        if !model.is_empty() {
+            let encoded = vikram_runtime::providers::encode_listed_model(&provider, &model);
+            if !out.contains(&encoded) {
+                out.push(encoded);
+            }
+        }
+    }
+    out
+}
+
+fn suggested_listed_models(config: &Config) -> Vec<String> {
     let entries = crate::provider_registry::effective()
         .unwrap_or_else(|_| crate::provider_registry::builtins());
-    suggested_models_from(&entries, config)
+    suggested_listed_models_from(&entries, config)
 }
 
 /// Build the chooser for `kind` from what the runtime actually knows.
@@ -3100,18 +3635,18 @@ fn suggested_models(config: &Config) -> Vec<String> {
 fn open_panel(handle: &TuiBackend, app: &mut App, kind: PickerKind) {
     match kind {
         PickerKind::Model => {
-            // The catalogue's suggestion is read before the network one: with no key the live
-            // list cannot answer, and an empty panel with an error is a dead end. The live read
-            // replaces this list when it succeeds.
+            // Every configured provider's suggestion is read before the network ones: with
+            // no key a live list cannot answer, and an empty panel with an error is a dead
+            // end. The aggregated live read replaces this list when it lands.
             let config = handle.config();
             if app.models.is_empty() {
-                app.models = suggested_models(&config);
+                app.models = suggested_listed_models(&config);
             }
             // The listing is a network read: it is asked for here and lands later as
             // `ModelsListed`, which fills the panel that is already open.
             app.models_loading = true;
             app.models_error = None;
-            handle.refresh_models();
+            handle.refresh_models_all();
             let picker = app.model_picker();
             app.open_picker(picker);
         }
@@ -3405,55 +3940,77 @@ fn open_panel(handle: &TuiBackend, app: &mut App, kind: PickerKind) {
         PickerKind::Command => input::open_palette(app),
         PickerKind::Provider => {
             let config = handle.config();
-            // One row per endpoint this build knows by name, then the escape hatch. A preset is a
-            // shortcut for three config values, not a second registry: what is written is the same
-            // `base_url`/`api_key_env`/`provider` triple a manual edit would set.
+            // `/provider` manages providers; it never chooses a model. Configured rows
+            // activate on Enter and leave on ctrl+x. Catalogue rows are the ones this
+            // build knows by name but the operator has not added yet: Enter adds the
+            // provider (only), and `/models` then reads its models beside the rest.
+            // A preset is still just the `base_url`/`api_key_env`/`provider` triple a
+            // manual edit would set — now stored as a named entry instead of overwriting
+            // the one active endpoint and its model.
             let entries = crate::provider_registry::effective()
                 .unwrap_or_else(|_| crate::provider_registry::builtins());
-            let config_kind = if config.provider.trim().is_empty() {
-                "openai"
-            } else {
-                config.provider.trim()
+            let configured = config.configured_providers();
+            let host_of = |base_url: &str| {
+                base_url
+                    .trim_start_matches("https://")
+                    .trim_start_matches("http://")
+                    .trim_end_matches('/')
+                    .to_owned()
             };
-            let mut items: Vec<PickerItem> = entries
+            let key_detail = |api_key_env: &str, base_url: &str, action: &str| {
+                if api_key_env.trim().is_empty() {
+                    format!("no key · {action} · {}", host_of(base_url))
+                } else {
+                    let key = if vikram_runtime::config::Config::key_present(api_key_env) {
+                        "key set"
+                    } else {
+                        "no key"
+                    };
+                    format!("${api_key_env} · {key} · {action} · {}", host_of(base_url))
+                }
+            };
+            let mut items: Vec<PickerItem> = configured
                 .iter()
                 .map(|entry| {
-                    let host = entry
-                        .base_url
-                        .trim_start_matches("https://")
-                        .trim_start_matches("http://");
-                    let detail = if entry.requires_key() {
-                        let key = if vikram_runtime::config::Config::key_present(&entry.api_key_env)
-                        {
-                            "key set"
-                        } else {
-                            "no key"
-                        };
-                        format!("${} · {key} · {host}", entry.api_key_env)
-                    } else {
-                        format!("no key · {host}")
-                    };
                     let item = PickerItem::new(
                         entry.name.clone(),
-                        detail,
-                        encode_provider(&entry.kind, &entry.base_url, &entry.api_key_env),
-                    );
-                    if config.base_url.trim_end_matches('/') == entry.base_url.trim_end_matches('/')
-                        && config_kind == entry.kind
-                    {
+                        key_detail(&entry.api_key_env, &entry.base_url, "configured"),
+                        encode_configured_provider(entry),
+                    )
+                    .with_keywords(entry.name.clone());
+                    if config.is_active_provider(entry) {
                         item.as_current()
                     } else {
                         item
                     }
                 })
                 .collect();
+            for entry in &entries {
+                let as_configured = entry.to_configured();
+                if configured.iter().any(|listed| {
+                    listed.same_endpoint(&as_configured)
+                        || (listed.base_url == as_configured.base_url
+                            && listed.name.eq_ignore_ascii_case(&as_configured.name))
+                }) {
+                    continue;
+                }
+                items.push(
+                    PickerItem::new(
+                        entry.name.clone(),
+                        key_detail(&entry.api_key_env, &entry.base_url, "add provider"),
+                        encode_catalogue_provider(entry),
+                    )
+                    .with_keywords(entry.name.clone()),
+                );
+            }
             items.push(PickerItem::new(
                 "custom endpoint…",
                 format!("keep ${} and type a base URL", config.api_key_env),
                 CUSTOM_PROVIDER.to_owned(),
             ));
-            // The current endpoint's key is one keystroke away: choosing a provider and typing its
-            // key used to be two different programs, so `/provider` could never finish the job.
+            // The active endpoint's key is one keystroke away: activating a provider and
+            // typing its key used to be two different programs, so `/provider` could
+            // never finish the job.
             if !config.api_key_env.trim().is_empty() {
                 let state = if vikram_runtime::config::Config::key_present(&config.api_key_env) {
                     "key set"
@@ -3470,20 +4027,16 @@ fn open_panel(handle: &TuiBackend, app: &mut App, kind: PickerKind) {
                 ));
             }
             let mut picker = Picker::new(kind, "Provider", items).with_note(
-                "choose an endpoint, then paste its key: written to $VIKRAM_HOME/.env (0600), \
-                 never to config.json",
+                "enter activates a configured provider or adds a catalogue one; models are \
+                 picked with /models — keys go to $VIKRAM_HOME/.env (0600), never config.json",
             );
-            // Open on the endpoint in force, which is the answer to "where am I pointed?" without
-            // reading every row.
-            if let Some(current) = entries.iter().find(|entry| {
-                entry.base_url.trim_end_matches('/') == config.base_url.trim_end_matches('/')
-                    && entry.kind == config_kind
-            }) {
-                picker.select_value(&encode_provider(
-                    &current.kind,
-                    &current.base_url,
-                    &current.api_key_env,
-                ));
+            // Open on the provider in force, which is the answer to "where am I pointed?"
+            // without reading every row.
+            if let Some(active) = configured
+                .iter()
+                .find(|entry| config.is_active_provider(entry))
+            {
+                picker.select_value(&encode_configured_provider(active));
             }
             app.open_picker(picker);
         }
@@ -3990,12 +4543,36 @@ fn ask_for_api_key(app: &mut App, env: &str) {
     );
 }
 
-/// The row value: `kind`, `base_url`, `api_key_env`, in that order, separated by
-/// [`PROVIDER_SEPARATOR`]. No URL or variable name contains that character, so splitting is
-/// exact rather than hopeful. The table itself is the runtime catalogue plus the operator's own
-/// entries, so this picker cannot drift from `vikram presets providers`.
-fn encode_provider(kind: &str, base_url: &str, api_key_env: &str) -> String {
-    format!("{kind}{PROVIDER_SEPARATOR}{base_url}{PROVIDER_SEPARATOR}{api_key_env}")
+/// The row value for a configured provider: what kind of row it is (`configured`), then
+/// name, kind, base URL and key variable, separated by [`PROVIDER_SEPARATOR`]. No name,
+/// URL or variable contains that character, so splitting is exact rather than hopeful.
+/// Enter on it activates; ctrl+x removes it by name.
+fn encode_configured_provider(entry: &vikram_runtime::config::ConfiguredProvider) -> String {
+    [
+        "configured",
+        entry.name.as_str(),
+        entry.provider.as_str(),
+        entry.base_url.as_str(),
+        entry.api_key_env.as_str(),
+    ]
+    .join(&PROVIDER_SEPARATOR.to_string())
+}
+
+/// The row value for a catalogue provider the operator has not added yet (`add`), then its
+/// id, name, kind, base URL, key variable and suggested model. Enter adds it as a
+/// configured provider — and nothing more: activating it is the next Enter, and choosing
+/// a model is `/models`.
+fn encode_catalogue_provider(entry: &crate::provider_registry::ProviderEntry) -> String {
+    [
+        "add",
+        entry.id.as_str(),
+        entry.name.as_str(),
+        entry.kind.as_str(),
+        entry.base_url.as_str(),
+        entry.api_key_env.as_str(),
+        entry.model.as_str(),
+    ]
+    .join(&PROVIDER_SEPARATOR.to_string())
 }
 
 fn has_no_rows(picker: &Picker) -> bool {
@@ -4110,7 +4687,38 @@ fn apply_act(
             }
         }
         (PickerKind::Model, Verb::Choose) => {
-            if let Err(err) = handle.set_model(session, value) {
+            if value.trim().is_empty() {
+                app.push_notice(
+                    NoticeLevel::Warn,
+                    "that row is a provider whose models could not be read; pick a model, \
+                     or type a name with ctrl+t"
+                        .to_owned(),
+                );
+            } else if let Some(listed) = vikram_runtime::providers::decode_listed_model(&value) {
+                if listed.error.is_some() {
+                    app.push_notice(
+                        NoticeLevel::Warn,
+                        format!(
+                            "{}: its models could not be read — {}",
+                            listed.provider_name,
+                            listed.error.as_deref().unwrap_or("no listing")
+                        ),
+                    );
+                } else if let Err(err) = handle.set_model_with_provider(
+                    session,
+                    vikram_runtime::config::ConfiguredProvider {
+                        name: listed.provider_name,
+                        provider: listed.provider,
+                        base_url: listed.base_url,
+                        api_key_env: listed.api_key_env,
+                        model: listed.model.clone(),
+                        context_window: None,
+                    },
+                    listed.model,
+                ) {
+                    report(app, err);
+                }
+            } else if let Err(err) = handle.set_model(session, value) {
                 report(app, err);
             }
         }
@@ -4247,6 +4855,31 @@ fn apply_act(
         (PickerKind::Session, Verb::New) => {
             app.commands.push(UiCommand::NewSession);
         }
+        (PickerKind::Provider, Verb::Prompt) => {
+            app.open_prompt(
+                "Endpoint",
+                "a base URL for an OpenAI-compatible endpoint",
+                vikram_tui::app::PromptAction::SetEndpoint,
+            );
+        }
+        (PickerKind::Provider, Verb::Remove) => {
+            let mut parts = value.split(PROVIDER_SEPARATOR);
+            match (parts.next(), parts.next()) {
+                (Some("configured"), Some(name)) => match handle.remove_provider(name) {
+                    Ok(()) => {
+                        app.push_notice(NoticeLevel::Info, format!("removed provider `{name}`"));
+                        open_panel(handle, app, PickerKind::Provider);
+                    }
+                    Err(err) => report(app, err),
+                },
+                _ => app.push_notice(
+                    NoticeLevel::Warn,
+                    "only a configured provider can be removed — catalogue rows are \
+                     removed by never adding them"
+                        .to_owned(),
+                ),
+            }
+        }
         (PickerKind::Provider, Verb::Choose) => {
             if value == CUSTOM_PROVIDER {
                 app.open_prompt(
@@ -4270,44 +4903,88 @@ fn apply_act(
                 return;
             }
             let mut parts = value.split(PROVIDER_SEPARATOR);
-            let (Some(kind), Some(base_url), Some(api_key_env)) =
-                (parts.next(), parts.next(), parts.next())
-            else {
-                // A hint row is not a choice.
-                return;
-            };
-            match handle.set_provider(base_url.to_owned(), api_key_env.to_owned(), kind.to_owned())
-            {
-                Ok(()) => {
-                    // The list on screen belongs to the endpoint we just left, so it is dropped
-                    // rather than offered: a model id from the old server is not a choice on the
-                    // new one. The catalogue's suggestion fills the gap immediately; the live read
-                    // replaces it when it lands.
-                    let config = handle.config();
-                    app.models = suggested_models(&config);
-                    app.models_error = None;
-                    // A new endpoint starts on the catalogue's model rather than "unset": the old
-                    // model is not valid here, and `presets use` behaves the same way.
-                    if let Some(model) = app.models.first().cloned()
-                        && let Some(session) = app.active_session().map(|view| view.id.clone())
-                        && let Err(error) = handle.set_model(&session, model)
-                    {
-                        report(app, error);
-                    }
-                    // A provider with no key is half-chosen: ask for the key now, and read the
-                    // model list once it is written, because without a key that read is a refusal
-                    // the operator would have to decode.
-                    if !api_key_env.trim().is_empty()
-                        && !vikram_runtime::config::Config::key_present(api_key_env)
-                    {
-                        app.models_loading = false;
-                        ask_for_api_key(app, api_key_env);
-                    } else {
-                        app.models_loading = true;
-                        handle.refresh_models();
+            match parts.next() {
+                Some("configured") => {
+                    let (Some(name), Some(kind), Some(base_url), Some(api_key_env)) =
+                        (parts.next(), parts.next(), parts.next(), parts.next())
+                    else {
+                        return;
+                    };
+                    // Activate only: the endpoint and its credential context switch, the
+                    // model in force does not. `/models` is where a model is chosen, and
+                    // the aggregated list on screen stays valid across an activation —
+                    // every configured provider's models were already in it.
+                    match handle.set_provider(
+                        base_url.to_owned(),
+                        api_key_env.to_owned(),
+                        kind.to_owned(),
+                    ) {
+                        Ok(()) => {
+                            app.push_notice(
+                                NoticeLevel::Info,
+                                format!(
+                                    "provider `{name}` active — its model is picked with /models"
+                                ),
+                            );
+                            // A provider with no key is half-activated: ask for the key
+                            // now, and read the aggregated list once it is written.
+                            if !api_key_env.trim().is_empty()
+                                && !vikram_runtime::config::Config::key_present(api_key_env)
+                            {
+                                app.models_loading = false;
+                                ask_for_api_key(app, api_key_env);
+                            } else {
+                                app.models_loading = true;
+                                handle.refresh_models_all();
+                            }
+                        }
+                        Err(err) => report(app, err),
                     }
                 }
-                Err(err) => report(app, err),
+                Some("add") => {
+                    let (
+                        Some(_id),
+                        Some(name),
+                        Some(kind),
+                        Some(base_url),
+                        Some(api_key_env),
+                        Some(model),
+                    ) = (
+                        parts.next(),
+                        parts.next(),
+                        parts.next(),
+                        parts.next(),
+                        parts.next(),
+                        parts.next(),
+                    )
+                    else {
+                        return;
+                    };
+                    let provider = vikram_runtime::config::ConfiguredProvider {
+                        name: name.to_owned(),
+                        provider: kind.to_owned(),
+                        base_url: base_url.to_owned(),
+                        api_key_env: api_key_env.to_owned(),
+                        model: model.to_owned(),
+                        context_window: None,
+                    };
+                    match handle.add_provider(provider) {
+                        Ok(()) => {
+                            app.push_notice(
+                                NoticeLevel::Info,
+                                format!(
+                                    "added provider `{name}` — /models now reads its models; \
+                                     enter on its row activates it"
+                                ),
+                            );
+                            open_panel(handle, app, PickerKind::Provider);
+                        }
+                        Err(err) => report(app, err),
+                    }
+                }
+                _ => {
+                    // A hint row is not a choice.
+                }
             }
         }
         (PickerKind::Permissions, Verb::Choose) => match value.as_str() {
@@ -4780,6 +5457,12 @@ fn apply_act(
                             },
                             text,
                         );
+                        // Same stack as `/companion`: the settings row turning the sphere
+                        // on claims voice, and `false` (off, or a failed start) releases
+                        // only a worker the companion itself claimed.
+                        app.commands.push(UiCommand::CompanionVoiceSync {
+                            on: ok && next.is_on(),
+                        });
                     }
                     None => app.push_notice(
                         NoticeLevel::Warn,
@@ -5062,6 +5745,70 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_submit_catching_the_worker_listening_restarts_listening_silently() {
+        // The hush from a typed submit cancels whatever the shared token is doing. When
+        // it catches a listen (the operator typed instead of speaking), the worker must
+        // start listening again — not report a failure and end the mode.
+        assert_eq!(
+            listen_recovery(&vikram_voice::VoiceError::Cancelled),
+            ListenRecovery::RestartSilent
+        );
+    }
+
+    #[test]
+    fn a_capture_failure_after_idle_retries_with_a_fresh_listen() {
+        // A device suspended over an idle gap surfaces as NoDevice (open failure, dead
+        // or all-zero take): the mode survives it by listening again, noting it once.
+        for err in [
+            vikram_voice::VoiceError::NoDevice("no default input device".into()),
+            vikram_voice::VoiceError::NoDevice("the input device delivered no samples".into()),
+            vikram_voice::VoiceError::MissingHelper("parecord is not on PATH".into()),
+        ] {
+            assert_eq!(listen_recovery(&err), ListenRecovery::RestartNoted, "{err}");
+        }
+    }
+
+    #[test]
+    fn a_listen_failure_retrying_never_ends_the_mode_on_its_own() {
+        // Only errors no fresh stream can fix end the worker.
+        for err in [
+            vikram_voice::VoiceError::ModelMissing("whisper-base.en".into()),
+            vikram_voice::VoiceError::EngineUnavailable("cactus".into()),
+            vikram_voice::VoiceError::SttDisabled,
+            vikram_voice::VoiceError::Disabled,
+            vikram_voice::VoiceError::Config("bad rate".into()),
+        ] {
+            assert_eq!(listen_recovery(&err), ListenRecovery::End, "{err}");
+        }
+    }
+
+    #[test]
+    fn the_companion_speaker_suppresses_tui_speech_only_while_present() {
+        // Both surfaces reading the same reply aloud is the double-speech bug: while
+        // the companion speaker owns playback the TUI worker must not voice it too.
+        assert!(
+            !tui_should_speak(true),
+            "companion present: TUI stays silent"
+        );
+        // No companion speaker in this process (plain `vikram` TUI): the worker is the
+        // only speaker and must voice replies, typed turns included.
+        assert!(
+            tui_should_speak(false),
+            "no companion: TUI speaks as before"
+        );
+    }
+
+    #[test]
+    fn a_queued_stop_is_seen_between_listen_takes() {
+        let (jobs, rx) = std::sync::mpsc::channel();
+        assert!(!stopped(&rx), "nothing queued is not stopped");
+        jobs.send(VoiceJob::Stop).expect("send");
+        assert!(stopped(&rx), "the operator's stop ends the retry loop");
+        drop(jobs);
+        assert!(stopped(&rx), "a dropped sender is a gone host");
+    }
+
+    #[test]
     fn a_finished_sentence_is_read_aloud_while_the_answer_is_still_writing() {
         let mut pending = String::from("The build finished in four minutes. Ready when you are");
         assert_eq!(
@@ -5090,6 +5837,90 @@ mod tests {
             vec!["First line of the answer"]
         );
         assert_eq!(pending, "second line follows");
+    }
+
+    #[test]
+    fn titles_and_initials_are_not_sentence_ends() {
+        let mut pending = String::from("Dr. Smith met J. Watson. They talked for hours");
+        assert_eq!(
+            take_sentences(&mut pending),
+            vec!["Dr. Smith met J. Watson."]
+        );
+        assert_eq!(pending, "They talked for hours");
+    }
+
+    #[test]
+    fn a_long_decimal_is_not_a_sentence_end() {
+        let mut pending = String::from("Pi is roughly 3.14159. It never ends");
+        assert_eq!(take_sentences(&mut pending), vec!["Pi is roughly 3.14159."]);
+        assert_eq!(pending, "It never ends");
+    }
+
+    #[test]
+    fn an_ellipsis_ends_a_sentence_even_before_a_lowercase_word() {
+        let mut pending = String::from("Wait... what happened? Everything stopped");
+        assert_eq!(
+            take_sentences(&mut pending),
+            vec!["Wait...", "what happened?"]
+        );
+        assert_eq!(pending, "Everything stopped");
+    }
+
+    #[test]
+    fn a_short_complete_sentence_is_spoken_before_the_next_one_arrives() {
+        let mut pending = String::from("No. Yes we can do that");
+        assert_eq!(take_sentences(&mut pending), vec!["No."]);
+        assert_eq!(pending, "Yes we can do that");
+    }
+
+    #[test]
+    fn a_danda_ends_a_sentence_without_any_capital_letter() {
+        let mut pending = String::from("यह पहला वाक्य है। यह दूसरा वाक्य है।");
+        assert_eq!(
+            take_sentences(&mut pending),
+            vec!["यह पहला वाक्य है।", "यह दूसरा वाक्य है।"]
+        );
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn a_cjk_terminator_ends_a_sentence_without_spaces_or_case() {
+        let mut pending = String::from("今日は晴れです。明日も晴れるでしょう。");
+        assert_eq!(
+            take_sentences(&mut pending),
+            vec!["今日は晴れです。", "明日も晴れるでしょう。"]
+        );
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn a_run_with_no_sentence_end_is_cut_at_a_word_boundary_past_the_cap() {
+        // 150 chars of plain words, no terminator anywhere: the first piece is spoken at
+        // the cap instead of waiting for a period that may never come.
+        let pending_text = "word ".repeat(30);
+        let mut pending = pending_text.trim().to_owned();
+        let pieces = take_sentences(&mut pending);
+        assert_eq!(pieces.len(), 1, "{pieces:?}");
+        assert!(
+            pieces[0].chars().count() <= 120,
+            "the piece is capped: {} chars",
+            pieces[0].chars().count()
+        );
+        assert!(
+            !pieces[0].ends_with(' ') && pending.starts_with("word"),
+            "the cut is at a word edge: {:?}… / {pending:?}",
+            pieces[0]
+        );
+        let joined = format!("{} {}", pieces[0], pending);
+        assert_eq!(joined, pending_text.trim(), "no words are lost at the cut");
+    }
+
+    #[test]
+    fn a_spaceless_run_is_hard_cut_at_the_cap() {
+        let mut pending = "あ".repeat(150);
+        let pieces = take_sentences(&mut pending);
+        assert_eq!(pieces, vec!["あ".repeat(120)]);
+        assert_eq!(pending, "あ".repeat(30));
     }
 
     #[test]
@@ -5411,6 +6242,167 @@ mod tests {
     }
 
     #[test]
+    fn companion_on_claims_a_worker_only_when_none_is_running() {
+        // No worker: companion-on starts one (the spawn itself needs a microphone and a
+        // model, so what is asserted here is the decision, not the thread).
+        assert_eq!(
+            companion_on_voice(&VoiceMode::default()),
+            CompanionOnVoice::StartClaimed
+        );
+        // A worker already running is left alone — no double-start.
+        let (mode, _jobs) = voice_mode_with_jobs();
+        assert_eq!(companion_on_voice(&mode), CompanionOnVoice::LeaveRunning);
+    }
+
+    #[test]
+    fn companion_on_leaves_a_running_workers_provenance_untouched() {
+        // `/voice` was already on before `/companion`: the session stays the operator's,
+        // so companion-off later must not stop it (proven below), and no second
+        // "voice on" line is announced for a worker that was already running.
+        let mut app = App::new(false);
+        app.voice_mode = true;
+        let (mut mode, jobs) = voice_mode_with_jobs();
+        let (events, _rx) = std::sync::mpsc::channel::<VoiceEvent>();
+
+        sync_voice_with_companion(&mut app, &events, &mut mode, true);
+
+        assert!(
+            !mode.companion_claimed,
+            "a user-started worker is not claimed by the companion coming up beside it"
+        );
+        assert!(mode.jobs.is_some(), "the running worker was not replaced");
+        assert!(
+            jobs.try_recv().is_err(),
+            "no Stop (or anything else) was queued for the running worker"
+        );
+        assert!(app.voice_mode);
+        assert!(app.notices.is_empty(), "nothing new to announce");
+
+        // And the mirror: a worker the companion claimed earlier stays claimed when the
+        // companion is re-affirmed (`/companion on` at the placement already in force).
+        let mut app = App::new(false);
+        app.voice_mode = true;
+        let (mut mode, jobs) = voice_mode_with_jobs();
+        mode.companion_claimed = true;
+        let (events, _rx) = std::sync::mpsc::channel::<VoiceEvent>();
+
+        sync_voice_with_companion(&mut app, &events, &mut mode, true);
+
+        assert!(
+            mode.companion_claimed,
+            "re-affirming the companion does not hand its worker to the operator"
+        );
+        assert!(
+            jobs.try_recv().is_err(),
+            "still no restart, still one worker"
+        );
+        assert!(app.notices.is_empty());
+    }
+
+    #[test]
+    fn companion_off_leaves_a_user_voice_session_running() {
+        let mut app = App::new(false);
+        app.voice_mode = true;
+        let (mut mode, jobs) = voice_mode_with_jobs();
+        let (events, _rx) = std::sync::mpsc::channel::<VoiceEvent>();
+
+        assert_eq!(
+            companion_off_voice(&mode),
+            CompanionOffVoice::LeaveUnclaimed
+        );
+        sync_voice_with_companion(&mut app, &events, &mut mode, false);
+
+        assert!(mode.jobs.is_some(), "the operator's worker keeps running");
+        assert!(
+            jobs.try_recv().is_err(),
+            "companion-off queued no Stop for a worker it never claimed"
+        );
+        assert!(app.voice_mode, "voice mode stays as the operator set it");
+        assert!(app.notices.is_empty());
+    }
+
+    #[test]
+    fn a_companion_that_is_gone_releases_the_worker_it_claimed() {
+        // Companion-off, and equally a failed start after a mode change stopped the
+        // previous sphere: both report `false` with nothing on screen, and both must
+        // release the claimed worker rather than leave it listening for a gone sphere.
+        let mut app = App::new(false);
+        app.voice_mode = true;
+        let (mut mode, jobs) = voice_mode_with_jobs();
+        mode.companion_claimed = true;
+        let (events, _rx) = std::sync::mpsc::channel::<VoiceEvent>();
+
+        assert_eq!(companion_off_voice(&mode), CompanionOffVoice::StopClaimed);
+        sync_voice_with_companion(&mut app, &events, &mut mode, false);
+
+        assert!(matches!(jobs.try_recv(), Ok(VoiceJob::Stop)));
+        assert!(mode.jobs.is_none());
+        assert!(!mode.companion_claimed, "the claim dies with the worker");
+        assert!(!app.voice_mode);
+    }
+
+    #[test]
+    fn a_failed_start_with_no_worker_claims_nothing_to_roll_back() {
+        // The spawn-error path when voice was off: sync runs with `false`, there is no
+        // worker and no claim, and the mode must not be left half-enabled.
+        let mut app = App::new(false);
+        let mut mode = VoiceMode::default();
+        let (events, _rx) = std::sync::mpsc::channel::<VoiceEvent>();
+
+        sync_voice_with_companion(&mut app, &events, &mut mode, false);
+
+        assert!(mode.jobs.is_none());
+        assert!(!mode.companion_claimed);
+        assert!(!app.voice_mode, "voice was never switched on");
+        assert!(app.notices.is_empty());
+    }
+
+    #[test]
+    fn an_explicit_voice_off_unclaims_the_companion() {
+        // The operator pressing `/voice` while a companion-claimed worker runs takes
+        // manual control: the worker stops and the claim clears, so a later
+        // companion-off finds nothing of its own to stop.
+        let mut app = App::new(false);
+        app.voice_mode = true;
+        let (mut mode, jobs) = voice_mode_with_jobs();
+        mode.companion_claimed = true;
+        let (events, _rx) = std::sync::mpsc::channel::<VoiceEvent>();
+
+        toggle_voice_mode(&mut app, &events, &mut mode);
+
+        assert!(matches!(jobs.try_recv(), Ok(VoiceJob::Stop)));
+        assert!(mode.jobs.is_none());
+        assert!(!mode.companion_claimed);
+        assert!(!app.voice_mode);
+    }
+
+    #[test]
+    fn a_dead_worker_unclaims_itself() {
+        // A claimed worker that fails on its own (no model, no device) must not stay
+        // claimed: companion-off afterwards should not stop "its" worker — there is
+        // none — nor announce a voice-off for a mode that already ended.
+        let mut app = App::new(false);
+        app.voice_mode = true;
+        let (mut mode, _jobs) = voice_mode_with_jobs();
+        mode.companion_claimed = true;
+        let (events, rx) = std::sync::mpsc::channel::<VoiceEvent>();
+        events
+            .send(VoiceEvent::Failed("no microphone".to_owned()))
+            .expect("send");
+
+        drain_voice_mode(&mut app, &rx, &mut mode);
+
+        assert!(mode.jobs.is_none());
+        assert!(!mode.companion_claimed);
+        assert!(!app.voice_mode);
+        assert_eq!(
+            companion_off_voice(&mode),
+            CompanionOffVoice::LeaveUnclaimed,
+            "nothing is claimed once the worker is gone"
+        );
+    }
+
+    #[test]
     fn a_bare_companion_word_turns_a_sphere_off_and_starts_one_when_there_is_none() {
         assert_eq!(
             companion_target("", Some(CompanionMode::Docked)),
@@ -5659,6 +6651,44 @@ mod tests {
             ..Config::default()
         };
         assert!(suggested_models_from(&entries, &unknown).is_empty());
+    }
+
+    #[test]
+    fn suggestions_cover_every_configured_provider_tagged_with_its_source() {
+        let mut config = Config {
+            provider: "openai".into(),
+            base_url: "https://opencode.ai/inference/go/openai/v1".into(),
+            api_key_env: "OPENCODE_API_KEY".into(),
+            model: "glm-5.3-flash".into(),
+            ..Config::default()
+        };
+        config.upsert_provider(vikram_runtime::config::ConfiguredProvider {
+            name: "NVIDIA NIM".to_owned(),
+            provider: "openai".to_owned(),
+            base_url: "https://integrate.api.nvidia.com/v1".to_owned(),
+            api_key_env: "NVIDIA_API_KEY".to_owned(),
+            model: String::new(),
+            context_window: None,
+        });
+        let entries = crate::provider_registry::builtins();
+        let suggested = suggested_listed_models_from(&entries, &config);
+        let decoded: Vec<_> = suggested
+            .iter()
+            .map(|row| vikram_runtime::providers::decode_listed_model(row).expect("tagged"))
+            .collect();
+        assert_eq!(
+            decoded.len(),
+            2,
+            "one suggestion per configured provider: {decoded:?}"
+        );
+        assert_eq!(decoded[0].provider_name, "OpenCode Go");
+        assert_eq!(decoded[0].model, "glm-5.3-flash");
+        assert_eq!(decoded[1].provider_name, "NVIDIA NIM");
+        assert_eq!(
+            decoded[1].model, "z-ai/glm-5.3-flash",
+            "a provider with no listed default falls back to the catalogue's for its endpoint"
+        );
+        assert_eq!(decoded[1].base_url, "https://integrate.api.nvidia.com/v1");
     }
 
     #[test]

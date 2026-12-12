@@ -341,6 +341,16 @@ impl TokenEstimator {
         self.observations += 1;
     }
 
+    /// A calibrated estimator restored from a journaled session checkpoint:
+    /// the ratio arrives as its `f64` bits so the round-trip is exact, and is
+    /// clamped to the same range `observe` enforces.
+    pub fn with_calibration(ratio_bits: u64, observations: u64) -> Self {
+        Self {
+            ratio: f64::from_bits(ratio_bits).clamp(CALIBRATION_MIN, CALIBRATION_MAX),
+            observations,
+        }
+    }
+
     pub fn ratio(&self) -> f64 {
         self.ratio
     }

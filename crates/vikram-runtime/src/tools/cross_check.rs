@@ -629,6 +629,7 @@ mod tests {
             let events: Vec<Result<ProviderEvent, VikramError>> = vec![
                 Ok(ProviderEvent::TextDelta(self.answer.clone())),
                 Ok(ProviderEvent::Finished {
+                    stop_reason: None,
                     input_tokens: None,
                     output_tokens: None,
                 }),

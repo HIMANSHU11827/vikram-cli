@@ -1,9 +1,11 @@
 //! Dragging the sphere, and the double click that sends it home.
 //!
-//! The panel is 560 × 420 and almost all of it is transparent. Only the sphere takes pointer
-//! input: [`sphere_input`] is the one rect the surface's `wl_region` is set to, so a click on the
-//! bubble, the card, or anywhere else in the panel still falls through to the application
-//! underneath.
+//! The panel is 560 × 420 and almost all of it is transparent. [`region_rects`] is the one place
+//! that decides which parts of it take pointer input: the sphere's grab rect ([`sphere_input`],
+//! shifted by the bounce lift), the bubble's body extended over its tail, the card's close cross
+//! and the menu rows — and the whole panel while a drag is in progress, so motion keeps arriving
+//! after the hand leaves the sphere's small rect. Everything else still falls through to the
+//! application underneath.
 //!
 //! # The geometry
 //!
@@ -39,8 +41,10 @@
 use crate::layout::{Point, Rect};
 use crate::panel;
 
-/// How much slack the grab area keeps around the sphere's limb, in logical pixels.
-pub const GRAB_MARGIN: f64 = 6.0;
+/// How much slack the grab area keeps around the sphere's limb, in logical pixels. The drawn
+/// sphere carries a bloom past its disc, so a margin of a few pixels leaves the visible limb
+/// itself outside the grab area; 12 px keeps the whole lit edge catchable.
+pub const GRAB_MARGIN: f64 = 12.0;
 
 /// Two presses this far apart in time are a double click, in milliseconds.
 pub const DOUBLE_CLICK_MS: u64 = 400;
@@ -87,6 +91,108 @@ pub fn sphere_input(panel_size: (u32, u32), sphere_side: u32, radius: f64) -> Re
 /// Whether `point`, in panel pixels, lands on the sphere's grab area.
 pub fn hits_sphere(input: Rect, point: Point) -> bool {
     input.contains(point)
+}
+
+/// The sphere's grab rect for this frame: [`sphere_input`] shifted up by the bounce `lift` (the
+/// sphere is drawn lifted, so the grab area follows it), clipped to the panel.
+pub fn grab_rect(panel_size: (u32, u32), sphere_side: u32, radius: f64, lift: i32) -> Rect {
+    let base = sphere_input(panel_size, sphere_side, radius);
+    let lifted = Rect::new(base.x, base.y - f64::from(lift.max(0)), base.w, base.h);
+    let panel = Rect::new(0.0, 0.0, f64::from(panel_size.0), f64::from(panel_size.1));
+    intersect(lifted, panel).rounded()
+}
+
+/// The bubble's grab rect: its body extended over the tail below it ([`panel::TAIL_PX`]), clipped
+/// to the panel. The tail dots are drawn below the body rect `hits.bubble` reports; without the
+/// extension that sliver fell through to the window underneath.
+pub fn bubble_rect(bubble: Rect, panel_size: (u32, u32)) -> Rect {
+    let panel = Rect::new(0.0, 0.0, f64::from(panel_size.0), f64::from(panel_size.1));
+    let tailed = Rect::new(
+        bubble.x,
+        bubble.y,
+        bubble.w,
+        bubble.h + f64::from(panel::TAIL_PX),
+    );
+    intersect(tailed, panel).rounded()
+}
+
+/// Everything the surface's `wl_region` is set to for one frame, in panel pixels.
+///
+/// With no pointer bound the sphere takes no input at all (there is nothing that could act on a
+/// press), but the bubble, the close cross and the menu rows are still stated, as they always
+/// were. While `dragging` the whole panel is one rect: the hand leaves the sphere's small rect
+/// within a few pixels, and a compositor that routes motion by input region would otherwise stop
+/// sending it. The menu rows join only while the menu is visible.
+#[derive(Clone, Debug)]
+pub struct RegionSpec<'a> {
+    pub panel_size: (u32, u32),
+    pub sphere_side: u32,
+    pub radius: f64,
+    pub lift: i32,
+    pub has_pointer: bool,
+    pub dragging: bool,
+    pub menu_visible: bool,
+    pub bubble: Option<Rect>,
+    pub card_close: Option<Rect>,
+    pub menu_rows: &'a [Rect],
+}
+
+/// The input-region rects for one frame. Pure: the same spec always states the same region, and
+/// a spec with a bubble hidden states the sphere alone.
+pub fn region_rects(spec: &RegionSpec<'_>) -> Vec<Rect> {
+    let mut rects = Vec::new();
+    if spec.has_pointer {
+        if spec.dragging {
+            rects.push(Rect::new(
+                0.0,
+                0.0,
+                f64::from(spec.panel_size.0),
+                f64::from(spec.panel_size.1),
+            ));
+        } else {
+            let grab = grab_rect(spec.panel_size, spec.sphere_side, spec.radius, spec.lift);
+            if grab.w >= 1.0 && grab.h >= 1.0 {
+                rects.push(grab);
+            }
+        }
+    }
+    if spec.menu_visible {
+        rects.extend(spec.menu_rows.iter().copied());
+    }
+    if let Some(bubble) = spec.bubble {
+        rects.push(bubble_rect(bubble, spec.panel_size));
+    }
+    if let Some(close) = spec.card_close {
+        rects.push(close);
+    }
+    rects
+}
+
+/// Where the sphere's centre is anchored this frame.
+///
+/// Precedence, highest first: an explicit `pinned` centre (a saved pin, or the spot a drag just
+/// dropped the sphere on); then `hold` — a drag in progress, or the cursor-proximity freeze that
+/// makes the sphere catchable — which keeps the sphere at the centre of the panel it already has
+/// (`window`), never where cursor-follow placement asks for it; then the placement centre the
+/// mode chose. A drag that only set `pinned` on its first motion lost the race against one frame
+/// of cursor anchoring before that motion arrived; `hold` closes that window, and releasing the
+/// button clears it, which is how cursor-follow resumes after a click.
+pub fn anchor_centre(
+    pinned: Option<Point>,
+    hold: bool,
+    window: Rect,
+    placement_centre: Point,
+    side: f64,
+    panel_size: (u32, u32),
+    screen: Rect,
+) -> Point {
+    if let Some(centre) = pinned {
+        return clamp_centre(centre, side, panel_size, screen);
+    }
+    if hold {
+        return clamp_centre(centre_of(window, side), side, panel_size, screen);
+    }
+    placement_centre
 }
 
 /// The overlap of two boxes; an empty box at `b`'s corner when they do not overlap.
@@ -157,7 +263,16 @@ pub struct Drag {
 }
 
 /// How far, in logical pixels, the pointer has to travel before a press is a drag, not a click.
-pub const DRAG_SLOP: f64 = 3.0;
+/// The panel still follows the hand 1:1 from the first pixel; this only decides what the release
+/// means. At 3 px an ordinary click's wobble became a drag and the menu never opened; 6 px —
+/// the double-click slop — is the wobble a click is allowed.
+pub const DRAG_SLOP: f64 = 6.0;
+
+/// Whether a pointer that travelled `(dx, dy)` from its press is past [`DRAG_SLOP`]: a drag,
+/// not a click.
+pub fn beyond_slop(dx: f64, dy: f64) -> bool {
+    dx.hypot(dy) > DRAG_SLOP
+}
 
 impl Drag {
     /// Start a drag with the pointer at `at`, in panel pixels.
@@ -189,7 +304,7 @@ impl Drag {
         let dx = pointer.x - self.grab.at.x;
         let dy = pointer.y - self.grab.at.y;
         self.travel = self.travel.max(dx.hypot(dy));
-        if self.travel > DRAG_SLOP {
+        if beyond_slop(dx, dy) {
             self.moved = true;
         }
         let wanted = Rect::new(current.x + dx, current.y + dy, current.w, current.h);
@@ -395,6 +510,167 @@ mod tests {
         );
     }
 
+    fn region_spec<'a>(
+        bubble: Option<Rect>,
+        menu_visible: bool,
+        menu_rows: &'a [Rect],
+    ) -> RegionSpec<'a> {
+        RegionSpec {
+            panel_size: PANEL,
+            sphere_side: side(),
+            radius: radius(),
+            lift: 0,
+            has_pointer: true,
+            dragging: false,
+            menu_visible,
+            bubble,
+            card_close: None,
+            menu_rows,
+        }
+    }
+
+    #[test]
+    fn the_input_region_covers_the_sphere_and_the_bubble_tail() {
+        let bubble = Rect::new(264.0, 100.0, 296.0, 120.0);
+        let rects = region_rects(&region_spec(Some(bubble), false, &[]));
+        assert_eq!(rects.len(), 2, "grab rect plus bubble rect: {rects:?}");
+        let grab = grab_rect(PANEL, side(), radius(), 0);
+        assert_eq!(rects[0], grab, "the sphere's grab rect covers the disc");
+        let tailed = bubble_rect(bubble, PANEL);
+        assert_eq!(rects[1], tailed);
+        assert_eq!(
+            tailed.bottom(),
+            bubble.bottom() + f64::from(panel::TAIL_PX),
+            "the bubble rect reaches over its drawn tail"
+        );
+        assert!(
+            hits_sphere(tailed, Point::new(bubble.x + 4.0, tailed.bottom() - 1.0)),
+            "a press on the tail's last row lands in the bubble rect"
+        );
+        assert!(
+            !intersects(rects[0], rects[1]),
+            "grab rect and bubble rect stay disjoint: {rects:?}"
+        );
+    }
+
+    #[test]
+    fn the_input_region_is_the_sphere_alone_when_the_bubble_is_hidden() {
+        let rects = region_rects(&region_spec(None, false, &[]));
+        assert_eq!(
+            rects,
+            vec![grab_rect(PANEL, side(), radius(), 0)],
+            "no bubble, no menu: the sphere's grab rect only"
+        );
+        assert_eq!(
+            region_rects(&RegionSpec {
+                has_pointer: false,
+                ..region_spec(None, false, &[])
+            }),
+            Vec::<Rect>::new(),
+            "no pointer and nothing drawn interactive: an empty region"
+        );
+    }
+
+    #[test]
+    fn a_drag_states_the_whole_panel_and_a_menu_its_rows() {
+        let bubble = Rect::new(264.0, 100.0, 296.0, 120.0);
+        let whole = Rect::new(0.0, 0.0, f64::from(PANEL.0), f64::from(PANEL.1));
+        let dragging = region_rects(&RegionSpec {
+            dragging: true,
+            ..region_spec(Some(bubble), false, &[])
+        });
+        assert_eq!(dragging[0], whole, "a drag owns the whole panel");
+
+        let rows = vec![
+            Rect::new(80.0, 40.0, 480.0, 30.0),
+            Rect::new(80.0, 78.0, 480.0, 30.0),
+        ];
+        let shown = region_spec(None, true, &rows);
+        assert_eq!(region_rects(&shown).len(), 3, "sphere plus two menu rows");
+        let hidden = region_spec(None, false, &rows);
+        assert_eq!(
+            region_rects(&hidden).len(),
+            1,
+            "menu rows join the region only while the menu is visible"
+        );
+    }
+
+    #[test]
+    fn the_grab_rect_follows_the_bounce_lift_and_stays_in_the_panel() {
+        let rest = grab_rect(PANEL, side(), radius(), 0);
+        let lifted = grab_rect(PANEL, side(), radius(), 6);
+        assert_eq!(
+            lifted.y,
+            rest.y - 6.0,
+            "the grab area lifts with the drawn sphere"
+        );
+        assert_eq!((lifted.x, lifted.w, lifted.h), (rest.x, rest.w, rest.h));
+        let panel = Rect::new(0.0, 0.0, f64::from(PANEL.0), f64::from(PANEL.1));
+        assert!(lifted.fits_within(panel));
+        let gone = grab_rect(PANEL, side(), radius(), 10_000);
+        assert_eq!(
+            gone.h, 0.0,
+            "a lift past the panel clips to nothing instead of wrapping"
+        );
+    }
+
+    #[test]
+    fn a_pin_outranks_the_hold_and_the_placement() {
+        let window = Rect::new(1000.0, 400.0, 560.0, 420.0);
+        let pinned = Point::new(300.0, 300.0);
+        let placement = Point::new(1500.0, 800.0);
+        assert_eq!(
+            anchor_centre(
+                Some(pinned),
+                true,
+                window,
+                placement,
+                134.0,
+                PANEL,
+                screen()
+            ),
+            pinned,
+            "a pin is never overridden by a hold or by cursor placement"
+        );
+        assert_eq!(
+            anchor_centre(
+                Some(pinned),
+                false,
+                window,
+                placement,
+                134.0,
+                PANEL,
+                screen()
+            ),
+            pinned
+        );
+    }
+
+    #[test]
+    fn a_hold_keeps_the_sphere_where_it_is_instead_of_following_the_cursor() {
+        // The regression this locks: a drag (or the proximity freeze) held the sphere at the
+        // centre of the panel it already has, while cursor placement asked for a centre beside
+        // the pointer. Placement must lose until the hold releases.
+        let window = Rect::new(1000.0, 400.0, 560.0, 420.0);
+        let placement = Point::new(500.0, 500.0);
+        assert_eq!(
+            anchor_centre(None, true, window, placement, 134.0, PANEL, screen()),
+            centre_of(window, 134.0),
+            "hold wins over placement: no anchor-fighting"
+        );
+    }
+
+    #[test]
+    fn cursor_follow_resumes_when_nothing_is_pinned_or_held() {
+        let window = Rect::new(1000.0, 400.0, 560.0, 420.0);
+        let placement = Point::new(500.0, 500.0);
+        assert_eq!(
+            anchor_centre(None, false, window, placement, 134.0, PANEL, screen()),
+            placement,
+            "a plain click released (drag gone, no pin) follows the cursor again"
+        );
+    }
+
     #[test]
     fn a_drag_moves_the_panel_by_the_distance_the_pointer_travelled() {
         let mut drag = Drag::start(Point::new(480.0, 340.0));
@@ -433,18 +709,53 @@ mod tests {
     }
 
     #[test]
-    fn a_drag_of_one_or_two_pixels_is_still_a_click() {
+    fn a_press_within_the_slop_is_a_click_and_beyond_it_is_a_drag() {
         let mut drag = Drag::start(Point::new(480.0, 340.0));
         let current = Rect::new(1360.0, 660.0, 560.0, 420.0);
         drag.follow(current, Point::new(481.0, 341.0), screen(), 134.0);
         assert!(!drag.moved(), "a wobble is not a drag");
-        drag.follow(current, Point::new(482.0, 342.0), screen(), 134.0);
+        drag.follow(current, Point::new(484.0, 342.0), screen(), 134.0);
         assert!(
             !drag.moved(),
-            "two pixels of travel is still under the slop"
+            "a click's wobble (hypot(4, 2) < slop) is still a click, so the menu opens"
         );
-        drag.follow(current, Point::new(484.0, 342.0), screen(), 134.0);
-        assert!(drag.moved(), "four pixels is a drag");
+        drag.follow(current, Point::new(486.0, 340.0), screen(), 134.0);
+        assert!(!drag.moved(), "exactly DRAG_SLOP has not passed it");
+        drag.follow(current, Point::new(487.0, 340.0), screen(), 134.0);
+        assert!(drag.moved(), "past the slop is a drag");
+    }
+
+    #[test]
+    fn beyond_slop_decides_click_versus_drag_on_travel_distance() {
+        assert!(!beyond_slop(0.0, 0.0));
+        assert!(!beyond_slop(DRAG_SLOP, 0.0), "at the slop is still a click");
+        assert!(beyond_slop(DRAG_SLOP + 0.5, 0.0));
+        assert!(!beyond_slop(4.0, 4.0), "hypot(4, 4) = 5.7 < 6 is a click");
+        assert!(beyond_slop(5.0, 5.0), "hypot(5, 5) = 7.1 > 6 is a drag");
+        assert!(beyond_slop(-20.0, 0.0), "direction does not matter");
+    }
+
+    #[test]
+    fn a_drag_tracks_the_hand_step_for_step_without_jumping_to_the_cursor() {
+        // `wl_pointer` positions are relative to the surface, which the drag itself moves.
+        // Each step feeds the local position the compositor reports after the previous step
+        // moved the panel: the cumulative panel travel must equal the hand's travel, never
+        // the hand's absolute position.
+        let mut drag = Drag::start(Point::new(480.0, 340.0));
+        let mut window = Rect::new(1000.0, 400.0, 560.0, 420.0);
+        // Hand moves +10: local reads 490 against the still panel.
+        window = drag.follow(window, Point::new(490.0, 340.0), screen(), 134.0);
+        assert_eq!((window.x, window.y), (1010.0, 400.0));
+        // Hand stationary, same physical spot now reads the press offset again: no creep.
+        window = drag.follow(window, Point::new(480.0, 340.0), screen(), 134.0);
+        assert_eq!((window.x, window.y), (1010.0, 400.0), "no jump, no creep");
+        // Hand moves +10 more: local reads 490 against the moved panel.
+        window = drag.follow(window, Point::new(490.0, 350.0), screen(), 134.0);
+        assert_eq!(
+            (window.x, window.y),
+            (1020.0, 410.0),
+            "20 px of hand travel is 20 px of panel travel"
+        );
     }
 
     #[test]

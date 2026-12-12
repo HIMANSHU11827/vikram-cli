@@ -676,11 +676,13 @@ pub(crate) fn wait_with_timeout(
     let stderr = PipeReader::start(child.stderr.take());
     let mut out_buffer = Vec::new();
     let mut err_buffer = Vec::new();
+    let mut out_truncated = false;
+    let mut err_truncated = false;
 
     let deadline = Instant::now() + timeout;
     let status = loop {
-        stdout.drain(&mut out_buffer);
-        stderr.drain(&mut err_buffer);
+        stdout.drain(&mut out_buffer, &mut out_truncated);
+        stderr.drain(&mut err_buffer, &mut err_truncated);
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
@@ -690,13 +692,15 @@ pub(crate) fn wait_with_timeout(
                     // of the stream — arrives quickly; the deadline is for a grandchild that
                     // escaped the group and still holds the pipe open.
                     let collect_by = Instant::now() + DRAIN_AFTER_KILL;
-                    stdout.collect(&mut out_buffer, collect_by);
-                    stderr.collect(&mut err_buffer, collect_by);
-                    return Ok(WaitOutcome::TimedOut(std::process::Output {
-                        status: status.unwrap_or_else(|_| exit_status_failure()),
-                        stdout: out_buffer,
-                        stderr: err_buffer,
-                    }));
+                    stdout.collect(&mut out_buffer, &mut out_truncated, collect_by);
+                    stderr.collect(&mut err_buffer, &mut err_truncated, collect_by);
+                    return Ok(WaitOutcome::TimedOut(captured_output(
+                        status.unwrap_or_else(|_| exit_status_failure()),
+                        out_buffer,
+                        err_buffer,
+                        out_truncated,
+                        err_truncated,
+                    )));
                 }
                 if cancel.is_some_and(|token| token.is_cancelled()) {
                     let _ = kill_tree(&mut child);
@@ -711,13 +715,15 @@ pub(crate) fn wait_with_timeout(
         }
     };
     let collect_by = Instant::now() + DRAIN_AFTER_EXIT;
-    stdout.collect(&mut out_buffer, collect_by);
-    stderr.collect(&mut err_buffer, collect_by);
-    Ok(WaitOutcome::Finished(std::process::Output {
+    stdout.collect(&mut out_buffer, &mut out_truncated, collect_by);
+    stderr.collect(&mut err_buffer, &mut err_truncated, collect_by);
+    Ok(WaitOutcome::Finished(captured_output(
         status,
-        stdout: out_buffer,
-        stderr: err_buffer,
-    }))
+        out_buffer,
+        err_buffer,
+        out_truncated,
+        err_truncated,
+    )))
 }
 
 /// How long a finished or killed child's pipes may take to reach EOF. The common case is
@@ -729,14 +735,55 @@ const DRAIN_AFTER_EXIT: Duration = Duration::from_secs(1);
 /// Most output one pipe may buffer. The readers keep draining past the cap so the child never
 /// blocks on a full pipe, but bytes beyond it are dropped: `shell.run {"command":"yes"}` must
 /// cost a bounded buffer, not the process. Consumers only read a bounded tail anyway, so the
-/// head is what survives.
+/// head is what survives — named as a head by the elision line [`captured_output`] appends, so
+/// a capped capture is never mistaken for a complete one.
 const MAX_CAPTURE_BYTES: usize = 4 << 20;
 
-fn absorb(buffer: &mut Vec<u8>, chunk: &[u8]) {
+fn absorb(buffer: &mut Vec<u8>, chunk: &[u8], truncated: &mut bool) {
     let room = MAX_CAPTURE_BYTES.saturating_sub(buffer.len());
-    if room > 0 {
-        buffer.extend_from_slice(&chunk[..chunk.len().min(room)]);
+    let kept = chunk.len().min(room);
+    buffer.extend_from_slice(&chunk[..kept]);
+    if kept < chunk.len() {
+        *truncated = true;
     }
+}
+
+/// Assemble a finished capture. A stream that hit [`MAX_CAPTURE_BYTES`] and dropped bytes gets
+/// an explicit elision line at the end of its buffered head, so the cut is visible in every
+/// downstream body — spilled or not — instead of the capture silently ending at the cap. The
+/// marker rides inside the captured bytes themselves because `std::process::Output` has nowhere
+/// else to carry the fact; consumers that append their own exit-status line therefore put it
+/// after the marker. An under-cap stream comes back byte-identical.
+fn captured_output(
+    status: std::process::ExitStatus,
+    mut stdout: Vec<u8>,
+    mut stderr: Vec<u8>,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+) -> std::process::Output {
+    append_capture_marker(&mut stdout, stdout_truncated);
+    append_capture_marker(&mut stderr, stderr_truncated);
+    std::process::Output {
+        status,
+        stdout,
+        stderr,
+    }
+}
+
+fn append_capture_marker(buffer: &mut Vec<u8>, truncated: bool) {
+    if !truncated {
+        return;
+    }
+    if !buffer.is_empty() && !buffer.ends_with(b"\n") {
+        buffer.push(b'\n');
+    }
+    buffer.extend_from_slice(
+        format!(
+            "[vikram: capture truncated at {MAX_CAPTURE_BYTES} bytes; further output was not \
+             retained — re-run with output redirected to a file to capture it whole]\n"
+        )
+        .as_bytes(),
+    );
 }
 
 /// One pipe, read on a detached thread that forwards bytes as they arrive.
@@ -775,20 +822,20 @@ impl PipeReader {
         Self { chunks: receiver }
     }
 
-    fn drain(&self, buffer: &mut Vec<u8>) {
+    fn drain(&self, buffer: &mut Vec<u8>, truncated: &mut bool) {
         while let Ok(chunk) = self.chunks.try_recv() {
-            absorb(buffer, &chunk);
+            absorb(buffer, &chunk, truncated);
         }
     }
 
-    fn collect(&self, buffer: &mut Vec<u8>, deadline: Instant) {
+    fn collect(&self, buffer: &mut Vec<u8>, truncated: &mut bool, deadline: Instant) {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return;
             }
             match self.chunks.recv_timeout(remaining) {
-                Ok(chunk) => absorb(buffer, &chunk),
+                Ok(chunk) => absorb(buffer, &chunk, truncated),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout)
                 | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
             }
@@ -1301,6 +1348,75 @@ mod tests {
             panic!("200000 bytes must complete, not deadlock the wait");
         };
         assert_eq!(output.stdout.len(), 200_000);
+    }
+
+    /// Past the 4MiB cap the reader drains-and-drops, but the surviving head must say so: the
+    /// elision line names the cap, sits at the end of the retained prefix, and appears exactly
+    /// once (only stdout overflowed). Under the cap the capture stays byte-identical, as the
+    /// exact-length assertions above pin.
+    #[test]
+    fn capture_past_the_cap_carries_an_elision_marker_after_the_intact_prefix() {
+        let mut cmd = shell_cmd("yes x | head -c 5000000");
+        let result = wait_with_timeout(&mut cmd, Duration::from_secs(10), None);
+        let Ok(WaitOutcome::Finished(output)) = result else {
+            panic!("5MB must complete, not deadlock the wait");
+        };
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            output.stdout.len() > MAX_CAPTURE_BYTES,
+            "the marker rides after the capped head: {} bytes",
+            output.stdout.len()
+        );
+        assert!(
+            output.stdout[..MAX_CAPTURE_BYTES]
+                .iter()
+                .all(|byte| *byte == b'x' || *byte == b'\n'),
+            "the first {MAX_CAPTURE_BYTES} bytes are the command's intact prefix"
+        );
+        let text = String::from_utf8_lossy(&output.stdout);
+        let marker = format!("[vikram: capture truncated at {MAX_CAPTURE_BYTES} bytes;");
+        assert_eq!(
+            text.matches(&marker).count(),
+            1,
+            "one elision line names the cap: ...{:?}",
+            &text[text.len() - 200..]
+        );
+        assert!(
+            text.ends_with("capture it whole]\n"),
+            "the elision line ends the captured stdout: {:?}",
+            &text[text.len() - 200..]
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "the untruncated stream carries no marker: {} bytes",
+            output.stderr.len()
+        );
+    }
+
+    /// The cap is per pipe, so an overflowing stderr gets its own marker on stderr (and none
+    /// on the quiet stdout) — swapping the two flags would put the notice where the command
+    /// never wrote.
+    #[test]
+    fn capture_past_the_cap_marks_the_stream_that_overflowed() {
+        let mut cmd = shell_cmd("yes y | head -c 5000000 >&2");
+        let result = wait_with_timeout(&mut cmd, Duration::from_secs(10), None);
+        let Ok(WaitOutcome::Finished(output)) = result else {
+            panic!("5MB on stderr must complete, not deadlock the wait");
+        };
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            output.stdout.is_empty(),
+            "stdout stayed quiet and unmarked: {} bytes",
+            output.stdout.len()
+        );
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            text.contains(&format!(
+                "[vikram: capture truncated at {MAX_CAPTURE_BYTES} bytes;"
+            )),
+            "stderr names its own truncation: ...{:?}",
+            &text[text.len() - 200..]
+        );
     }
 
     #[test]

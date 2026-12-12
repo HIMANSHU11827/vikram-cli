@@ -1251,6 +1251,7 @@ mod tests {
             let events = vec![
                 Ok(ProviderEvent::TextDelta("done".into())),
                 Ok(ProviderEvent::Finished {
+                    stop_reason: None,
                     input_tokens: Some(1),
                     output_tokens: Some(1),
                 }),

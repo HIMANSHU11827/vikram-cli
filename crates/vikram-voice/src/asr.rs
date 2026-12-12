@@ -23,7 +23,7 @@ use crate::{AsrEngineChoice, Result, StageStatus, VoiceConfig, VoiceError};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use wavo::hub::{Hub, Quant};
+use wavo::hub::Hub;
 
 /// The hub name of the default tier: 80 MB, English, 7× faster than whisper-turbo.
 pub const DEFAULT_MODEL: &str = "whisper-base.en";
@@ -65,9 +65,18 @@ impl AsrBackend {
     }
 }
 
-/// The configured quantization, or the error naming the supported ones.
-fn quant_of(config: &VoiceConfig) -> Result<Quant> {
-    Quant::parse(&config.asr_quant).map_err(|err| VoiceError::Config(format!("asr_quant: {err}")))
+/// Whether the configured quantization name is one an older config may hold. The hub download
+/// itself always takes the pinned Q8_0 file; this only refuses a name nothing ever published.
+fn quant_of(config: &VoiceConfig) -> Result<()> {
+    crate::asr_quant_name(&config.asr_quant)
+        .map(|_| ())
+        .ok_or_else(|| {
+            VoiceError::Config(format!(
+                "asr_quant: unknown quantization {:?}; supported: {}",
+                config.asr_quant.trim(),
+                crate::ASR_QUANT_NAMES
+            ))
+        })
 }
 
 /// The configured backend, or the error naming the valid ones.
@@ -208,12 +217,12 @@ pub fn resolve_model_in(dir: &Path, config: &VoiceConfig) -> Result<PathBuf> {
         }
         ModelSource::Hub(name) => {
             wavo::hub::lookup(&name).map_err(|err| VoiceError::ModelMissing(err.to_string()))?;
-            let quant = quant_of(config)?;
-            match hub(dir).find_quant(&name, quant) {
+            quant_of(config)?;
+            match hub(dir).find(&name) {
                 Some(path) if path.is_file() => Ok(path),
                 _ => Err(VoiceError::ModelMissing(format!(
-                    "{name} ({quant}) is not downloaded under {}; it downloads on the first \
-                     utterance, or run `vikram voice model pull {name} --quant {quant}`",
+                    "{name} (q8_0) is not downloaded under {}; it downloads on the first \
+                     utterance, or run `vikram voice model pull {name}`",
                     dir.display()
                 ))),
             }
@@ -250,7 +259,9 @@ pub fn probe_asr(config: &VoiceConfig) -> StageStatus {
         AsrEngineChoice::Wavo => {
             // A backend or quant the engine cannot use is the ASR stage's problem, said here
             // rather than at the first utterance.
-            if let Err(err) = backend_of(config).and_then(|_| quant_of(config)) {
+            if let Err(err) =
+                backend_of(config).and_then(|backend| quant_of(config).map(|()| backend))
+            {
                 return StageStatus::Missing(err.to_string());
             }
             match resolve_model(config) {
@@ -265,17 +276,13 @@ pub fn probe_asr(config: &VoiceConfig) -> StageStatus {
     }
 }
 
-/// `whisper-base.en, quant q4_k_m, backend vulkan` for a model named by hub; `backend vulkan`
-/// for a file, whose quantization is whatever it was downloaded as.
+/// `whisper-base.en, quant q8_0, backend vulkan` for a model named by hub (the pinned file
+/// the hub publishes); `backend vulkan` for a file, whose quantization is whatever it was
+/// downloaded as.
 fn describe(config: &VoiceConfig) -> String {
     let backend = config.asr_backend.trim();
     match source_of(config) {
-        ModelSource::Hub(name) => {
-            format!(
-                "{name}, quant {}, backend {backend}",
-                config.asr_quant.trim()
-            )
-        }
+        ModelSource::Hub(name) => format!("{name}, quant q8_0, backend {backend}"),
         ModelSource::File(_) => format!("backend {backend}"),
     }
 }
@@ -290,8 +297,6 @@ pub struct WavoRecognizer {
     source: ModelSource,
     dir: PathBuf,
     language: Option<String>,
-    /// The quantization a hub download asks for; a file is used as it is.
-    quant: Quant,
     /// The backend to ask wavo for.
     backend: AsrBackend,
     model: Option<wavo::Model>,
@@ -304,14 +309,12 @@ impl WavoRecognizer {
         source: ModelSource,
         dir: PathBuf,
         language: Option<String>,
-        quant: Quant,
         backend: AsrBackend,
     ) -> Self {
         Self {
             source,
             dir,
             language,
-            quant,
             backend,
             model: None,
             adapter: None,
@@ -338,11 +341,11 @@ impl WavoRecognizer {
     /// `asr_quant` or `asr_backend` the config cannot use is an error here, never a silent
     /// default.
     pub fn from_config(config: &VoiceConfig) -> Result<Self> {
+        quant_of(config)?;
         Ok(Self::new(
             source_of(config),
             config.models_dir.clone().unwrap_or_else(models_dir),
             config.asr_language.clone(),
-            quant_of(config)?,
             backend_of(config)?,
         ))
     }
@@ -380,11 +383,10 @@ impl WavoRecognizer {
         let (tx, rx) = mpsc::channel();
         let dir = self.dir.clone();
         let owned = name.to_owned();
-        let quant = self.quant;
-        eprintln!("voice: downloading wavo model {name} ({quant}, one time)");
+        eprintln!("voice: downloading wavo model {name} (q8_0, one time)");
         std::thread::spawn(move || {
             let pull = |_: wavo::hub::Progress<'_>| std::ops::ControlFlow::Continue(());
-            let result = hub(&dir).pull_quant(&owned, quant, pull);
+            let result = hub(&dir).pull(&owned, pull);
             let _ = tx.send(result.map_err(|err| err.to_string()));
         });
         let outcome = rx
@@ -413,7 +415,7 @@ impl WavoRecognizer {
                     }
                     model.clone()
                 }
-                ModelSource::Hub(name) => match hub(&self.dir).find_quant(name, self.quant) {
+                ModelSource::Hub(name) => match hub(&self.dir).find(name) {
                     Some(path) if path.is_file() => path,
                     _ => self.download(name)?,
                 },
@@ -503,15 +505,13 @@ impl WavoRecognizer {
                     }
                     model.clone()
                 }
-                ModelSource::Hub(name) => match hub(&self.dir).find_quant(name, self.quant) {
+                ModelSource::Hub(name) => match hub(&self.dir).find(name) {
                     Some(path) if path.is_file() => path,
                     _ => {
                         return Err(VoiceError::ModelMissing(format!(
-                            "{name} ({quant}) is not downloaded under {}; live captions never \
-                             download mid-stream — run `vikram voice model pull {name} --quant \
-                             {quant}`",
-                            self.dir.display(),
-                            quant = self.quant
+                            "{name} (q8_0) is not downloaded under {}; live captions never \
+                             download mid-stream — run `vikram voice model pull {name}`",
+                            self.dir.display()
                         )));
                     }
                 },
@@ -684,7 +684,7 @@ impl AsrEngine {
 /// The reason a wavo selection cannot run at all: a config the engine cannot use, or a model file
 /// that is not there. A hub model that is known but not downloaded is armed, not an error.
 fn wavo_model_error(config: &VoiceConfig) -> Option<String> {
-    if let Err(err) = quant_of(config).and_then(|_| backend_of(config)) {
+    if let Err(err) = quant_of(config).and_then(|()| backend_of(config).map(|_| ())) {
         return Some(err.to_string());
     }
     match resolve_model(config) {
@@ -810,14 +810,18 @@ mod tests {
     }
 
     /// A model file in the Hub cache layout `Hub::find_file` reads, so no test needs the network.
-    fn hub_file(dir: &Path, repo: &str, file: &str) {
+    fn hub_file(dir: &Path, repo: &str, file: &str, snapshot_name: &str) {
         let snapshot = dir
             .join(format!("models--{}", repo.replace('/', "--")))
             .join("snapshots")
-            .join("c0ffee");
+            .join(snapshot_name);
         std::fs::create_dir_all(&snapshot).unwrap();
         std::fs::write(snapshot.join(file), b"weights").unwrap();
     }
+
+    /// `whisper-base.en`'s pinned commit in wavo 0.9's hub: the snapshot folder its Q8_0 file
+    /// must sit in for `Hub::find` to count it as downloaded.
+    const WHISPER_BASE_EN_PIN: &str = "0dd374130837de419035c77d76440aad61ca135c";
 
     #[test]
     fn the_backend_names_are_the_three_the_engine_takes() {
@@ -833,33 +837,33 @@ mod tests {
     }
 
     #[test]
-    fn a_hub_model_is_looked_up_in_the_configured_quant() {
+    fn a_hub_model_is_looked_up_by_its_pinned_file() {
         let dir = tempfile::tempdir().unwrap();
         hub_file(
             dir.path(),
             "handy-computer/whisper-base.en-gguf",
-            "whisper-base.en-Q4_K_M.gguf",
+            "whisper-base.en-Q8_0.gguf",
+            WHISPER_BASE_EN_PIN,
         );
+        // A legacy `asr_quant` in the config no longer selects a different file: the hub's
+        // pinned Q8_0 is the one file it publishes now.
         let config = VoiceConfig {
             asr_quant: "q4_k_m".into(),
             ..config_with_dir(dir.path())
         };
         let path = resolve_model(&config).unwrap();
         assert!(
-            path.ends_with("whisper-base.en-Q4_K_M.gguf"),
+            path.ends_with("whisper-base.en-Q8_0.gguf"),
             "{}",
             path.display()
         );
 
-        // The Q8_0 file was never downloaded, so the default quant still reports it missing.
-        let err = resolve_model(&config_with_dir(dir.path()))
+        let missing = tempfile::tempdir().unwrap();
+        let err = resolve_model(&config_with_dir(missing.path()))
             .unwrap_err()
             .to_string();
         assert!(err.contains("whisper-base.en (q8_0)"), "{err}");
-        assert!(
-            err.contains("model pull whisper-base.en --quant q8_0"),
-            "{err}"
-        );
+        assert!(err.contains("model pull whisper-base.en`"), "{err}");
     }
 
     #[test]
@@ -888,12 +892,13 @@ mod tests {
     }
 
     #[test]
-    fn the_status_line_names_the_configured_quant_and_backend() {
+    fn the_status_line_names_the_pinned_quant_and_backend() {
         let dir = tempfile::tempdir().unwrap();
         hub_file(
             dir.path(),
             "handy-computer/whisper-base.en-gguf",
-            "whisper-base.en-Q4_K_M.gguf",
+            "whisper-base.en-Q8_0.gguf",
+            WHISPER_BASE_EN_PIN,
         );
         let config = VoiceConfig {
             asr_quant: "q4_k_m".into(),
@@ -901,13 +906,13 @@ mod tests {
             ..config_with_dir(dir.path())
         };
         let StageStatus::Ready(detail) = probe_asr(&config) else {
-            panic!("a downloaded q4_k_m model must probe ready")
+            panic!("a downloaded q8_0 model must probe ready")
         };
         assert!(
-            detail.contains("whisper-base.en, quant q4_k_m, backend cpu"),
+            detail.contains("whisper-base.en, quant q8_0, backend cpu"),
             "{detail}"
         );
-        assert!(detail.contains("Q4_K_M.gguf"), "{detail}");
+        assert!(detail.contains("Q8_0.gguf"), "{detail}");
     }
 
     /// A wavo config: the engine these tests drive. Cactus is the opt-in engine and has its own

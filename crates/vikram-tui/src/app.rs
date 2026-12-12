@@ -170,6 +170,26 @@ pub struct Activity {
     pub expanded: bool,
 }
 
+/// Appended to an error row once the provider recovers, so the transcript keeps the failure
+/// and says, on the row itself, that it is no longer current.
+pub(crate) const RECOVERED_SUFFIX: &str = " — recovered";
+
+impl Activity {
+    /// Whether this row is an error a later provider recovery superseded. Error rows are
+    /// created with `ok: Some(false)`; recovery flips the verdict rather than rewriting the
+    /// row, so the row stays an `Error` in the transcript's history.
+    pub fn recovered(&self) -> bool {
+        self.kind == ActivityKind::Error && self.ok == Some(true)
+    }
+}
+
+/// The runtime's provider-reconnected notice, as text. The event carries no structured
+/// marker — `Notice { level, text }` only — so the prefix and suffix it is built with are
+/// the match.
+pub(crate) fn is_provider_recovery_notice(text: &str) -> bool {
+    text.starts_with("provider connected for `") && text.ends_with("; turns can start now")
+}
+
 /// What a tool was asked and what it answered. Kept beside the activity row rather than inside it:
 /// the row is the label, this is the receipts, and a call that never reports keeps an empty one.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -594,6 +614,14 @@ pub enum UiCommand {
     VoiceToggle,
     /// Show the desktop companion, or take the one on screen away. The host owns the process.
     ToggleCompanion,
+    /// The companion was started (`on: true`) or stopped or failed to start (`on: false`) by an
+    /// action in this interface. The host brings its voice worker in line with that: a companion
+    /// that is on screen claims a voice session if none is running, and a companion that is gone
+    /// stops the session only when the companion itself started it — a `/voice` session the
+    /// operator turned on themselves is never this command's to stop.
+    CompanionVoiceSync {
+        on: bool,
+    },
     /// Repaint the terminal from scratch. The interface cannot clear a screen it does not own, so
     /// it asks the host; the transcript itself is untouched, only the pixels are redrawn.
     Redraw,
@@ -963,6 +991,25 @@ impl SessionView {
         }
     }
 
+    /// Mark the most recent unresolved error row recovered: its verdict flips and its text
+    /// gains the recovered marker, in place. The row is never deleted — the failure happened,
+    /// and the transcript keeps it as history that no longer stands. Returns whether a row
+    /// was marked.
+    pub fn mark_latest_unresolved_error_recovered(&mut self) -> bool {
+        let Some(activity) =
+            self.activity.iter_mut().rev().find(|activity| {
+                activity.kind == ActivityKind::Error && activity.ok == Some(false)
+            })
+        else {
+            return false;
+        };
+        activity.ok = Some(true);
+        if !activity.text.ends_with(RECOVERED_SUFFIX) {
+            activity.text.push_str(RECOVERED_SUFFIX);
+        }
+        true
+    }
+
     /// Whether a turn is in flight, which is what the header's clock and spinner read.
     pub fn working(&self) -> bool {
         matches!(
@@ -1113,6 +1160,116 @@ impl SessionView {
 /// deliberate move, never a keystroke the operator was typing for someone else.
 pub const APPROVAL_ACTION_DENY: usize = 1;
 
+/// Where a live voice partial sits inside a draft, in chars over the joined editor text.
+///
+/// `start` is the end of what the operator had typed when the utterance began; `pad` is the
+/// single separator space (0 or 1) inserted after it so rollback can restore the typed prefix
+/// byte-for-byte. `text` is the last partial injected. Once `blocked` is set — the draft no
+/// longer holds exactly prefix + pad + `text` at its tail, or the operator edited the draft by
+/// hand in between — no further partial touches the draft until the next utterance replaces
+/// this span: a spoken guess never clobbers typed words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartialSpan {
+    pub start: usize,
+    pub pad: usize,
+    pub text: String,
+    pub blocked: bool,
+}
+
+fn partial_matches(chars: &[char], span: &PartialSpan) -> bool {
+    let text_len = span.text.chars().count();
+    if chars.len() != span.start + span.pad + text_len {
+        return false;
+    }
+    if span.pad > 0 && chars.get(span.start) != Some(&' ') {
+        return false;
+    }
+    chars[span.start + span.pad..]
+        .iter()
+        .zip(span.text.chars())
+        .all(|(draft, span)| *draft == span)
+}
+
+/// Fold one live partial into `draft`. Pure so the replacement rules are testable without a
+/// microphone. A `None` span anchors at the end of the typed prefix (with a separating space
+/// the prefix lacks); a matching span is replaced in place; a span the operator has since
+/// edited, or one already `blocked`, returns the draft untouched and stays blocked. An empty
+/// partial text changes nothing.
+pub fn apply_partial(draft: &str, span: Option<&PartialSpan>, text: &str) -> (String, PartialSpan) {
+    let text = text.trim();
+    let chars: Vec<char> = draft.chars().collect();
+    match span {
+        Some(existing) if existing.blocked => (draft.to_owned(), existing.clone()),
+        Some(existing) => {
+            if text.is_empty() || !partial_matches(&chars, existing) {
+                let mut next = existing.clone();
+                if !text.is_empty() {
+                    // Edited since the last partial (typed in between, submitted, restored
+                    // from history): stop injecting for the rest of this utterance.
+                    next.blocked = true;
+                }
+                return (draft.to_owned(), next);
+            }
+            let mut out: String = chars[..existing.start + existing.pad].iter().collect();
+            out.push_str(text);
+            (
+                out,
+                PartialSpan {
+                    start: existing.start,
+                    pad: existing.pad,
+                    text: text.to_owned(),
+                    blocked: false,
+                },
+            )
+        }
+        None => {
+            let needs_pad = chars.last().is_some_and(|c| !c.is_whitespace());
+            let pad = usize::from(needs_pad);
+            let mut out = draft.to_owned();
+            if needs_pad {
+                out.push(' ');
+            }
+            out.push_str(text);
+            (
+                out,
+                PartialSpan {
+                    start: chars.len(),
+                    pad,
+                    text: text.to_owned(),
+                    blocked: false,
+                },
+            )
+        }
+    }
+}
+
+/// Replace the partial region of `draft` with the final transcript. Returns the new draft and
+/// whether the span was consumed into it. A blocked or edited-since draft is returned
+/// untouched (`false`): the caller submits the final text as its own message and leaves the
+/// operator's typed text in the box.
+pub fn finalize_partial(draft: &str, span: &PartialSpan, final_text: &str) -> (String, bool) {
+    let chars: Vec<char> = draft.chars().collect();
+    if span.blocked || !partial_matches(&chars, span) {
+        return (draft.to_owned(), false);
+    }
+    let mut out: String = chars[..span.start].iter().collect();
+    if span.pad > 0 {
+        out.push(' ');
+    }
+    out.push_str(final_text.trim());
+    (out, true)
+}
+
+/// Remove the partial region, restoring exactly the typed prefix. Returns the draft unchanged
+/// when the span is blocked or the operator edited in between.
+pub fn rollback_partial(draft: &str, span: &PartialSpan) -> String {
+    let chars: Vec<char> = draft.chars().collect();
+    if span.blocked || !partial_matches(&chars, span) {
+        return draft.to_owned();
+    }
+    chars[..span.start].iter().collect()
+}
+
 #[derive(Debug)]
 pub struct App {
     pub sessions: Vec<SessionView>,
@@ -1149,6 +1306,9 @@ pub struct App {
     pub should_quit: bool,
     /// Hands-free voice mode is on: kept by the host, shown here so the bar says so.
     pub voice_mode: bool,
+    /// A live voice partial currently injected into one session's draft, keyed by that
+    /// session. Cleared when the utterance finalizes, rolls back, or the mode stops.
+    pub(crate) voice_partial: Option<(SessionId, PartialSpan)>,
     /// The assistant's standing state (`awake`, `dozing`, `asleep`) when the daemon reports one.
     /// The host owns it — the interface never infers it, because only the daemon knows.
     pub presence: Option<String>,
@@ -1265,6 +1425,7 @@ impl App {
             show_bots: true,
             should_quit: false,
             voice_mode: false,
+            voice_partial: None,
             presence: None,
             presence_session: crate::presence::for_launch(),
             presence_routed: false,
@@ -1469,6 +1630,103 @@ impl App {
         crate::input::handle_paste(self, &text)
     }
 
+    /// Show one live voice partial in the displayed session's draft. Never submits and never
+    /// touches a draft the operator edited since the partial landed (see [`apply_partial`]:
+    /// injection stops for the rest of the utterance once typed text diverges). Returns
+    /// whether a session draft was addressed, so the host can fall back to a notice when
+    /// there is nowhere to show it. The editor has no styled spans, so the partial is plain
+    /// text at the end of the draft with the cursor moved there by `set_text`.
+    pub fn apply_voice_partial(&mut self, text: &str) -> bool {
+        if text.trim().is_empty() {
+            return false;
+        }
+        let Some(session_id) = self.display_session().map(|view| view.id.clone()) else {
+            return false;
+        };
+        // A partial belongs to the session it started in; showing it in the session the
+        // operator switched to mid-utterance would anchor it after unrelated typed text.
+        if let Some((owner, span)) = &self.voice_partial
+            && *owner != session_id
+        {
+            let mut span = span.clone();
+            span.blocked = true;
+            self.voice_partial = Some((owner.clone(), span));
+            return false;
+        }
+        let owned = self
+            .voice_partial
+            .as_ref()
+            .filter(|(owner, _)| *owner == session_id)
+            .map(|(_, span)| span.clone());
+        let Some(view) = self.display_session_mut() else {
+            return false;
+        };
+        let (next, span) = apply_partial(&view.editor.text(), owned.as_ref(), text);
+        if next != view.editor.text() {
+            view.editor.set_text(&next);
+        }
+        self.voice_partial = Some((session_id, span));
+        true
+    }
+
+    /// The operator edited the draft by hand: stop injecting partials until the next
+    /// utterance. [`apply_partial`]'s tail check would catch most edits on the next partial;
+    /// this makes the stop immediate and independent of how the edit landed.
+    pub fn mark_voice_partial_blocked(&mut self) {
+        if let Some((_, span)) = &mut self.voice_partial {
+            span.blocked = true;
+        }
+    }
+
+    /// End an utterance on its authoritative text and return what the host should submit.
+    /// When the span was consumed, that is the whole finalized draft (typed prefix plus the
+    /// final transcript) and the editor is cleared as a manual submit clears it. When the
+    /// operator typed in between, the draft is left exactly as they left it and only the
+    /// final spoken text is returned. A span owned by a session other than the displayed one
+    /// is rolled back there and never merged into this session's submission.
+    pub fn finish_voice_partial(&mut self, final_text: &str) -> String {
+        let final_text = final_text.trim().to_owned();
+        let Some((owner, span)) = self.voice_partial.take() else {
+            return final_text;
+        };
+        let displayed = self.display_session().map(|view| view.id.clone());
+        let Some(view) = self.sessions.iter_mut().find(|view| view.id == owner) else {
+            return final_text;
+        };
+        if displayed.as_ref() != Some(&owner) {
+            let restored = rollback_partial(&view.editor.text(), &span);
+            view.editor.set_text(&restored);
+            return final_text;
+        }
+        let (next, consumed) = finalize_partial(&view.editor.text(), &span, &final_text);
+        if consumed {
+            let submission = next.trim().to_owned();
+            view.editor.clear();
+            if submission.is_empty() {
+                final_text
+            } else {
+                submission
+            }
+        } else {
+            final_text
+        }
+    }
+
+    /// Drop a live partial without a final transcript (empty take, failure, mode stopped):
+    /// the draft returns to the typed prefix it had when the utterance began. A draft the
+    /// operator edited in between is left alone.
+    pub fn cancel_voice_partial(&mut self) {
+        let Some((owner, span)) = self.voice_partial.take() else {
+            return;
+        };
+        if let Some(view) = self.sessions.iter_mut().find(|view| view.id == owner) {
+            let restored = rollback_partial(&view.editor.text(), &span);
+            if restored != view.editor.text() {
+                view.editor.set_text(&restored);
+            }
+        }
+    }
+
     pub fn take_clipboard(&mut self) -> Option<String> {
         self.clipboard.take()
     }
@@ -1549,17 +1807,43 @@ impl App {
         });
     }
 
-    /// The model chooser, built from the endpoint's listing and the model this session is on. While
-    /// the listing is in flight the rows are absent and the note says so, which is the difference
-    /// between "still reading" and "this endpoint serves nothing".
+    /// The model chooser, built from every configured provider's listing and the model this
+    /// session is on. A tagged entry (`vikram_runtime::providers::decode_listed_model`)
+    /// shows its model id with the provider it belongs to beside it, and carries the whole
+    /// switch — endpoint, key variable and model — as its value. A provider whose listing
+    /// failed is a row of its own saying so, with no value to choose. While the listing is
+    /// in flight the rows are absent and the note says so, which is the difference between
+    /// "still reading" and "this endpoint serves nothing".
     pub fn model_picker(&self) -> crate::widgets::Picker {
         let current = self
             .display_session()
             .and_then(|session| session.model.clone());
+        let active_provider = self.metrics.provider.clone();
         let items: Vec<crate::widgets::PickerItem> = self
             .models
             .iter()
             .map(|name| {
+                if let Some(listed) = vikram_runtime::providers::decode_listed_model(name) {
+                    if let Some(error) = listed.error.as_deref() {
+                        return crate::widgets::PickerItem::new(
+                            listed.provider_name.clone(),
+                            format!("models unavailable · {error}"),
+                            String::new(),
+                        )
+                        .with_keywords(format!("{} unavailable {}", listed.provider_name, error));
+                    }
+                    let in_force = current.as_deref() == Some(listed.model.as_str())
+                        && active_provider
+                            .as_deref()
+                            .is_none_or(|active| active == listed.provider_name);
+                    let item = crate::widgets::PickerItem::new(
+                        listed.model.clone(),
+                        listed.provider_name.clone(),
+                        name.clone(),
+                    )
+                    .with_keywords(format!("{} {}", listed.provider_name, listed.model));
+                    return if in_force { item.as_current() } else { item };
+                }
                 let item =
                     crate::widgets::PickerItem::new(name.clone(), String::new(), name.clone());
                 if current.as_deref() == Some(name.as_str()) {
@@ -1573,8 +1857,22 @@ impl App {
             crate::widgets::Picker::new(crate::widgets::PickerKind::Model, "Model", items);
         // Open on the model in force. Landing on row one of four hundred is a list; landing on the
         // current row is a chooser that answers "which model am I on?" without a keystroke.
+        // A tagged row's value is the switch string, so the cursor is seated by label (and
+        // provider, when the metrics name one) rather than by value.
         if let Some(model) = current.as_deref() {
-            picker.select_value(model);
+            let seated = picker.items.iter().position(|item| {
+                item.value == model
+                    || (item.label == model
+                        && active_provider
+                            .as_deref()
+                            .is_none_or(|active| item.detail == active))
+            });
+            match seated {
+                Some(position) => picker.selected = position,
+                None => {
+                    picker.select_value(model);
+                }
+            }
         }
         match (&self.models_error, self.models_loading, current) {
             (Some(error), _, _) => picker.with_note(error.clone()),
@@ -2175,6 +2473,13 @@ impl App {
                 // the conversation. Only warnings and errors earn a toast above the composer.
                 if matches!(level, vikram_runtime::types::NoticeLevel::Info) {
                     if let Some(view) = self.active_session_mut() {
+                        // A provider that just reconnected supersedes the failure that sent
+                        // the operator to switch models: dim that row on the spot, in place,
+                        // rather than leaving a red error looking current above a transcript
+                        // whose turns work again.
+                        if is_provider_recovery_notice(&text) {
+                            view.mark_latest_unresolved_error_recovered();
+                        }
                         view.push_activity(Activity {
                             kind: ActivityKind::Notice,
                             text,
@@ -2538,6 +2843,185 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_provider_recovery_notice_marks_the_latest_error_recovered() {
+        let (mut app, _id) = app_with_one_idle_session();
+        app.on_event(RuntimeEvent::Error {
+            text: "provider rejected the request: out of credit".into(),
+        });
+        app.on_event(RuntimeEvent::Notice {
+            level: NoticeLevel::Info,
+            text: "provider connected for `muse-ember-1.1-free`; turns can start now".into(),
+        });
+
+        let activity = &app.sessions[0].activity;
+        let error = activity
+            .iter()
+            .find(|activity| activity.kind == ActivityKind::Error)
+            .expect("the error row is still in the transcript");
+        assert!(
+            error.recovered(),
+            "the recovery supersedes the error: {error:?}"
+        );
+        assert_eq!(error.ok, Some(true));
+        assert!(
+            error.text.starts_with("provider rejected the request"),
+            "the original failure stays readable: {}",
+            error.text
+        );
+        assert!(
+            error.text.ends_with(" — recovered"),
+            "the row says it no longer stands: {}",
+            error.text
+        );
+        assert!(
+            activity.iter().any(|activity| {
+                activity.kind == ActivityKind::Notice
+                    && activity.text.contains("provider connected for")
+            }),
+            "the recovery note itself still lands in the transcript"
+        );
+        assert!(
+            app.live_notice().is_none(),
+            "an info recovery is not a toast"
+        );
+    }
+
+    #[test]
+    fn recovery_marks_only_the_most_recent_unresolved_error() {
+        let mut session = SessionView::from_snapshot(SessionSnapshot {
+            id: SessionId::generate(),
+            title: "Session".into(),
+            cwd: "/work".into(),
+            model: None,
+            messages: Vec::new(),
+            turn: vikram_runtime::types::TurnState::Idle,
+            outcome: None,
+            tokens: Default::default(),
+            created_ms: 0,
+            updated_ms: 0,
+            bot: None,
+            queued: 0,
+            queue: Vec::new(),
+            steer_text: None,
+            queue_text: None,
+            project_id: None,
+            status: "active".into(),
+            title_source: "generic".into(),
+            title_status: "pending".into(),
+            turn_times: Vec::new(),
+        });
+        for text in ["first failure", "second failure"] {
+            session.push_activity(Activity {
+                kind: ActivityKind::Error,
+                text: text.into(),
+                call: None,
+                ok: Some(false),
+                expanded: false,
+            });
+        }
+
+        assert!(session.mark_latest_unresolved_error_recovered());
+        assert_eq!(
+            session.activity[0].ok,
+            Some(false),
+            "the older error is untouched"
+        );
+        assert!(!session.activity[0].recovered());
+        assert_eq!(session.activity[0].text, "first failure");
+        assert!(session.activity[1].recovered());
+        assert_eq!(session.activity[1].text, "second failure — recovered");
+
+        assert!(session.mark_latest_unresolved_error_recovered());
+        assert!(session.activity[0].recovered());
+        assert_eq!(
+            session.activity[1].text, "second failure — recovered",
+            "a second recovery never appends the marker twice"
+        );
+        assert!(!session.mark_latest_unresolved_error_recovered());
+    }
+
+    #[test]
+    fn an_ordinary_info_notice_leaves_a_live_error_alone() {
+        let (mut app, _id) = app_with_one_idle_session();
+        app.on_event(RuntimeEvent::Error {
+            text: "provider unreachable".into(),
+        });
+        app.on_event(RuntimeEvent::Notice {
+            level: NoticeLevel::Info,
+            text: "context folded: 4 messages into a summary".into(),
+        });
+
+        let error = app.sessions[0]
+            .activity
+            .iter()
+            .find(|activity| activity.kind == ActivityKind::Error)
+            .expect("the error row");
+        assert_eq!(error.ok, Some(false), "no recovery was announced");
+        assert!(!error.recovered());
+        assert_eq!(error.text, "provider unreachable");
+    }
+
+    #[test]
+    fn a_recovery_notice_with_no_error_marks_nothing() {
+        let (mut app, _id) = app_with_one_idle_session();
+        app.on_event(RuntimeEvent::Notice {
+            level: NoticeLevel::Info,
+            text: "provider connected for `some-model`; turns can start now".into(),
+        });
+
+        assert!(
+            app.sessions[0]
+                .activity
+                .iter()
+                .all(|activity| activity.kind != ActivityKind::Error),
+            "nothing to recover, and nothing invented"
+        );
+        assert!(
+            app.sessions[0]
+                .activity
+                .iter()
+                .any(|activity| activity.kind == ActivityKind::Notice),
+            "the recovery note still lands in the transcript"
+        );
+    }
+
+    #[test]
+    fn turn_finished_failed_clears_the_working_clock() {
+        let (mut app, id) = app_with_one_idle_session();
+        let turn = TurnId::generate();
+        app.on_event(RuntimeEvent::StreamStarted {
+            session: id.clone(),
+            turn: turn.clone(),
+        });
+        assert!(app.sessions[0].busy(), "the turn is in flight");
+        assert!(
+            app.sessions[0].turn_started_ms.is_some(),
+            "the clock is running"
+        );
+
+        app.on_event(RuntimeEvent::Error {
+            text: "provider rejected the request: out of credit".into(),
+        });
+        app.on_event(RuntimeEvent::TurnFinished {
+            session: id,
+            turn,
+            state: TurnState::Idle,
+            outcome: TurnOutcome::Failed,
+        });
+
+        let view = &app.sessions[0];
+        assert!(
+            !view.busy(),
+            "no live buffers or states remain after the finish"
+        );
+        assert!(
+            view.turn_started_ms.is_none(),
+            "the Working clock is stopped"
+        );
+        assert_eq!(view.outcome, Some(TurnOutcome::Failed));
+    }
+
     fn app_with_one_idle_session() -> (App, SessionId) {
         let mut app = App::new(false);
         let id = SessionId::generate();
@@ -2881,6 +3365,82 @@ mod tests {
     }
 
     #[test]
+    fn the_model_panel_groups_models_by_provider_and_marks_a_failed_listing() {
+        use vikram_runtime::config::ConfiguredProvider;
+        let provider = |name: &str, base_url: &str, env: &str| ConfiguredProvider {
+            name: name.to_owned(),
+            provider: "openai".to_owned(),
+            base_url: base_url.to_owned(),
+            api_key_env: env.to_owned(),
+            model: String::new(),
+            context_window: None,
+        };
+        let opencode = provider(
+            "OpenCode Go",
+            "https://opencode.ai/inference/go/openai/v1",
+            "OPENCODE_API_KEY",
+        );
+        let nvidia = provider(
+            "NVIDIA NIM",
+            "https://integrate.api.nvidia.com/v1",
+            "NVIDIA_API_KEY",
+        );
+        let mut app = app_on(Some("glm-5.3-flash"));
+        app.metrics.provider = Some("OpenCode Go".to_owned());
+        app.models = vec![
+            vikram_runtime::providers::encode_listed_model(&opencode, "glm-5.3-flash"),
+            vikram_runtime::providers::encode_listed_model(&opencode, "kimi-k3"),
+            vikram_runtime::providers::encode_listed_model(&nvidia, "glm-5.3-flash"),
+            vikram_runtime::providers::encode_listing_error(&nvidia, "connection refused"),
+        ];
+        let picker = app.model_picker();
+
+        assert_eq!(picker.items.len(), 4);
+        assert_eq!(picker.items[0].label, "glm-5.3-flash");
+        assert_eq!(
+            picker.items[0].detail, "OpenCode Go",
+            "the source provider is on the row"
+        );
+        assert_eq!(picker.items[2].detail, "NVIDIA NIM");
+        assert!(
+            picker.items[2].value != picker.items[0].value,
+            "the same model id on two providers is two different choices"
+        );
+        assert!(picker.items[0].current, "the row in force is marked");
+        assert!(
+            !picker.items[2].current,
+            "the same-named model on the other provider is not the one in force"
+        );
+        assert_eq!(
+            picker.selected_item().map(|item| item.detail.as_str()),
+            Some("OpenCode Go"),
+            "the panel opens on the model in force, provider included"
+        );
+
+        let failed = &picker.items[3];
+        assert_eq!(failed.label, "NVIDIA NIM");
+        assert!(
+            failed.detail.contains("connection refused"),
+            "{}",
+            failed.detail
+        );
+        assert!(
+            failed.value.is_empty(),
+            "a failed listing offers nothing to choose"
+        );
+
+        // Filtering by provider name finds that provider's models (and its failure row).
+        let mut filtered = picker;
+        filtered.type_str("nvidia");
+        let visible: Vec<&str> = filtered
+            .visible()
+            .iter()
+            .map(|index| filtered.items[*index].label.as_str())
+            .collect();
+        assert_eq!(visible, vec!["glm-5.3-flash", "NVIDIA NIM"], "{visible:?}");
+    }
+
+    #[test]
     fn the_model_panel_opens_on_the_model_in_force() {
         let mut app = app_on(Some("qwen3-coder"));
         app.on_event(RuntimeEvent::ModelsListed {
@@ -2976,6 +3536,63 @@ mod tests {
         ));
         assert!(!app.copy_last_code_block());
         assert!(app.take_clipboard().is_none());
+    }
+
+    #[test]
+    fn voice_partials_show_in_the_draft_and_finalize_as_one_submission() {
+        let (mut app, _id) = app_with_one_idle_session();
+        app.display_session_mut()
+            .unwrap()
+            .editor
+            .insert_str("note:");
+        assert!(app.apply_voice_partial("helo"));
+        assert!(app.apply_voice_partial("hello vikram"));
+        assert_eq!(
+            app.display_session().unwrap().editor.text(),
+            "note: hello vikram"
+        );
+        assert_eq!(
+            app.finish_voice_partial("hello, vikram"),
+            "note: hello, vikram"
+        );
+        assert!(app.voice_partial.is_none());
+        assert!(
+            app.display_session().unwrap().editor.is_empty(),
+            "the consumed draft is cleared like a manual submit"
+        );
+    }
+
+    #[test]
+    fn voice_partials_typed_over_submit_only_the_spoken_text() {
+        let (mut app, _) = app_with_one_idle_session();
+        assert!(app.apply_voice_partial("hello"));
+        app.display_session_mut().unwrap().editor.insert_str("!");
+        app.mark_voice_partial_blocked();
+        assert!(app.apply_voice_partial("hello vikram"));
+        assert_eq!(
+            app.display_session().unwrap().editor.text(),
+            "hello!",
+            "no partial lands after the operator typed"
+        );
+        assert_eq!(app.finish_voice_partial("hello vikram"), "hello vikram");
+        assert_eq!(
+            app.display_session().unwrap().editor.text(),
+            "hello!",
+            "the typed draft is left for the operator to submit by hand"
+        );
+    }
+
+    #[test]
+    fn cancelling_a_voice_partial_restores_the_typed_prefix() {
+        let (mut app, _) = app_with_one_idle_session();
+        app.display_session_mut()
+            .unwrap()
+            .editor
+            .insert_str("draft");
+        assert!(app.apply_voice_partial("spoken guess"));
+        app.cancel_voice_partial();
+        assert_eq!(app.display_session().unwrap().editor.text(), "draft");
+        assert!(app.voice_partial.is_none());
     }
 }
 
@@ -3484,5 +4101,65 @@ mod selection_and_folds {
             app.custom_commands,
             vec![("deploy".to_owned(), "ship it".to_owned())]
         );
+    }
+
+    #[test]
+    fn a_partial_lands_after_the_typed_prefix_and_replaces_in_place() {
+        let (draft, span) = apply_partial("note:", None, "hello");
+        assert_eq!(draft, "note: hello");
+        assert_eq!((span.start, span.pad), (5, 1));
+        let (draft, span) = apply_partial(&draft, Some(&span), "hello vikram");
+        assert_eq!(draft, "note: hello vikram");
+        assert_eq!(span.text, "hello vikram");
+        assert!(!span.blocked);
+        // No separator is invented after trailing whitespace, or into an empty draft.
+        let (draft, span) = apply_partial("note: ", None, "hello");
+        assert_eq!(draft, "note: hello");
+        assert_eq!(span.pad, 0);
+        let (draft, span) = apply_partial("", None, "hello");
+        assert_eq!(draft, "hello");
+        assert_eq!(span.pad, 0);
+        // An empty partial never erases what is already shown.
+        let (draft, _) = apply_partial("hello", Some(&span), "  ");
+        assert_eq!(draft, "hello");
+    }
+
+    #[test]
+    fn a_partial_never_clobbers_text_typed_in_between() {
+        let (draft, span) = apply_partial("hi", None, "hello");
+        assert_eq!(draft, "hi hello");
+        // Typed after the partial, before the next one: injection stops, draft untouched.
+        let (next, span) = apply_partial("hi hello!", Some(&span), "hello vikram");
+        assert_eq!(next, "hi hello!");
+        assert!(span.blocked);
+        // Still stopped on the partial after that, until the utterance ends.
+        let (next, span) = apply_partial(&next, Some(&span), "hello vikram again");
+        assert_eq!(next, "hi hello!");
+        assert!(span.blocked);
+        // An edit inside the prefix also diverges from the tail check.
+        let (_, span) = apply_partial("hi", None, "hello");
+        let (next, span) = apply_partial("bye hello", Some(&span), "hello vikram");
+        assert_eq!(next, "bye hello");
+        assert!(span.blocked);
+    }
+
+    #[test]
+    fn finalizing_consumes_the_span_or_leaves_the_typed_draft_alone() {
+        let (draft, span) = apply_partial("note:", None, "helo");
+        let (next, consumed) = finalize_partial(&draft, &span, "hello vikram");
+        assert!(consumed);
+        assert_eq!(next, "note: hello vikram");
+        // Rollback restores the typed prefix exactly, separator included.
+        assert_eq!(rollback_partial(&draft, &span), "note:");
+
+        let (draft, span) = apply_partial("hi", None, "hello");
+        let typed = format!("{draft}!");
+        let (next, consumed) = finalize_partial(&typed, &span, "hello vikram");
+        assert!(!consumed);
+        assert_eq!(
+            next, typed,
+            "the operator's text survives the final transcript"
+        );
+        assert_eq!(rollback_partial(&typed, &span), typed);
     }
 }

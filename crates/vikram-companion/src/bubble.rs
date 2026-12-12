@@ -75,12 +75,15 @@ pub enum BubbleSize {
 }
 
 impl BubbleSize {
-    /// The body width in cells, before the caller's cap.
+    /// The body width in cells, before the caller's cap. Doubled when
+    /// [`crate::PANEL_CELL`] halved, so the pixel widths (116/148/200 cells at 4 px, now at
+    /// 2 px) and the column counts the old sizes bought are preserved in pixels while each
+    /// glyph draws half as wide.
     pub const fn cells(self) -> i32 {
         match self {
-            BubbleSize::Small => 58,
-            BubbleSize::Medium => 74,
-            BubbleSize::Large => 100,
+            BubbleSize::Small => 116,
+            BubbleSize::Medium => 148,
+            BubbleSize::Large => 200,
         }
     }
 }
@@ -107,14 +110,52 @@ pub struct BubbleState<'a> {
 /// The body's size in cells, before any tail. A caller reserves this much room and places the
 /// frame so the tail faces the sphere.
 pub fn bubble_size(state: &BubbleState) -> (u16, u16) {
-    let layout = BubbleLayout::new(state, state.size.cells());
+    let layout = BubbleLayout::new(state, state.size.cells(), usize::MAX);
     (layout.w as u16, layout.h as u16)
+}
+
+/// Glyph columns that fit a bubble body `width_cells` wide: the padding comes off both
+/// edges, then one column per [`ADVANCE`]. Always at least one, matching the layout.
+pub fn text_columns(width_cells: i32) -> i32 {
+    ((width_cells.max(MIN_WIDTH) - 2 * PAD_X) / ADVANCE).max(1)
+}
+
+/// Wrap `text` (up to its typing head) for a body `max_width_cells` wide and at most
+/// `max_rows` rows, keeping the newest rows when the wrap runs long. A single word longer
+/// than a row is hard-split by [`font::wrap`], so every returned line is at most
+/// [`text_columns`] glyphs: measured before drawing, the text provably fits the body it is
+/// drawn in. An empty text is one empty row, the same blank line the layout draws.
+pub fn fit_text(
+    text: &str,
+    visible_chars: usize,
+    max_width_cells: i32,
+    max_rows: usize,
+) -> Vec<String> {
+    let columns = text_columns(max_width_cells);
+    let shown: String = text.chars().take(visible_chars).collect();
+    let mut lines = font::wrap(&shown, columns);
+    let max_rows = max_rows.max(1);
+    if lines.len() > max_rows {
+        lines.drain(..lines.len() - max_rows);
+    }
+    lines
 }
 
 /// Render the bubble, capped at `max_width_cells`. A cap narrower than the size wraps the text
 /// into more rows, so the frame stays as wide as the caller allows and no wider.
 pub fn render_bubble(state: &BubbleState, max_width_cells: u16) -> Frame {
-    let layout = BubbleLayout::new(state, state.size.cells().min(max_width_cells as i32));
+    render_bubble_fitted(state, max_width_cells, usize::MAX)
+}
+
+/// Render the bubble capped at `max_width_cells` wide and `max_rows` text rows. Rows past
+/// the cap are dropped from the top (the newest words stay), so the frame is never taller
+/// than the rows the caller budgeted for — the guarantee [`fit_text`] measures.
+pub fn render_bubble_fitted(state: &BubbleState, max_width_cells: u16, max_rows: usize) -> Frame {
+    let layout = BubbleLayout::new(
+        state,
+        state.size.cells().min(max_width_cells as i32),
+        max_rows,
+    );
     let dots = wiggle(tail_dots(layout.w, layout.h, state.tail), state);
     let wide = matter(layout.origin.0 + layout.w, dots.iter().map(|dot| dot.0 + 1));
     let high = matter(layout.origin.1 + layout.h, dots.iter().map(|dot| dot.1 + 1));
@@ -180,11 +221,9 @@ struct BubbleLayout {
 }
 
 impl BubbleLayout {
-    fn new(state: &BubbleState, wanted: i32) -> Self {
+    fn new(state: &BubbleState, wanted: i32, max_rows: usize) -> Self {
         let w = wanted.max(MIN_WIDTH);
-        let columns = ((w - 2 * PAD_X) / ADVANCE).max(1);
-        let shown: String = state.text.chars().take(state.visible_chars).collect();
-        let lines = font::wrap(&shown, columns);
+        let lines = fit_text(state.text, state.visible_chars, w, max_rows);
         let text_y = BORDER + PAD_Y;
         let body = lines.len() as i32 * LINE;
         let eq_bottom = text_y + body + EQ_GAP + EQ_MAX - 1;
@@ -307,4 +346,73 @@ pub(crate) fn tail_dots(w: i32, h: i32, side: TailSide) -> [(i32, i32); TAIL_LEN
         *dot = (x + shift_x, y + shift_y);
     }
     dots
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::*;
+
+    #[test]
+    fn fitted_lines_never_exceed_the_columns_or_the_row_budget() {
+        // 148 cells wide is 17 columns; a long answer wraps past six rows and keeps the newest.
+        let text = "the quick brown fox jumps over the lazy dog and keeps running on and on";
+        let lines = fit_text(text, text.len(), 148, 6);
+        assert!(lines.len() <= 6, "{lines:?}");
+        assert!(
+            lines.iter().all(|line| line.chars().count() <= 17),
+            "{lines:?}"
+        );
+        assert_eq!(lines.last().unwrap(), "and on");
+    }
+
+    #[test]
+    fn a_single_long_word_is_hard_split_inside_the_row() {
+        let word = "x".repeat(40);
+        let lines = fit_text(&word, 40, 148, 6);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines.iter().all(|line| line.chars().count() <= 17));
+    }
+
+    #[test]
+    fn text_exactly_at_the_bound_stays_on_one_row() {
+        let lines = fit_text("12345678901234567", 17, 148, 6);
+        assert_eq!(lines, ["12345678901234567"]);
+        let over = fit_text("123456789012345678", 18, 148, 6);
+        assert_eq!(over.len(), 2, "{over:?}");
+    }
+
+    #[test]
+    fn empty_and_untyped_text_fit_as_one_blank_row() {
+        assert_eq!(fit_text("", 0, 148, 6), [""]);
+        assert_eq!(fit_text("hello", 0, 148, 6), [""]);
+    }
+
+    #[test]
+    fn a_narrower_body_wraps_to_fewer_columns_instead_of_overflowing() {
+        // 44 cells is the smallest body that still holds columns: (44 − 8) / 8 = 4.
+        let lines = fit_text("aa bb cc dd ee", 14, 44, 6);
+        assert!(
+            lines.iter().all(|line| line.chars().count() <= 4),
+            "{lines:?}"
+        );
+        assert_eq!(text_columns(44), 4);
+        assert_eq!(text_columns(0), 1, "a degenerate width still has a column");
+    }
+
+    #[test]
+    fn a_fitted_render_is_never_taller_than_its_row_budget() {
+        let state = BubbleState {
+            text: "the quick brown fox jumps over the lazy dog and keeps running on and on and on",
+            visible_chars: 78,
+            level: 0.0,
+            tail: TailSide::Bottom,
+            size: BubbleSize::Medium,
+            t: 0.0,
+            pop_t: 1.0,
+        };
+        let frame = render_bubble_fitted(&state, 148, 2);
+        // Two rows: body height is 43 cells, plus the 3-cell tail, at PANEL_CELL px.
+        assert_eq!(frame.height, 46 * u32::from(crate::PANEL_CELL));
+        assert!(frame.width <= 148 * u32::from(crate::PANEL_CELL));
+    }
 }

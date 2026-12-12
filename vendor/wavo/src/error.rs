@@ -93,20 +93,12 @@ pub enum Error {
     message: String,
   },
   /// The Hub's answer is not as expected: a response without the commit, ETag or size headers,
-  /// or a download of the wrong size.
+  /// one naming another commit or content than the model is pinned to, or a download of the wrong
+  /// size.
   #[cfg(feature = "hub")]
   #[cfg_attr(docsrs, doc(cfg(feature = "hub")))]
   #[error("{0}")]
   Hub(String),
-  /// A quantization name the Hub doesn't publish for wavo's models. The message lists the ones
-  /// it does: see [`hub::Quant`](crate::hub::Quant).
-  #[cfg(feature = "hub")]
-  #[cfg_attr(docsrs, doc(cfg(feature = "hub")))]
-  #[error("unknown quantization {quant:?}; supported: {}", crate::hub::quants())]
-  UnknownQuant {
-    /// The name as given.
-    quant: String,
-  },
 }
 
 impl Error {

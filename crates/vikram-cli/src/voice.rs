@@ -14,9 +14,10 @@ use clap::{Args, Subcommand};
 use vikram_contracts::SessionId;
 use vikram_runtime::config::Config;
 use vikram_voice::{
-    AsrBackend, AsrEngineChoice, Hub, OPENAI_PATH, Quant, Recognizer, SttProvider, TtsProvider,
-    VoiceConfig, VoiceError, VoiceRecognizer, VoiceSession, WavoRecognizer, probe, stt_endpoint_of,
-    stt_model_of, tts_base_of, tts_model_of, tts_voice_of,
+    ASR_QUANT_NAMES, AsrBackend, AsrEngineChoice, CactusPull, Hub, OPENAI_PATH, Recognizer,
+    SttProvider, TtsProvider, VoiceConfig, VoiceError, VoiceRecognizer, VoiceSession,
+    WavoRecognizer, asr_quant_name, cactus_status_lines, cactus_whistle_ready, probe, pull_cactus,
+    stt_endpoint_of, stt_model_of, tts_base_of, tts_model_of, tts_voice_of,
 };
 
 use crate::chat;
@@ -127,13 +128,17 @@ pub enum VoiceAction {
         #[command(subcommand)]
         action: VoiceModelAction,
     },
-    /// Download and configure the local voice stack (Cactus/Whisper + Piper).
+    /// Download and configure the local voice stack (Cactus/Whisper + Piper). With `--asr
+    /// cactus` the external Cactus engine is downloaded first and verified, then Whistle's
+    /// weights; the saved engine is switched only because this command was asked to set the
+    /// stack up.
     Setup {
-        /// `auto` (Cactus if installed, else whisper), `cactus`, or a wavo hub name such as
-        /// `whisper-base.en`.
+        /// `auto` (Cactus if its engine and Whistle are already downloaded, else whisper),
+        /// `cactus` or `cactus-whistle` (download the engine, then Whistle, through Vikram and
+        /// activate Cactus), or a wavo hub name such as `whisper-base.en`.
         #[arg(long, default_value = "auto", value_name = "ASR")]
         asr: String,
-        /// wavo quantization: q8_0, q4_k_m, q5_k_m, q6_k or f16.
+        /// Ignored, kept for compatibility: wavo now publishes only the pinned Q8_0 file.
         #[arg(long, value_name = "QUANT")]
         quant: Option<String>,
         /// Piper voice (`locale-name-quality`), or `none` to leave TTS alone.
@@ -150,11 +155,14 @@ pub enum VoiceAction {
 
 #[derive(Debug, Subcommand)]
 pub enum VoiceModelAction {
-    /// Download one model file into the models folder, and print where it landed.
+    /// Download one model file into the models folder, and print where it landed. A Cactus slug
+    /// (`whistle`, `mirage`, `needle3`, or `all`) downloads the external Cactus engine first,
+    /// then that model's weights from the publisher; downloading never changes the saved engine.
     Pull {
-        /// Hub name, such as `whisper-base.en` — a name, not a path.
+        /// Hub name, such as `whisper-base.en` — a name, not a path. Or a Cactus model:
+        /// `whistle`, `mirage`, `needle3`, `all`.
         name: String,
-        /// Quantization: q8_0, q4_k_m, q5_k_m, q6_k or f16. Defaults to the saved `asr_quant`.
+        /// Ignored, kept for compatibility: wavo now publishes only the pinned Q8_0 file.
         #[arg(long, value_name = "QUANT")]
         quant: Option<String>,
     },
@@ -532,10 +540,14 @@ pub(crate) fn apply_setting(
             set_field(&mut config.asr_engine, engine, |v| v.to_string())
         }
         "asr_quant" => {
-            let quant = Quant::parse(value).map_err(|err| err.to_string())?;
-            set_field(&mut config.asr_quant, quant.as_str().to_string(), |v| {
-                v.clone()
-            })
+            let quant = asr_quant_name(value).ok_or_else(|| {
+                format!(
+                    "asr_quant: unknown quantization {:?}; supported: {}",
+                    value.trim(),
+                    ASR_QUANT_NAMES
+                )
+            })?;
+            set_field(&mut config.asr_quant, quant.to_string(), |v| v.clone())
         }
         "asr_backend" => {
             let backend = AsrBackend::parse(value).ok_or_else(|| {
@@ -863,22 +875,151 @@ fn models_root(config: &VoiceConfig) -> PathBuf {
         .unwrap_or_else(vikram_voice::models_dir)
 }
 
+/// Refuse an unknown `--quant`, and say plainly that a known one no longer selects a file:
+/// wavo's hub publishes only the pinned Q8_0 file per model now, so the flag is accepted for
+/// compatibility (older scripts keep running) and otherwise ignored.
+fn ignored_quant(requested: Option<&str>, config_quant: &str) -> Result<(), String> {
+    let value = requested.unwrap_or(config_quant);
+    let name = asr_quant_name(value).ok_or_else(|| {
+        format!(
+            "unknown quantization {:?}; supported: {}",
+            value.trim(),
+            ASR_QUANT_NAMES
+        )
+    })?;
+    if name != "q8_0" {
+        eprintln!(
+            "voice: quantization {name} is ignored; wavo now publishes only the pinned q8_0 file"
+        );
+    }
+    Ok(())
+}
+
+/// The Cactus slug a pull name stands for, when it is one. The wavo hub has no model under
+/// any of these names (its catalog is lookup-tested in `vikram-voice`), so a routing miss
+/// here can never shadow a hub pull.
+fn cactus_pull_slug(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "whistle" => Some("whistle"),
+        "mirage" => Some("mirage"),
+        "needle3" => Some("needle3"),
+        "all" => Some("all"),
+        _ => None,
+    }
+}
+
+fn file_mb(path: &Path) -> f64 {
+    let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    size as f64 / 1_000_000.0
+}
+
+/// Pull the external Cactus plugin through Vikram: the engine is fetched
+/// and verified first, then the requested weights, and the ready lines
+/// print in that order. Already-present pieces are reported as present,
+/// not re-downloaded.
+fn pull_cactus_cli(slug: &str) -> Result<CactusPull, String> {
+    let mut shown = 0u64;
+    let mut last_total = 0u64;
+    eprintln!("voice: cactus engine first, then the {slug} model(s)");
+    let pulled = pull_cactus(slug, |done, total| {
+        if total != last_total {
+            shown = 0;
+            last_total = total;
+        }
+        let total = total.max(1);
+        let percent = done.saturating_mul(100) / total;
+        if percent >= shown + 10 || (percent == 100 && shown < 100) {
+            shown = percent;
+            eprintln!("voice: {percent}% of {} MB", total / 1_000_000);
+        }
+    })
+    .map_err(|err| err.to_string())?;
+    println!(
+        "cactus engine: ready {} ({:.1} MB){}",
+        pulled.engine_library.display(),
+        file_mb(&pulled.engine_library),
+        if pulled.engine_already_present {
+            " (already present)"
+        } else {
+            ""
+        }
+    );
+    for model in &pulled.models {
+        println!(
+            "cactus {}: ready {} ({:.1} MB){}",
+            model.slug,
+            model.path.display(),
+            file_mb(&model.path),
+            if model.already_present {
+                " (already present)"
+            } else {
+                ""
+            }
+        );
+    }
+    Ok(pulled)
+}
+
+/// What a download alone does not do: activate. The exact saved-config
+/// commands that turn each downloaded piece on, printed after a pull so
+/// the operator's current engine (say, GigaAM through wavo) keeps running
+/// until they choose otherwise.
+fn cactus_activation_lines(slug: &str) -> Vec<String> {
+    let whistle = || {
+        vec![
+            "activate whistle for voice (optional; your saved engine is unchanged):".to_string(),
+            "  vikram voice config set asr_engine cactus".to_string(),
+            "  vikram voice config set cactus_enabled true".to_string(),
+        ]
+    };
+    let mirage = || {
+        vec![
+            "activate mirage for computer.look (optional; your saved engine is unchanged):"
+                .to_string(),
+            "  vikram voice config set cactus_enabled true".to_string(),
+        ]
+    };
+    let needle3 = || {
+        vec![
+            "needle3 is ready; no built-in Vikram consumer uses it yet \
+             (Cactus::open_router in vikram-cactus is the entry point)"
+                .to_string(),
+        ]
+    };
+    match slug {
+        "whistle" => whistle(),
+        "mirage" => mirage(),
+        "needle3" => needle3(),
+        "all" => {
+            let mut lines = whistle();
+            lines.extend(mirage());
+            lines.extend(needle3());
+            lines
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// `vikram voice model pull|list`. The models folder is the Hub cache in its own layout, so a
 /// pull here is one `hf` also sees, and the engine finds the file without downloading again.
+/// A Cactus slug instead pulls the external engine and weights into the Cactus cache layout.
 fn model_command(action: VoiceModelAction) -> Result<(), String> {
     let config = VoiceConfig::load().map_err(|err| err.to_string())?;
     let dir = models_root(&config);
     match action {
         VoiceModelAction::Pull { name, quant } => {
-            let quant = match quant.as_deref() {
-                Some(value) => Quant::parse(value),
-                None => Quant::parse(&config.asr_quant),
+            if let Some(slug) = cactus_pull_slug(&name) {
+                pull_cactus_cli(slug)?;
+                for line in cactus_activation_lines(slug) {
+                    println!("{line}");
+                }
+                return Ok(());
             }
-            .map_err(|err| err.to_string())?;
-            eprintln!("voice: pulling {name} ({quant}) into {}", dir.display());
+            ignored_quant(quant.as_deref(), &config.asr_quant)?;
+            eprintln!("voice: pulling {name} (q8_0) into {}", dir.display());
             let mut shown = 0;
             let path = Hub::at(&dir)
-                .pull_quant(&name, quant, |progress| {
+                .pull(&name, |progress| {
                     let total = progress.total.max(1);
                     let percent = progress.done.saturating_mul(100) / total;
                     if percent >= shown + 10 || (percent == 100 && shown < 100) {
@@ -894,30 +1035,36 @@ fn model_command(action: VoiceModelAction) -> Result<(), String> {
             Ok(())
         }
         VoiceModelAction::List => {
-            let files = Hub::at(&dir).downloaded_quants();
+            let files = Hub::at(&dir).downloaded();
             if files.is_empty() {
                 println!("no wavo models under {}", dir.display());
-                println!("pull one: vikram voice model pull whisper-base.en --quant q4_k_m");
-                return Ok(());
+                println!("pull one: vikram voice model pull whisper-base.en");
+            } else {
+                for (model, path) in files {
+                    let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+                    let quant = if model.vad() { "f16" } else { "q8_0" };
+                    println!(
+                        "{:<20} {:<7} {:>7.1} MB  {}",
+                        model.name,
+                        quant,
+                        size as f64 / 1_000_000.0,
+                        path.display()
+                    );
+                }
             }
-            for (model, quant, path) in files {
-                let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-                println!(
-                    "{:<20} {:<7} {:>7.1} MB  {}",
-                    model.name,
-                    quant.as_str(),
-                    size as f64 / 1_000_000.0,
-                    path.display()
-                );
+            for line in cactus_status_lines(&config) {
+                println!("{line}");
             }
             Ok(())
         }
     }
 }
 
-/// Download and configure a working local stack. Cactus stays the default when its engine is
-/// installed (its own downloader fetches the weights); otherwise a wavo Whisper model is pulled.
-/// Piper is installed beside the models when it is not already on `PATH`.
+/// Download and configure a working local stack. An explicit `--asr cactus` downloads the
+/// external Cactus engine first, verifies it, then Whistle's weights through Vikram, and
+/// activates Cactus; `auto` picks Cactus only when engine and Whistle are already downloaded,
+/// otherwise a wavo Whisper model is pulled. Piper is installed beside the models when it is
+/// not already on `PATH`.
 fn setup_command(
     asr: &str,
     quant: Option<&str>,
@@ -927,22 +1074,16 @@ fn setup_command(
 ) -> Result<(), String> {
     let mut config = VoiceConfig::load().map_err(|err| err.to_string())?;
     let requested = asr.trim().to_ascii_lowercase();
-    let cactus_installed = vikram_voice::which("cactus").is_some();
     let use_cactus = match requested.as_str() {
-        "auto" => cactus_installed,
-        "cactus" => {
-            if !cactus_installed {
-                return Err(
-                    "the Cactus engine (`cactus`) is not on PATH; install it, or use \
-                     `--asr whisper-base.en`"
-                        .to_owned(),
-                );
-            }
-            true
-        }
+        "auto" => cactus_whistle_ready(&config),
+        "cactus" | "cactus-whistle" => true,
         _ => false,
     };
-    let whisper = if requested.is_empty() || requested == "auto" || requested == "cactus" {
+    let whisper = if requested.is_empty()
+        || requested == "auto"
+        || requested == "cactus"
+        || requested == "cactus-whistle"
+    {
         vikram_voice::DEFAULT_MODEL
     } else {
         asr.trim()
@@ -952,28 +1093,21 @@ fn setup_command(
     }
 
     if use_cactus {
-        eprintln!("voice: downloading Cactus Whistle with `cactus download whistle`");
-        let status = std::process::Command::new("cactus")
-            .args(["download", "whistle"])
-            .status()
-            .map_err(|error| format!("cannot run cactus: {error}"))?;
-        if !status.success() {
-            return Err("`cactus download whistle` failed; see its output above".to_owned());
-        }
+        pull_cactus_cli("whistle")?;
         config.asr_engine = AsrEngineChoice::Cactus;
         config.cactus_enabled = true;
         config.asr_model = PathBuf::new();
         println!("asr: cactus (whistle)");
     } else {
         let dir = models_root(&config);
-        let quant =
-            Quant::parse(quant.unwrap_or(&config.asr_quant)).map_err(|err| err.to_string())?;
-        eprintln!("voice: pulling {whisper} ({quant}) into {}", dir.display());
+        ignored_quant(quant, &config.asr_quant)?;
+        eprintln!("voice: pulling {whisper} (q8_0) into {}", dir.display());
         let path = Hub::at(&dir)
-            .pull_quant(whisper, quant, |_| std::ops::ControlFlow::Continue(()))
+            .pull(whisper, |_| std::ops::ControlFlow::Continue(()))
             .map_err(|err| err.to_string())?;
         config.asr_engine = AsrEngineChoice::Wavo;
         config.cactus_enabled = false;
+        config.asr_quant = "q8_0".into();
         config.asr_model = path.clone();
         println!("asr: whisper {whisper} ({})", path.display());
     }
@@ -1020,7 +1154,7 @@ fn confirm_downloads(cactus: bool, whisper: &str, tts: &str) -> Result<(), Strin
     }
     println!("voice setup will download:");
     if cactus {
-        println!("  ASR  Cactus Whistle (via `cactus download whistle`)");
+        println!("  ASR  Cactus engine first, then Whistle weights (downloaded by Vikram)");
     } else {
         println!("  ASR  wavo Whisper {whisper}");
     }
@@ -1322,6 +1456,9 @@ pub fn run(action: VoiceAction) -> Result<(), String> {
             println!("{}", stt_backend_line(&config));
             println!("{}", webspeech_line(&config));
             println!("{}", cactus_line(&config));
+            for line in cactus_status_lines(&config) {
+                println!("{line}");
+            }
             if !status.enabled {
                 println!("voice I/O is off; pass --enable to `voice listen` or `voice say`");
             }
@@ -1580,6 +1717,73 @@ mod tests {
         assert_eq!(json, format!("{onnx}.json"));
         assert!(super::piper_urls("bad-name").is_err());
         assert!(super::piper_urls("en_US-lessac").is_err());
+    }
+
+    #[test]
+    fn cactus_pull_slugs_route_and_wavo_names_do_not() {
+        assert_eq!(super::cactus_pull_slug("whistle"), Some("whistle"));
+        assert_eq!(super::cactus_pull_slug(" Mirage "), Some("mirage"));
+        assert_eq!(super::cactus_pull_slug("NEEDLE3"), Some("needle3"));
+        assert_eq!(super::cactus_pull_slug("all"), Some("all"));
+        assert_eq!(super::cactus_pull_slug("whisper-base.en"), None);
+        assert_eq!(super::cactus_pull_slug("gigaam-v4"), None);
+        assert_eq!(super::cactus_pull_slug("bogus"), None);
+    }
+
+    #[test]
+    fn activation_lines_name_the_switches_without_switching() {
+        let whistle = super::cactus_activation_lines("whistle");
+        assert!(
+            whistle
+                .iter()
+                .any(|line| line.contains("vikram voice config set asr_engine cactus")),
+            "{whistle:?}"
+        );
+        assert!(
+            whistle
+                .iter()
+                .any(|line| line.contains("vikram voice config set cactus_enabled true")),
+            "{whistle:?}"
+        );
+        assert!(
+            whistle.iter().any(|line| line.contains("unchanged")),
+            "a pull must say it did not switch the saved engine: {whistle:?}"
+        );
+
+        let mirage = super::cactus_activation_lines("mirage");
+        assert!(
+            mirage
+                .iter()
+                .any(|line| line.contains("vikram voice config set cactus_enabled true")),
+            "{mirage:?}"
+        );
+        assert!(
+            mirage.iter().all(|line| !line.contains("asr_engine")),
+            "mirage gates on the cactus switch, not the ASR engine: {mirage:?}"
+        );
+
+        let needle3 = super::cactus_activation_lines("needle3");
+        assert!(
+            needle3
+                .iter()
+                .any(|line| line.contains("no built-in Vikram consumer")),
+            "{needle3:?}"
+        );
+
+        let all = super::cactus_activation_lines("all");
+        assert!(
+            all.iter().any(|line| line.contains("asr_engine cactus")),
+            "{all:?}"
+        );
+        assert!(
+            all.iter().any(|line| line.contains("computer.look")),
+            "{all:?}"
+        );
+        assert!(
+            all.iter()
+                .any(|line| line.contains("no built-in Vikram consumer")),
+            "{all:?}"
+        );
     }
 
     #[test]

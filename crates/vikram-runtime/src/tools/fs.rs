@@ -579,30 +579,39 @@ impl Tool for WriteFile {
             });
         }
         let (path, _) = canonical_resource(&ctx.workspace_root, &raw)?;
-        // Creating a file needs no read; overwriting one this session has never seen does,
-        // because whatever the write omits is deleted sight unseen.
-        let existed = path.is_file();
-        if existed && !file_seen(ctx, &path) {
-            return Ok(unread_refusal(&raw));
-        }
-        if existed && file_changed(ctx, &path) {
-            return Ok(stale_refusal(&raw));
-        }
-        if let Some(parent) = path.parent()
-            && let Err(e) = std::fs::create_dir_all(parent)
-        {
-            return Ok(ToolOutput {
-                content: format!("cannot create `{}`: {e}", parent.display()),
-                ok: false,
-            });
-        }
-        let before = if existed {
-            std::fs::read(&path).ok()
-        } else {
-            None
-        };
         let bytes = content.len();
-        match std::fs::write(&path, content) {
+        // The stamp check and the write are one critical section: without the path lock, two
+        // concurrent writers can both pass `file_changed` against the same stamp and then
+        // interleave their truncate+write. The lock is released before `note_file_seen` and the
+        // checkpoint below, neither of which another writer's check depends on.
+        let (existed, before, written) = {
+            let _lock = lock_path(&path);
+            // Creating a file needs no read; overwriting one this session has never seen does,
+            // because whatever the write omits is deleted sight unseen.
+            let existed = path.is_file();
+            if existed && !file_seen(ctx, &path) {
+                return Ok(unread_refusal(&raw));
+            }
+            if existed && file_changed(ctx, &path) {
+                return Ok(stale_refusal(&raw));
+            }
+            if let Some(parent) = path.parent()
+                && let Err(e) = std::fs::create_dir_all(parent)
+            {
+                return Ok(ToolOutput {
+                    content: format!("cannot create `{}`: {e}", parent.display()),
+                    ok: false,
+                });
+            }
+            let before = if existed {
+                std::fs::read(&path).ok()
+            } else {
+                None
+            };
+            let written = std::fs::write(&path, content);
+            (existed, before, written)
+        };
+        match written {
             Ok(()) => {
                 note_file_seen(ctx, &path);
                 checkpoint(
@@ -830,101 +839,111 @@ impl Tool for EditFile {
         let new_string = arg_str(args, "new_string")?;
         let replace_all = arg_flag(args, "replace_all")?;
         let (path, _) = canonical_resource(&ctx.workspace_root, &raw)?;
-        // An edit changes part of a file, so the file must have been seen this session:
-        // `old_string` matched against stale context is how the wrong hunk gets replaced.
-        if path.is_file() && !file_seen(ctx, &path) {
-            return Ok(unread_refusal(&raw));
-        }
-        if path.is_file() && file_changed(ctx, &path) {
-            return Ok(stale_refusal(&raw));
-        }
-        let content = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) => {
-                return Ok(ToolOutput {
-                    content: format!("cannot read `{}`: {e}", path.display()),
-                    ok: false,
-                });
+        // The stamp check, the read that feeds the edit, and the write are one critical section:
+        // a stamp re-checked only at write time would still let a concurrent writer slip between
+        // the read and the write and have its change overwritten by a result computed from the
+        // older bytes. The lock is released before `note_file_seen` and the checkpoint below.
+        let (content, note, written) = {
+            let _lock = lock_path(&path);
+            // An edit changes part of a file, so the file must have been seen this session:
+            // `old_string` matched against stale context is how the wrong hunk gets replaced.
+            if path.is_file() && !file_seen(ctx, &path) {
+                return Ok(unread_refusal(&raw));
             }
-        };
-        let count = content.matches(&old_string).count();
-        let mut note = String::new();
-        let new_content = if replace_all {
-            if count == 0 {
-                return Ok(refused(not_found(&content, &raw, &old_string)));
+            if path.is_file() && file_changed(ctx, &path) {
+                return Ok(stale_refusal(&raw));
             }
-            note = format!(" (replaced {count} occurrences)");
-            content.replace(&old_string, &new_string)
-        } else {
-            match count {
-                1 => content.replacen(&old_string, &new_string, 1),
-                count if count > 1 => {
+            let content = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(e) => {
                     return Ok(ToolOutput {
-                        content: format!("old_string appears {count} times, must be unique"),
+                        content: format!("cannot read `{}`: {e}", path.display()),
                         ok: false,
                     });
                 }
-                _ => match whitespace_match(&content, &old_string) {
-                    WhitespaceMatch::Unique { start, end, line } => {
-                        let from = indent_of(old_string.lines().next().unwrap_or_default());
-                        let to = indent_of(content[start..].lines().next().unwrap_or_default());
-                        let replacement = reindent(&new_string, from, to);
-                        let mut replaced =
-                            String::with_capacity(content.len().saturating_add(replacement.len()));
-                        replaced.push_str(&content[..start]);
-                        replaced.push_str(&replacement);
-                        replaced.push_str(&content[end..]);
-                        note = format!(" (whitespace-tolerant match at line {line})");
-                        replaced
-                    }
-                    WhitespaceMatch::Ambiguous(lines) => {
-                        let lines = lines
-                            .iter()
-                            .map(usize::to_string)
-                            .collect::<Vec<_>>()
-                            .join(", ");
+            };
+            let count = content.matches(&old_string).count();
+            let mut note = String::new();
+            let new_content = if replace_all {
+                if count == 0 {
+                    return Ok(refused(not_found(&content, &raw, &old_string)));
+                }
+                note = format!(" (replaced {count} occurrences)");
+                content.replace(&old_string, &new_string)
+            } else {
+                match count {
+                    1 => content.replacen(&old_string, &new_string, 1),
+                    count if count > 1 => {
                         return Ok(ToolOutput {
-                            content: format!(
-                                "old_string is ambiguous: it matches several places after ignoring whitespace, at lines {lines}; include more surrounding text to make it unique"
-                            ),
+                            content: format!("old_string appears {count} times, must be unique"),
                             ok: false,
                         });
                     }
-                    WhitespaceMatch::Absent => {
-                        return Ok(ToolOutput {
-                            content: not_found(&content, &raw, &old_string),
-                            ok: false,
-                        });
-                    }
-                },
+                    _ => match whitespace_match(&content, &old_string) {
+                        WhitespaceMatch::Unique { start, end, line } => {
+                            let from = indent_of(old_string.lines().next().unwrap_or_default());
+                            let to = indent_of(content[start..].lines().next().unwrap_or_default());
+                            let replacement = reindent(&new_string, from, to);
+                            let mut replaced = String::with_capacity(
+                                content.len().saturating_add(replacement.len()),
+                            );
+                            replaced.push_str(&content[..start]);
+                            replaced.push_str(&replacement);
+                            replaced.push_str(&content[end..]);
+                            note = format!(" (whitespace-tolerant match at line {line})");
+                            replaced
+                        }
+                        WhitespaceMatch::Ambiguous(lines) => {
+                            let lines = lines
+                                .iter()
+                                .map(usize::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            return Ok(ToolOutput {
+                                content: format!(
+                                    "old_string is ambiguous: it matches several places after ignoring whitespace, at lines {lines}; include more surrounding text to make it unique"
+                                ),
+                                ok: false,
+                            });
+                        }
+                        WhitespaceMatch::Absent => {
+                            return Ok(ToolOutput {
+                                content: not_found(&content, &raw, &old_string),
+                                ok: false,
+                            });
+                        }
+                    },
+                }
+            };
+            // The requested state already holds. Reporting "edited ... bytes" here would claim a change
+            // that did not happen, and an empty diff would read as one.
+            if new_content == content {
+                return Ok(ToolOutput {
+                    content: format!("no change: {raw} already holds the requested text"),
+                    ok: true,
+                });
             }
+            if new_content.len() > MAX_WRITE_BYTES {
+                return Ok(ToolOutput {
+                    content: format!(
+                        "result is {} bytes, over the {MAX_WRITE_BYTES} byte write limit",
+                        new_content.len()
+                    ),
+                    ok: false,
+                });
+            }
+            if let Some(parent) = path.parent()
+                && let Err(e) = std::fs::create_dir_all(parent)
+            {
+                return Ok(ToolOutput {
+                    content: format!("cannot create `{}`: {e}", parent.display()),
+                    ok: false,
+                });
+            }
+            let written = std::fs::write(&path, &new_content);
+            (content, note, written)
         };
-        // The requested state already holds. Reporting "edited ... bytes" here would claim a change
-        // that did not happen, and an empty diff would read as one.
-        if new_content == content {
-            return Ok(ToolOutput {
-                content: format!("no change: {raw} already holds the requested text"),
-                ok: true,
-            });
-        }
-        if new_content.len() > MAX_WRITE_BYTES {
-            return Ok(ToolOutput {
-                content: format!(
-                    "result is {} bytes, over the {MAX_WRITE_BYTES} byte write limit",
-                    new_content.len()
-                ),
-                ok: false,
-            });
-        }
-        if let Some(parent) = path.parent()
-            && let Err(e) = std::fs::create_dir_all(parent)
-        {
-            return Ok(ToolOutput {
-                content: format!("cannot create `{}`: {e}", parent.display()),
-                ok: false,
-            });
-        }
-        match std::fs::write(&path, &new_content) {
+        match written {
             Ok(()) => {
                 note_file_seen(ctx, &path);
                 checkpoint(ctx, &path, "modify", Some(content.as_bytes()));
@@ -3123,5 +3142,73 @@ mod tests {
             )
             .unwrap();
         assert!(!refused.ok, "{}", refused.content);
+    }
+
+    /// Two sessions that read the same seed hold the same stamp. Released together, both
+    /// writes would pass the stale check against that stamp if the check and the write were
+    /// not one critical section — the loser would then truncate over the winner's bytes (or
+    /// interleave with them). With the per-path lock the second writer re-checks against the
+    /// winner's content and is refused as stale, so exactly one write lands, whole.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn two_concurrent_writes_with_the_same_stamp_exactly_one_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let (_handle, ctx, _session) = session_ctx(&dir).await;
+        let path = dir.path().join("f.txt");
+        std::fs::write(&path, "seed\n").unwrap();
+
+        let other = ToolContext {
+            session: Some(vikram_contracts::SessionId::generate()),
+            ..ctx.clone()
+        };
+        ReadFile.run(&json!({"path": "f.txt"}), &ctx).unwrap();
+        ReadFile.run(&json!({"path": "f.txt"}), &other).unwrap();
+
+        // Different lengths from the seed and from each other, so the winner's stamp differs
+        // from the seed stamp by length alone — no reliance on mtime granularity.
+        let bodies = ["a".repeat(1000), "b".repeat(2000)];
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let results: Vec<(String, ToolOutput)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = bodies
+                .iter()
+                .zip([&ctx, &other])
+                .map(|(body, ctx)| {
+                    let barrier = std::sync::Arc::clone(&barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let out = WriteFile
+                            .run(&json!({"path": "f.txt", "content": body}), ctx)
+                            .unwrap();
+                        (body.clone(), out)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        });
+
+        let winners: Vec<&(String, ToolOutput)> =
+            results.iter().filter(|(_, out)| out.ok).collect();
+        assert_eq!(
+            winners.len(),
+            1,
+            "exactly one of the two concurrent writes succeeds: {results:?}"
+        );
+        let losers: Vec<&(String, ToolOutput)> =
+            results.iter().filter(|(_, out)| !out.ok).collect();
+        assert_eq!(losers.len(), 1, "the other write is refused: {results:?}");
+        assert!(
+            losers[0].1.content.contains("changed on disk"),
+            "the loser is refused as stale, not torn or overwritten: {}",
+            losers[0].1.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            winners[0].0,
+            "the file holds the winner's whole bytes, not an interleave of the two"
+        );
     }
 }

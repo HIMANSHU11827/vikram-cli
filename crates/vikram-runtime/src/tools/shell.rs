@@ -221,12 +221,20 @@ fn shell_command(call: &ShellCall, ctx: &ToolContext) -> std::process::Command {
 ///
 /// The command is model-authored (a worker brief's `verify_command`), so it is judged like the
 /// `shell.run` call it behaves as: `Execute` on the command itself, `Trust::Model`, the session
-/// root as the floor. A `RequireApproval` here has nobody to ask — this path is not a tool call
+/// root as the floor, under the owning session's capability scope — a worker's brief never
+/// granted shell beyond its envelope, so neither does its acceptance check. A
+/// `RequireApproval` here has nobody to ask — this path is not a tool call
 /// and owns no approver — so it fails closed rather than inventing an approval; the operator
 /// can run the same command through `shell.run` or save an allow rule for it. When no runtime
-/// judge is reachable from the context, the narrowest in-file substitute is the policy
-/// denylist the evaluator would prompt on: a hazard refuses, anything else runs as before.
-fn declared_check_refusal(command: &str, ctx: &ToolContext) -> Option<ToolOutput> {
+/// judge is reachable from the context the check fails closed outright: a denylist-only run
+/// would execute a model-authored command with no scope judgement at all. Production callers
+/// always inject the runtime (`tool_context_for`), so the refusal only bites a context built
+/// without one.
+fn declared_check_refusal(
+    command: &str,
+    ctx: &ToolContext,
+    scope: &vikram_policy::CapabilityScope,
+) -> Option<ToolOutput> {
     if let Some(runtime) = ctx.runtime.as_ref() {
         let side_effect = if looks_destructive(command) {
             SideEffect::Destructive
@@ -245,12 +253,7 @@ fn declared_check_refusal(command: &str, ctx: &ToolContext) -> Option<ToolOutput
         } else {
             ctx.workspace_root.clone()
         };
-        return match runtime.judge_scoped_at_root(
-            &request,
-            &vikram_policy::CapabilityScope::unrestricted(),
-            0,
-            &root,
-        ) {
+        return match runtime.judge_scoped_at_root(&request, scope, 0, &root) {
             Decision::Allow => None,
             Decision::Deny { reason } => Some(ToolOutput {
                 content: format!(
@@ -269,14 +272,12 @@ fn declared_check_refusal(command: &str, ctx: &ToolContext) -> Option<ToolOutput
             }),
         };
     }
-    let root = (!ctx.workspace_root.as_os_str().is_empty())
-        .then(|| ctx.workspace_root.to_string_lossy().into_owned());
-    vikram_policy::command_hazard(command, root.as_deref(), false).map(|hazard| ToolOutput {
+    Some(ToolOutput {
         content: format!(
-            "declared verify check (worker verify) refused: `{command}` matches the {} \
-             denylist ({}) and no policy judge is reachable from this context, with no \
-             interactive approver on this path to ask, so it fails closed",
-            hazard.rule, hazard.remedy
+            "declared verify check refused: `{command}` — no policy judge is reachable \
+             from this context, so a model-authored command does not run on a denylist \
+             alone; it fails closed (production contexts carry the runtime via \
+             `tool_context_for`)"
         ),
         ok: false,
     })
@@ -287,8 +288,17 @@ fn declared_check_refusal(command: &str, ctx: &ToolContext) -> Option<ToolOutput
 /// wait with the session's cancellation honoured. It is not a tool call, so no approval prompt
 /// can be taken on this path; instead the command is judged before it runs
 /// ([`declared_check_refusal`]) and a prompt-shaped verdict fails closed.
-pub(crate) fn run_declared_check(command: &str, ctx: &ToolContext, timeout_ms: u64) -> ToolOutput {
-    if let Some(refusal) = declared_check_refusal(command, ctx) {
+/// A declared check under an explicit capability scope: the worker-brief path
+/// passes the worker session's scope, so a model-supplied `verify_command` can only
+/// run what the brief itself granted; the session-level path passes
+/// `CapabilityScope::unrestricted()` explicitly for the operator's own check.
+pub(crate) fn run_declared_check_scoped(
+    command: &str,
+    ctx: &ToolContext,
+    timeout_ms: u64,
+    scope: &vikram_policy::CapabilityScope,
+) -> ToolOutput {
+    if let Some(refusal) = declared_check_refusal(command, ctx, scope) {
         return refusal;
     }
     run_shell_command(
@@ -1563,27 +1573,49 @@ mod tests {
         );
     }
 
+    /// The session-level (trusted, unrestricted) declared check, for tests that
+    /// exercise the judge path itself rather than scoping.
+    fn unrestricted_check(command: &str, ctx: &ToolContext, timeout_ms: u64) -> ToolOutput {
+        run_declared_check_scoped(
+            command,
+            ctx,
+            timeout_ms,
+            &vikram_policy::CapabilityScope::unrestricted(),
+        )
+    }
+
     #[test]
-    fn a_declared_check_without_a_judge_still_refuses_denylist_hazards() {
+    fn a_declared_check_without_a_judge_fails_closed() {
+        // Fail-closed fallback (S-4): with no runtime judge reachable there is no
+        // scope judgement at all, so even a benign command must not run — a
+        // denylist-only run would execute model-authored shell judged by nobody.
+        // Production contexts always carry the runtime via `tool_context_for`.
         let dir = tempfile::tempdir().unwrap();
         let ctx = workspace(dir.path());
         let marker = dir.path().join("ran-anyway");
-        let refused = run_declared_check(
+        let refused = unrestricted_check(
             &format!("touch {}; rm -rf /", marker.display()),
             &ctx,
             30_000,
         );
         assert!(!refused.ok, "{}", refused.content);
-        assert!(refused.content.contains("denylist"), "{}", refused.content);
+        assert!(
+            refused.content.contains("no policy judge"),
+            "{}",
+            refused.content
+        );
         assert!(!marker.exists(), "a refused check must not run at all");
 
-        let allowed = run_declared_check("echo declared-ok", &ctx, 30_000);
-        assert!(allowed.ok, "{}", allowed.content);
+        let benign = unrestricted_check("echo declared-ok", &ctx, 30_000);
+        assert!(!benign.ok, "{}", benign.content);
         assert!(
-            allowed.content.contains("declared-ok"),
+            benign.content.contains("no policy judge"),
             "{}",
-            allowed.content
+            benign.content
         );
+        // `ok == false` above is the proof it did not run: a run `echo` would
+        // have succeeded and carried the word as output, not as the quoted
+        // command inside the refusal.
     }
 
     fn isolated_home(dir: &std::path::Path) -> std::sync::MutexGuard<'static, ()> {
@@ -1640,12 +1672,12 @@ mod tests {
             ..ToolContext::default()
         };
 
-        let allowed = run_declared_check("echo declared-ok", &ctx, 30_000);
+        let allowed = unrestricted_check("echo declared-ok", &ctx, 30_000);
         assert!(allowed.ok, "{}", allowed.content);
 
         // A denylist hazard is a prompt the judge cannot take on this path: fail closed.
         let marker = dir.path().join("ran-anyway");
-        let refused = run_declared_check(
+        let refused = unrestricted_check(
             &format!("touch {}; rm -rf /", marker.display()),
             &ctx,
             30_000,
@@ -1661,12 +1693,27 @@ mod tests {
         handle
             .allow(&session, "deny execute shell.run resource=echo *")
             .expect("deny rule saves");
-        let denied = run_declared_check("echo declared-ok", &ctx, 30_000);
+        let denied = unrestricted_check("echo declared-ok", &ctx, 30_000);
         assert!(!denied.ok, "{}", denied.content);
         assert!(
             denied.content.contains("refused by policy"),
             "{}",
             denied.content
+        );
+
+        // The scoped variant judges under the caller's envelope: a worker scope
+        // that grants no shell tool refuses the same echo the unrestricted
+        // session-level path is denied only by the saved rule above.
+        let fs_only = vikram_policy::CapabilityScope {
+            tools: Some(vec!["fs.read".to_owned()]),
+            file_scope: None,
+        };
+        let scoped = run_declared_check_scoped("echo declared-ok", &ctx, 30_000, &fs_only);
+        assert!(!scoped.ok, "{}", scoped.content);
+        assert!(
+            scoped.content.contains("refused by policy"),
+            "a scope without shell must refuse the check: {}",
+            scoped.content
         );
     }
 }

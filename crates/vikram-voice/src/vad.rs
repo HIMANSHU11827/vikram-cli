@@ -5,6 +5,8 @@
 //! `MIN_SPEECH_MS` is not a word. This still cannot separate speech from loud non-steady noise
 //! (a door slam, music), which is why `docs/voice-plan.md` schedules a model-based VAD later.
 
+use std::time::{Duration, Instant};
+
 const FRAME_MS: u64 = 10;
 
 /// RMS level of one arriving chunk, on the same 0..=1 scale `frame_rms` frames use. The
@@ -22,6 +24,53 @@ pub fn chunk_rms(pcm: &[i16]) -> f32 {
         })
         .sum();
     (sum / pcm.len() as f64).sqrt() as f32
+}
+
+/// A barge-in gate over live chunk levels: sustained energy, not a loud moment.
+///
+/// Fed one RMS level per arriving chunk. Loud time accumulates only while chunks stay
+/// over `gate`, and quiet time drains the credit at the same rate (a leaky bucket), so
+/// the sparse transients of typing — a click every hundred-odd milliseconds — never
+/// build up enough credit to fire, while a voice talking over playback, loud almost
+/// continuously, reaches `sustain` of accumulated loud time in a few hundred
+/// milliseconds even with natural dips between phonemes. A feed gap longer than
+/// `sustain` (the caller paused feeding while playback was inaudible, or capture
+/// stalled) expires the credit instead of crediting the whole gap to the last loud
+/// chunk: stale loudness is not the operator starting to talk.
+pub struct BargeGate {
+    gate: f32,
+    sustain: Duration,
+    loud: Duration,
+    last: Option<(Instant, bool)>,
+}
+
+impl BargeGate {
+    pub fn new(gate: f32, sustain: Duration) -> Self {
+        Self {
+            gate,
+            sustain,
+            loud: Duration::ZERO,
+            last: None,
+        }
+    }
+
+    /// Offer one chunk's level at `now`. True once accumulated loud time reaches the
+    /// sustain the gate was built with, and on every later feed while it stays there.
+    pub fn feed(&mut self, rms: f32, now: Instant) -> bool {
+        let above = rms > self.gate;
+        if let Some((previous_at, previous_above)) = self.last {
+            let gap = now.saturating_duration_since(previous_at);
+            if gap > self.sustain {
+                self.loud = Duration::ZERO;
+            } else if previous_above {
+                self.loud += gap;
+            } else {
+                self.loud = self.loud.saturating_sub(gap);
+            }
+        }
+        self.last = Some((now, above));
+        self.loud >= self.sustain
+    }
 }
 
 fn frame_rms(pcm: &[i16], frame: usize) -> Vec<f32> {
@@ -251,6 +300,79 @@ mod tests {
             speech_gate(&quiet, 0.01, 2.5) >= 0.01,
             "absolute floor still applies"
         );
+    }
+
+    #[test]
+    fn a_single_loud_chunk_does_not_barge_in() {
+        let mut gate = BargeGate::new(0.02, Duration::from_millis(300));
+        let start = Instant::now();
+        assert!(!gate.feed(0.5, start));
+        assert!(!gate.feed(0.001, start + Duration::from_millis(20)));
+    }
+
+    #[test]
+    fn typing_clicks_do_not_accumulate_into_a_barge_in() {
+        // Rapid typing: one loud chunk every 150 ms, quiet in between. The leak drains
+        // each click's credit long before the next lands.
+        let mut gate = BargeGate::new(0.02, Duration::from_millis(300));
+        let start = Instant::now();
+        let mut fired = false;
+        for click in 0..20 {
+            let click_at = start + Duration::from_millis(click * 150);
+            fired |= gate.feed(0.4, click_at);
+            fired |= gate.feed(0.001, click_at + Duration::from_millis(20));
+            fired |= gate.feed(0.001, click_at + Duration::from_millis(100));
+        }
+        assert!(
+            !fired,
+            "sparse keypress transients must never trip the gate"
+        );
+    }
+
+    #[test]
+    fn sustained_voice_over_playback_barges_in() {
+        let mut gate = BargeGate::new(0.02, Duration::from_millis(300));
+        let start = Instant::now();
+        let mut fired_at = None;
+        for step in 0..30 {
+            let now = start + Duration::from_millis(step * 20);
+            if gate.feed(0.3, now) {
+                fired_at = Some(step * 20);
+                break;
+            }
+        }
+        let fired_at = fired_at.expect("continuous loud must reach the sustain");
+        assert!(
+            (300..=400).contains(&fired_at),
+            "fires at about the sustain, not before: {fired_at} ms"
+        );
+    }
+
+    #[test]
+    fn a_brief_dip_between_phonemes_does_not_spend_the_credit() {
+        let mut gate = BargeGate::new(0.02, Duration::from_millis(300));
+        let start = Instant::now();
+        let mut fired = false;
+        // 200 ms loud, a 60 ms dip, then loud again: the dip leaks only its own length.
+        for step in 0..30 {
+            let rms = if (10..13).contains(&step) { 0.001 } else { 0.3 };
+            fired |= gate.feed(rms, start + Duration::from_millis(step * 20));
+        }
+        assert!(fired, "voice with a natural dip still barges in");
+    }
+
+    #[test]
+    fn a_long_feed_gap_expires_stale_loud_credit() {
+        // Loud, then the caller stops feeding for a second (playback inaudible), then
+        // one loud chunk: that chunk alone is a transient, not 300 ms of talk.
+        let mut gate = BargeGate::new(0.02, Duration::from_millis(300));
+        let start = Instant::now();
+        for step in 0..10 {
+            assert!(!gate.feed(0.3, start + Duration::from_millis(step * 20)));
+        }
+        let resumed = start + Duration::from_millis(1_200);
+        assert!(!gate.feed(0.3, resumed));
+        assert!(!gate.feed(0.001, resumed + Duration::from_millis(20)));
     }
 
     #[test]

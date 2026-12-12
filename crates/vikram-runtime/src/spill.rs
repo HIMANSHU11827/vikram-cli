@@ -9,6 +9,8 @@
 //! from another session's directory is not addressable, and the id charset makes traversal
 //! impossible.
 
+use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use vikram_contracts::SessionId;
 
@@ -45,6 +47,27 @@ fn content_id(text: &str) -> String {
 #[derive(Clone, Debug, Default)]
 pub struct Spill {
     dir: Option<PathBuf>,
+}
+
+/// File holding the frozen preview decisions, one JSON object per line, beside the spooled bodies.
+/// It is not a `.txt` handle, so `output.list` never reports it as one.
+const DECISIONS_FILE: &str = "decisions.jsonl";
+
+/// The preview a tool result was first cut to, frozen under its call id.
+///
+/// The first truncation decision wins: `spool_output_for_tool` may cut at the evidence ceiling
+/// while a later prune cuts at the policy ceiling, and re-deriving the cut after a restart can
+/// pick yet another one. Recording the exact preview the first time — with the spool handle it
+/// named and the ceiling that produced it — lets every later digest and replay reuse those bytes
+/// verbatim, so the same call shows the same text before and after a fold/resume cycle.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpillDecision {
+    pub call_id: String,
+    pub preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spill_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ceiling_applied: Option<usize>,
 }
 
 /// One handle in a session's spool, as `output.list` reports it: the id, the bytes on disk, and the
@@ -121,6 +144,82 @@ impl Spill {
         let name = Self::file_name(id)?;
         std::fs::create_dir_all(dir).ok()?;
         Some(dir.join(name))
+    }
+
+    fn decisions_path(&self) -> Option<PathBuf> {
+        self.dir.as_ref().map(|dir| dir.join(DECISIONS_FILE))
+    }
+
+    /// Freeze the preview chosen for `call_id`, returning the decision that is actually stored.
+    ///
+    /// First wins: a second call for the same id returns the earlier decision unchanged and
+    /// appends nothing, so a later digest at a different ceiling can never rewrite the text an
+    /// earlier request already carried. The store is append-only JSON lines in the spool
+    /// directory, so a fresh `Spill::for_session` for the same session reads the same decisions
+    /// after a restart. A `spill_ref` that is not a valid handle is dropped rather than stored,
+    /// for the same reason handles are validated everywhere else. `None` means no store, an
+    /// empty call id, or a failed write — callers then digest as they did before freezing existed.
+    pub fn record_decision(
+        &self,
+        call_id: &str,
+        preview: &str,
+        spill_ref: Option<&str>,
+        ceiling_applied: Option<usize>,
+    ) -> Option<SpillDecision> {
+        let dir = self.dir.as_ref()?;
+        if call_id.is_empty() {
+            return None;
+        }
+        if let Some(existing) = self.decision_for(call_id) {
+            return Some(existing);
+        }
+        let decision = SpillDecision {
+            call_id: call_id.to_owned(),
+            preview: preview.to_owned(),
+            spill_ref: spill_ref
+                .and_then(Self::file_name)
+                .map(|name| name.trim_end_matches(".txt").to_owned()),
+            ceiling_applied,
+        };
+        std::fs::create_dir_all(dir).ok()?;
+        let mut line = serde_json::to_string(&decision).ok()?;
+        line.push('\n');
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(DECISIONS_FILE))
+            .ok()?;
+        file.write_all(line.as_bytes()).ok()?;
+        // Re-read so the returned value is the stored one even if a concurrent first write won.
+        Some(self.decision_for(call_id).unwrap_or(decision))
+    }
+
+    /// The frozen preview chosen for `call_id`, or `None` when no digest was ever recorded for it.
+    pub fn decision_for(&self, call_id: &str) -> Option<SpillDecision> {
+        self.decisions()
+            .into_iter()
+            .find(|decision| decision.call_id == call_id)
+    }
+
+    /// Every frozen decision in this session, in the order first recorded, one per call id.
+    /// Corrupt lines are skipped, never trusted: a torn final append loses its own decision
+    /// rather than poisoning the ones that landed.
+    pub fn decisions(&self) -> Vec<SpillDecision> {
+        let Some(path) = self.decisions_path() else {
+            return Vec::new();
+        };
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        let mut out: Vec<SpillDecision> = Vec::new();
+        for line in text.lines() {
+            if let Ok(decision) = serde_json::from_str::<SpillDecision>(line)
+                && !out.iter().any(|seen| seen.call_id == decision.call_id)
+            {
+                out.push(decision);
+            }
+        }
+        out
     }
 
     /// Read and return one spooled body, naming the handle rather than a path when it is absent.
@@ -510,5 +609,71 @@ mod tests {
         assert!(!spill.enabled());
         assert!(spill.write("call-1", "text").is_none());
         assert!(spill.read("call-1", 0, 10).is_err());
+        assert!(
+            spill
+                .record_decision("call-1", "preview", None, Some(6000))
+                .is_none()
+        );
+        assert!(spill.decision_for("call-1").is_none());
+        assert!(spill.decisions().is_empty());
+    }
+
+    #[test]
+    fn a_preview_decision_is_first_wins_and_survives_a_restart() {
+        let home = tempfile::tempdir().unwrap();
+        let id = session();
+        let spill = Spill::for_session(home.path(), &id);
+        let first = spill
+            .record_decision(
+                "call-1",
+                "preview one\nsecond line \"quoted\"",
+                Some("out-7-abc"),
+                Some(6_000),
+            )
+            .expect("the first decision is recorded");
+        assert_eq!(first.call_id, "call-1");
+        assert_eq!(first.preview, "preview one\nsecond line \"quoted\"");
+        assert_eq!(first.spill_ref.as_deref(), Some("out-7-abc"));
+        assert_eq!(first.ceiling_applied, Some(6_000));
+
+        let again = spill
+            .record_decision(
+                "call-1",
+                "a different cut at another ceiling",
+                None,
+                Some(600),
+            )
+            .expect("the stored decision still answers");
+        assert_eq!(again, first, "the first decision wins and is not rewritten");
+
+        let restarted = Spill::for_session(home.path(), &id);
+        assert_eq!(restarted.decision_for("call-1"), Some(first.clone()));
+        assert_eq!(restarted.decisions(), vec![first]);
+        assert!(restarted.decision_for("call-unknown").is_none());
+        assert!(restarted.record_decision("", "x", None, None).is_none());
+    }
+
+    #[test]
+    fn decisions_are_scoped_to_their_session_and_handles_are_validated() {
+        let home = tempfile::tempdir().unwrap();
+        let owner = session();
+        let other = session();
+        let spill = Spill::for_session(home.path(), &owner);
+        spill
+            .record_decision("call-1", "owner preview", Some("../../escape"), None)
+            .expect("the decision is recorded");
+        let decision = spill
+            .decision_for("call-1")
+            .expect("the owner reads it back");
+        assert_eq!(
+            decision.spill_ref, None,
+            "an invalid handle is dropped, never stored: {decision:?}"
+        );
+        assert!(
+            Spill::for_session(home.path(), &other)
+                .decision_for("call-1")
+                .is_none(),
+            "another session cannot read the owner's decisions"
+        );
     }
 }

@@ -59,7 +59,12 @@ impl VoiceLevels {
 
     /// The listening envelope, same contract as [`Self::speaking`].
     pub fn listening(&self) -> f32 {
-        f32::from_bits(self.listening.load(Ordering::Relaxed))
+        let value = f32::from_bits(self.listening.load(Ordering::Relaxed));
+        if value.is_finite() {
+            value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
     }
 }
 
@@ -107,6 +112,14 @@ mod tests {
             0.0,
             "a NaN is silence, not a stuck level"
         );
+        levels.set_listening(f32::NAN);
+        assert_eq!(
+            levels.listening(),
+            0.0,
+            "listening follows the same contract"
+        );
+        levels.set_listening(1.4);
+        assert_eq!(levels.listening(), 1.0);
     }
 
     #[test]

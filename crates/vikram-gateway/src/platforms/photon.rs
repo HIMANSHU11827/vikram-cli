@@ -1164,11 +1164,16 @@ mod tests {
                 .success
         );
         let body = attachment_body(&mock);
-        let keys: Vec<&String> = body
+        // Sort before comparing: serde_json key order depends on whether the
+        // `preserve_order` feature got unified on in this build (workspace-wide
+        // test runs enable it via other crates), and the contract here is the
+        // key SET the sidecar handler accepts, not wire order.
+        let mut keys: Vec<&String> = body
             .as_object()
             .expect("object body")
             .keys()
             .collect::<Vec<_>>();
+        keys.sort();
         assert_eq!(
             keys,
             vec!["caption", "kind", "mimeType", "name", "path", "spaceId"],

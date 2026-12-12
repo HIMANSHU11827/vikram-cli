@@ -7,12 +7,12 @@
 //!
 //! # The bound: 560 × 420
 //!
-//! 560 × 420 logical pixels — 140 × 105 cells at [`CELL`] = 4 — is the *measured* default stack,
-//! not a round number: a 134 px sphere frame at `unit = 340` (radius 51 plus 16 px of bloom
-//! padding) that the bubble's tail reaches 12 px into, a two-row bubble (128 px), an 8 px gap and
-//! a three-bullet card (160 px). 160 + 8 + 128 + 134 − 12 = 418, which leaves two pixels at the
-//! top. The width is the 480 px card plus 40 px either side, and a 296 px bubble at the default
-//! unit sits well inside it.
+//! 560 × 420 logical pixels — 280 × 210 cells at [`CELL`] = 2 — holds the default stack: a
+//! 134 px sphere frame at `unit = 340` (radius 51 plus 16 px of bloom padding) that the bubble's
+//! tail reaches 12 px into, a bubble of up to six rows (212 px), an 8 px gap and a three-bullet
+//! card (136 px). With a card present the bubble's row budget shrinks first (see [`compose_with`]),
+//! so 136 + 8 + 152 + 134 − 12 = 418 for a four-row bubble with the card. The width is the 480 px
+//! card plus 40 px either side, and a 296 px bubble at the default unit sits well inside it.
 //!
 //! Nothing is ever clipped: a part that does not fit above the sphere is not drawn, and the panel
 //! itself is clamped to the output by the caller. A larger sphere (`--unit`) shrinks the bubble's
@@ -29,7 +29,9 @@
 //!
 //! Everything here is a pure function of frames and strings: no Wayland, no clock, no socket.
 
-use vikram_companion::bubble::{BubbleSize, BubbleState, TailSide, render_bubble};
+use vikram_companion::bubble::{
+    BubbleSize, BubbleState, TailSide, render_bubble_fitted, text_columns,
+};
 use vikram_companion::card::{CardBody, CardState, bullet_rects, card_rects, render_card};
 use vikram_companion::{Frame, PALETTE};
 
@@ -44,18 +46,20 @@ pub const PANEL_WIDTH: u32 = 560;
 /// The panel's tallest form, in logical pixels.
 pub const PANEL_HEIGHT: u32 = 420;
 
-/// The bubble's body width, one cell past [`BubbleSize::Medium`]'s 74 only if that ever moves:
-/// the width is taken from the renderer so the two cannot drift.
-pub const BUBBLE_CELLS: u16 = 74;
+/// The bubble's body width, [`BubbleSize::Medium`]'s cells: the width is taken from the
+/// renderer so the two cannot drift. At [`CELL`] = 2 px that is 296 px and 17 columns —
+/// the same pixel footprint the 74-cell bubble had at 4 px, with half-size glyphs.
+pub const BUBBLE_CELLS: u16 = 148;
 
-/// The card's width in cells: wide enough for 14 glyph columns of a plan step.
-pub const CARD_CELLS: u16 = 120;
+/// The card's width in cells: 480 px at [`CELL`], wide enough for 27 glyph columns of a
+/// plan step past the bullet marker.
+pub const CARD_CELLS: u16 = 240;
 
 /// The most text rows a bubble ever shows.
 pub const MAX_BUBBLE_ROWS: usize = 6;
 
-/// Glyph columns inside the bubble's padding: `(74 − 2·4) / 8`.
-pub const BUBBLE_COLUMNS: usize = 8;
+/// Glyph columns inside the bubble's padding at full width: `(148 − 2·4) / 8`.
+pub const BUBBLE_COLUMNS: usize = 17;
 
 /// How many plan steps one card may show before it counts the rest.
 pub const MAX_BULLETS: usize = 3;
@@ -74,6 +78,13 @@ pub const GAP: u32 = 8;
 
 /// How far the bubble's tail reaches into the sphere frame's own 16 px bloom padding.
 pub const TAIL_REACH: u32 = 12;
+
+/// How tall the bubble's tail is below its body rect, in pixels: the three tail cells. The body
+/// rect alone would leave the drawn tail outside the bubble's grab area.
+pub const TAIL_PX: u32 = TAIL_CELLS * CELL;
+
+/// The smallest side of the card close cross's hit rect, in pixels.
+pub const CLOSE_MIN_PX: u32 = 20;
 
 /// The card's rows above its text: title bar, separator and padding.
 const CARD_HEAD_CELLS: u32 = 23;
@@ -179,6 +190,62 @@ pub fn bubble_rows(room_px: u32) -> usize {
     let cells = room_px / CELL;
     let rows = cells.saturating_sub(BUBBLE_CHROME_CELLS) / BUBBLE_ROW_CELLS;
     (rows as usize).clamp(1, MAX_BUBBLE_ROWS)
+}
+
+/// The pixel height of a fitted bubble frame: the chrome plus one row band per text row,
+/// at [`CELL`] px and with the equalizer/tail chrome the renderer adds.
+fn bubble_frame_px(rows: usize) -> u32 {
+    (BUBBLE_CHROME_CELLS + BUBBLE_ROW_CELLS * rows as u32) * CELL
+}
+
+/// One bubble, measured against the panel it must fit before anything is drawn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FittedBubble {
+    /// The newest text that fits, behind a `..` mark when the window cut.
+    pub text: String,
+    /// How many characters of [`Self::text`] the renderer should show.
+    pub visible_chars: usize,
+    /// Body width in cells, capped by the panel width.
+    pub width_cells: u16,
+    /// Glyph columns inside that width.
+    pub columns: usize,
+    /// Text rows the room above the sphere affords.
+    pub rows: usize,
+    /// Whether even one row fits. When false the caller draws no bubble at all: a bubble
+    /// that overflows its panel is worse than none, and partial glyphs clipped at the
+    /// panel edge are the failure this exists to prevent.
+    pub fits: bool,
+}
+
+/// Measure `text` against a `max_width_px` × `room_height_px` bubble box and return the
+/// windowed text, columns and rows that provably fit it. The width is capped by the
+/// panel, the rows by the room; a box too small for one row (or for the renderer's
+/// narrowest body) reports `fits: false` instead of a size that would overflow.
+pub fn fit_text(
+    text: &str,
+    visible: usize,
+    max_width_px: u32,
+    room_height_px: u32,
+) -> FittedBubble {
+    let width_cells = (max_width_px / CELL).min(u32::from(BUBBLE_CELLS));
+    let rows = bubble_rows(room_height_px);
+    // 15 cells is the narrowest body whose one glyph column fits between the padding.
+    let fits = width_cells >= 15 && bubble_frame_px(rows) <= room_height_px;
+    let columns = if fits {
+        text_columns(width_cells as i32).max(1) as usize
+    } else {
+        1
+    };
+    let capacity = if fits { rows * columns } else { 0 };
+    let (text, visible_chars) = window(text, visible, capacity.max(2));
+    FittedBubble {
+        text,
+        visible_chars,
+        width_cells: width_cells as u16,
+        columns,
+        rows,
+        fits,
+    }
 }
 
 /// The characters of `text` a bubble of `capacity` characters shows.
@@ -312,39 +379,50 @@ pub fn compose_with(panel: (u32, u32), content: &Content<'_>, extra: Extra<'_>) 
         (None, Some(plan)) => card_height(plan.steps.len().min(MAX_BULLETS)) * CELL + GAP,
         (None, None) => 0,
     };
-    let rows = bubble_rows(bubble_bottom.saturating_sub(card_room));
+    let room = bubble_bottom.saturating_sub(card_room);
 
     let mut bubble: Option<(Frame, u32)> = None;
     if !text.is_empty() {
-        let mut capacity = rows * BUBBLE_COLUMNS;
-        loop {
-            let (text, visible_chars) = window(text, visible_chars, capacity);
-            let state = BubbleState {
-                text: &text,
-                visible_chars,
-                // The host's speaking envelope, handed through the stream: zero draws the
-                // equalizer's one-cell floor, which is what silence looks like.
-                level: content.level,
-                tail: TailSide::Bottom,
-                size: BubbleSize::Medium,
-                // With no level the tail's wiggle threshold is never crossed, so the clock only
-                // has to be finite. The panel is a pure function and has no clock of its own.
-                t: 0.0,
-                // Settled: the pop-in is a one-shot on a new bubble's first characters, and this
-                // compose is a pure function with no clock. One is the settled frame.
-                pop_t: 1.0,
-            };
-            let drawn = render_bubble(&state, BUBBLE_CELLS);
-            // Word wrap can spend more rows than the character budget implies, so the budget is
-            // checked on the rendered frame: a row's worth of characters comes off until the
-            // bubble is no taller than it was allowed to be.
-            let fits = drawn.height <= bubble_bottom && text_rows(&drawn) <= rows;
-            if fits || capacity <= BUBBLE_COLUMNS {
-                let y = bubble_bottom.saturating_sub(drawn.height);
-                bubble = Some((drawn, y));
-                break;
+        // Measured before drawing: the bubble body is capped by the panel width and its
+        // rows by the room, and a box too small for one row draws no bubble at all.
+        let fitted = fit_text(text, visible_chars, width, room);
+        if fitted.fits {
+            let mut capacity = fitted.rows * fitted.columns;
+            loop {
+                let (text, visible_chars) = window(text, visible_chars, capacity);
+                let state = BubbleState {
+                    text: &text,
+                    visible_chars,
+                    // The host's speaking envelope, handed through the stream: zero draws the
+                    // equalizer's one-cell floor, which is what silence looks like.
+                    level: content.level,
+                    tail: TailSide::Bottom,
+                    size: BubbleSize::Medium,
+                    // With no level the tail's wiggle threshold is never crossed, so the clock only
+                    // has to be finite. The panel is a pure function and has no clock of its own.
+                    t: 0.0,
+                    // Settled: the pop-in is a one-shot on a new bubble's first characters, and this
+                    // compose is a pure function with no clock. One is the settled frame.
+                    pop_t: 1.0,
+                };
+                let drawn = render_bubble_fitted(&state, fitted.width_cells, fitted.rows);
+                // The fitted render keeps the newest rows, so this is a backstop: a row's
+                // worth of characters comes off until the frame is inside the room, and a
+                // bubble that still does not fit is omitted rather than drawn clipped at
+                // the panel edge.
+                let fits = drawn.width <= width
+                    && drawn.height <= room
+                    && text_rows(&drawn) <= fitted.rows;
+                if fits {
+                    let y = bubble_bottom.saturating_sub(drawn.height);
+                    bubble = Some((drawn, y));
+                    break;
+                }
+                if capacity <= fitted.columns {
+                    break;
+                }
+                capacity = capacity.saturating_sub(fitted.columns);
             }
-            capacity = capacity.saturating_sub(BUBBLE_COLUMNS);
         }
     }
 
@@ -412,15 +490,28 @@ pub fn compose_with(panel: (u32, u32), content: &Content<'_>, extra: Extra<'_>) 
             f64::from(body),
         ));
     }
-    if let Some((_, y, rects)) = card.as_ref()
+    if let Some((drawn, y, rects)) = card.as_ref()
         && let Some((x, _)) = placement.card
     {
         let close = rects.close;
-        hits.card_close = Some(Rect::new(
+        let cross = Rect::new(
             f64::from(x) + f64::from(close.x as u32 * CELL),
             f64::from(*y) + f64::from(close.y as u32 * CELL),
             f64::from(close.w as u32 * CELL),
             f64::from(close.h as u32 * CELL),
+        );
+        // The drawn cross is 5 cells — 10 px at this pitch, too small to aim at. The hit
+        // rect grows to a 20 px target around it, clamped inside the card.
+        let side = f64::from(CLOSE_MIN_PX);
+        let centre_x = cross.x + cross.w / 2.0;
+        let centre_y = cross.y + cross.h / 2.0;
+        let card_right = f64::from(x + drawn.width);
+        let card_bottom = f64::from(*y + drawn.height);
+        hits.card_close = Some(Rect::new(
+            (centre_x - side / 2.0).clamp(f64::from(x), (card_right - side).max(f64::from(x))),
+            (centre_y - side / 2.0).clamp(f64::from(*y), (card_bottom - side).max(f64::from(*y))),
+            side.min(cross.w.max(side)),
+            side.min(cross.h.max(side)),
         ));
         if let Some(rows) = extra.menu {
             let state = CardState {
@@ -450,7 +541,9 @@ pub fn compose_with(panel: (u32, u32), content: &Content<'_>, extra: Extra<'_>) 
 }
 
 /// Copy `source` into `frame` at `(x, y)`, clipping anything outside and skipping transparent
-/// pixels so the panel stays a hole wherever nothing was drawn.
+/// pixels so the panel stays a hole wherever nothing was drawn. A source whose pixel
+/// buffer is shorter than its declared size contributes nothing past its end rather
+/// than panicking the compose.
 fn blit(frame: &mut Frame, source: &Frame, x: u32, y: u32) {
     for row in 0..source.height {
         let target_y = y + row;
@@ -462,13 +555,17 @@ fn blit(frame: &mut Frame, source: &Frame, x: u32, y: u32) {
             if target_x >= frame.width {
                 break;
             }
-            let at = ((row * source.width + column) * 4) as usize;
-            let pixel = &source.pixels[at..at + 4];
+            let at = (row as usize * source.width as usize + column as usize) * 4;
+            let Some(pixel) = source.pixels.get(at..at + 4) else {
+                continue;
+            };
             if pixel[3] == 0 {
                 continue;
             }
-            let to = ((target_y * frame.width + target_x) * 4) as usize;
-            frame.pixels[to..to + 4].copy_from_slice(pixel);
+            let to = (target_y as usize * frame.width as usize + target_x as usize) * 4;
+            if let Some(dst) = frame.pixels.get_mut(to..to + 4) {
+                dst.copy_from_slice(pixel);
+            }
         }
     }
 }
@@ -791,12 +888,99 @@ mod tests {
 
     #[test]
     fn the_bubble_row_budget_follows_the_room_above_the_sphere() {
-        // CELL is 4px: 424px is 106 cells, (106 − 16) / 15 = 6 rows, the cap.
+        // CELL is 2px: 424px is 212 cells, (212 − 16) / 15 = 13 rows, capped at 6.
         assert_eq!(bubble_rows(424), MAX_BUBBLE_ROWS);
-        assert_eq!(bubble_rows(400), 5);
-        assert_eq!(bubble_rows(298), 3);
-        assert_eq!(bubble_rows(130), 1);
+        assert_eq!(bubble_rows(400), MAX_BUBBLE_ROWS);
+        assert_eq!(bubble_rows(298), MAX_BUBBLE_ROWS);
+        assert_eq!(bubble_rows(130), 3);
+        assert_eq!(bubble_rows(92), 2);
+        assert_eq!(bubble_rows(62), 1);
         assert_eq!(bubble_rows(20), 1);
+    }
+
+    #[test]
+    fn fit_text_measures_long_words_empty_and_exact_bounds() {
+        // A single word longer than the row is windowed to rows × columns newest chars.
+        let word = "x".repeat(500);
+        let fitted = fit_text(&word, 500, 560, 420);
+        assert!(fitted.fits);
+        assert_eq!(fitted.width_cells, BUBBLE_CELLS);
+        assert_eq!(fitted.columns, BUBBLE_COLUMNS);
+        assert_eq!(fitted.rows, MAX_BUBBLE_ROWS);
+        assert_eq!(fitted.visible_chars, fitted.rows * fitted.columns);
+        assert!(fitted.text.chars().count() <= fitted.visible_chars);
+
+        // Exactly at the bound: 17 columns × 1 row of room stays whole.
+        let exact = fit_text("12345678901234567", 17, 296, 62);
+        assert!(exact.fits);
+        assert_eq!(exact.rows, 1);
+        assert_eq!(exact.text, "12345678901234567");
+
+        // Empty text fits as an empty window.
+        let empty = fit_text("", 0, 560, 420);
+        assert!(empty.fits);
+        assert_eq!(empty.text, "");
+        assert_eq!(empty.visible_chars, 0);
+    }
+
+    #[test]
+    fn fit_text_refuses_a_box_too_small_for_one_row_or_one_column() {
+        // 61px of room is one pixel short of a one-row bubble frame (62px at CELL=2).
+        assert!(!fit_text("hello", 5, 560, 61).fits);
+        assert!(fit_text("hello", 5, 560, 62).fits);
+        // 29px wide cannot hold one glyph column between the padding (needs 30px).
+        assert!(!fit_text("hello", 5, 29, 420).fits);
+        assert!(fit_text("hello", 5, 30, 420).fits);
+    }
+
+    #[test]
+    fn fit_text_caps_the_body_by_the_panel_width() {
+        // A 100px panel cuts the body to 50 cells and 5 columns, never the full 296px.
+        let fitted = fit_text("hello world, hello", 18, 100, 420);
+        assert!(fitted.fits);
+        assert_eq!(fitted.width_cells, 50);
+        assert_eq!(fitted.columns, 5);
+    }
+
+    #[test]
+    fn a_bubble_never_draws_past_a_tiny_panel() {
+        // A 40×40 panel has room for neither a row nor a column: no bubble, no overflow.
+        let sphere = sphere(340.0);
+        let composed = compose(
+            (40, 40),
+            &Content {
+                sphere: &sphere,
+                sphere_lift: 0,
+                text: "hello hello hello",
+                visible_chars: 17,
+                level: 0.0,
+                plan: None,
+            },
+        );
+        assert!(composed.placement.bubble.is_none());
+        assert!(composed.hits.bubble.is_none());
+    }
+
+    #[test]
+    fn a_short_sphere_buffer_composes_without_panicking() {
+        // A caller frame claiming 10×10 with no pixels: blit skips what is not there.
+        let stub = Frame {
+            width: 10,
+            height: 10,
+            pixels: Vec::new(),
+        };
+        let composed = compose(
+            (200, 200),
+            &Content {
+                sphere: &stub,
+                sphere_lift: 0,
+                text: "hi",
+                visible_chars: 2,
+                level: 0.0,
+                plan: None,
+            },
+        );
+        assert_eq!(composed.frame.pixels.len(), 200 * 200 * 4);
     }
 
     #[test]

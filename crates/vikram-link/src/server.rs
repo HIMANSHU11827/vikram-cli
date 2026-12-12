@@ -360,12 +360,41 @@ fn body_limit_response(request: &Request) -> Option<Response> {
     })
 }
 
+/// `POST /sessions/<id>/post` — post a host message into a session without
+/// starting a turn (imports, scheduled reports), exactly as an in-process
+/// caller hands one to `RuntimeHandle::post_message`.
+fn post_message(shared: &Shared, auth: &Auth, id: &str, request: &Request) -> Response {
+    let target = match target_for(shared, id) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    guarded(shared, auth, Action::PostMessage, Some(&target), id, || {
+        let body: SubmitBody = match request.json() {
+            Ok(body) => body,
+            Err(err) => {
+                return Response::json(
+                    400,
+                    json!({"error": err, "expected": {"text": "the host message to post"}}),
+                );
+            }
+        };
+        if body.text.trim().is_empty() {
+            return Response::json(400, json!({"error": "`text` cannot be empty"}));
+        }
+        match shared.handle.post_message(&SessionId::new(id), body.text) {
+            Ok(()) => Response::json(202, json!({"accepted": true, "session": id})),
+            Err(err) => Response::json(409, json!({"error": err.to_string()})),
+        }
+    })
+}
+
 /// Whether this route reads a body at all, so the ceiling is applied before any JSON parsing.
 fn route_reads_body(method: &str, segments: &[&str]) -> bool {
     matches!(
         (method, segments),
         ("POST", ["sessions", _, "submit"])
             | ("POST", ["sessions", _, "message"])
+            | ("POST", ["sessions", _, "post"])
             | ("POST", ["sessions", _, "open"])
             | ("POST", ["sessions", _, "steer"])
             | ("POST", ["sessions", _, "close"])
@@ -638,6 +667,7 @@ fn route(request: &Request, shared: &Shared) -> Response {
         ("POST", ["sessions"]) => create_session(shared, &auth, request),
         ("POST", ["sessions", id, "submit"]) => submit(shared, &auth, id, request),
         ("POST", ["sessions", id, "message"]) => submit_message(shared, &auth, id, request),
+        ("POST", ["sessions", id, "post"]) => post_message(shared, &auth, id, request),
         ("POST", ["sessions", id, "open"]) => open_session(shared, &auth, id),
         ("POST", ["sessions", id, "steer"]) => steer(shared, &auth, id, request),
         ("POST", ["sessions", id, "close"]) => close_session(shared, &auth, id),

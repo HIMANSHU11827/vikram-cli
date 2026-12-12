@@ -82,18 +82,152 @@ pub struct WorkerBrief {
     /// runtime stops the worker at the deadline even if no turn/token budget ever fires.
     #[serde(default)]
     pub deadline_secs: u64,
+    /// Optional role preset: `explore`, `plan` or `verify` (see [`PRESET_NAMES`]).
+    ///
+    /// A preset is data, filled in at spawn time by [`WorkerBrief::apply_preset`]: it only
+    /// supplies values for fields the brief left absent — an empty `tool_allowlist`, `boundary`
+    /// or `output_format`, or a missing `acceptance_criteria`. Explicit (non-empty) brief fields
+    /// always win over the preset, and the filled tools are still intersected with the parent's
+    /// envelope at spawn, so a preset can never widen what the parent holds. `model`/`effort`
+    /// are not preset-filled: `None` keeps inheriting the orchestrator's live choice at spawn,
+    /// for every preset. `None` (the spelling in records written before presets existed) keeps
+    /// the fully hand-written brief exactly as before.
+    #[serde(default)]
+    pub preset: Option<String>,
+}
+
+/// The preset names `spawn_worker` accepts. Exported in words wherever a refusal or a schema
+/// lists them, so the error text and the parser cannot drift apart.
+pub const PRESET_NAMES: &[&str] = &["explore", "plan", "verify"];
+
+/// The check-running tools the `verify` preset adds to its read-only base, when this build's
+/// registry actually carries them (`shell.rs` `shell.run`, `verify.rs` `verify` and the legacy
+/// `test_run`/`build_check`, `shell.rs` `build.run`/`test.run`). Presence is checked against
+/// the live registry at spawn, so a tool a future build drops is not granted by name alone.
+const PRESET_VERIFY_TOOLS: &[&str] = &[
+    "shell.run",
+    "verify",
+    "build.run",
+    "test.run",
+    "test_run",
+    "build_check",
+];
+
+fn unknown_preset_message(name: &str) -> String {
+    format!(
+        "unknown preset `{name}`; valid presets are: {}",
+        PRESET_NAMES.join(", ")
+    )
+}
+
+/// Refuse a preset name outside [`PRESET_NAMES`], naming the valid list: an unknown preset is a
+/// refused call, never a silently unpreset brief.
+fn validate_preset_name(name: &str) -> std::result::Result<(), VikramError> {
+    if PRESET_NAMES.contains(&name) {
+        Ok(())
+    } else {
+        Err(VikramError::ToolInput(unknown_preset_message(name)))
+    }
+}
+
+/// The one-line contract a preset states in the brief it renders. The structural half (the
+/// derived tool allowlist) is enforced by the scope intersection at spawn; this line is what
+/// the worker is told, in the same words the preset definition uses.
+fn preset_contract(preset: &str) -> String {
+    match preset {
+        "explore" => "Preset `explore`: read-only exploration. Do not edit, write, delete, \
+                      move, or run anything that changes files or external state; answer \
+                      with evidence you actually observed (file:line or tool output) and \
+                      name what you did not check.\n"
+            .to_owned(),
+        "plan" => "Preset `plan`: read-only planning on the model this brief names, or the \
+                   orchestrator's model when it names none. Do not edit anything; return \
+                   plan steps naming concrete files or symbols, with risks and open \
+                   questions.\n"
+            .to_owned(),
+        "verify" => "Preset `verify`: verification only — do not edit files. Run the checks \
+                     (`shell.run`, `verify`, `build.run`, `test.run` are allowed), then end \
+                     with a structured verdict: PASS or FAIL first, then the exact commands \
+                     you ran and the outputs you observed as evidence.\n"
+            .to_owned(),
+        other => format!("Preset: {other}\n"),
+    }
+}
+
+/// The read-only tools a preset may grant, derived from the live registry at spawn time —
+/// never a hand-kept name list. A tool qualifies only when the catalogue's gate classifies it
+/// `Read` (neither destructive nor interactive: `families::CATALOGUE` via `gate_for`, the same
+/// classification plan mode admits) *and* its own `permission` declaration, probed with
+/// innocuous read-shaped arguments, does not report a side effect other than
+/// `SideEffect::None`. The probe is a cross-check, not the classifier: tools whose permission
+/// needs real arguments (an `fs.read` path) refuse the probe and are judged by the gate row,
+/// which follows each tool's strongest permission by construction. Names the catalogue does
+/// not know (`gate_for` → `None`: plugin callables, MCP names) are excluded — a preset fails
+/// closed on anything it cannot classify. Disabled tools are excluded too.
+fn read_only_preset_tools(registry: &ToolRegistry) -> Vec<String> {
+    // Read-shaped values for the argument names `permission` implementations read: a path, a
+    // query, a subcommand that only reads. A tool that still declares a side effect under
+    // these is telling the truth about a default branch, and is left out.
+    let probe = json!({
+        "path": ".",
+        "name": "probe",
+        "id": "probe",
+        "query": "probe",
+        "verb": "probe",
+        "resource": ".",
+        "command": "true",
+        "subcommand": "status",
+    });
+    registry
+        .all()
+        .into_iter()
+        .filter_map(|tool| {
+            let name = tool.spec().name;
+            if !registry.is_enabled(&name) {
+                return None;
+            }
+            let gate = crate::tools::gate_for(&name)?;
+            if gate.action != ActionKind::Read || gate.destructive || gate.interactive {
+                return None;
+            }
+            if let Ok(request) = tool.permission(&probe)
+                && request.side_effect != SideEffect::None
+            {
+                return None;
+            }
+            Some(name)
+        })
+        .collect()
 }
 
 impl WorkerBrief {
     /// Parse the typed brief from `spawn_worker` arguments. Strict: a field with the wrong shape
     /// is a refused call, not a silently defaulted one.
     fn from_args(args: &Value) -> std::result::Result<Self, VikramError> {
+        let preset = opt_str(args, "preset")?;
+        if let Some(name) = preset.as_deref() {
+            validate_preset_name(name)?;
+        }
+        // With a preset, the fields it fills may be absent (or null): they parse to the empty
+        // sentinel `apply_preset` recognises as "absent" at spawn. Without one they stay
+        // required, exactly as a hand-written brief has always been. `objective` and
+        // `file_scope` stay required either way: no preset can invent the job, or a subtree
+        // it is safe to touch. A present field of the wrong shape is still refused.
+        let preset_fills = |key: &str| -> std::result::Result<String, VikramError> {
+            match args.get(key) {
+                None | Some(Value::Null) if preset.is_some() => Ok(String::new()),
+                _ => arg_str(args, key),
+            }
+        };
         Ok(Self {
             objective: arg_str(args, "objective")?,
-            output_format: arg_str(args, "output_format")?,
-            tool_allowlist: str_list(args, "tool_allowlist")?,
+            output_format: preset_fills("output_format")?,
+            tool_allowlist: match args.get("tool_allowlist") {
+                None if preset.is_some() => Vec::new(),
+                _ => str_list(args, "tool_allowlist")?,
+            },
             file_scope: str_list(args, "file_scope")?,
-            boundary: arg_str(args, "boundary")?,
+            boundary: preset_fills("boundary")?,
             model: opt_str(args, "model")?,
             effort: opt_str(args, "effort")?,
             acceptance_criteria: opt_str(args, "acceptance_criteria")?,
@@ -109,7 +243,97 @@ impl WorkerBrief {
                     )
                 })?,
             },
+            preset,
         })
+    }
+
+    /// Fill this brief's absent fields from its preset, deriving the tool allowlist from
+    /// `registry` as it stands at spawn. Precedence, in order: an explicit non-empty
+    /// `tool_allowlist`, `boundary` or `output_format`, and any `acceptance_criteria` the
+    /// brief carried, always win; empty/`None` fields take the preset's value. `model` and
+    /// `effort` are never preset-filled — `None` keeps inheriting the orchestrator's live
+    /// choice in `spawn_worker`, for `explore` exactly as for `plan` and `verify`: there is
+    /// no cheaper/faster worker-routing concept to inherit instead (the configured
+    /// `title_model` names sessions only, and the learned model routing in the turn loop is
+    /// a per-category performance pick, not a worker cost tier). An unknown preset name —
+    /// reachable only by constructing a brief directly, since `from_args` refuses it — is
+    /// refused here too, with the valid list. Idempotent: a resolved brief (a reassignment
+    /// re-spawns the stored one) has no empty field left to fill.
+    fn apply_preset(&mut self, registry: &ToolRegistry) -> std::result::Result<(), RuntimeError> {
+        let Some(preset) = self.preset.as_deref() else {
+            return Ok(());
+        };
+        let (boundary, output_format, criteria) = match preset {
+            "explore" => (
+                "Read-only exploration: never edit, write, delete, move, or run anything \
+                 that changes files or external state."
+                    .to_owned(),
+                "evidence-backed findings: every claim with the file:line or tool output it \
+                 was observed in, then explicitly what you did not check"
+                    .to_owned(),
+                "Every finding cites evidence actually observed (a path and line, or tool \
+                 output); no files were changed; the areas not checked are named explicitly."
+                    .to_owned(),
+            ),
+            "plan" => (
+                "Read-only planning: never edit files or run mutating commands; the deliverable \
+                 is a plan, not changes."
+                    .to_owned(),
+                "a step-by-step plan (each step naming the files or symbols it touches and \
+                 how its completion is checked), followed by risks, alternatives considered, \
+                 and open questions"
+                    .to_owned(),
+                "Every step names concrete files or symbols and an observable check; risks \
+                 and unknowns are listed; nothing was edited."
+                    .to_owned(),
+            ),
+            "verify" => (
+                "Verification only: never edit, write, or delete files. Running checks \
+                 (`shell.run`, `verify`, `build.run`, `test.run`) is allowed; changing the \
+                 tree is not — a failing check is reported, not fixed."
+                    .to_owned(),
+                "a structured verdict: PASS or FAIL as the first line, then the exact \
+                 commands you ran with their observed outputs (exit status and the relevant \
+                 output), then what you did not verify"
+                    .to_owned(),
+                "The verdict is exactly PASS or FAIL on its own first line; every claim \
+                 cites a command actually ran and output actually observed (command text, \
+                 exit status, relevant output); checks that could not run are named as \
+                 unverified, never implied passed; no files were edited."
+                    .to_owned(),
+            ),
+            other => {
+                return Err(RuntimeError::InvalidState(unknown_preset_message(other)));
+            }
+        };
+        if self.tool_allowlist.is_empty() {
+            let mut tools = read_only_preset_tools(registry);
+            if preset == "verify" {
+                let registered = registry.names();
+                for tool in PRESET_VERIFY_TOOLS {
+                    if registered.iter().any(|name| name == tool)
+                        && !tools.iter().any(|known| known == tool)
+                    {
+                        tools.push((*tool).to_owned());
+                    }
+                }
+            }
+            self.tool_allowlist = tools;
+        }
+        if self.boundary.trim().is_empty() {
+            self.boundary = boundary;
+        }
+        if self.output_format.trim().is_empty() {
+            self.output_format = output_format;
+        }
+        if self
+            .acceptance_criteria
+            .as_deref()
+            .is_none_or(|criteria| criteria.trim().is_empty())
+        {
+            self.acceptance_criteria = Some(criteria);
+        }
+        Ok(())
     }
 
     /// The brief as the worker is told it, in its own system message.
@@ -133,6 +357,14 @@ impl WorkerBrief {
              Boundary: {}\n",
             self.objective, self.output_format, self.boundary
         );
+        if let Some(preset) = self
+            .preset
+            .as_deref()
+            .map(str::trim)
+            .filter(|preset| !preset.is_empty())
+        {
+            brief.push_str(&preset_contract(preset));
+        }
         if let Some(criteria) = self
             .acceptance_criteria
             .as_deref()
@@ -1252,7 +1484,11 @@ impl RuntimeInner {
     ) {
         let mut ctx = self.tool_context_for(&session.id);
         ctx.cancel = Some(session.cancel_handle());
-        let check = crate::tools::run_declared_check(&command, &ctx, VERIFY_TIMEOUT_MS);
+        // The brief's verify_command is model-supplied: judge it under the worker
+        // session's own capability scope, never unrestricted at the operator's depth.
+        let scope = session.capability_scope();
+        let check =
+            crate::tools::run_declared_check_scoped(&command, &ctx, VERIFY_TIMEOUT_MS, &scope);
         if check.ok {
             self.deliver_worker_result(&session, &record, &answer);
             return;
@@ -1519,7 +1755,7 @@ impl RuntimeHandle {
     pub fn spawn_worker(
         &self,
         parent: SessionId,
-        brief: WorkerBrief,
+        mut brief: WorkerBrief,
         max_turns: Option<u64>,
     ) -> Result<WorkerId> {
         let Some(parent_session) = self.inner.session(&parent) else {
@@ -1534,6 +1770,10 @@ impl RuntimeHandle {
                 "delegation depth {depth} exceeds the limit of {limit}"
             )));
         }
+        // A preset fills the brief's absent fields from the registry as it stands now,
+        // before the scope intersection below reads the allowlist: derived at spawn, so the
+        // grant is the tools this build classifies read-only today, narrowed to the parent.
+        brief.apply_preset(&self.inner.tools)?;
         // The child's envelope is the intersection of the parent's and the brief's asks, so a
         // worker can never hold — or re-grant — more than the session that spawned it.
         let scope = CapabilityScope::narrowed(
@@ -1624,6 +1864,7 @@ impl RuntimeHandle {
                 "file_scope": brief.file_scope,
                 "deadline_secs": brief.deadline_secs,
                 "deadline_ms": deadline_ms,
+                "preset": brief.preset,
             }),
         );
         self.inner
@@ -1705,24 +1946,31 @@ impl Tool for SpawnWorker {
             name: "spawn_worker".into(),
             description: "Spawn a worker with a typed brief; returns the worker id. With \
                 deadline_secs set, the runtime itself stops the worker when the wall-clock \
-                deadline passes."
+                deadline passes. Optional `preset` — `explore` (read-only, evidence-backed), \
+                `plan` (read-only, on the parent's model), or `verify` (read-only plus \
+                shell.run/verify/build/test, structured PASS/FAIL verdict) — fills any \
+                tool_allowlist, boundary, output_format or acceptance_criteria you leave \
+                empty at spawn, derived read-only from the live tool registry; explicit \
+                fields always win, and anything else is still refused. Unknown preset names \
+                are refused with the valid list."
                 .into(),
             schema: json!({
                 "type": "object",
                 "properties": {
                     "objective": {"type": "string", "description": "what the worker must accomplish"},
-                    "output_format": {"type": "string", "description": "the shape its result must take"},
-                    "tool_allowlist": {"type": "array", "items": {"type": "string"}, "description": "tool names the worker may call"},
-                    "file_scope": {"type": "array", "items": {"type": "string"}, "description": "absolute subtrees the worker may touch"},
-                    "boundary": {"type": "string", "description": "what the worker must never do"},
+                    "output_format": {"type": "string", "description": "the shape its result must take; required unless `preset` supplies it"},
+                    "tool_allowlist": {"type": "array", "items": {"type": "string"}, "description": "tool names the worker may call; required unless `preset` supplies the read-only set"},
+                    "file_scope": {"type": "array", "items": {"type": "string"}, "description": "absolute subtrees the worker may touch; always required, no preset invents one"},
+                    "boundary": {"type": "string", "description": "what the worker must never do; required unless `preset` supplies it"},
                     "model": {"type": "string", "description": "model the worker runs on; omit to inherit"},
                     "effort": {"type": "string", "description": "reasoning effort; omit to inherit"},
                     "acceptance_criteria": {"type": "string", "description": "what done means; rendered into the worker's brief"},
                     "verify_command": {"type": "string", "description": "optional shell check the runtime runs after the worker reports done; non-zero resumes it once with the output, then degrades"},
                     "max_turns": {"type": "integer", "description": "turn budget before the worker is marked partial"},
-                    "deadline_secs": {"type": "integer", "description": "wall-clock budget in seconds; when it passes the runtime stops the worker (recorded as deadline exceeded). Omit or 0 for no deadline"}
+                    "deadline_secs": {"type": "integer", "description": "wall-clock budget in seconds; when it passes the runtime stops the worker (recorded as deadline exceeded). Omit or 0 for no deadline"},
+                    "preset": {"type": "string", "enum": ["explore", "plan", "verify"], "description": "role preset filling absent fields at spawn: `explore` read-only evidence-backed exploration, `plan` read-only planning on the orchestrator's model (unless `model` is named), `verify` read-only plus shell.run/verify/build.run/test.run/test_run/build_check with a PASS/FAIL verdict contract. Derived from the live registry's read-only (SideEffect::None) classification; fills only empty tool_allowlist/boundary/output_format/acceptance_criteria — explicit fields win. Omit for a fully hand-written brief"}
                 },
-                "required": ["objective", "output_format", "tool_allowlist", "file_scope", "boundary"]
+                "required": ["objective", "file_scope"]
             }),
         }
     }
@@ -1911,6 +2159,7 @@ mod tests {
             acceptance_criteria: None,
             verify_command: None,
             deadline_secs: 0,
+            preset: None,
         }
     }
 
@@ -1929,6 +2178,7 @@ mod tests {
                 acceptance_criteria: None,
                 verify_command: None,
                 deadline_secs: 0,
+                preset: None,
             },
             scope: CapabilityScope {
                 tools: Some(vec!["fs.read".into()]),
@@ -2194,6 +2444,7 @@ mod tests {
         let provider = ScriptedProvider::new(vec![vec![
             ProviderEvent::TextDelta("working".into()),
             ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: Some(4),
                 output_tokens: Some(4),
             },
@@ -2275,6 +2526,7 @@ mod tests {
                 serde_json::json!({"path": "elsewhere/out.txt", "content": "nope"}),
             )),
             ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: Some(4),
                 output_tokens: Some(4),
             },
@@ -2354,6 +2606,7 @@ mod tests {
                 }),
             )),
             ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: Some(4),
                 output_tokens: Some(4),
             },
@@ -2542,6 +2795,7 @@ mod tests {
                     dir.path().join("elsewhere").display(), outside.display())}),
             )),
             ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: Some(4),
                 output_tokens: Some(4),
             },
@@ -2597,6 +2851,7 @@ mod tests {
         let provider = ScriptedProvider::new(vec![vec![
             ProviderEvent::TextDelta("the audit found three findings: A, B, C".into()),
             ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: Some(8),
                 output_tokens: Some(8),
             },
@@ -2692,6 +2947,7 @@ mod tests {
                     serde_json::json!({"path": "scope"}),
                 )),
                 ProviderEvent::Finished {
+                    stop_reason: None,
                     input_tokens: Some(4),
                     output_tokens: Some(4),
                 },
@@ -2699,6 +2955,7 @@ mod tests {
             vec![
                 ProviderEvent::TextDelta("resumed and finished the audit".into()),
                 ProviderEvent::Finished {
+                    stop_reason: None,
                     input_tokens: Some(4),
                     output_tokens: Some(4),
                 },
@@ -2816,6 +3073,7 @@ mod tests {
                     serde_json::json!({"path": "scope"}),
                 )),
                 ProviderEvent::Finished {
+                    stop_reason: None,
                     input_tokens: Some(4),
                     output_tokens: Some(4),
                 },
@@ -2823,6 +3081,7 @@ mod tests {
             vec![
                 ProviderEvent::TextDelta("the resumed turn made progress".into()),
                 ProviderEvent::Finished {
+                    stop_reason: None,
                     input_tokens: Some(4),
                     output_tokens: Some(4),
                 },
@@ -2901,6 +3160,7 @@ mod tests {
                     serde_json::json!({"path": "scope"}),
                 )),
                 ProviderEvent::Finished {
+                    stop_reason: None,
                     input_tokens: Some(4),
                     output_tokens: Some(4),
                 },
@@ -2913,6 +3173,7 @@ mod tests {
         let provider = ScriptedProvider::new(vec![vec![
             ProviderEvent::TextDelta("finished it after the restart".into()),
             ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: Some(4),
                 output_tokens: Some(4),
             },
@@ -2972,6 +3233,7 @@ mod tests {
                     serde_json::json!({"path": "scope"}),
                 )),
                 ProviderEvent::Finished {
+                    stop_reason: None,
                     input_tokens: Some(4),
                     output_tokens: Some(4),
                 },
@@ -3033,6 +3295,7 @@ mod tests {
                     "the replacement finished it".into(),
                 )),
                 Ok(ProviderEvent::Finished {
+                    stop_reason: None,
                     input_tokens: Some(4),
                     output_tokens: Some(4),
                 }),
@@ -3040,6 +3303,7 @@ mod tests {
             vec![
                 Ok(ProviderEvent::TextDelta("the sibling finished it".into())),
                 Ok(ProviderEvent::Finished {
+                    stop_reason: None,
                     input_tokens: Some(4),
                     output_tokens: Some(4),
                 }),
@@ -3153,6 +3417,7 @@ mod tests {
             vec![
                 ProviderEvent::TextDelta("routed to my own model".into()),
                 ProviderEvent::Finished {
+                    stop_reason: None,
                     input_tokens: Some(4),
                     output_tokens: Some(4),
                 },
@@ -3160,6 +3425,7 @@ mod tests {
             vec![
                 ProviderEvent::TextDelta("ran on the default".into()),
                 ProviderEvent::Finished {
+                    stop_reason: None,
                     input_tokens: Some(4),
                     output_tokens: Some(4),
                 },
@@ -3174,6 +3440,29 @@ mod tests {
         let handle = runtime.handle();
         let parent = handle.snapshot().sessions[0].id.clone();
         let mut events = handle.events();
+        // The endpoint's listing names both models: a brief-stamped session model
+        // now rides only when served (B7), so the fixture serves them explicitly
+        // instead of relying on the unverifiable shortcut.
+        {
+            let base_url = handle
+                .inner
+                .config
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .base_url
+                .trim()
+                .trim_end_matches('/')
+                .to_owned();
+            *handle
+                .inner
+                .served_models
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(crate::runtime::ServedModels {
+                base_url,
+                models: Some(vec!["test-model".to_owned(), "big-model".to_owned()]),
+                fetched: std::time::Instant::now(),
+            });
+        }
 
         // A brief that names its model and effort: both are stamped on the child, and the
         // request the child's turn sends actually carries the choice.
@@ -3241,6 +3530,7 @@ mod tests {
 
     fn settle() -> ProviderEvent {
         ProviderEvent::Finished {
+            stop_reason: None,
             input_tokens: Some(12),
             output_tokens: Some(12),
         }
@@ -3598,6 +3888,7 @@ mod tests {
                     serde_json::json!({"path": "scope"}),
                 )),
                 ProviderEvent::Finished {
+                    stop_reason: None,
                     input_tokens: Some(60),
                     output_tokens: Some(60),
                 },
@@ -3962,6 +4253,7 @@ mod tests {
         let provider = ScriptedProvider::new(vec![vec![
             ProviderEvent::TextDelta("finished it after the crash".into()),
             ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: Some(4),
                 output_tokens: Some(4),
             },
@@ -4119,6 +4411,7 @@ mod tests {
                     serde_json::json!({"path": "scope"}),
                 )),
                 ProviderEvent::Finished {
+                    stop_reason: None,
                     input_tokens: Some(4),
                     output_tokens: Some(4),
                 },
@@ -4293,6 +4586,7 @@ mod tests {
                 serde_json::json!({"path": "scope"}),
             )),
             ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: Some(4),
                 output_tokens: Some(4),
             },
@@ -4344,6 +4638,7 @@ mod tests {
         let provider = ScriptedProvider::new(vec![vec![
             ProviderEvent::TextDelta("must never run".into()),
             ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: Some(4),
                 output_tokens: Some(4),
             },
@@ -4414,6 +4709,7 @@ mod tests {
         let provider = ScriptedProvider::new(vec![vec![
             ProviderEvent::TextDelta("finished after the restart".into()),
             ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: Some(4),
                 output_tokens: Some(4),
             },
@@ -4457,6 +4753,7 @@ mod tests {
         let provider = ScriptedProvider::new(vec![vec![
             ProviderEvent::TextDelta("finished after the restart".into()),
             ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: Some(4),
                 output_tokens: Some(4),
             },
@@ -4488,6 +4785,257 @@ mod tests {
                 .iter()
                 .all(|m| !m.text_body().contains("deadline exceeded")),
             "a worker with no deadline earns no deadline telling"
+        );
+    }
+
+    /// P1-B — Two workers with overlapping `file_scope` (the same file) writing
+    /// concurrently. Semantics pinned from the code, then forced into the open:
+    ///
+    /// * `file_scope` is an allowlist, not a lock: `CapabilityScope::contains_path`
+    ///   (`vikram-policy/src/lib.rs:164`) only admits/refuses paths; nothing at spawn
+    ///   reserves a subtree for one worker, so both spawns below succeed with the
+    ///   identical scope.
+    /// * The defined outcome under ordered writes comes from the read-before-edit
+    ///   ledger, not from any cross-worker coordination: each worker `fs.read`s the
+    ///   seed (recording a `FileStamp` of len+mtime, `tools/core.rs:34`), so when the
+    ///   first write lands, the second worker's `fs.write` is refused as stale
+    ///   (`tools/fs.rs:588`, "changed on disk since this session read it") and the
+    ///   file keeps the first writer's exact content.
+    /// * Race finding (code evidence, not exercised by the forced ordering): the
+    ///   stale check and `std::fs::write` (truncate + write_all, `tools/fs.rs:605`)
+    ///   are not atomic together, and `exec_scope` lanes serialize only within one
+    ///   turn's batch. Two writes that pass the check simultaneously are
+    ///   last-writer-wins with torn content possible for large bodies. This test
+    ///   therefore forces the order (both reads done, first write lands, then the
+    ///   second is released) and pins that defined outcome; it does not fix the race.
+    #[tokio::test]
+    async fn two_workers_on_the_same_file_first_write_wins_and_the_second_is_stale_refused() {
+        use futures_util::StreamExt as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const SEED: &str = "SEED-CONTENT\n";
+        let first_content = format!("FIRST-WRITER-CONTENT{}\n", "a".repeat(40));
+        let second_content = format!("SECOND-WRITER-CONTENT{}\n", "b".repeat(80));
+
+        /// Routes on how many tool results the request already carries (0 = read,
+        /// 1 = write, 2 = finish) and holds each write stream on its own gate until
+        /// the test releases it, so both workers have read before either writes.
+        struct GatedProvider {
+            contents: [String; 2],
+            gates: [Arc<tokio::sync::Notify>; 2],
+            write_order: AtomicUsize,
+            write_arrivals: Arc<AtomicUsize>,
+        }
+
+        impl Provider for GatedProvider {
+            fn name(&self) -> &str {
+                "gated"
+            }
+
+            fn model(&self) -> &str {
+                "test-model"
+            }
+
+            fn context_window(&self) -> Option<u64> {
+                Some(32_768)
+            }
+
+            fn stream(&self, request: CompletionRequest) -> ProviderStream {
+                let results = request
+                    .messages
+                    .iter()
+                    .flat_map(|message| &message.blocks)
+                    .filter(|block| matches!(block, vikram_contracts::Block::ToolResult { .. }))
+                    .count();
+                let finished = ProviderEvent::Finished {
+                    stop_reason: None,
+                    input_tokens: Some(4),
+                    output_tokens: Some(4),
+                };
+                let batch: Vec<std::result::Result<ProviderEvent, VikramError>> = match results {
+                    0 => vec![
+                        Ok(ProviderEvent::ToolCall(vikram_contracts::ToolCall::new(
+                            "fs.read",
+                            serde_json::json!({"path": "scope/shared.txt"}),
+                        ))),
+                        Ok(finished),
+                    ],
+                    1 => {
+                        let order = self.write_order.fetch_add(1, Ordering::SeqCst);
+                        self.write_arrivals.fetch_add(1, Ordering::SeqCst);
+                        let gate = Arc::clone(&self.gates[order]);
+                        let call = ProviderEvent::ToolCall(vikram_contracts::ToolCall::new(
+                            "fs.write",
+                            serde_json::json!({
+                                "path": "scope/shared.txt",
+                                "content": self.contents[order],
+                            }),
+                        ));
+                        let first = futures_util::stream::once(async move {
+                            gate.notified().await;
+                            Ok::<_, VikramError>(call)
+                        });
+                        return Box::pin(
+                            first.chain(futures_util::stream::iter(vec![Ok(finished)])),
+                        );
+                    }
+                    _ => vec![
+                        Ok(ProviderEvent::TextDelta("done writing".into())),
+                        Ok(finished),
+                    ],
+                };
+                Box::pin(futures_util::stream::iter(batch))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let scope_dir = dir.path().join("scope");
+        std::fs::create_dir_all(&scope_dir).unwrap();
+        let shared = scope_dir.join("shared.txt");
+        std::fs::write(&shared, SEED).unwrap();
+
+        let arrivals = Arc::new(AtomicUsize::new(0));
+        let provider = Arc::new(GatedProvider {
+            contents: [first_content.clone(), second_content.clone()],
+            gates: [
+                Arc::new(tokio::sync::Notify::new()),
+                Arc::new(tokio::sync::Notify::new()),
+            ],
+            write_order: AtomicUsize::new(0),
+            write_arrivals: Arc::clone(&arrivals),
+        });
+        let runtime = Runtime::start_with_provider(
+            config_for(dir.path()),
+            Arc::clone(&provider) as Arc<dyn Provider>,
+        )
+        .await
+        .expect("runtime boots with the gated provider");
+        let handle = runtime.handle();
+        let parent = handle.snapshot().sessions[0].id.clone();
+
+        let brief = plain_brief(dir.path());
+        let first_id = handle
+            .spawn_worker(parent.clone(), brief.clone(), None)
+            .expect("the first worker spawns into the scope");
+        let second_id = handle
+            .spawn_worker(parent, brief.clone(), None)
+            .expect("the second worker spawns into the SAME scope — no reservation");
+
+        for id in [&first_id, &second_id] {
+            let record = handle.inner.workers.by_id(id).expect("worker record");
+            assert_eq!(
+                record.scope.file_scope,
+                Some(vec![scope_dir.to_string_lossy().into_owned()]),
+                "both workers hold the identical overlapping file_scope"
+            );
+        }
+
+        // Both workers have issued their write request — which means both reads
+        // have executed and been stamped — but neither write stream has moved.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while arrivals.load(Ordering::SeqCst) < 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "both workers never reached their write round"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // Forced order: first write lands completely, only then is the second released.
+        provider.gates[0].notify_one();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if std::fs::read_to_string(&shared).unwrap_or_default() == first_content {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the first write never landed intact"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        provider.gates[1].notify_one();
+
+        // Poll the records to Done rather than `settle_worker`'s event wait: under
+        // parallel-suite load a broadcast lag can skip the TurnFinished event the
+        // helper waits on, and the durable status is the ground truth anyway.
+        for id in [&first_id, &second_id] {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let record = handle.inner.workers.by_id(id).expect("worker record");
+                if record.status == WorkerStatus::Done {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "worker {id} never settled done (status {:?})",
+                    record.status
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }
+
+        assert_eq!(
+            std::fs::read_to_string(&shared).unwrap(),
+            first_content,
+            "the file is exactly the first writer's complete content — never torn, \
+             never the seed, never the second writer's"
+        );
+
+        // Exactly one write succeeded; the other was refused by the stale guard.
+        // Worker sessions unload once settled, so read their journals back.
+        let store = vikram_store::Store::open(&crate::config::database_path()).unwrap();
+        let mut outcomes = Vec::new();
+        for id in [&first_id, &second_id] {
+            let record = handle.inner.workers.by_id(id).expect("worker record");
+            assert_eq!(
+                record.status,
+                WorkerStatus::Done,
+                "worker {id} settled done"
+            );
+            for journal in store.replay_messages(&record.session).unwrap() {
+                if journal.kind != RecordKind::ToolResult {
+                    continue;
+                }
+                let content = journal
+                    .payload
+                    .get("content")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                if content.contains("wrote ")
+                    || content.contains("changed on disk since this session read it")
+                {
+                    let ok = journal
+                        .payload
+                        .get("ok")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    outcomes.push((ok, content.to_owned()));
+                }
+            }
+        }
+        assert_eq!(
+            outcomes.iter().filter(|(ok, _)| *ok).count(),
+            1,
+            "exactly one of the two writes landed: {outcomes:?}"
+        );
+        let refusal = outcomes
+            .iter()
+            .find(|(ok, _)| !ok)
+            .expect("the losing write is a refusal, not a silent overwrite");
+        assert!(
+            refusal
+                .1
+                .contains("changed on disk since this session read it"),
+            "the loser hit the stale guard: {}",
+            refusal.1
+        );
+        assert!(
+            outcomes
+                .iter()
+                .any(|(ok, content)| *ok && content.contains("wrote ")),
+            "the winner's result confirms its write: {outcomes:?}"
         );
     }
 
@@ -4617,6 +5165,388 @@ mod tests {
     }
 
     #[test]
+    fn preset_arguments_parse_fill_and_yield_to_explicit_fields() {
+        let registry = ToolRegistry::with_builtins_ignoring_home();
+        let minimal = |preset: &str| {
+            json!({
+                "objective": "audit the policy crate",
+                "file_scope": ["/tmp"],
+                "preset": preset,
+            })
+        };
+
+        // Every valid name parses, and the fields a preset fills may be absent beside it.
+        for name in PRESET_NAMES {
+            let brief = WorkerBrief::from_args(&minimal(name))
+                .unwrap_or_else(|err| panic!("preset `{name}` parses: {err}"));
+            assert_eq!(brief.preset.as_deref(), Some(*name));
+            assert!(
+                brief.tool_allowlist.is_empty(),
+                "{name} leaves the fill to spawn"
+            );
+            assert!(brief.boundary.is_empty());
+            assert!(brief.output_format.is_empty());
+            assert_eq!(brief.model, None, "a preset never invents a model");
+        }
+
+        // Absent preset: back-compat — `None`, and the fields a preset would fill stay required.
+        let handed = WorkerBrief::from_args(&json!({
+            "objective": "o", "output_format": "f", "tool_allowlist": ["fs.read"],
+            "file_scope": ["/tmp"], "boundary": "b",
+        }))
+        .expect("a hand-written brief still parses");
+        assert_eq!(handed.preset, None);
+        let legacy: WorkerBrief = serde_json::from_value(json!({
+            "objective": "o", "output_format": "f", "tool_allowlist": ["fs.read"],
+            "file_scope": ["/tmp"], "boundary": "b",
+            "model": null, "effort": null,
+        }))
+        .expect("a record written before presets existed still decodes");
+        assert_eq!(legacy.preset, None);
+        assert!(
+            WorkerBrief::from_args(&json!({
+                "objective": "o", "file_scope": ["/tmp"],
+            }))
+            .is_err(),
+            "without a preset the hand-written fields stay required"
+        );
+
+        // Unknown names are refused with the valid list in the error, by both the parser and
+        // the tool itself; a non-string preset is refused the same strict way.
+        let err =
+            WorkerBrief::from_args(&minimal("hack")).expect_err("an unknown preset is refused");
+        let text = err.to_string();
+        assert!(text.contains("unknown preset `hack`"), "{text}");
+        assert!(text.contains("explore, plan, verify"), "{text}");
+        let tool_err = SpawnWorker
+            .run(&minimal("hack"), &ToolContext::default())
+            .expect_err("the tool refuses an unknown preset too");
+        assert!(tool_err.to_string().contains("explore, plan, verify"));
+        assert!(
+            WorkerBrief::from_args(&json!({
+                "objective": "o", "file_scope": ["/tmp"], "preset": 7,
+            }))
+            .is_err()
+        );
+
+        // `objective` and `file_scope` stay required even with a preset: no preset invents
+        // the job or the subtree it may touch.
+        assert!(
+            WorkerBrief::from_args(&json!({
+                "file_scope": ["/tmp"], "preset": "explore",
+            }))
+            .is_err()
+        );
+        assert!(
+            WorkerBrief::from_args(&json!({
+                "objective": "o", "preset": "explore",
+            }))
+            .is_err()
+        );
+
+        // Explore fills read-only defaults derived from the live registry: the core reads are
+        // granted, every mutating/executing/delegating/interactive verb is not.
+        let mut explore = WorkerBrief::from_args(&minimal("explore")).expect("explore parses");
+        explore.apply_preset(&registry).expect("explore fills");
+        for granted in ["fs.read", "fs.glob", "search.text", "git.status"] {
+            assert!(
+                explore.tool_allowlist.iter().any(|tool| tool == granted),
+                "`{granted}` is a read the preset grants: {:?}",
+                explore.tool_allowlist
+            );
+        }
+        for refused in [
+            "fs.write",
+            "fs.edit",
+            "shell.run",
+            "spawn_worker",
+            "verify",
+            "ask_user",
+        ] {
+            assert!(
+                !explore.tool_allowlist.iter().any(|tool| tool == refused),
+                "`{refused}` must never be in a read-only preset: {:?}",
+                explore.tool_allowlist
+            );
+        }
+        assert!(
+            explore.boundary.contains("Read-only"),
+            "{}",
+            explore.boundary
+        );
+        assert!(
+            explore.output_format.contains("evidence"),
+            "{}",
+            explore.output_format
+        );
+        assert!(
+            explore
+                .acceptance_criteria
+                .as_deref()
+                .is_some_and(|criteria| criteria.contains("observed")),
+            "{:?}",
+            explore.acceptance_criteria
+        );
+
+        // Plan derives the same read-only set and fills plan-shaped text.
+        let mut plan = WorkerBrief::from_args(&minimal("plan")).expect("plan parses");
+        plan.apply_preset(&registry).expect("plan fills");
+        assert_eq!(plan.tool_allowlist, explore.tool_allowlist);
+        assert!(
+            plan.output_format.contains("plan"),
+            "{}",
+            plan.output_format
+        );
+        assert!(
+            plan.output_format.contains("risks"),
+            "{}",
+            plan.output_format
+        );
+        assert!(plan.render().contains("Preset `plan`"), "{}", plan.render());
+        assert_eq!(
+            plan.model, None,
+            "plan inherits the parent's model at spawn"
+        );
+
+        // Verify derives the read-only set plus the check-running tools this registry carries.
+        let mut verify = WorkerBrief::from_args(&minimal("verify")).expect("verify parses");
+        verify.apply_preset(&registry).expect("verify fills");
+        for granted in [
+            "fs.read",
+            "shell.run",
+            "verify",
+            "build.run",
+            "test.run",
+            "test_run",
+            "build_check",
+        ] {
+            assert!(
+                verify.tool_allowlist.iter().any(|tool| tool == granted),
+                "`{granted}` is granted by the verify preset: {:?}",
+                verify.tool_allowlist
+            );
+        }
+        assert!(!verify.tool_allowlist.iter().any(|tool| tool == "fs.write"));
+        let rendered = verify.render();
+        assert!(rendered.contains("PASS or FAIL"), "{rendered}");
+        assert!(rendered.contains("shell.run"), "{rendered}");
+        assert!(rendered.contains("Preset `verify`"), "{rendered}");
+
+        // Explicit fields always win over the preset's defaults.
+        let mut explicit = WorkerBrief::from_args(&json!({
+            "objective": "o", "file_scope": ["/tmp"], "preset": "explore",
+            "tool_allowlist": ["fs.read"], "boundary": "custom boundary",
+            "output_format": "custom format", "acceptance_criteria": "custom criteria",
+            "model": "big-model",
+        }))
+        .expect("explicit fields parse beside a preset");
+        explicit
+            .apply_preset(&registry)
+            .expect("explicit brief applies");
+        assert_eq!(explicit.tool_allowlist, ["fs.read"]);
+        assert_eq!(explicit.boundary, "custom boundary");
+        assert_eq!(explicit.output_format, "custom format");
+        assert_eq!(
+            explicit.acceptance_criteria.as_deref(),
+            Some("custom criteria")
+        );
+        assert_eq!(explicit.model.as_deref(), Some("big-model"));
+
+        // A directly constructed unknown preset is refused at apply time, with the list.
+        let mut bogus = explore.clone();
+        bogus.preset = Some("hack".into());
+        let err = bogus
+            .apply_preset(&registry)
+            .expect_err("a bogus preset is refused at spawn")
+            .to_string();
+        assert!(err.contains("explore, plan, verify"), "{err}");
+
+        // The schema advertises exactly the names the parser accepts, and only the fields no
+        // preset can invent stay required.
+        let spec = SpawnWorker.spec();
+        assert_eq!(
+            spec.schema["properties"]["preset"]["enum"],
+            json!(["explore", "plan", "verify"])
+        );
+        assert_eq!(spec.schema["required"], json!(["objective", "file_scope"]));
+    }
+
+    #[tokio::test]
+    async fn an_explore_preset_worker_is_refused_a_write_by_its_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        // The child tries to write inside its own file scope: only the derived read-only
+        // allowlist stands in the way, which is exactly the structural claim being proved.
+        let provider = ScriptedProvider::new(vec![vec![
+            ProviderEvent::ToolCall(vikram_contracts::ToolCall::new(
+                "fs.write",
+                serde_json::json!({"path": "scope/evil.txt", "content": "nope"}),
+            )),
+            ProviderEvent::Finished {
+                stop_reason: None,
+                input_tokens: Some(4),
+                output_tokens: Some(4),
+            },
+        ]]);
+        let runtime = Runtime::start_with_provider(
+            config_for(dir.path()),
+            Arc::clone(&provider) as Arc<dyn Provider>,
+        )
+        .await
+        .expect("runtime boots with the scripted provider");
+        let handle = runtime.handle();
+        let parent = handle.snapshot().sessions[0].id.clone();
+        let mut events = handle.events();
+
+        let mut brief = plain_brief(dir.path());
+        brief.preset = Some("explore".into());
+        brief.tool_allowlist = Vec::new();
+        brief.boundary = String::new();
+        brief.output_format = String::new();
+        let id = handle
+            .spawn_worker(parent, brief, None)
+            .expect("the explore preset spawns");
+
+        let record = handle.inner.workers.by_id(&id).expect("worker record");
+        assert_eq!(record.brief.preset.as_deref(), Some("explore"));
+        assert!(
+            record
+                .brief
+                .tool_allowlist
+                .iter()
+                .any(|tool| tool == "fs.read")
+        );
+        assert!(
+            !record
+                .brief
+                .tool_allowlist
+                .iter()
+                .any(|tool| tool == "fs.write")
+        );
+        assert!(
+            !record
+                .brief
+                .tool_allowlist
+                .iter()
+                .any(|tool| tool == "shell.run")
+        );
+        assert!(
+            record.brief.boundary.contains("Read-only"),
+            "{}",
+            record.brief.boundary
+        );
+        assert!(record.scope.allows_verb("fs.read"));
+        assert!(!record.scope.allows_verb("fs.write"));
+        // No cheaper/faster worker routing exists to inherit, so the preset takes the
+        // orchestrator's model like every other brief with no model of its own.
+        let child = handle
+            .inner
+            .session(&record.session)
+            .expect("the child is live before its turn ends");
+        assert_eq!(child.model().as_deref(), Some("test-model"));
+
+        let _ = settle_worker(&handle, &mut events, &id).await;
+
+        let store = vikram_store::Store::open(&crate::config::database_path()).unwrap();
+        let records = store.replay_messages(&record.session).unwrap();
+        let denial = records
+            .iter()
+            .find(|record| {
+                record.kind == vikram_contracts::RecordKind::Policy
+                    && record
+                        .payload
+                        .get("verb")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("fs.write")
+            })
+            .expect("the write attempt is journaled as a policy decision");
+        assert_eq!(
+            denial
+                .payload
+                .get("evaluated")
+                .and_then(serde_json::Value::as_str),
+            Some("deny")
+        );
+        let reason = denial
+            .payload
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        assert!(reason.contains("tool allowlist"), "{reason}");
+        assert!(
+            !dir.path().join("scope").join("evil.txt").exists(),
+            "a write the preset never granted leaves no effect behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_verify_preset_worker_is_told_the_verdict_contract_and_may_run_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let provider = ScriptedProvider::new(vec![vec![
+            ProviderEvent::TextDelta(
+                "PASS\ncargo test -p vikram-runtime --lib orchestrator: ok".into(),
+            ),
+            ProviderEvent::Finished {
+                stop_reason: None,
+                input_tokens: Some(4),
+                output_tokens: Some(4),
+            },
+        ]]);
+        let runtime = Runtime::start_with_provider(
+            config_for(dir.path()),
+            Arc::clone(&provider) as Arc<dyn Provider>,
+        )
+        .await
+        .expect("runtime boots with the scripted provider");
+        let handle = runtime.handle();
+        let parent = handle.snapshot().sessions[0].id.clone();
+
+        let mut brief = plain_brief(dir.path());
+        brief.preset = Some("verify".into());
+        brief.tool_allowlist = Vec::new();
+        brief.boundary = String::new();
+        brief.output_format = String::new();
+        let id = handle
+            .spawn_worker(parent, brief, None)
+            .expect("the verify preset spawns");
+
+        let record = handle.inner.workers.by_id(&id).expect("worker record");
+        assert_eq!(record.brief.preset.as_deref(), Some("verify"));
+        // Shell and the check tools are granted structurally; no edit tool is.
+        for granted in ["shell.run", "verify", "test.run"] {
+            assert!(record.scope.allows_verb(granted), "`{granted}` is allowed");
+        }
+        assert!(!record.scope.allows_verb("fs.write"));
+        assert!(!record.scope.allows_verb("fs.edit"));
+
+        // The brief the child was actually handed carries the verdict contract.
+        let child = handle
+            .inner
+            .session(&record.session)
+            .expect("the child is live before its turn ends");
+        let brief_text = child
+            .messages()
+            .iter()
+            .map(|message| message.text_body())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(brief_text.contains("Preset `verify`"), "{brief_text}");
+        assert!(brief_text.contains("PASS or FAIL"), "{brief_text}");
+        assert!(brief_text.contains("shell.run"), "{brief_text}");
+        let criteria = record
+            .brief
+            .acceptance_criteria
+            .as_deref()
+            .expect("the verify preset templates acceptance criteria");
+        assert!(criteria.contains("PASS or FAIL"), "{criteria}");
+        assert!(criteria.contains("unverified"), "{criteria}");
+
+        let done = settle_status(&handle, &id, &[WorkerStatus::Done]).await;
+        assert_eq!(done.status, WorkerStatus::Done);
+    }
+
+    #[test]
     fn a_verify_retry_is_claimed_once_and_never_by_a_settled_worker() {
         let dir = tempfile::tempdir().unwrap();
         let registry = WorkerRegistry::new();
@@ -4680,6 +5610,7 @@ mod tests {
             ProviderEvent::TextDelta("the audit found ".into()),
             ProviderEvent::TextDelta("[response truncated: max_tokens]".into()),
             ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: Some(4),
                 output_tokens: Some(4),
             },
@@ -4728,6 +5659,7 @@ mod tests {
         let _home = isolated_home(dir.path());
         // A clean finish that never said anything: no deltas, no calls, no statement.
         let provider = ScriptedProvider::new(vec![vec![ProviderEvent::Finished {
+            stop_reason: None,
             input_tokens: Some(4),
             output_tokens: Some(4),
         }]]);
@@ -4762,6 +5694,7 @@ mod tests {
         let provider = ScriptedProvider::new(vec![vec![
             ProviderEvent::TextDelta("the audit is complete".into()),
             ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: Some(4),
                 output_tokens: Some(4),
             },
@@ -4777,7 +5710,14 @@ mod tests {
         let mut events = handle.events();
 
         let mut brief = plain_brief(dir.path());
-        brief.verify_command = Some("exit 0".into());
+        // S-4: the check is judged under the worker's own scope, so a brief that
+        // declares a shell acceptance check must grant `shell.run` in its
+        // allowlist and name a path inside its file scope (a path-free command
+        // fails the scope's exec check closed) — the fixture now says both.
+        brief.tool_allowlist.push("shell.run".into());
+        let scope_dir = dir.path().join("scope");
+        std::fs::create_dir_all(&scope_dir).unwrap();
+        brief.verify_command = Some(format!("test -d {}", scope_dir.display()));
         let id = handle
             .spawn_worker(parent.clone(), brief, None)
             .expect("the orchestrator spawns a worker");
@@ -4797,6 +5737,7 @@ mod tests {
             vec![
                 ProviderEvent::TextDelta("the audit is complete".into()),
                 ProviderEvent::Finished {
+                    stop_reason: None,
                     input_tokens: Some(4),
                     output_tokens: Some(4),
                 },
@@ -4804,6 +5745,7 @@ mod tests {
             vec![
                 ProviderEvent::TextDelta("fixed it this time".into()),
                 ProviderEvent::Finished {
+                    stop_reason: None,
                     input_tokens: Some(4),
                     output_tokens: Some(4),
                 },
@@ -4820,7 +5762,13 @@ mod tests {
         let mut events = handle.events();
 
         let mut brief = plain_brief(dir.path());
-        brief.verify_command = Some("echo check failed >&2; exit 3".into());
+        // S-4: judged under the worker scope — grant shell and name the scoped
+        // path, so the failure below is the check's own exit, not a refusal.
+        brief.tool_allowlist.push("shell.run".into());
+        brief.verify_command = Some(format!(
+            "echo check failed {} >&2; exit 3",
+            dir.path().join("scope").display()
+        ));
         let id = handle
             .spawn_worker(parent.clone(), brief, None)
             .expect("the orchestrator spawns a worker");
@@ -4893,6 +5841,7 @@ mod tests {
                     "replacement succeeded under cap".into(),
                 )),
                 Ok(ProviderEvent::Finished {
+                    stop_reason: None,
                     input_tokens: Some(4),
                     output_tokens: Some(4),
                 }),

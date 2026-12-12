@@ -19,7 +19,7 @@ use std::process::Command;
 use vikram_contracts::PermissionMode;
 use vikram_runtime::RuntimeHandle;
 use vikram_runtime::config::{
-    CompanionMode, Config, FallbackEndpoint, ModeAvailability, ThinkingEffort,
+    CompanionMode, Config, ConfiguredProvider, FallbackEndpoint, ModeAvailability, ThinkingEffort,
 };
 use vikram_runtime::provider::is_provider_kind;
 use vikram_voice::VoiceConfig;
@@ -40,6 +40,7 @@ pub(crate) const SETTING_KEYS: &[&str] = &[
     "memory_nudge_interval",
     "verification_nudge_limit",
     "fallback_endpoints",
+    "providers",
     "context_window",
     "workspace_root",
     "max_steps",
@@ -92,14 +93,19 @@ pub fn apply_setting(config: &mut Config, key: &str, value: &str) -> Result<(), 
     match key {
         "model" => {
             config.model = value.to_owned();
+            sync_active_model(config);
             Ok(())
         }
         "base_url" => {
+            let before = active_triple(config);
             config.base_url = value.to_owned();
+            retarget_active_provider(config, &before);
             Ok(())
         }
         "api_key_env" => {
+            let before = active_triple(config);
             config.api_key_env = value.to_owned();
+            retarget_active_provider(config, &before);
             Ok(())
         }
         "provider" => {
@@ -109,11 +115,13 @@ pub fn apply_setting(config: &mut Config, key: &str, value: &str) -> Result<(), 
                     "unknown provider `{value}`; expected `openai` or `anthropic`"
                 ));
             }
+            let before = active_triple(config);
             config.provider = if kind.is_empty() {
                 "openai".to_owned()
             } else {
                 kind.to_owned()
             };
+            retarget_active_provider(config, &before);
             Ok(())
         }
         "fallback_model" => {
@@ -142,6 +150,16 @@ pub fn apply_setting(config: &mut Config, key: &str, value: &str) -> Result<(), 
             .map_err(|_| "expected an integer".to_owned()),
         "fallback_endpoints" => {
             config.fallback_endpoints = parse_fallback_endpoints(value)?;
+            // A materialized providers list stays the catalogue `/models` reads, so a
+            // failover endpoint named here joins it now rather than at some later edit.
+            // A still-legacy file is left alone: its fallbacks are derived on read.
+            if !config.providers.is_empty() {
+                config.materialize_providers();
+            }
+            Ok(())
+        }
+        "providers" => {
+            config.providers = parse_providers(value)?;
             Ok(())
         }
         "context_window" => {
@@ -368,6 +386,83 @@ pub(crate) fn parse_fallback_endpoints(value: &str) -> Result<Vec<FallbackEndpoi
         }
     }
     Ok(endpoints)
+}
+
+/// The endpoint triple `config set` is about to move, as a provider entry to match against.
+fn active_triple(config: &Config) -> ConfiguredProvider {
+    ConfiguredProvider {
+        name: String::new(),
+        provider: config.provider.clone(),
+        base_url: config.base_url.clone(),
+        api_key_env: config.api_key_env.clone(),
+        model: String::new(),
+        context_window: None,
+    }
+}
+
+/// Keep the listed copy of the active provider in step when its model is set directly:
+/// the single-provider fields and the providers list are two spellings of one choice, and
+/// letting them disagree would list the active endpoint twice under `/models`.
+fn sync_active_model(config: &mut Config) {
+    if config.providers.is_empty() {
+        return;
+    }
+    let active = active_triple(config);
+    match config
+        .providers
+        .iter_mut()
+        .find(|entry| entry.same_endpoint(&active))
+    {
+        Some(entry) => entry.model = config.model.clone(),
+        None => config.materialize_providers(),
+    }
+}
+
+/// The endpoint-field twin of [`sync_active_model`]: when `base_url`, `provider` or
+/// `api_key_env` moves the active endpoint, the listed entry that named the old endpoint
+/// moves with it instead of staying behind as a stale second provider.
+fn retarget_active_provider(config: &mut Config, before: &ConfiguredProvider) {
+    if config.providers.is_empty() {
+        return;
+    }
+    match config
+        .providers
+        .iter_mut()
+        .find(|entry| entry.same_endpoint(before))
+    {
+        Some(entry) => {
+            entry.provider = config.provider.clone();
+            entry.base_url = config.base_url.clone();
+            entry.api_key_env = config.api_key_env.clone();
+        }
+        None => config.materialize_providers(),
+    }
+}
+
+/// Parse the `providers` JSON array `config set` accepts: the operator-added providers
+/// `/provider` manages and `/models` aggregates over. Every entry must name a `base_url`
+/// and a buildable provider kind; `[]` clears the list back to the legacy single-provider
+/// reading, exactly as `fallback_endpoints` clears its own.
+pub(crate) fn parse_providers(value: &str) -> Result<Vec<ConfiguredProvider>, String> {
+    let providers: Vec<ConfiguredProvider> = serde_json::from_str(value.trim())
+        .map_err(|err| format!("providers must be a JSON array of provider objects: {err}"))?;
+    for (index, provider) in providers.iter().enumerate() {
+        if provider.base_url.trim().is_empty() {
+            return Err(format!(
+                "providers[{index}]: `base_url` is required; `name` defaults to the endpoint's name"
+            ));
+        }
+        if !is_provider_kind(&provider.provider) {
+            return Err(format!(
+                "providers[{index}]: unknown provider `{}`; expected `openai` or `anthropic`",
+                provider.provider
+            ));
+        }
+    }
+    Ok(providers
+        .into_iter()
+        .map(ConfiguredProvider::normalized)
+        .collect())
 }
 
 /// The spelling the config keys use for a boolean. One place, so a voice row and a config row
@@ -667,11 +762,11 @@ pub fn set_companion(handle: &RuntimeHandle, mode: CompanionMode) -> (bool, Stri
     match activate(handle, tokio, mode) {
         Ok(url) => {
             // This overlay is a separate process with no runtime of its own, so it has no
-            // voice: the sphere it draws is sight only. Saying so here is cheaper than an
-            // operator wondering why the companion never speaks — `vikram companion` is the
-            // path that listens and talks.
+            // voice: the sphere it draws is sight only. Voice for a TUI-launched companion
+            // comes from the terminal's claimed voice worker (see /companion wiring in
+            // terminal.rs); the standalone `vikram companion` process carries its own.
             let text = format!(
-                "companion: {} — overlay on {url} (voice needs `vikram companion`)",
+                "companion: {} — overlay on {url} (voice via the TUI voice stack)",
                 mode.as_str()
             );
             match remember(handle, mode) {
@@ -1573,6 +1668,54 @@ mod tests {
         .unwrap();
         apply_setting(&mut config, "fallback_endpoints", "[]").unwrap();
         assert!(config.fallback_endpoints.is_empty());
+    }
+
+    #[test]
+    fn providers_key_sets_the_list_and_active_edits_stay_in_step() {
+        let mut config = base_config();
+        apply_setting(
+            &mut config,
+            "providers",
+            r#"[{"name":"OpenCode Go","provider":"openai","base_url":"https://opencode.ai/inference/go/openai/v1","api_key_env":"OPENCODE_API_KEY","model":"glm-5.3-flash"},{"name":"NVIDIA NIM","base_url":"https://integrate.api.nvidia.com/v1","api_key_env":"NVIDIA_API_KEY"}]"#,
+        )
+        .expect("a JSON array of providers is a valid value");
+        assert_eq!(config.providers.len(), 2);
+        assert_eq!(config.providers[1].provider, "openai", "the kind defaults");
+        assert_eq!(config.providers[1].name, "NVIDIA NIM");
+
+        for bad in [
+            "not json",
+            r#"{"base_url":"https://x.example.com/v1"}"#,
+            r#"[{"name":"No URL"}]"#,
+            r#"[{"base_url":"https://x.example.com/v1","provider":"gemini"}]"#,
+        ] {
+            let error = apply_setting(&mut config, "providers", bad).unwrap_err();
+            assert!(
+                error.contains("providers"),
+                "the refusal names the key: {error:?}"
+            );
+        }
+        assert_eq!(config.providers.len(), 2, "refusals changed nothing");
+
+        // `config set model` moves the listed copy of the active provider with it. The
+        // base config runs on the OpenAI default endpoint, which is not listed yet, so the
+        // first sync materializes the list with the active entry included.
+        apply_setting(&mut config, "model", "gpt-4o").unwrap();
+        let active = config
+            .configured_providers()
+            .into_iter()
+            .find(|entry| config.is_active_provider(entry))
+            .expect("the active provider is listed");
+        assert_eq!(active.model, "gpt-4o");
+        assert!(
+            config
+                .configured_providers()
+                .iter()
+                .filter(|entry| config.is_active_provider(entry))
+                .count()
+                == 1,
+            "the active endpoint is listed exactly once"
+        );
     }
 
     #[test]

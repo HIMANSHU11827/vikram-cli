@@ -231,6 +231,28 @@ pub fn anchored_at(sphere: Rect, panel: (u32, u32), _screen: Rect) -> Rect {
     .rounded()
 }
 
+/// How far the pointer may sit from the sphere and still turn its face the whole way: at
+/// this range the look saturates at `(±1, ±1)`, per axis. Three hundred and twenty logical
+/// pixels is most of a glance across a docked corner without pinning the gaze to the edge.
+pub const LOOK_RANGE_PX: f64 = 320.0;
+
+/// Where the globe should look, `-1..=1` per axis (positive y is down-screen, the renderer's
+/// convention), for a pointer at `cursor` against the sphere's `centre`. No pointer — a
+/// compositor that will not report one — is no look: straight ahead, as before.
+pub fn look_at(centre: Point, cursor: Option<Point>) -> (f32, f32) {
+    let Some(cursor) = cursor else {
+        return (0.0, 0.0);
+    };
+    let axis = |delta: f64| -> f32 {
+        if delta.is_finite() {
+            (delta / LOOK_RANGE_PX).clamp(-1.0, 1.0) as f32
+        } else {
+            0.0
+        }
+    };
+    (axis(cursor.x - centre.x), axis(cursor.y - centre.y))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,6 +266,32 @@ mod tests {
             window: 134.0,
             ..Config::default()
         }
+    }
+
+    #[test]
+    fn the_globe_looks_toward_the_pointer() {
+        let centre = Point::new(500.0, 500.0);
+        assert_eq!(look_at(centre, None), (0.0, 0.0), "no pointer, no look");
+        assert_eq!(
+            look_at(centre, Some(centre)),
+            (0.0, 0.0),
+            "a pointer on the globe is a straight-ahead stare"
+        );
+        assert_eq!(
+            look_at(centre, Some(Point::new(500.0 + LOOK_RANGE_PX, 500.0))),
+            (1.0, 0.0),
+            "a pointer one range to the right is a full right look"
+        );
+        let (x, y) = look_at(centre, Some(Point::new(660.0, 340.0)));
+        assert!(
+            (x - 0.5).abs() < 1e-9 && (y + 0.5).abs() < 1e-9,
+            "half a range right and up is a half look each way, y down-screen positive: ({x}, {y})"
+        );
+        assert_eq!(
+            look_at(centre, Some(Point::new(9_999.0, -9_999.0))),
+            (1.0, -1.0),
+            "a far pointer saturates instead of throwing the face away"
+        );
     }
 
     #[test]

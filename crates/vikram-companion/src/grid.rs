@@ -39,7 +39,7 @@ impl Grid {
 
     fn with_origin(width: u32, height: u32, cell: i32, origin_x: i32, origin_y: i32) -> Self {
         assert!(
-            cell >= 4 && cell % 4 == 0,
+            cell >= 2 && cell % 2 == 0,
             "the cell must be a whole number of subpixels"
         );
         Self {
@@ -54,7 +54,7 @@ impl Grid {
 
     /// The dot edge: three quarters of the cell, the rest is the gap.
     fn dot(&self) -> i32 {
-        3 * (self.cell / 4)
+        self.cell * 3 / 4
     }
 
     /// The top-left device pixel of a cell.

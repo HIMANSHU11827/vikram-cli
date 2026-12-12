@@ -6,8 +6,15 @@
 
 use crate::asr::WavoRecognizer;
 use crate::{AsrEngineChoice, Result, VoiceConfig, VoiceError};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use vikram_cactus::{Availability, Cactus, ModelKind, models_root, resolve_model, weights_env};
+use std::time::Duration;
+use vikram_cactus::{
+    Availability, Cactus, ENGINE_LIBRARY_MIN_BYTES, ENGINE_SOURCE, LIBRARY_ENV, LINKER_PROGRAMS,
+    ModelKind, Source, download_platform_error, engine_archive_path, engine_cache_root,
+    engine_library_path, is_x86_64_elf_header, link_library_args, model_source, models_root,
+    resolve_engine_library, resolve_model, verify_downloaded_file, weights_env,
+};
 
 /// A local ASR engine a session can hold. One method for each thing the session asks of it, and
 /// nothing speculative: a call that has no caller does not belong here.
@@ -180,10 +187,8 @@ pub(crate) fn split_keywords(configured: &str) -> Vec<String> {
         .collect()
 }
 
-/// Where the Whistle archive is: `models_dir` from the config first, then the engine's own
-/// `CACTUS_MODELS_DIR`, then `~/.cache/cactus/models`, with a `CACTUS_WHISTLE_WEIGHTS` file
-/// overriding all of them. Nothing is downloaded here: a missing archive names the command.
-pub(crate) fn cactus_weights(config: &VoiceConfig) -> Result<PathBuf> {
+/// The directories the Whistle archive is searched in, in order.
+fn cactus_dirs(config: &VoiceConfig) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(dir) = config.models_dir.clone() {
         dirs.push(dir);
@@ -191,10 +196,23 @@ pub(crate) fn cactus_weights(config: &VoiceConfig) -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os(vikram_cactus::DEFAULT_DIR_ENV) {
         dirs.push(PathBuf::from(dir));
     }
-    if let Some(root) = models_root(std::env::var_os("HOME").map(PathBuf::from).as_deref()) {
+    if let Some(root) = models_root(home_dir().as_deref()) {
         dirs.push(root);
     }
+    dirs
+}
 
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Where the Whistle archive is: `models_dir` from the config first, then the engine's own
+/// `CACTUS_MODELS_DIR`, then `~/.cache/cactus/models`, with a `CACTUS_WHISTLE_WEIGHTS` file
+/// overriding all of them. Nothing is downloaded here: a missing archive names the command.
+pub(crate) fn cactus_weights(config: &VoiceConfig) -> Result<PathBuf> {
+    let dirs = cactus_dirs(config);
     let override_file = std::env::var_os(weights_env(ModelKind::Whistle)).map(PathBuf::from);
     cactus_weights_in(&dirs, override_file.as_deref())
 }
@@ -211,6 +229,419 @@ pub(crate) fn cactus_weights_in(dirs: &[PathBuf], override_file: Option<&Path>) 
         Availability::Ready(file) => Ok(file.path),
         Availability::Missing(reason) => Err(VoiceError::ModelMissing(reason)),
     }
+}
+
+/// One weight file a cactus pull left ready, and whether it was already there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CactusModelFile {
+    pub slug: &'static str,
+    pub path: PathBuf,
+    pub already_present: bool,
+}
+
+/// What a cactus pull produced, in the order it was produced: the engine
+/// library first, then each model's weights.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CactusPull {
+    pub engine_library: PathBuf,
+    pub engine_already_present: bool,
+    pub models: Vec<CactusModelFile>,
+}
+
+/// The models a slug names: one kind, or all three for `all`.
+fn cactus_kinds(slug: &str) -> Result<Vec<ModelKind>> {
+    let normalized = slug.trim().to_ascii_lowercase();
+    if normalized == "all" {
+        return Ok(ModelKind::ALL.to_vec());
+    }
+    match ModelKind::ALL
+        .iter()
+        .copied()
+        .find(|kind| kind.slug() == normalized)
+    {
+        Some(kind) => Ok(vec![kind]),
+        None => Err(VoiceError::Config(format!(
+            "unknown cactus model {slug:?}; valid: whistle, mirage, needle3, all"
+        ))),
+    }
+}
+
+/// The directory downloads land in: `CACTUS_MODELS_DIR` when set, else the
+/// engine cache `~/.cache/cactus/models` — the layout every Cactus
+/// consumer searches.
+fn cactus_primary_models_dir() -> Result<PathBuf> {
+    if let Some(dir) =
+        std::env::var_os(vikram_cactus::DEFAULT_DIR_ENV).filter(|dir| !dir.is_empty())
+    {
+        return Ok(PathBuf::from(dir));
+    }
+    models_root(home_dir().as_deref()).ok_or_else(|| {
+        VoiceError::ModelMissing(
+            "cannot download cactus models: HOME is not set; set HOME or CACTUS_MODELS_DIR \
+             to choose where weights live"
+                .to_string(),
+        )
+    })
+}
+
+/// The directories a pull checks before downloading: the primary directory
+/// and the cache root, with each model's `CACTUS_*_WEIGHTS` override
+/// applied by the resolver.
+fn cactus_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(primary) = cactus_primary_models_dir() {
+        dirs.push(primary);
+    }
+    if let Some(root) = models_root(home_dir().as_deref())
+        && !dirs.contains(&root)
+    {
+        dirs.push(root);
+    }
+    dirs
+}
+
+/// Download the Cactus engine (once, shared by all three models) and then
+/// the requested model weights — engine first, always. A missing engine is
+/// fetched and verified before any weight file is requested, and an engine
+/// failure stops the pull: no weights are downloaded for an engine that is
+/// not ready. Already-present artifacts are reported, not re-downloaded.
+///
+/// `slug` is `whistle`, `mirage`, `needle3` or `all`. `progress(done,
+/// total)` is called per chunk with that file's byte counts. Nothing here
+/// activates the downloaded model: the saved `asr_engine` and
+/// `cactus_enabled` are the caller's to change.
+pub fn pull_cactus(slug: &str, mut progress: impl FnMut(u64, u64)) -> Result<CactusPull> {
+    let kinds = cactus_kinds(slug)?;
+    let (engine_library, engine_already_present) = ensure_cactus_engine(&mut progress)?;
+    let mut models = Vec::new();
+    for kind in kinds {
+        models.push(ensure_cactus_model(kind, &mut progress)?);
+    }
+    Ok(CactusPull {
+        engine_library,
+        engine_already_present,
+        models,
+    })
+}
+
+/// Whether the engine library and the Whistle weights both resolve ready
+/// under this config — the `voice setup --asr auto` test for choosing
+/// Cactus without downloading anything new.
+pub fn cactus_whistle_ready(config: &VoiceConfig) -> bool {
+    let home = home_dir();
+    let library_override = std::env::var_os(LIBRARY_ENV).map(PathBuf::from);
+    if !resolve_engine_library(home.as_deref(), library_override.as_deref()).is_ready() {
+        return false;
+    }
+    let override_file = std::env::var_os(weights_env(ModelKind::Whistle)).map(PathBuf::from);
+    resolve_model(
+        ModelKind::Whistle,
+        &cactus_dirs(config),
+        override_file.as_deref(),
+    )
+    .is_ready()
+}
+
+/// One status line per piece of the external Cactus plugin: the engine
+/// library, then each model's weights, ready or missing with the
+/// resolver's own reason.
+pub fn cactus_status_lines(config: &VoiceConfig) -> Vec<String> {
+    let home = home_dir();
+    let library_override = std::env::var_os(LIBRARY_ENV).map(PathBuf::from);
+    let mut lines = Vec::with_capacity(4);
+    match resolve_engine_library(home.as_deref(), library_override.as_deref()) {
+        Availability::Ready(path) => lines.push(format!("cactus engine: ready {}", path.display())),
+        Availability::Missing(reason) => lines.push(format!("cactus engine: missing ({reason})")),
+    }
+    let dirs = cactus_dirs(config);
+    for kind in ModelKind::ALL {
+        let override_file = std::env::var_os(weights_env(kind)).map(PathBuf::from);
+        match resolve_model(kind, &dirs, override_file.as_deref()) {
+            Availability::Ready(file) => {
+                let size = std::fs::metadata(&file.path)
+                    .map(|meta| meta.len())
+                    .unwrap_or(0);
+                lines.push(format!(
+                    "cactus {}: ready {} ({:.1} MB)",
+                    kind.slug(),
+                    file.path.display(),
+                    size as f64 / 1_000_000.0
+                ));
+            }
+            Availability::Missing(reason) => {
+                lines.push(format!("cactus {}: missing ({reason})", kind.slug()))
+            }
+        }
+    }
+    lines
+}
+
+/// The engine library, downloading and linking it first when it is not
+/// already ready. Returns the library path and whether it was present.
+fn ensure_cactus_engine(progress: &mut (dyn FnMut(u64, u64) + '_)) -> Result<(PathBuf, bool)> {
+    let home = home_dir();
+    let library_override = std::env::var_os(LIBRARY_ENV).map(PathBuf::from);
+    if let Availability::Ready(path) =
+        resolve_engine_library(home.as_deref(), library_override.as_deref())
+    {
+        return Ok((path, true));
+    }
+    if let Some(reason) = download_platform_error(std::env::consts::OS, std::env::consts::ARCH) {
+        return Err(VoiceError::EngineUnavailable(reason));
+    }
+    let compiler = LINKER_PROGRAMS
+        .iter()
+        .find_map(|program| crate::which(program))
+        .ok_or_else(|| {
+            VoiceError::EngineUnavailable(
+                "cannot link the cactus engine library: no cc or gcc found on PATH; \
+                 install a C compiler (for example build-essential) and retry"
+                    .to_string(),
+            )
+        })?;
+    let home = home.ok_or_else(|| {
+        VoiceError::EngineUnavailable(
+            "cannot download the cactus engine: HOME is not set; set HOME or CACTUS_LIB_PATH"
+                .to_string(),
+        )
+    })?;
+    let root = engine_cache_root(Some(&home)).expect("a home anchors the engine cache");
+    std::fs::create_dir_all(&root)
+        .map_err(|err| VoiceError::Helper(format!("create {}: {err}", root.display())))?;
+    let archive = engine_archive_path(Some(&home)).expect("a home anchors the engine cache");
+    let library = engine_library_path(Some(&home)).expect("a home anchors the engine cache");
+
+    eprintln!(
+        "voice: downloading the cactus engine first ({}), then any models",
+        ENGINE_SOURCE.url
+    );
+    download_verified(&ENGINE_SOURCE, &archive, progress).map_err(|err| {
+        VoiceError::EngineUnavailable(format!(
+            "cactus engine download failed, no models were fetched: {err}; \
+             retry with `vikram voice model pull whistle`"
+        ))
+    })?;
+
+    let temporary = temp_path_for(&library);
+    let linked = link_engine_library(&compiler, &archive, &temporary).and_then(|()| {
+        check_linked_library(&temporary)?;
+        std::fs::rename(&temporary, &library)
+            .map_err(|err| format!("cannot place {}: {err}", library.display()))
+    });
+    if let Err(reason) = linked {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(VoiceError::EngineUnavailable(format!(
+            "cactus engine download failed, no models were fetched: {reason}; \
+             retry with `vikram voice model pull whistle`"
+        )));
+    }
+    match resolve_engine_library(Some(&home), library_override.as_deref()) {
+        Availability::Ready(path) => Ok((path, false)),
+        Availability::Missing(reason) => Err(VoiceError::EngineUnavailable(format!(
+            "the linked cactus engine is not usable: {reason}; \
+             retry with `vikram voice model pull whistle`"
+        ))),
+    }
+}
+
+/// Link the downloaded archive into a shared library at `out`.
+fn link_engine_library(
+    compiler: &Path,
+    archive: &Path,
+    out: &Path,
+) -> std::result::Result<(), String> {
+    let args = link_library_args(archive, out);
+    let output = std::process::Command::new(compiler)
+        .args(&args)
+        .output()
+        .map_err(|err| format!("cannot run {}: {err}", compiler.display()))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let detail = String::from_utf8_lossy(&output.stderr);
+    let detail = detail.trim();
+    Err(format!(
+        "{} {} failed ({}): {}",
+        compiler.display(),
+        args.join(" "),
+        output.status,
+        if detail.is_empty() {
+            "no output"
+        } else {
+            detail
+        }
+    ))
+}
+
+/// The cheap probe on a freshly linked library: plausible size and an
+/// x86-64 ELF header, without loading it into this process.
+fn check_linked_library(path: &Path) -> std::result::Result<(), String> {
+    let meta = std::fs::metadata(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    if meta.len() < ENGINE_LIBRARY_MIN_BYTES {
+        return Err(format!(
+            "{}: linked engine is {} bytes, expected at least {ENGINE_LIBRARY_MIN_BYTES}",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let mut header = [0u8; 20];
+    let mut file = std::fs::File::open(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    file.read_exact(&mut header)
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+    if !is_x86_64_elf_header(&header) {
+        return Err(format!(
+            "{}: linked engine is not an x86-64 ELF shared object",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// One model's weights, downloading them only when the resolver does not
+/// already find a plausible file.
+fn ensure_cactus_model(
+    kind: ModelKind,
+    progress: &mut (dyn FnMut(u64, u64) + '_),
+) -> Result<CactusModelFile> {
+    let override_file = std::env::var_os(weights_env(kind)).map(PathBuf::from);
+    if let Availability::Ready(file) =
+        resolve_model(kind, &cactus_search_dirs(), override_file.as_deref())
+    {
+        return Ok(CactusModelFile {
+            slug: kind.slug(),
+            path: file.path,
+            already_present: true,
+        });
+    }
+    if let Some(path) = &override_file {
+        let variable = weights_env(kind);
+        return Err(VoiceError::ModelMissing(format!(
+            "{variable} points at {} but no plausible {} file is there; \
+             fix or unset {variable} to download",
+            path.display(),
+            kind.file_name()
+        )));
+    }
+    let source = model_source(kind);
+    let dir = cactus_primary_models_dir()?;
+    let dest = dir.join(kind.file_name());
+    eprintln!("voice: downloading cactus {} ({})", kind.slug(), source.url);
+    download_verified(&source, &dest, progress).map_err(|err| {
+        VoiceError::ModelMissing(format!("cactus {} download failed: {err}", kind.slug()))
+    })?;
+    Ok(CactusModelFile {
+        slug: kind.slug(),
+        path: dest,
+        already_present: false,
+    })
+}
+
+/// Download one pinned artifact to a temporary file beside `dest`, verify
+/// its exact size and SHA-256 there, and only then rename it into place —
+/// a failed download never leaves a plausible-looking file behind.
+fn download_verified(
+    source: &Source,
+    dest: &Path,
+    progress: &mut (dyn FnMut(u64, u64) + '_),
+) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| VoiceError::Helper(format!("create {}: {err}", parent.display())))?;
+    }
+    let temporary = temp_path_for(dest);
+    let fetched = download_to_temp(source.url, &temporary, source.bytes, progress).and_then(|()| {
+        verify_downloaded_file(&temporary, source).map_err(|err| {
+            VoiceError::Helper(format!(
+                "downloaded {} failed verification: {err}",
+                source.url
+            ))
+        })
+    });
+    if let Err(err) = fetched {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(err);
+    }
+    std::fs::rename(&temporary, dest).map_err(|err| {
+        let _ = std::fs::remove_file(&temporary);
+        VoiceError::Helper(format!("cannot place {}: {err}", dest.display()))
+    })
+}
+
+/// A scratch sibling of `dest` in the same directory, so the rename into
+/// place is atomic on one filesystem.
+fn temp_path_for(dest: &Path) -> PathBuf {
+    let name = dest
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("download");
+    dest.with_file_name(format!(".{name}.tmp-{}", std::process::id()))
+}
+
+/// Stream one URL to `temp`, reporting progress. `ureq` is the blocking
+/// client this crate already uses for the cloud voice (see `cloud_tts`):
+/// it carries no async-runtime restriction, and a
+/// stalled read times out per read so a mimicked download cannot hang
+/// forever on a silent connection.
+fn download_to_temp(
+    url: &str,
+    temp: &Path,
+    expected: u64,
+    progress: &mut (dyn FnMut(u64, u64) + '_),
+) -> Result<()> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        .timeout_per_read(Some(Duration::from_secs(60)))
+        .build()
+        .into();
+    let mut response = agent
+        .get(url)
+        .call()
+        .map_err(|err| VoiceError::Helper(format!("download {url}: {err}")))?;
+    let status = response.status();
+    if !status.is_success() {
+        let mut detail = String::new();
+        let _ = response
+            .body_mut()
+            .as_reader()
+            .take(300)
+            .read_to_string(&mut detail);
+        return Err(VoiceError::Helper(format!(
+            "download {url}: HTTP {status}: {}",
+            detail.trim()
+        )));
+    }
+    let mut out = std::fs::File::create(temp)
+        .map_err(|err| VoiceError::Helper(format!("create {}: {err}", temp.display())))?;
+    let mut reader = response.body_mut().as_reader();
+    let mut done = 0u64;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => {
+                out.write_all(&buf[..read]).map_err(|err| {
+                    VoiceError::Helper(format!("write {}: {err}", temp.display()))
+                })?;
+                done += read as u64;
+                progress(done, expected);
+            }
+            Err(err) => {
+                return Err(VoiceError::Helper(format!(
+                    "download {url}: interrupted at {done} bytes: {err}"
+                )));
+            }
+        }
+    }
+    out.flush()
+        .map_err(|err| VoiceError::Helper(format!("write {}: {err}", temp.display())))?;
+    if done != expected {
+        return Err(VoiceError::Helper(format!(
+            "download {url}: received {done} bytes, expected {expected}"
+        )));
+    }
+    Ok(())
 }
 
 /// The selection, and at most one engine resident for it. `select` is the only way in, and it
@@ -456,6 +887,115 @@ mod tests {
             .transcribe(&[0.0; 4])
             .unwrap();
         assert_eq!(text, "wavo words for 4 samples");
+    }
+
+    #[test]
+    fn cactus_slugs_name_the_models_and_all_names_the_three() {
+        assert_eq!(
+            cactus_kinds("whistle").expect("whistle"),
+            vec![ModelKind::Whistle]
+        );
+        assert_eq!(
+            cactus_kinds(" Mirage ").expect("mirage"),
+            vec![ModelKind::Mirage]
+        );
+        assert_eq!(
+            cactus_kinds("NEEDLE3").expect("needle3"),
+            vec![ModelKind::Needle3]
+        );
+        assert_eq!(cactus_kinds("all").expect("all"), ModelKind::ALL.to_vec());
+
+        let err = cactus_kinds("bogus").expect_err("no such model");
+        assert!(err.to_string().contains("whistle"), "{err}");
+        assert!(err.to_string().contains("needle3"), "{err}");
+    }
+
+    #[test]
+    fn cactus_slugs_are_not_wavo_hub_names() {
+        // The routing premise of `vikram voice model pull <slug>`: the wavo
+        // hub must not know these names, or the pull could land in the
+        // wrong engine.
+        for slug in ["whistle", "mirage", "needle3", "all"] {
+            assert!(
+                wavo::hub::lookup(slug).is_err(),
+                "{slug} must not be a wavo name"
+            );
+        }
+    }
+
+    #[test]
+    fn cactus_status_lines_name_the_engine_then_each_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = VoiceConfig {
+            models_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let lines = cactus_status_lines(&config);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(lines[0].starts_with("cactus engine:"), "{lines:?}");
+        assert!(lines[1].starts_with("cactus whistle:"), "{lines:?}");
+        assert!(lines[2].starts_with("cactus mirage:"), "{lines:?}");
+        assert!(lines[3].starts_with("cactus needle3:"), "{lines:?}");
+    }
+
+    #[test]
+    fn a_temporary_download_path_sits_beside_its_destination() {
+        let temp = temp_path_for(Path::new("/models/whistle.cact"));
+        assert_eq!(temp.parent(), Some(Path::new("/models")));
+        let name = temp
+            .file_name()
+            .expect("name")
+            .to_string_lossy()
+            .into_owned();
+        assert!(name.starts_with(".whistle.cact.tmp-"), "{name}");
+    }
+
+    /// Live download probe, never run by the suite: with `HOME` pointed at
+    /// a scratch home it downloads the engine archive, links it, then
+    /// Mirage's weights, and proves a second pull downloads nothing.
+    ///
+    /// HOME=/tmp/opencode/cactus-live \
+    /// cargo test -p vikram-voice live_pull_downloads_engine_then_mirage -- --ignored --nocapture
+    #[test]
+    #[ignore = "live network download: needs HOME pointed at a scratch home"]
+    fn live_pull_downloads_engine_then_mirage() {
+        let pulled = pull_cactus("mirage", |done, total| {
+            eprintln!("{done}/{total}");
+        })
+        .expect("live pull");
+        eprintln!(
+            "engine: {} (already_present={})",
+            pulled.engine_library.display(),
+            pulled.engine_already_present
+        );
+        assert!(pulled.engine_library.is_file());
+        assert_eq!(pulled.models.len(), 1);
+        let mirage = &pulled.models[0];
+        assert_eq!(mirage.slug, "mirage");
+        assert!(mirage.path.is_file(), "{}", mirage.path.display());
+        assert!(
+            !mirage.already_present,
+            "a fresh home cannot already have it"
+        );
+
+        let home = home_dir().expect("HOME set by the caller");
+        let library_override = std::env::var_os(LIBRARY_ENV).map(PathBuf::from);
+        assert!(
+            resolve_engine_library(Some(&home), library_override.as_deref()).is_ready(),
+            "the linked engine library must resolve after the pull"
+        );
+        let dirs = vec![cactus_primary_models_dir().expect("primary dir")];
+        assert!(
+            resolve_model(ModelKind::Mirage, &dirs, None).is_ready(),
+            "mirage must resolve in the primary models dir"
+        );
+
+        let again = pull_cactus("mirage", |_, _| {}).expect("second pull");
+        assert!(again.engine_already_present, "engine must be skipped");
+        assert!(
+            again.models[0].already_present,
+            "mirage must be skipped on the second pull"
+        );
     }
 
     #[test]

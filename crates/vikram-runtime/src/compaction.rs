@@ -1107,7 +1107,22 @@ pub fn prune_transcript(
     messages: &[Message],
     ceiling: usize,
 ) -> Option<(Vec<Message>, usize)> {
-    prune_transcript_impl(estimator, budget, messages, ceiling, None)
+    prune_transcript_impl(estimator, budget, messages, ceiling, None, None)
+}
+
+/// [`prune_transcript`] against a session's frozen preview decisions.
+///
+/// A result whose first digest was recorded is replaced with that exact preview instead of being
+/// re-cut at this call's `ceiling`; a result digested here for the first time has its digest
+/// recorded, so every later pass — in this process or after a restart — reuses it.
+pub fn prune_transcript_with_spill(
+    estimator: &TokenEstimator,
+    budget: &ContextBudget,
+    messages: &[Message],
+    ceiling: usize,
+    spill: &crate::spill::Spill,
+) -> Option<(Vec<Message>, usize)> {
+    prune_transcript_impl(estimator, budget, messages, ceiling, None, Some(spill))
 }
 
 /// [`prune_transcript`] from per-message estimates the caller already computed
@@ -1122,7 +1137,27 @@ pub fn prune_transcript_with_estimates(
     estimates: &[u64],
     ceiling: usize,
 ) -> Option<(Vec<Message>, usize)> {
-    prune_transcript_impl(estimator, budget, messages, ceiling, Some(estimates))
+    prune_transcript_impl(estimator, budget, messages, ceiling, Some(estimates), None)
+}
+
+/// [`prune_transcript_with_estimates`] with frozen preview decisions; see
+/// [`prune_transcript_with_spill`].
+pub fn prune_transcript_with_estimates_and_spill(
+    estimator: &TokenEstimator,
+    budget: &ContextBudget,
+    messages: &[Message],
+    estimates: &[u64],
+    ceiling: usize,
+    spill: &crate::spill::Spill,
+) -> Option<(Vec<Message>, usize)> {
+    prune_transcript_impl(
+        estimator,
+        budget,
+        messages,
+        ceiling,
+        Some(estimates),
+        Some(spill),
+    )
 }
 
 fn prune_transcript_impl(
@@ -1131,6 +1166,7 @@ fn prune_transcript_impl(
     messages: &[Message],
     ceiling: usize,
     estimates: Option<&[u64]>,
+    spill: Option<&crate::spill::Spill>,
 ) -> Option<(Vec<Message>, usize)> {
     let usable = budget.usable_input();
     let mut current: Vec<Message> = messages.to_vec();
@@ -1163,7 +1199,7 @@ fn prune_transcript_impl(
             }
         }
         let Some((index, len)) = worst else { break };
-        let digested = digest_blocks(estimator, &current[index], ceiling);
+        let digested = digest_blocks_with_spill(estimator, &current[index], ceiling, spill);
         // A digest that does not shrink the largest result would be offered again on the next
         // pass, so the loop would pick it forever. Stop instead of spinning.
         if largest_result(&digested) >= len {
@@ -1238,12 +1274,48 @@ pub fn should_microcompact_with_estimates(
 /// `None` when there is nothing to clear, which keeps callers from rewriting a transcript that
 /// would come back identical.
 pub fn microcompact(messages: &[Message], keep_results: usize) -> Option<(Vec<Message>, usize)> {
+    microcompact_impl(messages, keep_results, None)
+}
+
+/// [`microcompact`] against a session's frozen preview decisions.
+///
+/// Clearing is itself a digest, so it is frozen like one: a result whose recorded preview is a
+/// real preview (a spool cut, a prune digest) is exempt — clearing it would swap text the model
+/// already saw for the marker and break the cache for no decision anyone recorded — while a
+/// result cleared here has the marker recorded under its call id. After a restart, replaying the
+/// journal and re-running this pass therefore writes the marker to exactly the same results the
+/// live pass cleared, instead of whichever span a different count happens to select.
+pub fn microcompact_with_spill(
+    messages: &[Message],
+    keep_results: usize,
+    spill: &crate::spill::Spill,
+) -> Option<(Vec<Message>, usize)> {
+    microcompact_impl(messages, keep_results, Some(spill))
+}
+
+fn microcompact_impl(
+    messages: &[Message],
+    keep_results: usize,
+    spill: Option<&crate::spill::Spill>,
+) -> Option<(Vec<Message>, usize)> {
+    let frozen: std::collections::HashMap<String, String> = spill
+        .map(|spill| {
+            spill
+                .decisions()
+                .into_iter()
+                .map(|decision| (decision.call_id, decision.preview))
+                .collect()
+        })
+        .unwrap_or_default();
     let mut clearable: Vec<(usize, usize)> = Vec::new();
     for (message_index, message) in messages.iter().enumerate() {
         for (block_index, block) in message.blocks.iter().enumerate() {
-            if let Block::ToolResult { content, .. } = block
+            if let Block::ToolResult { call, content, .. } = block
                 && content.chars().count() >= MICROCOMPACT_MIN_CHARS
                 && content != MICROCOMPACT_MARKER
+                && frozen
+                    .get(call.as_str())
+                    .is_none_or(|preview| preview == MICROCOMPACT_MARKER)
             {
                 clearable.push((message_index, block_index));
             }
@@ -1255,7 +1327,21 @@ pub fn microcompact(messages: &[Message], keep_results: usize) -> Option<(Vec<Me
     let clear = &clearable[..clearable.len() - keep_results];
     let mut out = messages.to_vec();
     for &(message_index, block_index) in clear {
-        if let Block::ToolResult { content, .. } = &mut out[message_index].blocks[block_index] {
+        if let Block::ToolResult { call, content, .. } = &mut out[message_index].blocks[block_index]
+        {
+            // Record the marker as this call's frozen preview before overwriting, keeping the
+            // spool handle the old text named so the original stays addressable from the record.
+            if let Some(spill) = spill
+                && !frozen.contains_key(call.as_str())
+            {
+                let spill_ref = spill_ref_of(content);
+                let _ = spill.record_decision(
+                    call.as_str(),
+                    MICROCOMPACT_MARKER,
+                    spill_ref.as_deref(),
+                    None,
+                );
+            }
             content.clear();
             content.push_str(MICROCOMPACT_MARKER);
         }
@@ -1278,12 +1364,46 @@ fn largest_result(message: &Message) -> usize {
 }
 
 /// Apply the digest to every oversized tool result on one message.
+#[allow(dead_code)]
 fn digest_blocks(estimator: &TokenEstimator, message: &Message, ceiling: usize) -> Message {
+    digest_blocks_with_spill(estimator, message, ceiling, None)
+}
+
+/// [`digest_blocks`] against frozen preview decisions when a spill store is given.
+///
+/// A result with a recorded decision is replaced with that preview verbatim — never re-cut at
+/// `ceiling`, which is the whole point: the ceiling that produced the first digest (an evidence
+/// floor in one load path, the policy ceiling in another) must not change the text on a later
+/// pass. A result without one is digested as before and its digest is recorded, spool handle
+/// included when the text being cut already named one.
+fn digest_blocks_with_spill(
+    estimator: &TokenEstimator,
+    message: &Message,
+    ceiling: usize,
+    spill: Option<&crate::spill::Spill>,
+) -> Message {
     let mut blocks = message.blocks.clone();
     for block in &mut blocks {
-        if let Block::ToolResult { content, .. } = block {
+        if let Block::ToolResult { call, content, .. } = block {
+            if let Some(spill) = spill
+                && let Some(decision) = spill.decision_for(call.as_str())
+            {
+                if digest_is_smaller(estimator, content, &decision.preview) {
+                    *content = decision.preview;
+                }
+                continue;
+            }
             let digested = digest_tool_output(content, ceiling);
             if digest_is_smaller(estimator, content, &digested) {
+                if let Some(spill) = spill {
+                    let spill_ref = spill_ref_of(content);
+                    let _ = spill.record_decision(
+                        call.as_str(),
+                        &digested,
+                        spill_ref.as_deref(),
+                        Some(ceiling),
+                    );
+                }
                 *content = digested;
             }
         }
@@ -1292,6 +1412,15 @@ fn digest_blocks(estimator: &TokenEstimator, message: &Message, ceiling: usize) 
         role: message.role,
         blocks,
     }
+}
+
+/// The spool handle a preview already names, in the `output.read(id="…")` form every preview
+/// writer uses. `None` when the text carries no handle worth recording.
+fn spill_ref_of(text: &str) -> Option<String> {
+    let start = text.find("output.read(id=\"")? + "output.read(id=\"".len();
+    let rest = &text[start..];
+    let id = &rest[..rest.find('"')?];
+    (!id.is_empty()).then(|| id.to_owned())
 }
 
 /// Whether a digest is genuinely smaller than what it replaces, in the one unit this crate prices
@@ -1517,9 +1646,10 @@ impl FoldNote {
                                 }
                                 if ok_ids.contains(&call.id)
                                     && matches!(
-                                    call.name.as_str(),
-                                    "fs.read" | "fs.write" | "fs.edit"
-                                ) && let Some(path) = fs_file_arg(&call.arguments)
+                                        call.name.as_str(),
+                                        "fs.read" | "fs.write" | "fs.edit"
+                                    )
+                                    && let Some(path) = fs_file_arg(&call.arguments)
                                 {
                                     if let Some(pos) =
                                         self.recent_files.iter().position(|p| p == &path)
@@ -1844,6 +1974,47 @@ pub fn replay_transcript(
         durations.clear();
     }
     (messages, durations)
+}
+
+/// Substitute every recorded preview for the tool-result text its call id currently carries.
+///
+/// Prune and microcompact passes rewrite the live transcript in place; the journal keeps the
+/// text as first journaled, and neither pass is journaled. Replaying after a restart therefore
+/// resurrects the pre-digest text unless the frozen decision is applied over it — which is also
+/// what makes a re-digest after restart unnecessary: the preview lands byte-identical whether or
+/// not the pass that produced it runs again under today's ceiling. Only `content` changes, so
+/// call/result pairing is untouched. A store with no decisions returns the messages unchanged.
+pub fn apply_frozen_previews(messages: &[Message], spill: &crate::spill::Spill) -> Vec<Message> {
+    let frozen: std::collections::HashMap<String, String> = spill
+        .decisions()
+        .into_iter()
+        .map(|decision| (decision.call_id, decision.preview))
+        .collect();
+    let mut out = messages.to_vec();
+    if frozen.is_empty() {
+        return out;
+    }
+    for message in &mut out {
+        for block in &mut message.blocks {
+            if let Block::ToolResult { call, content, .. } = block
+                && let Some(preview) = frozen.get(call.as_str())
+            {
+                *content = preview.clone();
+            }
+        }
+    }
+    out
+}
+
+/// [`replay_transcript`] with [`apply_frozen_previews`] over the result, for a resumed session:
+/// the transcript a restart rebuilds shows each oversized result exactly as the live session
+/// last showed it, even when no compaction pass re-runs on the replayed text.
+pub fn replay_transcript_with_spill(
+    records: impl IntoIterator<Item = (u64, u64, RecordKind, serde_json::Value)>,
+    spill: &crate::spill::Spill,
+) -> (Vec<Message>, BTreeMap<usize, u64>) {
+    let (messages, durations) = replay_transcript(records);
+    (apply_frozen_previews(&messages, spill), durations)
 }
 
 pub fn project_from_journal(
@@ -2328,7 +2499,10 @@ mod tests {
                 blocks: vec![Block::ToolCall { call }],
             });
             msgs.push(Message::tool_result(id, "read ok", true));
-            msgs.extend(exchange("done and verified, all checks passed cleanly", true));
+            msgs.extend(exchange(
+                "done and verified, all checks passed cleanly",
+                true,
+            ));
         }
         for i in 0..14 {
             msgs.push(Message::text(
@@ -2336,7 +2510,10 @@ mod tests {
                 format!("Step {i}: decided we will do more work on the fold implementation"),
                 Trust::Model,
             ));
-            msgs.extend(exchange(format!("wrote more lines, verification {i} passed"), true));
+            msgs.extend(exchange(
+                format!("wrote more lines, verification {i} passed"),
+                true,
+            ));
         }
         msgs.push(Message::user("continue"));
         let (_, report) = compact(&e, &msgs, &budget(), &policy(), 90).expect("fold runs");
@@ -3305,6 +3482,160 @@ mod tests {
         };
         assert!(content.chars().count() <= ceiling);
         assert!(content.contains("elided"));
+    }
+
+    #[test]
+    fn a_frozen_preview_survives_re_digestion_at_a_different_ceiling() {
+        let home = tempfile::tempdir().unwrap();
+        let session_id = SessionId::generate();
+        let spill = crate::spill::Spill::for_session(home.path(), &session_id);
+        let estimator = TokenEstimator::default();
+        let budget = budget();
+        let original = format!(
+            "HEAD{}\nMIDDLE-SECRET\n{}TAIL",
+            "x".repeat(15_000),
+            "y".repeat(15_000)
+        );
+        let messages = exchange(original.clone(), true);
+        let call_id = match &messages[1].blocks[0] {
+            Block::ToolResult { call, .. } => call.clone(),
+            other => panic!("unexpected block: {other:?}"),
+        };
+
+        let (first, _) = prune_transcript_with_spill(&estimator, &budget, &messages, 6_000, &spill)
+            .expect("the oversized result is pruned");
+        let first_content = result_contents(&first)[0].clone();
+        assert!(
+            first_content.chars().count() <= 6_000,
+            "{first_content:.80}…"
+        );
+        let decision = spill
+            .decision_for(call_id.as_str())
+            .expect("the first digest is frozen");
+        assert_eq!(decision.preview, first_content);
+        assert_eq!(decision.ceiling_applied, Some(6_000));
+
+        // Re-digesting the original text at a tenth of the ceiling reuses the frozen preview
+        // instead of cutting at the new ceiling.
+        let (second, _) = prune_transcript_with_spill(&estimator, &budget, &messages, 600, &spill)
+            .expect("the frozen preview stands in for the full text");
+        assert_eq!(result_contents(&second)[0], first_content);
+        assert!(pairing_is_consistent(&second));
+
+        // Without the store the same pass really does cut smaller — the ceiling, not luck, is
+        // what the frozen decision overrides.
+        let (plain, _) = prune_transcript(&estimator, &budget, &messages, 600)
+            .expect("the unfrozen pass digests at its own ceiling");
+        assert_ne!(result_contents(&plain)[0], first_content);
+        assert!(result_contents(&plain)[0].chars().count() <= 600);
+    }
+
+    #[test]
+    fn replay_after_restart_reuses_the_frozen_preview() {
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        let session_id = SessionId::generate();
+        let spill = crate::spill::Spill::for_session(home.path(), &session_id);
+        let estimator = TokenEstimator::default();
+        let budget = budget();
+        let original = format!(
+            "HEAD{}\nMIDDLE-SECRET\n{}TAIL",
+            "x".repeat(15_000),
+            "y".repeat(15_000)
+        );
+        let messages = exchange(original.clone(), true);
+        let (live, _) = prune_transcript_with_spill(&estimator, &budget, &messages, 6_000, &spill)
+            .expect("the live pass digests and freezes");
+        let live_content = result_contents(&live)[0].clone();
+
+        // The journal holds the messages as first journaled: the full text, not the digest a
+        // later prune pass substituted in the live transcript.
+        let records: Vec<(u64, u64, RecordKind, serde_json::Value)> = messages
+            .iter()
+            .enumerate()
+            .map(|(index, message)| {
+                (
+                    index as u64 + 1,
+                    1_000,
+                    RecordKind::Message,
+                    json!({"message": message}),
+                )
+            })
+            .collect();
+        let (plain, _) = replay_transcript(records.clone());
+        assert_eq!(
+            result_contents(&plain)[0],
+            original,
+            "plain replay resurrects the pre-digest text"
+        );
+
+        // A fresh store over the same directory is the restart: replay through it lands on the
+        // live preview byte for byte, with no prune pass re-run.
+        let restarted = crate::spill::Spill::for_session(home.path(), &session_id);
+        let (replayed, _) = replay_transcript_with_spill(records, &restarted);
+        assert_eq!(result_contents(&replayed)[0], live_content);
+        assert_eq!(result_contents(&replayed), result_contents(&live));
+        assert!(pairing_is_consistent(&replayed));
+    }
+
+    #[test]
+    fn microcompact_with_spill_freezes_the_marker_and_exempts_frozen_previews() {
+        let home = tempfile::tempdir().unwrap();
+        let session_id = SessionId::generate();
+        let spill = crate::spill::Spill::for_session(home.path(), &session_id);
+        let messages = distinct_results(12, 1_000);
+        let ids = tool_result_ids(&messages);
+        let originals = result_contents(&messages);
+
+        let (compacted, cleared) =
+            microcompact_with_spill(&messages, 8, &spill).expect("four results clear");
+        assert_eq!(cleared, 4);
+        let contents = result_contents(&compacted);
+        assert_eq!(
+            &contents[..4],
+            vec![MICROCOMPACT_MARKER.to_owned(); 4].as_slice()
+        );
+        assert_eq!(&contents[4..], &originals[4..]);
+        for id in &ids[..4] {
+            let decision = spill
+                .decision_for(id)
+                .expect("each cleared result freezes its marker");
+            assert_eq!(decision.preview, MICROCOMPACT_MARKER);
+        }
+        for id in &ids[4..] {
+            assert!(
+                spill.decision_for(id).is_none(),
+                "kept results were never digested, so nothing froze for {id}"
+            );
+        }
+
+        // After a restart the same pass over the journaled originals writes the marker to the
+        // same four results, from the frozen decisions rather than a fresh count.
+        let restarted = crate::spill::Spill::for_session(home.path(), &session_id);
+        let (again, cleared) = microcompact_with_spill(&messages, 8, &restarted)
+            .expect("the frozen markers clear again");
+        assert_eq!(cleared, 4);
+        assert_eq!(result_contents(&again), contents);
+        assert!(pairing_is_consistent(&again));
+
+        // A result already frozen to a real preview is exempt: the pass that would have cleared
+        // it leaves the text the model saw standing.
+        let other_home = tempfile::tempdir().unwrap();
+        let other_spill =
+            crate::spill::Spill::for_session(other_home.path(), &SessionId::generate());
+        other_spill
+            .record_decision(&ids[0], "frozen preview text", None, Some(6_000))
+            .expect("the preview freezes");
+        let (exempt, cleared) = microcompact_with_spill(&messages, 8, &other_spill)
+            .expect("the remaining old results still clear");
+        assert_eq!(cleared, 3);
+        let contents = result_contents(&exempt);
+        assert_eq!(contents[0], originals[0], "the frozen result is untouched");
+        assert_eq!(
+            &contents[1..4],
+            vec![MICROCOMPACT_MARKER.to_owned(); 3].as_slice()
+        );
+        assert_eq!(&contents[4..], &originals[4..]);
     }
 
     /// One journal row, the way the store hands it back: a kind, a clock and the message payload.

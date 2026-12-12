@@ -36,16 +36,21 @@ pub use cloud_tts::{
     CloudAuth, CloudRequest, CloudSynth, CloudTransport, HttpTransport, OPENAI_PATH, OpenAiSynth,
     probe_cloud_tts, probe_openai_tts, tts_base_of, tts_model_of, tts_voice_of,
 };
-pub use engines::{EngineSet, SpeechEngine, WavoSpeechEngine};
+pub use engines::{
+    CactusModelFile, CactusPull, EngineSet, SpeechEngine, WavoSpeechEngine, cactus_status_lines,
+    cactus_whistle_ready, pull_cactus,
+};
 pub use helpers::{first_available, missing_tool_message, probe, which};
 pub use player::{CpalPlayer, DevicePlayer, output_devices, probe_playback};
 pub use session::{
     AudioSource, Captioner, HelperPlayer, HelperSource, HelperSynth, Player, Recognizer,
     Synthesizer, VoiceRecognizer, VoiceSession, VoiceSynth, pick_voice, piper_voices, spoken_text,
 };
-pub use vad::{chunk_rms, detect_speech, is_silent, noise_floor, speech_gate, trim_silence};
-/// The download types the CLI needs to pull a model by name: `Hub` and its `Quant`.
-pub use wavo::hub::{Hub, Quant};
+pub use vad::{
+    BargeGate, chunk_rms, detect_speech, is_silent, noise_floor, speech_gate, trim_silence,
+};
+/// The download type the CLI needs to pull a model by name.
+pub use wavo::hub::Hub;
 pub use webspeech::{
     LocalBrowserTransport, WebSpeechRecognizer, WebSpeechRequest, WebSpeechServer,
     WebSpeechTransport, probe_webspeech,
@@ -259,6 +264,25 @@ impl std::fmt::Display for AsrEngineChoice {
     }
 }
 
+/// Every quantization name an older `voice.json` may hold, for errors that tell the operator
+/// what to type. wavo's hub now publishes only the pinned Q8_0 file per model (F16 for its
+/// voice activity detector), so a hub download ignores this name; the field stays so an older
+/// config keeps loading and validating.
+pub const ASR_QUANT_NAMES: &str = "q8_0, q4_k_m, q5_k_m, q6_k, f16";
+
+/// A quantization name as [`VoiceConfig::asr_quant`] spells it, or `None` for an unknown one;
+/// case, `-` and `_` don't matter.
+pub fn asr_quant_name(value: &str) -> Option<&'static str> {
+    match value.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "q8_0" => Some("q8_0"),
+        "q4_k_m" => Some("q4_k_m"),
+        "q5_k_m" => Some("q5_k_m"),
+        "q6_k" => Some("q6_k"),
+        "f16" => Some("f16"),
+        _ => None,
+    }
+}
+
 /// The knob set an operator can set without recompiling. Defaults describe what is probed, not
 /// what is claimed to work: `enabled` is false until the operator opts in.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -287,9 +311,10 @@ pub struct VoiceConfig {
     /// time: selecting the other releases the first, and nothing loads until the first utterance.
     /// Set it with `vikram voice config set asr_engine cactus|wavo`.
     pub asr_engine: AsrEngineChoice,
-    /// The quantization a hub download asks for: `q8_0` (the default), `q4_k_m`, `q5_k_m`,
-    /// `q6_k` or `f16`. It only applies to a model named by hub, never to an explicit
-    /// `asr_model` file, which is used as it is.
+    /// Kept for config compatibility: `q8_0` (the default), `q4_k_m`, `q5_k_m`, `q6_k` or
+    /// `f16` all still validate, but a hub download always takes the pinned Q8_0 file wavo
+    /// publishes now. An explicit `asr_model` file is used as it is, whatever was downloaded
+    /// as it.
     pub asr_quant: String,
     /// Where the model runs: `vulkan` (the default: the GPU, with a CPU fallback that says so),
     /// `auto` (wavo's own pick for the machine) or `cpu`.
@@ -484,8 +509,12 @@ impl VoiceConfig {
         if !(0.0..=1.0).contains(&self.volume) {
             return Err(VoiceError::Config("volume must be between 0 and 1".into()));
         }
-        if let Err(err) = Quant::parse(&self.asr_quant) {
-            return Err(VoiceError::Config(format!("asr_quant: {err}")));
+        if asr_quant_name(&self.asr_quant).is_none() {
+            return Err(VoiceError::Config(format!(
+                "asr_quant: unknown quantization {:?}; supported: {}",
+                self.asr_quant.trim(),
+                ASR_QUANT_NAMES
+            )));
         }
         let tts_provider = TtsProvider::parse(&self.tts_provider).ok_or_else(|| {
             VoiceError::Config(format!(

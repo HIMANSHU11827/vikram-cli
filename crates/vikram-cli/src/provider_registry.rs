@@ -50,6 +50,20 @@ impl ProviderEntry {
     pub fn requires_key(&self) -> bool {
         !self.api_key_env.trim().is_empty()
     }
+
+    /// This catalogue entry as a provider an operator can add to `config.providers`. The
+    /// catalogue's suggested model travels as the entry's default; adding the provider
+    /// still does not choose it — that remains `/models`' decision.
+    pub fn to_configured(&self) -> vikram_runtime::config::ConfiguredProvider {
+        vikram_runtime::config::ConfiguredProvider {
+            name: self.name.clone(),
+            provider: self.kind.clone(),
+            base_url: self.base_url.clone(),
+            api_key_env: self.api_key_env.clone(),
+            model: self.model.clone(),
+            context_window: None,
+        }
+    }
 }
 
 pub fn store_path() -> PathBuf {

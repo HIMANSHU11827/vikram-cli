@@ -589,6 +589,7 @@ mod tests {
                 acceptance_criteria: None,
                 verify_command: None,
                 deadline_secs: 0,
+                preset: None,
             },
             scope: CapabilityScope::default(),
             session: SessionId::new(session),

@@ -206,6 +206,75 @@ impl CompletionRequest {
     }
 }
 
+/// Why a completion stopped, in provider-neutral terms.
+///
+/// Each wire names this differently (OpenAI's `finish_reason`, Anthropic's `stop_reason`), and
+/// the turn used to recover the fact by matching marker text the providers appended to the
+/// answer — a channel that broke whenever the wording drifted. The providers now parse their
+/// wire value into this enum once, at stream finish, and [`ProviderEvent::Finished`] carries it
+/// typed. The marker notes still exist for the model and the operator (see `anthropic.rs` /
+/// `openai.rs`), but they are generated *from* the enum now, not read back for the verdict.
+///
+/// Absolute: providers that cannot name a reason send `None` on the finish (see
+/// [`ProviderEvent::Finished`]), which is what an external/plugin provider behind the
+/// [`Provider`] trait gets until it sets the field — the turn keeps its note-marker parsing
+/// only as the fallback for exactly that case.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StopReason {
+    /// The model finished its answer (`stop`, `end_turn`).
+    EndTurn,
+    /// The output-token limit cut the answer off (`length`, `max_tokens`).
+    MaxTokens,
+    /// A configured stop sequence ended the answer (`stop_sequence`).
+    StopSequence,
+    /// The model asked to call a tool (`tool_calls`, `function_call`, `tool_use`).
+    ToolUse,
+    /// The provider's content filter stopped the answer (`content_filter`).
+    ContentFilter,
+    /// The model declined to answer (`refusal`).
+    Refused,
+    /// The provider paused a long-running turn (`pause_turn`); the answer so far is whole as
+    /// far as it goes, but it is not a final answer in the provider's own terms.
+    Paused,
+    /// The provider ended the stream in error (`error`). In-tree providers surface a wire
+    /// `error` as a stream failure rather than a finish; this variant exists for a provider
+    /// that reports it on the finish instead.
+    Error,
+    /// A wire value this runtime does not know, kept verbatim so a new provider spelling is
+    /// visible (and journaled) rather than silently read as a clean end.
+    Other(String),
+}
+
+impl StopReason {
+    /// OpenAI-compatible `finish_reason` values. Unknown spellings keep their wire text as
+    /// [`Self::Other`] so the turn can still fall back to the provider's note text.
+    pub fn from_openai_finish_reason(raw: &str) -> Self {
+        match raw {
+            "stop" => Self::EndTurn,
+            "length" => Self::MaxTokens,
+            "content_filter" => Self::ContentFilter,
+            "tool_calls" | "function_call" => Self::ToolUse,
+            "error" => Self::Error,
+            other => Self::Other(other.to_owned()),
+        }
+    }
+
+    /// Anthropic Messages `stop_reason` values. Unknown spellings keep their wire text as
+    /// [`Self::Other`] for the same reason as the OpenAI mapping above.
+    pub fn from_anthropic_stop_reason(raw: &str) -> Self {
+        match raw {
+            "end_turn" => Self::EndTurn,
+            "max_tokens" => Self::MaxTokens,
+            "stop_sequence" => Self::StopSequence,
+            "tool_use" => Self::ToolUse,
+            "refusal" => Self::Refused,
+            "pause_turn" => Self::Paused,
+            "error" => Self::Error,
+            other => Self::Other(other.to_owned()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProviderEvent {
     TextDelta(String),
@@ -237,6 +306,11 @@ pub enum ProviderEvent {
     Finished {
         input_tokens: Option<u64>,
         output_tokens: Option<u64>,
+        /// Why the completion stopped, when the provider parsed its wire value into a
+        /// [`StopReason`]. In-tree providers always set it at stream finish; `None` means the
+        /// provider did not say (an external/plugin [`Provider`] that predates the field), and
+        /// the turn then falls back to reading the provider's marker note in the text stream.
+        stop_reason: Option<StopReason>,
     },
 }
 
@@ -888,6 +962,7 @@ mod tests {
         let fallback = Arc::new(MockProvider::new(
             "fallback-model",
             vec![Ok(ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: None,
                 output_tokens: None,
             })],
@@ -915,6 +990,7 @@ mod tests {
         let second = Arc::new(MockProvider::new(
             "second-model",
             vec![Ok(ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: None,
                 output_tokens: None,
             })],
@@ -940,6 +1016,7 @@ mod tests {
             vec![
                 Ok(ProviderEvent::TextDelta("hi".into())),
                 Ok(ProviderEvent::Finished {
+                    stop_reason: None,
                     input_tokens: Some(1),
                     output_tokens: Some(1),
                 }),
@@ -991,6 +1068,7 @@ mod tests {
             vec![
                 Ok(ProviderEvent::TextDelta("hi".into())),
                 Ok(ProviderEvent::Finished {
+                    stop_reason: None,
                     input_tokens: None,
                     output_tokens: None,
                 }),
@@ -1021,6 +1099,7 @@ mod tests {
         let second = Arc::new(MockProvider::new(
             "second-model",
             vec![Ok(ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: None,
                 output_tokens: None,
             })],
@@ -1071,6 +1150,7 @@ mod tests {
         let second = Arc::new(MockProvider::new(
             "second-model",
             vec![Ok(ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: None,
                 output_tokens: None,
             })],
@@ -1341,6 +1421,7 @@ mod tests {
         record_when_finished(
             &slot,
             &[ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: Some(10),
                 output_tokens: None,
             }],
@@ -1361,6 +1442,7 @@ mod tests {
             MockProvider::new(
                 "fallback-model",
                 vec![Ok(ProviderEvent::Finished {
+                    stop_reason: None,
                     input_tokens: Some(10),
                     output_tokens: None,
                 })],
@@ -1390,6 +1472,7 @@ mod tests {
             MockProvider::new(
                 "third-model",
                 vec![Ok(ProviderEvent::Finished {
+                    stop_reason: None,
                     input_tokens: Some(4_000),
                     output_tokens: None,
                 })],
@@ -1407,6 +1490,7 @@ mod tests {
         let primary = Arc::new(MockProvider::new(
             "primary-model",
             vec![Ok(ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: None,
                 output_tokens: None,
             })],

@@ -13,8 +13,8 @@ use vikram_contracts::{Block, Role, ToolCall, Trust, VikramError};
 use crate::config::{Config, ThinkingEffort};
 use crate::error::Result;
 use crate::provider::{
-    CompletionRequest, Provider, ProviderEvent, ProviderStream, ThinkingConfig, ThinkingSupport,
-    Usage, UsageSlot, anthropic_thinking_support, record_when_finished,
+    CompletionRequest, Provider, ProviderEvent, ProviderStream, StopReason, ThinkingConfig,
+    ThinkingSupport, Usage, UsageSlot, anthropic_thinking_support, record_when_finished,
 };
 
 pub struct AnthropicProvider {
@@ -344,8 +344,10 @@ struct StreamState {
     cache_read_tokens: Option<u64>,
     /// `usage.cache_creation_input_tokens`: prefix tokens this request wrote into the cache.
     cache_creation_tokens: Option<u64>,
-    /// `stop_reason` from `message_delta`: how the model says the answer ended.
-    stop_reason: Option<String>,
+    /// `stop_reason` from `message_delta`, parsed into the typed [`StopReason`] the moment it
+    /// arrives: how the model says the answer ended. The marker note is generated from this
+    /// enum for the model/operator, and `Finished` carries it for the turn's verdict.
+    stop_reason: Option<StopReason>,
 }
 
 impl StreamState {
@@ -556,7 +558,7 @@ fn parse_sse_line(line: &str, pending: &mut StreamState) -> Option<Vec<ProviderE
             if let Some(delta) = value.get("delta")
                 && let Some(reason) = delta.get("stop_reason").and_then(Value::as_str)
             {
-                pending.stop_reason = Some(reason.to_owned());
+                pending.stop_reason = Some(StopReason::from_anthropic_stop_reason(reason));
             }
             if let Some(usage) = value.get("usage") {
                 // A later usage update can repeat or refine the counters. A field that is absent
@@ -579,12 +581,13 @@ fn parse_sse_line(line: &str, pending: &mut StreamState) -> Option<Vec<ProviderE
         }
         "message_stop" => {
             let mut events = Vec::new();
-            if let Some(note) = stop_note(pending.stop_reason.as_deref()) {
+            if let Some(note) = stop_note(pending.stop_reason.as_ref()) {
                 events.push(ProviderEvent::TextDelta(note));
             }
             events.push(ProviderEvent::Finished {
                 input_tokens: pending.input_tokens,
                 output_tokens: pending.output_tokens,
+                stop_reason: pending.stop_reason.clone(),
             });
             Some(events)
         }
@@ -602,19 +605,21 @@ fn parse_sse_line(line: &str, pending: &mut StreamState) -> Option<Vec<ProviderE
     }
 }
 
-/// A `stop_reason` that is not a clean end, in words. `max_tokens` means the answer was cut off
-/// mid-thought and `refusal` means the model declined; neither may read as an ordinary finish.
+/// A `stop_reason` that is not a clean end, in words. `MaxTokens` means the answer was cut off
+/// mid-thought and `Refused` means the model declined; neither may read as an ordinary finish.
 ///
-/// The note carries the marker the turn loop classifies on ([`crate::turn::TRUNCATION_MARKER`],
-/// [`crate::turn::REFUSAL_MARKER`]), so the sentence the model reads and the branch the runtime
-/// takes are the same fact rather than two copies of it.
-fn stop_note(stop_reason: Option<&str>) -> Option<String> {
+/// The note carries the marker the turn loop recognises ([`crate::turn::TRUNCATION_MARKER`],
+/// [`crate::turn::REFUSAL_MARKER`]), generated from the typed [`StopReason`] so the sentence the
+/// model reads and the branch the runtime takes are the same fact rather than two copies of it.
+/// The turn's verdict comes from the enum on `Finished`; the marker is only its fallback for a
+/// provider that sets no typed reason. Wording (wire value included) is unchanged.
+fn stop_note(stop_reason: Option<&StopReason>) -> Option<String> {
     match stop_reason {
-        Some("max_tokens") => Some(format!(
+        Some(StopReason::MaxTokens) => Some(format!(
             "\n{} the model reached its output-token limit (`max_tokens`)]",
             crate::turn::TRUNCATION_MARKER
         )),
-        Some("refusal") => Some(format!(
+        Some(StopReason::Refused) => Some(format!(
             "\n{} to answer (`refusal`)]",
             crate::turn::REFUSAL_MARKER
         )),
@@ -638,7 +643,7 @@ fn tool_arguments(name: &str, delta: &str, seeded: &str) -> std::result::Result<
 
 fn finish_pending(pending: &mut StreamState) -> Vec<ProviderEvent> {
     let mut out = Vec::new();
-    if let Some(note) = stop_note(pending.stop_reason.as_deref()) {
+    if let Some(note) = stop_note(pending.stop_reason.as_ref()) {
         out.push(ProviderEvent::TextDelta(note));
     }
     for (_, signature) in std::mem::take(&mut pending.signatures) {
@@ -673,6 +678,7 @@ fn finish_pending(pending: &mut StreamState) -> Vec<ProviderEvent> {
     out.push(ProviderEvent::Finished {
         input_tokens: pending.input_tokens,
         output_tokens: pending.output_tokens,
+        stop_reason: pending.stop_reason.clone(),
     });
     out
 }
@@ -1664,6 +1670,7 @@ mod tests {
                 ProviderEvent::TextDelta("Hel".into()),
                 ProviderEvent::TextDelta("lo".into()),
                 ProviderEvent::Finished {
+                    stop_reason: Some(StopReason::EndTurn),
                     input_tokens: Some(25),
                     output_tokens: Some(7),
                 },
@@ -1701,6 +1708,7 @@ mod tests {
         assert_eq!(
             events[1],
             ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: None,
                 output_tokens: None
             }
@@ -1920,6 +1928,7 @@ mod tests {
         assert_eq!(
             flushed[1],
             ProviderEvent::Finished {
+                stop_reason: None,
                 input_tokens: Some(11),
                 output_tokens: None
             }
@@ -1941,6 +1950,7 @@ mod tests {
         assert_eq!(
             events,
             vec![ProviderEvent::Finished {
+                stop_reason: Some(StopReason::EndTurn),
                 input_tokens: None,
                 output_tokens: None
             }],
@@ -1971,6 +1981,7 @@ mod tests {
         assert_eq!(
             events[2],
             ProviderEvent::Finished {
+                stop_reason: Some(StopReason::MaxTokens),
                 input_tokens: None,
                 output_tokens: Some(4096)
             }
@@ -1993,7 +2004,59 @@ mod tests {
             ProviderEvent::TextDelta(note) => assert!(note.contains("refusal"), "{note}"),
             other => panic!("a refusal must not read as silence, got {other:?}"),
         }
-        assert!(matches!(events[1], ProviderEvent::Finished { .. }));
+        assert!(matches!(
+            events[1],
+            ProviderEvent::Finished {
+                stop_reason: Some(StopReason::Refused),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn every_anthropic_stop_reason_maps_to_a_typed_stop_reason() {
+        let cases = [
+            ("end_turn", StopReason::EndTurn),
+            ("max_tokens", StopReason::MaxTokens),
+            ("stop_sequence", StopReason::StopSequence),
+            ("tool_use", StopReason::ToolUse),
+            ("refusal", StopReason::Refused),
+            ("pause_turn", StopReason::Paused),
+            ("error", StopReason::Error),
+            (
+                "some_future_reason",
+                StopReason::Other("some_future_reason".to_owned()),
+            ),
+        ];
+        for (wire, expected) in cases {
+            assert_eq!(
+                StopReason::from_anthropic_stop_reason(wire),
+                expected,
+                "`{wire}` must map to {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_stop_reason_finishes_as_other_not_a_clean_end() {
+        let mut pending = StreamState::default();
+        let events = feed(
+            &mut pending,
+            &[
+                r#"data: {"type":"message_delta","delta":{"stop_reason":"some_future_reason"}}"#,
+                r#"data: {"type":"message_stop"}"#,
+            ],
+        );
+
+        assert!(
+            matches!(
+            events.last(),
+            Some(ProviderEvent::Finished {
+                stop_reason: Some(StopReason::Other(reason)),
+                ..
+            }) if reason == "some_future_reason"),
+            "{events:?}"
+        );
     }
 
     #[test]
@@ -2010,7 +2073,13 @@ mod tests {
             matches!(&flushed[0], ProviderEvent::TextDelta(note) if note.contains("max_tokens")),
             "{flushed:?}"
         );
-        assert!(matches!(flushed[1], ProviderEvent::Finished { .. }));
+        assert!(matches!(
+            flushed[1],
+            ProviderEvent::Finished {
+                stop_reason: Some(StopReason::MaxTokens),
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -2529,6 +2598,7 @@ mod tests {
                 Ok(ProviderEvent::TextDelta("Hello".into())),
                 Ok(ProviderEvent::TextDelta(", world".into())),
                 Ok(ProviderEvent::Finished {
+                    stop_reason: Some(StopReason::EndTurn),
                     input_tokens: Some(12),
                     output_tokens: Some(5),
                 }),
@@ -2735,6 +2805,7 @@ mod tests {
             vec![
                 Ok(ProviderEvent::TextDelta("tail".into())),
                 Ok(ProviderEvent::Finished {
+                    stop_reason: None,
                     input_tokens: None,
                     output_tokens: None,
                 }),
@@ -2860,6 +2931,7 @@ mod tests {
         assert_eq!(
             events.last(),
             Some(&ProviderEvent::Finished {
+                stop_reason: Some(StopReason::EndTurn),
                 input_tokens: Some(40),
                 output_tokens: Some(7),
             }),

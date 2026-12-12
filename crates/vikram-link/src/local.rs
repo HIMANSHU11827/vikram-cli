@@ -27,7 +27,7 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tungstenite::client::IntoClientRequest;
 use vikram_contracts::{ApprovalId, HiveId, Message, SessionId};
 use vikram_runtime::RuntimeHandle;
@@ -44,6 +44,13 @@ const VERSION: u32 = 1;
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(400);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_READ_TICK: Duration = Duration::from_millis(100);
+/// How long [`Client::discover`] keeps retrying a ping that fails transiently (a hub still
+/// starting under load answers late or not at all on the first tries), and how long it waits
+/// between tries. Bounded so discovery of a genuinely absent hub stays a quick `None` on the
+/// fast-fail paths — a missing file never waits, and only a refused/timed-out connect spends
+/// the budget.
+const DISCOVER_BUDGET: Duration = Duration::from_secs(5);
+const DISCOVER_BACKOFF: Duration = Duration::from_millis(75);
 
 /// What `hub.json` says. It is small on purpose: address, secret, and enough identity to tell a
 /// live hub from a file left by a process that died.
@@ -368,6 +375,38 @@ pub fn hive_run_notice(text: &str, run: &str) -> Option<HiveRunNotice> {
     }
 }
 
+/// Whether a failed ping is worth another try inside [`Client::discover`]'s budget: transient
+/// transport failures only (refused or timed-out connect while a hub starts, a send or read
+/// that broke mid-flight). An answered request is never retried — a 401 means the secret is
+/// wrong, and a reply with no HTTP status means something else owns the port; both are
+/// "not this machine's hub" and fail fast, exactly as before.
+fn ping_error_retryable(err: &str) -> bool {
+    err.starts_with("cannot connect to")
+        || err.starts_with("cannot resolve")
+        || err.contains("resolved to no address")
+        || err.starts_with("cannot send to the hub")
+        || err.starts_with("cannot read the hub's reply")
+}
+
+/// The wait before the next discover attempt: the fixed backoff, capped by what is left of
+/// the budget so the loop never sleeps past its deadline.
+fn discover_sleep(remaining: Duration) -> Duration {
+    remaining.min(DISCOVER_BACKOFF)
+}
+
+/// Whether a failed event-stream handshake is worth another try: the same transient class
+/// as [`ping_error_retryable`] (a hub still starting under load misses the 400ms handshake
+/// window), plus a 5xx refusal from a hub mid-startup. A 401 refusal is final — the hub
+/// answered and said no.
+fn event_open_retryable(err: &str) -> bool {
+    err.starts_with("cannot connect to the hub")
+        || err.starts_with("cannot resolve the hub")
+        || err.contains("resolved to no address")
+        || err.starts_with("the event stream's upgrade failed")
+        || err.starts_with("the event stream's upgrade was interrupted")
+        || err.starts_with("the hub refused the event stream (5")
+}
+
 /// The client side: the same apex a linked device reaches, with this machine's secret.
 #[derive(Clone, Debug)]
 pub struct Client {
@@ -378,10 +417,29 @@ pub struct Client {
 impl Client {
     /// The live hub on this machine, if there is one. Discovery includes a ping, so a stale file, a
     /// port now used by something else, or a hub whose secret changed is `None`.
+    ///
+    /// A ping that fails transiently — the hub file is written just before the serve thread
+    /// starts accepting, and under load that gap can outlast one 400ms connect — is retried
+    /// until [`DISCOVER_BUDGET`] runs out, re-reading the file each attempt so a hub that
+    /// restarts inside the budget is found at its new address. Failures that answer (a wrong
+    /// secret) or arrive from something that is not a hub are not retried, and a missing file
+    /// is `None` at once: the retry budget is spent only on connects that go nowhere yet.
     pub fn discover() -> Option<Client> {
-        let file = HubFile::read()?;
-        let client = Client::from_file(file);
-        client.ping().then_some(client)
+        let deadline = Instant::now() + DISCOVER_BUDGET;
+        loop {
+            let file = HubFile::read()?;
+            let client = Client::from_file(file);
+            match client.ping_result() {
+                Ok(()) => return Some(client),
+                Err(err) => {
+                    let now = Instant::now();
+                    if !ping_error_retryable(&err) || now >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(discover_sleep(deadline - now));
+                }
+            }
+        }
     }
 
     pub fn from_file(file: HubFile) -> Client {
@@ -397,8 +455,16 @@ impl Client {
 
     /// Whether the hub answers an authenticated request. This is the only liveness test: a bound
     /// port alone is not a hub, and a wrong secret is not this machine's hub.
+    ///
+    /// One attempt, no retries: [`Hub::start`] uses this to tell a live hub from a stale file
+    /// it is about to replace, where waiting out a retry budget would only delay the
+    /// replacement. Callers attaching as surfaces use [`Client::discover`], which retries.
     pub fn ping(&self) -> bool {
-        self.request("GET", "/link/ping", None).is_ok()
+        self.ping_result().is_ok()
+    }
+
+    fn ping_result(&self) -> Result<(), String> {
+        self.request("GET", "/link/ping", None).map(|_| ())
     }
 
     /// The full runtime snapshot — transcripts, bots, approvals with previews — for a
@@ -502,6 +568,13 @@ impl Client {
     pub fn submit_message(&self, session: &SessionId, message: &Message) -> Result<(), String> {
         let body = json!({ "message": message });
         self.request("POST", &format!("/sessions/{session}/message"), Some(&body))?;
+        Ok(())
+    }
+
+    /// Post a host message into a session without starting a turn.
+    pub fn post_message(&self, session: &SessionId, text: &str) -> Result<(), String> {
+        let body = json!({ "text": text });
+        self.request("POST", &format!("/sessions/{session}/post"), Some(&body))?;
         Ok(())
     }
 
@@ -1197,11 +1270,21 @@ impl Client {
         std::thread::Builder::new()
             .name("vikram-hub-events".to_owned())
             .spawn(move || {
-                let mut socket = match open(&url) {
-                    Ok(socket) => socket,
-                    Err(err) => {
-                        eprintln!("vikram hub: {err}");
-                        return;
+                // The handshake gets the same retry budget as discovery: one 400ms attempt
+                // against a hub whose serve thread is starved under load would end the
+                // stream before it began, silently for the receiver.
+                let deadline = Instant::now() + DISCOVER_BUDGET;
+                let mut socket = loop {
+                    match open(&url) {
+                        Ok(socket) => break socket,
+                        Err(err) => {
+                            let now = Instant::now();
+                            if !event_open_retryable(&err) || now >= deadline {
+                                eprintln!("vikram hub: {err}");
+                                return;
+                            }
+                            std::thread::sleep(discover_sleep(deadline - now));
+                        }
                     }
                 };
                 let _ = socket.get_mut().set_read_timeout(Some(WS_READ_TICK));
@@ -1699,26 +1782,52 @@ mod tests {
 
         let client = Client::discover().expect("the hub answers an authenticated ping");
         let events = client.events().expect("the event stream opens");
-        let created = client
-            .create_session(Some("Hub probe"))
-            .expect("a session is opened through the hub");
-        // Generous on purpose: under a loaded workspace build the runtime boot plus event
-        // delivery can take most of five seconds (recorded flake, VIKRAM_PROGRESS.md P2);
-        // the wait only ever ends early when the event actually arrives.
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            let seen = events.recv_timeout(Duration::from_millis(200));
-            match seen {
+        // The server subscribes the stream asynchronously, after the handshake: a session
+        // created in that gap has its SessionCreated broadcast to nobody, and no wait can
+        // recover it (recorded flake under full-suite load: the full 30s elapsed with
+        // nothing arrived). So create probe sessions until one's creation event is
+        // observed — normally the first probe lands it, and once one event has arrived
+        // the subscription is proven live. The deadline stays generous on purpose: under
+        // a loaded workspace build the runtime boot plus event delivery can take most of
+        // five seconds (recorded flake, VIKRAM_PROGRESS.md P2).
+        let mut watched = vec![
+            client
+                .create_session(Some("Hub probe"))
+                .expect("a session is opened through the hub"),
+        ];
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut since_create = Instant::now();
+        let created = loop {
+            match events.recv_timeout(Duration::from_millis(200)) {
                 Ok(event) => {
-                    if matches!(&event.event, EventKind::SessionCreated(row) if row.session == created)
+                    if let EventKind::SessionCreated(row) = &event.event
+                        && watched.contains(&row.session)
                     {
-                        break;
+                        break row.session.clone();
                     }
                 }
-                Err(_) if std::time::Instant::now() < deadline => {}
-                Err(err) => panic!("no SessionCreated for the hub's new session: {err}"),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if Instant::now() >= deadline {
+                        panic!(
+                            "no SessionCreated for a hub-opened session within 30s; watched {watched:?}"
+                        );
+                    }
+                    if since_create.elapsed() >= Duration::from_secs(2) {
+                        watched.push(
+                            client
+                                .create_session(Some("Hub probe"))
+                                .expect("a session is opened through the hub"),
+                        );
+                        since_create = Instant::now();
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!(
+                        "the event stream closed before a SessionCreated arrived; watched {watched:?}"
+                    )
+                }
             }
-        }
+        };
         let sessions = client.sessions().expect("the list answers");
         assert!(
             sessions.iter().any(|row| row.id == created),
@@ -1835,6 +1944,53 @@ mod tests {
             .expect("write");
         assert!(HubFile::read().is_some(), "the file parses");
         assert!(Client::discover().is_none(), "but it is not a live hub");
+    }
+
+    /// Discover retries only the failures a starting hub produces; an answer that says no
+    /// (wrong secret, something else on the port) is final on the first attempt.
+    #[test]
+    fn discover_retries_only_transient_ping_failures() {
+        for err in [
+            "cannot connect to 127.0.0.1:41234: Connection refused (os error 111)",
+            "cannot connect to 127.0.0.1:41234: Connection timed out (os error 110)",
+            "cannot resolve 127.0.0.1:41234: failed to lookup address information",
+            "127.0.0.1:41234 resolved to no address",
+            "cannot send to the hub: Broken pipe (os error 32)",
+            "cannot read the hub's reply: Connection reset by peer (os error 104)",
+        ] {
+            assert!(ping_error_retryable(err), "retryable: {err}");
+        }
+        for err in [
+            "the hub answered 401: unknown token",
+            "the hub answered 403: revoke it first",
+            "the hub's reply has no body",
+            "the hub's reply has no status line",
+            "cannot encode the request: data did not match any variant of untagged enum",
+        ] {
+            assert!(!ping_error_retryable(err), "final: {err}");
+        }
+        assert_eq!(discover_sleep(Duration::from_secs(5)), DISCOVER_BACKOFF);
+        assert_eq!(
+            discover_sleep(Duration::from_millis(10)),
+            Duration::from_millis(10),
+            "the last sleep ends at the deadline, not past it"
+        );
+        assert_eq!(discover_sleep(Duration::ZERO), Duration::ZERO);
+        for err in [
+            "cannot connect to the hub at 127.0.0.1:41234: Connection refused (os error 111)",
+            "the event stream's upgrade failed: Connection timed out (os error 110)",
+            "the event stream's upgrade was interrupted",
+            "the hub refused the event stream (503 Service Unavailable)",
+        ] {
+            assert!(event_open_retryable(err), "retryable: {err}");
+        }
+        for err in [
+            "the hub refused the event stream (401 Unauthorized)",
+            "the hub's event address is not a URL: invalid format",
+            "cannot build the upgrade request: invalid uri",
+        ] {
+            assert!(!event_open_retryable(err), "final: {err}");
+        }
     }
 
     /// A host that was killed leaves its file behind; the next host must take the claim instead
