@@ -378,7 +378,7 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
         menu_visible: false,
         menu_left_at: None,
         composer: None,
-        pending_approval: None,
+        pending_approvals: Vec::new(),
         dismissed_plan: None,
         keyboard: None,
         keyboard_focused: false,
@@ -701,8 +701,9 @@ struct Overlay {
     menu_left_at: Option<Instant>,
     /// The one-line composer, when the operator is typing.
     composer: Option<String>,
-    /// The approval the runtime is waiting on, if any. The menu turns into Allow/Deny.
-    pending_approval: Option<ApprovalRow>,
+    /// Approvals the runtime is waiting on, oldest first. The menu turns into Allow/Deny
+    /// for the head of the queue; resolving it promotes the next.
+    pending_approvals: Vec<ApprovalRow>,
     /// The plan card the operator closed, by title and steps: hidden until the plan changes,
     /// so a dismissed card does not fight its way back on the next frame.
     dismissed_plan: Option<(String, Vec<String>)>,
@@ -1180,10 +1181,15 @@ impl Overlay {
         }
     }
 
+    /// The approval at the head of the queue: the one the menu and bubble are deciding.
+    fn pending_approval(&self) -> Option<&ApprovalRow> {
+        self.pending_approvals.first()
+    }
+
     /// The rows the menu shows now: two ordinary actions, or Allow/Deny plus them.
     fn menu_rows(&self) -> &'static [&'static str] {
         menu_rows_for(
-            self.pending_approval.is_some(),
+            self.pending_approval().is_some(),
             self.capture,
             self.voice
                 .as_ref()
@@ -1192,7 +1198,7 @@ impl Overlay {
     }
 
     fn menu_title(&self) -> String {
-        match &self.pending_approval {
+        match self.pending_approval() {
             Some(prompt) => format!("allow {}?", prompt.verb),
             None => "companion".to_owned(),
         }
@@ -1200,8 +1206,7 @@ impl Overlay {
 
     fn menu_action(&mut self, row: usize) {
         let approval = self
-            .pending_approval
-            .as_ref()
+            .pending_approval()
             .map(|prompt| prompt.approval.as_str().to_owned());
         match (approval.as_deref(), row) {
             (Some(id), 0) => self.send_control(Control::Approval {
@@ -1419,7 +1424,7 @@ impl Overlay {
             || mood_changed
             || self.menu_visible
             || self.composer.is_some()
-            || self.pending_approval.is_some();
+            || self.pending_approval().is_some();
         let activity = classify_activity(active, self.reduced_motion);
         self.last_activity = activity;
 
@@ -1451,17 +1456,18 @@ impl Overlay {
                 .as_ref()
                 .is_none_or(|(title, steps)| title != &plan.title || steps != &plan.steps)
         });
-        let view = self.stream.view(now_ms);
         // A waiting approval takes the bubble over: the menu row names the verb, but the
         // decision needs the resource and the reason too, and those are the bubble's whole
-        // job. The caption resumes underneath once the approval resolves.
-        let approval_text;
-        let (text, visible_chars) = match (&self.pending_approval, &self.composer) {
-            (Some(row), None) => {
-                approval_text = approval_caption(row);
-                (approval_text.as_str(), approval_text.chars().count())
-            }
-            _ => (
+        // job. The caption resumes underneath once the approval resolves. Computed before
+        // the stream view borrows the stream.
+        let approval_text = match (self.pending_approval(), &self.composer) {
+            (Some(row), None) => Some(approval_caption(row)),
+            _ => None,
+        };
+        let view = self.stream.view(now_ms);
+        let (text, visible_chars) = match &approval_text {
+            Some(caption) => (caption.as_str(), caption.chars().count()),
+            None => (
                 view.map(|view| view.text).unwrap_or_default(),
                 view.map(|view| view.visible_chars).unwrap_or(0),
             ),
@@ -1730,7 +1736,7 @@ impl Overlay {
                 match absorb_event(
                     &mut self.link_state,
                     &mut self.stream,
-                    &mut self.pending_approval,
+                    &mut self.pending_approvals,
                     &wire,
                 ) {
                     presence::Reaction::Bounce => self.presence.bounce(now),
@@ -1771,22 +1777,23 @@ fn blink_t(t: f32) -> f32 {
 fn absorb_event(
     link_state: &mut Option<bridge::BridgeState>,
     stream: &mut crate::stream::Stream,
-    pending: &mut Option<ApprovalRow>,
+    pending: &mut Vec<ApprovalRow>,
     wire: &WireEvent,
 ) -> presence::Reaction {
     let prev = link_state.unwrap_or_default();
     *link_state = Some(bridge::absorb(&prev, wire));
     stream.absorb(wire);
-    // The menu turns into Allow/Deny only while the runtime is actually blocked. A resolved
-    // approval clears it however it was answered (this sphere, the TUI, or an allow-list rule).
+    // The menu turns into Allow/Deny only while the runtime is actually blocked. Approvals
+    // queue oldest-first (a second request must not hide the first), and a resolved one
+    // leaves the queue however it was answered (this sphere, the TUI, or an allow-list rule).
     match &wire.event {
-        EventKind::ApprovalRequested(row) => *pending = Some(row.clone()),
-        EventKind::ApprovalResolved { approval, .. }
-            if pending
-                .as_ref()
-                .is_some_and(|row| &row.approval == approval) =>
-        {
-            *pending = None;
+        EventKind::ApprovalRequested(row) => {
+            if !pending.iter().any(|queued| queued.approval == row.approval) {
+                pending.push(row.clone());
+            }
+        }
+        EventKind::ApprovalResolved { approval, .. } => {
+            pending.retain(|queued| &queued.approval != approval);
         }
         _ => {}
     }
@@ -2302,11 +2309,17 @@ mod tests {
         // The state the run sets for a channel source: connected, idle, no endpoint to name.
         let mut link_state = Some(BridgeState::idle());
         let mut stream = Stream::new();
+        let mut pending: Vec<ApprovalRow> = Vec::new();
         let mut thoughts = Vec::new();
         loop {
             match feed.try_recv() {
                 Ok(bridge::LinkEvent::Event(wire)) => {
-                    thoughts.push(absorb_event(&mut link_state, &mut stream, &mut None, &wire));
+                    thoughts.push(absorb_event(
+                        &mut link_state,
+                        &mut stream,
+                        &mut pending,
+                        &wire,
+                    ));
                 }
                 Ok(other) => {
                     panic!("the in-process feed forwards events and nothing else: {other:?}")
@@ -2460,27 +2473,66 @@ mod tests {
 
         let mut link_state = None;
         let mut stream = Stream::new();
-        let mut pending: Option<ApprovalRow> = None;
-        let requested = WireEvent::from(&RuntimeEvent::ApprovalRequested(ApprovalPrompt {
-            approval: ApprovalId::new("apv_1"),
-            session: vikram_contracts::SessionId::new("ses_1"),
-            verb: "fs.write".into(),
-            resource: "/tmp/work/a.txt".into(),
-            reason: "write a file".into(),
-            amendment: None,
-            preview: None,
-        }));
-        absorb_event(&mut link_state, &mut stream, &mut pending, &requested);
-        let row = pending.as_ref().expect("the approval is pending");
+        let mut pending: Vec<ApprovalRow> = Vec::new();
+        let requested = |id: &str, verb: &str| {
+            WireEvent::from(&RuntimeEvent::ApprovalRequested(ApprovalPrompt {
+                approval: ApprovalId::new(id),
+                session: vikram_contracts::SessionId::new("ses_1"),
+                verb: verb.into(),
+                resource: "/tmp/work/a.txt".into(),
+                reason: "write a file".into(),
+                amendment: None,
+                preview: None,
+            }))
+        };
+        absorb_event(
+            &mut link_state,
+            &mut stream,
+            &mut pending,
+            &requested("apv_1", "fs.write"),
+        );
+        let row = pending.first().expect("the approval is pending");
         assert_eq!(row.verb, "fs.write");
         assert_eq!(row.approval.as_str(), "apv_1");
 
-        let resolved = WireEvent::from(&RuntimeEvent::ApprovalResolved {
-            approval: ApprovalId::new("apv_1"),
-            allowed: true,
-        });
-        absorb_event(&mut link_state, &mut stream, &mut pending, &resolved);
-        assert!(pending.is_none(), "a resolved approval leaves the menu");
+        // A second request queues behind the first instead of replacing it.
+        absorb_event(
+            &mut link_state,
+            &mut stream,
+            &mut pending,
+            &requested("apv_2", "shell.run"),
+        );
+        assert_eq!(pending.len(), 2);
+        assert_eq!(
+            pending[0].approval.as_str(),
+            "apv_1",
+            "the first still heads the queue"
+        );
+
+        let resolved = |id: &str| {
+            WireEvent::from(&RuntimeEvent::ApprovalResolved {
+                approval: ApprovalId::new(id),
+                allowed: true,
+            })
+        };
+        absorb_event(
+            &mut link_state,
+            &mut stream,
+            &mut pending,
+            &resolved("apv_1"),
+        );
+        assert_eq!(
+            pending.first().map(|row| row.approval.as_str()),
+            Some("apv_2"),
+            "resolving the head promotes the next approval"
+        );
+        absorb_event(
+            &mut link_state,
+            &mut stream,
+            &mut pending,
+            &resolved("apv_2"),
+        );
+        assert!(pending.is_empty(), "a resolved approval leaves the menu");
     }
 
     #[test]
