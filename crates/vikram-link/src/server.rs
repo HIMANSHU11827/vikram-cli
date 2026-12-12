@@ -526,6 +526,14 @@ fn route(request: &Request, shared: &Shared) -> Response {
             "sessions",
             || list_sessions(&auth, shared),
         ),
+        ("GET", ["link", "catalogue"]) => guarded(
+            shared,
+            &auth,
+            Action::ReadCatalogue,
+            None,
+            "catalogue",
+            || Response::json(200, json!({"sessions": shared.handle.session_catalogue()})),
+        ),
         ("GET", ["snapshot"]) => guarded(
             shared,
             &auth,

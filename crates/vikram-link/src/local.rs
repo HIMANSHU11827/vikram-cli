@@ -359,6 +359,17 @@ impl Client {
         serde_json::from_value(body).map_err(|e| format!("cannot read the snapshot: {e}"))
     }
 
+    /// The full session catalogue: every session the store knows, closed tabs included,
+    /// with titles and message counts — what a peer surface's session picker lists.
+    pub fn session_catalogue(&self) -> Result<Vec<vikram_runtime::types::SessionSummary>, String> {
+        let body = self.request("GET", "/link/catalogue", None)?;
+        let rows = body
+            .get("sessions")
+            .cloned()
+            .ok_or_else(|| "the hub's catalogue reply has no `sessions`".to_owned())?;
+        serde_json::from_value(rows).map_err(|e| format!("cannot read the catalogue: {e}"))
+    }
+
     pub fn sessions(&self) -> Result<Vec<SessionBrief>, String> {
         let body = self.request("GET", "/sessions", None)?;
         let rows = body

@@ -13,6 +13,10 @@ pub enum Action {
     /// Read the full runtime snapshot, transcripts included. That is far more than the
     /// session catalogue: owner and root assistant only, never a read token.
     ReadSnapshot,
+    /// Read the session catalogue: every session the store knows, closed tabs included,
+    /// with titles and message counts. Same gate as the snapshot — titles are not for
+    /// read tokens.
+    ReadCatalogue,
     /// Open a new root session. The creator is not a linked device acting on an existing
     /// conversation, so this is the root assistant's (and the owner's) act.
     CreateSession,
@@ -71,6 +75,7 @@ impl Action {
         match self {
             Action::ListSessions => "sessions",
             Action::ReadSnapshot => "snapshot",
+            Action::ReadCatalogue => "catalogue",
             Action::CreateSession => "create-session",
             Action::ReadEvents => "events",
             Action::ReadMode => "mode",
@@ -102,6 +107,7 @@ impl Action {
         match self {
             Action::ListSessions => "list sessions",
             Action::ReadSnapshot => "read the full snapshot",
+            Action::ReadCatalogue => "read the session catalogue",
             Action::CreateSession => "open a session",
             Action::ReadEvents => "read the event stream",
             Action::ReadMode => "read the permission posture",
@@ -226,7 +232,8 @@ pub fn authorize(
         | Action::DismissQuestion
         | Action::FireTrigger
         | Action::ListTriggers
-        | Action::ReadSnapshot => match tier {
+        | Action::ReadSnapshot
+        | Action::ReadCatalogue => match tier {
             Tier::Admin | Tier::Main => Ok(()),
             _ => Err(forbidden(
                 tier,
@@ -380,6 +387,16 @@ mod tests {
                     action.as_str()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn the_catalogue_shares_the_snapshots_gate() {
+        for action in [Action::ReadSnapshot, Action::ReadCatalogue] {
+            assert!(can("admin", action, None));
+            assert!(can("main", action, None));
+            assert!(!can("read", action, None), "titles are not for read tokens");
+            assert!(!can("bots", action, None));
         }
     }
 

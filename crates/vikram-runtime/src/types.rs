@@ -358,7 +358,7 @@ pub struct SessionSnapshot {
 /// One row of the session catalogue: every session the store knows about, whether or not this process
 /// is holding it live. A tab is a view onto a transcript, so the list has to be built from both the
 /// live set and the store — otherwise closing a tab would look like deleting the conversation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub id: SessionId,
     pub title: String,

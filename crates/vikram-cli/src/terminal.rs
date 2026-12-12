@@ -508,21 +508,24 @@ impl TuiBackend {
     fn session_catalogue(&self) -> Vec<vikram_runtime::types::SessionSummary> {
         match self {
             Self::Local(handle) => handle.session_catalogue(),
-            // Live rows only: the store's closed sessions have no snapshot presence, so an
-            // attached picker cannot list (or reopen by pick) a closed tab — by id still works.
-            Self::Hub(_) => self
-                .snapshot()
-                .sessions
-                .iter()
-                .map(|session| vikram_runtime::types::SessionSummary {
-                    id: session.id.clone(),
-                    title: session.title.clone(),
-                    model: session.model.clone(),
-                    messages: session.messages.len(),
-                    open: true,
-                    updated_ms: session.updated_ms,
-                })
-                .collect(),
+            Self::Hub(client) => match client.session_catalogue() {
+                Ok(catalogue) => catalogue,
+                // Fall back to the live rows in the snapshot: fewer (no closed tabs), but a
+                // picker that still lists what can be talked to.
+                Err(_) => self
+                    .snapshot()
+                    .sessions
+                    .iter()
+                    .map(|session| vikram_runtime::types::SessionSummary {
+                        id: session.id.clone(),
+                        title: session.title.clone(),
+                        model: session.model.clone(),
+                        messages: session.messages.len(),
+                        open: true,
+                        updated_ms: session.updated_ms,
+                    })
+                    .collect(),
+            },
         }
     }
 
