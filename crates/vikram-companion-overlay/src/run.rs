@@ -99,6 +99,7 @@ pub fn run<I: Iterator<Item = String>>(argv: I) -> ExitCode {
         // No runtime in this command either, so the face is read-only.
         control: None,
         capture: false,
+        web_url: None,
     };
     let started = Instant::now();
     match crate::surface::run(spec) {

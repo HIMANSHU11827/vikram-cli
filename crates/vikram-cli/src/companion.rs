@@ -180,6 +180,10 @@ pub struct CompanionArgs {
     /// Follow this link server instead of this process's own event bus.
     #[arg(long, value_name = "URL")]
     pub connect: Option<String>,
+    /// Where the web interface lives (`vikram web`): a bubble click opens it when no
+    /// terminal window can be focused, instead of spawning a new terminal.
+    #[arg(long, value_name = "URL")]
+    pub web_url: Option<String>,
     /// Stop after this many seconds; useful for a smoke run.
     #[arg(long, value_name = "SECS")]
     pub exit_after_secs: Option<u64>,
@@ -1275,6 +1279,7 @@ fn spec_for(
         voice: Some(voice),
         control,
         capture,
+        web_url: args.web_url.clone(),
     }
 }
 

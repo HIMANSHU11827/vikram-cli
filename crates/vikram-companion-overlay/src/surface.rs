@@ -170,6 +170,10 @@ pub struct Spec {
     /// Whether this host can capture the screen (`grim` is on `PATH`). The Look row is hidden
     /// when it is false rather than offering an action that cannot work.
     pub capture: bool,
+    /// Where the web interface lives, when the host runs one (`vikram web`): a bubble click
+    /// that cannot focus a terminal window opens this in the browser instead of spawning a
+    /// new terminal. `None` keeps the spawn fallback.
+    pub web_url: Option<String>,
 }
 
 /// What actually happened, for the caller to report.
@@ -375,6 +379,7 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
         voice: spec.voice,
         control: spec.control,
         capture: spec.capture,
+        web_url: spec.web_url,
         menu_visible: false,
         menu_left_at: None,
         composer: None,
@@ -696,6 +701,9 @@ struct Overlay {
     control: Option<Sender<Control>>,
     /// Whether the Look row is offered.
     capture: bool,
+    /// The web interface URL, when the host runs one: bubble-click handoff opens it when no
+    /// terminal window can be focused (see `Spec::web_url`).
+    web_url: Option<String>,
     /// The proximity menu, and the point the pointer last left it.
     menu_visible: bool,
     menu_left_at: Option<Instant>,
@@ -1047,16 +1055,46 @@ impl Overlay {
     fn handoff(&mut self) {
         match crate::hypr::focus_ancestor_window() {
             Ok(true) => {}
-            Ok(false) => self.spawn_terminal(),
+            Ok(false) => self.handoff_fallback(),
             Err(error) => {
-                eprintln!(
-                    "vikram-companion-overlay: cannot focus the terminal window ({error}); \
-                     opening a new one"
-                );
-                self.spawn_terminal();
+                eprintln!("vikram-companion-overlay: cannot focus the terminal window ({error})");
+                self.handoff_fallback();
             }
         }
         self.request_redraw();
+    }
+
+    /// No terminal window to focus: the web interface when this host runs one, else a new
+    /// terminal. The browser route is the quieter of the two for a host that already
+    /// serves pages.
+    fn handoff_fallback(&mut self) {
+        if let Some(url) = &self.web_url
+            && self.open_browser(url)
+        {
+            return;
+        }
+        self.spawn_terminal();
+    }
+
+    fn open_browser(&self, url: &str) -> bool {
+        let mut command = std::process::Command::new("xdg-open");
+        command
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        match command.spawn() {
+            Ok(_) => true,
+            Err(error) => {
+                eprintln!("vikram-companion-overlay: cannot open {url} ({error})");
+                false
+            }
+        }
     }
 
     fn spawn_terminal(&mut self) {
