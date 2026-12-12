@@ -4694,6 +4694,7 @@ dependencies = [
  "tungstenite",
  "vikram-contracts",
  "vikram-runtime",
+ "vikram-store",
 ]
 
 [[package]]
