@@ -184,7 +184,13 @@ impl TuiBackend {
     ) -> vikram_runtime::Result<String> {
         match self {
             Self::Local(handle) => handle.export_session(session, format),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => {
+                let spelling = match format {
+                    vikram_store::ExportFormat::Json => "json",
+                    vikram_store::ExportFormat::Markdown => "markdown",
+                };
+                client.export_session(session, spelling).map_err(hub_err)
+            }
         }
     }
 
@@ -194,8 +200,7 @@ impl TuiBackend {
     ) -> vikram_runtime::Result<vikram_runtime::compaction::CompactionReport> {
         match self {
             Self::Local(handle) => handle.compact_now(session),
-            // Compaction is host-local work; attached, there is nothing honest to report.
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => client.compact_now(session).map_err(hub_err),
         }
     }
 
@@ -230,7 +235,7 @@ impl TuiBackend {
     fn run_user_command(&self, session: &SessionId, command: String) -> vikram_runtime::Result<()> {
         match self {
             Self::Local(handle) => handle.run_user_command(session, command),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => client.run_user_command(session, &command).map_err(hub_err),
         }
     }
 
@@ -275,14 +280,16 @@ impl TuiBackend {
     ) -> vikram_runtime::Result<()> {
         match self {
             Self::Local(handle) => handle.pending_update(session, target, text),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => client
+                .pending_update(session, target, &text)
+                .map_err(hub_err),
         }
     }
 
     fn pending_remove(&self, session: &SessionId, target: &str) -> vikram_runtime::Result<()> {
         match self {
             Self::Local(handle) => handle.pending_remove(session, target),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => client.pending_remove(session, target).map_err(hub_err),
         }
     }
 
@@ -294,14 +301,14 @@ impl TuiBackend {
     ) -> vikram_runtime::Result<()> {
         match self {
             Self::Local(handle) => handle.pending_move(session, target, delta),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => client.pending_move(session, target, delta).map_err(hub_err),
         }
     }
 
     fn pending_flip(&self, session: &SessionId, target: &str) -> vikram_runtime::Result<()> {
         match self {
             Self::Local(handle) => handle.pending_flip(session, target),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => client.pending_flip(session, target).map_err(hub_err),
         }
     }
 
