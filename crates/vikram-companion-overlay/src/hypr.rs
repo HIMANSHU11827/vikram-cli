@@ -229,6 +229,100 @@ pub fn parse_event_line(line: &str) -> Option<Point> {
     }
 }
 
+/// One client window, as the handoff needs it: compositor address and owning pid.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientWindow {
+    pub address: String,
+    pub pid: u32,
+}
+
+/// Parse a `j/clients` reply: an array of window objects carrying at least `address` and
+/// `pid`. Anything malformed yields what did parse — a handoff that finds no window is a
+/// fallback, not a failure worth inventing.
+pub fn parse_clients(reply: &str) -> Vec<ClientWindow> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(reply) else {
+        return Vec::new();
+    };
+    let Some(list) = value.as_array() else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|client| {
+            let address = client.get("address")?.as_str()?.to_owned();
+            let pid = u32::try_from(client.get("pid")?.as_u64()?).ok()?;
+            Some(ClientWindow { address, pid })
+        })
+        .collect()
+}
+
+/// The ppid chain above `start`, nearest ancestor first. `read_stat` supplies
+/// `/proc/<pid>/stat` contents in production and canned ones in tests.
+pub fn ancestor_pids(start: u32, read_stat: impl Fn(u32) -> Option<String>) -> Vec<u32> {
+    let mut chain = Vec::new();
+    let mut pid = start;
+    // A healthy chain reaches init in a handful of hops; the cap is only a cycle guard.
+    for _ in 0..64 {
+        let Some(stat) = read_stat(pid) else { break };
+        // comm may contain spaces and parens; ppid is the second field after the last ')'.
+        let Some(rest) = stat.rsplit(')').next() else {
+            break;
+        };
+        let ppid = rest
+            .split_whitespace()
+            .nth(1)
+            .and_then(|field| field.parse::<u32>().ok());
+        let Some(ppid) = ppid else { break };
+        if ppid == 0 || ppid == pid || chain.contains(&ppid) {
+            break;
+        }
+        chain.push(ppid);
+        pid = ppid;
+    }
+    chain
+}
+
+fn proc_stat(pid: u32) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()
+}
+
+/// The window to focus for an ancestor chain: the nearest ancestor that owns a mapped
+/// window. The terminal emulator is that ancestor in both topologies (the TUI has no window
+/// of its own; it lives inside the terminal).
+pub fn pick_focus_address(clients: &[ClientWindow], ancestors: &[u32]) -> Option<String> {
+    ancestors.iter().find_map(|pid| {
+        clients
+            .iter()
+            .find(|client| client.pid == *pid)
+            .map(|client| client.address.clone())
+    })
+}
+
+fn command(socket: &Path, request: &str) -> io::Result<String> {
+    let mut stream = UnixStream::connect(socket)?;
+    stream.set_read_timeout(Some(REPLY_TIMEOUT))?;
+    stream.set_write_timeout(Some(REPLY_TIMEOUT))?;
+    stream.write_all(request.as_bytes())?;
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply)?;
+    Ok(reply)
+}
+
+/// Focus the window owned by the nearest ancestor process that has one (the terminal the
+/// interface runs inside). `Ok(false)` when no ancestor owns a window: the caller falls
+/// back to opening a new terminal rather than pretending.
+pub fn focus_ancestor_window() -> io::Result<bool> {
+    let hypr = Hyprland::detect()
+        .map_err(|err| io::Error::new(io::ErrorKind::NotFound, err.to_string()))?;
+    let socket = hypr.command_socket();
+    let clients = parse_clients(&command(&socket, "j/clients")?);
+    let ancestors = ancestor_pids(std::process::id(), proc_stat);
+    let Some(address) = pick_focus_address(&clients, &ancestors) else {
+        return Ok(false);
+    };
+    command(&socket, &format!("dispatch focuswindow address:{address}"))?;
+    Ok(true)
+}
+
 /// Ask Hyprland for the pointer position over the command socket.
 pub fn query_cursorpos(socket: &Path) -> io::Result<Point> {
     let mut stream = UnixStream::connect(socket)?;
@@ -651,6 +745,66 @@ mod tests {
 
     fn hyprland() -> Hyprland {
         Hyprland::from_env(Some("/run/user/1000".into()), Some("abc_1".into())).unwrap()
+    }
+
+    #[test]
+    fn clients_parse_to_address_and_pid() {
+        let reply = r#"[{"address":"0x5558","pid":4448},{"address":"0x5559","pid":5071},{}]"#;
+        assert_eq!(
+            parse_clients(reply),
+            vec![
+                ClientWindow {
+                    address: "0x5558".to_owned(),
+                    pid: 4448,
+                },
+                ClientWindow {
+                    address: "0x5559".to_owned(),
+                    pid: 5071,
+                },
+            ]
+        );
+        assert!(parse_clients("not json").is_empty());
+        assert!(parse_clients("{}").is_empty());
+    }
+
+    #[test]
+    fn ancestors_walk_the_ppid_chain_and_stop_at_init() {
+        let stats = [
+            "100 (vikram) S 90 100 100 0 -1 4194560",
+            "90 (sh) S 40 90 90 0 -1 4194560",
+            "40 (foot) S 1 40 40 0 -1 4194560",
+            "1 (systemd) S 0 1 1 0 -1 4194560",
+        ];
+        let chain = ancestor_pids(100, |pid| {
+            stats
+                .iter()
+                .find(|s| s.starts_with(&format!("{pid} ")))
+                .map(|s| (*s).to_owned())
+        });
+        assert_eq!(chain, vec![90, 40, 1]);
+        assert!(
+            ancestor_pids(999, |_| None).is_empty(),
+            "a pid with no stat has no ancestors"
+        );
+    }
+
+    #[test]
+    fn focus_picks_the_nearest_ancestor_with_a_window() {
+        let clients = vec![
+            ClientWindow {
+                address: "0xTERM".to_owned(),
+                pid: 40,
+            },
+            ClientWindow {
+                address: "0xOTHER".to_owned(),
+                pid: 777,
+            },
+        ];
+        assert_eq!(
+            pick_focus_address(&clients, &[90, 40, 1]).as_deref(),
+            Some("0xTERM")
+        );
+        assert_eq!(pick_focus_address(&clients, &[90, 1]), None);
     }
 
     #[test]
