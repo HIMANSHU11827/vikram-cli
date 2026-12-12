@@ -5,6 +5,7 @@
 //! folded away. Nothing is destroyed. A compacted session can still be asked for the original tool
 //! output, and a restart replays the same projection rather than reloading the whole transcript.
 
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
 use vikram_contracts::{Block, Message, RecordKind, Role, Trust};
@@ -65,7 +66,7 @@ impl CompactionPolicy {
 }
 
 /// What one fold did, in the terms the interface and the journal both need.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CompactionReport {
     pub folded: usize,
     pub kept: usize,

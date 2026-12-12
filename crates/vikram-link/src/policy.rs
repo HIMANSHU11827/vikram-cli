@@ -54,6 +54,17 @@ pub enum Action {
     AnswerQuestion,
     /// Dismiss a pending question without answering. Same reach as answering.
     DismissQuestion,
+    /// Edit the messages queued behind a running turn (rewrite, remove, reorder, flip).
+    /// Steering the conversation, so it carries submit's reach.
+    PendingEdit,
+    /// Run a user command (a slash expansion) in a session. Submitting by another name,
+    /// so it carries submit's reach.
+    RunUserCommand,
+    /// Compact a session's context on demand. Host work on one conversation: submit's reach.
+    CompactSession,
+    /// Export a session's transcript wholesale. Owner and root assistant only, like the
+    /// snapshot: a transcript leaving the machine is not a read-tier act.
+    ExportSession,
     ListApprovals,
     /// Answering an approval. `persist` is the difference between one decision and a durable rule.
     AnswerApproval {
@@ -91,6 +102,10 @@ impl Action {
             Action::RenameSession => "rename-session",
             Action::AnswerQuestion => "answer-question",
             Action::DismissQuestion => "dismiss-question",
+            Action::PendingEdit => "pending",
+            Action::RunUserCommand => "run-command",
+            Action::CompactSession => "compact",
+            Action::ExportSession => "export",
             Action::ListApprovals => "approvals",
             Action::AnswerApproval { persist: false } => "answer-approval",
             Action::AnswerApproval { persist: true } => "keep-approval",
@@ -123,6 +138,10 @@ impl Action {
             Action::RenameSession => "rename a session",
             Action::AnswerQuestion => "answer a question",
             Action::DismissQuestion => "dismiss a question",
+            Action::PendingEdit => "edit pending messages",
+            Action::RunUserCommand => "run a user command",
+            Action::CompactSession => "compact a session",
+            Action::ExportSession => "export a session transcript",
             Action::ListApprovals => "list approvals",
             Action::AnswerApproval { persist: false } => "answer an approval",
             Action::AnswerApproval { persist: true } => "keep an approval as a durable rule",
@@ -202,7 +221,10 @@ pub fn authorize(
         | Action::OpenSession
         | Action::Steer
         | Action::CloseSession
-        | Action::RenameSession => {
+        | Action::RenameSession
+        | Action::PendingEdit
+        | Action::RunUserCommand
+        | Action::CompactSession => {
             let Some(target) = target else {
                 return Err(forbidden(tier, action, "no session was named"));
             };
@@ -233,7 +255,8 @@ pub fn authorize(
         | Action::FireTrigger
         | Action::ListTriggers
         | Action::ReadSnapshot
-        | Action::ReadCatalogue => match tier {
+        | Action::ReadCatalogue
+        | Action::ExportSession => match tier {
             Tier::Admin | Tier::Main => Ok(()),
             _ => Err(forbidden(
                 tier,
@@ -392,7 +415,11 @@ mod tests {
 
     #[test]
     fn the_catalogue_shares_the_snapshots_gate() {
-        for action in [Action::ReadSnapshot, Action::ReadCatalogue] {
+        for action in [
+            Action::ReadSnapshot,
+            Action::ReadCatalogue,
+            Action::ExportSession,
+        ] {
             assert!(can("admin", action, None));
             assert!(can("main", action, None));
             assert!(!can("read", action, None), "titles are not for read tokens");
@@ -422,6 +449,9 @@ mod tests {
             Action::Steer,
             Action::CloseSession,
             Action::RenameSession,
+            Action::PendingEdit,
+            Action::RunUserCommand,
+            Action::CompactSession,
         ] {
             assert!(can("admin", action, Some(&root())));
             assert!(can("bots", action, Some(&bot())));

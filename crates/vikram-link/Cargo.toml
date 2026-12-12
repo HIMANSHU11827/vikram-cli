@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 vikram-contracts.workspace = true
 vikram-runtime.workspace = true
+vikram-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # The event bus is tokio's `broadcast` channel; matching its `try_recv` needs the crate in scope.

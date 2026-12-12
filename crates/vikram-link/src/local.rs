@@ -539,6 +539,83 @@ impl Client {
         Ok(())
     }
 
+    /// Rewrite one pending message (`target` as `pending_list` names it: `steer` or `q<n>`).
+    pub fn pending_update(
+        &self,
+        session: &SessionId,
+        target: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        let body = json!({ "op": "update", "target": target, "text": text });
+        self.pending(session, &body)
+    }
+
+    /// Remove one pending message.
+    pub fn pending_remove(&self, session: &SessionId, target: &str) -> Result<(), String> {
+        let body = json!({ "op": "remove", "target": target });
+        self.pending(session, &body)
+    }
+
+    /// Reorder one pending message by `delta` places.
+    pub fn pending_move(
+        &self,
+        session: &SessionId,
+        target: &str,
+        delta: isize,
+    ) -> Result<(), String> {
+        let body = json!({ "op": "move", "target": target, "delta": delta });
+        self.pending(session, &body)
+    }
+
+    /// Flip one pending message between steer and queue (or back).
+    pub fn pending_flip(&self, session: &SessionId, target: &str) -> Result<(), String> {
+        let body = json!({ "op": "flip", "target": target });
+        self.pending(session, &body)
+    }
+
+    fn pending(&self, session: &SessionId, body: &Value) -> Result<(), String> {
+        self.request("POST", &format!("/sessions/{session}/pending"), Some(body))?;
+        Ok(())
+    }
+
+    /// Run a user command in the session on the hosting runtime.
+    pub fn run_user_command(&self, session: &SessionId, command: &str) -> Result<(), String> {
+        let body = json!({ "command": command });
+        self.request(
+            "POST",
+            &format!("/sessions/{session}/run-command"),
+            Some(&body),
+        )?;
+        Ok(())
+    }
+
+    /// Compact the session's context on the hosting runtime and report what it did.
+    pub fn compact_now(
+        &self,
+        session: &SessionId,
+    ) -> Result<vikram_runtime::compaction::CompactionReport, String> {
+        let reply = self.request("POST", &format!("/sessions/{session}/compact"), None)?;
+        let report = reply
+            .get("report")
+            .cloned()
+            .ok_or_else(|| "the hub's compact reply has no `report`".to_owned())?;
+        serde_json::from_value(report).map_err(|e| format!("cannot read the compact report: {e}"))
+    }
+
+    /// Export a session's transcript (`json` or `markdown`) from the hosting runtime.
+    pub fn export_session(&self, session: &SessionId, format: &str) -> Result<String, String> {
+        let reply = self.request(
+            "GET",
+            &format!("/sessions/{session}/export?format={format}"),
+            None,
+        )?;
+        reply
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| "the hub's export reply has no `text`".to_owned())
+    }
+
     /// The live event stream. The thread ends when the stream closes, the hub goes away, or the
     /// receiver is dropped. A full queue parks the reader and lets the server's own lag accounting
     /// report the gap, exactly as the in-process feed does.

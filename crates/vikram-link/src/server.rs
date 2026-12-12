@@ -344,6 +344,9 @@ fn route_reads_body(method: &str, segments: &[&str]) -> bool {
             | ("POST", ["sessions", _, "steer"])
             | ("POST", ["sessions", _, "close"])
             | ("POST", ["sessions", _, "rename"])
+            | ("POST", ["sessions", _, "pending"])
+            | ("POST", ["sessions", _, "run-command"])
+            | ("POST", ["sessions", _, "compact"])
             | ("POST", ["link", "questions", _, "answer"])
             | ("POST", ["link", "questions", _, "dismiss"])
             | ("POST", ["sessions"])
@@ -553,6 +556,10 @@ fn route(request: &Request, shared: &Shared) -> Response {
             answer_question(shared, &auth, id, request)
         }
         ("POST", ["link", "questions", id, "dismiss"]) => dismiss_question(shared, &auth, id),
+        ("POST", ["sessions", id, "pending"]) => pending_edit(shared, &auth, id, request),
+        ("POST", ["sessions", id, "run-command"]) => run_user_command(shared, &auth, id, request),
+        ("POST", ["sessions", id, "compact"]) => compact(shared, &auth, id),
+        ("GET", ["sessions", id, "export"]) => export(shared, &auth, id, request),
         ("POST", ["sessions", id, "cancel"]) => cancel(shared, &auth, id),
         ("GET", ["link", "mode"]) => guarded(shared, &auth, Action::ReadMode, None, "mode", || {
             read_mode(shared)
@@ -1267,6 +1274,165 @@ fn dismiss_question(shared: &Shared, auth: &Auth, id: &str) -> Response {
         shared.handle.dismiss_question(id);
         Response::json(200, json!({"dismissed": true, "question": id}))
     })
+}
+
+#[derive(Deserialize)]
+struct PendingBody {
+    op: String,
+    target: String,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    delta: Option<isize>,
+}
+
+/// `POST /sessions/<id>/pending` — rewrite, remove, reorder or flip one message queued
+/// behind the running turn. One route for the four edits a queue panel offers.
+fn pending_edit(shared: &Shared, auth: &Auth, id: &str, request: &Request) -> Response {
+    let target = match target_for(shared, id) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    guarded(shared, auth, Action::PendingEdit, Some(&target), id, || {
+        let expected = json!({
+            "op": "update | remove | move | flip",
+            "target": "steer or q<index>, as pending_list names them",
+        });
+        let body: PendingBody = match request.json() {
+            Ok(body) => body,
+            Err(err) => {
+                return Response::json(400, json!({"error": err, "expected": expected}));
+            }
+        };
+        let session = SessionId::new(id);
+        let result = match body.op.as_str() {
+            "update" => match body.text {
+                Some(text) => shared.handle.pending_update(&session, &body.target, text),
+                None => {
+                    return Response::json(
+                        400,
+                        json!({"error": "`text` is required for op update", "expected": expected}),
+                    );
+                }
+            },
+            "remove" => shared.handle.pending_remove(&session, &body.target),
+            "move" => match body.delta {
+                Some(delta) => shared.handle.pending_move(&session, &body.target, delta),
+                None => {
+                    return Response::json(
+                        400,
+                        json!({"error": "`delta` is required for op move", "expected": expected}),
+                    );
+                }
+            },
+            "flip" => shared.handle.pending_flip(&session, &body.target),
+            _ => {
+                return Response::json(
+                    400,
+                    json!({"error": format!("unknown pending op `{}`", body.op), "expected": expected}),
+                );
+            }
+        };
+        match result {
+            Ok(()) => Response::json(200, json!({"session": id, "op": body.op})),
+            Err(err) => Response::json(409, json!({"error": err.to_string()})),
+        }
+    })
+}
+
+#[derive(Deserialize)]
+struct RunCommandBody {
+    command: String,
+}
+
+/// `POST /sessions/<id>/run-command` — run a user command in the session, exactly as the
+/// interactive prompt submits one.
+fn run_user_command(shared: &Shared, auth: &Auth, id: &str, request: &Request) -> Response {
+    let target = match target_for(shared, id) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    guarded(
+        shared,
+        auth,
+        Action::RunUserCommand,
+        Some(&target),
+        id,
+        || {
+            let body: RunCommandBody = match request.json() {
+                Ok(body) => body,
+                Err(err) => {
+                    return Response::json(
+                        400,
+                        json!({"error": err, "expected": {"command": "the user command to run"}}),
+                    );
+                }
+            };
+            if body.command.trim().is_empty() {
+                return Response::json(400, json!({"error": "`command` cannot be empty"}));
+            }
+            match shared
+                .handle
+                .run_user_command(&SessionId::new(id), body.command)
+            {
+                Ok(()) => Response::json(202, json!({"accepted": true, "session": id})),
+                Err(err) => Response::json(409, json!({"error": err.to_string()})),
+            }
+        },
+    )
+}
+
+/// `POST /sessions/<id>/compact` — fold the session's context now, and report what it did.
+fn compact(shared: &Shared, auth: &Auth, id: &str) -> Response {
+    let target = match target_for(shared, id) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    guarded(
+        shared,
+        auth,
+        Action::CompactSession,
+        Some(&target),
+        id,
+        || match shared.handle.compact_now(&SessionId::new(id)) {
+            Ok(report) => Response::json(200, json!({"session": id, "report": report})),
+            Err(err) => Response::json(409, json!({"error": err.to_string()})),
+        },
+    )
+}
+
+/// `GET /sessions/<id>/export?format=json|markdown` — the session's transcript as text,
+/// the same rendering `export_session` produces in process.
+fn export(shared: &Shared, auth: &Auth, id: &str, request: &Request) -> Response {
+    let target = match target_for(shared, id) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    guarded(
+        shared,
+        auth,
+        Action::ExportSession,
+        Some(&target),
+        id,
+        || {
+            let format = match request.query("format") {
+                None => vikram_store::ExportFormat::default(),
+                Some(spelling) => match vikram_store::ExportFormat::parse(spelling) {
+                    Some(format) => format,
+                    None => {
+                        return Response::json(
+                            400,
+                            json!({"error": format!("unknown export format `{spelling}`"), "expected": {"format": "json | markdown"}}),
+                        );
+                    }
+                },
+            };
+            match shared.handle.export_session(&SessionId::new(id), format) {
+                Ok(text) => Response::json(200, json!({"session": id, "text": text})),
+                Err(err) => Response::json(409, json!({"error": err.to_string()})),
+            }
+        },
+    )
 }
 
 /// `GET /triggers`: the hook names something subscribes to. No sink wired means the route exists
