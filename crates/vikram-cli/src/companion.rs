@@ -725,6 +725,11 @@ pub fn run(config: Config, args: CompanionArgs) -> Result<(), String> {
         let voice = VoiceLevels::shared();
         let capture = on_path("grim");
         if args.with_tui {
+            // Both surfaces attach when a hub is already live: booting a second runtime
+            // here would put this pairing on a different journal from every other surface.
+            if let Some(client) = crate::hub::attach() {
+                return shared_attached(config, args, mode, voice, capture, client);
+            }
             return shared(config, args, mode, voice, capture);
         }
         let decision = wiring(args.connect.as_deref());
@@ -969,8 +974,68 @@ fn shared(
         .map_err(|error| format!("cannot start the overlay thread: {error}"))?;
 
     let outcome = tokio.block_on(crate::terminal::run_with(config, runtime));
+    finish_shared(reported, outcome)
+}
 
-    // The screen belongs to this thread again, so what is owed about the overlay can be said.
+/// `--with-tui` against a live hub: both surfaces attach to the hosting runtime instead of
+/// booting a second one beside it. The overlay thread and the terminal share the hub client;
+/// the terminal attaches explicitly (`--attach` semantics) because this run promised one
+/// runtime for both surfaces, and the hub's is the one already serving them.
+#[cfg(target_os = "linux")]
+fn shared_attached(
+    config: Config,
+    args: CompanionArgs,
+    mode: CompanionMode,
+    voice: Arc<VoiceLevels>,
+    capture: bool,
+    client: HubClient,
+) -> Result<(), String> {
+    use vikram_companion_overlay::surface;
+
+    let tokio = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("cannot start the async runtime: {error}"))?;
+
+    println!("{ONE_RUNTIME} (attached to the hub runtime)");
+
+    let speech_cancel: SpeechCancel = Arc::new(std::sync::Mutex::new(None));
+    let control = match controller_hub(&client, &config, speech_cancel.clone()) {
+        Ok(control) => Some(control),
+        Err(error) => {
+            eprintln!("companion: {error}");
+            None
+        }
+    };
+    let spec = spec_for(
+        &args,
+        mode,
+        Source::Channel(client.events()?),
+        voice.clone(),
+        control,
+        capture,
+    );
+    if let Err(error) = speaker_hub(&client, voice, speech_cancel) {
+        eprintln!("companion: {error}");
+    }
+    let (report, reported) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("vikram-companion-overlay".to_owned())
+        .spawn(move || {
+            let _ = report.send(surface::run(spec).err().map(|error| error.to_string()));
+        })
+        .map_err(|error| format!("cannot start the overlay thread: {error}"))?;
+
+    let outcome = tokio.block_on(crate::terminal::run_session(config, None, false, true));
+    finish_shared(reported, outcome)
+}
+
+/// What `--with-tui` owes about its overlay thread once the terminal hands the screen back.
+#[cfg(target_os = "linux")]
+fn finish_shared(
+    reported: std::sync::mpsc::Receiver<Option<String>>,
+    outcome: Result<(), String>,
+) -> Result<(), String> {
     match reported.try_recv() {
         // It left the screen on its own: nothing to add.
         Ok(None) => outcome,
