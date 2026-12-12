@@ -813,6 +813,19 @@ const DUMMY_SALT: &str = "00000000000000000000000000000000";
 const DUMMY_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 fn login<S: Write>(stream: &mut S, request: &Request, state: &State) -> Result<(), String> {
+    // Signing in sets a cookie, so a foreign page must not be able to do it for a victim: the
+    // console's other mutating routes already check the Origin, and login was the one that did
+    // not. A browser that sends no Origin (curl, the test client) still signs in.
+    if !origin_allowed(request, state) {
+        return write_response(
+            stream,
+            403,
+            "Forbidden",
+            "text/plain; charset=utf-8",
+            &[],
+            b"origin not allowed\n",
+        );
+    }
     let username = request.form("username").unwrap_or_default();
     let password = request.form("password").unwrap_or_default();
     let credential = state
@@ -901,21 +914,57 @@ fn cookie_value<'a>(header: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
+/// The session behind this request's cookie, or `None` when it is expired, gone, or no longer
+/// backed by an account. The store is authoritative: a cookie records who signed in, not what
+/// the account is now. A role change, a password reset or a removal therefore takes effect on the
+/// next request instead of at cookie expiry, and the role used to gate `/admin` is always the
+/// current one.
 fn session_for(request: &Request, state: &State) -> Option<Session> {
     let sid = cookie_value(request.header("cookie")?, COOKIE)?;
     let now = vikram_runtime::types::now_ms();
+    let session = {
+        let mut sessions = state
+            .sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match sessions.get(sid) {
+            Some(session) if session.expires_ms > now => session.clone(),
+            Some(_) => {
+                sessions.remove(sid);
+                return None;
+            }
+            None => return None,
+        }
+    };
+    let user = match state
+        .store
+        .get_user(&vikram_contracts::UserId::new(session.user.clone()))
+    {
+        Ok(Some(user)) => user,
+        // Fail closed: a store that cannot answer or an account that is gone ends the session.
+        // An operator who removed the account (from the console or the local CLI) expects the
+        // browser to lose it too.
+        Ok(None) | Err(_) => {
+            let mut sessions = state
+                .sessions
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            sessions.remove(sid);
+            return None;
+        }
+    };
+    let refreshed = Session {
+        user: session.user,
+        name: user.name,
+        role: user.role,
+        expires_ms: session.expires_ms,
+    };
     let mut sessions = state
         .sessions
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    match sessions.get(sid) {
-        Some(session) if session.expires_ms > now => Some(session.clone()),
-        Some(_) => {
-            sessions.remove(sid);
-            None
-        }
-        None => None,
-    }
+    sessions.insert(sid.to_owned(), refreshed.clone());
+    Some(refreshed)
 }
 
 fn write_redirect<S: Write>(stream: &mut S, location: &str) -> Result<(), String> {
@@ -1003,6 +1052,28 @@ fn admin_account<S: Write>(stream: &mut S, request: &Request, state: &State) -> 
     }
 }
 
+/// End every browser session belonging to `user`. The next request on that cookie signs in again.
+fn revoke_sessions(state: &State, user: &str) {
+    let mut sessions = state
+        .sessions
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    sessions.retain(|_, session| session.user != user);
+}
+
+/// Kill the account's terminal, if it has one. Used when a change makes the running child wrong
+/// (a new role posture) or impossible (the account is gone).
+fn drop_pty(state: &State, user: &str) {
+    let removed = state
+        .ptys
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .remove(user);
+    if let Some(pty) = removed {
+        pty.kill();
+    }
+}
+
 fn admin_account_action(
     action: &str,
     request: &Request,
@@ -1072,6 +1143,9 @@ fn admin_account_action(
                     now,
                 )
                 .map_err(|_| "store")?;
+            // The old password may be why the reset was needed. Every browser session for the
+            // account signs in again with the new one.
+            revoke_sessions(state, user.id.as_str());
             Ok("password")
         }
         "role" => {
@@ -1081,10 +1155,25 @@ fn admin_account_action(
                 _ => return Err("role"),
             };
             let id = vikram_contracts::UserId::new(field("id"));
+            let users = state.store.list_users().map_err(|_| "store")?;
+            let target = users.iter().find(|user| user.id == id).ok_or("account")?;
+            // Demoting yourself would take away the console you are using; removal refuses the
+            // same thing for the same reason.
+            if id.as_str() == session.user && role != target.role {
+                return Err("self");
+            }
+            let owners = users.iter().filter(|user| user.role == "owner").count();
+            if target.role == "owner" && role != "owner" && owners <= 1 {
+                return Err("last-owner");
+            }
             state
                 .store
                 .set_user_role(&id, role, now)
                 .map_err(|_| "account")?;
+            // The role picks the child's posture (`--permission`), so the running terminal keeps
+            // the old one until it exits. End it; the next tab opens at the new posture.
+            revoke_sessions(state, id.as_str());
+            drop_pty(state, id.as_str());
             Ok("role")
         }
         "remove" => {
@@ -1099,14 +1188,8 @@ fn admin_account_action(
                 return Err("last-owner");
             }
             state.store.delete_user(&id).map_err(|_| "store")?;
-            let removed = state
-                .ptys
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .remove(id.as_str());
-            if let Some(pty) = removed {
-                pty.kill();
-            }
+            revoke_sessions(state, id.as_str());
+            drop_pty(state, id.as_str());
             Ok("removed")
         }
         _ => Err("action"),
@@ -1245,8 +1328,8 @@ fn notice_text(query: &str) -> Option<String> {
         ("err", "password") => "The password must be at least 8 characters.",
         ("err", "role") => "Choose a valid role.",
         ("err", "account") => "That account no longer exists.",
-        ("err", "self") => "You cannot remove the account you are signed in with.",
-        ("err", "last-owner") => "The last owner cannot be removed.",
+        ("err", "self") => "You cannot remove or demote the account you are signed in with.",
+        ("err", "last-owner") => "The last owner cannot be removed or demoted.",
         ("err", "mode") => "Choose owner, team, or users.",
         ("err", "server") => "Those server settings are not valid together.",
         ("err", "action") => "Unknown action.",
@@ -1971,8 +2054,25 @@ fn bridge<S: WebStream>(
         let _ = socket.send(tungstenite::Message::Binary(snapshot.into()));
     }
 
+    // A removal or role change made from another process (the local CLI) cannot kill this
+    // socket the way the console does, so the bridge re-reads the account every few seconds and
+    // hangs up when it is gone or changed role. The console path also kills the PTY, which ends
+    // the socket immediately; this covers the rest.
+    let mut checked_at = std::time::Instant::now();
     let mut open = true;
     while open && !state.stop.load(Ordering::Relaxed) {
+        if checked_at.elapsed() >= Duration::from_secs(5) {
+            checked_at = std::time::Instant::now();
+            let current = state
+                .store
+                .get_user(&vikram_contracts::UserId::new(session.user.clone()))
+                .ok()
+                .flatten();
+            let still_valid = current.is_some_and(|user| user.role == session.role);
+            if !still_valid {
+                break;
+            }
+        }
         let mut drained = false;
         loop {
             match incoming.try_recv() {
@@ -2634,6 +2734,157 @@ mod web_tests {
             String::from_utf8_lossy(&seen)
         );
         let _ = socket.close(None);
+    }
+
+    fn user_id(fixture: &Fixture, name: &str) -> vikram_contracts::UserId {
+        fixture
+            .store
+            .find_user_by_name(name)
+            .expect("store")
+            .unwrap_or_else(|| panic!("{name} exists"))
+            .id
+    }
+
+    fn shows_login(response: &str) -> bool {
+        response.contains("action=\"/auth\"")
+    }
+
+    #[test]
+    fn a_role_change_applies_to_a_live_cookie() {
+        let fixture = fixture_mode("cat", UsageMode::Team);
+        add_user(&fixture.store, "alice", "user", "alice-password");
+        let addr = fixture.running.addr();
+        let alice = cookie_from(&login(addr, "alice", "alice-password"));
+
+        // A user may sign in but not administer.
+        assert!(get(addr, "/admin", Some(&alice)).starts_with("HTTP/1.1 403"));
+
+        let id = user_id(&fixture, "alice");
+        fixture.store.set_user_role(&id, "owner", 1).expect("role");
+        // The store is authoritative, so the promotion lands on the next request rather than
+        // when the cookie expires.
+        let promoted = get(addr, "/admin", Some(&alice));
+        assert!(promoted.starts_with("HTTP/1.1 200"), "{promoted}");
+
+        fixture.store.set_user_role(&id, "user", 2).expect("role");
+        let demoted = get(addr, "/admin", Some(&alice));
+        assert!(demoted.starts_with("HTTP/1.1 403"), "{demoted}");
+    }
+
+    #[test]
+    fn a_password_reset_ends_the_accounts_sessions() {
+        let fixture = fixture_mode("cat", UsageMode::Team);
+        add_user(&fixture.store, "alice", "user", "alice-password");
+        let addr = fixture.running.addr();
+        let alice = cookie_from(&login(addr, "alice", "alice-password"));
+        assert!(!shows_login(&get(addr, "/", Some(&alice))));
+
+        let owner = signed_in(addr);
+        let id = user_id(&fixture, "alice");
+        let response = post_admin(
+            addr,
+            "/admin/account",
+            &owner,
+            &format!("action=passwd&id={}&password=new-password", id.as_str()),
+        );
+        assert!(response.contains("ok=password"), "{response}");
+
+        assert!(
+            shows_login(&get(addr, "/", Some(&alice))),
+            "a reset signs the old session out"
+        );
+    }
+
+    #[test]
+    fn a_removed_account_loses_its_terminal_without_a_console_visit() {
+        let fixture = fixture_mode("cat", UsageMode::Team);
+        add_user(&fixture.store, "alice", "user", "alice-password");
+        let addr = fixture.running.addr();
+        let alice = cookie_from(&login(addr, "alice", "alice-password"));
+        assert!(!shows_login(&get(addr, "/", Some(&alice))));
+
+        // The local CLI deletes the row in another process; no session map is touched.
+        let id = user_id(&fixture, "alice");
+        fixture.store.delete_user(&id).expect("remove");
+
+        assert!(
+            shows_login(&get(addr, "/", Some(&alice))),
+            "a deleted account cannot keep a browser session"
+        );
+    }
+
+    #[test]
+    fn a_deleted_accounts_open_terminal_closes() {
+        let fixture = fixture_mode("cat", UsageMode::Team);
+        add_user(&fixture.store, "alice", "user", "alice-password");
+        let addr = fixture.running.addr();
+        let alice = cookie_from(&login(addr, "alice", "alice-password"));
+        let mut socket = websocket(addr, &alice, None);
+        socket
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("timeout");
+
+        let id = user_id(&fixture, "alice");
+        fixture.store.delete_user(&id).expect("remove");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let mut closed = false;
+        let mut buffer = [0u8; 1024];
+        while std::time::Instant::now() < deadline {
+            match socket.read(&mut buffer) {
+                Ok(0) => {
+                    closed = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(_) => {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        assert!(closed, "the terminal hangs up once the account is deleted");
+    }
+
+    #[test]
+    fn a_foreign_origin_cannot_sign_a_browser_in() {
+        let fixture = fixture("cat");
+        let addr = fixture.running.addr();
+        let body = "username=vikram&password=test-password";
+        let response = raw(
+            addr,
+            &format!(
+                "POST /auth HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://evil.example\r\n\
+                 Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+        assert!(
+            !response.to_ascii_lowercase().contains("set-cookie"),
+            "no cookie is minted for a foreign origin: {response}"
+        );
+    }
+
+    #[test]
+    fn the_signed_in_owner_cannot_demote_itself() {
+        let fixture = fixture("cat");
+        let addr = fixture.running.addr();
+        let owner = signed_in(addr);
+        let id = user_id(&fixture, "vikram");
+        let response = post_admin(
+            addr,
+            "/admin/account",
+            &owner,
+            &format!("action=role&id={}&role=user", id.as_str()),
+        );
+        assert!(response.contains("err=self"), "{response}");
+        let user = fixture.store.get_user(&id).expect("store").expect("user");
+        assert_eq!(user.role, "owner", "the console still has an owner");
     }
 
     #[test]

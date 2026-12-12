@@ -133,9 +133,15 @@ reach a server listening on your machine.
   16-byte salt, `0600`). The password itself is never written.
 - **Sessions**: a successful login mints a random 32-byte session id, kept in memory, sent as an
   `HttpOnly`, `SameSite=Strict` cookie (`Secure` under TLS or `--trust-proxy`) with a 7-day expiry.
+  Every request re-reads the account from the store, so a password reset, a role change or a
+  removal (from the console or the local CLI) ends the old session at its next request. The
+  console drops that account's sessions immediately, kills its terminal on a role change or
+  removal, and an open terminal re-checks its account every five seconds.
 - **Guessing**: a failed login waits 250 ms, and an unknown username still pays the same PBKDF2
   cost, so the form does not reveal which half was wrong.
-- **Console**: owner-only, behind the same session; POSTs also pass the `Origin` allow-list.
+- **Console**: owner-only, behind the same session; POSTs also pass the `Origin` allow-list, as
+  does `/auth`, so a foreign page cannot sign a browser in as itself. The last owner cannot be
+  removed or demoted, and you cannot remove or demote the account you are signed in with.
 - **Transport**: loopback by default; public only with TLS or a trusted proxy.
 - **Assets**: xterm.js, its CSS and the fit addon are vendored into the binary (MIT, pinned version
   and checksums in `crates/vikram-cli/assets/README.md`).
