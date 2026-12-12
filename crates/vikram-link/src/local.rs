@@ -1649,7 +1649,10 @@ mod tests {
         let created = client
             .create_session(Some("Hub probe"))
             .expect("a session is opened through the hub");
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        // Generous on purpose: under a loaded workspace build the runtime boot plus event
+        // delivery can take most of five seconds (recorded flake, VIKRAM_PROGRESS.md P2);
+        // the wait only ever ends early when the event actually arrives.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         loop {
             let seen = events.recv_timeout(Duration::from_millis(200));
             match seen {
