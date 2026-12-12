@@ -63,7 +63,11 @@ On server shutdown every child is killed.
 
 Each account gets its own home under `$VIKRAM_HOME/accounts/<user-id>/`, its own `workspace/`, and a
 copy of the provider settings (`config.json`, `.env`) on first use. Sessions, memory, kanban and
-workspace files written by one account are not visible to another through Vikram.
+workspace files written by one account are not visible to another through Vikram. The home and
+workspace are `0700` and the copied settings `0600`, the same rule a runtime home follows, so other
+OS users cannot read them. An account's terminal also does not inherit the operator's
+`VIKRAM_LINK_TOKEN` or `VIKRAM_HUB` switch: it may not reach the operator's hub credential, and a
+stray switch in the server's environment cannot turn the account's own hub off.
 
 This is separation of Vikram's state, **not an OS sandbox**: every account's TUI still runs as the
 same host user, so a shell command can read anything that user can read. Real containment needs a

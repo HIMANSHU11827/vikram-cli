@@ -1794,10 +1794,26 @@ impl PtySession {
 /// This is separation of Vikram's state, not an OS sandbox: a shell command still runs as the host
 /// user.
 fn account_home(state: &State, session: &Session) -> PathBuf {
-    let base = vikram_runtime::config::vikram_home();
-    let home = state.accounts_root.join(&session.user);
+    account_home_in(
+        &vikram_runtime::config::vikram_home(),
+        &state.accounts_root,
+        &session.user,
+    )
+}
+
+fn account_home_in(base: &Path, accounts_root: &Path, user: &str) -> PathBuf {
+    let home = accounts_root.join(user);
     let workspace = home.join("workspace");
     let _ = std::fs::create_dir_all(&workspace);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // The same rule `ensure_home` applies to a runtime home: the account's state and the
+        // files its tools write are its own. Both directories are re-tightened on every call so
+        // an account home left group/world-readable by an older build is repaired.
+        let _ = std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o700));
+    }
     for name in ["config.json", ".env"] {
         let from = base.join(name);
         let to = home.join(name);
@@ -1836,6 +1852,12 @@ fn spawn_pty(
     command.env("VIKRAM_WEB_USER", &session.name);
     command.env("VIKRAM_WEB_ROLE", &session.role);
     command.env("VIKRAM_HOME", &home);
+    // `vikram web` may itself have been started from a shell holding the operator's link
+    // credential or a hub switch. An account must not inherit either: the token reaches the
+    // owner-admin routes of whatever hub this server is attached to, and `VIKRAM_HUB=0` would
+    // silently turn the account's own hub off.
+    command.env_remove("VIKRAM_LINK_TOKEN");
+    command.env_remove("VIKRAM_HUB");
     command.cwd(home.join("workspace"));
     let child = pair
         .slave
@@ -2612,5 +2634,55 @@ mod web_tests {
             String::from_utf8_lossy(&seen)
         );
         let _ = socket.close(None);
+    }
+
+    #[test]
+    fn each_account_home_is_separate_and_private() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let operator = directory.path().join("operator-home");
+        let accounts = directory.path().join("accounts");
+        std::fs::create_dir_all(&operator).expect("operator home");
+        std::fs::write(operator.join("config.json"), "{\"model\":\"m\"}\n").expect("config");
+        std::fs::write(operator.join(".env"), "OPENAI_API_KEY=operator-key\n").expect("env");
+
+        let alice = account_home_in(&operator, &accounts, "alice");
+        let bob = account_home_in(&operator, &accounts, "bob");
+
+        assert_ne!(alice, bob, "two accounts never share a home");
+        assert!(alice.join("workspace").is_dir());
+        assert!(bob.join("workspace").is_dir());
+        // Provider settings are copied into the account's own home, not borrowed from the
+        // operator's: a later rotation on the operator side does not rewrite an account's file.
+        assert!(alice.join("config.json").is_file());
+        assert!(alice.join(".env").is_file());
+        std::fs::write(operator.join("config.json"), "{\"model\":\"rotated\"}\n").expect("rotate");
+        let kept = std::fs::read_to_string(alice.join("config.json")).expect("kept");
+        assert!(
+            kept.contains("\"m\""),
+            "the copy is one-time, not a live link: {kept}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &Path| {
+                std::fs::metadata(path)
+                    .expect("metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777
+            };
+            for home in [&alice, &bob] {
+                assert_eq!(mode(home), 0o700, "the account home is private");
+                assert_eq!(mode(&home.join("workspace")), 0o700);
+                assert_eq!(mode(&home.join("config.json")), 0o600);
+                assert_eq!(mode(&home.join(".env")), 0o600);
+            }
+            // An older build left the home readable; the next spawn repairs it.
+            std::fs::set_permissions(&alice, std::fs::Permissions::from_mode(0o755))
+                .expect("widen");
+            account_home_in(&operator, &accounts, "alice");
+            assert_eq!(mode(&alice), 0o700, "a stale mode is tightened again");
+        }
     }
 }
