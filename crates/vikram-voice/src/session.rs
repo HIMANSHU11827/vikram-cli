@@ -7,7 +7,7 @@ use crate::helpers::{
 };
 use crate::piper::{ResidentError, ResidentPiper};
 use crate::player::DevicePlayer;
-use crate::vad::{detect_speech, is_loud};
+use crate::vad::{chunk_rms, detect_speech, is_loud};
 use crate::webspeech::WebSpeechRecognizer;
 use crate::{
     AsrEngine, Result, StageStatus, SttProvider, TtsProvider, VoiceConfig, VoiceError, VoiceStatus,
@@ -1414,7 +1414,22 @@ where
     /// produces for the same audio, because the take is trimmed and transcribed by the same code.
     /// Captioning is best effort: an engine that cannot caption, or a model that is not on disk,
     /// costs the captions, never the turn.
-    pub fn listen_live<F: FnMut(&str)>(&mut self, mut on_partial: F) -> Result<Option<String>>
+    pub fn listen_live<F: FnMut(&str)>(&mut self, on_partial: F) -> Result<Option<String>>
+    where
+        R: Captioner,
+    {
+        self.listen_live_tapped(on_partial, |_| {})
+    }
+
+    /// [`Self::listen_live`] with a level tap: `on_level` hears the RMS of every chunk as it
+    /// arrives, before any caption gating, so a caller can react to energy mid-take (the
+    /// companion's barge-in) instead of learning about speech only from partial text. A
+    /// recognizer that does not capture local audio never fires it.
+    pub fn listen_live_tapped<F: FnMut(&str), G: FnMut(f32)>(
+        &mut self,
+        mut on_partial: F,
+        mut on_level: G,
+    ) -> Result<Option<String>>
     where
         R: Captioner,
     {
@@ -1424,7 +1439,7 @@ where
             return self.listen_once();
         }
         self.phase = VoicePhase::Capturing;
-        let turn = self.listen_live_turn(&mut on_partial);
+        let turn = self.listen_live_turn(&mut on_partial, &mut on_level);
         if turn.is_err() {
             self.phase = VoicePhase::Idle;
         }
@@ -1503,7 +1518,11 @@ where
         turn
     }
 
-    fn listen_live_turn(&mut self, on_partial: &mut dyn FnMut(&str)) -> Result<Option<String>>
+    fn listen_live_turn(
+        &mut self,
+        on_partial: &mut dyn FnMut(&str),
+        on_level: &mut dyn FnMut(f32),
+    ) -> Result<Option<String>>
     where
         R: Captioner,
     {
@@ -1537,6 +1556,7 @@ where
         let mut caption_due = Instant::now();
         let mut caption_error: Option<String> = None;
         let pcm = source.record_streaming(max_ms, cancel, &mut |chunk: &[i16]| {
+            on_level(chunk_rms(chunk));
             buffer.extend_from_slice(chunk);
             if caption_error.is_some() {
                 return;

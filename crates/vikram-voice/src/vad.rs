@@ -7,6 +7,23 @@
 
 const FRAME_MS: u64 = 10;
 
+/// RMS level of one arriving chunk, on the same 0..=1 scale `frame_rms` frames use. The
+/// barge-in listen path reads levels chunk by chunk while a reply plays; a chunk is the
+/// capture source's own quantum, so this is a level envelope, not a speech decision.
+pub fn chunk_rms(pcm: &[i16]) -> f32 {
+    if pcm.is_empty() {
+        return 0.0;
+    }
+    let sum: f64 = pcm
+        .iter()
+        .map(|sample| {
+            let value = *sample as f64 / i16::MAX as f64;
+            value * value
+        })
+        .sum();
+    (sum / pcm.len() as f64).sqrt() as f32
+}
+
 fn frame_rms(pcm: &[i16], frame: usize) -> Vec<f32> {
     pcm.chunks(frame)
         .map(|chunk| {

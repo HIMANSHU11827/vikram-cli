@@ -43,7 +43,7 @@ pub use session::{
     AudioSource, Captioner, HelperPlayer, HelperSource, HelperSynth, Player, Recognizer,
     Synthesizer, VoiceRecognizer, VoiceSession, VoiceSynth, pick_voice, piper_voices, spoken_text,
 };
-pub use vad::{detect_speech, is_silent, noise_floor, speech_gate, trim_silence};
+pub use vad::{chunk_rms, detect_speech, is_silent, noise_floor, speech_gate, trim_silence};
 /// The download types the CLI needs to pull a model by name: `Hub` and its `Quant`.
 pub use wavo::hub::{Hub, Quant};
 pub use webspeech::{
@@ -371,6 +371,11 @@ pub struct VoiceConfig {
     pub min_speech_ms: u64,
     /// How far above the measured noise floor a frame must sit to count as voiced.
     pub floor_ratio: f32,
+    /// Energy-triggered barge-in (companion only): sustained microphone energy over a
+    /// playing reply stops the playback and the take becomes the next turn. Opt-in because
+    /// on open speakers the microphone hears the reply itself, which no energy gate can
+    /// tell from the operator — headphones are the honest use. Default off.
+    pub barge_in: bool,
     /// Input device name, matched case-insensitively against cpal's list. None = default.
     pub input_device: Option<String>,
     /// Output device name. None = default.
@@ -425,6 +430,7 @@ impl Default for VoiceConfig {
             hangover_ms: 200,
             min_speech_ms: 250,
             floor_ratio: 2.5,
+            barge_in: false,
             input_device: None,
             output_device: None,
         }
