@@ -18,6 +18,7 @@ pub mod irc;
 pub mod line;
 pub mod matrix;
 pub mod mattermost;
+mod md5;
 pub mod ntfy;
 pub mod photon;
 pub mod qqbot;
