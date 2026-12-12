@@ -371,49 +371,49 @@ impl TuiBackend {
     ) -> vikram_runtime::Result<BotId> {
         match self {
             Self::Local(handle) => handle.bot_create(name, role, description),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => client.bot_create(name, role, description).map_err(hub_err),
         }
     }
 
     fn bot_rename(&self, id: &BotId, name: &str) -> vikram_runtime::Result<()> {
         match self {
             Self::Local(handle) => handle.bot_rename(id, name),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => client.bot_rename(id, name).map_err(hub_err),
         }
     }
 
     fn bot_set_role(&self, id: &BotId, role: &str) -> vikram_runtime::Result<()> {
         match self {
             Self::Local(handle) => handle.bot_set_role(id, role),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => client.bot_set_role(id, role).map_err(hub_err),
         }
     }
 
     fn bot_set_soul(&self, id: &BotId, soul: &str) -> vikram_runtime::Result<()> {
         match self {
             Self::Local(handle) => handle.bot_set_soul(id, soul),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => client.bot_set_soul(id, soul).map_err(hub_err),
         }
     }
 
     fn bot_delete(&self, id: &BotId) -> vikram_runtime::Result<()> {
         match self {
             Self::Local(handle) => handle.bot_delete(id),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => client.bot_delete(id).map_err(hub_err),
         }
     }
 
     fn bot_chat(&self, id: &BotId) -> vikram_runtime::Result<SessionId> {
         match self {
             Self::Local(handle) => handle.bot_chat(id),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => client.bot_chat(id).map_err(hub_err),
         }
     }
 
     fn bot_new_chat(&self, id: &BotId) -> vikram_runtime::Result<SessionId> {
         match self {
             Self::Local(handle) => handle.bot_new_chat(id),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => client.bot_new_chat(id).map_err(hub_err),
         }
     }
 
@@ -427,21 +427,31 @@ impl TuiBackend {
     fn control_bot(&self, id: &BotId, control: BotControl) -> vikram_runtime::Result<()> {
         match self {
             Self::Local(handle) => handle.control_bot(id, control),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => {
+                let spelling = match control {
+                    BotControl::Pause => "pause",
+                    BotControl::Resume => "resume",
+                    BotControl::Stop => "stop",
+                };
+                client.control_bot(id, spelling).map_err(hub_err)
+            }
         }
     }
 
     fn hive_roster_create(&self, name: impl Into<String>) -> vikram_runtime::Result<()> {
         match self {
             Self::Local(handle) => handle.hive_roster_create(name),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => {
+                let name = name.into();
+                client.hive_roster_create(&name).map_err(hub_err)
+            }
         }
     }
 
     fn hive_roster_list(&self) -> Vec<vikram_runtime::hive_roster::HiveRoster> {
         match self {
             Self::Local(handle) => handle.hive_roster_list(),
-            Self::Hub(_) => Vec::new(),
+            Self::Hub(client) => client.hive_roster_list().unwrap_or_default(),
         }
     }
 
@@ -451,7 +461,10 @@ impl TuiBackend {
     ) -> Option<vikram_runtime::hive_roster::HiveRoster> {
         match self {
             Self::Local(handle) => handle.hive_roster_get(name),
-            Self::Hub(_) => None,
+            Self::Hub(client) => {
+                let name = name.into();
+                client.hive_roster_get(&name).ok().flatten()
+            }
         }
     }
 
@@ -462,14 +475,22 @@ impl TuiBackend {
     ) -> vikram_runtime::Result<()> {
         match self {
             Self::Local(handle) => handle.hive_roster_remove_member(roster, bot),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => {
+                let roster = roster.into();
+                client
+                    .hive_roster_remove_member(&roster, &bot)
+                    .map_err(hub_err)
+            }
         }
     }
 
     fn hive_roster_delete(&self, name: impl Into<String>) -> vikram_runtime::Result<()> {
         match self {
             Self::Local(handle) => handle.hive_roster_delete(name),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => {
+                let name = name.into();
+                client.hive_roster_delete(&name).map_err(hub_err)
+            }
         }
     }
 
@@ -481,8 +502,11 @@ impl TuiBackend {
     }
 
     fn complete_task(&self, id: &str, state: vikram_runtime::types::TaskState) {
-        if let Self::Local(handle) = self {
-            handle.complete_task(id, state);
+        match self {
+            Self::Local(handle) => handle.complete_task(id, state),
+            Self::Hub(client) => {
+                let _ = client.complete_task(id, &state);
+            }
         }
     }
 
@@ -886,7 +910,7 @@ async fn run_with_launch(
     if !backend.is_local() {
         app.push_notice(
             NoticeLevel::Info,
-            "attached to the hub runtime; bots, hives, skills, plugins, memory and tool \
+            "attached to the hub runtime; skills, plugins, memory, tool and provider \
              panels are unavailable while attached",
         );
     }
