@@ -103,7 +103,15 @@ appears above it with two rows:
 While the runtime is blocked on an approval, the card becomes **Allow** / **Deny** / **Stop turn**
 with the verb in its title (`allow fs.write?`). Answering from the sphere is the same decision the
 TUI would send, and the card disappears when the runtime reports it resolved — whichever surface
-answered it.
+answered it. Approvals queue oldest first, and the bubble shows that oldest one whole: the verb,
+the resource it would touch, and the runtime's reason, in place of the running caption until it is
+answered.
+
+A click on the bubble is the way into the full interface. It asks Hyprland for the window running
+the terminal this overlay was started from and focuses the nearest ancestor (the terminal, not the
+shell inside the overlay) so the same session continues there. With no terminal window to focus it
+opens the web interface when the host passed `--web-url` (see `vikram companion --help`), and only
+then spawns a new terminal.
 
 The menu hides again 1.5 s after the pointer leaves, and the sphere stays click-through everywhere
 except the sphere and the menu rows. On compositors without a global pointer query (anything other
@@ -129,17 +137,20 @@ binary follow somebody else's feed, so they are read-only and show no menu.
 - **Reactions.** A successful tool bounces the sphere; a failed or cancelled turn dims the panel for
   120 ms. Moods change the sphere's motion, level and heart as events stream in — they never change
   the palette.
-- **Click-through except the sphere.** The `.wl_region` input region is the sphere's grab disc (its
-  radius plus a 6 px margin, the top 12 px clipped so the bubble tail stays click-through); every
-  other pixel, panels included, falls through.
+- **Click-through except the interactive parts.** The `.wl_region` input region is the sphere's
+  grab disc (its radius plus a 6 px margin, the top 12 px clipped so the bubble tail stays
+  click-through) plus, while they are drawn, the menu rows, the bubble and the card's close cross.
+  Every other pixel of the panel falls through, so the card never blocks the window beneath it.
 
 ## What is partial, and where it stops
 
-- **The bubble and card draw, but nothing acts on them.** `panel.rs` composes one bubble and at most
-  one card; their hit rects are returned and no code consumes them. The overlay takes no keyboard
-  input, so Esc unwinds nothing.
-- **No audio.** `speaking` and `listening` are always zero in this build; nothing decodes audio, so
-  the bubble's equalizer sits flat. The renderer supports it; no caller feeds it.
+- **Keyboard is the composer only.** The overlay takes typed text while the composer is open;
+  there is no global shortcut, and Esc closes the composer rather than unwinding a turn (Stop turn
+  does that). Clicks act on the sphere, the menu rows, the bubble and the card's close cross.
+- **Audio needs `vikram companion`.** The voice envelopes are fed by that command, which owns the
+  microphone and speaker, so the equalizer moves and the menu can offer Stop turn & speech. A
+  `--connect` run and the standalone `vikram-companion-overlay` binary take no audio and draw a
+  flat equalizer.
 - **No liveness coupling.** The sphere does not know whether the daemon is awake, dozing or asleep.
   The overlay has its own idle clock (`presence.rs`), which is a rendering timer, not the daemon's
   presence state.
