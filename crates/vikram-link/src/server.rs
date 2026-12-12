@@ -76,6 +76,9 @@ impl Default for ServerConfig {
 struct HiveRunRecord {
     hive: HiveId,
     state: HiveRunState,
+    /// Transcript row ids that existed before this run started: a status read diffs the
+    /// live transcript against it, so rows appear while the run is still going.
+    baseline: std::collections::HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -1946,6 +1949,7 @@ fn hive_run_start(shared: &Shared, auth: &Auth, request: &Request) -> Response {
                 HiveRunRecord {
                     hive: hid.clone(),
                     state: HiveRunState::Running,
+                    baseline: baseline.clone(),
                 },
             );
         }
@@ -2023,7 +2027,18 @@ fn hive_run_get(shared: &Shared, auth: &Auth, request: &Request) -> Response {
             return Response::json(404, json!({"error": format!("no hive run `{}`", body.run)}));
         };
         let (status, messages, error) = match record.state {
-            HiveRunState::Running => ("running", Vec::new(), None),
+            HiveRunState::Running => {
+                let rows = shared
+                    .handle
+                    .hive_messages(&record.hive)
+                    .map(|rows| {
+                        rows.into_iter()
+                            .filter(|row| !record.baseline.contains(row.id.as_str()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                ("running", rows, None)
+            }
             HiveRunState::Finished(rows) => ("finished", rows, None),
             HiveRunState::Failed(err) => ("failed", Vec::new(), Some(err)),
         };

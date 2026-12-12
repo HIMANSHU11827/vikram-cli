@@ -3234,6 +3234,11 @@ fn hive_run_via_hub(
     );
     let mut stream_dead = false;
     let mut last_poll: Option<Instant> = None;
+    // Rows already printed: hive_run appends to the store transcript as it goes, so each
+    // status read carries the rows so far and the unprinted tail prints as it lands —
+    // a long run shows progress instead of one long silence (the direct path prints
+    // only at the end; attached can do better because the rows are readable mid-run).
+    let mut printed = 0usize;
     loop {
         let mut check_now = stream_dead;
         match events.recv_timeout(Duration::from_millis(250)) {
@@ -3260,10 +3265,16 @@ fn hive_run_via_hub(
             last_poll = Some(Instant::now());
             match client.hive_run_get(&started.run) {
                 Ok(status) if status.status == "finished" => {
-                    for m in &status.messages {
+                    for m in &status.messages[printed.min(status.messages.len())..] {
                         println!("[{}] {}: {}", m.ts_ms, m.sender, m.content);
                     }
                     return Ok(());
+                }
+                Ok(status) if status.status == "running" => {
+                    for m in &status.messages[printed.min(status.messages.len())..] {
+                        println!("[{}] {}: {}", m.ts_ms, m.sender, m.content);
+                    }
+                    printed = status.messages.len();
                 }
                 Ok(status) if status.status == "failed" => {
                     return Err(status
