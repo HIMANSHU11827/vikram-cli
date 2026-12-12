@@ -2001,133 +2001,181 @@ impl RuntimeInner {
         let mut transcript_estimates: Option<&[u64]> =
             (estimates.len() == transcript.len()).then_some(estimates);
         let mut folded_applied = false;
+        let mut microcompacted_applied = false;
 
-        if self
+        let auto_compact = self
             .config
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .context
-            .auto_compact
-            && should_compact_with_estimates(
+            .auto_compact;
+
+        if auto_compact {
+            // Clearing old tool results is free next to a summarizer round-trip, so it runs at a
+            // lower mark than the fold and often keeps the session under the fold trigger
+            // outright. A session below the mark keeps every result it ever received.
+            if crate::compaction::should_microcompact_with_estimates(
+                &estimator,
+                &transcript,
+                transcript_estimates.unwrap_or(&[]),
+                &budget,
+                crate::compaction::MICROCOMPACT_TRIGGER,
+            ) && let Some((compacted, cleared)) = crate::compaction::microcompact(
+                &transcript,
+                crate::compaction::MICROCOMPACT_KEEP_RESULTS,
+            ) {
+                let before = match transcript_estimates {
+                    Some(estimates) => estimates.iter().sum::<u64>(),
+                    None => estimator.estimate_messages(&transcript),
+                };
+                let saved = before.saturating_sub(estimator.estimate_messages(&compacted));
+                session.replace_messages(compacted.clone(), now_ms());
+                self.emit(RuntimeEvent::ContextPruned {
+                    session: session.id.clone(),
+                    replaced: cleared,
+                    saved_tokens: saved,
+                });
+                transcript = compacted;
+                // Cleared rows were rewritten in place, so the caller's figures no longer
+                // price the transcript that goes to the fold check below.
+                transcript_estimates = None;
+                microcompacted_applied = true;
+            }
+
+            if should_compact_with_estimates(
                 &estimator,
                 &transcript,
                 transcript_estimates.unwrap_or(&[]),
                 &budget,
                 &policy,
-            )
-        {
-            let pre_compact = self
-                .point_hook(
-                    session,
-                    turn,
-                    crate::hooks::HookPoint::PreCompact,
-                    serde_json::json!({
-                        "trigger": "auto",
-                        "messages": transcript.len(),
-                        // The pre-fold total: `estimate_messages` is a pure sum of the
-                        // per-message estimates, so the caller's figures (when aligned)
-                        // give the identical number without re-pricing the transcript.
-                        "estimated_tokens": match transcript_estimates {
-                            Some(estimates) => estimates.iter().sum::<u64>(),
-                            None => estimator.estimate_messages(&transcript),
-                        },
-                    }),
-                )
-                .await;
-            if let Some(denied) = &pre_compact.effect.deny {
-                self.emit(RuntimeEvent::Notice {
-                    level: NoticeLevel::Warn,
-                    text: format!("auto-compact vetoed by plugin: {denied}"),
-                });
-                let (transcript, pruned_applied) = self.prune_tail(
-                    session,
-                    transcript,
-                    &estimator,
-                    &budget,
-                    &policy,
-                    transcript_estimates,
-                );
-                return (transcript, budget, !pruned_applied);
-            }
-            let mut folded_report = None;
-            let mut folded_now = false;
-            // A fold speculated when the last turn ended is usually already answered: applying it
-            // splices the summary over the same prefix it covered and keeps whatever the tail has
-            // grown since. `apply_warm_fold` refuses a transcript that moved underneath it, and a
-            // missing or invalid warm fold falls through to the inline path unchanged.
-            let warm = self.take_warm_fold(&session.id).await;
-            if let Some(outcome) = warm.and_then(|warm| {
-                let through_seq = self
-                    .store
-                    .journal()
-                    .last_seq(&session.id)
-                    .ok()
-                    .flatten()
-                    .unwrap_or(0);
-                crate::compaction::apply_warm_fold(
-                    &estimator,
-                    &transcript,
-                    &budget,
-                    through_seq,
-                    &warm,
-                )
-            }) {
-                let length_before = transcript.len();
-                if let Some(folded) = self.apply_fold(
-                    &session.id,
-                    &outcome.messages,
-                    &outcome.report,
-                    length_before,
-                ) {
-                    folded_report = Some(outcome.report);
-                    folded_now = true;
-                    transcript = folded;
+            ) {
+                let pre_compact = self
+                    .point_hook(
+                        session,
+                        turn,
+                        crate::hooks::HookPoint::PreCompact,
+                        serde_json::json!({
+                            "trigger": "auto",
+                            "messages": transcript.len(),
+                            // The pre-fold total: `estimate_messages` is a pure sum of the
+                            // per-message estimates, so the caller's figures (when aligned)
+                            // give the identical number without re-pricing the transcript.
+                            "estimated_tokens": match transcript_estimates {
+                                Some(estimates) => estimates.iter().sum::<u64>(),
+                                None => estimator.estimate_messages(&transcript),
+                            },
+                        }),
+                    )
+                    .await;
+                if let Some(denied) = &pre_compact.effect.deny {
+                    self.emit(RuntimeEvent::Notice {
+                        level: NoticeLevel::Warn,
+                        text: format!("auto-compact vetoed by plugin: {denied}"),
+                    });
+                    let (transcript, pruned_applied) = self.prune_tail(
+                        session,
+                        transcript,
+                        &estimator,
+                        &budget,
+                        &policy,
+                        transcript_estimates,
+                    );
+                    return (
+                        transcript,
+                        budget,
+                        !microcompacted_applied && !pruned_applied,
+                    );
                 }
-            }
-            if !folded_now {
-                match self
-                    .fold_once_with_model(&session.id, &transcript, &estimator, &budget, &policy)
-                    .await
-                {
-                    Some((folded, report)) => {
-                        folded_report = Some(report);
+                let mut folded_report = None;
+                let mut folded_now = false;
+                // A fold speculated when the last turn ended is usually already answered: applying it
+                // splices the summary over the same prefix it covered and keeps whatever the tail has
+                // grown since. `apply_warm_fold` refuses a transcript that moved underneath it, and a
+                // missing or invalid warm fold falls through to the inline path unchanged.
+                let warm = self.take_warm_fold(&session.id).await;
+                if let Some(outcome) = warm.and_then(|warm| {
+                    let through_seq = self
+                        .store
+                        .journal()
+                        .last_seq(&session.id)
+                        .ok()
+                        .flatten()
+                        .unwrap_or(0);
+                    crate::compaction::apply_warm_fold(
+                        &estimator,
+                        &transcript,
+                        &budget,
+                        through_seq,
+                        &warm,
+                    )
+                }) {
+                    let length_before = transcript.len();
+                    if let Some(folded) = self.apply_fold(
+                        &session.id,
+                        &outcome.messages,
+                        &outcome.report,
+                        length_before,
+                    ) {
+                        folded_report = Some(outcome.report);
                         folded_now = true;
                         transcript = folded;
                     }
-                    None => {
-                        if let Some((folded, report)) =
-                            self.fold_once(&session.id, &transcript, &estimator, &budget, &policy)
-                        {
+                }
+                if !folded_now {
+                    match self
+                        .fold_once_with_model(
+                            &session.id,
+                            &transcript,
+                            &estimator,
+                            &budget,
+                            &policy,
+                        )
+                        .await
+                    {
+                        Some((folded, report)) => {
                             folded_report = Some(report);
                             folded_now = true;
                             transcript = folded;
                         }
+                        None => {
+                            if let Some((folded, report)) = self.fold_once(
+                                &session.id,
+                                &transcript,
+                                &estimator,
+                                &budget,
+                                &policy,
+                            ) {
+                                folded_report = Some(report);
+                                folded_now = true;
+                                transcript = folded;
+                            }
+                        }
                     }
                 }
+                if folded_now {
+                    self.point_hook(
+                        session,
+                        turn,
+                        crate::hooks::HookPoint::PostCompact,
+                        serde_json::json!({
+                            "trigger": "auto",
+                            "messages": transcript.len(),
+                            "report": folded_report.map(|report| serde_json::json!({
+                                "folded": report.folded,
+                                "kept": report.kept,
+                                "before_tokens": report.before_tokens,
+                                "after_tokens": report.after_tokens,
+                            })),
+                        }),
+                    )
+                    .await;
+                    // The transcript was rewritten by the fold, so the pre-fold figures no
+                    // longer price it; downstream pricing recomputes from the folded
+                    // transcript instead (fold rounds are rare).
+                    transcript_estimates = None;
+                }
+                folded_applied = folded_now;
             }
-            if folded_now {
-                self.point_hook(
-                    session,
-                    turn,
-                    crate::hooks::HookPoint::PostCompact,
-                    serde_json::json!({
-                        "trigger": "auto",
-                        "messages": transcript.len(),
-                        "report": folded_report.map(|report| serde_json::json!({
-                            "folded": report.folded,
-                            "kept": report.kept,
-                            "before_tokens": report.before_tokens,
-                            "after_tokens": report.after_tokens,
-                        })),
-                    }),
-                )
-                .await;
-                // The transcript was rewritten by the fold, so the pre-fold figures no
-                // longer price it; downstream pricing recomputes from the folded
-                // transcript instead (fold rounds are rare).
-                transcript_estimates = None;
-            }
-            folded_applied = folded_now;
         }
 
         let (transcript, pruned_applied) = self.prune_tail(
@@ -2138,7 +2186,11 @@ impl RuntimeInner {
             &policy,
             transcript_estimates,
         );
-        (transcript, budget, !folded_applied && !pruned_applied)
+        (
+            transcript,
+            budget,
+            !folded_applied && !microcompacted_applied && !pruned_applied,
+        )
     }
 
     /// Digest oversized tool results in the tail, and complain loudly when compaction is off and

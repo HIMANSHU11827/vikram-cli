@@ -1437,7 +1437,7 @@ mod surface_tests {
     }
 
     #[test]
-    fn an_inferred_family_rides_the_request_when_the_budget_allows_it() {
+    fn an_inferred_family_advertises_only_its_entry_point() {
         let registry = ToolRegistry::with_session_facts(SessionFacts {
             code_index: true,
             ..Default::default()
@@ -1452,11 +1452,14 @@ mod surface_tests {
 
         let has = |names: &[String], name: &str| names.iter().any(|known| known == name);
 
-        // A plan request carries eleven core schemas rather than eighteen, so code intelligence has
-        // room and rides without being asked for.
+        // The index fact buys the one tool that makes it useful rather than the whole family, so
+        // a source workspace does not spend its request on symbol schemas nobody reached for.
         let plan = in_mode(PermissionMode::Plan);
-        assert!(has(&plan, "lsp.hover"), "{plan:?}");
         assert!(has(&plan, "code_search"), "{plan:?}");
+        assert!(
+            !has(&plan, "lsp.hover"),
+            "the rest of the family waits for discovery: {plan:?}"
+        );
 
         // No display fact, so the desktop family stays shut in either posture.
         assert!(!has(&plan, "computer.click"));
@@ -1465,6 +1468,13 @@ mod surface_tests {
             registry.sticky_names().is_empty(),
             "a family the facts opened is not a discovery, and must not be sticky"
         );
+
+        // Calling a deferred tool is the way in: it rides the next request by name.
+        registry
+            .get("lsp.hover")
+            .expect("the registry knows the tool");
+        assert!(registry.sticky_names().contains("lsp.hover"));
+        assert!(has(&in_mode(PermissionMode::Plan), "lsp.hover"));
     }
 
     #[test]

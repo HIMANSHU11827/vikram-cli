@@ -77,6 +77,74 @@ pub struct CompactionReport {
     /// Journal sequence numbers covered by the summary, so the originals stay addressable.
     pub through_seq: u64,
     pub summary_tokens: u64,
+    /// Most recent files touched by fs.read/write/edit in the folded span, chronological
+    /// by last touch, bounded. The runtime re-attaches bounded slices of these after
+    /// the fold instead of journaling file contents into the transcript.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_files: Vec<String>,
+}
+
+/// Ids of calls whose result in this span was successful. Only these count as
+/// provenance: a denied `fs.read` never touched the file, so its path must not
+/// make the host re-read it after a fold.
+fn successful_call_ids(messages: &[Message]) -> HashSet<vikram_contracts::ToolCallId> {
+    let mut ids = HashSet::new();
+    for message in messages {
+        for block in &message.blocks {
+            if let Block::ToolResult { call, ok, .. } = block
+                && *ok
+            {
+                ids.insert(call.clone());
+            }
+        }
+    }
+    ids
+}
+
+/// Files touched by successful `fs.read`/`fs.write`/`fs.edit` calls in `messages`,
+/// most recent last-touch wins on duplicates, bounded to the last `limit` paths.
+pub fn recent_fs_files(messages: &[Message], limit: usize) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let ok_ids = successful_call_ids(messages);
+    let mut ordered: Vec<String> = Vec::new();
+    for message in messages {
+        for block in &message.blocks {
+            let Block::ToolCall { call } = block else {
+                continue;
+            };
+            if !ok_ids.contains(&call.id)
+                || !matches!(call.name.as_str(), "fs.read" | "fs.write" | "fs.edit")
+            {
+                continue;
+            }
+            let Some(path) = fs_file_arg(&call.arguments) else {
+                continue;
+            };
+            if let Some(pos) = ordered.iter().position(|p| p == &path) {
+                ordered.remove(pos);
+            }
+            ordered.push(path);
+            if ordered.len() > 64 {
+                ordered.remove(0);
+            }
+        }
+    }
+    let start = ordered.len().saturating_sub(limit);
+    ordered[start..].to_vec()
+}
+
+fn fs_file_arg(arguments: &serde_json::Value) -> Option<String> {
+    for key in ["path", "file", "file_path"] {
+        if let Some(value) = arguments.get(key).and_then(|v| v.as_str())
+            && !value.trim().is_empty()
+            && value.chars().count() <= 400
+        {
+            return Some(value.to_owned());
+        }
+    }
+    None
 }
 
 /// The marker record written to the journal. Payload shape is contractual: replay reads it back.
@@ -488,6 +556,7 @@ fn finish_fold(
         after_tokens,
         through_seq: plan.through_seq,
         summary_tokens: estimator.estimate_text(&out[0].text_body()),
+        recent_files: recent_fs_files(plan.old, 5),
     };
     Some((out, report))
 }
@@ -1121,6 +1190,79 @@ fn prune_transcript_impl(
     Some((current, replaced))
 }
 
+/// The share of the usable window at which old tool results are cleared before a fold is spent.
+///
+/// Deliberately below the fold trigger: clearing a result costs nothing but the text, so most
+/// sessions can be held under the trigger without a summarizer round-trip at all. A session below
+/// this mark keeps every result it ever received.
+pub const MICROCOMPACT_TRIGGER: f32 = 0.5;
+
+/// How many of the newest tool results a microcompact never touches. The tail is what the model is
+/// working from; clearing it would make the next call blind to the output it just asked for.
+pub const MICROCOMPACT_KEEP_RESULTS: usize = 8;
+
+/// Results shorter than this are not worth clearing: the marker would cost nearly as much as the
+/// content it replaces, and the churn would break the prompt cache for no saving.
+const MICROCOMPACT_MIN_CHARS: usize = 400;
+
+/// What a cleared result says instead of its content. The result's `ok` flag and call id are kept,
+/// so the transcript still pairs every call with an answer.
+pub const MICROCOMPACT_MARKER: &str = "[old tool result cleared to hold context]";
+
+/// Whether the window is full enough to clear old tool results before spending a summarizer.
+///
+/// Uses the same priced total as [`should_compact`], so the two decisions cannot disagree about
+/// how full the window is. A zero usable budget is never a trigger: nothing can fit, clearing
+/// text cannot change that, and it would only churn the transcript.
+pub fn should_microcompact_with_estimates(
+    estimator: &TokenEstimator,
+    messages: &[Message],
+    estimates: &[u64],
+    budget: &ContextBudget,
+    trigger: f32,
+) -> bool {
+    let usable = budget.usable_input();
+    if usable == 0 {
+        return false;
+    }
+    let used = active_context_tokens_with_estimates(estimator, messages, estimates, budget);
+    used as f32 > usable as f32 * trigger
+}
+
+/// Replace the content of all but the newest `keep_results` tool results with
+/// [`MICROCOMPACT_MARKER`], so the transcript shrinks without a model call and without losing the
+/// call/result pairing.
+///
+/// Only results at least [`MICROCOMPACT_MIN_CHARS`] long are touched, and results already carrying
+/// the marker are left alone, so a second run over the same transcript clears nothing new. Returns
+/// `None` when there is nothing to clear, which keeps callers from rewriting a transcript that
+/// would come back identical.
+pub fn microcompact(messages: &[Message], keep_results: usize) -> Option<(Vec<Message>, usize)> {
+    let mut clearable: Vec<(usize, usize)> = Vec::new();
+    for (message_index, message) in messages.iter().enumerate() {
+        for (block_index, block) in message.blocks.iter().enumerate() {
+            if let Block::ToolResult { content, .. } = block
+                && content.chars().count() >= MICROCOMPACT_MIN_CHARS
+                && content != MICROCOMPACT_MARKER
+            {
+                clearable.push((message_index, block_index));
+            }
+        }
+    }
+    if clearable.len() <= keep_results {
+        return None;
+    }
+    let clear = &clearable[..clearable.len() - keep_results];
+    let mut out = messages.to_vec();
+    for &(message_index, block_index) in clear {
+        if let Block::ToolResult { content, .. } = &mut out[message_index].blocks[block_index] {
+            content.clear();
+            content.push_str(MICROCOMPACT_MARKER);
+        }
+    }
+    Some((out, clear.len()))
+}
+
 /// The longest tool result in a message, in characters. Pruning is driven by this number, so the
 /// loop can tell a digest that helped from one that changed nothing.
 fn largest_result(message: &Message) -> usize {
@@ -1305,6 +1447,8 @@ struct FoldNote {
     pending: Vec<String>,
     files: Vec<String>,
     files_seen: HashSet<String>,
+    /// Ordered by last touch from fs.read/write/edit only; bounded in `collect`.
+    recent_files: Vec<String>,
     errors: Vec<String>,
     tool_count: usize,
     duplicate_tools: usize,
@@ -1337,6 +1481,11 @@ static ERROR_MARKERS: &[&str] = &[
 
 impl FoldNote {
     fn collect(&mut self, old: &[Message], estimator: &TokenEstimator) {
+        // File provenance (summary list and post-fold re-attachment alike) counts
+        // only calls whose result in this span succeeded: a denied read touched
+        // nothing, and naming its path as "relevant/touched" would invite a
+        // host-side re-read the policy already refused.
+        let ok_ids = successful_call_ids(old);
         let mut seen_results: HashSet<String> = HashSet::new();
         for message in old {
             match message.role {
@@ -1363,7 +1512,25 @@ impl FoldNote {
                             }
                             Block::ToolCall { call } => {
                                 self.tool_count += 1;
-                                self.remember_files(&call.arguments.to_string());
+                                if ok_ids.contains(&call.id) {
+                                    self.remember_files(&call.arguments.to_string());
+                                }
+                                if ok_ids.contains(&call.id)
+                                    && matches!(
+                                    call.name.as_str(),
+                                    "fs.read" | "fs.write" | "fs.edit"
+                                ) && let Some(path) = fs_file_arg(&call.arguments)
+                                {
+                                    if let Some(pos) =
+                                        self.recent_files.iter().position(|p| p == &path)
+                                    {
+                                        self.recent_files.remove(pos);
+                                    }
+                                    self.recent_files.push(path);
+                                    if self.recent_files.len() > 64 {
+                                        self.recent_files.remove(0);
+                                    }
+                                }
                             }
                             Block::Reasoning { .. } => {}
                             Block::Image { .. } => {}
@@ -1785,6 +1952,49 @@ mod tests {
         m
     }
 
+    /// `count` completed exchanges whose results are each `chars` long and distinguishable by
+    /// their first character (`a`, `b`, ...), so a test can tell which ones a pass cleared.
+    fn distinct_results(count: usize, chars: usize) -> Vec<Message> {
+        let mut out = Vec::new();
+        for index in 0..count {
+            let call = ToolCall::new("fs.read", serde_json::json!({ "path": "big.rs" }));
+            let id = call.id.clone();
+            let letter = char::from(b'a' + u8::try_from(index).expect("fixture fits"));
+            out.push(Message {
+                role: Role::Assistant,
+                blocks: vec![Block::ToolCall { call }],
+            });
+            out.push(Message::tool_result(
+                id,
+                letter.to_string().repeat(chars),
+                true,
+            ));
+        }
+        out
+    }
+
+    fn result_contents(messages: &[Message]) -> Vec<String> {
+        messages
+            .iter()
+            .flat_map(|message| message.blocks.iter())
+            .filter_map(|block| match block {
+                Block::ToolResult { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn tool_result_ids(messages: &[Message]) -> Vec<String> {
+        messages
+            .iter()
+            .flat_map(|message| message.blocks.iter())
+            .filter_map(|block| match block {
+                Block::ToolResult { call, .. } => Some(call.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn trigger_fires_only_past_the_threshold() {
         let e = TokenEstimator::default();
@@ -1891,6 +2101,112 @@ mod tests {
     }
 
     #[test]
+    fn should_microcompact_fires_at_half_of_the_usable_window() {
+        let e = TokenEstimator::default();
+        let b = budget();
+        let big = vec![Message::user("x".repeat(10_000))];
+        assert!(should_microcompact_with_estimates(
+            &e,
+            &big,
+            &[],
+            &b,
+            MICROCOMPACT_TRIGGER
+        ));
+
+        // Below the mark a session keeps every result it ever received.
+        let small = vec![Message::user("hi"), Message::user("again")];
+        assert!(!should_microcompact_with_estimates(
+            &e,
+            &small,
+            &[],
+            &b,
+            MICROCOMPACT_TRIGGER
+        ));
+
+        // A window with no usable input is never a trigger: clearing text cannot make room that
+        // does not exist, and the rewrite would only break the prompt cache.
+        let zero = ContextBudget::new(
+            ModelLimits {
+                context_window: 100,
+                max_output_tokens: 0,
+                safety_margin: 100,
+                source: LimitsSource::Assumed,
+            },
+            0,
+            None,
+        );
+        assert_eq!(zero.usable_input(), 0);
+        assert!(!should_microcompact_with_estimates(
+            &e,
+            &big,
+            &[],
+            &zero,
+            MICROCOMPACT_TRIGGER
+        ));
+    }
+
+    #[test]
+    fn microcompact_clears_the_oldest_results_and_keeps_the_newest_verbatim() {
+        let messages = distinct_results(12, 1_000);
+        let original_contents = result_contents(&messages);
+        let (compacted, cleared) = microcompact(&messages, 8).expect("four results to clear");
+
+        assert_eq!(cleared, 4);
+        assert_eq!(compacted.len(), messages.len(), "messages are not dropped");
+        let contents = result_contents(&compacted);
+        assert_eq!(
+            &contents[..4],
+            &[
+                MICROCOMPACT_MARKER.to_owned(),
+                MICROCOMPACT_MARKER.to_owned(),
+                MICROCOMPACT_MARKER.to_owned(),
+                MICROCOMPACT_MARKER.to_owned()
+            ]
+        );
+        assert_eq!(
+            &contents[4..],
+            &original_contents[4..],
+            "the tail the model is working from is untouched"
+        );
+        assert_eq!(
+            tool_result_ids(&compacted),
+            tool_result_ids(&messages),
+            "every cleared result still pairs with its call"
+        );
+    }
+
+    #[test]
+    fn microcompact_keeps_short_results_and_small_transcripts_whole() {
+        // Keeping eight means a ninth long result is the first one worth clearing.
+        assert!(microcompact(&distinct_results(8, 1_000), 8).is_none());
+
+        // A result shorter than the floor costs less than the marker would, so it stays.
+        assert!(microcompact(&distinct_results(12, 100), 8).is_none());
+
+        // Old short results are not clearing material even when newer long ones exist.
+        let mut messages = distinct_results(10, 100);
+        messages.extend(distinct_results(10, 1_000));
+        let (compacted, cleared) = microcompact(&messages, 8).expect("long results to clear");
+        assert_eq!(cleared, 2);
+        let contents = result_contents(&compacted);
+        assert_eq!(&contents[..10], &result_contents(&messages)[..10]);
+        assert_eq!(
+            &contents[10..12],
+            &[MICROCOMPACT_MARKER, MICROCOMPACT_MARKER]
+        );
+    }
+
+    #[test]
+    fn microcompact_never_reapplies_the_marker() {
+        let messages = distinct_results(12, 1_000);
+        let (once, _) = microcompact(&messages, 8).expect("first pass clears");
+        assert!(
+            microcompact(&once, 8).is_none(),
+            "a transcript already carrying the marker clears nothing new"
+        );
+    }
+
+    #[test]
     fn prune_transcript_with_estimates_agrees_with_prune_transcript() {
         let estimator = TokenEstimator::default();
         let budget = budget();
@@ -1960,6 +2276,71 @@ mod tests {
             out.last().unwrap().text_body(),
             "continue and finish the tests"
         );
+    }
+
+    #[test]
+    fn recent_fs_files_tracks_last_touch_from_successful_fs_calls_only() {
+        fn paired(name: &str, path: &str, ok: bool) -> Vec<Message> {
+            let call = ToolCall::new(name, serde_json::json!({"path": path}));
+            let id = call.id.clone();
+            vec![
+                Message {
+                    role: Role::Assistant,
+                    blocks: vec![Block::ToolCall { call }],
+                },
+                Message::tool_result(id, "done", ok),
+            ]
+        }
+        let mut msgs = Vec::new();
+        msgs.extend(paired("fs.read", "a.rs", true));
+        msgs.extend(paired("fs.write", "b.rs", true));
+        msgs.extend(paired("shell.run", "ignored.sh", true));
+        // A denied read never touched the file: its path is not provenance, even
+        // though it is the most recent fs call in the span.
+        msgs.extend(paired("fs.read", "/home/u/.ssh/id_rsa", false));
+        msgs.extend(paired("fs.edit", "a.rs", true));
+        msgs.extend(paired("fs.read", "c.rs", true));
+        assert_eq!(recent_fs_files(&msgs, 5), vec!["b.rs", "a.rs", "c.rs"]);
+        assert_eq!(recent_fs_files(&msgs, 2), vec!["a.rs", "c.rs"]);
+        assert!(recent_fs_files(&msgs, 0).is_empty());
+        // An unpaired call (no result at all) is not provenance either.
+        let unpaired = vec![Message {
+            role: Role::Assistant,
+            blocks: vec![Block::ToolCall {
+                call: ToolCall::new("fs.read", serde_json::json!({"path": "ghost.rs"})),
+            }],
+        }];
+        assert!(recent_fs_files(&unpaired, 5).is_empty());
+    }
+
+    #[test]
+    fn a_fold_report_carries_recent_fs_files_from_the_folded_span() {
+        let e = TokenEstimator::default();
+        let mut msgs = vec![Message::user("build something substantial here now")];
+        for name in ["one.rs", "two.rs"] {
+            let call = ToolCall::new(
+                "fs.read",
+                serde_json::json!({"path": name, "content": "not a path arg read"}),
+            );
+            let id = call.id.clone();
+            msgs.push(Message {
+                role: Role::Assistant,
+                blocks: vec![Block::ToolCall { call }],
+            });
+            msgs.push(Message::tool_result(id, "read ok", true));
+            msgs.extend(exchange("done and verified, all checks passed cleanly", true));
+        }
+        for i in 0..14 {
+            msgs.push(Message::text(
+                Role::Assistant,
+                format!("Step {i}: decided we will do more work on the fold implementation"),
+                Trust::Model,
+            ));
+            msgs.extend(exchange(format!("wrote more lines, verification {i} passed"), true));
+        }
+        msgs.push(Message::user("continue"));
+        let (_, report) = compact(&e, &msgs, &budget(), &policy(), 90).expect("fold runs");
+        assert_eq!(report.recent_files, vec!["one.rs", "two.rs"], "{report:?}");
     }
 
     #[test]

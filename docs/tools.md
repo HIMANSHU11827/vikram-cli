@@ -15,26 +15,29 @@ permission request, run. Built-ins plus MCP-provided tools are registered in `To
   `worker.status`, `fs.edit`, `fs.patch`, `fs.write`, `memory.save`, `shell.run`, `verify`,
   `web.search`, `spawn_worker`, `ask_user`.
 
-Everything else is admitted by a fact the host can observe cheaply (`tools/families.rs`). The real
-family names are `Core`, `Fs`, `Search`, `Shell`, `CodeIntelligence`, `Memory`, `Agents`,
+Everything else is admitted by a fact the host can observe cheaply (`tools/families.rs`). A fact
+buys only the family's **entry point** — the one tool that makes the capability worth advertising —
+not the family: the rest is found through `tools.search` and rides sticky. Eagerly sending whole
+families is what turned a machine with a display, a browser and an index into forty schemas of
+noise. The family names are `Core`, `Fs`, `Search`, `Shell`, `CodeIntelligence`, `Memory`, `Agents`,
 `Messaging`, `Plugins`, `Media`, `Browser`, `Remote`, `Desktop` and `Meta`:
 
-| Family | Opened by | Examples |
+| Family | Opened by | Entry point |
 |---|---|---|
 | `Core` | always | `fs.read`, `shell.run`, `update_plan`, `tools.search` |
-| `CodeIntelligence` | `.vikram/codeindex.db` or a build manifest in the workspace | `codeindex`, `code_search`, `lsp.*` |
-| `Desktop` | a Wayland/X display | `computer.*` |
-| `Plugins` | at least one installed plugin declares a tool | `plugin.*`, plugin callables |
-| `Messaging` + `Remote` | `gateway.json` enables a platform | `message.*`, `deploy.run` |
-| `Media` | `mpv` on `PATH` | `media.play/stop/status` |
-| `Browser` | a Chromium-family browser binary is present | `browser.*` |
+| `CodeIntelligence` | `.vikram/codeindex.db` or a build manifest in the workspace | `code_search` (rest: `codeindex`, `lsp.*`) |
+| `Desktop` | a Wayland/X display | none — `computer.*` is discovery-only |
+| `Plugins` | at least one installed plugin declares a tool | none — `plugin.*` is discovery-only |
+| `Messaging` + `Remote` | `gateway.json` enables a platform | none — `message.*`, `deploy.run` are discovery-only |
+| `Media` | `mpv` on `PATH` | none — `media.*` is discovery-only |
+| `Browser` | a Chromium-family browser binary is present | none — `browser.*` is discovery-only |
 | `Fs`, `Search`, `Shell`, `Memory`, `Agents`, `Meta` | on demand only — never in the default request | `fs.delete`, `web.search`, `process`, `memory.*`, `hive.*`, `verify.status` |
 
-The result is capped at `MAX_TOOLS = 40` and `MAX_SCHEMA_TOKENS = 14_800`; when the ceiling bites,
-whole optional families are dropped in a fixed order (`Browser`, `Media`, `Messaging`, `Desktop`,
-`Plugins`, `Remote`, `Memory`, `Agents`, `Shell`, `Search`, `Fs`, `CodeIntelligence`) and `Core`
-tools, sticky tools and unclassified tools are never dropped. Every registered tool remains
-registered and callable — `specs_for_mode` only decides what the model is told exists.
+The result is capped at `MAX_TOOLS = 40` and `MAX_SCHEMA_TOKENS = 14_800`. The cap is a backstop
+rather than the everyday limit: no fact adds a family, so only a run of sticky discoveries or a
+flood of unclassified MCP names can reach it. Core tools are pinned and never dropped; sticky and
+unclassified tools compete for the room that is left. Every registered tool remains registered and
+callable — `specs_for_mode` only decides what the model is told exists.
 
 **`tools.search` is the way in.** It searches the deferred catalogue and returns a matching
 schema; the tool it returns becomes sticky. A tool that is called without being advertised also

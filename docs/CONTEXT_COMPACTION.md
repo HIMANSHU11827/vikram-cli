@@ -22,6 +22,20 @@ message, and the working transcript is a folded view. Code:
 
 `auto_compact` gates the automatic path; a manual `/compact` always works.
 
+## Microcompaction
+
+Before any summarizer is spent, `prepare_context` clears old tool results in place. At
+`MICROCOMPACT_TRIGGER` (50% of the usable window) every tool result longer than
+`MICROCOMPACT_MIN_CHARS` (400 characters) except the newest `MICROCOMPACT_KEEP_RESULTS` (8) is
+replaced with `MICROCOMPACT_MARKER`, keeping its call id and `ok` flag so every call still has an
+answer. The newest results — what the model is working from — are untouched, and a result already
+carrying the marker is left alone, so a second pass is a no-op.
+
+This costs no provider call and usually holds a session under the fold trigger outright; only a
+transcript that microcompaction cannot shrink enough goes on to `should_compact`. The rewrite is
+durable through `session.replace_messages`, but like a fold it is a projection: the journal keeps
+every original tool result. It is gated on `context.auto_compact` with the fold.
+
 ## Folding safely
 
 `compact(messages, policy, estimator, through_seq)` folds the older span into one summary message

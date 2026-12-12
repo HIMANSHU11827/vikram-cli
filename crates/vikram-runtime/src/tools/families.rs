@@ -107,23 +107,20 @@ pub struct SessionFacts {
 ///
 /// The token figure is measured through the one estimator that prices schema blocks at all
 /// ([`crate::context_engine::tool_schema_tokens`], pinned at the top of its calibration clamp), not
-/// guessed. The core set is 22 tools at ~11,000 tokens; core plus code intelligence is 30 tools at
-/// ~14,400; core plus fs is 27 tools at ~13,700. A 4,000 ceiling admitted no inferred family and
-/// quietly turned every fact into decoration — a source workspace asked for symbol tools and got the
-/// same eighteen back — and 5,000 did the same once the ceiling and the budget priced schemas with
-/// one estimator instead of two. 14,800 is the smallest value that admits the default surface and
-/// one whole inferred family with room for a sticky discovery; the next family still does not fit,
-/// and on a flood of unclassified names [`MAX_TOOLS`] binds first, so this ceiling stays a backstop
-/// rather than the only limit.
+/// guessed. The core set is priced by the admission test itself; facts no longer add whole families,
+/// only the one entry point that makes a capability worth advertising. The ceiling therefore stops
+/// being the thing that keeps a request lean — admission is — and stays a backstop for the buckets
+/// the core cannot predict: a run of sticky discoveries and a flood of unclassified MCP names.
 ///
-/// 14,800 is a measured fit plus slack, not a round number: re-measure with the `surface_tests`
-/// prints in `core.rs` when a schema changes and update this constant (and the figures above) in the
-/// same change, or admission starts trimming a family to pay for a sentence.
+/// Re-measure with the `surface_tests` prints in `core.rs` when a schema changes and update this
+/// constant (and the figures above) in the same change, or admission starts trimming a family to
+/// pay for a sentence.
 pub const MAX_TOOLS: usize = 40;
 pub const MAX_SCHEMA_TOKENS: u64 = 14_800;
 
-/// The families a session with these facts is sent. Pure: the same facts always give the same set,
-/// which is what makes the policy testable without a machine attached.
+/// The families a session's facts open, used only to pick each family's entry point. Pure: the same
+/// facts always give the same set, which is what makes the policy testable without a machine
+/// attached. A family here is not admitted wholesale; see [`admit`].
 pub fn families_for(facts: SessionFacts) -> BTreeSet<ToolFamily> {
     let mut families = BTreeSet::from([ToolFamily::Core]);
     if facts.code_index {
@@ -895,7 +892,10 @@ pub(crate) fn alias_canonical(name: &str) -> Option<&'static str> {
 ///    has to choose which core tool to lose.
 /// 2. Sticky — a tool the model discovered through `tools.search` or called by name. It outranks
 ///    every inference, so telling the model a tool is now callable is a promise the ceiling keeps.
-/// 3. The families the session's facts opened, whole, in [`FAMILY_PRIORITY`] order.
+/// 3. The entry point a session fact buys, one tool at most per family, in [`FAMILY_PRIORITY`]
+///    order. The rest of the family is not advertised: a tool the model actually needs is found
+///    through `tools.search`, which makes it sticky. Eagerly advertising whole families is what
+///    turned a machine with a display, a browser and an index into forty schemas of noise.
 /// 4. Names this build cannot classify, one at a time: an MCP server's tools, an extension's.
 ///
 /// A `Meta` tool is in none of them by design — the ledger, the permission probe and the skill
@@ -917,10 +917,11 @@ pub fn admit(
         }
     }
 
-    // A fact must buy something even when the ceiling is tight. Each family names the one tool
-    // that makes it useful; that entry point is admitted first, and the rest of the family rides
-    // only if the budget still has room. Without this, growing the core surface silently turns a
-    // true fact (a code index exists) into a family that is never advertised.
+    // A fact buys its family's entry point, never the whole family. The entry point is the one
+    // tool that makes the capability worth advertising (a code index without `code_search` is an
+    // index nobody uses); everything past it is discovered through `tools.search` and rides
+    // sticky. Without this rule, growing the core surface silently turns a true fact (a display
+    // exists, a browser is installed) into a request full of schemas the task does not need.
     for family in FAMILY_PRIORITY {
         if !families.contains(&family) {
             continue;
@@ -930,16 +931,6 @@ pub fn admit(
             if fits(&specs, &taken, found.iter().copied()) {
                 taken.extend(found);
             }
-        }
-    }
-
-    for family in FAMILY_PRIORITY {
-        if !families.contains(&family) {
-            continue;
-        }
-        let whole = indices(&specs, |spec| family_of(&spec.name) == Some(family));
-        if fits(&specs, &taken, whole.iter().copied()) {
-            taken.extend(whole);
         }
     }
 
@@ -1259,24 +1250,53 @@ mod tests {
     }
 
     #[test]
-    fn a_deferred_family_is_left_out_until_its_fact_says_otherwise() {
+    fn a_fact_admits_an_entry_point_not_a_whole_family() {
         let specs = vec![spec("fs.read"), spec("computer.click"), spec("media.play")];
         let kept = admit(specs.clone(), SessionFacts::default(), &BTreeSet::new());
         assert_eq!(names(&kept), vec!["fs.read"]);
 
+        // The display fact opens the desktop family but does not spend a schema on every tool in
+        // it; `computer.click` is found through `tools.search`, which makes it sticky.
         let kept = admit(
-            specs,
+            specs.clone(),
             SessionFacts {
                 display: true,
                 ..Default::default()
             },
             &BTreeSet::new(),
         );
+        assert_eq!(names(&kept), vec!["fs.read"]);
+
+        let sticky: BTreeSet<String> = ["computer.click".to_owned()].into_iter().collect();
+        let kept = admit(specs, SessionFacts::default(), &sticky);
         assert_eq!(names(&kept), vec!["fs.read", "computer.click"]);
     }
 
     #[test]
-    fn the_ceiling_drops_whole_optional_families_and_keeps_core() {
+    fn a_fact_that_has_an_entry_point_advertises_exactly_that() {
+        let specs = vec![
+            spec("fs.read"),
+            spec("code_search"),
+            spec("codeindex"),
+            spec("lsp.hover"),
+        ];
+        let kept = admit(
+            specs,
+            SessionFacts {
+                code_index: true,
+                ..Default::default()
+            },
+            &BTreeSet::new(),
+        );
+        assert_eq!(
+            names(&kept),
+            vec!["fs.read", "code_search"],
+            "the one tool that makes the index useful is advertised; the rest wait for discovery"
+        );
+    }
+
+    #[test]
+    fn an_optional_family_stays_out_even_when_its_fact_is_true() {
         let mut specs = vec![spec("fs.read"), spec("tools.search")];
         for index in 0..60 {
             specs.push(spec(&format!("media.track{index}")));
@@ -1295,7 +1315,7 @@ mod tests {
         assert!(names(&kept).contains(&"tools.search"));
         assert!(
             !names(&kept).iter().any(|name| name.starts_with("media.")),
-            "the over-budget family is dropped whole"
+            "a true fact no longer spends the request on a family nobody asked for"
         );
     }
 
