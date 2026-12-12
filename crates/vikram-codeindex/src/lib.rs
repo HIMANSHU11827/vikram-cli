@@ -283,9 +283,8 @@ impl CodeIndex {
                     edges.insert(key, hits);
                 }
             }
-            let mut ins_ref = tx.prepare(
-                "INSERT INTO refs(from_file, to_symbol, hits) VALUES (?1,?2,?3)",
-            )?;
+            let mut ins_ref =
+                tx.prepare("INSERT INTO refs(from_file, to_symbol, hits) VALUES (?1,?2,?3)")?;
             for ((from_file, to_symbol), hits) in &edges {
                 ins_ref.execute(params![from_file, to_symbol, *hits as i64])?;
             }
