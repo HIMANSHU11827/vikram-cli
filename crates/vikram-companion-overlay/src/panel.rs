@@ -63,8 +63,8 @@ pub const MAX_BULLETS: usize = 3;
 /// Cells a bubble spends on its border, padding, equalizer band and tail, above the text rows.
 const BUBBLE_CHROME_CELLS: u32 = 16;
 
-/// Cells per text row in a bubble: the 13-cell glyph plus its gap.
-const BUBBLE_ROW_CELLS: u32 = 14;
+/// Cells per text row in a bubble: the 14-cell glyph plus its gap.
+const BUBBLE_ROW_CELLS: u32 = 15;
 
 /// Cells the bubble's three-dot tail takes below the body.
 const TAIL_CELLS: u32 = 3;
@@ -76,10 +76,10 @@ pub const GAP: u32 = 8;
 pub const TAIL_REACH: u32 = 12;
 
 /// The card's rows above its text: title bar, separator and padding.
-const CARD_HEAD_CELLS: u32 = 22;
+const CARD_HEAD_CELLS: u32 = 23;
 
 /// Cells per card body row.
-const CARD_ROW_CELLS: u32 = 14;
+const CARD_ROW_CELLS: u32 = 15;
 
 /// One bubble's worth of input, already windowed by [`window`].
 pub struct Content<'a> {
@@ -791,9 +791,10 @@ mod tests {
 
     #[test]
     fn the_bubble_row_budget_follows_the_room_above_the_sphere() {
-        // CELL is 4px: 400px is 100 cells, (100 − 16) / 14 = 6 rows, the cap.
-        assert_eq!(bubble_rows(400), MAX_BUBBLE_ROWS);
-        assert_eq!(bubble_rows(298), 4);
+        // CELL is 4px: 424px is 106 cells, (106 − 16) / 15 = 6 rows, the cap.
+        assert_eq!(bubble_rows(424), MAX_BUBBLE_ROWS);
+        assert_eq!(bubble_rows(400), 5);
+        assert_eq!(bubble_rows(298), 3);
         assert_eq!(bubble_rows(130), 1);
         assert_eq!(bubble_rows(20), 1);
     }
