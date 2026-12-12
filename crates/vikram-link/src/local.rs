@@ -788,6 +788,236 @@ impl Client {
         Ok(())
     }
 
+    /// Every discovered skill on the hosting runtime (metadata; bodies load on demand).
+    pub fn skill_list(&self) -> Result<Vec<vikram_runtime::skills::Skill>, String> {
+        let body = self.request("GET", "/link/skills", None)?;
+        let rows = body
+            .get("skills")
+            .cloned()
+            .ok_or_else(|| "the hub's skill reply has no `skills`".to_owned())?;
+        serde_json::from_value(rows).map_err(|e| format!("cannot read the skills: {e}"))
+    }
+
+    /// One skill by name, instructions included, when the hosting runtime has it.
+    pub fn skill_get(
+        &self,
+        name: &str,
+    ) -> Result<Option<vikram_runtime::skills::Skill>, String> {
+        match self.request("POST", "/link/skills/get", Some(&json!({ "name": name }))) {
+            Ok(reply) => {
+                let skill = reply
+                    .get("skill")
+                    .cloned()
+                    .ok_or_else(|| "the hub's skill reply has no `skill`".to_owned())?;
+                serde_json::from_value(skill)
+                    .map(Some)
+                    .map_err(|e| format!("cannot read the skill: {e}"))
+            }
+            Err(err) if err.contains("404") => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn skill_named(&self, op: &str, body: &Value) -> Result<(), String> {
+        let path = if op.is_empty() {
+            "/link/skills".to_owned()
+        } else {
+            format!("/link/skills/{op}")
+        };
+        self.request("POST", &path, Some(body))?;
+        Ok(())
+    }
+
+    pub fn skill_create(&self, name: &str, description: &str, body: &str) -> Result<(), String> {
+        self.skill_named(
+            "",
+            &json!({ "name": name, "description": description, "body": body }),
+        )
+    }
+
+    pub fn skill_rename(&self, name: &str, new_name: &str) -> Result<(), String> {
+        self.skill_named("rename", &json!({ "name": name, "new_name": new_name }))
+    }
+
+    pub fn skill_delete(&self, name: &str) -> Result<(), String> {
+        self.skill_named("delete", &json!({ "name": name }))
+    }
+
+    pub fn skill_import(&self, path: &str) -> Result<(), String> {
+        self.skill_named("import", &json!({ "path": path }))
+    }
+
+    pub fn skill_enable(&self, name: &str) -> Result<(), String> {
+        self.skill_named("enable", &json!({ "name": name }))
+    }
+
+    pub fn skill_disable(&self, name: &str) -> Result<(), String> {
+        self.skill_named("disable", &json!({ "name": name }))
+    }
+
+    /// Installed plugins and their states on the hosting runtime.
+    pub fn plugin_states(&self) -> Result<Vec<(String, String, String)>, String> {
+        let body = self.request("GET", "/link/plugins", None)?;
+        let rows = body
+            .get("plugins")
+            .cloned()
+            .ok_or_else(|| "the hub's plugin reply has no `plugins`".to_owned())?;
+        serde_json::from_value(rows).map_err(|e| format!("cannot read the plugins: {e}"))
+    }
+
+    /// Install a plugin from a host path; returns its id.
+    pub fn plugin_install(&self, path: &std::path::Path) -> Result<String, String> {
+        let reply = self.request(
+            "POST",
+            "/link/plugins/install",
+            Some(&json!({ "path": path })),
+        )?;
+        reply
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| "the hub's install reply has no `id`".to_owned())
+    }
+
+    pub fn plugin_uninstall(&self, id: &str) -> Result<(), String> {
+        self.request("POST", "/link/plugins/uninstall", Some(&json!({ "id": id })))?;
+        Ok(())
+    }
+
+    pub fn plugin_set_enabled(&self, id: &str, enabled: bool) -> Result<(), String> {
+        self.request(
+            "POST",
+            "/link/plugins/enabled",
+            Some(&json!({ "id": id, "enabled": enabled })),
+        )?;
+        Ok(())
+    }
+
+    /// Every active memory entry across scopes: (scope, key, value).
+    pub fn memory_list_all(&self) -> Result<Vec<(String, String, String)>, String> {
+        let body = self.request("GET", "/link/memory", None)?;
+        let rows = body
+            .get("entries")
+            .cloned()
+            .ok_or_else(|| "the hub's memory reply has no `entries`".to_owned())?;
+        serde_json::from_value(rows).map_err(|e| format!("cannot read the memory entries: {e}"))
+    }
+
+    pub fn memory_save(&self, key: &str, value: &str, scope: &str) -> Result<(), String> {
+        self.request(
+            "POST",
+            "/link/memory",
+            Some(&json!({ "key": key, "value": value, "scope": scope })),
+        )?;
+        Ok(())
+    }
+
+    pub fn memory_delete(&self, key: &str, scope: &str) -> Result<bool, String> {
+        let reply = self.request(
+            "POST",
+            "/link/memory/delete",
+            Some(&json!({ "key": key, "scope": scope })),
+        )?;
+        reply.get("deleted").and_then(Value::as_bool).ok_or_else(|| {
+            "the hub's memory-delete reply has no `deleted`".to_owned()
+        })
+    }
+
+    /// MCP servers on the hosting runtime: (name, transport, tool count).
+    pub fn mcp_servers(&self) -> Result<Vec<(String, String, usize)>, String> {
+        let body = self.request("GET", "/link/mcp", None)?;
+        let rows = body
+            .get("servers")
+            .cloned()
+            .ok_or_else(|| "the hub's MCP reply has no `servers`".to_owned())?;
+        serde_json::from_value(rows).map_err(|e| format!("cannot read the MCP servers: {e}"))
+    }
+
+    /// Flip one MCP server's visibility; the reply is the runtime's own sentence.
+    pub fn toggle_mcp_visibility(&self, server: &str) -> Result<String, String> {
+        let reply = self.request(
+            "POST",
+            "/link/mcp/visibility",
+            Some(&json!({ "server": server })),
+        )?;
+        reply
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| "the hub's MCP reply has no `message`".to_owned())
+    }
+
+    /// The tool registry on the hosting runtime: each spec beside its enabled flag.
+    pub fn tool_specs(
+        &self,
+    ) -> Result<Vec<(vikram_runtime::provider::ToolSpec, bool)>, String> {
+        let body = self.request("GET", "/link/tools", None)?;
+        let rows = body
+            .get("tools")
+            .cloned()
+            .ok_or_else(|| "the hub's tools reply has no `tools`".to_owned())?;
+        let rows = rows
+            .as_array()
+            .ok_or_else(|| "the hub's tools reply is not a list".to_owned())?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let spec: vikram_runtime::provider::ToolSpec = serde_json::from_value(
+                row.get("spec")
+                    .cloned()
+                    .ok_or_else(|| "a tool row has no `spec`".to_owned())?,
+            )
+            .map_err(|e| format!("cannot read a tool spec: {e}"))?;
+            let enabled = row.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+            out.push((spec, enabled));
+        }
+        Ok(out)
+    }
+
+    pub fn tool_enable(&self, name: &str) -> Result<(), String> {
+        self.request("POST", &format!("/link/tools/{name}/enable"), None)?;
+        Ok(())
+    }
+
+    pub fn tool_disable(&self, name: &str) -> Result<(), String> {
+        self.request("POST", &format!("/link/tools/{name}/disable"), None)?;
+        Ok(())
+    }
+
+    /// Rewire the hosting runtime's provider (endpoint, key env var, provider name).
+    pub fn set_provider(
+        &self,
+        base_url: &str,
+        api_key_env: &str,
+        provider: &str,
+    ) -> Result<(), String> {
+        self.request(
+            "POST",
+            "/link/provider",
+            Some(&json!({
+                "base_url": base_url,
+                "api_key_env": api_key_env,
+                "provider": provider,
+            })),
+        )?;
+        Ok(())
+    }
+
+    /// Switch one session's model on the hosting runtime.
+    pub fn set_model(&self, session: &SessionId, model: &str) -> Result<(), String> {
+        self.request(
+            "POST",
+            &format!("/sessions/{session}/model"),
+            Some(&json!({ "model": model })),
+        )?;
+        Ok(())
+    }
+
+    /// Ask the hosting runtime to refresh its model list.
+    pub fn refresh_models(&self) -> Result<(), String> {
+        self.request("POST", "/link/models/refresh", None)?;
+        Ok(())
+    }
+
     /// The live event stream. The thread ends when the stream closes, the hub goes away, or the
     /// receiver is dropped. A full queue parks the reader and lets the server's own lag accounting
     /// report the gap, exactly as the in-process feed does.

@@ -362,6 +362,24 @@ fn route_reads_body(method: &str, segments: &[&str]) -> bool {
             | ("POST", ["link", "hives", "remove-member"])
             | ("POST", ["link", "hives", "delete"])
             | ("POST", ["link", "tasks", "complete"])
+            | ("POST", ["link", "skills"])
+            | ("POST", ["link", "skills", "get"])
+            | ("POST", ["link", "skills", "rename"])
+            | ("POST", ["link", "skills", "delete"])
+            | ("POST", ["link", "skills", "import"])
+            | ("POST", ["link", "skills", "enable"])
+            | ("POST", ["link", "skills", "disable"])
+            | ("POST", ["link", "plugins", "install"])
+            | ("POST", ["link", "plugins", "uninstall"])
+            | ("POST", ["link", "plugins", "enabled"])
+            | ("POST", ["link", "memory"])
+            | ("POST", ["link", "memory", "delete"])
+            | ("POST", ["link", "mcp", "visibility"])
+            | ("POST", ["link", "tools", _, "enable"])
+            | ("POST", ["link", "tools", _, "disable"])
+            | ("POST", ["link", "provider"])
+            | ("POST", ["link", "models", "refresh"])
+            | ("POST", ["sessions", _, "model"])
             | ("POST", ["link", "questions", _, "answer"])
             | ("POST", ["link", "questions", _, "dismiss"])
             | ("POST", ["sessions"])
@@ -605,6 +623,63 @@ fn route(request: &Request, shared: &Shared) -> Response {
         ("POST", ["link", "hives", "remove-member"]) => hive_remove_member(shared, &auth, request),
         ("POST", ["link", "hives", "delete"]) => hive_delete(shared, &auth, request),
         ("POST", ["link", "tasks", "complete"]) => complete_task(shared, &auth, request),
+        ("GET", ["link", "skills"]) => panel_read(shared, &auth, "skills", || {
+            Response::json(200, json!({"skills": shared.handle.skill_list()}))
+        }),
+        ("POST", ["link", "skills", "get"]) => skill_get(shared, &auth, request),
+        ("POST", ["link", "skills"]) => skill_create(shared, &auth, request),
+        ("POST", ["link", "skills", "rename"]) => skill_rename(shared, &auth, request),
+        ("POST", ["link", "skills", "delete"]) => skill_named(shared, &auth, request, "delete"),
+        ("POST", ["link", "skills", "import"]) => skill_import(shared, &auth, request),
+        ("POST", ["link", "skills", "enable"]) => skill_named(shared, &auth, request, "enable"),
+        ("POST", ["link", "skills", "disable"]) => {
+            skill_named(shared, &auth, request, "disable")
+        }
+        ("GET", ["link", "plugins"]) => panel_read(shared, &auth, "plugins", || {
+            Response::json(200, json!({"plugins": shared.handle.plugin_states()}))
+        }),
+        ("POST", ["link", "plugins", "install"]) => plugin_install(shared, &auth, request),
+        ("POST", ["link", "plugins", "uninstall"]) => plugin_uninstall(shared, &auth, request),
+        ("POST", ["link", "plugins", "enabled"]) => plugin_set_enabled(shared, &auth, request),
+        ("GET", ["link", "memory"]) => panel_read(shared, &auth, "memory", || {
+            match shared.handle.memory_list_all() {
+                Ok(entries) => Response::json(200, json!({"entries": entries})),
+                Err(err) => Response::json(409, json!({"error": err.to_string()})),
+            }
+        }),
+        ("POST", ["link", "memory"]) => memory_save(shared, &auth, request),
+        ("POST", ["link", "memory", "delete"]) => memory_delete(shared, &auth, request),
+        ("GET", ["link", "mcp"]) => panel_read(shared, &auth, "mcp", || {
+            Response::json(200, json!({"servers": shared.handle.mcp_servers()}))
+        }),
+        ("POST", ["link", "mcp", "visibility"]) => mcp_visibility(shared, &auth, request),
+        ("GET", ["link", "tools"]) => panel_read(shared, &auth, "tools", || {
+            let tools = shared.handle.tools();
+            let rows: Vec<Value> = tools
+                .names()
+                .into_iter()
+                .filter_map(|name| {
+                    tools.get(&name).map(|tool| {
+                        json!({"spec": tool.spec(), "enabled": tools.is_enabled(&name)})
+                    })
+                })
+                .collect();
+            Response::json(200, json!({"tools": rows}))
+        }),
+        ("POST", ["link", "tools", name, "enable"]) => {
+            tool_toggle(shared, &auth, name, true)
+        }
+        ("POST", ["link", "tools", name, "disable"]) => {
+            tool_toggle(shared, &auth, name, false)
+        }
+        ("POST", ["link", "provider"]) => set_provider(shared, &auth, request),
+        ("POST", ["link", "models", "refresh"]) => {
+            guarded(shared, &auth, Action::RefreshModels, None, "models", || {
+                shared.handle.refresh_models();
+                Response::json(202, json!({"refreshing": true}))
+            })
+        }
+        ("POST", ["sessions", id, "model"]) => set_model(shared, &auth, id, request),
         ("POST", ["sessions", id, "cancel"]) => cancel(shared, &auth, id),
         ("GET", ["link", "mode"]) => guarded(shared, &auth, Action::ReadMode, None, "mode", || {
             read_mode(shared)
@@ -1754,6 +1829,313 @@ fn complete_task(shared: &Shared, auth: &Auth, request: &Request) -> Response {
         };
         shared.handle.complete_task(&body.id, body.state);
         Response::json(200, json!({"task": body.id, "state": body.state}))
+    })
+}
+
+/// The admin-panel reads (skills, plugins, memory, MCP, tools) share one gate.
+fn panel_read<F>(shared: &Shared, auth: &Auth, label: &str, run: F) -> Response
+where
+    F: FnOnce() -> Response,
+{
+    guarded(shared, auth, Action::ReadPanels, None, label, run)
+}
+
+#[derive(Deserialize)]
+struct SkillNameBody {
+    name: String,
+}
+
+/// `POST /link/skills/get` — one skill by name, body included, or a 404 that says so.
+fn skill_get(shared: &Shared, auth: &Auth, request: &Request) -> Response {
+    panel_read(shared, auth, "skills", || {
+        let body: SkillNameBody = match request.json() {
+            Ok(body) => body,
+            Err(err) => return Response::json(400, json!({"error": err})),
+        };
+        match shared.handle.skill_get(&body.name) {
+            Some(skill) => Response::json(200, json!({"skill": skill})),
+            None => Response::json(
+                404,
+                json!({"error": format!("no skill `{}`", body.name)}),
+            ),
+        }
+    })
+}
+
+#[derive(Deserialize)]
+struct SkillCreateBody {
+    name: String,
+    description: String,
+    body: String,
+}
+
+/// `POST /link/skills` — create a skill from its parts. Owner admin only.
+fn skill_create(shared: &Shared, auth: &Auth, request: &Request) -> Response {
+    guarded(shared, auth, Action::ManageSkills, None, "skills", || {
+        let body: SkillCreateBody = match request.json() {
+            Ok(body) => body,
+            Err(err) => {
+                return Response::json(
+                    400,
+                    json!({"error": err, "expected": {"name": "skill name", "description": "one line", "body": "SKILL.md body"}}),
+                );
+            }
+        };
+        match shared
+            .handle
+            .skill_create(&body.name, &body.description, &body.body)
+        {
+            Ok(()) => Response::json(201, json!({"created": true, "name": body.name})),
+            Err(err) => Response::json(409, json!({"error": err.to_string()})),
+        }
+    })
+}
+
+#[derive(Deserialize)]
+struct SkillRenameBody {
+    name: String,
+    new_name: String,
+}
+
+/// `POST /link/skills/rename` — rename a skill. Owner admin only.
+fn skill_rename(shared: &Shared, auth: &Auth, request: &Request) -> Response {
+    guarded(shared, auth, Action::ManageSkills, None, "skills", || {
+        let body: SkillRenameBody = match request.json() {
+            Ok(body) => body,
+            Err(err) => return Response::json(400, json!({"error": err})),
+        };
+        match shared.handle.skill_rename(&body.name, &body.new_name) {
+            Ok(()) => Response::json(200, json!({"renamed": true})),
+            Err(err) => Response::json(409, json!({"error": err.to_string()})),
+        }
+    })
+}
+
+/// `POST /link/skills/<delete|enable|disable>` — the by-name skill verbs. Owner admin only.
+fn skill_named(shared: &Shared, auth: &Auth, request: &Request, op: &str) -> Response {
+    guarded(shared, auth, Action::ManageSkills, None, "skills", || {
+        let body: SkillNameBody = match request.json() {
+            Ok(body) => body,
+            Err(err) => return Response::json(400, json!({"error": err})),
+        };
+        let result = match op {
+            "delete" => shared.handle.skill_delete(&body.name),
+            "enable" => shared.handle.skill_enable(&body.name),
+            _ => shared.handle.skill_disable(&body.name),
+        };
+        match result {
+            Ok(()) => Response::json(200, json!({"skill": body.name, "op": op})),
+            Err(err) => Response::json(409, json!({"error": err.to_string()})),
+        }
+    })
+}
+
+#[derive(Deserialize)]
+struct SkillImportBody {
+    path: String,
+}
+
+/// `POST /link/skills/import` — import a skill from a directory on this host. Owner admin
+/// only: the path is the server's filesystem, not the caller's.
+fn skill_import(shared: &Shared, auth: &Auth, request: &Request) -> Response {
+    guarded(shared, auth, Action::ManageSkills, None, "skills", || {
+        let body: SkillImportBody = match request.json() {
+            Ok(body) => body,
+            Err(err) => return Response::json(400, json!({"error": err})),
+        };
+        match shared.handle.skill_import(&body.path) {
+            Ok(()) => Response::json(201, json!({"imported": true})),
+            Err(err) => Response::json(409, json!({"error": err.to_string()})),
+        }
+    })
+}
+
+#[derive(Deserialize)]
+struct PluginPathBody {
+    path: String,
+}
+
+/// `POST /link/plugins/install` — install a plugin from a path on this host. Owner admin only.
+fn plugin_install(shared: &Shared, auth: &Auth, request: &Request) -> Response {
+    guarded(shared, auth, Action::ManagePlugins, None, "plugins", || {
+        let body: PluginPathBody = match request.json() {
+            Ok(body) => body,
+            Err(err) => return Response::json(400, json!({"error": err})),
+        };
+        match shared.handle.plugin_install(std::path::Path::new(&body.path)) {
+            Ok(id) => Response::json(201, json!({"id": id})),
+            Err(err) => Response::json(409, json!({"error": err.to_string()})),
+        }
+    })
+}
+
+#[derive(Deserialize)]
+struct PluginIdBody {
+    id: String,
+}
+
+/// `POST /link/plugins/uninstall` — remove an installed plugin. Owner admin only.
+fn plugin_uninstall(shared: &Shared, auth: &Auth, request: &Request) -> Response {
+    guarded(shared, auth, Action::ManagePlugins, None, "plugins", || {
+        let body: PluginIdBody = match request.json() {
+            Ok(body) => body,
+            Err(err) => return Response::json(400, json!({"error": err})),
+        };
+        match shared.handle.plugin_uninstall(&body.id) {
+            Ok(()) => Response::json(200, json!({"removed": true, "id": body.id})),
+            Err(err) => Response::json(409, json!({"error": err.to_string()})),
+        }
+    })
+}
+
+#[derive(Deserialize)]
+struct PluginEnabledBody {
+    id: String,
+    enabled: bool,
+}
+
+/// `POST /link/plugins/enabled` — flip a plugin's enabled flag. Owner admin only.
+fn plugin_set_enabled(shared: &Shared, auth: &Auth, request: &Request) -> Response {
+    guarded(shared, auth, Action::ManagePlugins, None, "plugins", || {
+        let body: PluginEnabledBody = match request.json() {
+            Ok(body) => body,
+            Err(err) => return Response::json(400, json!({"error": err})),
+        };
+        match shared.handle.plugin_set_enabled(&body.id, body.enabled) {
+            Ok(()) => Response::json(
+                200,
+                json!({"id": body.id, "enabled": body.enabled}),
+            ),
+            Err(err) => Response::json(409, json!({"error": err.to_string()})),
+        }
+    })
+}
+
+#[derive(Deserialize)]
+struct MemorySaveBody {
+    key: String,
+    value: String,
+    scope: String,
+}
+
+/// `POST /link/memory` — save one memory entry by hand. Owner admin only.
+fn memory_save(shared: &Shared, auth: &Auth, request: &Request) -> Response {
+    guarded(shared, auth, Action::ManageMemory, None, "memory", || {
+        let body: MemorySaveBody = match request.json() {
+            Ok(body) => body,
+            Err(err) => return Response::json(400, json!({"error": err})),
+        };
+        match shared
+            .handle
+            .memory_save(&body.key, &body.value, &body.scope)
+        {
+            Ok(()) => Response::json(200, json!({"saved": true})),
+            Err(err) => Response::json(409, json!({"error": err.to_string()})),
+        }
+    })
+}
+
+#[derive(Deserialize)]
+struct MemoryDeleteBody {
+    key: String,
+    scope: String,
+}
+
+/// `POST /link/memory/delete` — forget one memory entry. Owner admin only.
+fn memory_delete(shared: &Shared, auth: &Auth, request: &Request) -> Response {
+    guarded(shared, auth, Action::ManageMemory, None, "memory", || {
+        let body: MemoryDeleteBody = match request.json() {
+            Ok(body) => body,
+            Err(err) => return Response::json(400, json!({"error": err})),
+        };
+        match shared.handle.memory_delete(&body.key, &body.scope) {
+            Ok(deleted) => Response::json(200, json!({"deleted": deleted})),
+            Err(err) => Response::json(409, json!({"error": err.to_string()})),
+        }
+    })
+}
+
+#[derive(Deserialize)]
+struct McpVisibilityBody {
+    server: String,
+}
+
+/// `POST /link/mcp/visibility` — flip one MCP server's visibility. Owner admin only.
+fn mcp_visibility(shared: &Shared, auth: &Auth, request: &Request) -> Response {
+    guarded(shared, auth, Action::ManageMcp, None, "mcp", || {
+        let body: McpVisibilityBody = match request.json() {
+            Ok(body) => body,
+            Err(err) => return Response::json(400, json!({"error": err})),
+        };
+        match shared.handle.toggle_mcp_visibility(&body.server) {
+            Ok(message) => Response::json(200, json!({"message": message})),
+            Err(err) => Response::json(409, json!({"error": err.to_string()})),
+        }
+    })
+}
+
+/// `POST /link/tools/<name>/enable|disable` — flip a tool in the registry. Owner admin only.
+fn tool_toggle(shared: &Shared, auth: &Auth, name: &str, enabled: bool) -> Response {
+    guarded(shared, auth, Action::ManageTools, None, "tools", || {
+        let tools = shared.handle.tools();
+        if enabled {
+            tools.tool_enable(name);
+        } else {
+            tools.tool_disable(name);
+        }
+        Response::json(200, json!({"tool": name, "enabled": enabled}))
+    })
+}
+
+#[derive(Deserialize)]
+struct ProviderBody {
+    base_url: String,
+    api_key_env: String,
+    provider: String,
+}
+
+/// `POST /link/provider` — rewire the provider this runtime talks to. Owner admin only.
+fn set_provider(shared: &Shared, auth: &Auth, request: &Request) -> Response {
+    guarded(shared, auth, Action::ManageProvider, None, "provider", || {
+        let body: ProviderBody = match request.json() {
+            Ok(body) => body,
+            Err(err) => {
+                return Response::json(
+                    400,
+                    json!({"error": err, "expected": {"base_url": "endpoint", "api_key_env": "env var name", "provider": "provider name"}}),
+                );
+            }
+        };
+        match shared
+            .handle
+            .set_provider(body.base_url, body.api_key_env, body.provider)
+        {
+            Ok(()) => Response::json(200, json!({"updated": true})),
+            Err(err) => Response::json(409, json!({"error": err.to_string()})),
+        }
+    })
+}
+
+#[derive(Deserialize)]
+struct ModelBody {
+    model: String,
+}
+
+/// `POST /sessions/<id>/model` — switch one session's model. Submit's reach.
+fn set_model(shared: &Shared, auth: &Auth, id: &str, request: &Request) -> Response {
+    let target = match target_for(shared, id) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    guarded(shared, auth, Action::SetModel, Some(&target), id, || {
+        let body: ModelBody = match request.json() {
+            Ok(body) => body,
+            Err(err) => return Response::json(400, json!({"error": err})),
+        };
+        match shared.handle.set_model(&SessionId::new(id), body.model) {
+            Ok(()) => Response::json(200, json!({"session": id})),
+            Err(err) => Response::json(409, json!({"error": err.to_string()})),
+        }
     })
 }
 

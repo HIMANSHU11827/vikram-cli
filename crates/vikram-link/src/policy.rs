@@ -79,6 +79,27 @@ pub enum Action {
     ManageHives,
     /// Complete a background task. Same gate as bots.
     ManageTasks,
+    /// Read the admin panels' lists (skills, plugins, memory, MCP servers, tools).
+    /// Owner and root assistant only, like the snapshot.
+    ReadPanels,
+    /// Change skills on disk (create, rename, delete, import, enable, disable). Owner
+    /// admin only: skills are code the runtime will execute as instructions.
+    ManageSkills,
+    /// Install, uninstall and enable plugins. Owner admin only, same reason as skills.
+    ManagePlugins,
+    /// Write or delete durable memory by hand. Owner admin only: memory steers every
+    /// later turn's context.
+    ManageMemory,
+    /// Toggle an MCP server's visibility. Owner admin only.
+    ManageMcp,
+    /// Enable or disable tools in the registry. Owner admin only.
+    ManageTools,
+    /// Rewire the provider (endpoint, key env, provider name). Owner admin only.
+    ManageProvider,
+    /// Switch one session's model. Steering a conversation, so submit's reach.
+    SetModel,
+    /// Refresh the model list from the provider. Admin/main, like reading panels.
+    RefreshModels,
     ListApprovals,
     /// Answering an approval. `persist` is the difference between one decision and a durable rule.
     AnswerApproval {
@@ -125,6 +146,15 @@ impl Action {
             Action::ManageBots => "bots",
             Action::ManageHives => "hives",
             Action::ManageTasks => "tasks",
+            Action::ReadPanels => "panels",
+            Action::ManageSkills => "skills",
+            Action::ManagePlugins => "plugins",
+            Action::ManageMemory => "memory",
+            Action::ManageMcp => "mcp",
+            Action::ManageTools => "tools",
+            Action::ManageProvider => "provider",
+            Action::SetModel => "set-model",
+            Action::RefreshModels => "refresh-models",
             Action::ListApprovals => "approvals",
             Action::AnswerApproval { persist: false } => "answer-approval",
             Action::AnswerApproval { persist: true } => "keep-approval",
@@ -166,6 +196,15 @@ impl Action {
             Action::ManageBots => "manage bots",
             Action::ManageHives => "manage hives",
             Action::ManageTasks => "complete tasks",
+            Action::ReadPanels => "read the admin panels",
+            Action::ManageSkills => "manage skills",
+            Action::ManagePlugins => "manage plugins",
+            Action::ManageMemory => "manage memory",
+            Action::ManageMcp => "manage MCP servers",
+            Action::ManageTools => "manage tools",
+            Action::ManageProvider => "rewire the provider",
+            Action::SetModel => "switch a session's model",
+            Action::RefreshModels => "refresh the model list",
             Action::ListApprovals => "list approvals",
             Action::AnswerApproval { persist: false } => "answer an approval",
             Action::AnswerApproval { persist: true } => "keep an approval as a durable rule",
@@ -248,7 +287,8 @@ pub fn authorize(
         | Action::RenameSession
         | Action::PendingEdit
         | Action::RunUserCommand
-        | Action::CompactSession => {
+        | Action::CompactSession
+        | Action::SetModel => {
             let Some(target) = target else {
                 return Err(forbidden(tier, action, "no session was named"));
             };
@@ -284,7 +324,9 @@ pub fn authorize(
         | Action::ReadAllowlist
         | Action::ManageBots
         | Action::ManageHives
-        | Action::ManageTasks => match tier {
+        | Action::ManageTasks
+        | Action::ReadPanels
+        | Action::RefreshModels => match tier {
             Tier::Admin | Tier::Main => Ok(()),
             _ => Err(forbidden(
                 tier,
@@ -292,18 +334,20 @@ pub fn authorize(
                 "this belongs to the owner and the root assistant",
             )),
         },
-        Action::ManageAllowlist => match tier {
+        Action::ManageAllowlist
+        | Action::ManageSkills
+        | Action::ManagePlugins
+        | Action::ManageMemory
+        | Action::ManageMcp
+        | Action::ManageTools
+        | Action::ManageProvider => match tier {
             Tier::Admin if is_owner => Ok(()),
             Tier::Admin => Err(forbidden(
                 tier,
                 action,
-                "only the owner admin token may change the durable allow-list",
+                "only the owner admin token may do this",
             )),
-            _ => Err(forbidden(
-                tier,
-                action,
-                "the allow-list belongs to the owner",
-            )),
+            _ => Err(forbidden(tier, action, "this belongs to the owner")),
         },
         Action::AnswerApproval { persist } => match (tier, persist) {
             (Tier::Admin, true) if !is_owner => Err(forbidden(
@@ -469,6 +513,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn panels_read_at_main_and_change_only_for_the_owner() {
+        for action in [Action::ReadPanels, Action::RefreshModels] {
+            assert!(can("admin", action, None));
+            assert!(can("main", action, None));
+            assert!(!can("bots", action, None));
+            assert!(!can("read", action, None));
+        }
+        let admin = Tier::parse("admin").unwrap();
+        for action in [
+            Action::ManageSkills,
+            Action::ManagePlugins,
+            Action::ManageMemory,
+            Action::ManageMcp,
+            Action::ManageTools,
+            Action::ManageProvider,
+        ] {
+            assert!(
+                authorize(&admin, true, action, None).is_ok(),
+                "the owner may {}",
+                action.as_str()
+            );
+            assert!(
+                authorize(&admin, false, action, None).is_err(),
+                "a non-owner admin may not {}",
+                action.as_str()
+            );
+            assert!(!can("main", action, None), "main may not {}", action.as_str());
+        }
+        // SetModel rides the submit reach.
+        assert!(can("admin", Action::SetModel, Some(&root())));
+        assert!(can("bots", Action::SetModel, Some(&bot())));
+        assert!(!can("bots", Action::SetModel, Some(&root())));
+        assert!(!can("read", Action::SetModel, Some(&root())));
     }
 
     #[test]

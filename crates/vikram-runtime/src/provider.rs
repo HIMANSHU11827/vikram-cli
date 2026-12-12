@@ -14,7 +14,7 @@ use vikram_contracts::{Block, Message, ToolCall, VikramError};
 
 use crate::config::ThinkingEffort;
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ToolSpec {
     pub name: String,
     pub description: String,

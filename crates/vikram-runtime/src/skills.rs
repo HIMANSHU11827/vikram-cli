@@ -4,12 +4,13 @@
 //! `SkillRegistry::list()` returns metadata only, and instructions are read on
 //! demand through `SkillRegistry::load` / `SkillRegistry::get`.
 
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 use vikram_skills::{Catalog, DiscoveryOptions, Loader, SkillSummary, paths};
 
 /// A discovered skill (metadata + on-demand instructions).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Skill {
     /// Skill name (directory / frontmatter `name`).
     pub name: String,
