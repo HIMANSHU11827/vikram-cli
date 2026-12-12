@@ -345,21 +345,21 @@ impl TuiBackend {
     fn allow(&self, session: &SessionId, amendment: &str) -> vikram_runtime::Result<()> {
         match self {
             Self::Local(handle) => handle.allow(session, amendment),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => client.allow(session, amendment).map_err(hub_err),
         }
     }
 
     fn allow_list(&self) -> Vec<vikram_policy::Rule> {
         match self {
             Self::Local(handle) => handle.allow_list(),
-            Self::Hub(_) => Vec::new(),
+            Self::Hub(client) => client.allow_list().unwrap_or_default(),
         }
     }
 
     fn unallow(&self, index: usize) -> vikram_runtime::Result<vikram_policy::Rule> {
         match self {
             Self::Local(handle) => handle.unallow(index),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => client.unallow(index).map_err(hub_err),
         }
     }
 
