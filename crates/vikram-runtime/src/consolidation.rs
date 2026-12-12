@@ -13,11 +13,16 @@
 //!
 //! The pure `consolidate()` function operates on `&[Observation]` so it is
 //! testable without a database; `ConsolidationStore` is the SQLite-backed
-//! persistence layer used by the `memory.consolidate` tool.
+//! persistence layer used by the `memory.consolidate` tool. Persisting a status
+//! is not the end of `run_consolidation`: Active observations are promoted into
+//! the recallable `memory` table (under a deterministic `observation:<id>` key)
+//! and Superseded/Expired ones are retracted from it, so per-turn recall sees
+//! exactly the observations that are currently active.
 
 #![allow(clippy::too_many_arguments)]
 
 use crate::error::{Result, RuntimeError};
+use crate::memory::MemoryStore;
 use crate::types::now_ms;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
@@ -336,6 +341,7 @@ pub fn observation_id(scope: &str, key: &str, value: &str, created_ms: u64) -> S
 #[derive(Clone)]
 pub struct ConsolidationStore {
     conn: Arc<Mutex<Connection>>,
+    memory: MemoryStore,
 }
 
 impl std::fmt::Debug for ConsolidationStore {
@@ -368,9 +374,20 @@ impl ConsolidationStore {
         conn.pragma_update(None, "synchronous", "NORMAL")
             .map_err(|e| RuntimeError::Store(e.to_string()))?;
         migrate(&conn)?;
+        let shared = Arc::new(Mutex::new(conn));
+        let memory = MemoryStore::from_shared_connection(Arc::clone(&shared))?;
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            conn: shared,
+            memory,
         })
+    }
+
+    /// The recallable memory table promotions land in. Shares this store's database, so
+    /// an `open_in_memory` consolidation can still be checked through `hybrid_recall` on
+    /// the returned handle, exactly as a file-backed one is checked through any other
+    /// `MemoryStore` opened on the same path.
+    pub fn memory_store(&self) -> MemoryStore {
+        self.memory.clone()
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
@@ -520,6 +537,33 @@ impl ConsolidationStore {
         }
         tx.commit()
             .map_err(|e| RuntimeError::Store(e.to_string()))?;
+        // Release the lock before promoting: the memory store shares this connection's
+        // mutex, and its methods lock it themselves.
+        drop(conn);
+
+        // Promote by output status, not by transition delta: every Active observation is
+        // upserted into the recallable memory table under its scope, and every
+        // Superseded/Expired one's row is retracted. That keeps recall in step on every
+        // run — including observations that were already Active before promotion existed
+        // — and a failure here propagates with the statuses already persisted, so the
+        // next run simply re-promotes (the upsert is idempotent).
+        for obs in &output {
+            match obs.status {
+                ObservationStatus::Active => {
+                    self.memory.promote_observation(
+                        &obs.id,
+                        &obs.value,
+                        &obs.scope,
+                        obs.importance,
+                    )?;
+                }
+                ObservationStatus::Superseded | ObservationStatus::Expired => {
+                    self.memory
+                        .retract_observation(&obs.id, &obs.value, &obs.scope)?;
+                }
+                ObservationStatus::Staged => {}
+            }
+        }
 
         // Order by score desc for the tool response.
         output.sort_by(|a, b| {
@@ -742,6 +786,137 @@ mod tests {
         let loser = out.iter().find(|o| o.value == "vim").unwrap();
         assert_eq!(loser.status, ObservationStatus::Superseded);
         assert!(loser.superseded_by.is_some());
+    }
+
+    #[test]
+    fn activation_promotes_into_recallable_memory_under_its_scope() {
+        use crate::memory::{HybridOptions, promoted_observation_key};
+
+        let store = ConsolidationStore::open_in_memory().unwrap();
+        let obs = store
+            .capture(
+                "deploy",
+                "deploy the payment gateway",
+                "global",
+                "s",
+                0.9,
+                0.8,
+            )
+            .unwrap();
+        let key = promoted_observation_key(&obs.id);
+        let memory = store.memory_store();
+        assert_eq!(
+            memory.get(&key, "global").unwrap(),
+            None,
+            "a staged observation is not promoted yet"
+        );
+
+        store
+            .run_consolidation(Some("global"), &ConsolidationPolicy::default())
+            .unwrap();
+
+        assert_eq!(
+            memory.get(&key, "global").unwrap(),
+            Some("deploy the payment gateway".to_string())
+        );
+        let hits = memory
+            .hybrid_recall(
+                &["gateway".to_string()],
+                &["global".to_string()],
+                8,
+                &HybridOptions::default(),
+            )
+            .unwrap();
+        assert!(
+            hits.iter()
+                .any(|h| h.key == key && h.scope == "global" && h.value.contains("gateway")),
+            "hybrid recall finds the promoted observation: {hits:?}"
+        );
+        let foreign = memory
+            .hybrid_recall(
+                &["gateway".to_string()],
+                &["someone-elses-scope".to_string()],
+                8,
+                &HybridOptions::default(),
+            )
+            .unwrap();
+        assert!(
+            foreign.is_empty(),
+            "promotion stays inside its scope: {foreign:?}"
+        );
+    }
+
+    #[test]
+    fn supersession_retracts_the_promoted_row() {
+        use crate::memory::promoted_observation_key;
+
+        let store = ConsolidationStore::open_in_memory().unwrap();
+        let old = store
+            .capture("editor", "vim", "global", "s", 0.5, 0.5)
+            .unwrap();
+        store
+            .run_consolidation(Some("global"), &ConsolidationPolicy::default())
+            .unwrap();
+        let memory = store.memory_store();
+        let old_key = promoted_observation_key(&old.id);
+        assert_eq!(
+            memory.get(&old_key, "global").unwrap(),
+            Some("vim".to_string())
+        );
+
+        let new = store
+            .capture("editor", "emacs", "global", "s", 0.95, 0.5)
+            .unwrap();
+        store
+            .run_consolidation(Some("global"), &ConsolidationPolicy::default())
+            .unwrap();
+
+        assert_eq!(
+            memory.get(&old_key, "global").unwrap(),
+            None,
+            "the superseded observation's promoted row is gone"
+        );
+        assert_eq!(
+            memory
+                .get(promoted_observation_key(&new.id), "global")
+                .unwrap(),
+            Some("emacs".to_string()),
+            "the winner is promoted instead"
+        );
+        let vim_hits = memory
+            .recall_terms(&["vim".to_string()], &["global".to_string()], 8)
+            .unwrap();
+        assert!(
+            vim_hits.is_empty(),
+            "the superseded value no longer recalls: {vim_hits:?}"
+        );
+    }
+
+    #[test]
+    fn promoting_twice_keeps_one_memory_row() {
+        use crate::memory::promoted_observation_key;
+
+        let store = ConsolidationStore::open_in_memory().unwrap();
+        let obs = store
+            .capture("k", "some gateway value", "global", "s", 0.9, 0.9)
+            .unwrap();
+        store
+            .run_consolidation(Some("global"), &ConsolidationPolicy::default())
+            .unwrap();
+        let (report, _) = store
+            .run_consolidation(Some("global"), &ConsolidationPolicy::default())
+            .unwrap();
+        assert_eq!(report.active_after, 1);
+
+        let memory = store.memory_store();
+        assert_eq!(memory.count("global").unwrap(), 1);
+        assert_eq!(memory.total_count().unwrap(), 1);
+        assert_eq!(
+            memory
+                .get(promoted_observation_key(&obs.id), "global")
+                .unwrap(),
+            Some("some gateway value".to_string())
+        );
     }
 
     #[test]

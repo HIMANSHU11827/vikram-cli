@@ -6,7 +6,7 @@
 use crate::presence::{self, Presence, SessionChoice};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use vikram_contracts::{ImageSource, Message, PermissionMode, SessionId, TokenMeter};
 use vikram_link::local::{Client, SessionBrief};
 use vikram_link::wire::{EventKind, WireEvent, WireLevel};
@@ -234,13 +234,13 @@ async fn run_prepared(
     // terminal event. A headless caller gets that verdict, not only the prose.
     let evidence = vikram_runtime::turn::last_completion_evidence(&session);
 
+    let usage = handle
+        .snapshot()
+        .sessions
+        .iter()
+        .find(|snapshot| snapshot.id == session)
+        .map(|snapshot| snapshot.tokens.clone());
     if sink == Sink::Json {
-        let usage = handle
-            .snapshot()
-            .sessions
-            .iter()
-            .find(|snapshot| snapshot.id == session)
-            .map(|snapshot| snapshot.tokens.clone());
         let line = json_result(
             session.as_str(),
             outcome,
@@ -252,11 +252,8 @@ async fn run_prepared(
         write_json(&mut std::io::stdout(), &line);
     } else {
         eprintln!(
-            "[vikram] outcome={} verified={} edits={} verify_attempts={}",
-            outcome.as_str(),
-            evidence.verified,
-            evidence.edits,
-            evidence.verify_attempts
+            "{}",
+            turn_receipt(outcome, started.elapsed(), Some(evidence), usage.as_ref())
         );
     }
 
@@ -402,15 +399,16 @@ async fn run_attached(
         write_json(&mut std::io::stdout(), &line);
     } else {
         eprintln!(
-            "[vikram] outcome={} verified={} edits={} verify_attempts={}",
-            outcome.as_str(),
-            evidence.verified,
-            evidence.edits,
-            evidence.verify_attempts
+            "{}",
+            turn_receipt(outcome, started.elapsed(), Some(evidence), None)
         );
     }
     Ok(outcome)
 }
+
+/// Silence longer than this while a turn runs is worth a line on a human surface, so a slow
+/// first token does not read as a hang. A timeout is not an error: the wait simply resumes.
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Stream one hub turn into a surface, with the same terminal discipline as [`stream_turn_with`]:
 /// a reset clears the capture, a refusal answers the approval, and an error beside a completed
@@ -426,7 +424,17 @@ pub(crate) async fn stream_turn_hub(
     let mut printed = false;
     let mut terminal = None;
     surface.started(session, "hub");
-    while let Some(wire) = events.recv().await {
+    let mut last_activity = Instant::now();
+    loop {
+        let wire = match tokio::time::timeout(HEARTBEAT_INTERVAL, events.recv()).await {
+            Ok(Some(wire)) => wire,
+            Ok(None) => break,
+            Err(_) => {
+                surface.heartbeat(last_activity.elapsed());
+                continue;
+            }
+        };
+        last_activity = Instant::now();
         match wire.event {
             EventKind::StreamDelta {
                 session: sid, text, ..
@@ -434,6 +442,11 @@ pub(crate) async fn stream_turn_hub(
                 surface.delta(&text);
                 capture.push_str(&text);
                 printed = true;
+            }
+            EventKind::StreamThinkingDelta {
+                session: sid, text, ..
+            } if sid == *session => {
+                surface.thinking_delta(&text);
             }
             EventKind::StreamReset { session: sid, .. } if sid == *session => {
                 surface.reset();
@@ -473,10 +486,13 @@ pub(crate) async fn stream_turn_hub(
                 };
                 let (allow, persist) = surface.approval_answer(&prompt);
                 let approval = prompt.approval.clone();
-                let _ = hub_call(client.clone(), move |client| {
+                if let Err(err) = hub_call(client.clone(), move |client| {
                     client.answer_approval(&approval, allow, persist)
                 })
-                .await;
+                .await
+                {
+                    eprintln!("{}", approval_answer_failure_line(&err));
+                }
             }
             EventKind::Error { text } => {
                 surface.error(&text);
@@ -633,10 +649,11 @@ pub async fn run_interactive(
     eprintln!("[vikram] interactive session {session}; /help for commands, /exit to leave");
 
     if let Some(message) = first {
+        let turn_started = Instant::now();
         handle
             .submit(&session, message)
             .map_err(|err| err.to_string())?;
-        stream_turn_with(
+        let outcome = stream_turn_with(
             &handle,
             &session,
             &mut events,
@@ -644,6 +661,15 @@ pub async fn run_interactive(
             &mut String::new(),
         )
         .await?;
+        eprintln!(
+            "{}",
+            turn_receipt(
+                outcome,
+                turn_started.elapsed(),
+                Some(vikram_runtime::turn::last_completion_evidence(&session)),
+                None,
+            )
+        );
     }
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
@@ -704,10 +730,11 @@ pub async fn run_interactive(
             },
             Some(Slash::Unknown(name)) => eprintln!("[vikram] unknown command `/{name}`"),
             None => {
+                let turn_started = Instant::now();
                 handle
                     .submit(&session, line.to_owned())
                     .map_err(|err| err.to_string())?;
-                stream_turn_with(
+                let outcome = stream_turn_with(
                     &handle,
                     &session,
                     &mut events,
@@ -715,6 +742,15 @@ pub async fn run_interactive(
                     &mut String::new(),
                 )
                 .await?;
+                eprintln!(
+                    "{}",
+                    turn_receipt(
+                        outcome,
+                        turn_started.elapsed(),
+                        Some(vikram_runtime::turn::last_completion_evidence(&session)),
+                        None,
+                    )
+                );
             }
         }
     }
@@ -754,12 +790,13 @@ async fn run_interactive_attached(
     );
 
     if let Some(message) = first {
+        let turn_started = Instant::now();
         let target = session.clone();
         hub_call(client.clone(), move |client| {
             client.submit(&target, &message)
         })
         .await?;
-        stream_turn_hub(
+        let outcome = stream_turn_hub(
             client.clone(),
             &session,
             &mut events,
@@ -767,6 +804,10 @@ async fn run_interactive_attached(
             &mut String::new(),
         )
         .await?;
+        eprintln!(
+            "{}",
+            turn_receipt(outcome, turn_started.elapsed(), None, None)
+        );
     }
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
@@ -843,10 +884,11 @@ async fn run_interactive_attached(
             }
             Some(Slash::Unknown(name)) => eprintln!("[vikram] unknown command `/{name}`"),
             None => {
+                let turn_started = Instant::now();
                 let target = session.clone();
                 let text = line.to_owned();
                 hub_call(client.clone(), move |client| client.submit(&target, &text)).await?;
-                stream_turn_hub(
+                let outcome = stream_turn_hub(
                     client.clone(),
                     &session,
                     &mut events,
@@ -854,6 +896,10 @@ async fn run_interactive_attached(
                     &mut String::new(),
                 )
                 .await?;
+                eprintln!(
+                    "{}",
+                    turn_receipt(outcome, turn_started.elapsed(), None, None)
+                );
             }
         }
     }
@@ -933,6 +979,12 @@ pub trait TurnSurface {
     /// A pipe has no human at it; say what the headless posture means before the first event.
     fn headless_notice(&mut self, text: &str);
     fn delta(&mut self, text: &str);
+    /// A fragment of the model's thinking, streamed before the answer. A surface with no
+    /// thinking view drops it rather than inventing a channel for it.
+    fn thinking_delta(&mut self, _text: &str) {}
+    /// Still no event from the runtime for `elapsed`. Human surfaces say so; machine surfaces
+    /// stay silent, so their output is only the turn itself.
+    fn heartbeat(&mut self, _elapsed: Duration) {}
     /// The streamed answer was withdrawn (a stop gate, a size retry, a failed verify). A live
     /// view drops it; a surface that cannot erase what it wrote says so instead.
     fn reset(&mut self) {}
@@ -965,6 +1017,8 @@ pub trait TurnSurface {
 struct PlainSurface {
     out: Box<dyn Write>,
     err: Box<dyn Write>,
+    /// A thinking fragment is mid-line on stderr, so its continuation takes no new prefix.
+    thinking_open: bool,
 }
 
 impl PlainSurface {
@@ -972,19 +1026,28 @@ impl PlainSurface {
         Self {
             out: Box::new(std::io::stdout()),
             err: Box::new(std::io::stderr()),
+            thinking_open: false,
         }
     }
 
     #[cfg(test)]
     fn new(out: Box<dyn Write>, err: Box<dyn Write>) -> Self {
-        Self { out, err }
+        Self {
+            out,
+            err,
+            thinking_open: false,
+        }
     }
 }
 
 impl TurnSurface for PlainSurface {
-    fn started(&mut self, _session: &SessionId, _mode: &str) {}
+    fn started(&mut self, _session: &SessionId, _mode: &str) {
+        self.thinking_open = false;
+        let _ = writeln!(self.err, "[vikram] thinking…");
+    }
 
     fn headless_notice(&mut self, text: &str) {
+        self.thinking_open = false;
         let _ = writeln!(self.err, "[vikram] {text}");
     }
 
@@ -993,7 +1056,28 @@ impl TurnSurface for PlainSurface {
         let _ = self.out.flush();
     }
 
+    fn thinking_delta(&mut self, text: &str) {
+        for part in text.split_inclusive('\n') {
+            if !self.thinking_open {
+                let _ = write!(self.err, "· ");
+            }
+            let _ = write!(self.err, "{part}");
+            self.thinking_open = !part.ends_with('\n');
+        }
+        let _ = self.err.flush();
+    }
+
+    fn heartbeat(&mut self, elapsed: Duration) {
+        self.thinking_open = false;
+        let _ = writeln!(
+            self.err,
+            "[vikram] still waiting… ({})",
+            format_duration(elapsed)
+        );
+    }
+
     fn reset(&mut self) {
+        self.thinking_open = false;
         let _ = writeln!(
             self.err,
             "[vikram] the answer was withdrawn and is being rewritten"
@@ -1008,6 +1092,7 @@ impl TurnSurface for PlainSurface {
         _resource: &str,
         _cwd: &str,
     ) {
+        self.thinking_open = false;
         let _ = writeln!(self.err, "\n[tool] {name} · {summary}");
     }
 
@@ -1017,30 +1102,36 @@ impl TurnSurface for PlainSurface {
         name: &str,
         ok: bool,
         summary: &str,
-        _duration_ms: u64,
+        duration_ms: u64,
     ) {
+        self.thinking_open = false;
         let _ = writeln!(
             self.err,
-            "[tool {}] {name} · {summary}",
-            if ok { "ok" } else { "failed" }
+            "[tool {}] {name} · {summary} ({})",
+            if ok { "ok" } else { "failed" },
+            format_duration(Duration::from_millis(duration_ms))
         );
     }
 
     fn notice(&mut self, _level: NoticeLevel, text: &str) {
+        self.thinking_open = false;
         let _ = writeln!(self.err, "[notice] {text}");
     }
 
     fn plan(&mut self, done: usize, total: usize, step: &str) {
+        self.thinking_open = false;
         let _ = writeln!(self.err, "plan: {done}/{total} {step}");
     }
 
     fn approval_refused(&mut self, prompt: &ApprovalPrompt) {
+        self.thinking_open = false;
         for line in refusal_lines(prompt) {
             let _ = writeln!(self.err, "{line}");
         }
     }
 
     fn error(&mut self, text: &str) {
+        self.thinking_open = false;
         let _ = writeln!(self.err, "\nvikram: {text}");
     }
 
@@ -1159,15 +1250,31 @@ async fn stream_turn_with(
     }
     // Announced after the posture is settled, so the mode a consumer reads is the one that ran.
     surface.started(session, handle.mode().as_str());
+    let mut last_activity = Instant::now();
 
     loop {
-        match events.recv().await {
+        let received = match tokio::time::timeout(HEARTBEAT_INTERVAL, events.recv()).await {
+            Ok(received) => received,
+            Err(_) => {
+                surface.heartbeat(last_activity.elapsed());
+                continue;
+            }
+        };
+        if received.is_ok() {
+            last_activity = Instant::now();
+        }
+        match received {
             Ok(RuntimeEvent::StreamDelta {
                 session: sid, text, ..
             }) if sid == *session => {
                 surface.delta(&text);
                 capture.push_str(&text);
                 printed = true;
+            }
+            Ok(RuntimeEvent::StreamThinkingDelta {
+                session: sid, text, ..
+            }) if sid == *session => {
+                surface.thinking_delta(&text);
             }
             Ok(RuntimeEvent::StreamReset { session: sid, .. }) if sid == *session => {
                 surface.reset();
@@ -1201,7 +1308,9 @@ async fn stream_turn_with(
                 // answers for real. A late or absent answer is still a no,
                 // never a silent yes.
                 let (allow, persist) = surface.approval_answer(&prompt);
-                let _ = handle.answer_approval(&prompt.approval, allow, persist);
+                if let Err(err) = handle.answer_approval(&prompt.approval, allow, persist) {
+                    eprintln!("{}", approval_answer_failure_line(&err));
+                }
             }
             Ok(RuntimeEvent::Error { text }) => {
                 surface.error(&text);
@@ -1421,6 +1530,46 @@ fn json_result(
     })
 }
 
+/// One decimal of seconds, the spelling the tool rows use: `1.2s`, `0.0s`.
+fn format_duration(duration: Duration) -> String {
+    format!("{:.1}s", duration.as_secs_f64())
+}
+
+/// The one-line plain receipt a finished turn leaves on stderr. Evidence and usage are fields
+/// only when the caller actually has them: a hub turn does not know the host's counts, and a
+/// receipt that printed zeros for them would be inventing a verdict.
+fn turn_receipt(
+    outcome: Outcome,
+    elapsed: Duration,
+    evidence: Option<CompletionEvidence>,
+    usage: Option<&TokenMeter>,
+) -> String {
+    let mut line = format!("[vikram] outcome={}", outcome.as_str());
+    if let Some(evidence) = evidence {
+        line.push_str(&format!(
+            " verified={} edits={} verify_attempts={}",
+            evidence.verified, evidence.edits, evidence.verify_attempts
+        ));
+    }
+    line.push_str(&format!(" elapsed_ms={}", elapsed.as_millis()));
+    if let Some(meter) = usage {
+        line.push_str(&format!(
+            " input_tokens={} output_tokens={}",
+            meter.reported_in.unwrap_or(meter.estimated_in),
+            meter.reported_out.unwrap_or(meter.estimated_out)
+        ));
+    }
+    line
+}
+
+/// Said out loud when an approval answer could not be delivered: the prompt is still pending
+/// somewhere, so the turn waits on it until its own timeout rather than on an answer.
+fn approval_answer_failure_line(err: &dyn std::fmt::Display) -> String {
+    format!(
+        "[vikram] ERROR: approval answer failed ({err}); the turn may stall until the prompt times out"
+    )
+}
+
 /// The turn is over, but the learning it started may still be running: it spent the tokens the
 /// operator configured, so give it a bounded moment to land rather than dropping it on exit.
 async fn settle_learning(handle: &RuntimeHandle) {
@@ -1508,11 +1657,13 @@ fn refusal_lines(prompt: &ApprovalPrompt) -> Vec<String> {
 mod tests {
     use super::session_title;
     use super::{
-        MAX_IMAGE_BYTES, Outcome, PlainSurface, RecvFailure, Slash, TurnSurface, base64,
-        hub_choice, json_approval, json_delta, json_error, json_notice, json_plan, json_result,
-        json_started, json_tool_finished, json_tool_started, load_image, media_type, parse_slash,
-        recv_failure, refusal_lines,
+        MAX_IMAGE_BYTES, Outcome, PlainSurface, RecvFailure, Slash, TurnSurface,
+        approval_answer_failure_line, base64, format_duration, hub_choice, json_approval,
+        json_delta, json_error, json_notice, json_plan, json_result, json_started,
+        json_tool_finished, json_tool_started, load_image, media_type, parse_slash, recv_failure,
+        refusal_lines, turn_receipt,
     };
+    use std::time::Duration;
     use vikram_contracts::{ApprovalId, ImageSource, SessionId, TokenMeter};
     use vikram_link::local::SessionBrief;
     use vikram_runtime::types::{
@@ -1779,7 +1930,7 @@ mod tests {
         surface.delta("hello");
         surface.delta(" world");
         surface.tool_started("call-1", "fs.read", "read a.rs", "a.rs", "/w");
-        surface.tool_finished("call-1", "fs.read", true, "read a.rs", 3);
+        surface.tool_finished("call-1", "fs.read", true, "read a.rs", 1200);
         surface.notice(NoticeLevel::Warn, "careful");
         surface.plan(1, 2, "second step");
         surface.error("boom");
@@ -1789,8 +1940,9 @@ mod tests {
         assert_eq!(
             err.text(),
             "[vikram] headless: running unattended\n\
+             [vikram] thinking…\n\
              \n[tool] fs.read · read a.rs\n\
-             [tool ok] fs.read · read a.rs\n\
+             [tool ok] fs.read · read a.rs (1.2s)\n\
              [notice] careful\n\
              plan: 1/2 second step\n\
              \nvikram: boom\n"
@@ -1802,6 +1954,109 @@ mod tests {
         let (mut surface, out, _err) = plain();
         surface.finished(false);
         assert_eq!(out.text(), "");
+    }
+
+    #[test]
+    fn started_and_a_silent_wait_say_so_on_stderr() {
+        let (mut surface, out, err) = plain();
+        let session = SessionId::new("ses-1");
+        surface.started(&session, "unattended");
+        surface.heartbeat(Duration::from_secs(10));
+        surface.heartbeat(Duration::from_millis(1500));
+
+        assert_eq!(out.text(), "");
+        assert_eq!(
+            err.text(),
+            "[vikram] thinking…\n\
+             [vikram] still waiting… (10.0s)\n\
+             [vikram] still waiting… (1.5s)\n"
+        );
+    }
+
+    #[test]
+    fn thinking_deltas_are_prefixed_per_line_and_continuations_are_not() {
+        let (mut surface, out, err) = plain();
+        surface.thinking_delta("weighing");
+        surface.thinking_delta(" the options\nand checking");
+        surface.thinking_delta(" twice\n");
+        surface.thinking_delta("");
+        surface.tool_started("call-1", "fs.read", "read a.rs", "a.rs", "/w");
+        surface.thinking_delta("after the tool");
+
+        assert_eq!(out.text(), "", "thinking never reaches the answer stream");
+        assert_eq!(
+            err.text(),
+            "· weighing the options\n\
+             · and checking twice\n\
+             \n[tool] fs.read · read a.rs\n\
+             · after the tool"
+        );
+    }
+
+    #[test]
+    fn durations_read_as_seconds_with_one_decimal() {
+        assert_eq!(format_duration(Duration::from_millis(1200)), "1.2s");
+        assert_eq!(format_duration(Duration::ZERO), "0.0s");
+    }
+
+    #[test]
+    fn the_plain_receipt_carries_elapsed_and_reported_tokens_when_known() {
+        let meter = TokenMeter {
+            estimated_in: 100,
+            estimated_out: 20,
+            reported_in: Some(90),
+            reported_out: Some(18),
+            calls: 2,
+        };
+        let line = turn_receipt(
+            Outcome::Reported(TurnOutcome::Completed),
+            Duration::from_millis(1234),
+            Some(CompletionEvidence {
+                verified: true,
+                edits: 2,
+                verify_attempts: 1,
+            }),
+            Some(&meter),
+        );
+        assert_eq!(
+            line,
+            "[vikram] outcome=completed verified=true edits=2 verify_attempts=1 \
+             elapsed_ms=1234 input_tokens=90 output_tokens=18"
+        );
+    }
+
+    #[test]
+    fn the_plain_receipt_omits_what_it_does_not_know_and_estimates_the_rest() {
+        let line = turn_receipt(Outcome::Incomplete, Duration::from_millis(5), None, None);
+        assert_eq!(line, "[vikram] outcome=incomplete elapsed_ms=5");
+
+        let meter = TokenMeter {
+            estimated_in: 100,
+            estimated_out: 20,
+            reported_in: None,
+            reported_out: None,
+            calls: 1,
+        };
+        let line = turn_receipt(
+            Outcome::Reported(TurnOutcome::Failed),
+            Duration::ZERO,
+            Some(CompletionEvidence::default()),
+            Some(&meter),
+        );
+        assert_eq!(
+            line,
+            "[vikram] outcome=failed verified=false edits=0 verify_attempts=0 \
+             elapsed_ms=0 input_tokens=100 output_tokens=20"
+        );
+    }
+
+    #[test]
+    fn a_failed_approval_answer_says_the_turn_may_stall() {
+        assert_eq!(
+            approval_answer_failure_line(&"approval is no longer pending"),
+            "[vikram] ERROR: approval answer failed (approval is no longer pending); \
+             the turn may stall until the prompt times out"
+        );
     }
 
     #[test]

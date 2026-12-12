@@ -152,6 +152,18 @@ fn last_tool(runtime: &RuntimeInner, session: &SessionId) -> Option<String> {
         })
 }
 
+/// The worker's wall-clock deadline against the clock now: how much of it is left, or how long
+/// ago it passed. `None` for a worker spawned without one — most records, and every legacy row.
+fn deadline_note(record: &WorkerRecord) -> Option<String> {
+    let deadline_ms = record.deadline_ms?;
+    let now = crate::types::now_ms();
+    Some(if deadline_ms > now {
+        format!("deadline in {}", span(deadline_ms - now))
+    } else {
+        format!("deadline exceeded {} ago", span(now - deadline_ms))
+    })
+}
+
 /// A brief field as one line: whitespace collapsed, empty spelled out.
 fn joined(values: &[String]) -> String {
     if values.is_empty() {
@@ -178,6 +190,9 @@ fn line(runtime: &RuntimeInner, record: &WorkerRecord) -> String {
         "  last activity {}",
         RuntimeInner::ago(record.heartbeat_ms)
     ));
+    if let Some(deadline) = deadline_note(record) {
+        line.push_str(&format!("  {deadline}"));
+    }
     if let Some(tokens) = spend(runtime, &record.session) {
         line.push_str(&format!("  tokens {tokens}"));
     }
@@ -202,8 +217,9 @@ impl Tool for WorkerList {
             name: "worker.list".into(),
             description:
                 "List the workers this session spawned: id, status, brief, elapsed time, last \
-                 activity from the heartbeat, token spend, and whether a result is waiting. A \
-                 running worker whose last activity keeps ageing is stuck; stop it with worker.stop."
+                 activity from the heartbeat, its wall-clock deadline when it has one, token \
+                 spend, and whether a result is waiting. A running worker whose last activity \
+                 keeps ageing is stuck; stop it with worker.stop."
                     .into(),
             schema: json!({
                 "type": "object",
@@ -292,8 +308,9 @@ impl Tool for WorkerInspect {
             name: "worker.status".into(),
             description:
                 "Report one worker in full: brief, status, session, elapsed time, last activity, \
-                 token spend, the last tool it ran, notes waiting, and its artifact when it has \
-                 one. A wrong id is answered with the ids that exist."
+                 its wall-clock deadline when it has one, token spend, the last tool it ran, \
+                 notes waiting, and its artifact when it has one. A wrong id is answered with \
+                 the ids that exist."
                     .into(),
             schema: json!({
                 "type": "object",
@@ -367,6 +384,9 @@ impl Tool for WorkerInspect {
             "last activity {}",
             RuntimeInner::ago(record.heartbeat_ms)
         ));
+        if let (Some(note), Some(deadline_ms)) = (deadline_note(&record), record.deadline_ms) {
+            out.push(format!("{note} (deadline_ms: {deadline_ms})"));
+        }
         if let Some(tokens) = spend(runtime, &record.session) {
             out.push(format!("tokens {tokens}"));
         }
@@ -568,6 +588,7 @@ mod tests {
                 effort: None,
                 acceptance_criteria: None,
                 verify_command: None,
+                deadline_secs: 0,
             },
             scope: CapabilityScope::default(),
             session: SessionId::new(session),
@@ -581,6 +602,7 @@ mod tests {
             // Two minutes old, so every line has an age to report rather than "just now".
             heartbeat_ms: crate::types::now_ms().saturating_sub(120_000),
             verify_retried: false,
+            deadline_ms: None,
         }
     }
 
@@ -799,6 +821,66 @@ mod tests {
             shown.content.contains("tokens 1.5k"),
             "what a worker spent is on its status: {}",
             shown.content
+        );
+    }
+
+    #[tokio::test]
+    async fn a_workers_deadline_is_shown_on_the_board_and_its_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let handle = runtime(dir.path()).await;
+        // 150s, mid-bucket for span()'s floored minutes: exactly 180s would render
+        // "3m" when the board reads in the same millisecond and "2m" a millisecond
+        // later — a boundary flake, not a behavior difference.
+        let deadline_ms = crate::types::now_ms() + 150_000;
+        let mut live = worker("wrk-live", "ses-live", "ses-parent", WorkerStatus::Running);
+        live.deadline_ms = Some(deadline_ms);
+        handle.inner.workers.insert(live);
+        handle.inner.workers.insert(worker(
+            "wrk-plain",
+            "ses-plain",
+            "ses-parent",
+            WorkerStatus::Done,
+        ));
+
+        let listed = WorkerList
+            .run(&json!({}), &ctx(&handle, Some("ses-parent")))
+            .unwrap();
+        assert!(listed.ok, "{}", listed.content);
+        assert!(
+            listed.content.contains("deadline in 2m"),
+            "what remains of the deadline is on the board line: {}",
+            listed.content
+        );
+
+        let shown = WorkerInspect
+            .run(
+                &json!({"worker": "wrk-live"}),
+                &ctx(&handle, Some("ses-parent")),
+            )
+            .unwrap();
+        assert!(shown.ok, "{}", shown.content);
+        assert!(
+            shown.content.contains("deadline in 2m")
+                && shown
+                    .content
+                    .contains(&format!("deadline_ms: {deadline_ms}")),
+            "the status names the deadline and what is left of it: {}",
+            shown.content
+        );
+
+        // A worker spawned without a deadline — every legacy record — says nothing about one.
+        let plain = WorkerInspect
+            .run(
+                &json!({"worker": "wrk-plain"}),
+                &ctx(&handle, Some("ses-parent")),
+            )
+            .unwrap();
+        assert!(plain.ok, "{}", plain.content);
+        assert!(
+            !plain.content.contains("deadline"),
+            "no deadline was set, so none is reported: {}",
+            plain.content
         );
     }
 

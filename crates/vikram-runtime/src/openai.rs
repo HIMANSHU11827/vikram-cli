@@ -334,10 +334,10 @@ fn quota_window_exhausted(body: &str) -> bool {
 }
 
 /// Whether a 400 is the endpoint refusing one of the optional fields we send —
-/// `stream_options`/`include_usage` or `prompt_cache_key`. Strict proxies and newer models reject
-/// an unknown field by name; usage reporting and cache routing are niceties, so one resend
-/// without the named field fixes the request where a resend of the same body would fail
-/// identically. Returns the body key to strip.
+/// `stream_options`/`include_usage`, `prompt_cache_key` or `parallel_tool_calls`. Strict proxies
+/// and newer models reject an unknown field by name; usage reporting, cache routing and asking
+/// for parallel calls are niceties, so one resend without the named field fixes the request where
+/// a resend of the same body would fail identically. Returns the body key to strip.
 fn rejected_optional_field(status: reqwest::StatusCode, body: &str) -> Option<&'static str> {
     if !matches!(status.as_u16(), 400 | 422) {
         return None;
@@ -356,6 +356,9 @@ fn rejected_optional_field(status: reqwest::StatusCode, body: &str) -> Option<&'
     }
     if body.contains("prompt_cache_key") || body.contains("cache_key") {
         return Some("prompt_cache_key");
+    }
+    if body.contains("parallel_tool_calls") {
+        return Some("parallel_tool_calls");
     }
     None
 }
@@ -989,6 +992,10 @@ fn build_request_body(request: &CompletionRequest, thinking: ThinkingConfig) -> 
             })
             .collect();
         body["tools"] = json!(tools);
+        // `CompletionRequest` carries no `tool_choice`, so no request ever forces a single
+        // specific function; asking for parallel calls is always safe to add here. An endpoint
+        // that rejects the field is handled by the one-time strip in `rejected_optional_field`.
+        body["parallel_tool_calls"] = json!(true);
     }
     body
 }
@@ -1308,6 +1315,43 @@ pub(crate) fn unparsable_arguments(name: &str, error: &serde_json::Error) -> Str
     )
 }
 
+/// The rejection wording for arguments that parsed as JSON but are not an object: tool arguments
+/// are a JSON object on every wire this runtime speaks, so an array, string or number can never
+/// be run as a call however valid the JSON itself was.
+pub(crate) fn non_object_arguments(name: &str, value: &Value) -> String {
+    let kind = match value {
+        Value::Array(_) => "a JSON array",
+        Value::String(_) => "a JSON string",
+        Value::Number(_) => "a JSON number",
+        Value::Bool(_) => "a JSON boolean",
+        Value::Null => "null",
+        Value::Object(_) => "a JSON object",
+    };
+    format!(
+        "the call to `{name}` was not executed: its arguments must be a JSON object, not \
+         {kind} ({}). Re-issue the call with arguments as a JSON object.",
+        truncate(&value.to_string(), 240)
+    )
+}
+
+/// An accumulated argument string as a runnable call's arguments, or the rejection text the
+/// model reads when it cannot be one. An empty or whitespace-only accumulation is a no-argument
+/// call — compat servers emit `""` for those — while malformed JSON and non-object JSON are
+/// both rejected, each saying why. Shared with the Anthropic provider so the rule is one rule.
+pub(crate) fn tool_arguments_or_rejection(
+    name: &str,
+    raw: &str,
+) -> std::result::Result<Value, String> {
+    if raw.trim().is_empty() {
+        return Ok(Value::Object(serde_json::Map::new()));
+    }
+    match serde_json::from_str::<Value>(raw) {
+        Ok(value @ Value::Object(_)) => Ok(value),
+        Ok(value) => Err(non_object_arguments(name, &value)),
+        Err(error) => Err(unparsable_arguments(name, &error)),
+    }
+}
+
 /// Flush what the stream holds: assembled tool calls first, then a `Finished` that was waiting
 /// for them.
 fn finish_pending(state: &mut StreamState) -> Vec<ProviderEvent> {
@@ -1321,9 +1365,9 @@ fn finish_pending(state: &mut StreamState) -> Vec<ProviderEvent> {
             .id
             .map(vikram_contracts::ToolCallId::new)
             .unwrap_or_else(vikram_contracts::ToolCallId::generate);
-        let arguments = match serde_json::from_str::<Value>(&entry.arguments) {
+        let arguments = match tool_arguments_or_rejection(&name, &entry.arguments) {
             Ok(value) => value,
-            Err(error) => {
+            Err(content) => {
                 // The call is real — the model asked for it — but its arguments are unreadable.
                 // It is answered as a failed result, never replayed as something the assistant
                 // said, and never run on a guess.
@@ -1333,7 +1377,7 @@ fn finish_pending(state: &mut StreamState) -> Vec<ProviderEvent> {
                         name: name.clone(),
                         arguments: Value::Object(serde_json::Map::new()),
                     },
-                    content: unparsable_arguments(&name, &error),
+                    content,
                 });
                 continue;
             }
@@ -1671,6 +1715,32 @@ mod tests {
     }
 
     #[test]
+    fn parallel_tool_calls_is_requested_only_when_tools_are_offered() {
+        let request = CompletionRequest::new(
+            "m",
+            vec![Message::user("hi")],
+            vec![ToolSpec {
+                name: "fs.read".into(),
+                description: "read a file".into(),
+                schema: json!({"type": "object"}),
+            }],
+        );
+        let body = plain_body(&request);
+        assert_eq!(
+            body["parallel_tool_calls"],
+            json!(true),
+            "no tool_choice can be forced, so parallel calls are always asked for: {body}"
+        );
+
+        let request = CompletionRequest::new("m", vec![Message::user("hi")], Vec::new());
+        let body = plain_body(&request);
+        assert!(
+            body.get("parallel_tool_calls").is_none(),
+            "without tools there is nothing to parallelise and no field to send: {body}"
+        );
+    }
+
+    #[test]
     fn an_escaped_tool_call_in_history_keeps_the_same_name_the_model_was_given() {
         let mapped = map_messages(&[Message {
             role: Role::Assistant,
@@ -1933,6 +2003,57 @@ mod tests {
             matches!(events.last(), Some(ProviderEvent::Finished { .. })),
             "the failure still finishes the stream: {events:?}"
         );
+    }
+
+    #[test]
+    fn an_empty_arguments_string_is_a_no_argument_call_not_a_rejection() {
+        for arguments in ["", "   ", "\t "] {
+            let mut pending = stream_state();
+            let line = format!(
+                "data: {}",
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"fs-_read","arguments":arguments}}]}}]})
+            );
+            parse_sse_line(&line, &mut pending);
+            let events = parse_sse_line("data: [DONE]", &mut pending).unwrap();
+            match &events[0] {
+                ProviderEvent::ToolCall(call) => {
+                    assert_eq!(call.name, "fs.read", "arguments {arguments:?}: {events:?}");
+                    assert_eq!(
+                        call.arguments,
+                        json!({}),
+                        "compat servers emit {arguments:?} for a no-arg tool: {events:?}"
+                    );
+                    assert_eq!(call.id, ToolCallId::new("c1"));
+                }
+                other => panic!("empty arguments {arguments:?} must not be rejected: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn non_object_arguments_are_rejected_as_not_a_json_object() {
+        for arguments in ["[1,2]", "\"text\"", "42", "true", "null"] {
+            let mut pending = stream_state();
+            let line = format!(
+                "data: {}",
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"fs-_read","arguments":arguments}}]}}]})
+            );
+            parse_sse_line(&line, &mut pending);
+            let events = parse_sse_line("data: [DONE]", &mut pending).unwrap();
+            match &events[0] {
+                ProviderEvent::ToolCallRejected { call, content } => {
+                    assert_eq!(call.name, "fs.read", "arguments {arguments}: {events:?}");
+                    assert_eq!(call.arguments, json!({}), "{events:?}");
+                    assert!(
+                        content.contains("arguments must be a JSON object"),
+                        "the rejection must say what shape was required: {content}"
+                    );
+                    assert!(content.contains("fs.read"), "{content}");
+                    assert!(content.contains("Re-issue"), "{content}");
+                }
+                other => panic!("non-object arguments {arguments} must be rejected, got {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -2276,6 +2397,20 @@ mod tests {
             ),
             Some("prompt_cache_key")
         );
+        assert_eq!(
+            rejected_optional_field(
+                reqwest::StatusCode::BAD_REQUEST,
+                r#"{"error":{"message":"Unrecognized request argument supplied: parallel_tool_calls"}}"#
+            ),
+            Some("parallel_tool_calls")
+        );
+        assert_eq!(
+            rejected_optional_field(
+                reqwest::StatusCode::BAD_REQUEST,
+                r#"{"error":{"message":"unsupported parameter: parallel_tool_calls"}}"#
+            ),
+            Some("parallel_tool_calls")
+        );
         // NIM validates some bodies as 422 rather than 400; the named field is just as strippable.
         assert_eq!(
             rejected_optional_field(reqwest::StatusCode::UNPROCESSABLE_ENTITY, strict),
@@ -2521,6 +2656,60 @@ mod tests {
         assert!(first.contains("stream_options"), "{first}");
         assert!(
             !second.contains("stream_options"),
+            "the retry must drop the refused field: {second}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_400_refusing_parallel_tool_calls_is_resent_once_without_it() {
+        let (port, mut recorded) = loopback_server_replies(vec![
+            (
+                "400 Bad Request",
+                "application/json",
+                vec![
+                    r#"{"error":{"message":"Unrecognized request argument supplied: parallel_tool_calls"}}"#
+                        .to_owned(),
+                ],
+            ),
+            ("200 OK", "text/event-stream", vec![sse(TEXT_ANSWER)]),
+        ])
+        .await;
+        let provider = OpenAiProvider::new(format!("http://127.0.0.1:{port}/v1"), "m", "k", None);
+
+        let events = tokio::time::timeout(
+            Duration::from_secs(10),
+            collect(provider.stream(CompletionRequest::new(
+                "m",
+                vec![Message::user("hi")],
+                vec![ToolSpec {
+                    name: "fs.read".into(),
+                    description: "read a file".into(),
+                    schema: json!({"type": "object"}),
+                }],
+            ))),
+        )
+        .await
+        .expect("the loopback server answers inside the timeout");
+
+        assert!(
+            events.iter().all(|event| event.is_ok()),
+            "the downgrade is silent: {events:?}"
+        );
+        assert!(
+            matches!(events.last(), Some(Ok(ProviderEvent::Finished { .. }))),
+            "the resent request still finishes: {events:?}"
+        );
+
+        let first = recorded
+            .try_recv()
+            .expect("the refused request was recorded");
+        let second = tokio::time::timeout(Duration::from_secs(5), recorded.recv())
+            .await
+            .expect("the resend was recorded")
+            .expect("a second request arrived");
+        assert!(first.contains("parallel_tool_calls"), "{first}");
+        assert!(
+            !second.contains("parallel_tool_calls"),
             "the retry must drop the refused field: {second}"
         );
     }

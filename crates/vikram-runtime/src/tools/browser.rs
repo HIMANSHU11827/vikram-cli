@@ -605,7 +605,9 @@ impl Tool for BrowserEval {
             ActionKind::Execute,
             "browser.eval",
             resource_summary(&format!("{session}: {js}")),
-            SideEffect::None,
+            // Arbitrary JS in an authenticated page can mutate anything the page can: it is a
+            // local mutation like click/type, never a read.
+            SideEffect::LocalMutation,
             Trust::Model,
         ))
     }
@@ -1363,7 +1365,9 @@ impl Tool for BrowserSubmit {
             ActionKind::Execute,
             "browser.submit",
             resource_summary(&format!("{session}: submit {selector}")),
-            SideEffect::LocalMutation,
+            // Submitting sends the form's fields to the page's origin — an external change,
+            // not a page-local edit.
+            SideEffect::ExternalChange,
             Trust::Model,
         ))
     }
@@ -1415,7 +1419,9 @@ impl Tool for BrowserUpload {
             ActionKind::Execute,
             "browser.upload",
             resource_summary(&format!("{session}: {selector} <- {count} file(s)")),
-            SideEffect::LocalMutation,
+            // The files leave the workspace for the page's origin, where the form sends them:
+            // staging them into a remote form is already an external change.
+            SideEffect::ExternalChange,
             Trust::Model,
         ))
     }
@@ -1938,5 +1944,46 @@ mod tests {
         assert_eq!(out.content, "pong");
 
         crate::browser::close_for("bot:list-a", "browser-list-a").unwrap();
+    }
+
+    #[test]
+    fn page_interactions_declare_the_effect_they_can_actually_have() {
+        let eval = BrowserEval
+            .permission(&json!({"session": "s1", "js": "document.title"}))
+            .unwrap();
+        assert_eq!(eval.action, ActionKind::Execute);
+        assert_eq!(eval.side_effect, SideEffect::LocalMutation);
+
+        // Click and type only change the page itself; submit and upload send data to the
+        // page's origin.
+        for (request, expected) in [
+            (
+                BrowserClick
+                    .permission(&json!({"session": "s1", "selector": "#go"}))
+                    .unwrap(),
+                SideEffect::LocalMutation,
+            ),
+            (
+                BrowserType
+                    .permission(&json!({"session": "s1", "selector": "#q", "text": "hi"}))
+                    .unwrap(),
+                SideEffect::LocalMutation,
+            ),
+            (
+                BrowserSubmit
+                    .permission(&json!({"session": "s1", "selector": "#search"}))
+                    .unwrap(),
+                SideEffect::ExternalChange,
+            ),
+            (
+                BrowserUpload
+                    .permission(&json!({"session": "s1", "selector": "#f", "files": ["a.txt"]}))
+                    .unwrap(),
+                SideEffect::ExternalChange,
+            ),
+        ] {
+            assert_eq!(request.side_effect, expected, "{}", request.verb);
+            assert_eq!(request.action, ActionKind::Execute, "{}", request.verb);
+        }
     }
 }

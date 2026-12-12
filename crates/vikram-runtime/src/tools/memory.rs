@@ -438,10 +438,10 @@ impl Tool for MemoryConsolidate {
             _ => {
                 // Scoped to the caller's own shelf: an unscoped sweep would let a bot dedup,
                 // supersede, or expire rows on `global` and every other bot's scope.
-                let memory_report =
-                    crate::memory::MemoryStore::open(crate::config::database_path())
-                        .ok()
-                        .and_then(|store| store.consolidate_in_scope(&scope).ok());
+                let memory_report = store
+                    .memory_store()
+                    .consolidate_in_scope(&scope)
+                    .map_err(|e| VikramError::Storage(e.to_string()))?;
                 let (report, observations) = store
                     .run_consolidation(Some(&scope), &policy)
                     .map_err(|e| VikramError::Storage(e.to_string()))?;
@@ -455,16 +455,14 @@ impl Tool for MemoryConsolidate {
                     report.active_after,
                     report.staged_after
                 );
-                if let Some(memory) = memory_report {
-                    body.push_str(&format!(
-                        "\nmemory table: examined={} duplicates_removed={} contradictions={} superseded={} expired={}",
-                        memory.examined,
-                        memory.duplicates_removed,
-                        memory.contradictions,
-                        memory.superseded,
-                        memory.expired
-                    ));
-                }
+                body.push_str(&format!(
+                    "\nmemory table: examined={} duplicates_removed={} contradictions={} superseded={} expired={}",
+                    memory_report.examined,
+                    memory_report.duplicates_removed,
+                    memory_report.contradictions,
+                    memory_report.superseded,
+                    memory_report.expired
+                ));
                 if !observations.is_empty() {
                     body.push_str("\n--- observations (score desc) ---");
                     for o in &observations {
@@ -765,6 +763,76 @@ mod tests {
                 "{action} into global must fail scope check: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn capture_then_run_promotes_the_observation_into_recallable_memory() {
+        use crate::memory::{HybridOptions, promoted_observation_key};
+
+        let dir = tempfile::tempdir().unwrap();
+        let _env = crate::config::lock_security_env();
+        unsafe { std::env::set_var("VIKRAM_HOME", dir.path().join("home")) };
+        let ctx = ToolContext::default();
+
+        let captured = MemoryConsolidate
+            .run(
+                &json!({
+                    "action": "capture",
+                    "key": "deploy-gateway",
+                    "value": "ship the payment gateway",
+                    "scope": "global"
+                }),
+                &ctx,
+            )
+            .unwrap();
+        assert!(captured.ok, "{}", captured.content);
+        let id = captured
+            .content
+            .split("id=`")
+            .nth(1)
+            .unwrap_or_else(|| panic!("capture reports its id: {}", captured.content))
+            .trim_end_matches('`');
+        let key = promoted_observation_key(id);
+
+        let store = MemoryStore::open(database_path()).unwrap();
+        assert_eq!(
+            store.get(&key, "global").unwrap(),
+            None,
+            "staged observations are not recallable yet"
+        );
+
+        let ran = MemoryConsolidate
+            .run(&json!({"action": "run", "scope": "global"}), &ctx)
+            .unwrap();
+        assert!(ran.ok, "{}", ran.content);
+        assert!(
+            ran.content.contains("memory table:"),
+            "the memory-table report is present: {}",
+            ran.content
+        );
+        assert_eq!(
+            store.get(&key, "global").unwrap(),
+            Some("ship the payment gateway".to_string()),
+            "the run promoted the observation under its scope"
+        );
+        let hits = store
+            .hybrid_recall(
+                &["gateway".to_string()],
+                &["global".to_string()],
+                8,
+                &HybridOptions::default(),
+            )
+            .unwrap();
+        assert!(
+            hits.iter().any(|h| h.key == key),
+            "per-turn recall finds the promoted observation: {hits:?}"
+        );
+
+        // A second run re-promotes by upsert, not by duplicating the row.
+        MemoryConsolidate
+            .run(&json!({"action": "run", "scope": "global"}), &ctx)
+            .unwrap();
+        assert_eq!(store.count("global").unwrap(), 1);
     }
 
     #[test]

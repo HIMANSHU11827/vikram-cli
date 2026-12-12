@@ -31,7 +31,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tungstenite::client::IntoClientRequest;
 use vikram_contracts::{ApprovalId, HiveId, Message, SessionId};
 use vikram_runtime::RuntimeHandle;
-use vikram_runtime::types::{ApprovalPrompt, NoticeLevel, RuntimeEvent, StateSnapshot};
+use vikram_runtime::types::{
+    ApprovalPrompt, NoticeLevel, RuntimeEvent, RuntimeStatus, StateSnapshot,
+};
 
 /// The file a surface reads to find the live runtime on this machine.
 pub fn hub_path() -> PathBuf {
@@ -404,6 +406,57 @@ impl Client {
     pub fn snapshot(&self) -> Result<vikram_runtime::types::StateSnapshot, String> {
         let body = self.request("GET", "/snapshot", None)?;
         serde_json::from_value(body).map_err(|e| format!("cannot read the snapshot: {e}"))
+    }
+
+    /// The runtime's meters alone, without pulling every live transcript the
+    /// way [`Client::snapshot`] does to reach them.
+    pub fn metrics(&self) -> Result<vikram_runtime::types::Metrics, String> {
+        let body = self.request("GET", "/link/metrics", None)?;
+        let metrics = body
+            .get("metrics")
+            .cloned()
+            .ok_or_else(|| "the hub's metrics reply has no `metrics`".to_owned())?;
+        serde_json::from_value(metrics).map_err(|e| format!("cannot read the metrics: {e}"))
+    }
+
+    /// Bot snapshots alone, serialized as the snapshot's `bots` field carries them.
+    pub fn bots(&self) -> Result<Vec<vikram_runtime::types::BotSnapshot>, String> {
+        let body = self.request("GET", "/link/bots", None)?;
+        let rows = body
+            .get("bots")
+            .cloned()
+            .ok_or_else(|| "the hub's bots reply has no `bots`".to_owned())?;
+        serde_json::from_value(rows).map_err(|e| format!("cannot read the bots: {e}"))
+    }
+
+    /// Background tasks alone, serialized as the snapshot's `tasks` field carries them.
+    pub fn tasks(&self) -> Result<Vec<vikram_runtime::types::BackgroundTask>, String> {
+        let body = self.request("GET", "/link/tasks", None)?;
+        let rows = body
+            .get("tasks")
+            .cloned()
+            .ok_or_else(|| "the hub's tasks reply has no `tasks`".to_owned())?;
+        serde_json::from_value(rows).map_err(|e| format!("cannot read the tasks: {e}"))
+    }
+
+    /// The workspace root alone, serialized as the snapshot's `workspace_root` field.
+    pub fn workspace_root(&self) -> Result<PathBuf, String> {
+        let body = self.request("GET", "/link/workspace", None)?;
+        let root = body
+            .get("workspace_root")
+            .cloned()
+            .ok_or_else(|| "the hub's workspace reply has no `workspace_root`".to_owned())?;
+        serde_json::from_value(root).map_err(|e| format!("cannot read the workspace root: {e}"))
+    }
+
+    /// The runtime status alone, serialized as the snapshot's `status` field.
+    pub fn status(&self) -> Result<RuntimeStatus, String> {
+        let body = self.request("GET", "/link/status", None)?;
+        let status = body
+            .get("status")
+            .cloned()
+            .ok_or_else(|| "the hub's status reply has no `status`".to_owned())?;
+        serde_json::from_value(status).map_err(|e| format!("cannot read the status: {e}"))
     }
 
     /// The full session catalogue: every session the store knows, closed tabs included,
@@ -1683,6 +1736,32 @@ mod tests {
                 .iter()
                 .map(|s| s.id.as_str())
                 .collect::<Vec<_>>()
+        );
+        // The slim routes carry the snapshot's own fields, without its transcripts.
+        let bots = client.bots().expect("the slim bots route answers");
+        assert_eq!(bots, snapshot.bots);
+        let tasks = client.tasks().expect("the slim tasks route answers");
+        assert_eq!(tasks, snapshot.tasks);
+        let metrics = client.metrics().expect("the slim metrics route answers");
+        assert_eq!(metrics.context_used, snapshot.metrics.context_used);
+        assert_eq!(
+            metrics.background_tasks, snapshot.metrics.background_tasks,
+            "the meters are the snapshot's meters (`elapsed_ms` aside, which moves)"
+        );
+        assert_eq!(metrics.bots_active, snapshot.metrics.bots_active);
+        let workspace_root = client
+            .workspace_root()
+            .expect("the slim workspace route answers");
+        assert_eq!(workspace_root, snapshot.workspace_root);
+        let status = client.status().expect("the slim status route answers");
+        assert_eq!(status, snapshot.status);
+        let approvals = client
+            .approvals()
+            .expect("the slim approvals route answers");
+        assert_eq!(
+            serde_json::to_value(&approvals).unwrap(),
+            serde_json::to_value(&snapshot.approvals).unwrap(),
+            "the slim approvals are the snapshot's approvals, key for key"
         );
 
         hub.stop();

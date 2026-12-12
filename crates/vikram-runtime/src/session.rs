@@ -601,6 +601,34 @@ impl SessionRuntime {
             .clone()
     }
 
+    /// How many messages the transcript holds, without cloning it. The live-metrics path asks
+    /// this of every session on a timer; cloning each transcript just to read its length was
+    /// the cost this avoids.
+    pub fn message_count(&self) -> usize {
+        self.messages
+            .lock()
+            .unwrap_or_else(|e| {
+                eprintln!("vikram: session messages lock mutex poisoned; recovering");
+                e.into_inner()
+            })
+            .len()
+    }
+
+    /// Per-message token estimates for the whole transcript, priced under the messages lock so
+    /// no `Message` clone leaves it. The work held under the lock is strictly less than
+    /// `messages()`'s clone under lock: one `u64` per message comes out, and no message body
+    /// is copied.
+    pub fn transcript_estimates(&self, estimator: &TokenEstimator) -> Vec<u64> {
+        let guard = self.messages.lock().unwrap_or_else(|e| {
+            eprintln!("vikram: session messages lock mutex poisoned; recovering");
+            e.into_inner()
+        });
+        guard
+            .iter()
+            .map(|message| estimator.estimate_message(message))
+            .collect()
+    }
+
     /// Swap the whole transcript, as a compaction does. The journal keeps every message this
     /// replaces, so a fold is a change of view rather than a deletion.
     pub fn replace_messages(&self, messages: Vec<Message>, now_ms: u64) {
@@ -632,7 +660,7 @@ impl SessionRuntime {
             })
             .estimator
             .clone();
-        estimator.estimate_messages(&self.messages())
+        self.transcript_estimates(&estimator).iter().sum()
     }
 
     pub fn estimator(&self) -> TokenEstimator {
@@ -1292,6 +1320,40 @@ mod tests {
             "clearing the flag has to reach the clone the turn already holds"
         );
         assert_eq!(s.turn(), TurnState::Streaming);
+    }
+
+    #[test]
+    fn message_count_reports_transcript_length_as_messages_arrive() {
+        let s = session();
+        assert_eq!(s.message_count(), 0);
+        s.push_message(Message::user("hi"), 5);
+        assert_eq!(s.message_count(), 1);
+        s.push_message(Message::user("again"), 7);
+        assert_eq!(s.message_count(), 2);
+        assert_eq!(s.message_count(), s.messages().len());
+    }
+
+    #[test]
+    fn transcript_estimates_price_each_message_with_the_passed_estimator() {
+        let s = session();
+        s.push_message(Message::user("hello world, this is a test message"), 5);
+        s.push_message(Message::user("again, with some more words to price"), 7);
+        let estimator = s.estimator();
+        let estimates = s.transcript_estimates(&estimator);
+        assert_eq!(estimates.len(), s.messages().len());
+        assert_eq!(
+            estimates.iter().sum::<u64>(),
+            estimator.estimate_messages(&s.messages())
+        );
+        for (estimate, message) in estimates.iter().zip(s.messages().iter()) {
+            assert_eq!(*estimate, estimator.estimate_message(message));
+        }
+        // The passed estimator prices them, not the session's own.
+        let ceiling = TokenEstimator::calibrated_ceiling();
+        let ceiling_estimates = s.transcript_estimates(&ceiling);
+        for (estimate, message) in ceiling_estimates.iter().zip(s.messages().iter()) {
+            assert_eq!(*estimate, ceiling.estimate_message(message));
+        }
     }
 
     #[test]

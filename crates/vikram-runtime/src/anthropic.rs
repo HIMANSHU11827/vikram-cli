@@ -324,6 +324,12 @@ struct StreamState {
     /// input json). Blocks can interleave, so a single pending slot would let one call's deltas
     /// land in another's arguments.
     tools: BTreeMap<u64, (String, String, String)>,
+    /// Non-empty `input` objects a `tool_use` start block carried upfront, keyed by the same
+    /// content-block `index`. Kept apart from the delta accumulator in `tools`: a provider that
+    /// sends the whole input at start and then streams `input_json_delta`s would corrupt the
+    /// call if the two were concatenated, so at flush a non-empty delta candidate wins and this
+    /// is only the fallback for a block that streamed no deltas at all.
+    start_inputs: BTreeMap<u64, String>,
     /// Thinking blocks being streamed, keyed by content-block `index`: the signature fragments
     /// accumulated so far. The text is streamed straight through as deltas, but the signature
     /// arrives after it and belongs to the same block, so it waits here until the block stops.
@@ -418,7 +424,18 @@ fn parse_sse_line(line: &str, pending: &mut StreamState) -> Option<Vec<ProviderE
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_owned();
+                    let seeded = match block.get("input") {
+                        Some(input @ Value::Object(object)) if !object.is_empty() => {
+                            input.to_string()
+                        }
+                        _ => String::new(),
+                    };
                     pending.tools.insert(index, (id, name, String::new()));
+                    if seeded.is_empty() {
+                        pending.start_inputs.remove(&index);
+                    } else {
+                        pending.start_inputs.insert(index, seeded);
+                    }
                     Some(vec![])
                 }
                 "thinking" => {
@@ -503,15 +520,12 @@ fn parse_sse_line(line: &str, pending: &mut StreamState) -> Option<Vec<ProviderE
                 .remove(&index)
                 .filter(|signature| !signature.is_empty());
             if let Some((id, name, input)) = pending.tools.remove(&index) {
+                let seeded = pending.start_inputs.remove(&index).unwrap_or_default();
                 let name = crate::openai::from_wire_name(&name);
                 let call_id = vikram_contracts::ToolCallId::new(id);
                 // Truncated/invalid JSON must not become a runnable call with null arguments —
                 // the kernel answers it with a failed result instead.
-                let arguments = if input.trim().is_empty() {
-                    Ok(Value::Object(serde_json::Map::new()))
-                } else {
-                    serde_json::from_str::<Value>(&input)
-                };
+                let arguments = tool_arguments(&name, &input, &seeded);
                 let mut events = signature
                     .map(|signature| vec![ProviderEvent::ThinkingSignature(signature)])
                     .unwrap_or_default();
@@ -521,17 +535,14 @@ fn parse_sse_line(line: &str, pending: &mut StreamState) -> Option<Vec<ProviderE
                         name,
                         arguments,
                     }),
-                    Err(error) => {
-                        let content = crate::openai::unparsable_arguments(&name, &error);
-                        ProviderEvent::ToolCallRejected {
-                            call: ToolCall {
-                                id: call_id,
-                                name,
-                                arguments: Value::Object(serde_json::Map::new()),
-                            },
-                            content,
-                        }
-                    }
+                    Err(content) => ProviderEvent::ToolCallRejected {
+                        call: ToolCall {
+                            id: call_id,
+                            name,
+                            arguments: Value::Object(serde_json::Map::new()),
+                        },
+                        content,
+                    },
                 });
                 return Some(events);
             }
@@ -611,6 +622,20 @@ fn stop_note(stop_reason: Option<&str>) -> Option<String> {
     }
 }
 
+/// A flushed tool block's arguments, or the rejection text naming the tool. The streamed deltas
+/// are the candidate whenever they carry anything; the upfront `input` seeded at
+/// `content_block_start` is used only when no delta content arrived, so a provider sending both
+/// never has the two concatenated into corrupt JSON. With neither, the shared rule reads the
+/// call as `{}`, and non-object JSON is rejected there too.
+fn tool_arguments(name: &str, delta: &str, seeded: &str) -> std::result::Result<Value, String> {
+    let candidate = if delta.trim().is_empty() {
+        seeded
+    } else {
+        delta
+    };
+    crate::openai::tool_arguments_or_rejection(name, candidate)
+}
+
 fn finish_pending(pending: &mut StreamState) -> Vec<ProviderEvent> {
     let mut out = Vec::new();
     if let Some(note) = stop_note(pending.stop_reason.as_deref()) {
@@ -621,31 +646,28 @@ fn finish_pending(pending: &mut StreamState) -> Vec<ProviderEvent> {
             out.push(ProviderEvent::ThinkingSignature(signature));
         }
     }
-    for (_, (id, name, input)) in std::mem::take(&mut pending.tools) {
+    let start_inputs = std::mem::take(&mut pending.start_inputs);
+    for (index, (id, name, input)) in std::mem::take(&mut pending.tools) {
         let name = crate::openai::from_wire_name(&name);
         let call_id = vikram_contracts::ToolCallId::new(id);
-        let arguments = if input.trim().is_empty() {
-            Ok(Value::Object(serde_json::Map::new()))
-        } else {
-            serde_json::from_str::<Value>(&input)
-        };
-        match arguments {
+        let seeded = start_inputs
+            .get(&index)
+            .map(String::as_str)
+            .unwrap_or_default();
+        match tool_arguments(&name, &input, seeded) {
             Ok(arguments) => out.push(ProviderEvent::ToolCall(ToolCall {
                 id: call_id,
                 name,
                 arguments,
             })),
-            Err(error) => {
-                let content = crate::openai::unparsable_arguments(&name, &error);
-                out.push(ProviderEvent::ToolCallRejected {
-                    call: ToolCall {
-                        id: call_id,
-                        name,
-                        arguments: Value::Object(serde_json::Map::new()),
-                    },
-                    content,
-                });
-            }
+            Err(content) => out.push(ProviderEvent::ToolCallRejected {
+                call: ToolCall {
+                    id: call_id,
+                    name,
+                    arguments: Value::Object(serde_json::Map::new()),
+                },
+                content,
+            }),
         }
     }
     out.push(ProviderEvent::Finished {
@@ -2059,6 +2081,166 @@ mod tests {
                 .all(|event| !matches!(event, ProviderEvent::TextDelta(_))),
             "the assistant must not be made to say what the kernel thought: {events:?}"
         );
+    }
+
+    #[test]
+    fn a_start_block_input_is_used_when_no_deltas_arrive() {
+        // The compat shape: the whole input rides on `content_block_start` and no
+        // `input_json_delta` ever follows. Discarding it would run the tool with `{}`.
+        let mut pending = StreamState::default();
+        let events = feed(
+            &mut pending,
+            &[
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t-seed","name":"fs-_read","input":{"path":"seeded"}}}"#,
+                r#"data: {"type":"content_block_stop","index":0}"#,
+            ],
+        );
+        match events.first() {
+            Some(ProviderEvent::ToolCall(call)) => {
+                assert_eq!(call.id, ToolCallId::new("t-seed"), "{events:?}");
+                assert_eq!(call.arguments, json!({"path": "seeded"}), "{events:?}");
+            }
+            other => panic!("the seeded input must become the call: {other:?}"),
+        }
+        assert!(pending.start_inputs.is_empty(), "the seed is consumed once");
+
+        // A whitespace-only delta carries no content, so the seed still wins.
+        let mut pending = StreamState::default();
+        let events = feed(
+            &mut pending,
+            &[
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t-seed","name":"fs-_read","input":{"path":"seeded"}}}"#,
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"  "}}"#,
+                r#"data: {"type":"content_block_stop","index":0}"#,
+            ],
+        );
+        match events.first() {
+            Some(ProviderEvent::ToolCall(call)) => {
+                assert_eq!(call.arguments, json!({"path": "seeded"}), "{events:?}")
+            }
+            other => panic!("a blank delta must not displace the seed: {other:?}"),
+        }
+
+        // The early-disconnect flush takes the same precedence.
+        let mut pending = StreamState::default();
+        feed(
+            &mut pending,
+            &[
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t-seed","name":"fs-_read","input":{"path":"seeded"}}}"#,
+            ],
+        );
+        let flushed = finish_pending(&mut pending);
+        match flushed.first() {
+            Some(ProviderEvent::ToolCall(call)) => {
+                assert_eq!(call.arguments, json!({"path": "seeded"}), "{flushed:?}")
+            }
+            other => panic!("the flushed call must carry the seed: {other:?}"),
+        }
+        assert!(
+            pending.start_inputs.is_empty(),
+            "the seed is not flushed twice"
+        );
+    }
+
+    #[test]
+    fn streamed_deltas_win_over_a_seeded_start_input_without_concatenating() {
+        // A provider sending the full input at start AND streaming it again as deltas would
+        // corrupt the call if both candidates were concatenated; the deltas are the stream's
+        // final word.
+        let mut pending = StreamState::default();
+        let events = feed(
+            &mut pending,
+            &[
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t-both","name":"fs-_read","input":{"path":"seeded","extra":1}}}"#,
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"delta\"}"}}"#,
+                r#"data: {"type":"content_block_stop","index":0}"#,
+            ],
+        );
+        match events.first() {
+            Some(ProviderEvent::ToolCall(call)) => {
+                assert_eq!(
+                    call.arguments,
+                    json!({"path": "delta"}),
+                    "exactly the delta candidate, no seed merged in: {events:?}"
+                )
+            }
+            other => panic!("the delta candidate must win: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_tool_use_with_no_input_anywhere_is_a_no_argument_call() {
+        for start in [
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t-empty","name":"fs-_read","input":{}}}"#,
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t-empty","name":"fs-_read"}}"#,
+            // A non-object start input is never seeded; only an object can be the fallback.
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t-empty","name":"fs-_read","input":[1,2]}}"#,
+        ] {
+            let mut pending = StreamState::default();
+            let events = feed(
+                &mut pending,
+                &[start, r#"data: {"type":"content_block_stop","index":0}"#],
+            );
+            match events.first() {
+                Some(ProviderEvent::ToolCall(call)) => {
+                    assert_eq!(call.arguments, json!({}), "start {start}: {events:?}")
+                }
+                other => panic!("an empty tool use is a no-arg call: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn non_object_streamed_arguments_are_rejected_as_not_a_json_object() {
+        let mut pending = StreamState::default();
+        let events = feed(
+            &mut pending,
+            &[
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t-arr","name":"fs-_read","input":{}}}"#,
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"[1,2]"}}"#,
+                r#"data: {"type":"content_block_stop","index":0}"#,
+            ],
+        );
+        match events.first() {
+            Some(ProviderEvent::ToolCallRejected { call, content }) => {
+                assert_eq!(call.name, "fs.read", "{events:?}");
+                assert_eq!(call.arguments, json!({}), "{events:?}");
+                assert!(
+                    content.contains("arguments must be a JSON object"),
+                    "the rejection must say what shape was required: {content}"
+                );
+                assert!(content.contains("Re-issue"), "{content}");
+            }
+            other => panic!("array arguments must be rejected, got {other:?}"),
+        }
+
+        // The same shared rule covers the string and number shapes on this wire too.
+        for delta in ["\"text\"", "42"] {
+            let err = tool_arguments("fs.read", delta, "").expect_err("non-object");
+            assert!(
+                err.contains("arguments must be a JSON object"),
+                "delta {delta}: {err}"
+            );
+        }
+
+        // A non-object delta also displaces a seeded object: deltas are the final word, so
+        // the call is rejected rather than silently run on the seed.
+        let mut pending = StreamState::default();
+        let events = feed(
+            &mut pending,
+            &[
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t-arr","name":"fs-_read","input":{"path":"seeded"}}}"#,
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"[1,2]"}}"#,
+                r#"data: {"type":"content_block_stop","index":0}"#,
+            ],
+        );
+        match events.first() {
+            Some(ProviderEvent::ToolCallRejected { content, .. }) => assert!(
+                content.contains("arguments must be a JSON object"),
+                "{content}"
+            ),
+            other => panic!("a non-object delta must not fall back to the seed: {other:?}"),
+        }
     }
 
     // ---- error mapping --------------------------------------------------------------------

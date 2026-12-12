@@ -1,5 +1,6 @@
 use serde_json::{Value, json};
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 use vikram_codeindex::{CodeIndex, SymbolKind};
 use vikram_contracts::{ActionKind, PermissionRequest, SideEffect, Trust, VikramError};
 
@@ -133,24 +134,145 @@ const MANIFESTS: &[&str] = &[
     "deno.json",
 ];
 
-/// Kick a background index build once per workspace: only when a project manifest
-/// exists, no index is present, and no earlier attempt left a marker. The turn
-/// never waits on the build — the next turn picks the index up.
-pub fn maybe_build_index(root: &Path) {
-    let vikram_dir = root.join(".vikram");
-    if vikram_dir.join("codeindex.db").is_file()
-        || vikram_dir.join("codeindex.failed").is_file()
-        || vikram_dir.join("codeindex.building").exists()
-        || !MANIFESTS.iter().any(|m| root.join(m).is_file())
-    {
-        return;
+/// How long a failed-build marker suppresses retries, and how long a
+/// building marker is trusted before it is treated as a crashed build.
+const FAILED_MARKER_TTL: Duration = Duration::from_secs(60 * 60);
+const BUILDING_MARKER_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// An index DB at least this old is refreshed in the background even when the
+/// bounded source scan below finds nothing newer.
+const INDEX_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Bounds for the staleness sample on the read path: at most this many files
+/// and this much wall time, after which the sample is abandoned (the age
+/// backstop above still applies).
+const STALE_SCAN_MAX_FILES: usize = 2_000;
+const STALE_SCAN_MAX_ELAPSED: Duration = Duration::from_millis(100);
+
+/// Pure freshness decision: fresh while younger than `ttl`. A future mtime
+/// (clock skew) counts as fresh rather than as a huge age.
+fn marker_is_fresh_decision(modified: SystemTime, now: SystemTime, ttl: Duration) -> bool {
+    match now.duration_since(modified) {
+        Ok(age) => age < ttl,
+        Err(_) => true,
     }
+}
+
+/// True when `path` exists and was modified within `ttl`. Missing or
+/// unreadable markers are never fresh, so a stale or vanished marker cannot
+/// block a build forever.
+fn marker_is_fresh(path: &Path, ttl: Duration) -> bool {
+    path.metadata()
+        .and_then(|m| m.modified())
+        .map(|modified| marker_is_fresh_decision(modified, SystemTime::now(), ttl))
+        .unwrap_or(false)
+}
+
+/// Pure staleness decision: a source file newer than the DB, or a DB at
+/// least `INDEX_MAX_AGE` old, means the served index may be out of date.
+fn index_is_stale_decision(
+    db_modified: SystemTime,
+    now: SystemTime,
+    newest_source: Option<SystemTime>,
+) -> bool {
+    if newest_source.is_some_and(|newest| newest > db_modified) {
+        return true;
+    }
+    match now.duration_since(db_modified) {
+        Ok(age) => age >= INDEX_MAX_AGE,
+        Err(_) => false,
+    }
+}
+
+/// Cheap staleness check for the read path: DB age first (O(1)), then a
+/// bounded walk looking for any source file newer than the DB. The walk
+/// stops at the first newer file and is capped in files and time, so on a
+/// huge workspace it may only sample — the 24h age backstop still
+/// guarantees an eventual refresh.
+fn index_is_stale(root: &Path, db_path: &Path) -> bool {
+    let Ok(db_modified) = db_path.metadata().and_then(|m| m.modified()) else {
+        return false;
+    };
+    if index_is_stale_decision(db_modified, SystemTime::now(), None) {
+        return true;
+    }
+    source_modified_after(root, db_modified)
+}
+
+fn source_modified_after(root: &Path, threshold: SystemTime) -> bool {
+    let mut files = 0usize;
+    let started = std::time::Instant::now();
+    source_modified_after_walk(root, threshold, 0, &mut files, started)
+}
+
+fn source_modified_after_walk(
+    dir: &Path,
+    threshold: SystemTime,
+    depth: usize,
+    files: &mut usize,
+    started: std::time::Instant,
+) -> bool {
+    if depth > 12 || *files >= STALE_SCAN_MAX_FILES || started.elapsed() >= STALE_SCAN_MAX_ELAPSED {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if *files >= STALE_SCAN_MAX_FILES || started.elapsed() >= STALE_SCAN_MAX_ELAPSED {
+            return false;
+        }
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // Same skip list as the grep fallback: hidden entries, VCS/tool
+        // state and build caches are never sources worth sampling.
+        if name.starts_with('.') || name == "target" || name == "node_modules" || name == ".vikram"
+        {
+            continue;
+        }
+        if path.is_dir() {
+            if source_modified_after_walk(&path, threshold, depth + 1, files, started) {
+                return true;
+            }
+            continue;
+        }
+        *files += 1;
+        if entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|mtime| mtime > threshold)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Claim the build slot and run one index build on the blocking pool. The
+/// `.building` marker is claimed with `create_new` so concurrent callers
+/// cannot double-build; a stale (crashed) marker is removed first. When no
+/// runtime is available to spawn on (sync callers/tests) this is a no-op
+/// that leaves no marker behind, so the slot is never wedged by a spawn
+/// that cannot happen.
+fn spawn_background_build(root: &Path) -> bool {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return false;
+    }
+    let vikram_dir = root.join(".vikram");
     if std::fs::create_dir_all(&vikram_dir).is_err() {
-        return;
+        return false;
     }
     let building = vikram_dir.join("codeindex.building");
-    if std::fs::write(&building, "").is_err() {
-        return;
+    if building.exists() && !marker_is_fresh(&building, BUILDING_MARKER_TTL) {
+        let _ = std::fs::remove_file(&building);
+    }
+    if std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&building)
+        .is_err()
+    {
+        return false;
     }
     let root = root.to_path_buf();
     tokio::task::spawn_blocking(move || {
@@ -160,18 +282,66 @@ pub fn maybe_build_index(root: &Path) {
         let _ = std::fs::remove_file(&building);
         if outcome.is_err() {
             let _ = std::fs::write(root.join(".vikram").join("codeindex.failed"), "");
+        } else {
+            // Clear any stale failed marker so it cannot suppress later rebuilds.
+            let _ = std::fs::remove_file(root.join(".vikram").join("codeindex.failed"));
         }
     });
+    true
+}
+
+/// Kick a background index build once per workspace: only when a project
+/// manifest exists, no index is present, and no earlier attempt left a
+/// *fresh* marker. A `.failed` marker then suppresses retries for an hour,
+/// and a `.building` marker for ten minutes — without expiry, one failed
+/// build (or a crash mid-build) would block every future build forever.
+/// The turn never waits on the build — the next turn picks the index up.
+pub fn maybe_build_index(root: &Path) {
+    let vikram_dir = root.join(".vikram");
+    if vikram_dir.join("codeindex.db").is_file()
+        || marker_is_fresh(&vikram_dir.join("codeindex.failed"), FAILED_MARKER_TTL)
+        || marker_is_fresh(&vikram_dir.join("codeindex.building"), BUILDING_MARKER_TTL)
+        || !MANIFESTS.iter().any(|m| root.join(m).is_file())
+    {
+        return;
+    }
+    let _ = spawn_background_build(root);
+}
+
+/// Kick one background rebuild when the existing index looks stale. Fresh
+/// failed/building markers suppress retries exactly as in
+/// `maybe_build_index`, so a failing or in-progress rebuild is never
+/// restarted every turn. Never blocks or fails the caller.
+fn maybe_refresh_index(root: &Path) {
+    let vikram_dir = root.join(".vikram");
+    let db_path = vikram_dir.join("codeindex.db");
+    if !db_path.is_file()
+        || marker_is_fresh(&vikram_dir.join("codeindex.failed"), FAILED_MARKER_TTL)
+        || marker_is_fresh(&vikram_dir.join("codeindex.building"), BUILDING_MARKER_TTL)
+        || !index_is_stale(root, &db_path)
+    {
+        return;
+    }
+    let _ = spawn_background_build(root);
 }
 
 /// Ranked context used by turn-loop injection: index results first, grep fallback
 /// when the index is absent. Public so `turn.rs` can call it directly.
 pub fn codeindex_context(root: &Path, query: &str) -> String {
     match open_existing(root) {
-        Some(idx) => match idx.ranked_context(query, 20) {
-            Ok(text) if !text.trim().is_empty() => text,
-            _ => grep_fallback(root, query),
-        },
+        Some(idx) => {
+            let result = idx.ranked_context(query, 20);
+            // Release the DB handle before kicking a refresh so the
+            // background rebuild never contends with this read. Serving
+            // the current (possibly stale) answer now and refreshing for
+            // the next turn keeps this path non-blocking.
+            drop(idx);
+            maybe_refresh_index(root);
+            match result {
+                Ok(text) if !text.trim().is_empty() => text,
+                _ => grep_fallback(root, query),
+            }
+        }
         None => grep_fallback(root, query),
     }
 }
@@ -535,5 +705,235 @@ mod tests {
         assert!(out.content.contains("fn needle_symbol"), "{}", out.content);
         assert!(out.content.contains("struct NeedleType"), "{}", out.content);
         assert!(!out.content.contains("filler_0000"), "{}", out.content);
+    }
+
+    #[test]
+    fn marker_freshness_decision_respects_ttl_and_future_mtimes() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        assert!(marker_is_fresh_decision(
+            now - Duration::from_secs(59 * 60),
+            now,
+            FAILED_MARKER_TTL
+        ));
+        assert!(!marker_is_fresh_decision(
+            now - Duration::from_secs(61 * 60),
+            now,
+            FAILED_MARKER_TTL
+        ));
+        // Exactly at the TTL the marker no longer blocks.
+        assert!(!marker_is_fresh_decision(
+            now - FAILED_MARKER_TTL,
+            now,
+            FAILED_MARKER_TTL
+        ));
+        // Building markers expire much sooner (crashed build).
+        assert!(marker_is_fresh_decision(
+            now - Duration::from_secs(9 * 60),
+            now,
+            BUILDING_MARKER_TTL
+        ));
+        assert!(!marker_is_fresh_decision(
+            now - Duration::from_secs(11 * 60),
+            now,
+            BUILDING_MARKER_TTL
+        ));
+        // Clock skew: a future mtime is fresh, not infinitely old.
+        assert!(marker_is_fresh_decision(
+            now + Duration::from_secs(60),
+            now,
+            FAILED_MARKER_TTL
+        ));
+    }
+
+    #[test]
+    fn fresh_marker_files_block_and_missing_markers_do_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("codeindex.failed");
+        assert!(!marker_is_fresh(&marker, FAILED_MARKER_TTL));
+        std::fs::write(&marker, "").unwrap();
+        assert!(marker_is_fresh(&marker, FAILED_MARKER_TTL));
+        assert!(marker_is_fresh(&marker, BUILDING_MARKER_TTL));
+    }
+
+    #[test]
+    fn index_staleness_decision_covers_age_and_newer_sources() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000_000);
+        let db = now - Duration::from_secs(3600);
+        assert!(!index_is_stale_decision(db, now, None));
+        assert!(!index_is_stale_decision(
+            db,
+            now,
+            Some(db - Duration::from_secs(60))
+        ));
+        assert!(index_is_stale_decision(
+            db,
+            now,
+            Some(db + Duration::from_secs(60))
+        ));
+        let old_db = now - INDEX_MAX_AGE;
+        assert!(index_is_stale_decision(old_db, now, None));
+        assert!(index_is_stale_decision(old_db, now, Some(old_db)));
+        // Future DB mtime (clock skew) is not stale by age.
+        assert!(!index_is_stale_decision(
+            now + Duration::from_secs(60),
+            now,
+            None
+        ));
+    }
+
+    #[cfg(unix)]
+    fn backdate(path: &Path, age: Duration) {
+        let modified = SystemTime::now() - age;
+        let since_epoch = modified.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+        let ts = libc::timespec {
+            tv_sec: since_epoch.as_secs().try_into().unwrap(),
+            tv_nsec: since_epoch.subsec_nanos().into(),
+        };
+        let times = [ts, ts];
+        let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) };
+        assert_eq!(
+            rc,
+            0,
+            "backdating {} failed: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+
+    #[cfg(unix)]
+    fn write_project(root: &Path) {
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("main.rs"), "fn sample_symbol() {}\n").unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn wait_until(check: impl Fn() -> bool) -> bool {
+        for _ in 0..50 {
+            if check() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        check()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn expired_failed_marker_allows_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_project(root);
+        let vikram = root.join(".vikram");
+        std::fs::create_dir_all(&vikram).unwrap();
+        let failed = vikram.join("codeindex.failed");
+        std::fs::write(&failed, "").unwrap();
+        backdate(&failed, Duration::from_secs(2 * 3600));
+
+        maybe_build_index(root);
+
+        let db = vikram.join("codeindex.db");
+        let building = vikram.join("codeindex.building");
+        assert!(
+            wait_until(|| db.is_file() && !building.exists()).await,
+            "expired .failed marker should allow a rebuild"
+        );
+        assert!(!failed.exists(), "successful rebuild clears the marker");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn expired_building_marker_from_crashed_build_allows_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_project(root);
+        let vikram = root.join(".vikram");
+        std::fs::create_dir_all(&vikram).unwrap();
+        let building = vikram.join("codeindex.building");
+        std::fs::write(&building, "").unwrap();
+        backdate(&building, Duration::from_secs(11 * 60));
+
+        maybe_build_index(root);
+
+        let db = vikram.join("codeindex.db");
+        assert!(
+            wait_until(|| db.is_file() && !building.exists()).await,
+            "stale .building marker should be replaced by a real build"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fresh_failed_marker_still_suppresses_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_project(root);
+        let vikram = root.join(".vikram");
+        std::fs::create_dir_all(&vikram).unwrap();
+        std::fs::write(vikram.join("codeindex.failed"), "").unwrap();
+
+        maybe_build_index(root);
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!vikram.join("codeindex.db").exists());
+        assert!(!vikram.join("codeindex.building").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fresh_building_marker_still_suppresses_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_project(root);
+        let vikram = root.join(".vikram");
+        std::fs::create_dir_all(&vikram).unwrap();
+        let building = vikram.join("codeindex.building");
+        std::fs::write(&building, "").unwrap();
+
+        maybe_build_index(root);
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!vikram.join("codeindex.db").exists());
+        assert!(building.exists(), "fresh building marker is untouched");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codeindex_context_refreshes_index_when_source_is_newer_than_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("a.rs"), "fn alpha_symbol() {}\n").unwrap();
+        let ctx = ToolContext {
+            workspace_root: root.to_path_buf(),
+            ..ToolContext::default()
+        };
+        let indexed = CodeIndexTool
+            .run(&json!({"action": "index"}), &ctx)
+            .unwrap();
+        assert!(indexed.ok, "{}", indexed.content);
+
+        // A new symbol after indexing, with the DB made to look older than it.
+        std::fs::write(root.join("b.rs"), "fn beta_symbol() {}\n").unwrap();
+        let db = root.join(".vikram").join("codeindex.db");
+        backdate(&db, Duration::from_secs(60));
+
+        let served = codeindex_context(root, "alpha_symbol");
+        assert!(
+            served.contains("alpha_symbol"),
+            "current answer served immediately: {served}"
+        );
+
+        let root_buf = root.to_path_buf();
+        let refreshed = wait_until(|| {
+            open_existing(&root_buf)
+                .and_then(|idx| idx.search_symbols("beta_symbol", 5).ok())
+                .is_some_and(|syms| !syms.is_empty())
+        })
+        .await;
+        assert!(refreshed, "background refresh should index beta_symbol");
     }
 }

@@ -416,6 +416,7 @@ mod tests {
                 effort: None,
                 acceptance_criteria: None,
                 verify_command: None,
+                deadline_secs: 0,
             },
             scope: CapabilityScope::default(),
             session: SessionId::new(session),
@@ -428,6 +429,7 @@ mod tests {
             notes: Vec::new(),
             heartbeat_ms: crate::types::now_ms(),
             verify_retried: false,
+            deadline_ms: None,
         }
     }
 

@@ -1,7 +1,9 @@
 use serde_json::{Value, json};
 use std::io::Write;
 use std::time::Duration;
-use vikram_contracts::{ActionKind, PermissionRequest, SideEffect, ToolCall, Trust, VikramError};
+use vikram_contracts::{
+    ActionKind, Decision, PermissionRequest, SideEffect, ToolCall, Trust, VikramError,
+};
 
 use crate::tools::*;
 use crate::types::ApprovalPreview;
@@ -215,12 +217,80 @@ fn shell_command(call: &ShellCall, ctx: &ToolContext) -> std::process::Command {
     cmd
 }
 
+/// The policy verdict on a declared check, as a failed output when it must not run.
+///
+/// The command is model-authored (a worker brief's `verify_command`), so it is judged like the
+/// `shell.run` call it behaves as: `Execute` on the command itself, `Trust::Model`, the session
+/// root as the floor. A `RequireApproval` here has nobody to ask — this path is not a tool call
+/// and owns no approver — so it fails closed rather than inventing an approval; the operator
+/// can run the same command through `shell.run` or save an allow rule for it. When no runtime
+/// judge is reachable from the context, the narrowest in-file substitute is the policy
+/// denylist the evaluator would prompt on: a hazard refuses, anything else runs as before.
+fn declared_check_refusal(command: &str, ctx: &ToolContext) -> Option<ToolOutput> {
+    if let Some(runtime) = ctx.runtime.as_ref() {
+        let side_effect = if looks_destructive(command) {
+            SideEffect::Destructive
+        } else {
+            SideEffect::ExternalChange
+        };
+        let request = PermissionRequest::new(
+            ActionKind::Execute,
+            "shell.run",
+            command.to_owned(),
+            side_effect,
+            Trust::Model,
+        );
+        let root = if ctx.workspace_root.as_os_str().is_empty() {
+            runtime.workspace_root.clone()
+        } else {
+            ctx.workspace_root.clone()
+        };
+        return match runtime.judge_scoped_at_root(
+            &request,
+            &vikram_policy::CapabilityScope::unrestricted(),
+            0,
+            &root,
+        ) {
+            Decision::Allow => None,
+            Decision::Deny { reason } => Some(ToolOutput {
+                content: format!(
+                    "declared verify check (worker verify) refused by policy: `{command}`: {reason}"
+                ),
+                ok: false,
+            }),
+            Decision::RequireApproval { reason, .. } => Some(ToolOutput {
+                content: format!(
+                    "declared verify check (worker verify) refused: `{command}` requires \
+                     approval ({reason}) and no interactive approver is available on this \
+                     path, so it fails closed; run it through `shell.run` or save an allow \
+                     rule for it"
+                ),
+                ok: false,
+            }),
+        };
+    }
+    let root = (!ctx.workspace_root.as_os_str().is_empty())
+        .then(|| ctx.workspace_root.to_string_lossy().into_owned());
+    vikram_policy::command_hazard(command, root.as_deref(), false).map(|hazard| ToolOutput {
+        content: format!(
+            "declared verify check (worker verify) refused: `{command}` matches the {} \
+             denylist ({}) and no policy judge is reachable from this context, with no \
+             interactive approver on this path to ask, so it fails closed",
+            hazard.rule, hazard.remedy
+        ),
+        ok: false,
+    })
+}
+
 /// A check the runtime itself declared — a worker brief's `verify_command` — run exactly the way
 /// `shell.run` runs a command: same shell, same sandbox wrap, same workspace root, same bounded
 /// wait with the session's cancellation honoured. It is not a tool call, so no approval prompt
-/// stands in front of it; the brief that declared it already passed the spawn's Delegate gate,
-/// and the orchestrator — not the worker — chose the command.
+/// can be taken on this path; instead the command is judged before it runs
+/// ([`declared_check_refusal`]) and a prompt-shaped verdict fails closed.
 pub(crate) fn run_declared_check(command: &str, ctx: &ToolContext, timeout_ms: u64) -> ToolOutput {
+    if let Some(refusal) = declared_check_refusal(command, ctx) {
+        return refusal;
+    }
     run_shell_command(
         &ShellCall {
             command: command.to_owned(),
@@ -1490,6 +1560,113 @@ mod tests {
         assert!(
             !cut.content.contains("BUILD-ERROR-9f3"),
             "the middle was dropped"
+        );
+    }
+
+    #[test]
+    fn a_declared_check_without_a_judge_still_refuses_denylist_hazards() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = workspace(dir.path());
+        let marker = dir.path().join("ran-anyway");
+        let refused = run_declared_check(
+            &format!("touch {}; rm -rf /", marker.display()),
+            &ctx,
+            30_000,
+        );
+        assert!(!refused.ok, "{}", refused.content);
+        assert!(refused.content.contains("denylist"), "{}", refused.content);
+        assert!(!marker.exists(), "a refused check must not run at all");
+
+        let allowed = run_declared_check("echo declared-ok", &ctx, 30_000);
+        assert!(allowed.ok, "{}", allowed.content);
+        assert!(
+            allowed.content.contains("declared-ok"),
+            "{}",
+            allowed.content
+        );
+    }
+
+    fn isolated_home(dir: &std::path::Path) -> std::sync::MutexGuard<'static, ()> {
+        let guard = crate::config::lock_security_env();
+        unsafe { std::env::set_var("VIKRAM_HOME", dir.join("home")) };
+        guard
+    }
+
+    struct DeclaredCheckProvider;
+
+    impl crate::provider::Provider for DeclaredCheckProvider {
+        fn name(&self) -> &str {
+            "noop"
+        }
+        fn model(&self) -> &str {
+            "noop"
+        }
+        fn context_window(&self) -> Option<u64> {
+            None
+        }
+        fn stream(
+            &self,
+            _req: crate::provider::CompletionRequest,
+        ) -> crate::provider::ProviderStream {
+            Box::pin(futures_util::stream::empty())
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_declared_check_goes_through_the_runtime_judge_when_one_is_reachable() {
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        // The deny rule saved below must land in this test's home, never the operator's.
+        let _home = isolated_home(dir.path());
+        let config = crate::config::Config {
+            workspace_root: Some(dir.path().to_path_buf()),
+            model: "noop".into(),
+            ..crate::config::Config::default()
+        };
+        let runtime = crate::runtime::Runtime::start_with_provider(
+            config,
+            Arc::new(DeclaredCheckProvider) as Arc<dyn crate::provider::Provider>,
+        )
+        .await
+        .expect("runtime starts");
+        let handle = runtime.handle();
+        let _events = handle.events();
+        let session = handle.snapshot().sessions[0].id.clone();
+        let ctx = ToolContext {
+            workspace_root: dir.path().to_path_buf(),
+            runtime: Some(Arc::clone(&handle.inner)),
+            ..ToolContext::default()
+        };
+
+        let allowed = run_declared_check("echo declared-ok", &ctx, 30_000);
+        assert!(allowed.ok, "{}", allowed.content);
+
+        // A denylist hazard is a prompt the judge cannot take on this path: fail closed.
+        let marker = dir.path().join("ran-anyway");
+        let refused = run_declared_check(
+            &format!("touch {}; rm -rf /", marker.display()),
+            &ctx,
+            30_000,
+        );
+        assert!(!refused.ok, "{}", refused.content);
+        assert!(
+            refused.content.contains("requires approval"),
+            "{}",
+            refused.content
+        );
+        assert!(!marker.exists(), "a refused check must not run at all");
+
+        handle
+            .allow(&session, "deny execute shell.run resource=echo *")
+            .expect("deny rule saves");
+        let denied = run_declared_check("echo declared-ok", &ctx, 30_000);
+        assert!(!denied.ok, "{}", denied.content);
+        assert!(
+            denied.content.contains("refused by policy"),
+            "{}",
+            denied.content
         );
     }
 }

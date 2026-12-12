@@ -17,10 +17,12 @@ use crate::context_engine::{ContextBudget, TokenEstimator};
 pub struct CompactionPolicy {
     /// Fraction of the usable window at which a fold begins.
     pub trigger: f32,
-    /// Fraction to fold down to. Below the trigger on purpose: folding exactly to the trigger makes
-    /// the next step trigger again, which thrashes.
+    /// Fraction of the usable window the verbatim tail is folded down to (in estimated tokens).
+    /// Below the trigger on purpose: folding exactly to the trigger makes the next step trigger
+    /// again, which thrashes.
     pub target: f32,
-    /// Recent messages kept verbatim, whatever their size.
+    /// Maximum number of recent messages kept verbatim. The actual tail may be shorter when the
+    /// target token budget is already reached; see [`plan_fold_with_target`].
     pub keep_recent: usize,
     /// Below this many foldable messages, compacting costs more than it saves.
     pub min_fold: usize,
@@ -152,6 +154,16 @@ fn is_fold_header(rest: &str) -> bool {
     parse_fold_header(rest).is_some()
 }
 
+/// The fewest most-recent messages a fold always keeps verbatim, capped by `keep_recent`:
+/// the live instruction and any in-flight exchange have to survive even when they are large,
+/// so the tail is never shrunk below this merely to meet `target` (pruning oversized tool
+/// results in the tail is the backstop for that case).
+const MIN_TAIL_MESSAGES: usize = 4;
+
+fn minimum_tail(policy: &CompactionPolicy) -> usize {
+    MIN_TAIL_MESSAGES.min(policy.keep_recent)
+}
+
 /// Decide, from the current transcript, whether a fold is needed before the next request goes out.
 pub fn should_compact(
     estimator: &TokenEstimator,
@@ -159,8 +171,32 @@ pub fn should_compact(
     budget: &ContextBudget,
     policy: &CompactionPolicy,
 ) -> bool {
+    should_compact_impl(estimator, messages, None, budget, policy)
+}
+
+/// [`should_compact`] from per-message estimates the caller already computed
+/// (`estimates[i]` is the estimate for `messages[i]`), so a caller that has priced the
+/// transcript this round need not price it again here. A slice whose length does not
+/// match `messages` is not trusted and falls back to estimating from `messages`.
+pub fn should_compact_with_estimates(
+    estimator: &TokenEstimator,
+    messages: &[Message],
+    estimates: &[u64],
+    budget: &ContextBudget,
+    policy: &CompactionPolicy,
+) -> bool {
+    should_compact_impl(estimator, messages, Some(estimates), budget, policy)
+}
+
+fn should_compact_impl(
+    estimator: &TokenEstimator,
+    messages: &[Message],
+    estimates: Option<&[u64]>,
+    budget: &ContextBudget,
+    policy: &CompactionPolicy,
+) -> bool {
     let usable = budget.usable_input();
-    if messages.len() < policy.keep_recent + policy.min_fold {
+    if messages.len() < minimum_tail(policy) + policy.min_fold {
         return false;
     }
     // Zero usable budget means the prompt and tool set alone fill the window: no transcript,
@@ -168,7 +204,12 @@ pub fn should_compact(
     if usable == 0 {
         return false;
     }
-    let used = active_context_tokens(estimator, messages, budget);
+    let used = match estimates {
+        Some(estimates) => {
+            active_context_tokens_with_estimates(estimator, messages, estimates, budget)
+        }
+        None => active_context_tokens(estimator, messages, budget),
+    };
     match policy.absolute_limit {
         // An operator-set ceiling wins, clamped so a limit above the window cannot be unfireable.
         Some(limit) => used >= limit.min(usable),
@@ -186,6 +227,38 @@ pub fn active_context_tokens(
     messages: &[Message],
     budget: &ContextBudget,
 ) -> u64 {
+    active_context_tokens_impl(estimator, messages, None, budget)
+}
+
+/// [`active_context_tokens`] from per-message estimates the caller already computed
+/// (`estimates[i]` is the estimate for `messages[i]`), so a caller that has priced the
+/// transcript for its own breakdown need not price it again here. A slice whose length does
+/// not match `messages` is not trusted and falls back to estimating from `messages`.
+pub fn active_context_tokens_with_estimates(
+    estimator: &TokenEstimator,
+    messages: &[Message],
+    estimates: &[u64],
+    budget: &ContextBudget,
+) -> u64 {
+    active_context_tokens_impl(estimator, messages, Some(estimates), budget)
+}
+
+fn active_context_tokens_impl(
+    estimator: &TokenEstimator,
+    messages: &[Message],
+    estimates: Option<&[u64]>,
+    budget: &ContextBudget,
+) -> u64 {
+    if let Some(estimates) = estimates
+        && estimates.len() == messages.len()
+    {
+        return match &budget.anchor {
+            Some(anchor) if anchor.messages <= messages.len() => {
+                anchor.input_total + estimates[anchor.messages..].iter().sum::<u64>()
+            }
+            _ => estimates.iter().sum::<u64>() + budget.overhead,
+        };
+    }
     match &budget.anchor {
         // The measured figure already contains the system prompt and tool schemas, so overhead is
         // only added when we are estimating the whole transcript from scratch.
@@ -311,13 +384,36 @@ struct FoldPlan<'a> {
     through_seq: u64,
 }
 
+/// Plan a fold with no usable-window knowledge: the target is unbounded, so the tail is the
+/// full `keep_recent` count, exactly as folds behaved before the target was honoured. Callers
+/// that have a budget use [`plan_fold_with_target`] instead; this wrapper keeps the original
+/// signature for the callers (tests) that do not.
+#[allow(dead_code)]
 fn plan_fold<'a>(
     estimator: &TokenEstimator,
     messages: &'a [Message],
     policy: &CompactionPolicy,
     through_seq: u64,
 ) -> Option<FoldPlan<'a>> {
-    if messages.len() < policy.keep_recent + policy.min_fold {
+    plan_fold_with_target(estimator, messages, policy, through_seq, u64::MAX)
+}
+
+/// Choose the verbatim tail by token size: walk newest-first while the cumulative estimated
+/// tokens of the tail stay within `target * usable_tokens`, keeping at most `keep_recent`
+/// messages and at least [`minimum_tail`] of them even when that minimum already exceeds the
+/// target — the most recent exchange is what the next request continues from, and folding it
+/// away for size would lose the live instruction; `prune_transcript` digests oversized tail
+/// results instead. The cut is still snapped by `safe_split`, which may grow the tail past
+/// the target (never past a tool pairing): keeping a call with its result is a hard provider
+/// requirement, the target a soft budget.
+fn plan_fold_with_target<'a>(
+    estimator: &TokenEstimator,
+    messages: &'a [Message],
+    policy: &CompactionPolicy,
+    through_seq: u64,
+    usable_tokens: u64,
+) -> Option<FoldPlan<'a>> {
+    if messages.is_empty() {
         return None;
     }
     let body = if is_compaction_summary(&messages[0]) {
@@ -325,7 +421,33 @@ fn plan_fold<'a>(
     } else {
         messages
     };
-    let proposed = body.len().saturating_sub(policy.keep_recent);
+    let min_tail = minimum_tail(policy).min(body.len());
+    if body.len() < min_tail + policy.min_fold {
+        return None;
+    }
+    let target_fraction = if policy.target.is_finite() {
+        policy.target.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let target_tokens = if usable_tokens == u64::MAX {
+        u64::MAX
+    } else {
+        (usable_tokens as f64 * f64::from(target_fraction)) as u64
+    };
+    let mut keep = 0usize;
+    let mut cumulative: u64 = 0;
+    let mut cursor = body.len();
+    while cursor > 0 && keep < policy.keep_recent {
+        let message_tokens = estimator.estimate_message(&body[cursor - 1]);
+        if keep >= min_tail && cumulative.saturating_add(message_tokens) > target_tokens {
+            break;
+        }
+        cumulative = cumulative.saturating_add(message_tokens);
+        keep += 1;
+        cursor -= 1;
+    }
+    let proposed = body.len() - keep;
     let split = safe_split(body, proposed);
     if split < policy.min_fold {
         return None;
@@ -384,7 +506,13 @@ pub fn compact(
     policy: &CompactionPolicy,
     through_seq: u64,
 ) -> Option<(Vec<Message>, CompactionReport)> {
-    let plan = plan_fold(estimator, messages, policy, through_seq)?;
+    let plan = plan_fold_with_target(
+        estimator,
+        messages,
+        policy,
+        through_seq,
+        budget.usable_input(),
+    )?;
     let goal = summary_ceiling(budget);
     let mut note = FoldNote::default();
     note.collect(plan.old, estimator);
@@ -544,6 +672,131 @@ fn render_span(old: &[Message]) -> String {
     out
 }
 
+/// Estimated-token cap for one summarizer request's transcript. A span is clipped per block
+/// by `render_span`, but nothing bounded how many blocks it concatenated, so a long span's
+/// summarizer prompt could exceed the window, fail, and silently degrade to the keyword fold.
+const SUMMARIZER_CHUNK_TOKENS: u64 = 4_000;
+
+/// Split rendered-span text into pieces of at most `cap_tokens` estimated tokens, packing
+/// whole lines in order (so no block is torn across requests) and splitting only a single
+/// line that is itself over the cap. Concatenating the pieces reproduces `text`.
+fn chunk_span_text(estimator: &TokenEstimator, text: &str, cap_tokens: u64) -> Vec<String> {
+    if text.is_empty() || estimator.estimate_text(text) <= cap_tokens {
+        return vec![text.to_owned()];
+    }
+    let mut chunks: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut current_tokens: u64 = 0;
+    for line in text.split_inclusive('\n') {
+        let line_tokens = estimator.estimate_text(line);
+        if line_tokens > cap_tokens {
+            if !current.is_empty() {
+                chunks.push(std::mem::take(&mut current));
+                current_tokens = 0;
+            }
+            let mut pieces = split_oversized_line(estimator, line, cap_tokens);
+            if let Some(last) = pieces.pop() {
+                chunks.extend(pieces);
+                current_tokens = estimator.estimate_text(&last);
+                current = last;
+            }
+            continue;
+        }
+        if !current.is_empty() && current_tokens.saturating_add(line_tokens) > cap_tokens {
+            chunks.push(std::mem::take(&mut current));
+            current_tokens = 0;
+        }
+        current.push_str(line);
+        current_tokens = current_tokens.saturating_add(line_tokens);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    if chunks.is_empty() {
+        chunks.push(String::new());
+    }
+    chunks
+}
+
+/// Slice one over-cap line into sequential pieces that each estimate within the cap,
+/// sized from the line's own chars-per-token ratio and shrunk until the estimator agrees.
+fn split_oversized_line(estimator: &TokenEstimator, line: &str, cap_tokens: u64) -> Vec<String> {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.is_empty() {
+        return vec![String::new()];
+    }
+    let total_tokens = estimator.estimate_text(line).max(1) as f64;
+    let per_token = (chars.len() as f64 / total_tokens).max(1.0);
+    let take = ((per_token * cap_tokens as f64) as usize).max(1);
+    let mut pieces = Vec::new();
+    let mut start = 0usize;
+    while start < chars.len() {
+        let mut end = (start + take).min(chars.len());
+        while end > start + 1 {
+            let piece: String = chars[start..end].iter().collect();
+            if estimator.estimate_text(&piece) <= cap_tokens {
+                break;
+            }
+            end = start + ((end - start) * 9 / 10).max(1);
+        }
+        pieces.push(chars[start..end].iter().collect());
+        start = end;
+    }
+    pieces
+}
+
+/// Summarize a rendered span through `summarize`, map-reduce when the span is too large for
+/// one request: each chunk (see [`chunk_span_text`]) is summarized first, then the
+/// concatenation of those summaries is summarized by a second, final call. At most two
+/// levels — if the chunk summaries still exceed the cap, they are head+tail truncated to
+/// fit (`fit_to_tokens`) before the reduce call rather than recursing. A span that fits in
+/// one chunk is a single call, exactly as before. Any summarizer error propagates so the
+/// caller keeps its deterministic fallback.
+async fn summarize_span<F, Fut>(
+    estimator: &TokenEstimator,
+    instruction: &str,
+    span: &str,
+    goal: u64,
+    summarize: &mut F,
+) -> Result<String, String>
+where
+    F: FnMut(SummaryRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<String, String>>,
+{
+    let chunks = chunk_span_text(estimator, span, SUMMARIZER_CHUNK_TOKENS);
+    if chunks.len() <= 1 {
+        let transcript = chunks.into_iter().next().unwrap_or_default();
+        return summarize(SummaryRequest {
+            instruction: instruction.to_owned(),
+            transcript,
+            max_tokens: goal,
+        })
+        .await;
+    }
+    let mut summaries: Vec<String> = Vec::with_capacity(chunks.len());
+    for chunk in &chunks {
+        let body = summarize(SummaryRequest {
+            instruction: instruction.to_owned(),
+            transcript: chunk.clone(),
+            max_tokens: goal,
+        })
+        .await?;
+        summaries.push(body.trim().to_owned());
+    }
+    let joined = summaries.join("\n\n");
+    let reduce_transcript = if estimator.estimate_text(&joined) <= SUMMARIZER_CHUNK_TOKENS {
+        joined
+    } else {
+        fit_to_tokens(estimator, &joined, SUMMARIZER_CHUNK_TOKENS)
+    };
+    summarize(SummaryRequest {
+        instruction: instruction.to_owned(),
+        transcript: reduce_transcript,
+        max_tokens: goal,
+    })
+    .await
+}
+
 /// The deterministic fold, labelled. What a caller uses when it has no summarizer to offer.
 #[cfg(test)]
 pub fn compact_deterministic(
@@ -602,21 +855,22 @@ pub async fn speculate_fold<F, Fut>(
     summarize: F,
 ) -> Option<WarmFold>
 where
-    F: FnOnce(SummaryRequest) -> Fut,
+    F: FnMut(SummaryRequest) -> Fut,
     Fut: std::future::Future<Output = Result<String, String>>,
 {
-    let plan = plan_fold(estimator, messages, policy, 0)?;
+    let plan = plan_fold_with_target(estimator, messages, policy, 0, budget.usable_input())?;
     let goal = summary_ceiling(budget);
     let span = render_span(plan.old);
-    let request = SummaryRequest {
-        instruction: match previous_checkpoint(messages) {
-            Some(checkpoint) => merge_instruction(&checkpoint),
-            None => SUMMARY_INSTRUCTION.to_owned(),
-        },
-        transcript: span.clone(),
-        max_tokens: goal,
+    let instruction = match previous_checkpoint(messages) {
+        Some(checkpoint) => merge_instruction(&checkpoint),
+        None => SUMMARY_INSTRUCTION.to_owned(),
     };
-    let body = summarize(request).await.ok()?.trim().to_owned();
+    let mut summarize = summarize;
+    let body = summarize_span(estimator, &instruction, &span, goal, &mut summarize)
+        .await
+        .ok()?
+        .trim()
+        .to_owned();
     if body.is_empty() || estimator.estimate_text(&body) > goal {
         return None;
     }
@@ -694,6 +948,10 @@ pub fn apply_warm_fold(
 ///
 /// Callers holding a [`WarmFold`] for this session should try [`apply_warm_fold`] first: the
 /// speculation path in `speculate_fold` exists so this round-trip usually already happened.
+///
+/// A span whose rendered transcript exceeds [`SUMMARIZER_CHUNK_TOKENS`] estimated tokens is
+/// summarized map-reduce (see `summarize_span`) instead of in one request that could exceed
+/// the window; that is why `summarize` is `FnMut` rather than `FnOnce`.
 pub async fn compact_with_summarizer<F, Fut>(
     estimator: &TokenEstimator,
     messages: &[Message],
@@ -703,21 +961,26 @@ pub async fn compact_with_summarizer<F, Fut>(
     summarize: F,
 ) -> Option<FoldOutcome>
 where
-    F: FnOnce(SummaryRequest) -> Fut,
+    F: FnMut(SummaryRequest) -> Fut,
     Fut: std::future::Future<Output = Result<String, String>>,
 {
-    let plan = plan_fold(estimator, messages, policy, through_seq)?;
+    let plan = plan_fold_with_target(
+        estimator,
+        messages,
+        policy,
+        through_seq,
+        budget.usable_input(),
+    )?;
     let goal = summary_ceiling(budget);
-    let request = SummaryRequest {
-        instruction: match previous_checkpoint(messages) {
-            Some(checkpoint) => merge_instruction(&checkpoint),
-            None => SUMMARY_INSTRUCTION.to_owned(),
-        },
-        transcript: render_span(plan.old),
-        max_tokens: goal,
+    let instruction = match previous_checkpoint(messages) {
+        Some(checkpoint) => merge_instruction(&checkpoint),
+        None => SUMMARY_INSTRUCTION.to_owned(),
     };
+    let span = render_span(plan.old);
+    let mut summarize = summarize;
 
-    let fallback = match summarize(request).await {
+    let fallback = match summarize_span(estimator, &instruction, &span, goal, &mut summarize).await
+    {
         Err(error) => Some(format!("summarizer failed: {error}")),
         Ok(body) => {
             let body = body.trim();
@@ -775,9 +1038,44 @@ pub fn prune_transcript(
     messages: &[Message],
     ceiling: usize,
 ) -> Option<(Vec<Message>, usize)> {
+    prune_transcript_impl(estimator, budget, messages, ceiling, None)
+}
+
+/// [`prune_transcript`] from per-message estimates the caller already computed
+/// (`estimates[i]` is the estimate for `messages[i]`), so the entry check — and the
+/// running total after each digest — need not re-estimate the whole transcript. A
+/// slice whose length does not match `messages` is not trusted and falls back to
+/// estimating from `messages`.
+pub fn prune_transcript_with_estimates(
+    estimator: &TokenEstimator,
+    budget: &ContextBudget,
+    messages: &[Message],
+    estimates: &[u64],
+    ceiling: usize,
+) -> Option<(Vec<Message>, usize)> {
+    prune_transcript_impl(estimator, budget, messages, ceiling, Some(estimates))
+}
+
+fn prune_transcript_impl(
+    estimator: &TokenEstimator,
+    budget: &ContextBudget,
+    messages: &[Message],
+    ceiling: usize,
+    estimates: Option<&[u64]>,
+) -> Option<(Vec<Message>, usize)> {
     let usable = budget.usable_input();
     let mut current: Vec<Message> = messages.to_vec();
-    let mut total = estimator.estimate_messages(&current) + budget.overhead;
+    // Per-message estimates aligned with `current`, maintained incrementally as
+    // digests land (only the digested index changes), so the loop never re-prices
+    // the whole transcript just to learn the new total.
+    let mut per_message: Vec<u64> = match estimates {
+        Some(estimates) if estimates.len() == messages.len() => estimates.to_vec(),
+        _ => current
+            .iter()
+            .map(|message| estimator.estimate_message(message))
+            .collect(),
+    };
+    let mut total = per_message.iter().sum::<u64>() + budget.overhead;
     if total <= usable {
         return None;
     }
@@ -802,9 +1100,13 @@ pub fn prune_transcript(
         if largest_result(&digested) >= len {
             break;
         }
+        let digested_estimate = estimator.estimate_message(&digested);
         current[index] = digested;
         replaced += 1;
-        total = estimator.estimate_messages(&current) + budget.overhead;
+        total = total
+            .saturating_sub(per_message[index])
+            .saturating_add(digested_estimate);
+        per_message[index] = digested_estimate;
         if total <= usable {
             break;
         }
@@ -1406,7 +1708,7 @@ pub fn turn_durations(records: &[vikram_contracts::JournalRecord]) -> BTreeMap<u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context_engine::{LimitsSource, ModelLimits};
+    use crate::context_engine::{ContextAnchor, LimitsSource, ModelLimits};
     use vikram_contracts::{JournalRecord, SessionId, ToolCall};
 
     fn policy() -> CompactionPolicy {
@@ -1495,6 +1797,128 @@ mod tests {
         ];
         assert!(!should_compact(&e, &small, &b, &p));
         assert!(should_compact(&e, &long_transcript(), &b, &p));
+    }
+
+    #[test]
+    fn active_context_tokens_with_estimates_agrees_when_cold() {
+        let mut e = TokenEstimator::default();
+        e.observe(800, 1_200);
+        let msgs = long_transcript();
+        let estimates: Vec<u64> = msgs.iter().map(|m| e.estimate_message(m)).collect();
+        let with = active_context_tokens_with_estimates(&e, &msgs, &estimates, &budget());
+        assert_eq!(with, active_context_tokens(&e, &msgs, &budget()));
+        assert_eq!(with, estimates.iter().sum::<u64>() + budget().overhead);
+    }
+
+    #[test]
+    fn active_context_tokens_with_estimates_agrees_when_anchored() {
+        let e = TokenEstimator::default();
+        let msgs = long_transcript();
+        let estimates: Vec<u64> = msgs.iter().map(|m| e.estimate_message(m)).collect();
+        let anchored = budget().with_anchor(ContextAnchor {
+            input_total: 9_876,
+            messages: 5,
+            model: "test-model".into(),
+        });
+        let with = active_context_tokens_with_estimates(&e, &msgs, &estimates, &anchored);
+        assert_eq!(with, active_context_tokens(&e, &msgs, &anchored));
+        assert_eq!(with, 9_876 + estimates[5..].iter().sum::<u64>());
+        // An anchor past the end of the transcript is stale: both paths price it cold.
+        let stale = budget().with_anchor(ContextAnchor {
+            input_total: 9_876,
+            messages: msgs.len() + 1,
+            model: "test-model".into(),
+        });
+        assert_eq!(
+            active_context_tokens_with_estimates(&e, &msgs, &estimates, &stale),
+            active_context_tokens(&e, &msgs, &stale)
+        );
+    }
+
+    #[test]
+    fn active_context_tokens_with_estimates_falls_back_on_mismatched_estimates() {
+        let e = TokenEstimator::default();
+        let msgs = long_transcript();
+        let estimates: Vec<u64> = msgs.iter().map(|m| e.estimate_message(m)).collect();
+        let mut longer = estimates.clone();
+        longer.push(9_999);
+        let anchored = budget().with_anchor(ContextAnchor {
+            input_total: 9_876,
+            messages: 5,
+            model: "test-model".into(),
+        });
+        for budget in [budget(), anchored.clone()] {
+            let expected = active_context_tokens(&e, &msgs, &budget);
+            for mismatched in [&estimates[..estimates.len() - 1], &longer[..], &[][..]] {
+                assert_eq!(
+                    active_context_tokens_with_estimates(&e, &msgs, mismatched, &budget),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn should_compact_with_estimates_agrees_with_should_compact() {
+        let e = TokenEstimator::default();
+        let msgs = long_transcript();
+        let estimates: Vec<u64> = msgs.iter().map(|m| e.estimate_message(m)).collect();
+        let anchored = budget().with_anchor(ContextAnchor {
+            input_total: 9_876,
+            messages: 5,
+            model: "test-model".into(),
+        });
+        for budget in [budget(), anchored] {
+            assert_eq!(
+                should_compact_with_estimates(&e, &msgs, &estimates, &budget, &policy()),
+                should_compact(&e, &msgs, &budget, &policy())
+            );
+            // A slice that does not price this transcript is not trusted.
+            assert_eq!(
+                should_compact_with_estimates(&e, &msgs, &estimates[..3], &budget, &policy()),
+                should_compact(&e, &msgs, &budget, &policy())
+            );
+        }
+        let small = vec![Message::user("hi"), Message::user("again")];
+        let small_estimates: Vec<u64> = small.iter().map(|m| e.estimate_message(m)).collect();
+        assert!(!should_compact_with_estimates(
+            &e,
+            &small,
+            &small_estimates,
+            &budget(),
+            &policy()
+        ));
+    }
+
+    #[test]
+    fn prune_transcript_with_estimates_agrees_with_prune_transcript() {
+        let estimator = TokenEstimator::default();
+        let budget = budget();
+        let ceiling = 120;
+        let messages = exchange("y".repeat(30_000), true);
+        let estimates: Vec<u64> = messages
+            .iter()
+            .map(|m| estimator.estimate_message(m))
+            .collect();
+        assert_eq!(
+            prune_transcript_with_estimates(&estimator, &budget, &messages, &estimates, ceiling),
+            prune_transcript(&estimator, &budget, &messages, ceiling)
+        );
+        // A mismatched slice falls back to pricing the messages themselves.
+        assert_eq!(
+            prune_transcript_with_estimates(&estimator, &budget, &messages, &[], ceiling),
+            prune_transcript(&estimator, &budget, &messages, ceiling)
+        );
+        // Under budget, both decline to prune.
+        let small = vec![Message::user("hi"), Message::user("again")];
+        let small_estimates: Vec<u64> = small
+            .iter()
+            .map(|m| estimator.estimate_message(m))
+            .collect();
+        assert_eq!(
+            prune_transcript_with_estimates(&estimator, &budget, &small, &small_estimates, ceiling),
+            prune_transcript(&estimator, &budget, &small, ceiling)
+        );
     }
 
     #[test]
@@ -3114,6 +3538,213 @@ mod tests {
         assert_eq!(
             results, 1,
             "must emit exactly one synthetic result: {out:?}"
+        );
+    }
+
+    /// Usable input is 10,000 - 1,000 (reserve) - 1,000 (margin) = 8,000 tokens, so at the
+    /// default target the verbatim tail may cost 3,600 estimated tokens.
+    fn target_budget() -> ContextBudget {
+        ContextBudget::new(
+            ModelLimits {
+                context_window: 10_000,
+                max_output_tokens: 1_000,
+                safety_margin: 1_000,
+                source: LimitsSource::Config,
+            },
+            0,
+            None,
+        )
+    }
+
+    fn target_policy() -> CompactionPolicy {
+        CompactionPolicy {
+            trigger: 0.72,
+            target: 0.45,
+            keep_recent: 12,
+            min_fold: 6,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn huge_tail_messages_keep_less_than_keep_recent_under_the_target() {
+        let e = TokenEstimator::default();
+        let b = target_budget();
+        assert_eq!(b.usable_input(), 8_000);
+        let p = target_policy();
+        // New semantics: `keep_recent` (12) is a maximum, not a promise — a tail of 400-token
+        // messages reaches the 3,600-token target after 8 of them, so 8 are kept, not 12.
+        let mut msgs: Vec<Message> = (0..10)
+            .map(|i| Message::user(format!("old step {i} deciding the next span of work")))
+            .collect();
+        for i in 0..12 {
+            msgs.push(Message::user(format!("tail {i} {}", "word ".repeat(400))));
+        }
+        let (out, report) = compact(&e, &msgs, &b, &p, 90).expect("the fold runs");
+        assert!(
+            report.kept < p.keep_recent,
+            "huge tail messages must shrink the kept count: kept {}",
+            report.kept
+        );
+        assert!(
+            report.kept >= 4,
+            "the minimum tail is kept: {}",
+            report.kept
+        );
+        let target = (b.usable_input() as f64 * f64::from(p.target)) as u64;
+        let tail_tokens = e.estimate_messages(&out[1..]);
+        assert!(
+            tail_tokens <= target,
+            "kept tail {tail_tokens} tokens is over the {target}-token target"
+        );
+        assert!(out.last().unwrap().text_body().contains("tail 11"));
+        assert!(pairing_is_consistent(&out));
+    }
+
+    #[test]
+    fn the_minimum_tail_is_kept_even_when_it_exceeds_the_target() {
+        let e = TokenEstimator::default();
+        let b = target_budget();
+        let p = target_policy();
+        // Each tail message alone is over half the target, so even the 4-message minimum
+        // exceeds it. Keeping those 4 (rather than 0, 1, or 2) is deliberate: they are what
+        // the next request continues from.
+        let mut msgs: Vec<Message> = (0..10)
+            .map(|i| Message::user(format!("old step {i} deciding the next span of work")))
+            .collect();
+        for i in 0..12 {
+            msgs.push(Message::user(format!("tail {i} {}", "word ".repeat(2_000))));
+        }
+        let (out, report) = compact(&e, &msgs, &b, &p, 90).expect("the fold runs");
+        assert_eq!(
+            report.kept, 4,
+            "the minimum tail survives an over-target tail"
+        );
+        let target = (b.usable_input() as f64 * f64::from(p.target)) as u64;
+        assert!(
+            e.estimate_messages(&out[1..]) > target,
+            "fixture guard: the 4 kept messages really do exceed the target"
+        );
+    }
+
+    #[test]
+    fn tiny_tail_messages_keep_the_full_keep_recent_as_before() {
+        let e = TokenEstimator::default();
+        let b = target_budget();
+        let p = target_policy();
+        // Back-compat: messages small enough that 12 of them fit the target keep exactly the
+        // old count.
+        let mut msgs: Vec<Message> = (0..20)
+            .map(|i| Message::user(format!("old tiny step {i}")))
+            .collect();
+        for i in 0..12 {
+            msgs.push(Message::user(format!("tiny {i}")));
+        }
+        let (out, report) = compact(&e, &msgs, &b, &p, 90).expect("the fold runs");
+        assert_eq!(report.kept, 12);
+        assert_eq!(out.len(), 13);
+        assert_eq!(out.last().unwrap().text_body(), "tiny 11");
+    }
+
+    #[test]
+    fn chunking_bounds_each_piece_to_the_cap() {
+        let e = TokenEstimator::default();
+        let line = format!("[assistant] {}\n", "word ".repeat(600));
+        let text = line.repeat(20);
+        assert!(
+            e.estimate_text(&text) > SUMMARIZER_CHUNK_TOKENS,
+            "fixture guard: the span really is over one chunk"
+        );
+        let chunks = chunk_span_text(&e, &text, SUMMARIZER_CHUNK_TOKENS);
+        assert!(
+            chunks.len() > 1,
+            "an over-cap span chunks: {}",
+            chunks.len()
+        );
+        for chunk in &chunks {
+            assert!(!chunk.is_empty());
+            assert!(
+                e.estimate_text(chunk) <= SUMMARIZER_CHUNK_TOKENS,
+                "piece estimates at {} tokens",
+                e.estimate_text(chunk)
+            );
+        }
+        assert_eq!(chunks.concat(), text, "line packing loses nothing");
+
+        // A single line over the cap is sliced sequentially, also within the cap.
+        let huge = "word ".repeat(10_000);
+        let pieces = chunk_span_text(&e, &huge, SUMMARIZER_CHUNK_TOKENS);
+        assert!(pieces.len() > 1);
+        for piece in &pieces {
+            assert!(
+                e.estimate_text(piece) <= SUMMARIZER_CHUNK_TOKENS,
+                "piece estimates at {} tokens",
+                e.estimate_text(piece)
+            );
+        }
+        assert_eq!(pieces.concat(), huge);
+
+        assert_eq!(
+            chunk_span_text(&e, "hello world", SUMMARIZER_CHUNK_TOKENS),
+            vec!["hello world".to_owned()],
+            "a span that fits stays a single piece, so it stays a single call"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_large_span_is_summarized_map_reduce_with_bounded_requests() {
+        let e = TokenEstimator::default();
+        let b = target_budget();
+        let p = policy();
+        let mut msgs: Vec<Message> = (0..200)
+            .map(|i| {
+                Message::text(
+                    Role::Assistant,
+                    format!("step {i} {}", "word ".repeat(50)),
+                    Trust::Model,
+                )
+            })
+            .collect();
+        for i in 0..3 {
+            msgs.push(Message::user(format!("tail {i}")));
+        }
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+        let recorded = seen.clone();
+        let est = e.clone();
+        // Map calls (span chunks, no "alpha" yet) answer with an oversized 6,000-token body
+        // each; only the reduce call over their concatenation may merge them, and it must be
+        // handed a head+tail-truncated transcript that fits the cap.
+        let outcome = compact_with_summarizer(&e, &msgs, &b, &p, 90, move |request| {
+            let tokens = est.estimate_text(&request.transcript);
+            recorded.lock().unwrap().push(tokens);
+            let body = if request.transcript.contains("alpha") {
+                "### Decisions\n- merged chunk summaries".to_owned()
+            } else {
+                "alpha ".repeat(6_000)
+            };
+            std::future::ready(Ok::<String, String>(body))
+        })
+        .await
+        .expect("the transcript folds through the model");
+        assert_eq!(outcome.source, FoldSource::Model, "{outcome:?}");
+        assert!(
+            outcome.messages[0]
+                .text_body()
+                .contains("merged chunk summaries"),
+            "the reduce call's summary is the fold body: {}",
+            outcome.messages[0].text_body()
+        );
+        let calls = seen.lock().unwrap();
+        assert!(
+            calls.len() >= 3,
+            "map chunks plus one reduce call, got {} calls: {calls:?}",
+            calls.len()
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|tokens| *tokens <= SUMMARIZER_CHUNK_TOKENS),
+            "every summarizer request transcript is bounded: {calls:?}"
         );
     }
 }

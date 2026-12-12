@@ -160,6 +160,13 @@ impl std::fmt::Debug for MemoryStore {
     }
 }
 
+/// The memory-table key a promoted observation lands under. Namespaced by observation id
+/// so it can never collide with a key a user saved directly, and deterministic so
+/// re-promoting the same observation upserts the one row instead of duplicating it.
+pub(crate) fn promoted_observation_key(observation_id: &str) -> String {
+    format!("observation:{observation_id}")
+}
+
 impl MemoryStore {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
@@ -185,6 +192,20 @@ impl MemoryStore {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    /// A store over a connection another store in this crate already owns, so the
+    /// observation lifecycle and this table share one database identity (file or
+    /// in-memory) instead of two connections that may point at different databases.
+    pub(crate) fn from_shared_connection(conn: Arc<Mutex<Connection>>) -> Result<Self> {
+        {
+            let guard = conn.lock().unwrap_or_else(|e| {
+                eprintln!("vikram: memory store mutex poisoned; recovering");
+                e.into_inner()
+            });
+            migrate(&guard)?;
+        }
+        Ok(Self { conn })
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
@@ -281,6 +302,44 @@ impl MemoryStore {
         )
         .optional()
         .map_err(|e| RuntimeError::Store(e.to_string()))
+    }
+
+    /// Copy an active observation into this table under [`promoted_observation_key`], so
+    /// per-turn recall (`hybrid_recall`/`recall_terms`, which only read this table) can
+    /// see it. Goes through `save_with_embedding`, whose `(scope, key)` upsert makes
+    /// re-promotion idempotent and refreshes the embedding and FTS row with the value.
+    pub(crate) fn promote_observation(
+        &self,
+        observation_id: &str,
+        value: &str,
+        scope: &str,
+        importance: f64,
+    ) -> Result<()> {
+        self.save_with_embedding(
+            promoted_observation_key(observation_id),
+            value,
+            scope,
+            importance,
+            None,
+        )
+    }
+
+    /// Remove a promoted observation's row, but only while it still holds the value the
+    /// observation carried. A row later edited under that namespaced key is left alone:
+    /// supersession retracts what promotion wrote, never something the user changed.
+    /// Returns whether a row was removed. Genuinely absent (`None`) is not an error — an
+    /// observation superseded before it ever activated has no row to retract.
+    pub(crate) fn retract_observation(
+        &self,
+        observation_id: &str,
+        value: &str,
+        scope: &str,
+    ) -> Result<bool> {
+        let key = promoted_observation_key(observation_id);
+        match self.get(&key, scope)? {
+            Some(current) if current == value => self.delete(&key, scope),
+            _ => Ok(false),
+        }
     }
 
     pub fn search<Q, S>(&self, query: Q, scope: S) -> Result<Vec<(String, String)>>
@@ -2471,6 +2530,77 @@ mod tests {
         assert_eq!(
             store.get("k", "g").unwrap(),
             Some("revised value".to_string())
+        );
+    }
+
+    #[test]
+    fn promoting_an_observation_upserts_one_recallable_row() {
+        let store = MemoryStore::open_in_memory().unwrap();
+        let key = promoted_observation_key("obs-1");
+        store
+            .promote_observation("obs-1", "uses tabs", "global", 0.8)
+            .unwrap();
+        store
+            .promote_observation("obs-1", "uses tabs", "global", 0.8)
+            .unwrap();
+        assert_eq!(
+            store.get(&key, "global").unwrap(),
+            Some("uses tabs".to_string())
+        );
+        assert_eq!(store.count("global").unwrap(), 1);
+        let hits = store
+            .recall_terms(&["tabs".to_string()], &["global".to_string()], 8)
+            .unwrap();
+        assert_eq!(hits.len(), 1, "the promoted row recalls: {hits:?}");
+        assert_eq!(hits[0].1, key);
+    }
+
+    #[test]
+    fn retracting_a_promoted_observation_never_deletes_an_edited_value() {
+        let store = MemoryStore::open_in_memory().unwrap();
+        store
+            .promote_observation("obs-edited", "original value", "global", 0.5)
+            .unwrap();
+        // A later write under the namespaced key is the user's row now, not the
+        // observation's, so supersession must leave it alone.
+        store
+            .save(
+                promoted_observation_key("obs-edited"),
+                "edited by the user",
+                "global",
+            )
+            .unwrap();
+        assert!(
+            !store
+                .retract_observation("obs-edited", "original value", "global")
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .get(promoted_observation_key("obs-edited"), "global")
+                .unwrap(),
+            Some("edited by the user".to_string())
+        );
+
+        store
+            .promote_observation("obs-plain", "plain value", "global", 0.5)
+            .unwrap();
+        assert!(
+            store
+                .retract_observation("obs-plain", "plain value", "global")
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .get(promoted_observation_key("obs-plain"), "global")
+                .unwrap(),
+            None
+        );
+        assert!(
+            !store
+                .retract_observation("obs-plain", "plain value", "global")
+                .unwrap(),
+            "retracting an absent row is a no-op, not an error"
         );
     }
 }

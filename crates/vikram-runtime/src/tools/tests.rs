@@ -896,7 +896,7 @@ fn interactive_browser_tools_declare_their_permission_shapes() {
             "browser.eval",
             json!({"session": "browser-1", "js": "1"}),
             ActionKind::Execute,
-            SideEffect::None,
+            SideEffect::LocalMutation,
         ),
         (
             "browser.click",
@@ -1319,13 +1319,13 @@ fn the_tab_and_page_tools_declare_their_permission_shapes() {
             "browser.submit",
             json!({"session": "browser-1", "selector": "#search"}),
             ActionKind::Execute,
-            SideEffect::LocalMutation,
+            SideEffect::ExternalChange,
         ),
         (
             "browser.upload",
             json!({"session": "browser-1", "selector": "#file", "files": ["a.txt", "b.txt"]}),
             ActionKind::Execute,
-            SideEffect::LocalMutation,
+            SideEffect::ExternalChange,
         ),
     ];
     for (name, args, action, side_effect) in cases {

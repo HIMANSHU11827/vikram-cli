@@ -77,6 +77,11 @@ pub struct WorkerBrief {
     /// worker's word is the result, exactly as before.
     #[serde(default)]
     pub verify_command: Option<String>,
+    /// Wall-clock budget in seconds. `0` (or absent in an old record) means no deadline: the
+    /// worker is bounded only by its turn/token budgets and an explicit stop. When set, the
+    /// runtime stops the worker at the deadline even if no turn/token budget ever fires.
+    #[serde(default)]
+    pub deadline_secs: u64,
 }
 
 impl WorkerBrief {
@@ -93,6 +98,17 @@ impl WorkerBrief {
             effort: opt_str(args, "effort")?,
             acceptance_criteria: opt_str(args, "acceptance_criteria")?,
             verify_command: opt_str(args, "verify_command")?,
+            // Absent, null and 0 all mean "no wall-clock deadline"; anything else must be a
+            // non-negative integer — a fractional or textual budget is a refused call, not a
+            // silently unbounded worker (the same rule `max_turns` follows).
+            deadline_secs: match args.get("deadline_secs") {
+                None | Some(Value::Null) => 0,
+                Some(value) => value.as_u64().ok_or_else(|| {
+                    VikramError::ToolInput(
+                        "argument `deadline_secs` must be a non-negative integer".into(),
+                    )
+                })?,
+            },
         })
     }
 
@@ -137,6 +153,13 @@ impl WorkerBrief {
             brief.push_str(&format!(
                 "When you finish, the runtime runs this check itself and it must exit 0:\n\
                  {command}\n"
+            ));
+        }
+        if self.deadline_secs > 0 {
+            brief.push_str(&format!(
+                "Wall-clock deadline: this brief must finish within {} seconds; the runtime \
+                 stops this worker at its deadline and no result is collected after it.\n",
+                self.deadline_secs
             ));
         }
         // The closing instruction is the honesty contract: a worker that cannot say what it
@@ -280,6 +303,11 @@ pub struct WorkerRecord {
     /// degrades the worker instead of looping it on the same check.
     #[serde(default)]
     pub verify_retried: bool,
+    /// Absolute wall-clock deadline (epoch ms) computed at spawn from
+    /// `brief.deadline_secs`. `None` — including every row written before this field existed —
+    /// means the worker has no deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u64>,
 }
 
 /// What a failed attempt earns: the one retry, the reassign-or-degrade decision, or nothing at
@@ -458,22 +486,32 @@ impl WorkerRegistry {
         self.persist(&changed);
     }
 
+    /// Atomically settle a worker as cancelled, returning its pre-transition record. `Some`
+    /// only for the caller that made the transition under the lock; a record already settled
+    /// (or unknown) yields `None`, so racing settlers — two deadline timers, a cancel and a
+    /// deadline — let exactly one of them report the stop.
+    pub fn claim_cancelled(&self, session: &SessionId) -> Option<WorkerRecord> {
+        let (prior, changed) = {
+            let mut workers = self.workers.lock().expect("workers lock");
+            let record = workers
+                .iter_mut()
+                .find(|record| record.session == *session)?;
+            if record.status.settled() {
+                return None;
+            }
+            let prior = record.clone();
+            record.status = WorkerStatus::Cancelled;
+            record.heartbeat_ms = now_ms();
+            (prior, record.clone())
+        };
+        self.persist(&changed);
+        Some(prior)
+    }
+
     /// Settle a worker whose turn was stopped. Idempotent: a record that already ended keeps the
     /// state it earned, so a cancel racing a finish cannot rewrite a completed result.
     pub fn cancel(&self, session: &SessionId) {
-        let changed = {
-            let mut workers = self.workers.lock().expect("workers lock");
-            let Some(record) = workers.iter_mut().find(|record| record.session == *session) else {
-                return;
-            };
-            if record.status.settled() {
-                return;
-            }
-            record.status = WorkerStatus::Cancelled;
-            record.heartbeat_ms = now_ms();
-            record.clone()
-        };
-        self.persist(&changed);
+        let _ = self.claim_cancelled(session);
     }
 
     pub fn complete(&self, session: &SessionId, artifact: String) {
@@ -681,7 +719,18 @@ impl Tool for WorkerCollect {
             });
         }
         let Some(artifact) = record.artifact.clone() else {
-            let activity = format!("last activity {}", RuntimeInner::ago(record.heartbeat_ms));
+            let mut activity = format!("last activity {}", RuntimeInner::ago(record.heartbeat_ms));
+            if let Some(deadline_ms) = record.deadline_ms {
+                let now = now_ms();
+                if deadline_ms > now {
+                    activity.push_str(&format!(
+                        "; deadline in {}s",
+                        (deadline_ms - now).div_ceil(1_000)
+                    ));
+                } else {
+                    activity.push_str("; deadline exceeded");
+                }
+            }
             let content = match record.status {
                 WorkerStatus::Running => format!(
                     "worker {id} has no stored result yet (status running); {activity}; if it is \
@@ -772,7 +821,62 @@ impl RuntimeInner {
             prompt.push_str(feedback);
         }
         crate::turn::spawn_turn(Arc::clone(self), session, Message::user(prompt), None);
+        // Every live resume reaches here — `worker.resume`, a verify-driven resume, and the
+        // boot-restore relaunch in `resume_restored_workers` — so re-arming here is what makes
+        // the persisted `deadline_ms` enforceable again after a restart or a partial stop. The
+        // spawn's own timer may still be sleeping in this process; racing timers are harmless
+        // (see `arm_worker_deadline`).
+        rearm_worker_deadline(self, &record.id);
         Ok(())
+    }
+
+    /// Settle a worker terminally at its wall-clock deadline and report the stop: the atomic
+    /// `claim_cancelled` transition, the `deadline_exceeded` journal row on the parent, the parent
+    /// line, and the Warn notice. Shared by the deadline timer (`arm_worker_deadline`) and the
+    /// boot-restore pass in `resume_restored_workers`, so both settle and report a past-deadline
+    /// worker the same way — exactly one caller wins the claim and reports; a caller that loses
+    /// it (a racing timer, a cancel that landed first) gets `false` and stays silent. A parent
+    /// with no live session is skipped by `notify_parent`, while the settlement and its journal
+    /// row still land — the same missing-parent handling the timer path has always had.
+    fn settle_worker_at_deadline(&self, record: &WorkerRecord, deadline_ms: u64) -> bool {
+        let Some(prior) = self.workers.claim_cancelled(&record.session) else {
+            return false;
+        };
+        if prior.status == WorkerStatus::Running
+            && let Some(session) = self.session(&record.session)
+        {
+            session.cancel_handle().cancel();
+        }
+        // Partial workers reach here too (no live turn to signal above): the record is not
+        // settled, and a resume after the deadline would run unbounded, so it settles the same
+        // way a cancel does. The journal row and the parent line are what mark this stop as the
+        // runtime's deadline enforcement rather than an operator or parent cancel.
+        self.journal(
+            &prior.parent,
+            RecordKind::Status,
+            json!({
+                "worker": prior.id.as_str(),
+                "deadline_exceeded": true,
+                "deadline_ms": deadline_ms,
+                "reason": "deadline exceeded",
+            }),
+        );
+        self.notify_parent(
+            &prior,
+            format!(
+                "[worker {} deadline exceeded — the runtime stopped it at its wall-clock \
+                 deadline and no result is coming]",
+                prior.id
+            ),
+        );
+        self.emit(RuntimeEvent::Notice {
+            level: NoticeLevel::Warn,
+            text: format!(
+                "worker {} deadline exceeded — stopped by the runtime",
+                prior.id
+            ),
+        });
+        true
     }
 
     /// After boot restore: an interrupted worker is not left sitting as a row until someone pokes
@@ -782,6 +886,11 @@ impl RuntimeInner {
     /// failed relaunch lands back there instead of claiming to be live. Only workers with a
     /// model to run against are relaunched; one whose session is gone is reported, never allowed
     /// to fail the boot. Returns how many turns were started.
+    ///
+    /// A worker whose persisted deadline already passed is settled terminally first, before any
+    /// relaunch and without launching a turn: it must not spend a turn past its wall, and one
+    /// whose session or provider is gone at boot would otherwise stay partial — deadline
+    /// unenforced — until someone deliberately resumes it.
     pub fn resume_restored_workers(self: &Arc<Self>) -> usize {
         let interrupted: Vec<WorkerRecord> = self
             .workers
@@ -792,18 +901,34 @@ impl RuntimeInner {
         if interrupted.is_empty() {
             return 0;
         }
+        // Settle first, launch nothing. This runs before the no-provider early return below for
+        // the same reason: the deadline binds whether or not a model is configured to relaunch
+        // the worker. A record the claim refuses was settled by a racer in the meantime, so it
+        // is skipped either way — settled records are never relaunched.
+        let now = now_ms();
+        let mut relaunchable = Vec::with_capacity(interrupted.len());
+        for record in interrupted {
+            if let Some(deadline_ms) = record.deadline_ms.filter(|deadline| *deadline <= now) {
+                self.settle_worker_at_deadline(&record, deadline_ms);
+                continue;
+            }
+            relaunchable.push(record);
+        }
+        if relaunchable.is_empty() {
+            return 0;
+        }
         if self.provider.read().expect("provider lock").is_none() {
             self.emit(RuntimeEvent::Notice {
                 level: NoticeLevel::Warn,
                 text: format!(
                     "no model is configured: {} interrupted worker(s) stay resumable as records",
-                    interrupted.len()
+                    relaunchable.len()
                 ),
             });
             return 0;
         }
         let mut resumed = 0;
-        for record in interrupted {
+        for record in relaunchable {
             if record.status == WorkerStatus::Running {
                 self.workers.mark_partial(&record.session);
             }
@@ -942,6 +1067,9 @@ impl RuntimeInner {
                         Message::user("Retry the brief from the start."),
                         None,
                     );
+                    // The retry is a fresh live turn under the same deadline; re-arm so the
+                    // wall holds even if the spawn's timer is gone (racing timers are harmless).
+                    rearm_worker_deadline(self, &record.id);
                 }
                 AttemptOutcome::Reassign => {
                     self.workers.degrade(&record.id);
@@ -1326,6 +1454,64 @@ impl RuntimeInner {
     }
 }
 
+/// Enforce a worker's wall-clock deadline. The heartbeat is deliberately not consulted: it is
+/// beaten only around tool calls, so a legitimately long-running tool would look stale and a
+/// watchdog built on it would false-kill healthy workers.
+///
+/// The timer is a detached task like the turn it bounds: if the runtime shuts down the task
+/// dies with it. A fresh spawn (including a reassignment, which spawns through the same path
+/// with the same brief) arms a timer, and every live resume re-arms one via
+/// [`rearm_worker_deadline`] — `resume_partial_turn` (the `worker.resume`, verify-resume, and
+/// boot-restore paths all funnel through it) and the single retry in `finish_worker`. Arming
+/// twice is harmless: timers race on `WorkerRegistry::claim_cancelled`, whose lock-held
+/// settled check lets exactly one timer settle and journal the stop, while any timer that
+/// wakes to a settled record (done, cancelled, degraded) does nothing. A deadline already in
+/// the past needs no special case: `saturating_sub` yields zero remaining, the loop breaks at
+/// once, and the stop below fires immediately. Boot restore does not wait for a timer:
+/// `resume_restored_workers` settles past-deadline partials up front, through the same
+/// `settle_worker_at_deadline` helper that performs and reports the stop here.
+fn arm_worker_deadline(inner: Arc<RuntimeInner>, id: WorkerId, deadline_ms: u64) {
+    tokio::spawn(async move {
+        // Sleep in bounded chunks against the persisted deadline: a deadline centuries out
+        // must not overflow the runtime's instant arithmetic on the way to a single sleep.
+        loop {
+            let remaining_ms = deadline_ms.saturating_sub(now_ms());
+            if remaining_ms == 0 {
+                break;
+            }
+            let chunk = std::time::Duration::from_millis(remaining_ms.min(3_600_000));
+            tokio::time::sleep(chunk).await;
+        }
+        let Some(record) = inner.workers.by_id(&id) else {
+            return;
+        };
+        if record.status.settled() {
+            return;
+        }
+        // The settlement is claimed atomically inside the helper: only the winning timer
+        // signals the turn and journals the stop, however many timers were armed.
+        inner.settle_worker_at_deadline(&record, deadline_ms);
+    });
+}
+
+/// Re-arm the deadline timer for a worker that is about to run (or has just started) a live
+/// turn again, from the `deadline_ms` persisted on its record. Anything that is not a live
+/// running turn — a settled worker, or a partial one with no turn in flight — is not armed:
+/// enforcement resumes when a live turn does, through `resume_partial_turn`'s claim. A partial
+/// whose deadline already passed never gets that far at boot: `resume_restored_workers` settles
+/// it terminally instead of relaunching it past its wall.
+fn rearm_worker_deadline(inner: &Arc<RuntimeInner>, id: &WorkerId) {
+    let Some(live) = inner.workers.by_id(id) else {
+        return;
+    };
+    if live.status != WorkerStatus::Running {
+        return;
+    }
+    if let Some(deadline_ms) = live.deadline_ms {
+        arm_worker_deadline(Arc::clone(inner), id.clone(), deadline_ms);
+    }
+}
+
 impl RuntimeHandle {
     /// Spawn a worker under an orchestrator session. The child gets a fresh session carrying
     /// the typed brief — never the parent's transcript — and a capability envelope narrowed to
@@ -1402,6 +1588,10 @@ impl RuntimeHandle {
         );
 
         let id = WorkerId::generate();
+        // The absolute deadline is stamped on the record at spawn, so the board can report
+        // what remains and a restored row still states the wall it was spawned under.
+        let deadline_ms = (brief.deadline_secs > 0)
+            .then(|| now.saturating_add(brief.deadline_secs.saturating_mul(1_000)));
         self.inner
             .workers
             .attach(self.inner.store.clone(), self.inner.bus.clone());
@@ -1419,6 +1609,7 @@ impl RuntimeHandle {
             notes: Vec::new(),
             heartbeat_ms: now_ms(),
             verify_retried: false,
+            deadline_ms,
         });
         // The spawn belongs to the orchestrator's audit trail: without this row the parent's
         // transcript shows worker ids it never learned about.
@@ -1431,6 +1622,8 @@ impl RuntimeHandle {
                 "depth": depth,
                 "tools": brief.tool_allowlist,
                 "file_scope": brief.file_scope,
+                "deadline_secs": brief.deadline_secs,
+                "deadline_ms": deadline_ms,
             }),
         );
         self.inner
@@ -1442,6 +1635,9 @@ impl RuntimeHandle {
             Message::user(brief.objective),
             None,
         );
+        if let Some(deadline_ms) = deadline_ms {
+            arm_worker_deadline(Arc::clone(&self.inner), id.clone(), deadline_ms);
+        }
         Ok(id)
     }
 
@@ -1507,7 +1703,10 @@ impl Tool for SpawnWorker {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "spawn_worker".into(),
-            description: "Spawn a worker with a typed brief; returns the worker id.".into(),
+            description: "Spawn a worker with a typed brief; returns the worker id. With \
+                deadline_secs set, the runtime itself stops the worker when the wall-clock \
+                deadline passes."
+                .into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -1520,7 +1719,8 @@ impl Tool for SpawnWorker {
                     "effort": {"type": "string", "description": "reasoning effort; omit to inherit"},
                     "acceptance_criteria": {"type": "string", "description": "what done means; rendered into the worker's brief"},
                     "verify_command": {"type": "string", "description": "optional shell check the runtime runs after the worker reports done; non-zero resumes it once with the output, then degrades"},
-                    "max_turns": {"type": "integer", "description": "turn budget before the worker is marked partial"}
+                    "max_turns": {"type": "integer", "description": "turn budget before the worker is marked partial"},
+                    "deadline_secs": {"type": "integer", "description": "wall-clock budget in seconds; when it passes the runtime stops the worker (recorded as deadline exceeded). Omit or 0 for no deadline"}
                 },
                 "required": ["objective", "output_format", "tool_allowlist", "file_scope", "boundary"]
             }),
@@ -1710,6 +1910,7 @@ mod tests {
             effort: None,
             acceptance_criteria: None,
             verify_command: None,
+            deadline_secs: 0,
         }
     }
 
@@ -1727,6 +1928,7 @@ mod tests {
                 effort: Some("high".into()),
                 acceptance_criteria: None,
                 verify_command: None,
+                deadline_secs: 0,
             },
             scope: CapabilityScope {
                 tools: Some(vec!["fs.read".into()]),
@@ -1742,6 +1944,7 @@ mod tests {
             notes: Vec::new(),
             heartbeat_ms: 1_000,
             verify_retried: false,
+            deadline_ms: None,
         }
     }
 
@@ -1749,7 +1952,9 @@ mod tests {
     fn a_worker_record_survives_a_reopen_and_loads_back() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vikram.db");
-        let record = sample_worker(dir.path());
+        let mut record = sample_worker(dir.path());
+        record.brief.deadline_secs = 45;
+        record.deadline_ms = Some(1_800_000_000_000);
         {
             let store = vikram_store::Store::open(&path).unwrap();
             let registry = WorkerRegistry::new();
@@ -1771,6 +1976,34 @@ mod tests {
         assert_eq!(restored.attempts, 1);
         assert_eq!(restored.max_turns, Some(3));
         assert_eq!(restored.artifact, None);
+        assert_eq!(restored.deadline_ms, record.deadline_ms);
+    }
+
+    #[test]
+    fn a_record_written_before_deadlines_still_decodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut record = sample_worker(dir.path());
+        record.brief.deadline_secs = 45;
+        record.deadline_ms = Some(1_800_000_000_000);
+
+        // Round-trip intact first: both deadline fields survive the store's encoding.
+        let intact: WorkerRecord =
+            serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
+        assert_eq!(intact.deadline_ms, record.deadline_ms);
+        assert_eq!(intact.brief, record.brief);
+
+        // Then the legacy shape — a row written before either field existed. Both must fall
+        // back to "no deadline", not fail the restore of every other worker with it.
+        let mut legacy = serde_json::to_value(&record).unwrap();
+        legacy.as_object_mut().unwrap().remove("deadline_ms");
+        legacy["brief"]
+            .as_object_mut()
+            .unwrap()
+            .remove("deadline_secs");
+        let decoded: WorkerRecord =
+            serde_json::from_value(legacy).expect("a legacy record still decodes");
+        assert_eq!(decoded.deadline_ms, None);
+        assert_eq!(decoded.brief.deadline_secs, 0);
     }
 
     #[test]
@@ -3667,6 +3900,9 @@ mod tests {
             json!({"max_turns": 1.5}),
             json!({"model": 7}),
             json!({"effort": true}),
+            json!({"deadline_secs": -30}),
+            json!({"deadline_secs": "30"}),
+            json!({"deadline_secs": 1.5}),
         ] {
             let mut args = base.clone();
             for (key, value) in bad.as_object().unwrap() {
@@ -3759,6 +3995,502 @@ mod tests {
         assert!(content.contains("finished it after the crash"), "{content}");
     }
 
+    #[tokio::test]
+    async fn a_worker_past_its_deadline_is_stopped_by_the_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        // The provider never answers: without a deadline this worker would run until the
+        // parent happened to poll and stop it by hand.
+        let runtime = Runtime::start_with_provider(
+            config_for(dir.path()),
+            Arc::new(PendingProvider) as Arc<dyn Provider>,
+        )
+        .await
+        .expect("runtime boots with the pending provider");
+        let handle = runtime.handle();
+        let parent = handle.snapshot().sessions[0].id.clone();
+
+        let mut brief = plain_brief(dir.path());
+        brief.deadline_secs = 1;
+        let before = now_ms();
+        let id = handle
+            .spawn_worker(parent.clone(), brief, None)
+            .expect("the orchestrator spawns a worker");
+        let after = now_ms();
+
+        let spawned = handle
+            .inner
+            .workers
+            .by_id(&id)
+            .expect("the worker is registered");
+        let deadline_ms = spawned.deadline_ms.expect("a deadline is stamped at spawn");
+        assert!(
+            (before + 1_000..=after + 1_000).contains(&deadline_ms),
+            "deadline {deadline_ms} is one second after the spawn window [{before}, {after}]"
+        );
+
+        // The runtime enforces the wall itself: the record settles cancelled (the same
+        // terminal state an operator stop earns) with the deadline still on it.
+        let settled = settle_status(&handle, &id, &[WorkerStatus::Cancelled]).await;
+        assert_eq!(settled.status, WorkerStatus::Cancelled);
+        assert_eq!(settled.deadline_ms, Some(deadline_ms));
+
+        // And the parent is told why it stopped. The status settles inside the cancel, a
+        // breath before the deadline line is journaled and spoken, so poll for the telling
+        // rather than racing it.
+        let told_by = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let parent_session = handle.inner.session(&parent).expect("parent is live");
+            let told = parent_session.messages().iter().any(|message| {
+                let text = message.text_body();
+                text.contains("deadline exceeded") && text.contains(id.as_str())
+            });
+            if told {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < told_by,
+                "the parent was never told the runtime stopped the worker at its deadline"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Scripted until `blocking` is set, then a stream that never yields: round one can stop a
+    /// worker at its budget wall while the resumed round stays genuinely in flight.
+    struct SwitchableProvider {
+        scripted: Arc<ScriptedProvider>,
+        blocking: std::sync::atomic::AtomicBool,
+    }
+
+    impl Provider for SwitchableProvider {
+        fn name(&self) -> &str {
+            "switchable"
+        }
+
+        fn model(&self) -> &str {
+            "test-model"
+        }
+
+        fn context_window(&self) -> Option<u64> {
+            Some(32_768)
+        }
+
+        fn stream(&self, request: CompletionRequest) -> ProviderStream {
+            if self.blocking.load(std::sync::atomic::Ordering::SeqCst) {
+                Box::pin(futures_util::stream::pending())
+            } else {
+                self.scripted.stream(request)
+            }
+        }
+    }
+
+    /// Poll until the parent's transcript carries the deadline-exceeded line for `id` — the
+    /// record settles inside the timer's claim, a breath before the line is journaled.
+    async fn wait_for_deadline_notice(handle: &RuntimeHandle, parent: &SessionId, id: &WorkerId) {
+        let told_by = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let parent_session = handle.inner.session(parent).expect("parent is live");
+            let told = parent_session.messages().iter().any(|message| {
+                let text = message.text_body();
+                text.contains("deadline exceeded") && text.contains(id.as_str())
+            });
+            if told {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < told_by,
+                "the parent was never told the runtime stopped the worker at its deadline"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resumed_worker_is_stopped_at_its_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        // Round one spends the single turn on a tool call (the budget wall); once `blocking`
+        // is set the resumed turn never answers, so only the re-armed deadline can stop it.
+        let provider = Arc::new(SwitchableProvider {
+            scripted: ScriptedProvider::new(vec![vec![
+                ProviderEvent::ToolCall(vikram_contracts::ToolCall::new(
+                    "fs.read",
+                    serde_json::json!({"path": "scope"}),
+                )),
+                ProviderEvent::Finished {
+                    input_tokens: Some(4),
+                    output_tokens: Some(4),
+                },
+            ]]),
+            blocking: std::sync::atomic::AtomicBool::new(false),
+        });
+        let runtime = Runtime::start_with_provider(
+            config_for(dir.path()),
+            Arc::clone(&provider) as Arc<dyn Provider>,
+        )
+        .await
+        .expect("runtime boots with the switchable provider");
+        let handle = runtime.handle();
+        let parent = handle.snapshot().sessions[0].id.clone();
+        let mut events = handle.events();
+
+        // A far-off spawn deadline: the spawn's own timer cannot fire inside this test, so a
+        // stop at the wall below can only come from the timer `worker.resume` re-arms.
+        let mut brief = plain_brief(dir.path());
+        brief.tool_allowlist = vec!["fs.read".into()];
+        brief.deadline_secs = 86_400;
+        let id = handle
+            .spawn_worker(parent.clone(), brief, Some(1))
+            .expect("the orchestrator spawns a budgeted worker");
+        let _ = settle_worker(&handle, &mut events, &id).await;
+        assert_eq!(
+            handle.inner.workers.by_id(&id).unwrap().status,
+            WorkerStatus::Partial,
+            "the first life stops at the budget wall, partial"
+        );
+
+        // The wall the resumed turn runs against: one second out, persisted on the record the
+        // way a crash-and-restart (or the time spent partial) would leave it.
+        let deadline_ms = now_ms() + 1_000;
+        let mut partial = handle.inner.workers.by_id(&id).expect("worker record");
+        partial.deadline_ms = Some(deadline_ms);
+        handle.inner.workers.insert(partial);
+
+        provider
+            .blocking
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        handle.resume_worker(&id).expect("a partial worker resumes");
+        assert_eq!(
+            handle.inner.workers.by_id(&id).unwrap().status,
+            WorkerStatus::Running
+        );
+        // A second, independent arming racing the resume's own (the boot path arms the same
+        // record this way): exactly one of the timers may settle and report the stop.
+        arm_worker_deadline(Arc::clone(&handle.inner), id.clone(), deadline_ms);
+
+        let settled = settle_status(&handle, &id, &[WorkerStatus::Cancelled]).await;
+        assert_eq!(settled.status, WorkerStatus::Cancelled);
+        assert_eq!(settled.deadline_ms, Some(deadline_ms));
+        wait_for_deadline_notice(&handle, &parent, &id).await;
+
+        // Give a losing timer its chance to double-report, then count the tellings.
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let parent_session = handle.inner.session(&parent).expect("parent is live");
+        let notices = parent_session
+            .messages()
+            .iter()
+            .filter(|message| {
+                let text = message.text_body();
+                text.contains("deadline exceeded") && text.contains(id.as_str())
+            })
+            .count();
+        assert_eq!(notices, 1, "racing deadline timers reported the stop once");
+
+        // Settled is settled: a terminal worker cannot be resumed, and boot restore neither
+        // relaunches nor re-arms it.
+        assert!(handle.resume_worker(&id).is_err());
+        assert_eq!(handle.inner.resume_restored_workers(), 0);
+        assert_eq!(
+            handle.inner.workers.by_id(&id).unwrap().status,
+            WorkerStatus::Cancelled
+        );
+    }
+
+    /// First life of a boot-restore deadline test: a worker whose turn never answers is left
+    /// `running` with `deadline_ms` already persisted on its record, and the runtime is
+    /// dropped — the crash whose restart the test continues. The spawn's own timer is a day
+    /// out, so only the deadline persisted here can fire in the second life.
+    async fn spawn_blocking_worker_then_drop(
+        dir: &std::path::Path,
+        deadline_ms: u64,
+    ) -> (WorkerId, SessionId) {
+        let runtime = Runtime::start_with_provider(
+            config_for(dir),
+            Arc::new(PendingProvider) as Arc<dyn Provider>,
+        )
+        .await
+        .expect("runtime boots with the pending provider");
+        let handle = runtime.handle();
+        let parent = handle.snapshot().sessions[0].id.clone();
+        let mut brief = plain_brief(dir);
+        brief.deadline_secs = 86_400;
+        let id = handle
+            .spawn_worker(parent, brief, None)
+            .expect("the orchestrator spawns a worker");
+        let record = handle.inner.workers.by_id(&id).expect("worker record");
+        let mut stranded = record.clone();
+        stranded.deadline_ms = Some(deadline_ms);
+        handle.inner.workers.insert(stranded);
+        drop(runtime);
+        tokio::task::yield_now().await;
+        (id, record.session)
+    }
+
+    #[tokio::test]
+    async fn a_boot_restored_worker_is_stopped_at_its_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let deadline_ms = now_ms() + 1_000;
+        let (id, _session) = spawn_blocking_worker_then_drop(dir.path(), deadline_ms).await;
+
+        // The restart: boot restore relaunches the crashed `running` record as a live turn
+        // (against a provider that never answers) and must re-arm its persisted deadline.
+        let runtime = Runtime::start_with_provider(
+            config_for(dir.path()),
+            Arc::new(PendingProvider) as Arc<dyn Provider>,
+        )
+        .await
+        .expect("runtime boots with the pending provider");
+        let handle = runtime.handle();
+
+        let settled = settle_status(&handle, &id, &[WorkerStatus::Cancelled]).await;
+        assert_eq!(settled.status, WorkerStatus::Cancelled);
+        assert_eq!(settled.deadline_ms, Some(deadline_ms));
+        wait_for_deadline_notice(&handle, &settled.parent, &id).await;
+    }
+
+    #[tokio::test]
+    async fn a_boot_restored_worker_past_its_deadline_is_stopped_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        // The deadline passed while the process was down: re-arming at boot must fire at once
+        // (saturating chunk math), not hang or overflow on the way to sleep.
+        let deadline_ms = now_ms().saturating_sub(10_000);
+        let (id, _session) = spawn_blocking_worker_then_drop(dir.path(), deadline_ms).await;
+
+        let started = tokio::time::Instant::now();
+        let runtime = Runtime::start_with_provider(
+            config_for(dir.path()),
+            Arc::new(PendingProvider) as Arc<dyn Provider>,
+        )
+        .await
+        .expect("runtime boots with the pending provider");
+        let handle = runtime.handle();
+
+        let settled = settle_status(&handle, &id, &[WorkerStatus::Cancelled]).await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "a past-deadline restored worker took {:?} to settle",
+            started.elapsed()
+        );
+        assert_eq!(settled.status, WorkerStatus::Cancelled);
+        assert_eq!(settled.deadline_ms, Some(deadline_ms));
+        wait_for_deadline_notice(&handle, &settled.parent, &id).await;
+    }
+
+    /// First life of a boot-restore deadline test: a budgeted worker stops partial, its
+    /// persisted `deadline_ms` is rewritten to `deadline_ms` — the way time passing while down,
+    /// or spent sitting partial, leaves it — and the runtime is dropped. Returns the worker,
+    /// its session, and its parent for the restart to pick back up.
+    async fn spawn_partial_then_drop(
+        dir: &std::path::Path,
+        deadline_ms: Option<u64>,
+    ) -> (WorkerId, SessionId, SessionId) {
+        let provider = ScriptedProvider::new(vec![vec![
+            ProviderEvent::ToolCall(vikram_contracts::ToolCall::new(
+                "fs.read",
+                serde_json::json!({"path": "scope"}),
+            )),
+            ProviderEvent::Finished {
+                input_tokens: Some(4),
+                output_tokens: Some(4),
+            },
+        ]]);
+        let runtime = Runtime::start_with_provider(
+            config_for(dir),
+            Arc::clone(&provider) as Arc<dyn Provider>,
+        )
+        .await
+        .expect("runtime boots with the scripted provider");
+        let handle = runtime.handle();
+        let parent = handle.snapshot().sessions[0].id.clone();
+        let mut events = handle.events();
+        let mut brief = plain_brief(dir);
+        brief.tool_allowlist = vec!["fs.read".into()];
+        // A far-off spawn deadline so this life's own timer cannot fire mid-test; the wall the
+        // second life must enforce is the persisted one rewritten below.
+        brief.deadline_secs = 86_400;
+        let id = handle
+            .spawn_worker(parent.clone(), brief, Some(1))
+            .expect("the orchestrator spawns a budgeted worker");
+        let record = handle.inner.workers.by_id(&id).expect("worker record");
+        let _ = settle_worker(&handle, &mut events, &id).await;
+        assert_eq!(
+            handle.inner.workers.by_id(&id).unwrap().status,
+            WorkerStatus::Partial,
+            "the first life stops at the budget wall, partial"
+        );
+        let mut stranded = handle.inner.workers.by_id(&id).expect("worker record");
+        stranded.deadline_ms = deadline_ms;
+        handle.inner.workers.insert(stranded);
+        let session = record.session.clone();
+        drop(runtime);
+        tokio::task::yield_now().await;
+        (id, session, parent)
+    }
+
+    #[tokio::test]
+    async fn a_partial_worker_past_its_deadline_is_settled_at_boot_without_a_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        // Ten seconds past the wall while the process was down: boot restore must settle the
+        // record terminally instead of relaunching it past its deadline.
+        let deadline_ms = now_ms().saturating_sub(10_000);
+        let (id, worker_session, parent) =
+            spawn_partial_then_drop(dir.path(), Some(deadline_ms)).await;
+
+        // The restart offers a model that would answer — it must never be asked.
+        let provider = ScriptedProvider::new(vec![vec![
+            ProviderEvent::TextDelta("must never run".into()),
+            ProviderEvent::Finished {
+                input_tokens: Some(4),
+                output_tokens: Some(4),
+            },
+        ]]);
+        let runtime = Runtime::start_with_provider(
+            config_for(dir.path()),
+            Arc::clone(&provider) as Arc<dyn Provider>,
+        )
+        .await
+        .expect("runtime boots with the scripted provider");
+        let handle = runtime.handle();
+
+        let settled = handle
+            .inner
+            .workers
+            .by_id(&id)
+            .expect("the restored worker is registered");
+        assert_eq!(settled.status, WorkerStatus::Cancelled);
+        assert_eq!(settled.deadline_ms, Some(deadline_ms));
+        assert!(
+            provider.models().is_empty(),
+            "no turn was launched past the deadline: {:?}",
+            provider.models()
+        );
+        if let Some(session) = handle.inner.session(&worker_session) {
+            assert!(
+                session
+                    .messages()
+                    .iter()
+                    .all(|m| !m.text_body().contains("Continue your brief")),
+                "no continuation turn was queued in the worker's session"
+            );
+        }
+
+        // The parent was told, and the stop is journaled on it as a deadline enforcement —
+        // the same telling the live deadline timer gives.
+        let parent_session = handle
+            .inner
+            .session(&parent)
+            .expect("the parent came back at boot");
+        assert!(
+            parent_session.messages().iter().any(|m| {
+                let text = m.text_body();
+                text.contains("deadline exceeded") && text.contains(id.as_str())
+            }),
+            "the orchestrator was told the runtime stopped the worker at its deadline"
+        );
+        let store = vikram_store::Store::open(&crate::config::database_path()).unwrap();
+        let records = store.replay_messages(&parent).unwrap();
+        assert!(
+            records.iter().any(|record| {
+                record.kind == RecordKind::Status
+                    && record.payload.get("deadline_exceeded") == Some(&json!(true))
+                    && record.payload.get("worker") == Some(&json!(id.as_str()))
+                    && record.payload.get("deadline_ms") == Some(&json!(deadline_ms))
+            }),
+            "the deadline_exceeded journal row landed on the parent"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_partial_worker_with_a_future_deadline_relaunches_at_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let deadline_ms = now_ms() + 3_600_000;
+        let (id, _session, parent) = spawn_partial_then_drop(dir.path(), Some(deadline_ms)).await;
+
+        let provider = ScriptedProvider::new(vec![vec![
+            ProviderEvent::TextDelta("finished after the restart".into()),
+            ProviderEvent::Finished {
+                input_tokens: Some(4),
+                output_tokens: Some(4),
+            },
+        ]]);
+        let runtime = Runtime::start_with_provider(
+            config_for(dir.path()),
+            Arc::clone(&provider) as Arc<dyn Provider>,
+        )
+        .await
+        .expect("runtime boots with the scripted provider");
+        let handle = runtime.handle();
+
+        // Relaunched exactly as before the boot-settle pass existed: the turn runs and the
+        // worker finishes — not cancelled by its (still future) deadline.
+        let done = settle_status(&handle, &id, &[WorkerStatus::Done]).await;
+        assert_eq!(done.status, WorkerStatus::Done);
+        assert_eq!(done.deadline_ms, Some(deadline_ms));
+        assert!(
+            !provider.models().is_empty(),
+            "the restored worker's turn was launched"
+        );
+        let parent_session = handle
+            .inner
+            .session(&parent)
+            .expect("the parent came back at boot");
+        assert!(
+            parent_session
+                .messages()
+                .iter()
+                .all(|m| !m.text_body().contains("deadline exceeded")),
+            "a worker relaunched inside its deadline earns no deadline telling"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_partial_worker_without_a_deadline_relaunches_at_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = isolated_home(dir.path());
+        let (id, _session, parent) = spawn_partial_then_drop(dir.path(), None).await;
+
+        let provider = ScriptedProvider::new(vec![vec![
+            ProviderEvent::TextDelta("finished after the restart".into()),
+            ProviderEvent::Finished {
+                input_tokens: Some(4),
+                output_tokens: Some(4),
+            },
+        ]]);
+        let runtime = Runtime::start_with_provider(
+            config_for(dir.path()),
+            Arc::clone(&provider) as Arc<dyn Provider>,
+        )
+        .await
+        .expect("runtime boots with the scripted provider");
+        let handle = runtime.handle();
+
+        // No deadline on the record: unchanged boot behaviour — relaunched, finished, and
+        // never touched by the deadline-settle pass.
+        let done = settle_status(&handle, &id, &[WorkerStatus::Done]).await;
+        assert_eq!(done.status, WorkerStatus::Done);
+        assert_eq!(done.deadline_ms, None);
+        assert!(
+            !provider.models().is_empty(),
+            "the restored worker's turn was launched"
+        );
+        let parent_session = handle
+            .inner
+            .session(&parent)
+            .expect("the parent came back at boot");
+        assert!(
+            parent_session
+                .messages()
+                .iter()
+                .all(|m| !m.text_body().contains("deadline exceeded")),
+            "a worker with no deadline earns no deadline telling"
+        );
+    }
+
     // ---- completion guarantees: honest endings, acceptance criteria, verify_command ----------
 
     #[test]
@@ -3803,10 +4535,12 @@ mod tests {
             "boundary": "none",
             "acceptance_criteria": "all tests pass",
             "verify_command": "cargo test",
+            "deadline_secs": 90,
         }))
         .expect("the new fields parse");
         assert_eq!(brief.acceptance_criteria.as_deref(), Some("all tests pass"));
         assert_eq!(brief.verify_command.as_deref(), Some("cargo test"));
+        assert_eq!(brief.deadline_secs, 90);
 
         // A record written before the fields existed decodes with both absent.
         let old = json!({
@@ -3821,6 +4555,7 @@ mod tests {
         let decoded: WorkerBrief = serde_json::from_value(old).expect("old brief decodes");
         assert_eq!(decoded.acceptance_criteria, None);
         assert_eq!(decoded.verify_command, None);
+        assert_eq!(decoded.deadline_secs, 0, "an old brief has no deadline");
 
         // A wrong shape is still a refused call, not a silently dropped check.
         assert!(
@@ -3830,6 +4565,54 @@ mod tests {
             }))
             .is_err(),
             "a non-string verify_command is refused"
+        );
+
+        // The deadline follows the same rule, except that absent, null and 0 all spell the
+        // one meaning "no deadline" — and the tool schema advertises it as an integer.
+        for args in [
+            json!({
+                "objective": "o", "output_format": "f", "tool_allowlist": [],
+                "file_scope": [], "boundary": "b",
+            }),
+            json!({
+                "objective": "o", "output_format": "f", "tool_allowlist": [],
+                "file_scope": [], "boundary": "b", "deadline_secs": null,
+            }),
+            json!({
+                "objective": "o", "output_format": "f", "tool_allowlist": [],
+                "file_scope": [], "boundary": "b", "deadline_secs": 0,
+            }),
+        ] {
+            assert_eq!(
+                WorkerBrief::from_args(&args)
+                    .expect("absent, null and 0 parse")
+                    .deadline_secs,
+                0,
+                "{args} means no deadline"
+            );
+        }
+        for bad in [
+            json!({"deadline_secs": "90"}),
+            json!({"deadline_secs": -1}),
+            json!({"deadline_secs": 1.5}),
+            json!({"deadline_secs": true}),
+        ] {
+            let mut args = json!({
+                "objective": "o", "output_format": "f", "tool_allowlist": [],
+                "file_scope": [], "boundary": "b",
+            });
+            args.as_object_mut()
+                .unwrap()
+                .insert("deadline_secs".into(), bad["deadline_secs"].clone());
+            assert!(
+                WorkerBrief::from_args(&args).is_err(),
+                "{args} must be refused, not read as no deadline"
+            );
+        }
+        assert_eq!(
+            SpawnWorker.spec().schema["properties"]["deadline_secs"]["type"],
+            "integer",
+            "the schema advertises the deadline the parser enforces"
         );
     }
 

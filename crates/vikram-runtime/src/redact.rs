@@ -2,6 +2,9 @@
 //! so a command like `curl -H "Authorization: Bearer …"` would otherwise sit in plaintext in the
 //! session store. This is a pattern scan, not a parser: it errs toward redacting.
 
+use regex::Regex;
+use std::sync::OnceLock;
+
 /// Names whose `name=value` / `name: value` / `name value` forms carry a credential.
 const SENSITIVE_NAMES: &[&str] = &[
     "api_key",
@@ -70,6 +73,81 @@ fn name_is_sensitive(name: &str) -> bool {
         || normalized.ends_with("_password")
         || normalized.ends_with("_apikey")
         || normalized.ends_with("_credential")
+        // Bare names that merely carry a sensitive word — `mysecret`, `clientSecret`,
+        // `authToken`, `userPassword`, `myApiKey` — are credentials too, not only the
+        // exact names and `*_key`-style suffixes above.
+        || normalized.contains("secret")
+        || normalized.contains("token")
+        || normalized.contains("password")
+        || normalized.contains("passwd")
+        || normalized.contains("api_key")
+        || normalized.contains("apikey")
+        // `auth` only as its own segment (`authToken`, `X-Auth-Header`, `user_auth`), so
+        // `author` keeps its value.
+        || auth_is_a_segment(name)
+}
+
+/// Whether `auth` stands alone in `name` once separators and camel-case humps split it.
+fn auth_is_a_segment(name: &str) -> bool {
+    let name = name.trim_end_matches([':', '=']);
+    let mut segments: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut previous_was_lower = false;
+    for ch in name.chars() {
+        if matches!(ch, '_' | '-' | '.') {
+            if !current.is_empty() {
+                segments.push(std::mem::take(&mut current).to_lowercase());
+            }
+            previous_was_lower = false;
+            continue;
+        }
+        if ch.is_ascii_uppercase() && previous_was_lower && !current.is_empty() {
+            segments.push(std::mem::take(&mut current).to_lowercase());
+        }
+        previous_was_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+        current.push(ch);
+    }
+    if !current.is_empty() {
+        segments.push(current.to_lowercase());
+    }
+    segments.iter().any(|segment| segment == "auth")
+}
+
+fn pem_block_regex() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        Regex::new(
+            r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]{0,8192}?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----",
+        )
+        .expect("static PEM pattern")
+    })
+}
+
+fn pem_unterminated_regex() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        Regex::new(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]{0,8192}")
+            .expect("static PEM pattern")
+    })
+}
+
+fn jwt_regex() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        Regex::new(r"eyJ[A-Za-z0-9_-]{2,512}\.[A-Za-z0-9_-]{2,512}\.[A-Za-z0-9_-]{0,512}")
+            .expect("static JWT pattern")
+    })
+}
+
+/// Whole-token shapes the word scan cannot see: a PEM private-key block spans lines, and a JWT
+/// is one dotted word no known prefix names. Bounded quantifiers only — a block is at most
+/// 8 KiB of key material, a JWT segment at most 512 chars. Runs after the word scan, which
+/// already redacts a JWT sitting behind `Bearer` or a sensitive name and would otherwise
+/// re-wrap the marker it substitutes.
+fn redact_token_shapes(text: &str) -> String {
+    let blocked = pem_block_regex().replace_all(text, REDACTED);
+    let opened = pem_unterminated_regex().replace_all(&blocked, REDACTED);
+    jwt_regex().replace_all(&opened, REDACTED).into_owned()
 }
 
 /// Redact secrets in free text: `name=value`, `name: value`, `Bearer x`, and known token shapes.
@@ -139,7 +217,7 @@ pub fn redact_secrets(text: &str) -> String {
         out.push_str(word);
         rest = &rest[word_len..];
     }
-    out
+    redact_token_shapes(&out)
 }
 
 /// If `word` is `name<sep>value…` where name is sensitive, return (name, byte offset of value).
@@ -273,6 +351,54 @@ mod tests {
         );
         assert_eq!(redact_secrets("AKIAIOSFODNN7EXAMPLE"), "[redacted]");
         assert_eq!(redact_secrets("xoxb-1234567890-abcdef"), "[redacted]");
+    }
+
+    #[test]
+    fn jwt_shaped_tokens_are_redacted() {
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        assert_eq!(
+            redact_secrets(&format!("auth was {jwt} yesterday")),
+            "auth was [redacted] yesterday"
+        );
+        assert_eq!(
+            redact_secrets(&format!("Bearer {jwt}")),
+            "Bearer [redacted]"
+        );
+    }
+
+    #[test]
+    fn pem_private_key_blocks_are_one_redaction() {
+        let text = "before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA7AbCdEf123456\nsecondlineofkeymaterial\n-----END RSA PRIVATE KEY-----\nafter";
+        assert_eq!(redact_secrets(text), "before\n[redacted]\nafter");
+        let openssh = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----";
+        assert_eq!(redact_secrets(openssh), "[redacted]");
+        // A truncated block is still key material: everything from the header goes.
+        assert_eq!(
+            redact_secrets("key: -----BEGIN PRIVATE KEY-----\nabc123"),
+            "key: [redacted]"
+        );
+    }
+
+    #[test]
+    fn bare_sensitive_key_names_are_redacted() {
+        assert_eq!(
+            redact_secrets(
+                "mysecret=abc123456 clientSecret: xyz987 authToken=tok12345 userPassword=hunter2 myApiKey=zzz12345 db_passwd: pw12345 X-Auth-Header: head123"
+            ),
+            "mysecret=[redacted] clientSecret: [redacted] authToken=[redacted] userPassword=[redacted] myApiKey=[redacted] db_passwd: [redacted] X-Auth-Header: [redacted]"
+        );
+        // `auth` inside an unrelated word is not a credential name.
+        assert_eq!(redact_secrets("author=alice"), "author=alice");
+    }
+
+    #[test]
+    fn camelcase_json_keys_are_redacted() {
+        let mut v =
+            serde_json::json!({"clientSecret": "shh123", "authToken": "tok123", "author": "alice"});
+        redact_json(&mut v);
+        assert_eq!(v["clientSecret"], "[redacted]");
+        assert_eq!(v["authToken"], "[redacted]");
+        assert_eq!(v["author"], "alice");
     }
 
     #[test]

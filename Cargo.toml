@@ -89,7 +89,11 @@ regex = "1"
 [profile.release]
 lto = "thin"
 codegen-units = 1
-panic = "abort"
+# Panic strategy is deliberately the default (`unwind`), not `abort`: the runtime's
+# recovery design relies on unwinding — `TurnGuard` releases a panicked turn from
+# `Drop`, and `catch_unwind` sites in the memory provider must be able to catch.
+# Under `abort` a single panic (including a poisoned-lock `expect`) took the whole
+# process down instead of failing one turn/call.
 strip = "symbols"
 
 # Note: vikram-mcp crate added below

@@ -214,6 +214,9 @@ pub struct ToolDispatchPayload {
     pub cancel: CancellationToken,
     /// The delegated run this turn belongs to, when there is one.
     pub agent: Option<AgentRun>,
+    /// The turn's wall-clock deadline instant, when the turn has one. The builtin
+    /// dispatch prefers this over the published-deadline registry fallback.
+    pub turn_deadline: Option<std::time::Instant>,
     /// `(content, ok)` per call, aligned with `calls`. Written by the stage.
     pub outcomes: Vec<(String, bool)>,
 }

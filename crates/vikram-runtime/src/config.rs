@@ -10,7 +10,7 @@ use vikram_contracts::PermissionMode;
 
 use crate::error::RuntimeError;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     /// OpenAI-compatible endpoint. Any provider speaking `/chat/completions` works.
@@ -159,6 +159,11 @@ pub struct Config {
     /// Browser surface settings, editable locally or from the owner console.
     #[serde(default)]
     pub web: WebConfig,
+    /// Operator-configured model prices, keyed by the exact model name recorded in the
+    /// usage ledger. Empty by default — and the default stays empty: there are no built-in
+    /// prices, so a model with no entry simply shows no cost rather than a guessed one.
+    #[serde(default)]
+    pub pricing: std::collections::HashMap<String, ModelPrice>,
 }
 
 /// Who the browser surface is for. The mode is the single switch: it decides which roles may
@@ -295,6 +300,25 @@ pub struct FallbackEndpoint {
     /// Context window this endpoint's model advertises, if the operator knows it. `None`
     /// inherits the primary's.
     pub context_window: Option<u64>,
+}
+
+/// One model's price in [`Config::pricing`]: USD per million tokens, as the operator's
+/// provider bills them. `input_per_mtok`/`output_per_mtok` are required — an entry that
+/// silently priced a slice at 0 would understate the total — while the cache rates are
+/// optional and fall back to the input rate when unset. Nothing here ships with a value:
+/// an absent entry means "unpriced", never "free".
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelPrice {
+    /// Plain input tokens, USD per million.
+    pub input_per_mtok: f64,
+    /// Completion tokens, USD per million.
+    pub output_per_mtok: f64,
+    /// Cache-read tokens, USD per million. Unset falls back to `input_per_mtok`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_per_mtok: Option<f64>,
+    /// Cache-write tokens, USD per million. Unset falls back to `input_per_mtok`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_per_mtok: Option<f64>,
 }
 
 /// The desktop companion's placement, as the operator last chose it in `/settings`.
@@ -478,6 +502,13 @@ pub const DEFAULT_HARD_STEP_LIMIT: u32 = 120;
 
 fn default_hard_step_limit() -> u32 {
     DEFAULT_HARD_STEP_LIMIT
+}
+
+/// Twenty minutes: long enough for a build or a test suite a tool was asked to run,
+/// short enough that a tool wedged past it cannot hold a turn forever. `0` (an
+/// explicit config value, never this default) disables the ceiling.
+fn default_tool_timeout_secs() -> u64 {
+    1200
 }
 
 /// A minute of silence from a model endpoint is already the wrong experience; ten is a hang.
@@ -722,6 +753,15 @@ pub struct ContextConfig {
     pub safety_margin_percent: u8,
     /// A single tool result above this many characters is digested in place.
     pub tool_output_ceiling: u32,
+    /// Central per-tool wall-clock ceiling, in seconds: one tool call that runs longer
+    /// than this is cancelled, abandoned and reported to the model as a timeout
+    /// failure, and the turn carries on. This is a ceiling, not a per-tool budget —
+    /// a tool's own shorter timeout still applies inside the tool and bites first,
+    /// while a longer timeout a tool was asked for (e.g. a `shell.run` timeout
+    /// argument above this value) is capped at it. Defaults to 1200 (20 minutes);
+    /// `0` disables the central ceiling entirely.
+    #[serde(default = "default_tool_timeout_secs")]
+    pub tool_timeout_secs: u64,
     /// Retrieve relevant memory into the prompt each turn, within `memory_budget_tokens`.
     pub memory_retrieval: bool,
     /// Ceiling on tokens spent on retrieved memory per turn.
@@ -773,6 +813,7 @@ impl Default for ContextConfig {
             auto_compact_limit: None,
             safety_margin_percent: 8,
             tool_output_ceiling: 6_000,
+            tool_timeout_secs: default_tool_timeout_secs(),
             memory_retrieval: true,
             memory_budget_tokens: 1_200,
             project_budget_tokens: 4_000,
@@ -1014,6 +1055,7 @@ impl Default for Config {
             presence: PresenceConfig::default(),
             usage_mode: UsageMode::default(),
             web: WebConfig::default(),
+            pricing: std::collections::HashMap::new(),
         }
     }
 }
@@ -1691,6 +1733,28 @@ mod tests {
     }
 
     #[test]
+    fn tool_timeout_defaults_to_1200_and_an_explicit_zero_round_trips() {
+        assert_eq!(ContextConfig::default().tool_timeout_secs, 1200);
+        // A file written before `tool_timeout_secs` existed gets the default, not 0
+        // (which would silently disable the ceiling).
+        let older: Config = serde_json::from_str(r#"{"model":"m","api_key_env":"K"}"#)
+            .expect("a file written before this key existed still loads");
+        assert_eq!(older.context.tool_timeout_secs, 1200);
+        // An explicit 0 is the operator disabling the ceiling, and it survives a
+        // serialize/deserialize round-trip instead of snapping back to the default.
+        let disabled: ContextConfig =
+            serde_json::from_str(r#"{"tool_timeout_secs":0}"#).expect("explicit zero parses");
+        assert_eq!(disabled.tool_timeout_secs, 0);
+        let round_tripped: ContextConfig =
+            serde_json::from_str(&serde_json::to_string(&disabled).expect("serializes"))
+                .expect("round-trips");
+        assert_eq!(round_tripped.tool_timeout_secs, 0);
+        let explicit: ContextConfig =
+            serde_json::from_str(r#"{"tool_timeout_secs":1200}"#).expect("explicit default parses");
+        assert_eq!(explicit.tool_timeout_secs, 1200);
+    }
+
+    #[test]
     fn tool_permissions_default_to_empty() {
         assert!(Config::default().security.tool_permissions.is_empty());
         assert!(Config::default().tool_permissions.is_empty());
@@ -1963,6 +2027,38 @@ mod tests {
         let body = serde_json::to_string(&cfg).unwrap();
         let again: Config = serde_json::from_str(&body).unwrap();
         assert_eq!(again.fallback_endpoints, cfg.fallback_endpoints);
+    }
+
+    #[test]
+    fn pricing_defaults_to_empty_and_round_trips() {
+        assert!(Config::default().pricing.is_empty(), "no built-in prices");
+        let older: Config = serde_json::from_str(r#"{"model":"m","api_key_env":"K"}"#).unwrap();
+        assert!(
+            older.pricing.is_empty(),
+            "a file written before pricing existed still loads, unpriced"
+        );
+
+        let cfg: Config = serde_json::from_str(
+            r#"{"model":"m","pricing":{
+                "priced-model":{"input_per_mtok":2.0,"output_per_mtok":8.0,"cache_read_per_mtok":0.5,"cache_write_per_mtok":4.0},
+                "plain-model":{"input_per_mtok":1.5,"output_per_mtok":6.0}
+            }}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.pricing.len(), 2);
+        assert_eq!(cfg.pricing["priced-model"].input_per_mtok, 2.0);
+        assert_eq!(cfg.pricing["priced-model"].output_per_mtok, 8.0);
+        assert_eq!(cfg.pricing["priced-model"].cache_read_per_mtok, Some(0.5));
+        assert_eq!(cfg.pricing["priced-model"].cache_write_per_mtok, Some(4.0));
+        assert_eq!(
+            cfg.pricing["plain-model"].cache_read_per_mtok, None,
+            "an unset cache rate stays unset so the input rate applies at display time"
+        );
+        assert_eq!(cfg.pricing["plain-model"].cache_write_per_mtok, None);
+
+        let body = serde_json::to_string(&cfg).unwrap();
+        let again: Config = serde_json::from_str(&body).unwrap();
+        assert_eq!(again.pricing, cfg.pricing);
     }
 
     #[test]

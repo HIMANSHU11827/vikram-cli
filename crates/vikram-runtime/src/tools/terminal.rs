@@ -86,6 +86,19 @@ fn target_from(args: &Value) -> Result<Target, VikramError> {
     }
 }
 
+/// The one target a call runs on, named the way a rule should bind it: `docker:<image>` or
+/// `ssh:[user@]<host>`.
+fn target_label(target: &Target) -> String {
+    match (&target.image, &target.host) {
+        (Some(image), _) => format!("docker:{image}"),
+        (_, Some(host)) => match &target.user {
+            Some(user) => format!("ssh:{user}@{host}"),
+            None => format!("ssh:{host}"),
+        },
+        _ => target.backend.clone(),
+    }
+}
+
 static DOCKER_PROBED: OnceLock<Result<(), String>> = OnceLock::new();
 static SSH_PROBED: OnceLock<Result<(), String>> = OnceLock::new();
 
@@ -233,17 +246,23 @@ impl Tool for TerminalExec {
     }
 
     fn permission(&self, args: &Value) -> Result<PermissionRequest, VikramError> {
-        let _target = target_from(args)?;
+        let target = target_from(args)?;
         let command = field(args, "command")?;
         let side_effect = if looks_destructive(&command) {
             SideEffect::Destructive
         } else {
             SideEffect::ExternalChange
         };
+        // The resource binds the target as well as the command — `ssh:host; id`,
+        // `docker:image; id` — so a saved allow covers one host/image, not every target a
+        // later call names. The `;` makes the label its own segment: a saved prefix rule
+        // derives from the label word, while the policy denylist still reads the command
+        // segment as the command line it is.
+        let resource = format!("{}; {command}", target_label(&target));
         Ok(PermissionRequest::new(
             ActionKind::Execute,
             "terminal.exec",
-            command,
+            resource,
             side_effect,
             Trust::Model,
         ))
@@ -399,7 +418,7 @@ mod tests {
             .unwrap();
         assert_eq!(request.action, ActionKind::Execute);
         assert_eq!(request.verb, "terminal.exec");
-        assert_eq!(request.resource, "id");
+        assert_eq!(request.resource, "docker:ubuntu:22.04; id");
         assert_eq!(request.side_effect, SideEffect::ExternalChange);
         let destructive = TerminalExec
             .permission(&json!({
@@ -409,6 +428,80 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(destructive.side_effect, SideEffect::Destructive);
+        assert_eq!(destructive.resource, "ssh:example.com; rm -rf /");
+    }
+
+    #[test]
+    fn the_resource_binds_the_target_not_just_the_command() {
+        let ssh = TerminalExec
+            .permission(&json!({
+                "backend": "ssh",
+                "host": "example.com",
+                "user": "deploy",
+                "command": "id"
+            }))
+            .unwrap();
+        assert_eq!(ssh.resource, "ssh:deploy@example.com; id");
+
+        // The amendment a prompt offers to save derives from the resource's first word, so it
+        // must name this target alone — approving `id` on one image must not allow-list the
+        // same command on every image or host.
+        let request = TerminalExec
+            .permission(&json!({
+                "backend": "docker",
+                "image": "ubuntu:22.04",
+                "command": "id"
+            }))
+            .unwrap();
+        let amendment = vikram_contracts::amendment_for(&request);
+        assert!(
+            amendment.contains("resource=docker:ubuntu:22.04; *"),
+            "{amendment}"
+        );
+        let saved = vikram_policy::parse_amendment(&amendment).expect("amendment parses");
+        assert!(saved.resource.matches(&request.resource));
+        let other_image = TerminalExec
+            .permission(&json!({
+                "backend": "docker",
+                "image": "alpine:3.19",
+                "command": "id"
+            }))
+            .unwrap();
+        assert!(
+            !saved.resource.matches(&other_image.resource),
+            "a rule saved for ubuntu:22.04 must not cover alpine: {}",
+            other_image.resource
+        );
+        let other_backend = TerminalExec
+            .permission(&json!({
+                "backend": "ssh",
+                "host": "example.com",
+                "command": "id"
+            }))
+            .unwrap();
+        assert!(!saved.resource.matches(&other_backend.resource));
+    }
+
+    #[test]
+    fn a_destructive_remote_command_still_trips_the_denylist() {
+        // Binding the target into the resource must not hide the command from the denylist:
+        // an allow-anything policy still stops for approval on `rm -rf /`.
+        let request = TerminalExec
+            .permission(&json!({
+                "backend": "ssh",
+                "host": "example.com",
+                "command": "rm -rf /"
+            }))
+            .unwrap();
+        let allowed = Policy::new(
+            vec![Rule::allow(ActionKind::Execute, ResourcePattern::Any)],
+            MandatoryFloor::default(),
+        );
+        assert!(
+            matches!(allowed.evaluate(&request), Decision::RequireApproval { .. }),
+            "the denylist reads past the target label: {:?}",
+            allowed.evaluate(&request)
+        );
     }
 
     #[test]

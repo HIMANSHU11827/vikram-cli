@@ -607,6 +607,34 @@ fn route(request: &Request, shared: &Shared) -> Response {
             "snapshot",
             || read_snapshot(shared),
         ),
+        ("GET", ["link", "metrics"]) => {
+            guarded(shared, &auth, Action::ReadSnapshot, None, "metrics", || {
+                read_metrics(shared)
+            })
+        }
+        ("GET", ["link", "bots"]) => {
+            guarded(shared, &auth, Action::ReadSnapshot, None, "bots", || {
+                read_bots(shared)
+            })
+        }
+        ("GET", ["link", "tasks"]) => {
+            guarded(shared, &auth, Action::ReadSnapshot, None, "tasks", || {
+                read_tasks(shared)
+            })
+        }
+        ("GET", ["link", "workspace"]) => guarded(
+            shared,
+            &auth,
+            Action::ReadSnapshot,
+            None,
+            "workspace",
+            || read_workspace(shared),
+        ),
+        ("GET", ["link", "status"]) => {
+            guarded(shared, &auth, Action::ReadSnapshot, None, "status", || {
+                read_status(shared)
+            })
+        }
         ("POST", ["sessions"]) => create_session(shared, &auth, request),
         ("POST", ["sessions", id, "submit"]) => submit(shared, &auth, id, request),
         ("POST", ["sessions", id, "message"]) => submit_message(shared, &auth, id, request),
@@ -1072,6 +1100,40 @@ fn read_snapshot(shared: &Shared) -> Response {
         200,
         serde_json::to_value(shared.handle.snapshot()).unwrap_or_else(|_| json!({})),
     )
+}
+
+/// `GET /link/metrics` — the runtime's meters alone, under the same `metrics`
+/// key the snapshot embeds them under, so a peer surface need not pull every
+/// live transcript just to draw its status line. Same gate as the snapshot.
+fn read_metrics(shared: &Shared) -> Response {
+    Response::json(200, json!({"metrics": shared.handle.metrics()}))
+}
+
+/// `GET /link/bots` — bot snapshots alone, under the snapshot's `bots` key
+/// and with its serialization. Same gate as the snapshot.
+fn read_bots(shared: &Shared) -> Response {
+    Response::json(200, json!({"bots": shared.handle.bot_snapshots()}))
+}
+
+/// `GET /link/tasks` — background tasks alone, under the snapshot's `tasks`
+/// key and with its serialization. Same gate as the snapshot.
+fn read_tasks(shared: &Shared) -> Response {
+    Response::json(200, json!({"tasks": shared.handle.tasks()}))
+}
+
+/// `GET /link/workspace` — the workspace root alone, under the snapshot's
+/// `workspace_root` key and with its serialization. Same gate as the snapshot.
+fn read_workspace(shared: &Shared) -> Response {
+    Response::json(
+        200,
+        json!({"workspace_root": shared.handle.workspace_root()}),
+    )
+}
+
+/// `GET /link/status` — the runtime status alone, under the snapshot's
+/// `status` key and with its serialization. Same gate as the snapshot.
+fn read_status(shared: &Shared) -> Response {
+    Response::json(200, json!({"status": shared.handle.status()}))
 }
 
 /// `GET /link/mode` — the posture in force and the postures this runtime may take, so a
@@ -2567,8 +2629,12 @@ fn read_audit(shared: &Shared, request: &Request) -> Response {
 }
 
 fn list_approvals(shared: &Shared) -> Response {
-    let snapshot = shared.handle.snapshot();
-    let rows: Vec<Value> = snapshot.approvals.iter().map(wire::approval).collect();
+    let rows: Vec<Value> = shared
+        .handle
+        .approvals()
+        .iter()
+        .map(wire::approval)
+        .collect();
     Response::json(200, json!({"approvals": rows}))
 }
 
@@ -2580,9 +2646,8 @@ struct AnswerBody {
 }
 
 fn answer_approval(shared: &Shared, auth: &Auth, id: &str, request: &Request) -> Response {
-    let snapshot = shared.handle.snapshot();
-    let Some(prompt) = snapshot
-        .approvals
+    let approvals = shared.handle.approvals();
+    let Some(prompt) = approvals
         .iter()
         .find(|prompt| prompt.approval.as_str() == id)
     else {
@@ -2922,6 +2987,136 @@ mod tests {
         let (status, body, _) = raw_request(addr, "GET", "/link/ping", Some(&secret), None);
         assert_eq!(status, 200, "a read token may ping: {body}");
         assert_eq!(body["pong"], true);
+
+        stopper.stop();
+        let _ = serving.join();
+    }
+
+    #[test]
+    fn slim_routes_answer_the_snapshots_own_fields_behind_its_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = vikram_runtime::config::lock_security_env();
+        unsafe { std::env::set_var("VIKRAM_HOME", dir.path().join("home")) };
+        let tokio = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let runtime = tokio
+            .block_on(Runtime::start(Config {
+                model: "test-model".into(),
+                workspace_root: Some(dir.path().to_path_buf()),
+                ..Config::default()
+            }))
+            .unwrap();
+        let handle = runtime.handle();
+        handle
+            .bot_create("probe bot", "probe role", "probe description")
+            .unwrap();
+        let read_secret = {
+            let mut store = TokenStore::at_home().unwrap();
+            store
+                .add(
+                    AddRequest {
+                        name: "probe-read".into(),
+                        tier: "read".into(),
+                        lifetime: Lifetime::Permanent,
+                        owner: false,
+                    },
+                    now_ms(),
+                    crate::token::DEFAULT_MAX_TEMP_MS,
+                )
+                .unwrap()
+                .secret
+        };
+        let server = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".into(),
+            tls_cert: None,
+            tls_key: None,
+            env_token: Some("probe-admin-secret".into()),
+        })
+        .unwrap();
+        let addr = server.local_addr();
+        let shutdown = server.shutdown();
+        let stopper = shutdown.clone();
+        let runtime_handle = tokio.handle().clone();
+        let serving = std::thread::spawn(move || {
+            let _ = server.serve_until(handle, runtime_handle, shutdown);
+        });
+
+        for path in [
+            "/link/metrics",
+            "/link/bots",
+            "/link/tasks",
+            "/link/workspace",
+            "/link/status",
+            "/link/approvals",
+        ] {
+            let (status, body, _) = raw_request(addr, "GET", path, None, None);
+            assert_eq!(status, 401, "{path} needs a token: {body}");
+            let (status, body, _) = raw_request(addr, "GET", path, Some(&read_secret), None);
+            assert_eq!(status, 403, "{path} keeps the snapshot's gate: {body}");
+        }
+
+        let (status, snapshot, _) =
+            raw_request(addr, "GET", "/snapshot", Some("probe-admin-secret"), None);
+        assert_eq!(status, 200, "the snapshot answers its admin: {snapshot}");
+
+        let (status, body, _) = raw_request(
+            addr,
+            "GET",
+            "/link/metrics",
+            Some("probe-admin-secret"),
+            None,
+        );
+        assert_eq!(status, 200, "metrics answers: {body}");
+        assert_eq!(
+            body["metrics"]["context_used"], snapshot["metrics"]["context_used"],
+            "the slim metrics are the snapshot's metrics, key for key"
+        );
+        assert!(body["metrics"]["elapsed_ms"].as_u64().is_some());
+        assert!(body["metrics"]["background_tasks"].as_u64().is_some());
+
+        let (status, body, _) =
+            raw_request(addr, "GET", "/link/bots", Some("probe-admin-secret"), None);
+        assert_eq!(status, 200, "bots answers: {body}");
+        assert_eq!(body["bots"], snapshot["bots"]);
+        assert_eq!(body["bots"][0]["profile"]["name"], "probe bot");
+
+        let (status, body, _) =
+            raw_request(addr, "GET", "/link/tasks", Some("probe-admin-secret"), None);
+        assert_eq!(status, 200, "tasks answers: {body}");
+        assert_eq!(body["tasks"], snapshot["tasks"]);
+        assert!(body["tasks"].is_array());
+
+        let (status, body, _) = raw_request(
+            addr,
+            "GET",
+            "/link/workspace",
+            Some("probe-admin-secret"),
+            None,
+        );
+        assert_eq!(status, 200, "workspace answers: {body}");
+        assert_eq!(body["workspace_root"], snapshot["workspace_root"]);
+
+        let (status, body, _) = raw_request(
+            addr,
+            "GET",
+            "/link/status",
+            Some("probe-admin-secret"),
+            None,
+        );
+        assert_eq!(status, 200, "status answers: {body}");
+        assert_eq!(body["status"], snapshot["status"]);
+
+        let (status, body, _) = raw_request(
+            addr,
+            "GET",
+            "/link/approvals",
+            Some("probe-admin-secret"),
+            None,
+        );
+        assert_eq!(status, 200, "approvals answers: {body}");
+        assert_eq!(body["approvals"], snapshot["approvals"]);
 
         stopper.stop();
         let _ = serving.join();

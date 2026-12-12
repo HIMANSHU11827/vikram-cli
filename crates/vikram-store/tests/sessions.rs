@@ -709,6 +709,8 @@ fn export_round_trips_through_json_and_renders_markdown() {
             prompt_tokens: 10,
             completion_tokens: 5,
             total_tokens: 15,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
             measured: true,
         })
         .unwrap();

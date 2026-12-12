@@ -317,6 +317,14 @@ pub struct UsageRow {
     pub completion_tokens: u64,
     pub total_tokens: u64,
     pub measured: bool,
+    /// Prompt tokens served from the provider cache. `0` for rows written before this column
+    /// existed and for providers that report no cache figures.
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    /// Prompt tokens written to the provider cache. `0` under the same conditions as
+    /// [`Self::cache_read_tokens`].
+    #[serde(default)]
+    pub cache_write_tokens: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -326,6 +334,8 @@ pub struct UsageTotals {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1418,8 +1428,8 @@ impl Store {
             params![id.as_str(), fork.id.as_str()],
         )?;
         tx.execute(
-            "INSERT INTO usage (session, ts_ms, model, prompt_tokens, completion_tokens, total_tokens, measured)
-             SELECT ?2, ts_ms, model, prompt_tokens, completion_tokens, total_tokens, measured
+            "INSERT INTO usage (session, ts_ms, model, prompt_tokens, completion_tokens, total_tokens, measured, cache_read_tokens, cache_write_tokens)
+             SELECT ?2, ts_ms, model, prompt_tokens, completion_tokens, total_tokens, measured, COALESCE(cache_read_tokens, 0), COALESCE(cache_write_tokens, 0)
              FROM usage WHERE session = ?1",
             params![id.as_str(), fork.id.as_str()],
         )?;
@@ -2712,8 +2722,8 @@ impl Store {
 
     pub fn record_usage(&self, row: &UsageRow) -> Result<()> {
         self.lock().execute(
-            "INSERT INTO usage (session, ts_ms, model, prompt_tokens, completion_tokens, total_tokens, measured)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO usage (session, ts_ms, model, prompt_tokens, completion_tokens, total_tokens, measured, cache_read_tokens, cache_write_tokens)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 row.session.as_str(),
                 row.ts_ms as i64,
@@ -2722,6 +2732,8 @@ impl Store {
                 row.completion_tokens as i64,
                 row.total_tokens as i64,
                 row.measured as i64,
+                row.cache_read_tokens as i64,
+                row.cache_write_tokens as i64,
             ],
         )?;
         Ok(())
@@ -2741,7 +2753,8 @@ impl Store {
     ) -> Result<Vec<UsageRow>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, session, ts_ms, model, prompt_tokens, completion_tokens, total_tokens, measured
+            "SELECT id, session, ts_ms, model, prompt_tokens, completion_tokens, total_tokens, measured,
+                    COALESCE(cache_read_tokens, 0), COALESCE(cache_write_tokens, 0)
              FROM usage WHERE session = ?1 ORDER BY ts_ms ASC, id ASC LIMIT ?2 OFFSET ?3",
         )?;
         let rows = stmt
@@ -2761,6 +2774,8 @@ impl Store {
                         completion_tokens: r.get::<_, i64>(5)? as u64,
                         total_tokens: r.get::<_, i64>(6)? as u64,
                         measured: r.get::<_, i64>(7)? != 0,
+                        cache_read_tokens: r.get::<_, i64>(8)? as u64,
+                        cache_write_tokens: r.get::<_, i64>(9)? as u64,
                     })
                 },
             )?
@@ -2775,7 +2790,9 @@ impl Store {
                     COALESCE(SUM(measured), 0),
                     COALESCE(SUM(prompt_tokens), 0),
                     COALESCE(SUM(completion_tokens), 0),
-                    COALESCE(SUM(total_tokens), 0)
+                    COALESCE(SUM(total_tokens), 0),
+                    COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0),
+                    COALESCE(SUM(COALESCE(cache_write_tokens, 0)), 0)
              FROM usage WHERE session = ?1",
             params![session.as_str()],
             |r| {
@@ -2785,6 +2802,8 @@ impl Store {
                     prompt_tokens: r.get::<_, i64>(2)? as u64,
                     completion_tokens: r.get::<_, i64>(3)? as u64,
                     total_tokens: r.get::<_, i64>(4)? as u64,
+                    cache_read_tokens: r.get::<_, i64>(5)? as u64,
+                    cache_write_tokens: r.get::<_, i64>(6)? as u64,
                 })
             },
         )?;
@@ -2799,7 +2818,9 @@ impl Store {
                     COALESCE(SUM(measured), 0),
                     COALESCE(SUM(prompt_tokens), 0),
                     COALESCE(SUM(completion_tokens), 0),
-                    COALESCE(SUM(total_tokens), 0)
+                    COALESCE(SUM(total_tokens), 0),
+                    COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0),
+                    COALESCE(SUM(COALESCE(cache_write_tokens, 0)), 0)
              FROM usage",
             [],
             |r| {
@@ -2809,6 +2830,8 @@ impl Store {
                     prompt_tokens: r.get::<_, i64>(2)? as u64,
                     completion_tokens: r.get::<_, i64>(3)? as u64,
                     total_tokens: r.get::<_, i64>(4)? as u64,
+                    cache_read_tokens: r.get::<_, i64>(5)? as u64,
+                    cache_write_tokens: r.get::<_, i64>(6)? as u64,
                 })
             },
         )?;
@@ -5490,7 +5513,9 @@ fn migrate(conn: &Connection) -> Result<()> {
             prompt_tokens     INTEGER NOT NULL,
             completion_tokens INTEGER NOT NULL,
             total_tokens      INTEGER NOT NULL,
-            measured          INTEGER NOT NULL
+            measured          INTEGER NOT NULL,
+            cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_write_tokens INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE INDEX IF NOT EXISTS usage_by_session ON usage(session, ts_ms);
@@ -5861,6 +5886,19 @@ fn migrate(conn: &Connection) -> Result<()> {
         "kanban_cards",
         "depends_on",
         "TEXT NOT NULL DEFAULT ''",
+    )?;
+    // Cache accounting: rows written before these columns existed read as zero cache use.
+    ensure_column(
+        conn,
+        "usage",
+        "cache_read_tokens",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        conn,
+        "usage",
+        "cache_write_tokens",
+        "INTEGER NOT NULL DEFAULT 0",
     )?;
     ensure_profile_scoped_entity_index(conn)?;
     ensure_artifact_scope_index(conn)?;
@@ -6978,6 +7016,8 @@ mod tests {
                 completion_tokens: 40,
                 total_tokens: 140,
                 measured: true,
+                cache_read_tokens: 60,
+                cache_write_tokens: 20,
             })
             .unwrap();
         store
@@ -6990,6 +7030,8 @@ mod tests {
                 completion_tokens: 10,
                 total_tokens: 40,
                 measured: false,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
             })
             .unwrap();
 
@@ -6999,6 +7041,10 @@ mod tests {
         assert!(rows[0].measured);
         assert!(!rows[1].measured);
         assert_eq!(rows[0].prompt_tokens, 100);
+        assert_eq!(rows[0].cache_read_tokens, 60);
+        assert_eq!(rows[0].cache_write_tokens, 20);
+        assert_eq!(rows[1].cache_read_tokens, 0);
+        assert_eq!(rows[1].cache_write_tokens, 0);
 
         let totals = store.usage_totals(&sess.id).unwrap();
         assert_eq!(totals.requests, 2);
@@ -7009,6 +7055,8 @@ mod tests {
         assert_eq!(totals.prompt_tokens, 130);
         assert_eq!(totals.completion_tokens, 50);
         assert_eq!(totals.total_tokens, 180);
+        assert_eq!(totals.cache_read_tokens, 60);
+        assert_eq!(totals.cache_write_tokens, 20);
     }
 
     #[test]
@@ -7031,6 +7079,8 @@ mod tests {
                     completion_tokens: tokens - tokens / 2,
                     total_tokens: tokens,
                     measured: true,
+                    cache_read_tokens: tokens / 10,
+                    cache_write_tokens: tokens / 25,
                 })
                 .unwrap();
         }
@@ -7038,6 +7088,8 @@ mod tests {
         let grand = store.usage_grand_totals().unwrap();
         assert_eq!(grand.requests, 2);
         assert_eq!(grand.total_tokens, 750);
+        assert_eq!(grand.cache_read_tokens, 75);
+        assert_eq!(grand.cache_write_tokens, 30);
 
         store.delete_session(&a.id).unwrap();
         assert!(
@@ -7070,6 +7122,8 @@ mod tests {
             completion_tokens: 1,
             total_tokens: 2,
             measured: true,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
         }
     }
 
@@ -9321,5 +9375,74 @@ mod tests {
             store.session_tags(&legacy_id).unwrap(),
             vec!["migrated".to_owned()]
         );
+    }
+
+    #[test]
+    fn a_database_from_before_the_cache_columns_keeps_its_usage_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vikram.db");
+        let legacy = SessionId::new("legacy-session");
+        // Recent, so the retention prune `Store::open` runs cannot sweep the old row.
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        {
+            // The usage schema as it stood before the cache columns: `migrate`'s
+            // ensure_column calls add them without touching existing rows.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE usage (
+                    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session           TEXT NOT NULL,
+                    ts_ms             INTEGER NOT NULL,
+                    model             TEXT NOT NULL,
+                    prompt_tokens     INTEGER NOT NULL,
+                    completion_tokens INTEGER NOT NULL,
+                    total_tokens      INTEGER NOT NULL,
+                    measured          INTEGER NOT NULL
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO usage (session, ts_ms, model, prompt_tokens, completion_tokens, total_tokens, measured)
+                 VALUES (?1, ?2, 'm', 100, 40, 140, 1)",
+                params![legacy.as_str(), now_ms as i64],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&path).unwrap();
+        let rows = store.list_usage(&legacy).unwrap();
+        assert_eq!(rows.len(), 1, "the pre-cache row survives the migration");
+        assert_eq!(rows[0].prompt_tokens, 100);
+        assert_eq!(rows[0].cache_read_tokens, 0);
+        assert_eq!(rows[0].cache_write_tokens, 0);
+
+        store
+            .record_usage(&UsageRow {
+                id: 0,
+                session: legacy.clone(),
+                ts_ms: now_ms + 1,
+                model: "m".into(),
+                prompt_tokens: 50,
+                completion_tokens: 10,
+                total_tokens: 60,
+                measured: true,
+                cache_read_tokens: 30,
+                cache_write_tokens: 5,
+            })
+            .unwrap();
+
+        let rows = store.list_usage(&legacy).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].cache_read_tokens, 30);
+        assert_eq!(rows[1].cache_write_tokens, 5);
+
+        let totals = store.usage_totals(&legacy).unwrap();
+        assert_eq!(totals.cache_read_tokens, 30);
+        assert_eq!(totals.cache_write_tokens, 5);
+        assert_eq!(store.usage_grand_totals().unwrap().cache_read_tokens, 30);
+        assert_eq!(store.usage_grand_totals().unwrap().cache_write_tokens, 5);
     }
 }

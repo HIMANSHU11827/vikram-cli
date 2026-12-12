@@ -122,10 +122,12 @@ pub enum PermissionMode {
     /// Every action is risk-tiered deterministically before it runs.
     Auto,
     /// [`Self::Auto`] for the safe tiers, plus one more: a shell command the command denylist
-    /// already passed runs without a prompt even when it reports `ExternalChange`. Unlike every
-    /// other auto posture it also *re-judges* the request: a saved allow rule cannot talk it
-    /// into network writes, delegation, spend, admin, sandbox grants or destructive effects —
-    /// those still stop and ask. Interactive-but-hands-off; it is not [`Self::Unattended`].
+    /// already passed runs without a prompt even when it reports `ExternalChange`. It also
+    /// *re-judges* the whole request: a saved allow rule cannot talk it into network writes,
+    /// delegation, spend, admin, sandbox grants or destructive effects — those still stop and
+    /// ask. (Destructive effects ask in every posture but `Bypass` and a listed `AllowList`
+    /// entry; this posture is the only one that re-judges the rest.) Interactive-but-hands-off;
+    /// it is not [`Self::Unattended`].
     AutoSafe,
     /// Anything that would prompt is denied, and the model is told not to retry.
     Unattended,
@@ -233,7 +235,15 @@ impl PermissionMode {
     ///   prompting", never "grant everything".
     /// * Only `RequireApproval` can change, except in [`Self::Plan`], [`Self::AllowList`] and
     ///   [`Self::AutoSafe`], which additionally tighten what the rules allowed — a posture is
-    ///   enforced, not suggested.
+    ///   enforced, not suggested — and except for a `Destructive` request the rules allowed:
+    ///   built-in defaults allow workspace writes and every command, so without this an
+    ///   `fs.delete`, a workspace `rm -rf` or a process signal would run quietly in the
+    ///   interactive postures. An allowed destructive request becomes a prompt here, before
+    ///   the mode match below, so each posture decides it with the logic it already has for
+    ///   prompts: `Ask`, `AcceptEdits` and `Auto` ask (their auto-allow tiers exclude
+    ///   `Destructive`), `Unattended` denies, and `Bypass` allows because the prompt carries
+    ///   an amendment. [`Self::Plan`], [`Self::AllowList`] and [`Self::AutoSafe`] returned
+    ///   above and never reach this conversion.
     ///
     /// Auto-approval is per request. It never mints a grant or a durable rule, which is what keeps
     /// "an agent cannot grant itself permissions by generating output" true in every mode: the only
@@ -276,6 +286,26 @@ impl PermissionMode {
         if self == Self::AutoSafe {
             return Self::resolve_auto_safe(decision, request, posture.workspace_root);
         }
+
+        // A destructive request the rules allowed becomes a prompt. The amendment is what
+        // lets `Bypass` turn it straight back into permission; every other posture reaching
+        // the match below either asks (`Ask`, `AcceptEdits`, `Auto` — their auto-allow tiers
+        // already exclude `Destructive`) or denies (`Unattended`).
+        let decision = if matches!(decision, Decision::Allow)
+            && request.side_effect == SideEffect::Destructive
+        {
+            Decision::RequireApproval {
+                reason: format!(
+                    "destructive: `{}` on `{}` would {}",
+                    request.verb,
+                    request.resource,
+                    effect_name(request.side_effect)
+                ),
+                amendment: Some(crate::amendment_for(request)),
+            }
+        } else {
+            decision
+        };
 
         let Decision::RequireApproval { reason, amendment } = &decision else {
             return decision;
@@ -720,6 +750,152 @@ mod tests {
             "structural prompts must never be bypassed silently, got {after:?}"
         );
         assert!(!PermissionMode::auto_resolved(&structural_prompt(), &after));
+    }
+
+    #[test]
+    fn a_destructive_allow_prompts_deny_or_runs_by_posture() {
+        // Built-in defaults allow workspace writes and every command, so these arrive as
+        // `Allow`; the posture is what must turn them into a prompt.
+        let requests = [
+            PermissionRequest::new(
+                ActionKind::Write,
+                "fs.delete",
+                "/work/a.txt",
+                SideEffect::Destructive,
+                Trust::Model,
+            ),
+            PermissionRequest::new(
+                ActionKind::Execute,
+                "shell.run",
+                "rm -rf /work/build",
+                SideEffect::Destructive,
+                Trust::Model,
+            ),
+            PermissionRequest::new(
+                ActionKind::Execute,
+                "process",
+                "process kill pid=123",
+                SideEffect::Destructive,
+                Trust::Model,
+            ),
+        ];
+        for req in &requests {
+            let root = posture(Some("/work"));
+            for mode in [
+                PermissionMode::Ask,
+                PermissionMode::AcceptEdits,
+                PermissionMode::Auto,
+            ] {
+                match mode.resolve(Decision::Allow, req, root) {
+                    Decision::RequireApproval { reason, amendment } => {
+                        assert!(
+                            reason.contains("destructive"),
+                            "{mode} must name the destructive effect for `{}`: {reason}",
+                            req.verb
+                        );
+                        assert_eq!(
+                            amendment.as_deref(),
+                            Some(crate::amendment_for(req).as_str()),
+                            "{mode} prompt for `{}` must carry the saveable amendment",
+                            req.verb
+                        );
+                    }
+                    other => panic!(
+                        "{mode} must prompt for a destructive `{}` allowed by the rules, got {other:?}",
+                        req.verb
+                    ),
+                }
+            }
+            assert!(
+                matches!(
+                    PermissionMode::AutoSafe.resolve(Decision::Allow, req, root),
+                    Decision::RequireApproval { .. }
+                ),
+                "auto safe already re-prompted a destructive `{}`",
+                req.verb
+            );
+            match PermissionMode::Unattended.resolve(Decision::Allow, req, root) {
+                Decision::Deny { reason } => {
+                    assert!(reason.contains("was not asked"), "{reason}");
+                    assert!(reason.contains("do not retry"), "{reason}");
+                }
+                other => panic!(
+                    "unattended must deny a destructive `{}`, got {other:?}",
+                    req.verb
+                ),
+            }
+            assert!(
+                PermissionMode::Bypass
+                    .resolve(Decision::Allow, req, root)
+                    .is_allowed(),
+                "bypass is the operator choosing not to be asked, even for `{}`",
+                req.verb
+            );
+            assert!(
+                matches!(
+                    PermissionMode::Plan.resolve(Decision::Allow, req, root),
+                    Decision::Deny { .. }
+                ),
+                "plan already refused mutations before this conversion"
+            );
+            assert!(
+                matches!(
+                    PermissionMode::AllowList.resolve(Decision::Allow, req, root),
+                    Decision::RequireApproval { .. }
+                ),
+                "allow-list already prompted for an unlisted `{}`",
+                req.verb
+            );
+            assert!(
+                PermissionMode::AllowList
+                    .resolve(Decision::Allow, req, listed(Some("/work")))
+                    .is_allowed(),
+                "allow-list unchanged: a listed `{}` still runs quietly",
+                req.verb
+            );
+            let denied = Decision::Deny {
+                reason: "the floor refuses this".into(),
+            };
+            for mode in PermissionMode::all() {
+                let after = mode.resolve(denied.clone(), req, root);
+                assert!(
+                    matches!(after, Decision::Deny { .. }),
+                    "{mode} must leave a destructive refusal refused"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_non_destructive_allow_still_runs_quietly() {
+        let requests = [
+            gated(ActionKind::Write, "/work/a.txt", SideEffect::LocalMutation),
+            gated(ActionKind::Execute, "/work", SideEffect::LocalMutation),
+            gated(ActionKind::Read, "/work/a.txt", SideEffect::None),
+            gated(
+                ActionKind::Execute,
+                "cargo test",
+                SideEffect::ExternalChange,
+            ),
+        ];
+        for req in &requests {
+            for mode in [
+                PermissionMode::Ask,
+                PermissionMode::AcceptEdits,
+                PermissionMode::Auto,
+                PermissionMode::AutoSafe,
+                PermissionMode::Unattended,
+                PermissionMode::Bypass,
+            ] {
+                let after = mode.resolve(Decision::Allow, req, posture(Some("/work")));
+                assert!(
+                    after.is_allowed(),
+                    "{mode} must not start prompting for a {} {:?} allow",
+                    req.verb,
+                    req.side_effect
+                );
+            }
+        }
     }
 
     #[test]

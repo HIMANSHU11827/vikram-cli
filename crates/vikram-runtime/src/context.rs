@@ -480,6 +480,38 @@ fn head_of(text: &str, limit: usize) -> &str {
     }
 }
 
+/// The user's home directory, resolved the way `vikram_home` resolves its base: `$HOME`, else
+/// `$USERPROFILE`, ignoring an empty value. `None` when neither names a directory.
+fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Where the default instruction ladder stops: the user's home directory when it is the workspace
+/// or one of its ancestors, so the user's own `~/AGENTS.md` still applies but nothing above home
+/// does. When home is unknown or not an ancestor, the git top-level the workspace sits in — and
+/// failing that, the workspace itself.
+fn default_instruction_bound(workspace: &Path, home: Option<PathBuf>) -> PathBuf {
+    if let Some(home) = home.filter(|home| !home.as_os_str().is_empty())
+        && workspace.starts_with(&home)
+    {
+        return home;
+    }
+    git_top_level(workspace).unwrap_or_else(|| workspace.to_path_buf())
+}
+
+/// The highest ancestor of `workspace` carrying a `.git` entry (a directory, or the file a linked
+/// worktree has), found by walking up at most as far as the filesystem root. `None` outside any
+/// repository.
+fn git_top_level(workspace: &Path) -> Option<PathBuf> {
+    workspace
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .map(Path::to_path_buf)
+}
+
 /// The file cache is a read accelerator, not a store: past this many entries it is cleared
 /// wholesale rather than grown without bound (the next read simply re-caches).
 const MAX_CACHE_ENTRIES: usize = 256;
@@ -490,17 +522,62 @@ struct CachedFile {
     mtime: Option<SystemTime>,
 }
 
+/// One stamp per ladder candidate: `(mtime, len)` of the candidate when it is a file, else `None`.
+/// `fs::metadata` follows symlinks, matching the `is_file` check and the read on the miss path.
+type LadderSignature = Vec<(PathBuf, Option<(Option<SystemTime>, u64)>)>;
+
+/// The assembled ladder and the signature it was built from. A signature hit needs only the stats;
+/// canonicalize, reads, assembly and fitting are skipped. Invalidation is `(mtime, len)` per
+/// candidate — the same granularity the `read_file` cache assumes — so a same-length rewrite
+/// inside one mtime tick, or a symlink repointed to a same-length file carrying the same target
+/// mtime, is not seen; a repoint to a different-sized or newer target is.
+struct CachedLadder {
+    signature: LadderSignature,
+    block: Option<String>,
+    /// The last `fit_content` result for `block`, keyed by the remaining budget it was fit to.
+    fitted: Option<(u64, Option<(String, u64)>)>,
+}
+
+fn ladder_signature(dirs: &[PathBuf]) -> LadderSignature {
+    let mut signature = Vec::with_capacity(dirs.len() * INSTRUCTION_FILES.len());
+    for dir in dirs {
+        for name in INSTRUCTION_FILES {
+            let candidate = dir.join(name);
+            let stamp = match fs::metadata(&candidate) {
+                Ok(metadata) if metadata.is_file() => {
+                    Some((metadata.modified().ok(), metadata.len()))
+                }
+                _ => None,
+            };
+            signature.push((candidate, stamp));
+        }
+    }
+    signature
+}
+
 pub struct ContextLoader {
     /// Root of all Vikram state (vikram home).
     base: PathBuf,
     /// Workspace root for project-level AGENTS.md discovery.
     workspace: PathBuf,
     cache: Mutex<HashMap<PathBuf, CachedFile>>,
+    /// The assembled instruction ladder and the signature it was built from, so a round whose
+    /// candidates are unchanged reuses the block instead of re-walking, re-reading and re-fitting.
+    ladder_cache: Mutex<Option<CachedLadder>>,
+    /// Memoised `instruction_dirs()`: the dirs are a pure function of `workspace`,
+    /// `instruction_root` and `instruction_home`, fixed at construction, so the ancestors walk
+    /// and the `.git` probe behind the default bound run once per loader, not once per round.
+    /// `with_instruction_root` (the only production mutation of those inputs) and the
+    /// `invalidate*` methods clear it defensively, alongside `ladder_cache`.
+    instruction_dirs_cache: Mutex<Option<Vec<PathBuf>>>,
     /// Hard ceiling on tokens assembled into one bundle.
     token_budget: u64,
-    /// Where the instruction ladder stops walking upwards. `None` means the filesystem root, which
-    /// is what production wants: an `AGENTS.md` above the workspace still applies.
+    /// Where the instruction ladder stops walking upwards. `None` bounds the ladder at
+    /// `default_instruction_bound` for the workspace; `Some` is the explicit bound, unchanged.
     instruction_root: Option<PathBuf>,
+    /// The home directory the default bound is measured against, captured from the environment by
+    /// `new`, so the bound cannot move mid-conversation if the environment does.
+    instruction_home: Option<PathBuf>,
 }
 
 impl ContextLoader {
@@ -509,8 +586,11 @@ impl ContextLoader {
             base,
             workspace,
             cache: Mutex::new(HashMap::new()),
+            ladder_cache: Mutex::new(None),
+            instruction_dirs_cache: Mutex::new(None),
             token_budget: 128_000,
             instruction_root: None,
+            instruction_home: user_home_dir(),
         }
     }
 
@@ -519,9 +599,11 @@ impl ContextLoader {
         self
     }
 
-    /// Bound the instruction ladder at `root` instead of the filesystem root.
+    /// Bound the instruction ladder at `root` instead of the default home/git/workspace bound.
     pub fn with_instruction_root(mut self, root: PathBuf) -> Self {
         self.instruction_root = Some(root);
+        // The new bound changes the dirs, so a memo built under the old one must not survive.
+        *self.instruction_dirs_cache_lock() = None;
         self
     }
 
@@ -546,6 +628,30 @@ impl ContextLoader {
             Ok(g) => g,
             Err(poisoned) => {
                 eprintln!("vikram: context cache mutex poisoned; recovering inner map");
+                poisoned.into_inner()
+            }
+        }
+    }
+
+    fn ladder_cache_lock(&self) -> std::sync::MutexGuard<'_, Option<CachedLadder>> {
+        let guard = self.ladder_cache.lock();
+        match guard {
+            Ok(g) => g,
+            Err(poisoned) => {
+                eprintln!("vikram: context ladder cache mutex poisoned; recovering inner value");
+                poisoned.into_inner()
+            }
+        }
+    }
+
+    fn instruction_dirs_cache_lock(&self) -> std::sync::MutexGuard<'_, Option<Vec<PathBuf>>> {
+        let guard = self.instruction_dirs_cache.lock();
+        match guard {
+            Ok(g) => g,
+            Err(poisoned) => {
+                eprintln!(
+                    "vikram: context instruction dirs cache mutex poisoned; recovering inner value"
+                );
                 poisoned.into_inner()
             }
         }
@@ -590,11 +696,17 @@ impl ContextLoader {
     /// Invalidate the cache entry for a path (call after an edit).
     pub fn invalidate(&self, path: &Path) {
         self.cache_lock().remove(path);
+        *self.ladder_cache_lock() = None;
+        // Defensive only: the dirs' inputs cannot change after construction, so this costs one
+        // recompute on the next load and changes nothing unless they somehow did.
+        *self.instruction_dirs_cache_lock() = None;
     }
 
     /// Invalidate everything (e.g. on profile switch).
     pub fn invalidate_all(&self) {
         self.cache_lock().clear();
+        *self.ladder_cache_lock() = None;
+        *self.instruction_dirs_cache_lock() = None;
     }
 
     fn try_add(&self, bundle: &mut ContextBundle, file: ContextFile, path: PathBuf) -> bool {
@@ -785,29 +897,113 @@ impl ContextLoader {
     }
 
     fn load_project_agents(&self, bundle: &mut ContextBundle) {
-        let Some(ladder) = self.instruction_ladder() else {
+        let (signature, Some(ladder)) = self.instruction_ladder_cached() else {
             return;
         };
-        self.try_add_content(bundle, ContextFile::Agents, self.workspace.clone(), ladder);
+        if bundle.sections.iter().any(|s| s.content == ladder) {
+            return;
+        }
+        let remaining = self.token_budget.saturating_sub(bundle.total_tokens());
+        match self.fitted_ladder(&signature, &ladder, remaining) {
+            Some((content, tokens)) => bundle.sections.push(ContextSection {
+                file: ContextFile::Agents,
+                path: self.workspace.clone(),
+                content,
+                tokens,
+            }),
+            None => bundle.omitted_sections += 1,
+        }
     }
 
-    /// The directories the ladder walks, outermost first: the bound (the filesystem root by
-    /// default), each ancestor of the workspace, and the workspace itself.
+    /// The ladder fitted to `remaining`, from cache when the signature and the budget both match
+    /// the last fit, so a hit skips the token estimate and any binary search over prefixes.
+    fn fitted_ladder(
+        &self,
+        signature: &LadderSignature,
+        ladder: &str,
+        remaining: u64,
+    ) -> Option<(String, u64)> {
+        {
+            let cache = self.ladder_cache_lock();
+            if let Some(cached) = cache.as_ref()
+                && &cached.signature == signature
+                && let Some((budget, fitted)) = &cached.fitted
+                && *budget == remaining
+            {
+                return fitted.clone();
+            }
+        }
+        let fitted = fit_content(ladder, remaining);
+        let mut cache = self.ladder_cache_lock();
+        if let Some(cached) = cache.as_mut()
+            && &cached.signature == signature
+        {
+            cached.fitted = Some((remaining, fitted.clone()));
+        }
+        fitted
+    }
+
+    /// The directories the ladder walks, memoised for the loader's lifetime: the inputs are
+    /// fixed at construction, so bound resolution is stable per loader even if a `.git` appears
+    /// at an ancestor mid-life. The lock is not held across the computation, so concurrent
+    /// first calls may compute the same dirs twice and the last store wins.
     fn instruction_dirs(&self) -> Vec<PathBuf> {
+        {
+            let cache = self.instruction_dirs_cache_lock();
+            if let Some(dirs) = cache.as_ref() {
+                return dirs.clone();
+            }
+        }
+        let dirs = self.compute_instruction_dirs();
+        *self.instruction_dirs_cache_lock() = Some(dirs.clone());
+        dirs
+    }
+
+    /// The directories the ladder walks, outermost first: every ancestor of the workspace down to
+    /// itself, cut off at the bound — the explicit `instruction_root` when one is set, otherwise
+    /// `default_instruction_bound`.
+    fn compute_instruction_dirs(&self) -> Vec<PathBuf> {
         let mut dirs: Vec<PathBuf> = self.workspace.ancestors().map(Path::to_path_buf).collect();
         dirs.reverse();
-        if let Some(root) = &self.instruction_root {
-            dirs.retain(|dir| dir.starts_with(root));
-        }
+        let bound = match &self.instruction_root {
+            Some(root) => root.clone(),
+            None => default_instruction_bound(&self.workspace, self.instruction_home.clone()),
+        };
+        dirs.retain(|dir| dir.starts_with(&bound));
         dirs
+    }
+
+    /// The assembled ladder and the signature it was built from. On a signature hit the cached
+    /// block is returned without canonicalizing, reading or assembling anything; on a miss the
+    /// ladder is assembled and stored under the signature taken before assembly, so a file that
+    /// changes mid-assembly mismatches on the next call rather than pairing new content with the
+    /// old signature.
+    fn instruction_ladder_cached(&self) -> (LadderSignature, Option<String>) {
+        let dirs = self.instruction_dirs();
+        let signature = ladder_signature(&dirs);
+        {
+            let cache = self.ladder_cache_lock();
+            if let Some(cached) = cache.as_ref()
+                && cached.signature == signature
+            {
+                return (signature, cached.block.clone());
+            }
+        }
+        let block = self.assemble_instruction_ladder(&dirs);
+        *self.ladder_cache_lock() = Some(CachedLadder {
+            signature: signature.clone(),
+            block: block.clone(),
+            fitted: None,
+        });
+        (signature, block)
     }
 
     /// Every instruction file from the outermost directory down to the workspace, assembled into
     /// one block. `None` when there is no file at all, so a bare workspace contributes no header.
-    fn instruction_ladder(&self) -> Option<String> {
+    fn assemble_instruction_ladder(&self, dirs: &[PathBuf]) -> Option<String> {
         let mut found: Vec<(PathBuf, String)> = Vec::new();
         let mut seen: HashSet<PathBuf> = HashSet::new();
-        for dir in self.instruction_dirs() {
+        for dir in dirs {
             for name in INSTRUCTION_FILES {
                 let candidate = dir.join(name);
                 if !candidate.is_file() {
@@ -1161,6 +1357,355 @@ mod ladder_tests {
         assert!(
             text.contains("harness-rule"),
             "the .vikram/AGENTS.md convention is part of the ladder:\n{text}"
+        );
+    }
+
+    #[test]
+    fn the_default_ladder_stops_at_home_and_no_higher() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let workspace = home.join("group").join("proj");
+        write(
+            &root.join("AGENTS.md"),
+            "above-home-rule: not the user's own config\n",
+        );
+        write(
+            &root.join("CLAUDE.md"),
+            "above-home-claude: also not the user's own config\n",
+        );
+        write(&home.join("AGENTS.md"), "home-rule: the user's own file\n");
+        write(
+            &home.join("group").join("AGENTS.md"),
+            "mid-rule: between home and the workspace\n",
+        );
+        write(
+            &workspace.join("AGENTS.md"),
+            "workspace-rule: the nearest file still wins\n",
+        );
+
+        let mut loader = ContextLoader::new(root.join("vikram-home"), workspace);
+        loader.instruction_home = Some(home);
+        let text = loader.load_project().render();
+
+        for included in ["home-rule", "mid-rule", "workspace-rule"] {
+            assert!(
+                text.contains(included),
+                "`{included}` is at or below home:\n{text}"
+            );
+        }
+        for excluded in ["above-home-rule", "above-home-claude"] {
+            assert!(
+                !text.contains(excluded),
+                "`{excluded}` sits above home and is not read:\n{text}"
+            );
+        }
+        let home_at = text.find("home-rule").expect("the home file is loaded");
+        let mid_at = text.find("mid-rule").expect("the mid file is loaded");
+        let workspace_at = text
+            .find("workspace-rule")
+            .expect("the workspace file is loaded");
+        assert!(
+            home_at < mid_at && mid_at < workspace_at,
+            "the ladder still runs outermost first:\n{text}"
+        );
+    }
+
+    #[test]
+    fn the_default_ladder_falls_back_to_the_git_top_level_without_a_home_ancestor() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repo = root.join("repo");
+        let workspace = repo.join("sub").join("proj");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        write(
+            &root.join("AGENTS.md"),
+            "above-repo-rule: outside the repository\n",
+        );
+        write(
+            &repo.join("AGENTS.md"),
+            "repo-rule: the repository top level\n",
+        );
+        write(
+            &workspace.join("AGENTS.md"),
+            "deep-rule: the workspace file\n",
+        );
+
+        let mut loader = ContextLoader::new(root.join("vikram-home"), workspace.clone());
+        loader.instruction_home = Some(root.join("elsewhere"));
+        let text = loader.load_project().render();
+
+        assert!(
+            text.contains("repo-rule"),
+            "the git top level bounds the ladder:\n{text}"
+        );
+        assert!(
+            text.contains("deep-rule"),
+            "the workspace file is still read:\n{text}"
+        );
+        assert!(
+            !text.contains("above-repo-rule"),
+            "a file above the repository is not read:\n{text}"
+        );
+        assert_eq!(
+            default_instruction_bound(&workspace, Some(root.join("elsewhere"))),
+            repo
+        );
+    }
+
+    #[test]
+    fn the_default_ladder_is_the_workspace_itself_without_home_or_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let workspace = root.join("a").join("b").join("proj");
+        write(&root.join("AGENTS.md"), "outer-rule: above the workspace\n");
+        write(
+            &workspace.join("AGENTS.md"),
+            "only-workspace-rule: nothing above the workspace is read\n",
+        );
+
+        assert_eq!(
+            default_instruction_bound(&workspace, None),
+            workspace,
+            "with no home and no repository, the bound is the workspace itself"
+        );
+
+        let mut loader = ContextLoader::new(root.join("vikram-home"), workspace);
+        loader.instruction_home = None;
+        let text = loader.load_project().render();
+
+        assert!(
+            text.contains("only-workspace-rule"),
+            "the workspace file is read:\n{text}"
+        );
+        assert!(
+            !text.contains("outer-rule"),
+            "a file above the workspace is not read:\n{text}"
+        );
+    }
+
+    #[test]
+    fn an_explicit_instruction_root_still_overrides_the_default_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        write(
+            &root.join("AGENTS.md"),
+            "above-home-rule: read under an explicit bound\n",
+        );
+        write(&home.join("AGENTS.md"), "home-rule: the user's own file\n");
+
+        let mut loader = ContextLoader::new(root.join("vikram-home"), home.join("proj"));
+        loader.instruction_home = Some(home);
+        let loader = loader.with_instruction_root(root.to_path_buf());
+        let text = loader.load_project().render();
+
+        assert!(
+            text.contains("above-home-rule"),
+            "an explicit bound keeps its old meaning, home notwithstanding:\n{text}"
+        );
+        assert!(text.contains("home-rule"), "the home file is read:\n{text}");
+    }
+
+    #[test]
+    fn the_default_bound_prefers_home_then_git_then_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let workspace = home.join("group").join("proj");
+
+        assert_eq!(
+            default_instruction_bound(&workspace, Some(home.clone())),
+            home,
+            "home bounds the ladder when it is an ancestor"
+        );
+        assert_eq!(
+            default_instruction_bound(&home, Some(home.clone())),
+            home,
+            "a workspace that is home itself is its own bound"
+        );
+
+        let repo = root.join("repo");
+        let nested = repo.join("sub").join("proj");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        assert_eq!(
+            default_instruction_bound(&nested, Some(home.clone())),
+            repo,
+            "a home that is not an ancestor gives way to the git top level"
+        );
+        assert_eq!(
+            default_instruction_bound(&nested, None),
+            repo,
+            "no home at all still finds the git top level"
+        );
+        assert_eq!(
+            default_instruction_bound(&nested, Some(PathBuf::new())),
+            repo,
+            "an empty home is treated as unknown"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_ladder_is_identical_on_a_second_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            &root.join("proj").join("AGENTS.md"),
+            "stable-rule: unchanged files, unchanged ladder\n",
+        );
+        let loader = loader_at(root);
+
+        let first = loader.load_project().render();
+        let second = loader.load_project().render();
+
+        assert!(
+            first.contains("stable-rule"),
+            "the loaded ladder names the rule:\n{first}"
+        );
+        assert_eq!(first, second, "a second load returns the identical ladder");
+    }
+
+    #[test]
+    fn a_rewritten_instruction_file_appears_on_the_next_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join("proj").join("AGENTS.md");
+        write(&path, "first-version-rule: one\n");
+        let loader = loader_at(root);
+
+        let first = loader.load_project().render();
+        assert!(
+            first.contains("first-version-rule"),
+            "the first version is loaded:\n{first}"
+        );
+
+        write(
+            &path,
+            "second-version-rule: a noticeably longer replacement\n",
+        );
+        let second = loader.load_project().render();
+
+        assert!(
+            second.contains("second-version-rule"),
+            "the rewritten file is loaded on the next call:\n{second}"
+        );
+        assert!(
+            !second.contains("first-version-rule"),
+            "the old content is gone:\n{second}"
+        );
+    }
+
+    #[test]
+    fn a_new_instruction_file_at_an_ancestor_appears_on_the_next_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("proj")).unwrap();
+        let loader = loader_at(root);
+
+        assert!(
+            loader.load_project().sections.is_empty(),
+            "no file anywhere yet, so no block"
+        );
+
+        write(
+            &root.join("AGENTS.md"),
+            "late-ancestor-rule: created after the first load\n",
+        );
+        let text = loader.load_project().render();
+
+        assert!(
+            text.contains("late-ancestor-rule"),
+            "the new ancestor file appears on the next call:\n{text}"
+        );
+    }
+
+    #[test]
+    fn a_deleted_instruction_file_disappears_on_the_next_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(&root.join("AGENTS.md"), "outer-kept-rule: still here\n");
+        let inner = root.join("proj").join("AGENTS.md");
+        write(&inner, "doomed-rule: about to be deleted\n");
+        let loader = loader_at(root);
+
+        let first = loader.load_project().render();
+        assert!(
+            first.contains("doomed-rule"),
+            "the inner file is loaded at first:\n{first}"
+        );
+
+        fs::remove_file(&inner).unwrap();
+        let second = loader.load_project().render();
+
+        assert!(
+            !second.contains("doomed-rule"),
+            "the deleted file is gone on the next call:\n{second}"
+        );
+        assert!(
+            second.contains("outer-kept-rule"),
+            "the surviving file is still loaded:\n{second}"
+        );
+    }
+
+    #[test]
+    fn the_instruction_dirs_are_memoized_for_the_loaders_lifetime() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repo = root.join("repo");
+        let workspace = repo.join("proj");
+        write(
+            &workspace.join("AGENTS.md"),
+            "workspace-only-rule: the one file in the ladder\n",
+        );
+
+        // No home ancestor and no repository anywhere yet, so the default bound is the
+        // workspace itself.
+        let mut loader = ContextLoader::new(root.join("vikram-home"), workspace.clone());
+        loader.instruction_home = Some(root.join("elsewhere"));
+        let first = loader.load_project().render();
+        assert!(
+            first.contains("workspace-only-rule"),
+            "the workspace file is loaded:\n{first}"
+        );
+        assert_eq!(
+            loader.instruction_dirs(),
+            vec![workspace.clone()],
+            "with no repository, the memoized dirs are the workspace alone"
+        );
+
+        // A repository now appears at the parent; recomputing the bound would admit it.
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        write(
+            &repo.join("AGENTS.md"),
+            "parent-rule: at the repository top level\n",
+        );
+
+        let second = loader.load_project().render();
+        assert_eq!(
+            first, second,
+            "the same loader keeps its memoized dirs, so the ladder is unchanged"
+        );
+        assert!(
+            !second.contains("parent-rule"),
+            "the parent file stays out of this loader's ladder:\n{second}"
+        );
+        assert_eq!(
+            loader.instruction_dirs(),
+            vec![workspace.clone()],
+            "the memoized dirs do not move mid-loader-life"
+        );
+
+        // A fresh loader resolves the bound anew and sees the parent file.
+        let mut fresh = ContextLoader::new(root.join("vikram-home"), workspace);
+        fresh.instruction_home = Some(root.join("elsewhere"));
+        let text = fresh.load_project().render();
+        assert!(
+            text.contains("parent-rule"),
+            "a fresh loader bounds the ladder at the repository top level:\n{text}"
+        );
+        assert!(
+            text.contains("workspace-only-rule"),
+            "the workspace file is still loaded:\n{text}"
         );
     }
 }

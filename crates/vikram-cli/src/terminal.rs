@@ -77,6 +77,14 @@ fn hub_err(err: String) -> vikram_runtime::RuntimeError {
     vikram_runtime::RuntimeError::Io(err)
 }
 
+/// Whether a hub call failed because the route does not exist there: an older
+/// hub binary answers the slim routes with its catch-all 404 ("no route for
+/// …"), which the client surfaces as `the hub answered 404: …` — the same
+/// spelling `Client::hive_roster_get`/`skill_get` match on.
+fn hub_route_not_found(err: &str) -> bool {
+    err.contains("404") || err.contains("no route")
+}
+
 impl TuiBackend {
     fn is_local(&self) -> bool {
         matches!(self, Self::Local(_))
@@ -412,7 +420,13 @@ impl TuiBackend {
     fn bot_snapshots(&self) -> Vec<vikram_runtime::types::BotSnapshot> {
         match self {
             Self::Local(handle) => handle.bot_snapshots(),
-            Self::Hub(_) => self.snapshot().bots,
+            Self::Hub(client) => match client.bots() {
+                Ok(bots) => bots,
+                // An older hub has no slim route; only then is the full
+                // snapshot fetched, and only its `bots` kept.
+                Err(err) if hub_route_not_found(&err) => self.snapshot().bots,
+                Err(_) => Vec::new(),
+            },
         }
     }
 
@@ -489,7 +503,92 @@ impl TuiBackend {
     fn tasks(&self) -> Vec<vikram_runtime::types::BackgroundTask> {
         match self {
             Self::Local(handle) => handle.tasks(),
-            Self::Hub(_) => self.snapshot().tasks,
+            Self::Hub(client) => match client.tasks() {
+                Ok(tasks) => tasks,
+                Err(err) if hub_route_not_found(&err) => self.snapshot().tasks,
+                Err(_) => Vec::new(),
+            },
+        }
+    }
+
+    /// The runtime's meters alone, never cloning a transcript to reach them.
+    /// Over the hub the slim metrics route serves them; only an older hub
+    /// without the route falls back to the full snapshot's `metrics` field.
+    fn metrics(&self) -> vikram_runtime::types::Metrics {
+        match self {
+            Self::Local(handle) => handle.metrics(),
+            Self::Hub(client) => match client.metrics() {
+                Ok(metrics) => metrics,
+                Err(err) if hub_route_not_found(&err) => self.snapshot().metrics,
+                Err(_) => Default::default(),
+            },
+        }
+    }
+
+    /// The runtime's status alone, never cloning a transcript to reach it.
+    /// Over the hub the slim status route serves it; only an older hub
+    /// without the route falls back to the full snapshot's `status` field.
+    fn status(&self) -> vikram_runtime::types::RuntimeStatus {
+        match self {
+            Self::Local(handle) => handle.status(),
+            Self::Hub(client) => match client.status() {
+                Ok(status) => status,
+                Err(err) if hub_route_not_found(&err) => self.snapshot().status,
+                Err(err) => vikram_runtime::types::RuntimeStatus::Error(err),
+            },
+        }
+    }
+
+    /// How many sessions are live. Locally that is the sessions map's
+    /// length; over the hub the catalogue's open rows are the live set (its
+    /// own fallback already maps snapshot sessions to open rows).
+    fn session_count(&self) -> usize {
+        match self {
+            Self::Local(handle) => handle.session_count(),
+            Self::Hub(_) => self
+                .session_catalogue()
+                .iter()
+                .filter(|session| session.open)
+                .count(),
+        }
+    }
+
+    /// The pending approvals alone, never cloning a transcript to reach
+    /// them. Over the hub the approvals route serves them; only an older
+    /// hub without the route falls back to the full snapshot's field.
+    fn approvals(&self) -> Vec<vikram_runtime::types::ApprovalPrompt> {
+        match self {
+            Self::Local(handle) => handle.approvals(),
+            Self::Hub(client) => match client.approvals() {
+                Ok(rows) => rows
+                    .into_iter()
+                    .map(|row| vikram_runtime::types::ApprovalPrompt {
+                        approval: row.approval,
+                        session: row.session,
+                        verb: row.verb,
+                        resource: row.resource,
+                        reason: row.reason,
+                        amendment: row.amendment,
+                        preview: row.preview,
+                    })
+                    .collect(),
+                Err(err) if hub_route_not_found(&err) => self.snapshot().approvals,
+                Err(_) => Vec::new(),
+            },
+        }
+    }
+
+    /// The workspace root alone, never cloning a transcript to reach it.
+    /// Over the hub the slim workspace route serves it; only an older hub
+    /// without the route falls back to the full snapshot's field.
+    fn workspace_root(&self) -> std::path::PathBuf {
+        match self {
+            Self::Local(handle) => handle.workspace_root(),
+            Self::Hub(client) => match client.workspace_root() {
+                Ok(root) => root,
+                Err(err) if hub_route_not_found(&err) => self.snapshot().workspace_root,
+                Err(_) => self.config().workspace_root(),
+            },
         }
     }
 
@@ -3268,7 +3367,7 @@ fn open_panel(handle: &TuiBackend, app: &mut App, kind: PickerKind) {
             app.open_picker(picker);
         }
         PickerKind::Skill => {
-            let snapshot = handle.snapshot();
+            let metrics = handle.metrics();
             let skills = handle.skill_list();
             // The counts and the `read on demand` reassurance are a header, not rows. As rows they
             // were counted and selectable: an empty panel reported two skills it did not have, and
@@ -3291,12 +3390,12 @@ fn open_panel(handle: &TuiBackend, app: &mut App, kind: PickerKind) {
             let note = if skills.is_empty() {
                 format!(
                     "no skill directories found · {} discovered · {} loaded this turn",
-                    snapshot.metrics.skills_discovered, snapshot.metrics.skills_loaded
+                    metrics.skills_discovered, metrics.skills_loaded
                 )
             } else {
                 format!(
                     "{} discovered · {} loaded this turn · bodies are read on demand, never scanned",
-                    snapshot.metrics.skills_discovered, snapshot.metrics.skills_loaded
+                    metrics.skills_discovered, metrics.skills_loaded
                 )
             };
             app.open_picker(Picker::new(kind, "Skills", items).with_note(note));
@@ -3554,12 +3653,12 @@ fn open_panel(handle: &TuiBackend, app: &mut App, kind: PickerKind) {
             });
         }
         PickerKind::Status => {
-            let snapshot = handle.snapshot();
-            let metrics = snapshot.metrics.clone();
+            let metrics = handle.metrics();
+            let approvals = handle.approvals();
             let mut items = vec![
                 PickerItem::new(
                     "runtime",
-                    snapshot.status.label().to_owned(),
+                    handle.status().label().to_owned(),
                     "runtime".to_owned(),
                 ),
                 PickerItem::new(
@@ -3577,12 +3676,12 @@ fn open_panel(handle: &TuiBackend, app: &mut App, kind: PickerKind) {
                 ),
                 PickerItem::new(
                     "sessions",
-                    format!("{}", snapshot.sessions.len()),
+                    format!("{}", handle.session_count()),
                     "sessions".to_owned(),
                 ),
                 PickerItem::new(
                     "bots",
-                    format!("{}", snapshot.bots.len()),
+                    format!("{}", handle.bot_snapshots().len()),
                     "bots".to_owned(),
                 ),
                 PickerItem::new(
@@ -3601,7 +3700,7 @@ fn open_panel(handle: &TuiBackend, app: &mut App, kind: PickerKind) {
                     "plugins".to_owned(),
                 ),
             ];
-            if snapshot.approvals.is_empty() {
+            if approvals.is_empty() {
                 items.push(PickerItem::new(
                     "approvals",
                     "nothing waiting".to_owned(),
@@ -3610,14 +3709,14 @@ fn open_panel(handle: &TuiBackend, app: &mut App, kind: PickerKind) {
             } else {
                 items.push(PickerItem::new(
                     "approvals",
-                    format!("{} waiting", snapshot.approvals.len()),
+                    format!("{} waiting", approvals.len()),
                     "approvals".to_owned(),
                 ));
             }
             app.open_picker(Picker::new(kind, "Status", items));
         }
         PickerKind::Usage => {
-            let metrics = handle.snapshot().metrics;
+            let metrics = handle.metrics();
             let mut items = Vec::new();
             if let Some(view) = app.display_session() {
                 items.push(PickerItem::new(
@@ -3667,7 +3766,7 @@ fn open_panel(handle: &TuiBackend, app: &mut App, kind: PickerKind) {
             app.open_picker(Picker::new(kind, "Usage", items).with_note(note));
         }
         PickerKind::Context => {
-            let metrics = handle.snapshot().metrics;
+            let metrics = handle.metrics();
             let mut note: Option<String> = None;
             let mut items = vec![PickerItem::new(
                 "used",
@@ -3791,7 +3890,6 @@ fn open_panel(handle: &TuiBackend, app: &mut App, kind: PickerKind) {
             app.open_picker(Picker::new(kind, "Doctor", items).with_note(summary));
         }
         PickerKind::Version => {
-            let snapshot = handle.snapshot();
             let items = vec![
                 PickerItem::new(
                     format!("vikram {}", env!("CARGO_PKG_VERSION")),
@@ -3799,7 +3897,7 @@ fn open_panel(handle: &TuiBackend, app: &mut App, kind: PickerKind) {
                     "version".to_owned(),
                 ),
                 PickerItem::new(
-                    format!("workspace: {}", snapshot.workspace_root.display()),
+                    format!("workspace: {}", handle.workspace_root().display()),
                     String::new(),
                     "workspace".to_owned(),
                 ),
@@ -3807,9 +3905,9 @@ fn open_panel(handle: &TuiBackend, app: &mut App, kind: PickerKind) {
             app.open_picker(Picker::new(kind, "Version", items));
         }
         PickerKind::Approvals => {
-            let snapshot = handle.snapshot();
+            let approvals = handle.approvals();
             let mut items = Vec::new();
-            for approval in &snapshot.approvals {
+            for approval in &approvals {
                 items.push(PickerItem::new(
                     approval.verb.clone(),
                     approval.resource.clone(),
@@ -5561,5 +5659,14 @@ mod tests {
             ..Config::default()
         };
         assert!(suggested_models_from(&entries, &unknown).is_empty());
+    }
+
+    #[test]
+    fn only_a_missing_route_counts_as_a_hub_route_not_found() {
+        assert!(hub_route_not_found(
+            "the hub answered 404: no route for GET /link/metrics"
+        ));
+        assert!(!hub_route_not_found("the hub answered 401: unknown token"));
+        assert!(!hub_route_not_found("cannot connect to the hub: refused"));
     }
 }
