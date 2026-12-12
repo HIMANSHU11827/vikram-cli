@@ -48,13 +48,13 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use crate::event::{MessageEvent, MessageType, Platform, SessionSource, platform_names};
+use crate::helpers::{body_excerpt, sanitize_part_token};
 use crate::platform::{
     ChatInfo, MediaKind, MediaSource, OutboundMedia, PlatformAdapter, SendResult,
 };
 use crate::transport::{HttpRequest, HttpResponse, SharedTransport, TransportError};
 
 /// Characters of an error body kept in a [`SendResult::error`] message.
-const BODY_EXCERPT_CHARS: usize = 200;
 
 /// Largest attachment this adapter uploads.
 ///
@@ -66,7 +66,6 @@ const MAX_ATTACHMENT_BYTES: usize = 100 * 1024 * 1024;
 
 /// Longest filename or content type kept from a caller value, so one absurd string cannot bloat a
 /// multipart part header.
-const MAX_PART_TOKEN_CHARS: usize = 200;
 
 /// The BlueBubbles form field carrying the uploaded file (`files={"attachment": ...}`,
 /// `adapter.py:407`).
@@ -422,19 +421,6 @@ fn bluebubbles_platform() -> Platform {
     Platform::new(platform_names::BLUEBUBBLES).expect("bluebubbles is a known platform name")
 }
 
-/// A short single-line excerpt of a response body for error messages.
-fn body_excerpt(body: &str) -> String {
-    let text = body.trim();
-    if text.is_empty() {
-        return "<empty body>".to_string();
-    }
-    let mut excerpt: String = text.chars().take(BODY_EXCERPT_CHARS).collect();
-    if text.chars().count() > BODY_EXCERPT_CHARS {
-        excerpt.push('…');
-    }
-    excerpt
-}
-
 /// A send the server accepted but did not identify. Reported as delivered without a message id so
 /// the delivery ledger never resends it blind.
 fn delivered_without_id() -> SendResult {
@@ -548,18 +534,6 @@ fn attachment_mime(media: &OutboundMedia) -> String {
 /// The last segment of an already-single-line path (`/tmp/x.png` → `x.png`).
 fn last_path_segment(raw: &str) -> &str {
     raw.rsplit(['/', '\\']).next().unwrap_or(raw)
-}
-
-/// Make a caller string safe to interpolate into a `Content-Disposition` / `Content-Type` part
-/// header: no CR/LF (header injection), no quote or backslash (parameter breakout), no other
-/// control character, and no unbounded length.
-fn sanitize_part_token(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|ch| !ch.is_control() && *ch != '"' && *ch != '\\')
-        .take(MAX_PART_TOKEN_CHARS)
-        .collect();
-    cleaned.trim().to_string()
 }
 
 /// Whole seconds since the Unix epoch in nanoseconds; `0` when the clock is unavailable or
@@ -934,6 +908,7 @@ impl PlatformAdapter for BlueBubblesAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::helpers::MAX_PART_TOKEN_CHARS;
     use crate::transport::{HttpMethod, Transport};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex, MutexGuard};

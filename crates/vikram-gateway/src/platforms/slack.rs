@@ -37,7 +37,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::event::MessageEvent;
-use crate::helpers::{codepoint_len, truncate_message};
+use crate::helpers::{codepoint_len, sanitize_part_token, truncate_message};
 use crate::platform::{
     ChatInfo, MediaKind, MediaSource, OutboundMedia, PlatformAdapter, SendResult,
 };
@@ -1058,17 +1058,6 @@ fn default_media_attachment(kind: MediaKind) -> (&'static str, &'static str) {
         MediaKind::Audio => ("audio.mp3", "audio/mpeg"),
         MediaKind::Document => ("attachment.bin", "application/octet-stream"),
     }
-}
-
-/// Make a caller string safe to interpolate into a part header: no CR/LF (header injection), no
-/// quote or backslash (parameter breakout), no other control characters, no unbounded length.
-fn sanitize_part_token(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|ch| !ch.is_control() && *ch != '"' && *ch != '\\')
-        .take(MAX_FILENAME_CHARS)
-        .collect();
-    cleaned.trim().to_string()
 }
 
 /// Filename sent as `files.getUploadURLExternal`'s `filename` and as the upload part's filename.

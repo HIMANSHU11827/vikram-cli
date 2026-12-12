@@ -24,7 +24,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::event::{MessageEvent, MessageType, Platform, SessionSource};
-use crate::helpers::{codepoint_len, truncate_message};
+use crate::helpers::{codepoint_len, sanitize_part_token, truncate_message};
 use crate::platform::{
     ChatInfo, MediaKind, MediaSource, OutboundMedia, PlatformAdapter, SendResult,
 };
@@ -46,7 +46,6 @@ pub const MAX_DOCUMENT_BYTES: usize = 100 * 1024 * 1024;
 
 /// Longest filename or content type kept from a caller value, so one absurd string cannot bloat a
 /// multipart part header.
-const MAX_PART_TOKEN_CHARS: usize = 200;
 
 pub struct WhatsAppCloudAdapter {
     transport: SharedTransport,
@@ -780,18 +779,6 @@ fn default_media_file(kind: MediaKind) -> (&'static str, &'static str) {
         MediaKind::Audio => ("audio.mp3", "audio/mpeg"),
         MediaKind::Document => ("attachment.bin", "application/octet-stream"),
     }
-}
-
-/// Make a caller string safe to interpolate into a `Content-Disposition` / `Content-Type` part
-/// header: no CR/LF (header injection), no quote or backslash (parameter breakout), no other
-/// control character, and no unbounded length.
-fn sanitize_part_token(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|ch| !ch.is_control() && *ch != '"' && *ch != '\\')
-        .take(MAX_PART_TOKEN_CHARS)
-        .collect();
-    cleaned.trim().to_string()
 }
 
 /// A fresh `multipart/form-data` boundary for one upload.

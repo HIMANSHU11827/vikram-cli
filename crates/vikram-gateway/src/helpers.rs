@@ -20,6 +20,8 @@
 //! lines this module synthesizes. The only content the chunker may drop is blank lines that would
 //! otherwise open a chunk, and the single whitespace character a hard split breaks on.
 
+use crate::platform::SendResult;
+
 /// Python `len()` measurement: Unicode scalar values. The hermes default for `message_len_fn`.
 pub fn codepoint_len(text: &str) -> usize {
     text.chars().count()
@@ -1558,4 +1560,50 @@ mod tests {
             assert_eq!(atoms.concat(), text);
         }
     }
+}
+
+/// Characters of a response body quoted in an error message: enough to recognise the server's
+/// answer, short enough to stay one line.
+pub(crate) const BODY_EXCERPT_CHARS: usize = 200;
+
+/// A one-line excerpt of a response body, for an error message. An empty body says so rather
+/// than looking like an excerpt that trimmed to nothing.
+pub(crate) fn body_excerpt(body: &str) -> String {
+    let text = body.trim();
+    if text.is_empty() {
+        return "<empty body>".to_string();
+    }
+    let mut excerpt: String = text.chars().take(BODY_EXCERPT_CHARS).collect();
+    if text.chars().count() > BODY_EXCERPT_CHARS {
+        excerpt.push('…');
+    }
+    excerpt
+}
+
+/// The most characters a platform's opaque part token may keep.
+pub(crate) const MAX_PART_TOKEN_CHARS: usize = 200;
+
+/// A platform-supplied token (a filename, a message id) reduced to one safe line: no control
+/// characters, no quote or backslash that would break the header or JSON field carrying it.
+pub(crate) fn sanitize_part_token(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| !ch.is_control() && *ch != '"' && *ch != '\\')
+        .take(MAX_PART_TOKEN_CHARS)
+        .collect();
+    cleaned.trim().to_string()
+}
+
+/// Record which parts of a multi-part send landed, so a partial success reads as one.
+pub(crate) fn mark_partial(
+    mut result: SendResult,
+    delivered: &[String],
+    total: usize,
+) -> SendResult {
+    if delivered.is_empty() {
+        return result;
+    }
+    result = result.with_partial_overflow(delivered.len() as u32, total as u32);
+    result.continuation_message_ids = delivered.to_vec();
+    result
 }

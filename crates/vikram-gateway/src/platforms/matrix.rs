@@ -57,7 +57,7 @@ use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
 use crate::event::{MessageEvent, MessageType, Platform, SessionSource, platform_names};
-use crate::helpers::{codepoint_len, truncate_message};
+use crate::helpers::{body_excerpt, codepoint_len, truncate_message};
 use crate::platform::{
     ChatInfo, MediaKind, MediaSource, OutboundMedia, PlatformAdapter, SendResult,
 };
@@ -85,7 +85,6 @@ pub const MAX_MESSAGE_LENGTH: usize = 8000;
 const TYPING_TIMEOUT_MS: u32 = 30_000;
 
 /// Characters of an error body kept in a [`SendResult::error`] / `Err` message.
-const BODY_EXCERPT_CHARS: usize = 200;
 
 /// `m.room.message` msgtype for plain text; the only msgtype this adapter sends.
 const MSGTYPE_TEXT: &str = "m.text";
@@ -622,19 +621,6 @@ fn percent_encode(value: &str) -> String {
         }
     }
     out
-}
-
-/// A short single-line excerpt of a response body for error messages.
-fn body_excerpt(body: &str) -> String {
-    let text = body.trim();
-    if text.is_empty() {
-        return "<empty body>".to_string();
-    }
-    let mut excerpt: String = text.chars().take(BODY_EXCERPT_CHARS).collect();
-    if text.chars().count() > BODY_EXCERPT_CHARS {
-        excerpt.push('…');
-    }
-    excerpt
 }
 
 /// `event_id` of a send/sync payload when it is a non-blank string.

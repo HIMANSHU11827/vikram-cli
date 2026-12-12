@@ -47,7 +47,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::event::{MessageEvent, MessageType, Platform, SessionSource, platform_names};
-use crate::helpers::truncate_message;
+use crate::helpers::{mark_partial, truncate_message};
 use crate::platform::{
     ChatInfo, MediaKind, MediaSource, OutboundMedia, PlatformAdapter, SendResult, utf16_len,
 };
@@ -1074,17 +1074,6 @@ fn draft_text_within_cap(content: &str) -> Option<String> {
     truncate_message(content, MAX_MESSAGE_LENGTH, utf16_len)
         .into_iter()
         .next()
-}
-
-/// Attach the ids of an already-delivered head to a failure so a retry sends only the tail
-/// (`_with_partial_send`).
-fn mark_partial(mut result: SendResult, delivered: &[String], total: usize) -> SendResult {
-    if delivered.is_empty() {
-        return result;
-    }
-    result = result.with_partial_overflow(delivered.len() as u32, total as u32);
-    result.continuation_message_ids = delivered.to_vec();
-    result
 }
 
 /// `message_id` as a number when it parses (the Bot API documents integers), else as the string the

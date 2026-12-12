@@ -36,7 +36,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::event::{MessageEvent, MessageType, Platform, SessionSource, platform_names};
-use crate::helpers::{codepoint_len, truncate_message};
+use crate::helpers::{codepoint_len, mark_partial, truncate_message};
 use crate::platform::{ChatInfo, PlatformAdapter, SendResult};
 use crate::transport::{HttpRequest, SharedTransport};
 
@@ -397,17 +397,6 @@ fn shortened(text: &str, limit: usize) -> String {
     let mut out: String = text.chars().take(limit).collect();
     out.push('…');
     out
-}
-
-/// Attach the ids of an already-delivered head (and the `partial_overflow` marker) to a failure, so
-/// a retry only sends the tail.
-fn mark_partial(mut result: SendResult, delivered: &[String], total: usize) -> SendResult {
-    if delivered.is_empty() {
-        return result;
-    }
-    result = result.with_partial_overflow(delivered.len() as u32, total as u32);
-    result.continuation_message_ids = delivered.to_vec();
-    result
 }
 
 /// The gateway's platform handle for this adapter. The constant is a fixed non-empty name, so the

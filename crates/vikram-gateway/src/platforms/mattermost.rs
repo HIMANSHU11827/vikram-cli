@@ -50,7 +50,7 @@ use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::event::{MessageEvent, Platform, SessionSource, platform_names};
-use crate::helpers::{codepoint_len, truncate_message};
+use crate::helpers::{body_excerpt, codepoint_len, sanitize_part_token, truncate_message};
 use crate::platform::{
     ChatInfo, MediaKind, MediaSource, OutboundMedia, PlatformAdapter, SendResult,
 };
@@ -83,7 +83,6 @@ pub const MAX_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
 const MAX_FILENAME_CHARS: usize = 200;
 
 /// Characters of an error body kept in a [`SendResult::error`] message.
-const BODY_EXCERPT_CHARS: usize = 200;
 
 /// Mattermost platform adapter speaking REST v4 with a bot or personal-access token.
 ///
@@ -328,19 +327,6 @@ fn chat_type_for(code: Option<&str>) -> &'static str {
     }
 }
 
-/// A short single-line excerpt of a response body for error messages.
-fn body_excerpt(body: &str) -> String {
-    let text = body.trim();
-    if text.is_empty() {
-        return "<empty body>".to_string();
-    }
-    let mut excerpt: String = text.chars().take(BODY_EXCERPT_CHARS).collect();
-    if text.chars().count() > BODY_EXCERPT_CHARS {
-        excerpt.push('…');
-    }
-    excerpt
-}
-
 /// Mattermost's machine-readable error id from a decoded body
 /// (`{"id": "api.context.429", "message": "...", "status_code": 429}`).
 fn error_id(decoded: Option<&Value>) -> Option<&str> {
@@ -432,18 +418,6 @@ fn default_media_file(kind: MediaKind) -> (&'static str, &'static str) {
         MediaKind::Audio => ("audio.mp3", "audio/mpeg"),
         MediaKind::Document => ("attachment.bin", "application/octet-stream"),
     }
-}
-
-/// Make a caller string safe to interpolate into a `Content-Disposition` / `Content-Type` part
-/// header: no CR/LF (header injection), no quote or backslash (parameter breakout), no other
-/// control characters, and no unbounded length.
-fn sanitize_part_token(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|ch| !ch.is_control() && *ch != '"' && *ch != '\\')
-        .take(MAX_FILENAME_CHARS)
-        .collect();
-    cleaned.trim().to_string()
 }
 
 /// A fresh `multipart/form-data` boundary for one upload.

@@ -39,7 +39,7 @@ use async_trait::async_trait;
 use serde_json::{Map, Value};
 
 use crate::event::{MessageEvent, Platform, SessionSource};
-use crate::helpers::{codepoint_len, truncate_message};
+use crate::helpers::{body_excerpt, codepoint_len, mark_partial, truncate_message};
 use crate::platform::{ChatInfo, PlatformAdapter, SendResult};
 use crate::transport::{HttpRequest, HttpResponse, SharedTransport, TransportError};
 
@@ -74,7 +74,6 @@ const POLL_SINCE_ALL: &str = "all";
 const CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 
 /// Characters of an error body kept in a [`SendResult::error`] / poll error message.
-const BODY_EXCERPT_CHARS: usize = 200;
 
 /// ntfy platform adapter: HTTP publish out, JSON poll in.
 ///
@@ -477,19 +476,6 @@ fn tags_header(value: Option<&Value>) -> Option<String> {
     }
 }
 
-/// A short single-line excerpt of a response body for error text.
-fn body_excerpt(body: &str) -> String {
-    let text = body.trim();
-    if text.is_empty() {
-        return "<empty body>".to_string();
-    }
-    let mut excerpt: String = text.chars().take(BODY_EXCERPT_CHARS).collect();
-    if text.chars().count() > BODY_EXCERPT_CHARS {
-        excerpt.push('…');
-    }
-    excerpt
-}
-
 /// Map a non-2xx ntfy response onto a classified [`SendResult`].
 ///
 /// `429` → `rate_limited` (retryable, with the server's `Retry-After`), `401`/`403` → `forbidden`,
@@ -514,17 +500,6 @@ fn classify_failure(response: &HttpResponse) -> SendResult {
 /// (`transient`).
 fn transient_failure(err: &TransportError) -> SendResult {
     SendResult::failed(format!("ntfy transport error: {err}"), Some("transient")).retryable(None)
-}
-
-/// Attach the ids of an already-published head to a failure so a retry sends only the tail
-/// (hermes `_with_partial_send`).
-fn mark_partial(mut result: SendResult, delivered: &[String], total: usize) -> SendResult {
-    if delivered.is_empty() {
-        return result;
-    }
-    result = result.with_partial_overflow(delivered.len() as u32, total as u32);
-    result.continuation_message_ids = delivered.to_vec();
-    result
 }
 
 /// A successful publish whose response carried no id: still a success, with no `message_id` to

@@ -59,7 +59,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::event::{MessageEvent, Platform, SessionSource};
-use crate::helpers::{codepoint_len, truncate_message};
+use crate::helpers::{body_excerpt, codepoint_len, sanitize_part_token, truncate_message};
 use crate::platform::{
     ChatInfo, MediaKind, MediaSource, OutboundMedia, PlatformAdapter, SendResult,
 };
@@ -92,7 +92,6 @@ const USER_AGENT: &str = concat!(
 );
 
 /// Characters of an error body kept in a [`SendResult::error`] message.
-const BODY_EXCERPT_CHARS: usize = 200;
 
 /// Discord's documented answer for both reaction routes: `204 No Content`, with no body.
 ///
@@ -292,19 +291,6 @@ fn reaction_succeeded(result: Result<HttpResponse, TransportError>) -> bool {
     matches!(result, Ok(response) if response.status == DISCORD_REACTION_SUCCESS_STATUS)
 }
 
-/// A short single-line excerpt of a response body for error messages.
-fn body_excerpt(body: &str) -> String {
-    let text = body.trim();
-    if text.is_empty() {
-        return "<empty body>".to_string();
-    }
-    let mut excerpt: String = text.chars().take(BODY_EXCERPT_CHARS).collect();
-    if text.chars().count() > BODY_EXCERPT_CHARS {
-        excerpt.push('…');
-    }
-    excerpt
-}
-
 /// Discord's machine-readable error code from a decoded body (`50035` = invalid form body).
 fn error_code(body: Option<&Value>) -> Option<i64> {
     body?.get("code")?.as_i64()
@@ -401,18 +387,6 @@ fn default_media_attachment(kind: MediaKind) -> (&'static str, &'static str) {
 
 /// Longest filename kept from a caller value, so one absurd name cannot bloat a part header.
 const MAX_FILENAME_CHARS: usize = 200;
-
-/// Make a caller string safe to interpolate into a `Content-Disposition` / `Content-Type` part
-/// header: no CR/LF (header injection), no quote or backslash (parameter breakout), no other
-/// control characters, and no unbounded length.
-fn sanitize_part_token(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|ch| !ch.is_control() && *ch != '"' && *ch != '\\')
-        .take(MAX_FILENAME_CHARS)
-        .collect();
-    cleaned.trim().to_string()
-}
 
 /// A fresh `multipart/form-data` boundary for one upload.
 ///

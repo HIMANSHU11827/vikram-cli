@@ -54,7 +54,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use crate::event::{MessageEvent, MessageType, Platform, SessionSource};
-use crate::helpers::{codepoint_len, truncate_message};
+use crate::helpers::{codepoint_len, mark_partial, truncate_message};
 use crate::platform::{
     ChatInfo, MediaKind, MediaSource, OutboundMedia, PlatformAdapter, SendResult,
 };
@@ -639,17 +639,6 @@ fn success_without_id() -> SendResult {
         message_id: None,
         ..SendResult::ok(String::new())
     }
-}
-
-/// Attach the ids of an already-delivered head to a failure so a retry sends only the tail
-/// (`_with_partial_send`).
-fn mark_partial(mut result: SendResult, delivered: &[String], total: usize) -> SendResult {
-    if delivered.is_empty() {
-        return result;
-    }
-    result = result.with_partial_overflow(delivered.len() as u32, total as u32);
-    result.continuation_message_ids = delivered.to_vec();
-    result
 }
 
 /// The display name of a profile (`displayName`), group (`groupName`) or room (`roomName`) body.

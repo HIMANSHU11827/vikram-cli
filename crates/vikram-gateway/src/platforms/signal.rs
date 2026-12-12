@@ -44,7 +44,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::event::{MessageEvent, MessageType, Platform, SessionSource, platform_names};
-use crate::helpers::truncate_message;
+use crate::helpers::{body_excerpt, mark_partial, truncate_message};
 use crate::platform::{
     ChatInfo, MediaKind, MediaSource, OutboundMedia, PlatformAdapter, SendResult, utf16_len,
 };
@@ -66,7 +66,6 @@ pub const SIGNAL_MAX_ATTACHMENT_SIZE: usize = 100 * 1024 * 1024;
 pub const SIGNAL_MAX_ATTACHMENTS_PER_MSG: usize = 32;
 
 /// Characters of an error body kept in a [`SendResult::error`] message.
-const BODY_EXCERPT_CHARS: usize = 200;
 
 /// Longest attachment filename kept after sanitising, in characters. Long enough for a real name,
 /// short enough that the staging path stays well inside every common `PATH_MAX`.
@@ -906,19 +905,6 @@ fn number_field(value: &Value, key: &str) -> Option<i64> {
     }
 }
 
-/// A short single-line excerpt of a response body for error messages.
-fn body_excerpt(body: &str) -> String {
-    let text = body.trim();
-    if text.is_empty() {
-        return "<empty body>".to_string();
-    }
-    let mut excerpt: String = text.chars().take(BODY_EXCERPT_CHARS).collect();
-    if text.chars().count() > BODY_EXCERPT_CHARS {
-        excerpt.push('…');
-    }
-    excerpt
-}
-
 /// Map a non-2xx `signal-cli-rest-api` response onto the send failure taxonomy.
 ///
 /// 429 → `rate_limited` (retryable, carrying the server's `Retry-After`), 401/403 → `forbidden`,
@@ -948,17 +934,6 @@ fn transport_failure(err: &TransportError) -> SendResult {
     SendResult::failed(format!("signal transport error: {err}"), Some("transient")).retryable(None)
 }
 
-/// Attach the timestamps of already-delivered chunks to a failure so a retry sends only the tail
-/// (`_with_partial_send` in the Telegram adapter uses the same marker).
-fn mark_partial(mut result: SendResult, delivered: &[String], total: usize) -> SendResult {
-    if delivered.is_empty() {
-        return result;
-    }
-    result = result.with_partial_overflow(delivered.len() as u32, total as u32);
-    result.continuation_message_ids = delivered.to_vec();
-    result
-}
-
 /// The gateway's platform handle for this adapter. The constant is a fixed non-empty name, so the
 /// fallback arm is unreachable and exists only to keep this function panic-free.
 fn signal_platform() -> Platform {
@@ -971,6 +946,7 @@ fn signal_platform() -> Platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::helpers::BODY_EXCERPT_CHARS;
     use crate::transport::{HttpMethod, HttpResponse, Transport, TransportError};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex, MutexGuard};
