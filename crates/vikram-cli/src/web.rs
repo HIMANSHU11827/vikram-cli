@@ -2016,6 +2016,21 @@ fn spawn_pty(
     // silently turn the account's own hub off.
     command.env_remove("VIKRAM_LINK_TOKEN");
     command.env_remove("VIKRAM_HUB");
+    // These carry the machine's permission floor, not a credential: a host that forbade a
+    // posture or pointed at its own requirements file must keep that floor for browser users
+    // too, or an account's copied config could re-open a mode the operator banned.
+    for name in [
+        "VIKRAM_DISABLE_BYPASS",
+        "VIKRAM_DISABLE_YOLO",
+        "VIKRAM_DISABLE_AUTO_APPROVE",
+        "VIKRAM_DISABLE_ALWAYS_ALLOW",
+        "VIKRAM_ALLOWED_MODES",
+        "VIKRAM_REQUIREMENTS",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
     command.cwd(home.join("workspace"));
     let child = pair
         .slave

@@ -69,6 +69,10 @@ OS users cannot read them. An account's terminal also does not inherit the opera
 `VIKRAM_LINK_TOKEN` or `VIKRAM_HUB` switch: it may not reach the operator's hub credential, and a
 stray switch in the server's environment cannot turn the account's own hub off.
 
+The machine's permission floor is forwarded to every account terminal: `VIKRAM_DISABLE_BYPASS`,
+`VIKRAM_DISABLE_AUTO_APPROVE`, `VIKRAM_DISABLE_ALWAYS_ALLOW`, `VIKRAM_ALLOWED_MODES` and
+`VIKRAM_REQUIREMENTS`, so a host that banned a posture keeps it banned for browser users too.
+
 The copied config is pinned to the account's own `workspace/` on every spawn. Without that, an
 absolute `workspace_root` in the operator's config (or a `.git` above `accounts/`, which project
 root detection would climb to) would put every account in one shared tree regardless of its working
