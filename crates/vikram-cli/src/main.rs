@@ -3207,6 +3207,81 @@ fn entity_set_status(store: &Store, id: &str, enabled: bool) -> Result<(), Strin
     Ok(())
 }
 
+/// `vikram hive run` on the hosting runtime: start the run there and follow it on the hub's
+/// event stream until it settles, then print the rows it added — the same transcript lines a
+/// direct run prints, read back from the run's record once the stream says it landed. The
+/// stream's notices carry no transcript text (they reach every tier that can open the
+/// stream), so they are the progress signal and `hive_run_get` is the output; the periodic
+/// re-read also covers a lagged or closed stream, which must not leave a finished run
+/// looking endless. Blocking throughout — the caller runs this off the async runtime.
+fn hive_run_via_hub(
+    client: &vikram_link::local::Client,
+    hive: &vikram_contracts::HiveId,
+    message: &str,
+    parallel: bool,
+) -> Result<(), String> {
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::{Duration, Instant};
+    use vikram_link::local::{HiveRunNotice, hive_run_notice};
+    use vikram_link::wire::EventKind;
+
+    // Subscribe before starting the run, so its notices cannot land before we are listening.
+    let events = client.events()?;
+    let started = client.hive_run(hive, message, parallel)?;
+    eprintln!(
+        "[vikram] hive run {} started for hive {}",
+        started.run, hive
+    );
+    let mut stream_dead = false;
+    let mut last_poll: Option<Instant> = None;
+    loop {
+        let mut check_now = stream_dead;
+        match events.recv_timeout(Duration::from_millis(250)) {
+            Ok(wire) => match &wire.event {
+                EventKind::Notice { text, .. } => match hive_run_notice(text, &started.run) {
+                    Some(HiveRunNotice::Finished) => check_now = true,
+                    Some(HiveRunNotice::Failed) => {
+                        return Err(client
+                            .hive_run_get(&started.run)
+                            .ok()
+                            .and_then(|status| status.error)
+                            .unwrap_or_else(|| "hive run failed on the hub".to_owned()));
+                    }
+                    Some(HiveRunNotice::Started) | None => {}
+                },
+                EventKind::Lagged { .. } => check_now = true,
+                _ => {}
+            },
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => stream_dead = true,
+        }
+        let due = last_poll.is_none_or(|at| at.elapsed() >= Duration::from_secs(1));
+        if check_now || due {
+            last_poll = Some(Instant::now());
+            match client.hive_run_get(&started.run) {
+                Ok(status) if status.status == "finished" => {
+                    for m in &status.messages {
+                        println!("[{}] {}: {}", m.ts_ms, m.sender, m.content);
+                    }
+                    return Ok(());
+                }
+                Ok(status) if status.status == "failed" => {
+                    return Err(status
+                        .error
+                        .unwrap_or_else(|| "hive run failed on the hub".to_owned()));
+                }
+                Ok(_) => {}
+                Err(err) if stream_dead => {
+                    return Err(format!(
+                        "the hub event stream ended and the hive run's outcome cannot be read: {err}"
+                    ));
+                }
+                Err(_) => {}
+            }
+        }
+    }
+}
+
 async fn hive(action: HiveAction) -> Result<(), String> {
     let store = open_store()?;
     match action {
@@ -3339,20 +3414,31 @@ async fn hive(action: HiveAction) -> Result<(), String> {
             message,
             parallel,
         } => {
-            // Run requires a live runtime/provider; use the runtime handle.
-            let rt = vikram_runtime::Runtime::start(
-                vikram_runtime::Config::load().map_err(|e| e.to_string())?,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-            let handle = rt.handle();
             let hid = vikram_contracts::HiveId::new(hive);
-            let transcript = handle
-                .hive_run(&hid, &message, parallel)
+            // A live hub owns this machine's runtime: run there instead of booting a second
+            // one here, whose provider would drift from the host's. With no hub live (or
+            // `VIKRAM_HUB=0`) this stays the direct boot it always was.
+            if let Some(client) = crate::hub::attach() {
+                tokio::task::spawn_blocking(move || {
+                    hive_run_via_hub(&client, &hid, &message, parallel)
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+            } else {
+                // Run requires a live runtime/provider; use the runtime handle.
+                let rt = vikram_runtime::Runtime::start(
+                    vikram_runtime::Config::load().map_err(|e| e.to_string())?,
+                )
                 .await
                 .map_err(|e| e.to_string())?;
-            for m in transcript {
-                println!("[{}] {}: {}", m.ts_ms, m.sender, m.content);
+                let handle = rt.handle();
+                let transcript = handle
+                    .hive_run(&hid, &message, parallel)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                for m in transcript {
+                    println!("[{}] {}: {}", m.ts_ms, m.sender, m.content);
+                }
             }
         }
         HiveAction::Rm { id } => {
