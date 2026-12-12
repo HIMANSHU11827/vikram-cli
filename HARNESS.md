@@ -101,6 +101,16 @@ budget runs out. Evidence must post-date the last edit.
 
 User -> Vikram -> (direct | agent delegation | bot invocation | hive | worker) -> result -> user.
 
+## Local hub
+
+One live runtime serves every surface on the machine. A long-lived surface (the TUI, a
+standalone companion, `link serve`) hosts it on loopback and publishes
+`$VIKRAM_HOME/hub.json` (0600, per-run secret); other surfaces — `chat`, the companion, the
+gateway, `acp serve`, and a second TUI only via explicit `tui --attach` — discover it, prove
+it with an authenticated ping, and run their turns on that runtime over the `vikram-link`
+routes instead of booting their own, so a turn is one turn on one journal wherever it started.
+`VIKRAM_HUB=0` opts out of hosting and attaching. See `docs/always-on.md`.
+
 ## CLI Commands
 
 `tui` (default), `chat`, `steer`, `sessions`, `project`, `workspace`, `files`, `bots`, `config`,
