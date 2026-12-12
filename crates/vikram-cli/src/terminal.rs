@@ -38,10 +38,8 @@ use vikram_voice::{VoiceConfig, VoiceSession};
 type Term = Terminal<CrosstermBackend<Stdout>>;
 
 /// The runtime behind the terminal: this process's own, or a live hub's when attached
-/// (`--attach`). The hub arm serves the conversation core (sessions, turns, approvals,
-/// questions, mode, feedback) and refuses the admin-panel breadth with a plain error the
-/// interface already reports; quitting an attached terminal detaches, never shuts the host
-/// down. See `crate::hub`.
+/// (`--attach`). Both arms serve the full method surface the interface calls; quitting an
+/// attached terminal detaches, never shuts the host down. See `crate::hub`.
 enum TuiBackend {
     Local(RuntimeHandle),
     Hub(vikram_link::local::Client),
@@ -73,12 +71,6 @@ impl TuiEvents {
             },
         }
     }
-}
-
-fn attached_unsupported<T>() -> vikram_runtime::Result<T> {
-    Err(vikram_runtime::RuntimeError::InvalidState(
-        "not available on an attached TUI".to_owned(),
-    ))
 }
 
 fn hub_err(err: String) -> vikram_runtime::RuntimeError {
@@ -570,7 +562,7 @@ impl TuiBackend {
     fn set_model(&self, session: &SessionId, model: String) -> vikram_runtime::Result<()> {
         match self {
             Self::Local(handle) => handle.set_model(session, model),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => client.set_model(session, &model).map_err(hub_err),
         }
     }
 
@@ -582,7 +574,9 @@ impl TuiBackend {
     ) -> vikram_runtime::Result<()> {
         match self {
             Self::Local(handle) => handle.set_provider(base_url, api_key_env, provider),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => client
+                .set_provider(&base_url, &api_key_env, &provider)
+                .map_err(hub_err),
         }
     }
 
@@ -602,43 +596,46 @@ impl TuiBackend {
     }
 
     fn refresh_models(&self) {
-        if let Self::Local(handle) = self {
-            handle.refresh_models();
+        match self {
+            Self::Local(handle) => handle.refresh_models(),
+            Self::Hub(client) => {
+                let _ = client.refresh_models();
+            }
         }
     }
 
     fn memory_save(&self, key: &str, value: &str, scope: &str) -> vikram_runtime::Result<()> {
         match self {
             Self::Local(handle) => handle.memory_save(key, value, scope),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => client.memory_save(key, value, scope).map_err(hub_err),
         }
     }
 
     fn memory_list_all(&self) -> vikram_runtime::Result<Vec<(String, String, String)>> {
         match self {
             Self::Local(handle) => handle.memory_list_all(),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => client.memory_list_all().map_err(hub_err),
         }
     }
 
     fn memory_delete(&self, key: &str, scope: &str) -> vikram_runtime::Result<bool> {
         match self {
             Self::Local(handle) => handle.memory_delete(key, scope),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => client.memory_delete(key, scope).map_err(hub_err),
         }
     }
 
     fn skill_list(&self) -> Vec<vikram_runtime::skills::Skill> {
         match self {
             Self::Local(handle) => handle.skill_list(),
-            Self::Hub(_) => Vec::new(),
+            Self::Hub(client) => client.skill_list().unwrap_or_default(),
         }
     }
 
     fn skill_get(&self, name: &str) -> Option<vikram_runtime::skills::Skill> {
         match self {
             Self::Local(handle) => handle.skill_get(name),
-            Self::Hub(_) => None,
+            Self::Hub(client) => client.skill_get(name).ok().flatten(),
         }
     }
 
@@ -650,117 +647,138 @@ impl TuiBackend {
     ) -> vikram_runtime::Result<()> {
         match self {
             Self::Local(handle) => handle.skill_create(name, description, body),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => client
+                .skill_create(name, description, body)
+                .map_err(hub_err),
         }
     }
 
     fn skill_rename(&self, name: &str, new_name: &str) -> vikram_runtime::Result<()> {
         match self {
             Self::Local(handle) => handle.skill_rename(name, new_name),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => client.skill_rename(name, new_name).map_err(hub_err),
         }
     }
 
     fn skill_delete(&self, name: &str) -> vikram_runtime::Result<()> {
         match self {
             Self::Local(handle) => handle.skill_delete(name),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => client.skill_delete(name).map_err(hub_err),
         }
     }
 
     fn skill_import(&self, path: &str) -> vikram_runtime::Result<()> {
         match self {
             Self::Local(handle) => handle.skill_import(path),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => client.skill_import(path).map_err(hub_err),
         }
     }
 
     fn skill_enable(&self, name: &str) -> vikram_runtime::Result<()> {
         match self {
             Self::Local(handle) => handle.skill_enable(name),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => client.skill_enable(name).map_err(hub_err),
         }
     }
 
     fn skill_disable(&self, name: &str) -> vikram_runtime::Result<()> {
         match self {
             Self::Local(handle) => handle.skill_disable(name),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => client.skill_disable(name).map_err(hub_err),
         }
     }
 
     fn plugin_install(&self, path: &std::path::Path) -> vikram_runtime::Result<String> {
         match self {
             Self::Local(handle) => handle.plugin_install(path),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => client.plugin_install(path).map_err(hub_err),
         }
     }
 
     fn plugin_uninstall(&self, id: &str) -> vikram_runtime::Result<()> {
         match self {
             Self::Local(handle) => handle.plugin_uninstall(id),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => client.plugin_uninstall(id).map_err(hub_err),
         }
     }
 
     fn plugin_set_enabled(&self, id: &str, enabled: bool) -> vikram_runtime::Result<()> {
         match self {
             Self::Local(handle) => handle.plugin_set_enabled(id, enabled),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => client.plugin_set_enabled(id, enabled).map_err(hub_err),
         }
     }
 
     fn plugin_states(&self) -> Vec<(String, String, String)> {
         match self {
             Self::Local(handle) => handle.plugin_states(),
-            Self::Hub(_) => Vec::new(),
+            Self::Hub(client) => client.plugin_states().unwrap_or_default(),
         }
     }
 
     fn tool_names(&self) -> Vec<String> {
         match self {
             Self::Local(handle) => handle.tools().names(),
-            Self::Hub(_) => Vec::new(),
+            Self::Hub(client) => client
+                .tool_specs()
+                .map(|rows| rows.into_iter().map(|(spec, _)| spec.name).collect())
+                .unwrap_or_default(),
         }
     }
 
     fn tool_is_enabled(&self, name: &str) -> bool {
         match self {
             Self::Local(handle) => handle.tools().is_enabled(name),
-            Self::Hub(_) => false,
+            Self::Hub(client) => client
+                .tool_specs()
+                .map(|rows| {
+                    rows.iter()
+                        .any(|(spec, enabled)| spec.name == name && *enabled)
+                })
+                .unwrap_or(false),
         }
     }
 
     fn tool_spec(&self, name: &str) -> Option<vikram_runtime::provider::ToolSpec> {
         match self {
             Self::Local(handle) => handle.tools().get(name).map(|tool| tool.spec().clone()),
-            Self::Hub(_) => None,
+            Self::Hub(client) => client.tool_specs().ok().and_then(|rows| {
+                rows.into_iter()
+                    .find(|(spec, _)| spec.name == name)
+                    .map(|(spec, _)| spec)
+            }),
         }
     }
 
     fn tool_enable(&self, name: &str) {
-        if let Self::Local(handle) = self {
-            handle.tools().tool_enable(name);
+        match self {
+            Self::Local(handle) => handle.tools().tool_enable(name),
+            Self::Hub(client) => {
+                let _ = client.tool_enable(name);
+            }
         }
     }
 
     fn tool_disable(&self, name: &str) {
-        if let Self::Local(handle) = self {
-            handle.tools().tool_disable(name);
+        match self {
+            Self::Local(handle) => handle.tools().tool_disable(name),
+            Self::Hub(client) => {
+                let _ = client.tool_disable(name);
+            }
         }
     }
 
     fn mcp_servers(&self) -> Vec<(String, String, usize)> {
         match self {
             Self::Local(handle) => handle.mcp_servers(),
-            Self::Hub(_) => Vec::new(),
+            Self::Hub(client) => client.mcp_servers().unwrap_or_default(),
         }
     }
 
     fn toggle_mcp_visibility(&self, server: &str) -> vikram_runtime::Result<String> {
         match self {
             Self::Local(handle) => handle.toggle_mcp_visibility(server),
-            Self::Hub(_) => attached_unsupported(),
+            Self::Hub(client) => client.toggle_mcp_visibility(server).map_err(hub_err),
         }
     }
 
@@ -910,8 +928,7 @@ async fn run_with_launch(
     if !backend.is_local() {
         app.push_notice(
             NoticeLevel::Info,
-            "attached to the hub runtime; skills, plugins, memory, tool and provider \
-             panels are unavailable while attached",
+            "attached to the hub runtime; quitting detaches without stopping it",
         );
     }
     queue_launch(&mut app, &launch);

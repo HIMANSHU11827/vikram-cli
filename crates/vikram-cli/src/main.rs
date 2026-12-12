@@ -99,7 +99,7 @@ enum Command {
         #[arg(long, conflicts_with = "session")]
         fresh: bool,
         /// Attach to the live hub runtime instead of booting a second one. Fails when no
-        /// hub is live; the conversation core works attached, admin panels do not.
+        /// hub is live.
         #[arg(long)]
         attach: bool,
     },
