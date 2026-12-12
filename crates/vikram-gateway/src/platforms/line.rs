@@ -55,6 +55,7 @@ use serde_json::{Value, json};
 
 use crate::event::{MessageEvent, MessageType, Platform, SessionSource};
 use crate::helpers::{codepoint_len, mark_partial, truncate_message};
+use crate::media_fetch::base64_encode;
 use crate::platform::{
     ChatInfo, MediaKind, MediaSource, OutboundMedia, PlatformAdapter, SendResult,
 };
@@ -892,8 +893,6 @@ fn parse_event(event: &Value) -> Option<MessageEvent> {
 // ----- webhook signature primitives -----
 
 /// Base64 alphabet (RFC 4648 §4), standard and padded — what LINE puts in `X-Line-Signature`.
-const BASE64_ALPHABET: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// SHA-256 HMAC block size in bytes.
 const HMAC_BLOCK_SIZE: usize = 64;
@@ -918,30 +917,6 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     outer.extend(key_block.iter().map(|byte| byte ^ 0x5c));
     outer.extend_from_slice(&inner_hash);
     crate::pairing::sha256::digest(&outer)
-}
-
-/// Standard padded base64 (RFC 4648 §4), implemented here because the crate adds no dependencies.
-fn base64_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
-        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(char::from(BASE64_ALPHABET[(triple >> 18) as usize & 0x3F]));
-        out.push(char::from(BASE64_ALPHABET[(triple >> 12) as usize & 0x3F]));
-        if chunk.len() > 1 {
-            out.push(char::from(BASE64_ALPHABET[(triple >> 6) as usize & 0x3F]));
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(char::from(BASE64_ALPHABET[triple as usize & 0x3F]));
-        } else {
-            out.push('=');
-        }
-    }
-    out
 }
 
 /// Compare two byte strings without an early exit, so a mismatch position is not observable

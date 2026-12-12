@@ -45,6 +45,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::event::{MessageEvent, MessageType, Platform, SessionSource, platform_names};
 use crate::helpers::{body_excerpt, mark_partial, truncate_message};
+use crate::media_fetch::base64_encode;
 use crate::platform::{
     ChatInfo, MediaKind, MediaSource, OutboundMedia, PlatformAdapter, SendResult, utf16_len,
 };
@@ -78,8 +79,6 @@ const DEFAULT_ATTACHMENT_MIME: &str = "application/octet-stream";
 const TEMP_FILE_ATTEMPTS: u8 = 3;
 
 /// RFC 4648 `base64` alphabet — the encoding `signal-cli-rest-api` decodes attachments from.
-const BASE64_ALPHABET: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// A Signal timestamp is a millisecond epoch — 13 digits today. The accepted digit range is wider so
 /// the check survives a unit change, narrow enough that arbitrary ids (`12`, `abc`, a UUID) never
@@ -590,34 +589,6 @@ fn attachment_filename(filename: Option<&str>, kind: MediaKind) -> String {
         Some(filename) => safe_filename(filename, kind),
         None => default_attachment_name(kind),
     }
-}
-
-/// Standard base64 with padding (RFC 4648 §4), the encoding `base64_attachments` decodes.
-///
-/// Hand-rolled because this crate has no base64 dependency and the attachment path is the only place
-/// that needs one; it is `O(n)`, allocation-light, and cannot panic (every index is masked into the
-/// 64-character alphabet and the group loop never indexes past the chunk it was given).
-fn base64_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let mut triple: u32 = 0;
-        for (index, byte) in chunk.iter().enumerate() {
-            triple |= u32::from(*byte) << (16 - 8 * index);
-        }
-        out.push(char::from(BASE64_ALPHABET[(triple >> 18) as usize & 0x3F]));
-        out.push(char::from(BASE64_ALPHABET[(triple >> 12) as usize & 0x3F]));
-        if chunk.len() > 1 {
-            out.push(char::from(BASE64_ALPHABET[(triple >> 6) as usize & 0x3F]));
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(char::from(BASE64_ALPHABET[triple as usize & 0x3F]));
-        } else {
-            out.push('=');
-        }
-    }
-    out
 }
 
 /// A staged attachment file that deletes itself when dropped.

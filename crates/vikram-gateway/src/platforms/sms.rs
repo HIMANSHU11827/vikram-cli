@@ -37,6 +37,7 @@ use serde_json::Value;
 
 use crate::event::{MessageEvent, MessageType, Platform, SessionSource, platform_names};
 use crate::helpers::{codepoint_len, mark_partial, truncate_message};
+use crate::media_fetch::base64_encode;
 use crate::platform::{ChatInfo, PlatformAdapter, SendResult};
 use crate::transport::{HttpRequest, SharedTransport};
 
@@ -419,32 +420,6 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
         diff |= a ^ b;
     }
     diff == 0
-}
-
-/// Standard-alphabet Base64 with `=` padding (RFC 4648 §4), implemented here because the crate may
-/// not add dependencies.
-fn base64_encode(data: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let first = chunk.first().copied().unwrap_or(0) as u32;
-        let second = chunk.get(1).copied().unwrap_or(0) as u32;
-        let third = chunk.get(2).copied().unwrap_or(0) as u32;
-        let triple = (first << 16) | (second << 8) | third;
-        out.push(ALPHABET[(triple >> 18) as usize & 0x3f] as char);
-        out.push(ALPHABET[(triple >> 12) as usize & 0x3f] as char);
-        if chunk.len() > 1 {
-            out.push(ALPHABET[(triple >> 6) as usize & 0x3f] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(ALPHABET[triple as usize & 0x3f] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
 }
 
 /// HMAC-SHA-1 (RFC 2104) over `message`, keyed by `key`.

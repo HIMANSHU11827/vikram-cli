@@ -51,6 +51,7 @@ use serde_json::{Value, json};
 
 use crate::event::{MessageEvent, MessageType, Platform, SessionSource, platform_names};
 use crate::helpers::{codepoint_len, truncate_message};
+use crate::media_fetch::base64_encode;
 use crate::platform::{
     ChatInfo, MediaKind, MediaSource, OutboundMedia, PlatformAdapter, SendResult,
 };
@@ -528,34 +529,6 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     let inner_hash = crate::pairing::sha256::digest(&inner);
     outer.extend_from_slice(&inner_hash);
     crate::pairing::sha256::digest(&outer)
-}
-
-/// Standard base64 (RFC 4648 §4) with `=` padding, implemented here because the crate may not add
-/// dependencies.
-fn base64_encode(data: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for group in data.chunks(3) {
-        let first = group[0];
-        let second = group.get(1).copied().unwrap_or(0);
-        let third = group.get(2).copied().unwrap_or(0);
-        let triple = (u32::from(first) << 16) | (u32::from(second) << 8) | u32::from(third);
-        let quad = [
-            (triple >> 18) & 0x3f,
-            (triple >> 12) & 0x3f,
-            (triple >> 6) & 0x3f,
-            triple & 0x3f,
-        ];
-        // A 3-byte group always emits four characters; a short group pads with `=`.
-        for (index, value) in quad.iter().enumerate() {
-            if index <= group.len() {
-                out.push(ALPHABET[*value as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
 }
 
 /// Percent-encode one query-string value: unreserved characters are kept, everything else `%XX`.

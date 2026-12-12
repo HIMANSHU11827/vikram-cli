@@ -74,6 +74,7 @@ use std::time::{Duration, Instant};
 use crate::event::{MessageEvent, Platform, SessionSource};
 use crate::helpers::{codepoint_len, truncate_message};
 use crate::jwt::{JwtVerifier, bearer_token};
+use crate::media_fetch::base64_encode;
 use crate::platform::{
     ChatInfo, MediaKind, MediaSource, OutboundMedia, PlatformAdapter, SendResult,
 };
@@ -1186,34 +1187,6 @@ fn is_http_url(url: &str) -> bool {
 /// needs percent-encoding.
 fn data_uri(mime: &str, bytes: &[u8]) -> String {
     format!("data:{mime};base64,{}", base64_encode(bytes))
-}
-
-/// Standard-alphabet Base64 with `=` padding (RFC 4648 §4), for the `data:` content URL.
-///
-/// Implemented here because the gateway crate may not add dependencies; the `wecom`/`weixin`/`sms`
-/// adapters carry the same private encoder for the same reason.
-fn base64_encode(data: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let first = chunk.first().copied().unwrap_or(0) as u32;
-        let second = chunk.get(1).copied().unwrap_or(0) as u32;
-        let third = chunk.get(2).copied().unwrap_or(0) as u32;
-        let triple = (first << 16) | (second << 8) | third;
-        out.push(ALPHABET[(triple >> 18) as usize & 0x3f] as char);
-        out.push(ALPHABET[(triple >> 12) as usize & 0x3f] as char);
-        if chunk.len() > 1 {
-            out.push(ALPHABET[(triple >> 6) as usize & 0x3f] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(ALPHABET[triple as usize & 0x3f] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
 }
 
 /// The gateway's platform handle for this adapter. The constant is a fixed non-empty name, so the
