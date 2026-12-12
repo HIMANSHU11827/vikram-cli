@@ -4693,6 +4693,7 @@ dependencies = [
  "tokio",
  "tungstenite",
  "vikram-contracts",
+ "vikram-policy",
  "vikram-runtime",
  "vikram-store",
 ]

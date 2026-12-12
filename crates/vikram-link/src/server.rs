@@ -347,6 +347,8 @@ fn route_reads_body(method: &str, segments: &[&str]) -> bool {
             | ("POST", ["sessions", _, "pending"])
             | ("POST", ["sessions", _, "run-command"])
             | ("POST", ["sessions", _, "compact"])
+            | ("POST", ["sessions", _, "allow"])
+            | ("POST", ["link", "allowlist", "remove"])
             | ("POST", ["link", "questions", _, "answer"])
             | ("POST", ["link", "questions", _, "dismiss"])
             | ("POST", ["sessions"])
@@ -560,6 +562,16 @@ fn route(request: &Request, shared: &Shared) -> Response {
         ("POST", ["sessions", id, "run-command"]) => run_user_command(shared, &auth, id, request),
         ("POST", ["sessions", id, "compact"]) => compact(shared, &auth, id),
         ("GET", ["sessions", id, "export"]) => export(shared, &auth, id, request),
+        ("GET", ["link", "allowlist"]) => guarded(
+            shared,
+            &auth,
+            Action::ReadAllowlist,
+            None,
+            "allowlist",
+            || Response::json(200, json!({"rules": shared.handle.allow_list()})),
+        ),
+        ("POST", ["sessions", id, "allow"]) => allow(shared, &auth, id, request),
+        ("POST", ["link", "allowlist", "remove"]) => unallow(shared, &auth, request),
         ("POST", ["sessions", id, "cancel"]) => cancel(shared, &auth, id),
         ("GET", ["link", "mode"]) => guarded(shared, &auth, Action::ReadMode, None, "mode", || {
             read_mode(shared)
@@ -1429,6 +1441,73 @@ fn export(shared: &Shared, auth: &Auth, id: &str, request: &Request) -> Response
             };
             match shared.handle.export_session(&SessionId::new(id), format) {
                 Ok(text) => Response::json(200, json!({"session": id, "text": text})),
+                Err(err) => Response::json(409, json!({"error": err.to_string()})),
+            }
+        },
+    )
+}
+
+#[derive(Deserialize)]
+struct AllowBody {
+    amendment: String,
+}
+
+/// `POST /sessions/<id>/allow` — keep an approval past this request by saving its
+/// amendment as a durable rule. Owner admin only (see [`Action::ManageAllowlist`]).
+fn allow(shared: &Shared, auth: &Auth, id: &str, request: &Request) -> Response {
+    let target = match target_for(shared, id) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    guarded(
+        shared,
+        auth,
+        Action::ManageAllowlist,
+        Some(&target),
+        id,
+        || {
+            let body: AllowBody = match request.json() {
+                Ok(body) => body,
+                Err(err) => {
+                    return Response::json(
+                        400,
+                        json!({"error": err, "expected": {"amendment": "the approval amendment to keep"}}),
+                    );
+                }
+            };
+            match shared.handle.allow(&SessionId::new(id), &body.amendment) {
+                Ok(()) => Response::json(200, json!({"session": id})),
+                Err(err) => Response::json(409, json!({"error": err.to_string()})),
+            }
+        },
+    )
+}
+
+#[derive(Deserialize)]
+struct UnallowBody {
+    index: usize,
+}
+
+/// `POST /link/allowlist/remove` — drop the rule at `index` from the durable allow-list.
+fn unallow(shared: &Shared, auth: &Auth, request: &Request) -> Response {
+    guarded(
+        shared,
+        auth,
+        Action::ManageAllowlist,
+        None,
+        "allowlist",
+        || {
+            let body: UnallowBody = match request.json() {
+                Ok(body) => body,
+                Err(err) => {
+                    return Response::json(
+                        400,
+                        json!({"error": err, "expected": {"index": "the rule's position in GET /link/allowlist"}}),
+                    );
+                }
+            };
+            match shared.handle.unallow(body.index) {
+                Ok(rule) => Response::json(200, json!({"rule": rule})),
                 Err(err) => Response::json(409, json!({"error": err.to_string()})),
             }
         },

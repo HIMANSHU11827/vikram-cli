@@ -616,6 +616,34 @@ impl Client {
             .ok_or_else(|| "the hub's export reply has no `text`".to_owned())
     }
 
+    /// The durable allow-list on the hosting runtime.
+    pub fn allow_list(&self) -> Result<Vec<vikram_policy::Rule>, String> {
+        let body = self.request("GET", "/link/allowlist", None)?;
+        let rows = body
+            .get("rules")
+            .cloned()
+            .ok_or_else(|| "the hub's allow-list reply has no `rules`".to_owned())?;
+        serde_json::from_value(rows).map_err(|e| format!("cannot read the allow-list: {e}"))
+    }
+
+    /// Keep an approval past this request by saving its amendment as a durable rule.
+    pub fn allow(&self, session: &SessionId, amendment: &str) -> Result<(), String> {
+        let body = json!({ "amendment": amendment });
+        self.request("POST", &format!("/sessions/{session}/allow"), Some(&body))?;
+        Ok(())
+    }
+
+    /// Drop the allow-list rule at `index`, returning what was removed.
+    pub fn unallow(&self, index: usize) -> Result<vikram_policy::Rule, String> {
+        let body = json!({ "index": index });
+        let reply = self.request("POST", "/link/allowlist/remove", Some(&body))?;
+        let rule = reply
+            .get("rule")
+            .cloned()
+            .ok_or_else(|| "the hub's unallow reply has no `rule`".to_owned())?;
+        serde_json::from_value(rule).map_err(|e| format!("cannot read the removed rule: {e}"))
+    }
+
     /// The live event stream. The thread ends when the stream closes, the hub goes away, or the
     /// receiver is dropped. A full queue parks the reader and lets the server's own lag accounting
     /// report the gap, exactly as the in-process feed does.

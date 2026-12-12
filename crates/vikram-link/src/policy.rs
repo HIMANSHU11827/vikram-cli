@@ -65,6 +65,13 @@ pub enum Action {
     /// Export a session's transcript wholesale. Owner and root assistant only, like the
     /// snapshot: a transcript leaving the machine is not a read-tier act.
     ExportSession,
+    /// Read the durable allow-list. Owner and root assistant only: the rules name what
+    /// runs without asking.
+    ReadAllowlist,
+    /// Change the durable allow-list (keep an approval, drop a rule). Writes permissions
+    /// that outlive the decision, so only the owner admin token may — the same gate as
+    /// persisting an approval answer.
+    ManageAllowlist,
     ListApprovals,
     /// Answering an approval. `persist` is the difference between one decision and a durable rule.
     AnswerApproval {
@@ -106,6 +113,8 @@ impl Action {
             Action::RunUserCommand => "run-command",
             Action::CompactSession => "compact",
             Action::ExportSession => "export",
+            Action::ReadAllowlist => "allowlist",
+            Action::ManageAllowlist => "manage-allowlist",
             Action::ListApprovals => "approvals",
             Action::AnswerApproval { persist: false } => "answer-approval",
             Action::AnswerApproval { persist: true } => "keep-approval",
@@ -142,6 +151,8 @@ impl Action {
             Action::RunUserCommand => "run a user command",
             Action::CompactSession => "compact a session",
             Action::ExportSession => "export a session transcript",
+            Action::ReadAllowlist => "read the allow-list",
+            Action::ManageAllowlist => "change the allow-list",
             Action::ListApprovals => "list approvals",
             Action::AnswerApproval { persist: false } => "answer an approval",
             Action::AnswerApproval { persist: true } => "keep an approval as a durable rule",
@@ -256,12 +267,26 @@ pub fn authorize(
         | Action::ListTriggers
         | Action::ReadSnapshot
         | Action::ReadCatalogue
-        | Action::ExportSession => match tier {
+        | Action::ExportSession
+        | Action::ReadAllowlist => match tier {
             Tier::Admin | Tier::Main => Ok(()),
             _ => Err(forbidden(
                 tier,
                 action,
                 "this belongs to the owner and the root assistant",
+            )),
+        },
+        Action::ManageAllowlist => match tier {
+            Tier::Admin if is_owner => Ok(()),
+            Tier::Admin => Err(forbidden(
+                tier,
+                action,
+                "only the owner admin token may change the durable allow-list",
+            )),
+            _ => Err(forbidden(
+                tier,
+                action,
+                "the allow-list belongs to the owner",
             )),
         },
         Action::AnswerApproval { persist } => match (tier, persist) {
@@ -396,6 +421,23 @@ mod tests {
                 "`{tier}` may not move the posture"
             );
         }
+    }
+
+    #[test]
+    fn the_allowlist_is_read_by_main_and_changed_only_by_the_owner() {
+        assert!(can("admin", Action::ReadAllowlist, None));
+        assert!(can("main", Action::ReadAllowlist, None));
+        assert!(!can("bots", Action::ReadAllowlist, None));
+        assert!(!can("read", Action::ReadAllowlist, None));
+
+        let admin = Tier::parse("admin").unwrap();
+        assert!(authorize(&admin, true, Action::ManageAllowlist, None).is_ok());
+        assert!(
+            authorize(&admin, false, Action::ManageAllowlist, None).is_err(),
+            "a non-owner admin token may answer approvals but not rewrite durable rules"
+        );
+        assert!(!can("main", Action::ManageAllowlist, None));
+        assert!(!can("read", Action::ManageAllowlist, None));
     }
 
     #[test]
