@@ -379,6 +379,7 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
         menu_left_at: None,
         composer: None,
         pending_approval: None,
+        dismissed_plan: None,
         keyboard: None,
         keyboard_focused: false,
         keyboard_on: false,
@@ -702,6 +703,9 @@ struct Overlay {
     composer: Option<String>,
     /// The approval the runtime is waiting on, if any. The menu turns into Allow/Deny.
     pending_approval: Option<ApprovalRow>,
+    /// The plan card the operator closed, by title and steps: hidden until the plan changes,
+    /// so a dismissed card does not fight its way back on the next frame.
+    dismissed_plan: Option<(String, Vec<String>)>,
     /// The seat's keyboard, once it offers one.
     keyboard: Option<wl_keyboard::WlKeyboard>,
     keyboard_focused: bool,
@@ -834,15 +838,24 @@ impl Overlay {
                 ));
             }
         }
-        if self.composer.is_some()
-            && let Some(bubble) = self.hits.bubble
-        {
+        // The bubble takes clicks even with no composer open: it is the handoff into the
+        // terminal interface (see `pointer_press`). Same for the card's close cross.
+        if let Some(bubble) = self.hits.bubble {
             rects.push(bubble);
             key.push((
                 bubble.x.round() as i32,
                 bubble.y.round() as i32,
                 bubble.w.round() as i32,
                 bubble.h.round() as i32,
+            ));
+        }
+        if let Some(close) = self.hits.card_close {
+            rects.push(close);
+            key.push((
+                close.x.round() as i32,
+                close.y.round() as i32,
+                close.w.round() as i32,
+                close.h.round() as i32,
             ));
         }
         self.input = sphere;
@@ -882,6 +895,39 @@ impl Overlay {
                     return;
                 }
             }
+        }
+        // The card's close cross: on the menu card it just closes the menu; on the plan
+        // card it dismisses that plan until the plan changes.
+        if let Some(close) = self.hits.card_close
+            && local.x >= close.x
+            && local.x < close.x + close.w
+            && local.y >= close.y
+            && local.y < close.y + close.h
+        {
+            if self.menu_visible {
+                self.menu_visible = false;
+                self.menu_left_at = None;
+                self.wants_keyboard(false);
+                if let Err(error) = self.apply_input_region() {
+                    eprintln!("vikram-companion-overlay: {error}");
+                }
+            } else {
+                self.dismiss_plan();
+            }
+            self.request_redraw();
+            return;
+        }
+        // A click on the bubble is the way in: focus the terminal the interface runs in
+        // (or open one). With the composer open the bubble is a text field instead.
+        if self.composer.is_none()
+            && let Some(bubble) = self.hits.bubble
+            && local.x >= bubble.x
+            && local.x < bubble.x + bubble.w
+            && local.y >= bubble.y
+            && local.y < bubble.y + bubble.h
+        {
+            self.handoff();
+            return;
         }
         // A click inside the composer is for the text field, never a drag.
         if self.composer.is_some()
@@ -961,6 +1007,92 @@ impl Overlay {
             self.save_pin(centre);
         }
         self.request_redraw();
+    }
+
+    /// The terminal emulator to open a fresh interface in: `$TERMINAL` when set, else the
+    /// first of the usual suspects found on `PATH`.
+    fn terminal_program() -> Option<PathBuf> {
+        if let Ok(term) = std::env::var("TERMINAL")
+            && !term.trim().is_empty()
+        {
+            return Some(PathBuf::from(term));
+        }
+        let paths = std::env::var_os("PATH")?;
+        [
+            "foot",
+            "kitty",
+            "alacritty",
+            "ghostty",
+            "wezterm",
+            "gnome-terminal",
+        ]
+        .iter()
+        .find_map(|name| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join(name))
+                .find(|candidate| candidate.is_file())
+        })
+    }
+
+    /// Dismiss the live plan card until the plan itself changes.
+    fn dismiss_plan(&mut self) {
+        if let Some(plan) = self.stream.plan() {
+            self.dismissed_plan = Some((plan.title.clone(), plan.steps.clone()));
+        }
+    }
+
+    /// Hand the operator back to the terminal interface: focus the window it already runs
+    /// in, or — when no ancestor process owns one — open a new terminal on it.
+    fn handoff(&mut self) {
+        match crate::hypr::focus_ancestor_window() {
+            Ok(true) => {}
+            Ok(false) => self.spawn_terminal(),
+            Err(error) => {
+                eprintln!(
+                    "vikram-companion-overlay: cannot focus the terminal window ({error}); \
+                     opening a new one"
+                );
+                self.spawn_terminal();
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn spawn_terminal(&mut self) {
+        let exe = std::env::current_exe().unwrap_or_default();
+        let sibling = exe.parent().map(|dir| dir.join("vikram"));
+        let program = match sibling {
+            Some(path) if path.is_file() && path != exe => Some(path),
+            _ if exe.file_name().is_some_and(|name| name == "vikram") => Some(exe.clone()),
+            _ => None,
+        };
+        let Some(program) = program else {
+            eprintln!("vikram-companion-overlay: no `vikram` binary beside this one to open");
+            return;
+        };
+        let Some(terminal) = Self::terminal_program() else {
+            eprintln!("vikram-companion-overlay: no terminal emulator found to open");
+            return;
+        };
+        let mut command = std::process::Command::new(&terminal);
+        command
+            .arg("-e")
+            .arg(&program)
+            .arg("tui")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        if let Err(error) = command.spawn() {
+            eprintln!(
+                "vikram-companion-overlay: cannot open {} ({error})",
+                terminal.display()
+            );
+        }
     }
 
     /// Dock the sphere at the bottom-right corner again, and delete the pin.
@@ -1314,7 +1446,11 @@ impl Overlay {
         let menu_visible = self.menu_visible;
         let menu_rows = self.menu_rows();
         let menu_title = self.menu_title();
-        let plan = self.stream.plan().cloned();
+        let plan = self.stream.plan().cloned().filter(|plan| {
+            self.dismissed_plan
+                .as_ref()
+                .is_none_or(|(title, steps)| title != &plan.title || steps != &plan.steps)
+        });
         let view = self.stream.view(now_ms);
         // A waiting approval takes the bubble over: the menu row names the verb, but the
         // decision needs the resource and the reason too, and those are the bubble's whole
