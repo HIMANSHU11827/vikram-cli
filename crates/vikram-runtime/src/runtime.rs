@@ -4724,6 +4724,13 @@ impl RuntimeHandle {
         self.inner.bus.subscribe()
     }
 
+    /// Publish an event on this runtime's bus, exactly as the runtime publishes its own. For
+    /// embedders that drive work on the handle (the hub server starting a hive run, say) and
+    /// need attached surfaces to see it happen without reaching into the runtime's internals.
+    pub fn emit(&self, event: RuntimeEvent) {
+        self.inner.emit(event);
+    }
+
     pub fn snapshot(&self) -> StateSnapshot {
         self.inner.snapshot()
     }

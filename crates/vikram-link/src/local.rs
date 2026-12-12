@@ -29,7 +29,7 @@ use std::sync::mpsc::{Receiver, sync_channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tungstenite::client::IntoClientRequest;
-use vikram_contracts::{ApprovalId, Message, SessionId};
+use vikram_contracts::{ApprovalId, HiveId, Message, SessionId};
 use vikram_runtime::RuntimeHandle;
 use vikram_runtime::types::{ApprovalPrompt, NoticeLevel, RuntimeEvent, StateSnapshot};
 
@@ -317,6 +317,53 @@ pub struct SessionBrief {
     pub messages: usize,
     pub queued: usize,
     pub updated_ms: u64,
+}
+
+/// A hive run the hosting runtime accepted: the run's own id (what [`Client::hive_run_get`]
+/// and the event-stream notices name) beside the hive it runs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HiveRunStarted {
+    pub run: String,
+    pub hive: HiveId,
+}
+
+/// One hive run's outcome, as [`Client::hive_run_get`] reads it back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HiveRunStatus {
+    /// `running`, `finished` or `failed`.
+    pub status: String,
+    pub run: String,
+    pub hive: HiveId,
+    /// The transcript rows this run added; populated only once finished.
+    pub messages: Vec<vikram_store::HiveMessageRow>,
+    /// The runtime's error when the run failed — the same sentence a direct run returns.
+    pub error: Option<String>,
+}
+
+/// What a hive run's notice on the event stream says about the run it names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HiveRunNotice {
+    Started,
+    Finished,
+    Failed,
+}
+
+/// Read one notice's text as a hive-run lifecycle line for `run`, when it is one. The server
+/// emits `hive-run <run> started|finished|failed hive=<id>` as session-less notices — carrying
+/// ids and outcomes only, never transcript text, which the stream would otherwise broadcast
+/// to every tier that can open it. The transcript itself is read back over
+/// [`Client::hive_run_get`], whose gate is the run's own.
+pub fn hive_run_notice(text: &str, run: &str) -> Option<HiveRunNotice> {
+    let rest = text
+        .strip_prefix("hive-run ")?
+        .strip_prefix(run)?
+        .strip_prefix(' ')?;
+    match rest.split_whitespace().next()? {
+        "started" => Some(HiveRunNotice::Started),
+        "finished" => Some(HiveRunNotice::Finished),
+        "failed" => Some(HiveRunNotice::Failed),
+        _ => None,
+    }
 }
 
 /// The client side: the same apex a linked device reaches, with this machine's secret.
@@ -774,6 +821,70 @@ impl Client {
         Ok(())
     }
 
+    /// Start a hive run on the hosting runtime. The host accepts and returns at once (202): a
+    /// run goes to its transcript end and can take minutes, far past this client's request
+    /// timeout, so completion is followed on the event stream (see [`hive_run_notice`]) and
+    /// the outcome read back with [`Client::hive_run_get`].
+    pub fn hive_run(
+        &self,
+        hive: &HiveId,
+        message: &str,
+        parallel: bool,
+    ) -> Result<HiveRunStarted, String> {
+        let body = json!({ "hive": hive, "message": message, "parallel": parallel });
+        let reply = self.request("POST", "/link/hives/run", Some(&body))?;
+        let run = reply
+            .get("run")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| "the hub's hive-run reply has no `run`".to_owned())?;
+        let hive = reply
+            .get("hive")
+            .cloned()
+            .and_then(|id| serde_json::from_value(id).ok())
+            .unwrap_or_else(|| hive.clone());
+        Ok(HiveRunStarted { run, hive })
+    }
+
+    /// One started hive run's outcome: `running`, `finished` (with the transcript rows the
+    /// run added) or `failed` (with the runtime's own error). While running, `messages` is
+    /// empty — the run's rows land in the store as it goes, but the caller reads the run's
+    /// output once, at the end, exactly as a direct `hive_run` hands it back.
+    pub fn hive_run_get(&self, run: &str) -> Result<HiveRunStatus, String> {
+        let reply = self.request("POST", "/link/hives/run/get", Some(&json!({ "run": run })))?;
+        let status = reply
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| "the hub's hive-run reply has no `status`".to_owned())?;
+        let hive = reply
+            .get("hive")
+            .cloned()
+            .ok_or_else(|| "the hub's hive-run reply has no `hive`".to_owned())
+            .and_then(|id| {
+                serde_json::from_value(id).map_err(|e| format!("cannot read the hive: {e}"))
+            })?;
+        let messages = reply
+            .get("messages")
+            .cloned()
+            .map(|rows| {
+                serde_json::from_value(rows).map_err(|e| format!("cannot read the messages: {e}"))
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let error = reply
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        Ok(HiveRunStatus {
+            run: run.to_owned(),
+            hive,
+            status,
+            messages,
+            error,
+        })
+    }
+
     /// Mark a background task done (or failed, per its state) on the hosting runtime.
     pub fn complete_task(
         &self,
@@ -799,10 +910,7 @@ impl Client {
     }
 
     /// One skill by name, instructions included, when the hosting runtime has it.
-    pub fn skill_get(
-        &self,
-        name: &str,
-    ) -> Result<Option<vikram_runtime::skills::Skill>, String> {
+    pub fn skill_get(&self, name: &str) -> Result<Option<vikram_runtime::skills::Skill>, String> {
         match self.request("POST", "/link/skills/get", Some(&json!({ "name": name }))) {
             Ok(reply) => {
                 let skill = reply
@@ -880,7 +988,11 @@ impl Client {
     }
 
     pub fn plugin_uninstall(&self, id: &str) -> Result<(), String> {
-        self.request("POST", "/link/plugins/uninstall", Some(&json!({ "id": id })))?;
+        self.request(
+            "POST",
+            "/link/plugins/uninstall",
+            Some(&json!({ "id": id })),
+        )?;
         Ok(())
     }
 
@@ -918,9 +1030,10 @@ impl Client {
             "/link/memory/delete",
             Some(&json!({ "key": key, "scope": scope })),
         )?;
-        reply.get("deleted").and_then(Value::as_bool).ok_or_else(|| {
-            "the hub's memory-delete reply has no `deleted`".to_owned()
-        })
+        reply
+            .get("deleted")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| "the hub's memory-delete reply has no `deleted`".to_owned())
     }
 
     /// MCP servers on the hosting runtime: (name, transport, tool count).
@@ -948,9 +1061,7 @@ impl Client {
     }
 
     /// The tool registry on the hosting runtime: each spec beside its enabled flag.
-    pub fn tool_specs(
-        &self,
-    ) -> Result<Vec<(vikram_runtime::provider::ToolSpec, bool)>, String> {
+    pub fn tool_specs(&self) -> Result<Vec<(vikram_runtime::provider::ToolSpec, bool)>, String> {
         let body = self.request("GET", "/link/tools", None)?;
         let rows = body
             .get("tools")
@@ -1705,6 +1816,33 @@ mod tests {
             workspace_root: PathBuf::from("/tmp"),
             mode: PermissionMode::AcceptEdits,
         }
+    }
+
+    #[test]
+    fn hive_run_notices_name_one_run_and_no_other() {
+        for (word, expected) in [
+            ("started", HiveRunNotice::Started),
+            ("finished", HiveRunNotice::Finished),
+            ("failed", HiveRunNotice::Failed),
+        ] {
+            let text = format!("hive-run run-1 {word} hive=hive-1");
+            assert_eq!(
+                hive_run_notice(&text, "run-1"),
+                Some(expected),
+                "`{text}` reads as {word}"
+            );
+            assert_eq!(
+                hive_run_notice(&text, "run-2"),
+                None,
+                "`{text}` is not run-2's notice"
+            );
+        }
+        assert_eq!(hive_run_notice("some other notice", "run-1"), None);
+        assert_eq!(
+            hive_run_notice("hive-run run-12 finished hive=hv", "run-1"),
+            None,
+            "a run id that is only a prefix does not match"
+        );
     }
 
     #[test]

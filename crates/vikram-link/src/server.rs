@@ -16,7 +16,7 @@ use crate::token::{
 use crate::wire;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -24,8 +24,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tungstenite::protocol::{Role, WebSocket, WebSocketConfig};
-use vikram_contracts::{ApprovalId, Message, PermissionMode, SessionId};
+use vikram_contracts::{ApprovalId, HiveId, Message, PermissionMode, SessionId};
 use vikram_runtime::RuntimeHandle;
+use vikram_runtime::types::{NoticeLevel, RuntimeEvent};
 
 /// How long a request may take before the connection is dropped.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -67,8 +68,29 @@ impl Default for ServerConfig {
     }
 }
 
+/// One hive run this server started for a caller: running, or landed with the rows it added
+/// (or the runtime's error). Keyed by run id in [`Shared`]; a hive's finished records are
+/// pruned when its next run starts, so the map holds at most one settled run per hive plus
+/// whatever is in flight.
+#[derive(Clone)]
+struct HiveRunRecord {
+    hive: HiveId,
+    state: HiveRunState,
+}
+
+#[derive(Clone)]
+enum HiveRunState {
+    Running,
+    Finished(Vec<vikram_store::HiveMessageRow>),
+    Failed(String),
+}
+
 struct Shared {
     handle: RuntimeHandle,
+    /// Hive runs started through `POST /link/hives/run`, by run id. A batch run's outcome
+    /// cannot ride its (promptly answered) request, so the spawned task settles its record
+    /// here and the caller reads it back with `POST /link/hives/run/get`.
+    hive_runs: Arc<Mutex<HashMap<String, HiveRunRecord>>>,
     /// The runtime's own handle. A connection thread is not inside the async runtime, and a turn is
     /// started with `tokio::spawn`, so the context is entered once per connection and every call
     /// into the runtime inherits it.
@@ -239,6 +261,7 @@ impl Server {
     ) -> Result<(), String> {
         let shared = Arc::new(Shared {
             handle,
+            hive_runs: Arc::new(Mutex::new(HashMap::new())),
             tokio,
             tokens: self.tokens,
             audit: self.audit,
@@ -361,6 +384,8 @@ fn route_reads_body(method: &str, segments: &[&str]) -> bool {
             | ("POST", ["link", "hives", "get"])
             | ("POST", ["link", "hives", "remove-member"])
             | ("POST", ["link", "hives", "delete"])
+            | ("POST", ["link", "hives", "run"])
+            | ("POST", ["link", "hives", "run", "get"])
             | ("POST", ["link", "tasks", "complete"])
             | ("POST", ["link", "skills"])
             | ("POST", ["link", "skills", "get"])
@@ -622,6 +647,8 @@ fn route(request: &Request, shared: &Shared) -> Response {
         ("POST", ["link", "hives", "get"]) => hive_get(shared, &auth, request),
         ("POST", ["link", "hives", "remove-member"]) => hive_remove_member(shared, &auth, request),
         ("POST", ["link", "hives", "delete"]) => hive_delete(shared, &auth, request),
+        ("POST", ["link", "hives", "run"]) => hive_run_start(shared, &auth, request),
+        ("POST", ["link", "hives", "run", "get"]) => hive_run_get(shared, &auth, request),
         ("POST", ["link", "tasks", "complete"]) => complete_task(shared, &auth, request),
         ("GET", ["link", "skills"]) => panel_read(shared, &auth, "skills", || {
             Response::json(200, json!({"skills": shared.handle.skill_list()}))
@@ -632,9 +659,7 @@ fn route(request: &Request, shared: &Shared) -> Response {
         ("POST", ["link", "skills", "delete"]) => skill_named(shared, &auth, request, "delete"),
         ("POST", ["link", "skills", "import"]) => skill_import(shared, &auth, request),
         ("POST", ["link", "skills", "enable"]) => skill_named(shared, &auth, request, "enable"),
-        ("POST", ["link", "skills", "disable"]) => {
-            skill_named(shared, &auth, request, "disable")
-        }
+        ("POST", ["link", "skills", "disable"]) => skill_named(shared, &auth, request, "disable"),
         ("GET", ["link", "plugins"]) => panel_read(shared, &auth, "plugins", || {
             Response::json(200, json!({"plugins": shared.handle.plugin_states()}))
         }),
@@ -659,19 +684,15 @@ fn route(request: &Request, shared: &Shared) -> Response {
                 .names()
                 .into_iter()
                 .filter_map(|name| {
-                    tools.get(&name).map(|tool| {
-                        json!({"spec": tool.spec(), "enabled": tools.is_enabled(&name)})
-                    })
+                    tools.get(&name).map(
+                        |tool| json!({"spec": tool.spec(), "enabled": tools.is_enabled(&name)}),
+                    )
                 })
                 .collect();
             Response::json(200, json!({"tools": rows}))
         }),
-        ("POST", ["link", "tools", name, "enable"]) => {
-            tool_toggle(shared, &auth, name, true)
-        }
-        ("POST", ["link", "tools", name, "disable"]) => {
-            tool_toggle(shared, &auth, name, false)
-        }
+        ("POST", ["link", "tools", name, "enable"]) => tool_toggle(shared, &auth, name, true),
+        ("POST", ["link", "tools", name, "disable"]) => tool_toggle(shared, &auth, name, false),
         ("POST", ["link", "provider"]) => set_provider(shared, &auth, request),
         ("POST", ["link", "models", "refresh"]) => {
             guarded(shared, &auth, Action::RefreshModels, None, "models", || {
@@ -1810,6 +1831,198 @@ fn hive_delete(shared: &Shared, auth: &Auth, request: &Request) -> Response {
 }
 
 #[derive(Deserialize)]
+struct HiveRunBody {
+    /// The hive session's id — what `vikram hive run` names. `name` is accepted as the same
+    /// value for callers shaped like the roster routes, which name their target `name`.
+    #[serde(default)]
+    hive: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    message: String,
+    #[serde(default)]
+    parallel: bool,
+}
+
+/// `POST /link/hives/run` — run a hive conversation to its transcript end on this runtime.
+///
+/// A run is a batch: it can take minutes, past any request timeout, so the route does the
+/// dispatch checks (the hive exists, is active, has no run in flight) synchronously, spawns
+/// the very `hive_run` a direct CLI shares, and answers 202 with the run's id. The outcome
+/// is followed two ways, both already the hub's shapes: session-less notices on the event
+/// stream (`hive-run <run> started|finished|failed hive=<id>` — ids only, never transcript
+/// text, which the stream would broadcast past the run's gate) and the settled record at
+/// `POST /link/hives/run/get`, which carries the rows the run added or its error.
+fn hive_run_start(shared: &Shared, auth: &Auth, request: &Request) -> Response {
+    guarded(shared, auth, Action::RunHive, None, "hives", || {
+        let body: HiveRunBody = match request.json() {
+            Ok(body) => body,
+            Err(err) => {
+                return Response::json(
+                    400,
+                    json!({"error": err, "expected": {"hive": "hive id", "message": "initial prompt", "parallel": "optional, default false"}}),
+                );
+            }
+        };
+        let HiveRunBody {
+            hive,
+            name,
+            message,
+            parallel,
+        } = body;
+        let Some(raw) = hive.or(name).filter(|value| !value.trim().is_empty()) else {
+            return Response::json(
+                400,
+                json!({"error": "`hive` (a hive id) is required", "expected": {"hive": "hive id", "message": "initial prompt"}}),
+            );
+        };
+        if message.trim().is_empty() {
+            return Response::json(400, json!({"error": "`message` cannot be empty"}));
+        }
+        let hid = HiveId::new(raw.trim());
+        let row = match shared.handle.hive_get(&hid) {
+            Ok(row) => row,
+            Err(err) => return Response::json(409, json!({"error": err.to_string()})),
+        };
+        let Some(row) = row else {
+            let hint = if shared.handle.hive_roster_get(raw.trim()).is_some() {
+                " (that names a hive roster; a run takes a hive session's id, as `vikram hive list` shows)"
+            } else {
+                ""
+            };
+            return Response::json(
+                404,
+                json!({"error": format!("no hive `{}`{hint}", raw.trim())}),
+            );
+        };
+        if row.state != "active" {
+            return Response::json(
+                409,
+                json!({"error": format!("hive {} is {}, not active", hid, row.state)}),
+            );
+        }
+        // The rows already in the transcript, so the settled record carries only what this
+        // run adds — a re-read of the whole transcript would re-report earlier runs' words.
+        let baseline: HashSet<String> = match shared.handle.hive_messages(&hid) {
+            Ok(rows) => rows.iter().map(|row| row.id.as_str().to_owned()).collect(),
+            Err(err) => return Response::json(409, json!({"error": err.to_string()})),
+        };
+        let run = generate_request_id();
+        {
+            let mut runs = match shared.hive_runs.lock() {
+                Ok(runs) => runs,
+                Err(_) => {
+                    return Response::json(
+                        500,
+                        json!({"error": "the hive run registry is locked"}),
+                    );
+                }
+            };
+            if runs
+                .values()
+                .any(|record| record.hive == hid && matches!(record.state, HiveRunState::Running))
+            {
+                return Response::json(
+                    409,
+                    json!({"error": format!("hive {} already has a run in progress", hid)}),
+                );
+            }
+            runs.retain(|_, record| {
+                record.hive != hid || matches!(record.state, HiveRunState::Running)
+            });
+            runs.insert(
+                run.clone(),
+                HiveRunRecord {
+                    hive: hid.clone(),
+                    state: HiveRunState::Running,
+                },
+            );
+        }
+        let handle = shared.handle.clone();
+        let runs = Arc::clone(&shared.hive_runs);
+        let task_run = run.clone();
+        let task_hive = hid.clone();
+        shared.tokio.spawn(async move {
+            handle.emit(RuntimeEvent::Notice {
+                level: NoticeLevel::Info,
+                text: format!("hive-run {task_run} started hive={task_hive}"),
+            });
+            let state = match handle.hive_run(&task_hive, &message, parallel).await {
+                Ok(transcript) => HiveRunState::Finished(
+                    transcript
+                        .into_iter()
+                        .filter(|row| !baseline.contains(row.id.as_str()))
+                        .collect(),
+                ),
+                Err(err) => HiveRunState::Failed(err.to_string()),
+            };
+            let (word, level) = match &state {
+                HiveRunState::Failed(_) => ("failed", NoticeLevel::Error),
+                _ => ("finished", NoticeLevel::Info),
+            };
+            // Settle the record before the terminal notice, so a caller woken by the notice
+            // reads the outcome, not a still-running record.
+            {
+                let mut runs = runs.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(record) = runs.get_mut(&task_run) {
+                    record.state = state;
+                }
+            }
+            handle.emit(RuntimeEvent::Notice {
+                level,
+                text: format!("hive-run {task_run} {word} hive={task_hive}"),
+            });
+        });
+        Response::json(202, json!({"accepted": true, "run": run, "hive": hid}))
+    })
+}
+
+#[derive(Deserialize)]
+struct HiveRunGetBody {
+    run: String,
+}
+
+/// `POST /link/hives/run/get` — one started run's outcome: still running, the rows it added,
+/// or the runtime's error. The caller that follows the event stream reads this once the
+/// terminal notice lands; a caller that missed it (a lagged stream) reads the same record.
+fn hive_run_get(shared: &Shared, auth: &Auth, request: &Request) -> Response {
+    guarded(shared, auth, Action::RunHive, None, "hives", || {
+        let body: HiveRunGetBody = match request.json() {
+            Ok(body) => body,
+            Err(err) => {
+                return Response::json(
+                    400,
+                    json!({"error": err, "expected": {"run": "run id from POST /link/hives/run"}}),
+                );
+            }
+        };
+        let record = {
+            let runs = match shared.hive_runs.lock() {
+                Ok(runs) => runs,
+                Err(_) => {
+                    return Response::json(
+                        500,
+                        json!({"error": "the hive run registry is locked"}),
+                    );
+                }
+            };
+            runs.get(&body.run).cloned()
+        };
+        let Some(record) = record else {
+            return Response::json(404, json!({"error": format!("no hive run `{}`", body.run)}));
+        };
+        let (status, messages, error) = match record.state {
+            HiveRunState::Running => ("running", Vec::new(), None),
+            HiveRunState::Finished(rows) => ("finished", rows, None),
+            HiveRunState::Failed(err) => ("failed", Vec::new(), Some(err)),
+        };
+        Response::json(
+            200,
+            json!({"run": body.run, "hive": record.hive, "status": status, "messages": messages, "error": error}),
+        )
+    })
+}
+
+#[derive(Deserialize)]
 struct CompleteTaskBody {
     id: String,
     state: vikram_runtime::types::TaskState,
@@ -1854,10 +2067,7 @@ fn skill_get(shared: &Shared, auth: &Auth, request: &Request) -> Response {
         };
         match shared.handle.skill_get(&body.name) {
             Some(skill) => Response::json(200, json!({"skill": skill})),
-            None => Response::json(
-                404,
-                json!({"error": format!("no skill `{}`", body.name)}),
-            ),
+            None => Response::json(404, json!({"error": format!("no skill `{}`", body.name)})),
         }
     })
 }
@@ -1962,7 +2172,10 @@ fn plugin_install(shared: &Shared, auth: &Auth, request: &Request) -> Response {
             Ok(body) => body,
             Err(err) => return Response::json(400, json!({"error": err})),
         };
-        match shared.handle.plugin_install(std::path::Path::new(&body.path)) {
+        match shared
+            .handle
+            .plugin_install(std::path::Path::new(&body.path))
+        {
             Ok(id) => Response::json(201, json!({"id": id})),
             Err(err) => Response::json(409, json!({"error": err.to_string()})),
         }
@@ -2002,10 +2215,7 @@ fn plugin_set_enabled(shared: &Shared, auth: &Auth, request: &Request) -> Respon
             Err(err) => return Response::json(400, json!({"error": err})),
         };
         match shared.handle.plugin_set_enabled(&body.id, body.enabled) {
-            Ok(()) => Response::json(
-                200,
-                json!({"id": body.id, "enabled": body.enabled}),
-            ),
+            Ok(()) => Response::json(200, json!({"id": body.id, "enabled": body.enabled})),
             Err(err) => Response::json(409, json!({"error": err.to_string()})),
         }
     })
@@ -2096,24 +2306,31 @@ struct ProviderBody {
 
 /// `POST /link/provider` — rewire the provider this runtime talks to. Owner admin only.
 fn set_provider(shared: &Shared, auth: &Auth, request: &Request) -> Response {
-    guarded(shared, auth, Action::ManageProvider, None, "provider", || {
-        let body: ProviderBody = match request.json() {
-            Ok(body) => body,
-            Err(err) => {
-                return Response::json(
-                    400,
-                    json!({"error": err, "expected": {"base_url": "endpoint", "api_key_env": "env var name", "provider": "provider name"}}),
-                );
+    guarded(
+        shared,
+        auth,
+        Action::ManageProvider,
+        None,
+        "provider",
+        || {
+            let body: ProviderBody = match request.json() {
+                Ok(body) => body,
+                Err(err) => {
+                    return Response::json(
+                        400,
+                        json!({"error": err, "expected": {"base_url": "endpoint", "api_key_env": "env var name", "provider": "provider name"}}),
+                    );
+                }
+            };
+            match shared
+                .handle
+                .set_provider(body.base_url, body.api_key_env, body.provider)
+            {
+                Ok(()) => Response::json(200, json!({"updated": true})),
+                Err(err) => Response::json(409, json!({"error": err.to_string()})),
             }
-        };
-        match shared
-            .handle
-            .set_provider(body.base_url, body.api_key_env, body.provider)
-        {
-            Ok(()) => Response::json(200, json!({"updated": true})),
-            Err(err) => Response::json(409, json!({"error": err.to_string()})),
-        }
-    })
+        },
+    )
 }
 
 #[derive(Deserialize)]

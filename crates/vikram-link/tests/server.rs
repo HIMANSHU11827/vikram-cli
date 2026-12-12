@@ -8,7 +8,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use vikram_contracts::{SessionId, UserId};
+use vikram_contracts::{HiveId, SessionId, UserId};
 use vikram_link::token::link_dir;
 use vikram_link::wire::{EventKind, WireEvent};
 use vikram_link::{AddRequest, Lifetime, Server, ServerConfig, TokenStore, TriggerSink};
@@ -761,6 +761,128 @@ fn triggers_are_main_and_admin_only_and_reach_the_sink() {
     );
     assert_eq!(status, 400, "{body}");
     assert_eq!(h.triggers.as_ref().unwrap().fired.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_hive_run_starts_on_the_host_and_settles_in_its_record() {
+    let h = Harness::start();
+    let admin = h.mint("ops", "admin", Lifetime::Permanent);
+    let read = h.mint("phone", "read", Lifetime::Permanent);
+    let hive: HiveId = h
+        .handle
+        .hive_create(UserId::new("operator"), None, "runners", "ship it", "open")
+        .unwrap();
+    let h = h.serve();
+
+    // The dispatch checks are synchronous, before anything is spawned.
+    let (status, body) = request(
+        h.addr,
+        "POST",
+        "/link/hives/run",
+        Some(&admin),
+        Some(r#"{"hive":"hive-missing","message":"hi"}"#),
+    );
+    assert_eq!(status, 404, "{body}");
+    let (status, body) = request(
+        h.addr,
+        "POST",
+        "/link/hives/run",
+        Some(&admin),
+        Some(&format!(r#"{{"hive":"{}","message":"  "}}"#, hive.as_str())),
+    );
+    assert_eq!(status, 400, "{body}");
+    let (status, body) = request(
+        h.addr,
+        "POST",
+        "/link/hives/run",
+        Some(&read),
+        Some(&format!(r#"{{"hive":"{}","message":"hi"}}"#, hive.as_str())),
+    );
+    assert_eq!(status, 403, "a read token runs no hive: {body}");
+    assert_eq!(body["tier"], "read");
+
+    // A run the host accepts answers 202 at once with the id to follow it by: the request
+    // never waits for a batch that runs to its transcript end.
+    let (status, body) = request(
+        h.addr,
+        "POST",
+        "/link/hives/run",
+        Some(&admin),
+        Some(&format!(
+            r#"{{"hive":"{}","message":"hello hive","parallel":false}}"#,
+            hive.as_str()
+        )),
+    );
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["hive"], hive.as_str());
+    let run = body["run"].as_str().expect("a run id").to_owned();
+    assert!(!run.is_empty(), "{body}");
+
+    let (status, body) = request(
+        h.addr,
+        "POST",
+        "/link/hives/run/get",
+        Some(&admin),
+        Some(r#"{"run":"no-such-run"}"#),
+    );
+    assert_eq!(status, 404, "{body}");
+
+    // The spawned run settles in its record. This harness runtime has no provider for a
+    // turn, so it may settle failed there — either terminal state proves the dispatch ran
+    // the host's own `hive_run`; a finished one carries the rows the run itself added.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let settled = loop {
+        let (status, body) = request(
+            h.addr,
+            "POST",
+            "/link/hives/run/get",
+            Some(&admin),
+            Some(&format!(r#"{{"run":"{run}"}}"#)),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["hive"], hive.as_str());
+        if body["status"] != "running" {
+            break body;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the run never settled: {body}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    match settled["status"].as_str() {
+        Some("finished") => {
+            let messages = settled["messages"]
+                .as_array()
+                .expect("finished carries rows");
+            assert!(
+                messages
+                    .iter()
+                    .any(|row| row["sender"] == "vikram" && row["content"] == "hello hive"),
+                "the run's own initial row is in its output: {settled}"
+            );
+            assert!(settled["error"].is_null(), "{settled}");
+        }
+        Some("failed") => {
+            let error = settled["error"].as_str().expect("failed carries its error");
+            assert!(error.contains("provider"), "{settled}");
+        }
+        other => panic!("unexpected settled state {other:?}: {settled}"),
+    }
+
+    // Once settled, the hive takes its next run: a fresh dispatch, a fresh run id.
+    let (status, body) = request(
+        h.addr,
+        "POST",
+        "/link/hives/run",
+        Some(&admin),
+        Some(&format!(
+            r#"{{"hive":"{}","message":"second run"}}"#,
+            hive.as_str()
+        )),
+    );
+    assert_eq!(status, 202, "{body}");
+    assert_ne!(body["run"], run, "each run is followed by its own id");
 }
 
 #[test]

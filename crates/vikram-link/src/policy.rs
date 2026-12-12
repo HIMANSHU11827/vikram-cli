@@ -77,6 +77,9 @@ pub enum Action {
     ManageBots,
     /// Create, inspect, empty and delete HIVE rosters. Same gate as bots.
     ManageHives,
+    /// Run a hive conversation to its transcript end (`hive_run`). Same gate as rosters:
+    /// a run spends the host's provider on every participant, so it is not a read-tier act.
+    RunHive,
     /// Complete a background task. Same gate as bots.
     ManageTasks,
     /// Read the admin panels' lists (skills, plugins, memory, MCP servers, tools).
@@ -145,6 +148,7 @@ impl Action {
             Action::ManageAllowlist => "manage-allowlist",
             Action::ManageBots => "bots",
             Action::ManageHives => "hives",
+            Action::RunHive => "run-hive",
             Action::ManageTasks => "tasks",
             Action::ReadPanels => "panels",
             Action::ManageSkills => "skills",
@@ -195,6 +199,7 @@ impl Action {
             Action::ManageAllowlist => "change the allow-list",
             Action::ManageBots => "manage bots",
             Action::ManageHives => "manage hives",
+            Action::RunHive => "run a hive",
             Action::ManageTasks => "complete tasks",
             Action::ReadPanels => "read the admin panels",
             Action::ManageSkills => "manage skills",
@@ -324,6 +329,7 @@ pub fn authorize(
         | Action::ReadAllowlist
         | Action::ManageBots
         | Action::ManageHives
+        | Action::RunHive
         | Action::ManageTasks
         | Action::ReadPanels
         | Action::RefreshModels => match tier {
@@ -516,6 +522,18 @@ mod tests {
     }
 
     #[test]
+    fn running_a_hive_belongs_to_main_and_admin() {
+        assert!(can("admin", Action::RunHive, None), "admin may run a hive");
+        assert!(can("main", Action::RunHive, None), "main may run a hive");
+        for tier in ["bots", "bot:alpha", "team", "team:alpha", "read"] {
+            assert!(
+                !can(tier, Action::RunHive, None),
+                "`{tier}` may not run a hive"
+            );
+        }
+    }
+
+    #[test]
     fn panels_read_at_main_and_change_only_for_the_owner() {
         for action in [Action::ReadPanels, Action::RefreshModels] {
             assert!(can("admin", action, None));
@@ -542,7 +560,11 @@ mod tests {
                 "a non-owner admin may not {}",
                 action.as_str()
             );
-            assert!(!can("main", action, None), "main may not {}", action.as_str());
+            assert!(
+                !can("main", action, None),
+                "main may not {}",
+                action.as_str()
+            );
         }
         // SetModel rides the submit reach.
         assert!(can("admin", Action::SetModel, Some(&root())));
