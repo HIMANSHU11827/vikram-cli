@@ -2921,8 +2921,6 @@ const CYRILLIC: [[u8; GLYPH_H as usize]; 256] = [
     ], // ӿ (0x4ff)
 ];
 
-/// Hebrew (`0x590..=0x5ff`), rendered the same way as [`FONT`], ready for a Hebrew-capable
-/// face: JetBrains Mono ships no Hebrew glyphs, so base letters draw blank for now.
 /// Hebrew (`0x590..=0x5ff`), rendered the same way as [`FONT`] but from Liberation Mono:
 /// JetBrains Mono ships no Hebrew glyphs at all. Combining points (niqqud) mostly draw
 /// blank standalone in both fonts, as combining marks do in every other range here.

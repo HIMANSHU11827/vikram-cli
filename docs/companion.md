@@ -147,6 +147,10 @@ binary follow somebody else's feed, so they are read-only and show no menu.
 - **Keyboard is the composer only.** The overlay takes typed text while the composer is open;
   there is no global shortcut, and Esc closes the composer rather than unwinding a turn (Stop turn
   does that). Clicks act on the sphere, the menu rows, the bubble and the card's close cross.
+- **Scripts beyond the face's ranges draw blank.** The bubble's bitmap face covers printable
+  ASCII, Latin-1 Supplement, Latin Extended-A, Greek, Cyrillic and Hebrew. CJK, Devanagari, emoji
+  and other scripts render as spaces rather than tofu; a glyph table for them would be far larger
+  than the panel's budget.
 - **Audio needs `vikram companion`.** The voice envelopes are fed by that command, which owns the
   microphone and speaker, so the equalizer moves and the menu can offer Stop turn & speech. A
   `--connect` run and the standalone `vikram-companion-overlay` binary take no audio and draw a
