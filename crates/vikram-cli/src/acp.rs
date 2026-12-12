@@ -103,6 +103,9 @@ enum AgentBackend {
     Runtime {
         /// Held so the runtime outlives every turn it serves; the handle is what turns use.
         _runtime: Runtime,
+        /// Held so this fallback runtime stays published as the hub for the serve's
+        /// lifetime, when no other surface already hosts one.
+        _hub: Option<crate::hub::HubGuard>,
         handle: RuntimeHandle,
         events: tokio::sync::broadcast::Receiver<RuntimeEvent>,
     },
@@ -228,8 +231,11 @@ impl Host {
                         ));
                     }
                     let events = handle.events();
+                    let hub_guard =
+                        crate::hub::host(handle.clone(), async_rt.handle().clone(), "acp");
                     AgentBackend::Runtime {
                         _runtime: runtime,
+                        _hub: Some(hub_guard),
                         handle,
                         events,
                     }

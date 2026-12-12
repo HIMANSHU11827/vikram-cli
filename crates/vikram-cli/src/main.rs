@@ -1749,11 +1749,22 @@ fn sandbox_command(action: SandboxAction, config: &Config) -> std::process::Exit
 }
 
 async fn steer_cmd(config: Config, id: String, text: String) -> Result<(), String> {
+    let sid = vikram_contracts::SessionId::new(id);
+    // Steering is aimed at a turn that is running somewhere: when a hub is live that turn
+    // lives in the hosting runtime, and a fresh boot here would steer an idle session of
+    // its own instead — the exact cross-surface case the hub exists for.
+    if let Some(client) = crate::hub::attach() {
+        let target = sid.clone();
+        tokio::task::spawn_blocking(move || client.steer(&target, &text))
+            .await
+            .map_err(|e| e.to_string())??;
+        println!("steered {sid}");
+        return Ok(());
+    }
     let rt = vikram_runtime::Runtime::start(config)
         .await
         .map_err(|e| e.to_string())?;
     let handle = rt.handle();
-    let sid = vikram_contracts::SessionId::new(id);
     handle.steer(&sid, text).map_err(|e| e.to_string())?;
     println!("steered {sid}");
     Ok(())

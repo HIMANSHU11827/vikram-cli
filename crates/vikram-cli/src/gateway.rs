@@ -455,6 +455,17 @@ pub async fn run(config: Config) -> Result<(), String> {
             (backend, Some(runtime))
         }
     };
+    // A gateway that booted its own runtime is long-lived, so it hosts the hub for the
+    // surfaces that come later (a TUI's `--attach`, chat, ACP) instead of leaving each of
+    // them to boot a parallel runtime beside this one.
+    let _hub = match &backend {
+        GatewayBackend::Runtime(handle) => Some(crate::hub::host(
+            handle.clone(),
+            tokio::runtime::Handle::current(),
+            "gateway",
+        )),
+        GatewayBackend::Hub(_) => None,
+    };
 
     let mut platforms: Vec<Arc<dyn GatewayPlatform>> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
