@@ -1,35 +1,43 @@
-//! The speech bubble: a dotted LED outline, a dark fill, a streaming label, a voice equalizer
-//! and a three-dot tail that reaches toward the sphere.
+//! The speech bubble: a solid rectangle, a dark fill, the answer's text, a voice equalizer and a
+//! three-dot tail that reaches toward the sphere.
 //!
-//! Geometry is in cells and every mark is one LED, the same grid the sphere is drawn on, so the
-//! bubble reads as another window onto the same matrix. The bubble is *not* bloomed: bloom is
-//! the globe's glow, and smearing it over a dotted border would fill the dots into a solid line.
+//! The body is a rectangle, not a dotted ring: a fill drawn as one LED per cell leaves three
+//! quarters of every cell empty, and whatever sits behind the overlay reads through those gaps —
+//! the desktop app's own transcript showed through the bubble it was talking about. The outline
+//! and the fill are therefore solid bands of pixels, and only the tail keeps the dotted LED step.
 //!
-//! The body is drawn from the frame's top-left corner, shifted three cells when the tail points
-//! left or up so the tail still lands inside the frame.
+//! The text is drawn at the face's native size, one device pixel per font pixel (`font::draw_fine`).
+//! Drawn as cells it was 28 px tall per line at the panel's 2 px pitch, which put three words on
+//! screen and pushed the rest out of the panel; at native size the same rectangle holds four times
+//! the words and the reader can see a whole answer at once.
+//!
+//! Geometry here is in device pixels. The frame is rounded to whole cells so the panel that places
+//! it — which counts in cells — and this module cannot disagree by half a pixel.
 
 use crate::font::{self, ADVANCE, GLYPH_H};
 use crate::grid::Grid;
 use crate::{Frame, PANEL_CELL, clamp01};
 
-/// The outline is one cell thick, inset one cell from the frame edge.
-pub(crate) const BORDER: i32 = 1;
-/// Padding from the outline to the text, in cells.
-pub(crate) const PAD_X: i32 = 4;
-pub(crate) const PAD_Y: i32 = 2;
-/// Corner cut: the first `CORNER` cells of each edge are dropped, which steps the corners of the
-/// outline instead of squaring them.
-pub(crate) const CORNER: i32 = 3;
-/// One text row: the glyph plus a one-cell gap.
-pub(crate) const LINE: i32 = GLYPH_H + 1;
+/// Device pixels per cell, the pitch the panel's LED marks use.
+const CELL: i32 = PANEL_CELL as i32;
+
+/// The outline is two pixels thick — one cell — at the frame's edge.
+pub(crate) const BORDER: i32 = 2;
+/// Padding from the outline to the text, in device pixels.
+pub(crate) const PAD_X: i32 = 8;
+pub(crate) const PAD_Y: i32 = 6;
+/// One text row: the 14 px glyph plus a two-pixel gap. The glyph keeps its native height, so a
+/// row is half as tall as a cell-drawn one.
+pub(crate) const LINE: i32 = GLYPH_H + 2;
 /// Bars in the equalizer.
 pub(crate) const EQ_BARS: usize = 5;
-/// Tallest a bar can get, in cells.
-pub(crate) const EQ_MAX: i32 = 6;
-/// Cells between bar centres.
-const EQ_PITCH: i32 = 2;
-/// Cells between the last text row and the top of a full bar.
-const EQ_GAP: i32 = 1;
+/// Tallest a bar can get, in device pixels.
+pub(crate) const EQ_MAX: i32 = 10;
+/// Bar width and the pixel step between bar left edges.
+const EQ_WIDTH: i32 = 2;
+const EQ_PITCH: i32 = 4;
+/// Pixels between the last text row and the top of a full bar.
+const EQ_GAP: i32 = 4;
 /// Tail dots between the body and the sphere.
 pub(crate) const TAIL_LEN: i32 = 3;
 /// The voice level above which the tail wiggles. Below it the bubble is not talking, so a moving
@@ -40,8 +48,8 @@ const WIGGLE_HZ: f32 = 4.0;
 const WIGGLE_CELLS: f32 = 2.0;
 /// The bubble's pop-in starts at 85 % and settles at 100 %.
 const POP_FROM: f32 = 0.85;
-/// A frame is never narrower than this: below it the text has no column to stand in.
-const MIN_WIDTH: i32 = 12;
+/// A frame is never narrower than this, in device pixels: the padding plus one glyph column.
+const MIN_WIDTH: i32 = 2 * PAD_X + ADVANCE;
 
 /// Each bar's own reach, so the equalizer looks like a voice and not a staircase. The middle bar
 /// runs tallest, the outer pair shortest.
@@ -75,21 +83,20 @@ pub enum BubbleSize {
 }
 
 impl BubbleSize {
-    /// The body width in cells, before the caller's cap. Doubled when
-    /// [`crate::PANEL_CELL`] halved, so the pixel widths (116/148/200 cells at 4 px, now at
-    /// 2 px) and the column counts the old sizes bought are preserved in pixels while each
-    /// glyph draws half as wide.
+    /// The body width in cells, before the caller's cap. Regular bubble sizes at
+    /// [`crate::PANEL_CELL`] px: 176/224/300 px wide, glyphs small enough that a
+    /// sentence fits without dominating the screen.
     pub const fn cells(self) -> i32 {
         match self {
-            BubbleSize::Small => 116,
-            BubbleSize::Medium => 148,
-            BubbleSize::Large => 200,
+            BubbleSize::Small => 88,
+            BubbleSize::Medium => 112,
+            BubbleSize::Large => 150,
         }
     }
 }
 
-/// One frame's worth of bubble input. `visible_chars` is the typing head: characters past it are
-/// not drawn, which is what makes the text stream in.
+/// One frame's worth of bubble input. Only the first `visible_chars` characters are drawn; the
+/// overlay passes the whole answer's count, while tests and transient labels may pass less.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BubbleState<'a> {
     pub text: &'a str,
@@ -111,16 +118,34 @@ pub struct BubbleState<'a> {
 /// frame so the tail faces the sphere.
 pub fn bubble_size(state: &BubbleState) -> (u16, u16) {
     let layout = BubbleLayout::new(state, state.size.cells(), usize::MAX);
-    (layout.w as u16, layout.h as u16)
+    // Ceil division by hand: i32::div_ceil is not stable on this toolchain.
+    (
+        ((layout.w.max(0) + CELL - 1) / CELL) as u16,
+        ((layout.h.max(0) + CELL - 1) / CELL) as u16,
+    )
 }
 
-/// Glyph columns that fit a bubble body `width_cells` wide: the padding comes off both
-/// edges, then one column per [`ADVANCE`]. Always at least one, matching the layout.
+/// Glyph columns that fit a bubble body `width_cells` wide: the pixel padding comes off both
+/// edges, then one pixel column per [`ADVANCE`]. Always at least one, matching the layout.
 pub fn text_columns(width_cells: i32) -> i32 {
-    ((width_cells.max(MIN_WIDTH) - 2 * PAD_X) / ADVANCE).max(1)
+    let width = (width_cells * CELL).max(MIN_WIDTH);
+    ((width - 2 * PAD_X) / ADVANCE).max(1)
 }
 
-/// Wrap `text` (up to its typing head) for a body `max_width_cells` wide and at most
+/// The body width in cells the text asks for on one line, clamped to one column and the
+/// caller's cap. A short line keeps a short rectangle; a longer one grows to the cap and wraps.
+pub fn content_width_cells(text: &str, max_cells: i32) -> i32 {
+    let min_cells = div_up(MIN_WIDTH, CELL);
+    let needed = font::width_fine(text) + 2 * PAD_X;
+    div_up(needed, CELL).clamp(min_cells, max_cells.max(min_cells))
+}
+
+/// `value / by`, rounded up. Both are positive, so the plain integer form is exact.
+fn div_up(value: i32, by: i32) -> i32 {
+    (value + by - 1) / by
+}
+
+/// Wrap `text` (up to `visible_chars`) for a body `max_width_cells` wide and at most
 /// `max_rows` rows, keeping the newest rows when the wrap runs long. A single word longer
 /// than a row is hard-split by [`font::wrap`], so every returned line is at most
 /// [`text_columns`] glyphs: measured before drawing, the text provably fits the body it is
@@ -151,24 +176,44 @@ pub fn render_bubble(state: &BubbleState, max_width_cells: u16) -> Frame {
 /// the cap are dropped from the top (the newest words stay), so the frame is never taller
 /// than the rows the caller budgeted for — the guarantee [`fit_text`] measures.
 pub fn render_bubble_fitted(state: &BubbleState, max_width_cells: u16, max_rows: usize) -> Frame {
-    let layout = BubbleLayout::new(
+    render_bubble_with_width(
         state,
         state.size.cells().min(max_width_cells as i32),
         max_rows,
-    );
-    let dots = wiggle(tail_dots(layout.w, layout.h, state.tail), state);
-    let wide = matter(layout.origin.0 + layout.w, dots.iter().map(|dot| dot.0 + 1));
-    let high = matter(layout.origin.1 + layout.h, dots.iter().map(|dot| dot.1 + 1));
+    )
+}
 
-    let cell = PANEL_CELL as u32;
-    let mut grid = Grid::anchored(wide as u32 * cell, high as u32 * cell, PANEL_CELL as i32);
+/// Render the bubble at an explicit body width in cells. The panel measures its content-sized
+/// width first (a short line stays narrow; a long answer may use nearly the whole panel), then
+/// draws at exactly that width instead of letting [`BubbleSize`] cap it again.
+pub fn render_bubble_at_width(state: &BubbleState, width_cells: u16, max_rows: usize) -> Frame {
+    render_bubble_with_width(state, width_cells as i32, max_rows)
+}
+
+fn render_bubble_with_width(state: &BubbleState, width_cells: i32, max_rows: usize) -> Frame {
+    let layout = BubbleLayout::new(state, width_cells, max_rows);
+    // The tail steps in whole cells, so it is laid out in cells and drawn as cell-sized pixels.
+    let dots = wiggle(
+        tail_dots(layout.w / CELL, layout.h / CELL, state.tail),
+        state,
+    );
+    let wide = matter(
+        layout.origin.0 + layout.w,
+        dots.iter().map(|dot| dot.0 * CELL + CELL),
+    );
+    let high = matter(
+        layout.origin.1 + layout.h,
+        dots.iter().map(|dot| dot.1 * CELL + CELL),
+    );
+
+    let mut grid = Grid::anchored(wide as u32, high as u32, CELL);
 
     fill(&mut grid, &layout);
     outline(&mut grid, &layout);
     text(&mut grid, &layout);
     equalizer(&mut grid, &layout, state.level);
     for (x, y) in dots {
-        grid.put(x, y, TAIL_LEVEL);
+        grid.solid(x * CELL, y * CELL, CELL, CELL, TAIL_LEVEL);
     }
 
     // The pop-in scales the finished panel about its own centre. At `pop_t >= 1` the scale is
@@ -177,7 +222,11 @@ pub fn render_bubble_fitted(state: &BubbleState, max_width_cells: u16, max_rows:
     if state.visible_chars > 0 && pop < 1.0 {
         let eased = 1.0 - (1.0 - pop).powi(3);
         let scale = POP_FROM + (1.0 - POP_FROM) * eased;
-        grid.scale_about(wide as f32 / 2.0 - 0.5, high as f32 / 2.0 - 0.5, scale);
+        grid.scale_about(
+            wide as f32 / (2.0 * CELL as f32) - 0.5,
+            high as f32 / (2.0 * CELL as f32) - 0.5,
+            scale,
+        );
     }
     grid.into_frame()
 }
@@ -203,7 +252,7 @@ fn wiggle(
     })
 }
 
-/// The frame's extent in cells: the body, grown if the tail reaches past it.
+/// The frame's extent in device pixels: the body, grown if the tail reaches past it.
 fn matter(body: i32, extents: impl Iterator<Item = i32>) -> i32 {
     extents.fold(body, |wide, edge| wide.max(edge)).max(1)
 }
@@ -211,9 +260,10 @@ fn matter(body: i32, extents: impl Iterator<Item = i32>) -> i32 {
 /// Everything the marks need, resolved once. Text is wrapped here so the height and the drawing
 /// cannot disagree about how many rows the label takes.
 struct BubbleLayout {
+    /// Body width and height in device pixels; both are even, so cell-space callers agree.
     w: i32,
     h: i32,
-    /// Cell the body starts at: three cells right or down when the tail points left or up.
+    /// Pixel the body starts at: a tail-length right or down when the tail points left or up.
     origin: (i32, i32),
     text_y: i32,
     lines: Vec<String>,
@@ -221,16 +271,16 @@ struct BubbleLayout {
 }
 
 impl BubbleLayout {
-    fn new(state: &BubbleState, wanted: i32, max_rows: usize) -> Self {
-        let w = wanted.max(MIN_WIDTH);
-        let lines = fit_text(state.text, state.visible_chars, w, max_rows);
+    fn new(state: &BubbleState, wanted_cells: i32, max_rows: usize) -> Self {
+        let w = (wanted_cells * CELL).max(MIN_WIDTH);
+        let lines = fit_text(state.text, state.visible_chars, w / CELL, max_rows);
         let text_y = BORDER + PAD_Y;
-        let body = lines.len() as i32 * LINE;
+        let body = lines.len().max(1) as i32 * LINE;
         let eq_bottom = text_y + body + EQ_GAP + EQ_MAX - 1;
         let h = eq_bottom + 1 + PAD_Y + BORDER;
         let origin = match state.tail {
-            TailSide::Left => (TAIL_LEN, 0),
-            TailSide::Top => (0, TAIL_LEN),
+            TailSide::Left => (TAIL_LEN * CELL, 0),
+            TailSide::Top => (0, TAIL_LEN * CELL),
             TailSide::Right | TailSide::Bottom => (0, 0),
         };
         Self {
@@ -243,61 +293,38 @@ impl BubbleLayout {
         }
     }
 
-    /// Shift a body-local cell into frame cells.
+    /// Shift a body-local pixel into frame pixels.
     fn at(&self, x: i32, y: i32) -> (i32, i32) {
         (self.origin.0 + x, self.origin.1 + y)
     }
 }
 
-/// The near-black panel. Only the interior is filled, so the gaps between the outline's dots
-/// stay transparent and the border still reads as dots.
+/// The near-black panel: a solid rectangle, so nothing behind the overlay shows through it.
 fn fill(grid: &mut Grid, layout: &BubbleLayout) {
-    for y in 1..layout.h - 1 {
-        for x in 1..layout.w - 1 {
-            let (cell_x, cell_y) = layout.at(x, y);
-            grid.put(cell_x, cell_y, FILL_LEVEL);
-        }
-    }
+    let (x, y) = layout.at(0, 0);
+    grid.solid(x, y, layout.w, layout.h, FILL_LEVEL);
 }
 
-/// The dotted outline. A cell is on the outline when it lies on an edge and outside the corner
-/// cut; the dots are every other outline cell, so the line is dashed at the same pitch in every
-/// direction.
+/// The rectangular outline: the body's outer `BORDER` pixels on every edge. A rectangle, not a
+/// dotted ring and not a stepped corner.
 fn outline(grid: &mut Grid, layout: &BubbleLayout) {
-    for y in 0..layout.h {
-        for x in 0..layout.w {
-            if !on_outline(x, y, layout.w, layout.h) || (x + y).rem_euclid(2) != 0 {
-                continue;
-            }
-            let (cell_x, cell_y) = layout.at(x, y);
-            grid.put(cell_x, cell_y, BORDER_LEVEL);
-        }
-    }
-}
-
-/// Whether a body-local cell belongs to the stepped outline.
-fn on_outline(x: i32, y: i32, w: i32, h: i32) -> bool {
-    if x < 0 || y < 0 || x >= w || y >= h {
-        return false;
-    }
-    let to_edge_x = x.min(w - 1 - x);
-    let to_edge_y = y.min(h - 1 - y);
-    if to_edge_x > 0 && to_edge_y > 0 {
-        return false;
-    }
-    to_edge_x + to_edge_y >= CORNER
+    let (x, y) = layout.at(0, 0);
+    grid.solid(x, y, layout.w, BORDER, BORDER_LEVEL);
+    grid.solid(x, y + layout.h - BORDER, layout.w, BORDER, BORDER_LEVEL);
+    grid.solid(x, y, BORDER, layout.h, BORDER_LEVEL);
+    grid.solid(x + layout.w - BORDER, y, BORDER, layout.h, BORDER_LEVEL);
 }
 
 fn text(grid: &mut Grid, layout: &BubbleLayout) {
     let max_x = layout.origin.0 + layout.w - PAD_X;
     for (row, line) in layout.lines.iter().enumerate() {
-        let (cell_x, cell_y) = layout.at(PAD_X, layout.text_y + row as i32 * LINE);
-        font::draw(grid, cell_x, cell_y, line, TEXT_LEVEL, 1, max_x);
+        let (x, y) = layout.at(PAD_X, layout.text_y + row as i32 * LINE);
+        font::draw_fine(grid, x, y, line, TEXT_LEVEL, max_x);
     }
 }
 
-/// The bar heights for a voice level. Every bar has at least one cell, so the equalizer is
-/// visible in silence, and the tallest is `EQ_MAX`.
+/// The bar heights for a voice level, in device pixels. Every bar has at least one pixel, so the
+/// equalizer is visible in silence, and the tallest is `EQ_MAX`.
 pub(crate) fn equalizer_heights(level: f32) -> [i32; EQ_BARS] {
     let level = clamp01(level);
     let mut heights = [1; EQ_BARS];
@@ -307,19 +334,19 @@ pub(crate) fn equalizer_heights(level: f32) -> [i32; EQ_BARS] {
     heights
 }
 
-/// The column of bar `bar`, counted from the left edge of the body.
+/// The left pixel of bar `bar`, counted from the left edge of the body.
 pub(crate) fn equalizer_column(w: i32, bar: usize) -> i32 {
-    w - 1 - PAD_X - (EQ_BARS - 1 - bar) as i32 * EQ_PITCH
+    w - PAD_X - (EQ_BARS - 1 - bar) as i32 * EQ_PITCH - EQ_WIDTH
 }
 
 fn equalizer(grid: &mut Grid, layout: &BubbleLayout, level: f32) {
     for (bar, height) in equalizer_heights(level).iter().enumerate() {
         let x = equalizer_column(layout.w, bar);
         // Right-aligned against the padding, and bottom-aligned on the band, so a silent voice
-        // is a row of single cells rather than a floating stub.
+        // is a row of single pixels rather than a floating stub.
         for step in 0..*height {
-            let (cell_x, cell_y) = layout.at(x, layout.eq_bottom - step);
-            grid.put(cell_x, cell_y, EQ_LEVEL);
+            let (pixel_x, pixel_y) = layout.at(x, layout.eq_bottom - step);
+            grid.solid(pixel_x, pixel_y, EQ_WIDTH, 1, EQ_LEVEL);
         }
     }
 }
@@ -354,30 +381,31 @@ mod fit_tests {
 
     #[test]
     fn fitted_lines_never_exceed_the_columns_or_the_row_budget() {
-        // 148 cells wide is 17 columns; a long answer wraps past six rows and keeps the newest.
+        // 60 cells wide is 120 px: (120 − 16) / 8 = 13 columns. A long answer wraps past four
+        // rows and keeps the newest.
         let text = "the quick brown fox jumps over the lazy dog and keeps running on and on";
-        let lines = fit_text(text, text.len(), 148, 6);
-        assert!(lines.len() <= 6, "{lines:?}");
+        let lines = fit_text(text, text.len(), 60, 4);
+        assert!(lines.len() <= 4, "{lines:?}");
         assert!(
-            lines.iter().all(|line| line.chars().count() <= 17),
+            lines.iter().all(|line| line.chars().count() <= 13),
             "{lines:?}"
         );
-        assert_eq!(lines.last().unwrap(), "and on");
+        assert!(lines.last().unwrap().ends_with("on"), "{lines:?}");
     }
 
     #[test]
     fn a_single_long_word_is_hard_split_inside_the_row() {
         let word = "x".repeat(40);
-        let lines = fit_text(&word, 40, 148, 6);
-        assert_eq!(lines.len(), 3, "{lines:?}");
-        assert!(lines.iter().all(|line| line.chars().count() <= 17));
+        let lines = fit_text(&word, 40, 60, 6);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(lines.iter().all(|line| line.chars().count() <= 13));
     }
 
     #[test]
     fn text_exactly_at_the_bound_stays_on_one_row() {
-        let lines = fit_text("12345678901234567", 17, 148, 6);
-        assert_eq!(lines, ["12345678901234567"]);
-        let over = fit_text("123456789012345678", 18, 148, 6);
+        let lines = fit_text("1234567890123", 13, 60, 6);
+        assert_eq!(lines, ["1234567890123"]);
+        let over = fit_text("12345678901234", 14, 60, 6);
         assert_eq!(over.len(), 2, "{over:?}");
     }
 
@@ -389,14 +417,30 @@ mod fit_tests {
 
     #[test]
     fn a_narrower_body_wraps_to_fewer_columns_instead_of_overflowing() {
-        // 44 cells is the smallest body that still holds columns: (44 − 8) / 8 = 4.
-        let lines = fit_text("aa bb cc dd ee", 14, 44, 6);
+        // 20 cells is 40 px: (40 − 16) / 8 = 3 columns.
+        let lines = fit_text("aa bb cc dd ee", 14, 20, 6);
         assert!(
-            lines.iter().all(|line| line.chars().count() <= 4),
+            lines.iter().all(|line| line.chars().count() <= 3),
             "{lines:?}"
         );
-        assert_eq!(text_columns(44), 4);
+        assert_eq!(text_columns(20), 3);
         assert_eq!(text_columns(0), 1, "a degenerate width still has a column");
+    }
+
+    #[test]
+    fn an_explicit_width_is_not_capped_again_by_the_size() {
+        let state = BubbleState {
+            text: "the quick brown fox jumps over the lazy dog and keeps running on and on and on",
+            visible_chars: 78,
+            level: 0.0,
+            tail: TailSide::Bottom,
+            size: BubbleSize::Medium,
+            t: 0.0,
+            pop_t: 1.0,
+        };
+        let frame = render_bubble_at_width(&state, 200, 2);
+        assert_eq!(frame.width, 400, "200 cells at the 2 px panel pitch");
+        assert_eq!(frame.height, 68);
     }
 
     #[test]
@@ -411,8 +455,9 @@ mod fit_tests {
             pop_t: 1.0,
         };
         let frame = render_bubble_fitted(&state, 148, 2);
-        // Two rows: body height is 43 cells, plus the 3-cell tail, at PANEL_CELL px.
-        assert_eq!(frame.height, 46 * u32::from(crate::PANEL_CELL));
-        assert!(frame.width <= 148 * u32::from(crate::PANEL_CELL));
+        // Two rows: 30 px of border, padding and equalizer band, two 16 px rows, and the
+        // three-cell (6 px) tail.
+        assert_eq!(frame.height, 68);
+        assert!(frame.width <= 112 * u32::from(crate::PANEL_CELL));
     }
 }

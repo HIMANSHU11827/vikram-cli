@@ -3412,6 +3412,42 @@ pub(crate) fn width(text: &str, scale: i32) -> i32 {
     }
 }
 
+/// The pen width of a string without its trailing gap, in device pixels, for [`draw_fine`].
+pub(crate) fn width_fine(text: &str) -> i32 {
+    let count = text.chars().count() as i32;
+    if count == 0 {
+        return 0;
+    }
+    count * ADVANCE - 1
+}
+
+/// Draw `text` with its pen at device pixel `(x, y)`, one pixel per font pixel: the face's native
+/// 7×14 size. This is half the height of [`draw`] at the panel's 2 px cell pitch, so the same
+/// glyphs fit twice as many characters into the same rectangle. Pixels at or past `max_x` are
+/// dropped, which is how a long line clips at the frame's padding.
+pub(crate) fn draw_fine(grid: &mut Grid, x: i32, y: i32, text: &str, level: f32, max_x: i32) {
+    let mut pen = x;
+    for character in text.chars() {
+        if pen >= max_x {
+            break;
+        }
+        let rows = glyph(character);
+        for (row, mask) in rows.iter().enumerate() {
+            for column in 0..GLYPH_W {
+                if mask & (1 << (GLYPH_W - 1 - column)) == 0 {
+                    continue;
+                }
+                let pixel_x = pen + column;
+                if pixel_x >= max_x {
+                    continue;
+                }
+                grid.pixel(pixel_x, y + row as i32, level);
+            }
+        }
+        pen += ADVANCE;
+    }
+}
+
 /// Greedy word wrap at `columns` glyphs, with a hard split for a word too long to fit a row. A
 /// blank paragraph is one empty row, so a bubble that has not started typing still has a line.
 pub(crate) fn wrap(text: &str, columns: i32) -> Vec<String> {

@@ -1,6 +1,7 @@
 mod app;
 mod bridge;
 mod cactus_models;
+mod companion_proc;
 mod cron;
 mod gateway_config;
 mod icons;
@@ -18,7 +19,7 @@ use gpui::{App, Bounds, Focusable, WindowBounds, WindowOptions, px, size};
 use gpui_platform::application;
 
 use app::{ActiveSession, DesktopApp, NewlineComposer, SubmitComposer};
-use bridge::spawn_bridge;
+use bridge::{DesktopCommand, SharedCompanion, spawn_bridge};
 use vikram_link::{Client, Hub};
 
 /// Everything the boot started, held for the process lifetime. Dropping the
@@ -28,6 +29,22 @@ struct BootHold {
     _hub: Option<Hub>,
     _runtime: Option<vikram_runtime::Runtime>,
     _tokio: Option<tokio::runtime::Runtime>,
+}
+
+/// Stop the companion this app owns on the normal return path. Only the child
+/// the bridge spawned is touched; a sphere started elsewhere is left alone.
+struct CompanionGuard(SharedCompanion);
+
+impl Drop for CompanionGuard {
+    fn drop(&mut self) {
+        let mut slot = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(process) = slot.take() {
+            process.stop();
+        }
+    }
 }
 
 /// Boot the Vikram runtime (or attach to the live hub) and return a client
@@ -85,7 +102,22 @@ fn main() {
     let bridge = spawn_bridge(client);
     let commands = bridge.commands.clone();
     let events = bridge.events.clone();
+    let _companion_guard = CompanionGuard(bridge.companion.clone());
     let active_shared: ActiveSession = Arc::new(Mutex::new(None));
+
+    // Bring back the companion the operator left on, unless a sphere is already
+    // on screen: the overlay's single-sphere rule would kill that one, and this
+    // app does not own it. Every outcome is reported through CompanionStatus.
+    if let Ok(saved) = companion_proc::load_saved()
+        && saved.mode.is_on()
+        && companion_proc::sphere_running_elsewhere().is_none()
+    {
+        let _ = commands.send(DesktopCommand::StartCompanion {
+            mode: saved.mode.as_str().to_owned(),
+            form: saved.form.as_str().to_owned(),
+            small: saved.small,
+        });
+    }
 
     application().run(move |cx: &mut App| {
         cx.bind_keys([

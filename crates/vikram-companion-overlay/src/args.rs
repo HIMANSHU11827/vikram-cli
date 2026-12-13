@@ -2,8 +2,11 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+use vikram_companion::{Form, Size};
 
 use crate::bridge;
 use crate::mode::{Mode, UnknownMode};
@@ -30,15 +33,26 @@ pub const MIN_UNIT: f32 = 64.0;
 /// this a single cell outgrows the bubble's own type.
 pub const MAX_UNIT: f32 = 2000.0;
 
+/// Every name `--form` accepts, in the order the usage text lists them.
+const FORM_NAMES: [&str; 2] = ["sphere", "cursor"];
+
 /// The usage text, printed for `--help` and for a bad argument.
 pub const USAGE: &str = "\
 vikram-companion-overlay — the Vikram companion as a click-through desktop sphere
 
 usage: vikram-companion-overlay [--mode cursor|docked] [--connect [URL]] [--exit-after-secs N]
-                             [--entrance materialize|crt|drop|none] [--size PX] [--unit U]
+                             [--entrance materialize|crt|drop|none] [--form sphere|cursor]
+                             [--output NAME|INDEX] [--small] [--size PX] [--unit U]
                              [--dump-frame PATH.ppm] [--reset-pin] [--reduce-motion]
 
   --mode cursor|docked   where the sphere lives (default: cursor; set at launch)
+  --output NAME|INDEX    put the sphere on this monitor: a wl-output name (HDMI-A-1,
+                         case-insensitive) or a 0-based index (1 is the second monitor).
+                         An unknown name or an out-of-range index keeps the first output
+                         and says so (default: the compositor's pick). A chosen output is
+                         followed across hot-plug: if it appears later the sphere moves
+                         to it, and if it goes away the sphere moves to the first output
+                         that remains
   --connect [URL]        follow the event stream of a running `vikram link serve`
                          (default: ws://127.0.0.1:7717/events; VIKRAM_LINK_TOKEN is sent as
                          the token when it is set). Without it, the sphere just idles.
@@ -47,6 +61,9 @@ usage: vikram-companion-overlay [--mode cursor|docked] [--connect [URL]] [--exit
                          (default: materialize; none is the static start)
   --size PX              side of the square window in logical pixels (32..4096)
   --unit U               renderer unit, which sets the sphere radius (64..2000, default: 340)
+  --form sphere|cursor   which body is drawn inside the frame (default: sphere; cursor is the
+                         reticle form, with no emote or readout; this is not --mode placement)
+  --small                draw the body at half scale; the window frame stays globe-sized
   --dump-frame PATH.ppm  render one default frame at the --unit/--size dimensions and write it
                          as a binary PPM, then exit without opening a Wayland surface
   --reset-pin            ignore and delete the saved pin, docking bottom-right
@@ -70,6 +87,12 @@ pub struct Args {
     /// An explicit window side, in logical pixels.
     pub size: Option<u32>,
     pub unit: f32,
+    /// Which body is drawn inside the frame: the globe, or the cursor reticle. Distinct from
+    /// `mode`, which is only where the frame is placed; `--small` is this body's scale, not
+    /// the window's `size` above.
+    pub form: Form,
+    /// Draw the body at half scale (`Size::Small`); see [`Args::body_size`].
+    pub small: bool,
     /// Write one default frame to this PPM path and exit, before any Wayland surface is opened.
     pub dump_frame: Option<PathBuf>,
     /// Forget the saved pin: the sphere docks bottom-right, and the file is deleted.
@@ -79,7 +102,23 @@ pub struct Args {
     pub auto_hide: bool,
     /// Freeze the animated terms: spin, ripple, breath and the thinking scan.
     pub reduced_motion: bool,
+    /// Which monitor to place the sphere on: a wl-output name or a 0-based index, as given.
+    /// `None` is the compositor's own pick, which is what the overlay always did. Resolution
+    /// against the live output list happens in the surface (see `layout::resolve_output`).
+    pub output: Option<String>,
     pub help: bool,
+}
+
+impl Args {
+    /// The renderer scale `--small` asks for. Named apart from the window's `size` so the two
+    /// cannot be confused: the frame keeps the globe's size either way.
+    pub fn body_size(&self) -> Size {
+        if self.small {
+            Size::Small
+        } else {
+            Size::Default
+        }
+    }
 }
 
 impl Default for Args {
@@ -91,10 +130,13 @@ impl Default for Args {
             entrance: Entrance::default(),
             size: None,
             unit: DEFAULT_UNIT,
+            form: Form::Sphere,
+            small: false,
             dump_frame: None,
             reset_pin: false,
             auto_hide: false,
             reduced_motion: false,
+            output: None,
             help: false,
         }
     }
@@ -109,6 +151,7 @@ pub enum ArgError {
     BadUrl(String),
     UnknownMode(UnknownMode),
     UnknownEntrance(String),
+    UnknownForm(String),
     TooSmall(u32),
     TooLarge(u32),
     UnitOutOfRange(String),
@@ -136,6 +179,11 @@ impl fmt::Display for ArgError {
                 "unknown entrance {entrance:?}; expected one of {}",
                 Entrance::NAMES.join(", ")
             ),
+            ArgError::UnknownForm(form) => write!(
+                f,
+                "unknown form {form:?}; expected one of {}",
+                FORM_NAMES.join(", ")
+            ),
             ArgError::TooSmall(size) => {
                 write!(f, "--size must be at least {MIN_SIZE} pixels, got {size}")
             }
@@ -151,6 +199,16 @@ impl fmt::Display for ArgError {
 }
 
 impl std::error::Error for ArgError {}
+
+/// Parse one of [`FORM_NAMES`], ignoring surrounding whitespace and case, like `--mode`.
+fn parse_form(text: &str) -> Option<Form> {
+    let text = text.trim();
+    FORM_NAMES
+        .iter()
+        .zip([Form::Sphere, Form::Cursor])
+        .find(|(name, _)| name.eq_ignore_ascii_case(text))
+        .map(|(_, form)| form)
+}
 
 impl From<UnknownMode> for ArgError {
     fn from(error: UnknownMode) -> Self {
@@ -177,6 +235,7 @@ where
             }
             "--reset-pin" => parsed.reset_pin = true,
             "--auto-hide" => parsed.auto_hide = true,
+            "--small" => parsed.small = true,
             "--reduce-motion" => parsed.reduced_motion = true,
             "--mode" => {
                 let value = value(&args, &mut index, "--mode")?;
@@ -226,6 +285,17 @@ where
                 parsed.entrance =
                     Entrance::parse(&value).ok_or(ArgError::UnknownEntrance(value))?;
             }
+            "--form" => {
+                let value = value(&args, &mut index, "--form")?;
+                parsed.form = parse_form(&value).ok_or(ArgError::UnknownForm(value))?;
+            }
+            // Stored verbatim (trimmed): whether the name exists, or the index is in range,
+            // only the surface knows, once it has the compositor's output list.
+            "--output" => {
+                let value = value(&args, &mut index, "--output")?;
+                let value = value.trim().to_owned();
+                parsed.output = (!value.is_empty()).then_some(value);
+            }
             "--size" => {
                 let value = value(&args, &mut index, "--size")?;
                 let size: u32 = value.parse().map_err(|_| ArgError::BadNumber {
@@ -261,6 +331,7 @@ where
         }
     }
     set_reduced_motion(parsed.reduced_motion);
+    set_launch_output(parsed.output.clone());
     Ok(parsed)
 }
 
@@ -281,6 +352,28 @@ static LAUNCH_REDUCED_MOTION: AtomicBool = AtomicBool::new(false);
 /// Record the launch flag for the surface. Called once per process, before `surface::run`.
 pub fn set_reduced_motion(on: bool) {
     LAUNCH_REDUCED_MOTION.store(on, Ordering::Relaxed);
+}
+
+/// The `--output` selector, recorded by [`parse`] like the reduced-motion flag above, for the
+/// same reason: the surface reads its launch choices from here, and a `Spec` field would be a
+/// second channel every host (including `vikram companion`, which builds its `Spec` in-process)
+/// would have to learn. `None` is no selector: the compositor picks, as it always did.
+static LAUNCH_OUTPUT: Mutex<Option<String>> = Mutex::new(None);
+
+/// Record the launch selector for the surface. Called by [`parse`]; a host that builds a
+/// `surface::Spec` directly calls this once before `surface::run` to ask for a monitor.
+pub fn set_launch_output(selector: Option<String>) {
+    if let Ok(mut recorded) = LAUNCH_OUTPUT.lock() {
+        *recorded = selector;
+    }
+}
+
+/// The selector the surface should place on, read once at start-up.
+pub fn requested_output() -> Option<String> {
+    LAUNCH_OUTPUT
+        .lock()
+        .ok()
+        .and_then(|recorded| recorded.clone())
 }
 
 /// The setting the surface should draw with: the recorded flag, or the environment when the flag
@@ -562,6 +655,88 @@ mod tests {
         assert!(
             reduced_motion_enabled(true, Some("0")),
             "the flag is not turned off by the environment"
+        );
+    }
+
+    #[test]
+    fn the_default_form_is_the_sphere_at_the_default_size() {
+        let args = parse(Vec::<String>::new()).unwrap();
+        assert_eq!(args.form, Form::Sphere, "the globe is the default body");
+        assert!(!args.small, "the full size is the default");
+        assert_eq!(args.body_size(), Size::Default);
+    }
+
+    #[test]
+    fn the_cursor_form_and_small_flag_are_parsed() {
+        assert_eq!(parse(["--form", "cursor"]).unwrap().form, Form::Cursor);
+        assert_eq!(parse(["--form", "sphere"]).unwrap().form, Form::Sphere);
+        assert_eq!(
+            parse(["--form", "CURSOR"]).unwrap().form,
+            Form::Cursor,
+            "the value is case-insensitive, like --mode and --entrance"
+        );
+        let small = parse(["--small"]).unwrap();
+        assert!(small.small);
+        assert_eq!(small.body_size(), Size::Small);
+        assert_eq!(
+            small.size, None,
+            "--small is the body's scale, not the window's --size"
+        );
+        assert!(USAGE.contains("--form sphere|cursor"), "usage names --form");
+        assert!(USAGE.contains("--small"), "usage names --small");
+        assert!(
+            !parse(["--form", "cursor"]).unwrap().small,
+            "--form alone does not shrink the body"
+        );
+        assert_eq!(
+            parse(["--form", "cursor"]).unwrap().mode,
+            Mode::Cursor,
+            "--form is the drawn body; --mode (placement) is untouched"
+        );
+    }
+
+    #[test]
+    fn the_output_selector_defaults_to_none_and_is_parsed_verbatim() {
+        assert_eq!(parse(Vec::<String>::new()).unwrap().output, None);
+        assert_eq!(
+            parse(["--output", "HDMI-A-1"]).unwrap().output.as_deref(),
+            Some("HDMI-A-1")
+        );
+        assert_eq!(
+            parse(["--output", "1"]).unwrap().output.as_deref(),
+            Some("1"),
+            "an index is stored as the selector string; resolution needs the output list"
+        );
+        assert_eq!(
+            parse(["--output", "  DP-1 "]).unwrap().output.as_deref(),
+            Some("DP-1"),
+            "surrounding whitespace is trimmed, like the other values"
+        );
+        assert_eq!(
+            parse(["--output", ""]).unwrap().output,
+            None,
+            "an empty selector asks for nothing, so the default stands"
+        );
+        assert_eq!(
+            parse(["--output"]).unwrap_err(),
+            ArgError::MissingValue("--output")
+        );
+        assert!(
+            USAGE.contains("--output NAME|INDEX"),
+            "usage names --output"
+        );
+    }
+
+    #[test]
+    fn an_unknown_form_is_refused_and_the_choices_are_listed() {
+        let error = parse(["--form", "globe"]).unwrap_err();
+        assert_eq!(error, ArgError::UnknownForm("globe".into()));
+        let text = error.to_string();
+        assert!(text.contains("sphere"), "{text}");
+        assert!(text.contains("cursor"), "{text}");
+        assert_eq!(
+            parse(["--form"]).unwrap_err(),
+            ArgError::MissingValue("--form")
         );
     }
 }

@@ -528,6 +528,16 @@ fn apply_hunks(
         cursor = at;
     }
     out.extend(lines[cursor..].iter().map(|line| (*line).to_owned()));
+    // Only the file's last line may lack a terminator. `\ No newline at end of file`
+    // on a context line describes the old file; when additions follow it, the new
+    // file's copy of that line does end with a newline, and pushing the old bytes
+    // verbatim would glue the next added line onto it (`beta` + `gamma` → `betagamma`).
+    let unterminated = out.len().saturating_sub(1);
+    for line in out.iter_mut().take(unterminated) {
+        if !line.ends_with('\n') {
+            line.push_str(file_eol);
+        }
+    }
     Ok((out.concat(), added, removed))
 }
 
@@ -1079,6 +1089,21 @@ mod tests {
             out.content
         );
         assert!(out.content.contains("1 deleted"), "{}", out.content);
+    }
+
+    #[test]
+    fn appending_after_a_missing_trailing_newline_does_not_glue_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f.txt"), "alpha\nbeta").unwrap();
+        // The `\ No newline` marker describes the old file's last line; the new
+        // file's copy of `beta` is followed by `gamma`, so it must be terminated.
+        let out = apply(
+            dir.path(),
+            "--- a/f.txt\n+++ b/f.txt\n@@ -1,2 +1,3 @@\n alpha\n beta\n\\ No newline at end of file\n+gamma\n",
+        );
+
+        assert!(out.ok, "{}", out.content);
+        assert_eq!(read(dir.path(), "f.txt"), "alpha\nbeta\ngamma\n");
     }
 
     #[test]

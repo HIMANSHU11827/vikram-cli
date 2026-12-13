@@ -155,6 +155,15 @@ pub struct Config {
     /// a sphere is on screen — the interface asks the process, not the file.
     #[serde(default)]
     pub companion: CompanionMode,
+    /// Which body the desktop companion draws inside its frame: `sphere` (the default) or
+    /// `cursor`. This is the drawn form, not the placement above — placement says where the
+    /// frame lives, form says what is in it.
+    #[serde(default)]
+    pub companion_form: CompanionForm,
+    /// Whether the companion's body is drawn at half scale. The window frame keeps its size;
+    /// only the body shrinks.
+    #[serde(default)]
+    pub companion_small: bool,
     /// The presence session: the one designated "talk to Vikram" conversation interactive
     /// surfaces resolve to unless the operator opened another (docs/always-on.md §4.1).
     /// CLI one-shots are unaffected either way.
@@ -482,6 +491,51 @@ impl CompanionMode {
     /// Whether this placement means "a sphere belongs on screen".
     pub fn is_on(self) -> bool {
         !matches!(self, Self::Off)
+    }
+}
+
+/// Which body the desktop companion draws inside its frame, as the operator last chose it in
+/// `/settings`.
+///
+/// Kept as an enum for the same reason [`CompanionMode`] is: a typo in the file is a parse
+/// error the operator hears about rather than a form nothing honours. `sphere` is the default
+/// and the only value a file written before this key existed can mean.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompanionForm {
+    /// The golden-spiral globe.
+    #[default]
+    Sphere,
+    /// The small HUD reticle instead of the globe.
+    Cursor,
+}
+
+impl CompanionForm {
+    /// The two words the file accepts, in the order a cycle visits them.
+    pub const NAMES: &'static str = "sphere, cursor";
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sphere => "sphere",
+            Self::Cursor => "cursor",
+        }
+    }
+
+    /// Parse one of [`Self::NAMES`], ignoring surrounding whitespace and case.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "sphere" => Some(Self::Sphere),
+            "cursor" => Some(Self::Cursor),
+            _ => None,
+        }
+    }
+
+    /// The form one press of Enter lands on: sphere -> cursor -> sphere.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Sphere => Self::Cursor,
+            Self::Cursor => Self::Sphere,
+        }
     }
 }
 
@@ -1164,6 +1218,8 @@ impl Default for Config {
             skill_proposal_gate: true,
             evolution: EvolutionConfig::default(),
             companion: CompanionMode::Off,
+            companion_form: CompanionForm::Sphere,
+            companion_small: false,
             presence: PresenceConfig::default(),
             usage_mode: UsageMode::default(),
             web: WebConfig::default(),
@@ -2596,6 +2652,48 @@ mod tests {
             refused.is_err(),
             "a typo must be a parse error the operator hears about, not a level nothing honours"
         );
+    }
+
+    #[test]
+    fn companion_form_and_small_default_to_sphere_and_full_size() {
+        assert_eq!(Config::default().companion_form, CompanionForm::Sphere);
+        assert!(!Config::default().companion_small);
+        let older: Config = serde_json::from_str(r#"{"model":"m","api_key_env":"K"}"#)
+            .expect("a file written before companion_form/companion_small existed still loads");
+        assert_eq!(older.companion_form, CompanionForm::Sphere);
+        assert!(!older.companion_small);
+    }
+
+    #[test]
+    fn companion_form_and_small_round_trip_and_cycle() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"model":"m","companion_form":"cursor","companion_small":true}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.companion_form, CompanionForm::Cursor);
+        assert!(cfg.companion_small);
+        let body = serde_json::to_string(&cfg).unwrap();
+        assert!(
+            body.contains("\"companion_form\":\"cursor\""),
+            "the form is written under its own key: {body}"
+        );
+        assert!(
+            body.contains("\"companion_small\":true"),
+            "the small choice is written under its own key: {body}"
+        );
+        let again: Config = serde_json::from_str(&body).unwrap();
+        assert_eq!(again.companion_form, CompanionForm::Cursor);
+        assert!(again.companion_small);
+
+        assert_eq!(CompanionForm::Sphere.next(), CompanionForm::Cursor);
+        assert_eq!(CompanionForm::Cursor.next(), CompanionForm::Sphere);
+        assert_eq!(
+            CompanionForm::parse(" Cursor "),
+            Some(CompanionForm::Cursor)
+        );
+        assert_eq!(CompanionForm::parse("globe"), None);
+        assert_eq!(CompanionForm::Sphere.as_str(), "sphere");
+        assert_eq!(CompanionForm::Cursor.as_str(), "cursor");
     }
 
     #[test]

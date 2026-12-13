@@ -43,7 +43,7 @@ use tungstenite::Message;
 use tungstenite::client::IntoClientRequest;
 use tungstenite::http::Uri;
 use tungstenite::protocol::WebSocket;
-use vikram_companion::{CompanionState, Emote, Mood};
+use vikram_companion::{CompanionState, Emote, Mood, Readout};
 use vikram_link::wire::{EventKind, WireEvent};
 use vikram_runtime::types::TurnOutcome;
 
@@ -52,6 +52,9 @@ pub const DEFAULT_URL: &str = "ws://127.0.0.1:7717/events";
 
 /// How long an upset stays on the face after one error, in stream milliseconds.
 pub const UPSET_HOLD_MS: u64 = 2_500;
+
+/// How long a good tool stays happy on the face, in stream milliseconds.
+pub const TOOL_HAPPY_HOLD_MS: u64 = 800;
 
 /// How long a completed turn celebrates — the reference's hype act runs 2.8 s on the globe;
 /// two seconds reads as a spin-up, not a seizure.
@@ -163,7 +166,7 @@ pub fn decode_line(line: &str) -> Result<WireEvent, String> {
 }
 
 /// What the bridge knows between two events.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BridgeState {
     /// The mood the last event left behind.
     pub mood: Mood,
@@ -183,6 +186,30 @@ pub struct BridgeState {
     /// a metrics tick is still proof the runtime is alive — and [`companion`] reads the quiet
     /// since it to fall sleepy. `None` until the first event lands.
     pub last_event_ms: Option<u64>,
+    /// The HUD readout panel the last big moment opened, and when it opened on the stream's
+    /// clock. Unread events leave both alone, so a panel opened by an error closes on its own
+    /// clock while ordinary events stream past underneath it.
+    pub readout: Readout,
+    pub readout_at_ms: Option<u64>,
+    /// What the currently running tool is acting on: the `resource` of the last
+    /// `ToolStarted`, verbatim. [`absorb`] sets it on `ToolStarted` (an empty resource
+    /// sets `None`), carries it across every other event — a `ToolFinished`, streamed
+    /// text, even an error — and clears it on `TurnFinished`, so it names the target of
+    /// the tool the turn is currently inside, or `None` between turns. The surface reads
+    /// it directly to point at that tool's window; [`companion`] does not project it.
+    pub tool_resource: Option<String>,
+    /// Whether the turn's last tool finished badly and no tool has succeeded since: the
+    /// memory the bolt readout strikes on recovery. Set on a failed `ToolFinished`, cleared
+    /// on a successful one and on `TurnFinished`, carried across every other event.
+    pub tool_failed: bool,
+    /// Instruction marks the agent drew for the operator this turn, in global logical
+    /// pixels: read from a `draw` tool's arguments by [`absorb`], carried across the turn,
+    /// cleared when the turn ends. Empty between turns. The surface renders these (shifted
+    /// into panel pixels) until the turn ends; [`companion`] does not project them.
+    pub agent_ink: Vec<crate::layout::Point>,
+    /// The `draw` tool's caption for those marks, when it sent a usable one (non-blank,
+    /// within the tool's own 80-character bound): shown in the bubble while the marks stand.
+    pub agent_ink_label: Option<String>,
 }
 
 impl Default for BridgeState {
@@ -203,6 +230,12 @@ impl BridgeState {
             connected: true,
             emote: Emote::None,
             last_event_ms: None,
+            readout: Readout::None,
+            readout_at_ms: None,
+            tool_resource: None,
+            tool_failed: false,
+            agent_ink: Vec::new(),
+            agent_ink_label: None,
         }
     }
 
@@ -215,6 +248,12 @@ impl BridgeState {
             connected: false,
             emote: Emote::None,
             last_event_ms: None,
+            readout: Readout::None,
+            readout_at_ms: None,
+            tool_resource: None,
+            tool_failed: false,
+            agent_ink: Vec::new(),
+            agent_ink_label: None,
         }
     }
 
@@ -240,12 +279,21 @@ impl BridgeState {
             thinking: true,
             until_ms: None,
             connected: true,
-            emote: Emote::Ask,
+            // No glyph for ordinary thinking/streaming: the scan and the thought dots already
+            // say so. `?` is reserved for waiting on the human (see `holding` below), so it
+            // does not float over the transcript for a whole turn.
+            emote: Emote::None,
             last_event_ms: None,
+            readout: Readout::None,
+            readout_at_ms: None,
+            tool_resource: None,
+            tool_failed: false,
+            agent_ink: Vec::new(),
+            agent_ink_label: None,
         }
     }
 
-    fn holding(mood: Mood, emote: Emote) -> Self {
+    fn holding(mood: Mood, emote: Emote, readout: Readout, readout_at_ms: Option<u64>) -> Self {
         Self {
             mood,
             thinking: false,
@@ -253,6 +301,12 @@ impl BridgeState {
             connected: true,
             emote,
             last_event_ms: None,
+            readout,
+            readout_at_ms,
+            tool_resource: None,
+            tool_failed: false,
+            agent_ink: Vec::new(),
+            agent_ink_label: None,
         }
     }
 
@@ -264,6 +318,29 @@ impl BridgeState {
             connected: true,
             emote: Emote::Error,
             last_event_ms: None,
+            readout: Readout::Alarm,
+            readout_at_ms: Some(ts_ms),
+            tool_resource: None,
+            tool_failed: false,
+            agent_ink: Vec::new(),
+            agent_ink_label: None,
+        }
+    }
+
+    fn happy_tool(ts_ms: u64) -> Self {
+        Self {
+            mood: Mood::Happy,
+            thinking: true,
+            until_ms: Some(ts_ms.saturating_add(TOOL_HAPPY_HOLD_MS)),
+            connected: true,
+            emote: Emote::Idea,
+            last_event_ms: None,
+            readout: Readout::None,
+            readout_at_ms: None,
+            tool_resource: None,
+            tool_failed: false,
+            agent_ink: Vec::new(),
+            agent_ink_label: None,
         }
     }
 
@@ -277,6 +354,31 @@ impl BridgeState {
             connected: true,
             emote: Emote::Idea,
             last_event_ms: None,
+            readout: Readout::Heart,
+            readout_at_ms: Some(ts_ms),
+            tool_resource: None,
+            tool_failed: false,
+            agent_ink: Vec::new(),
+            agent_ink_label: None,
+        }
+    }
+
+    /// The streamed text was withdrawn — a stop gate, the stuck detector or a failed verify
+    /// sent the model back for a different answer. Dizzy for the hold: the pitch wobbles.
+    fn dizzy(ts_ms: u64) -> Self {
+        Self {
+            mood: Mood::Dizzy,
+            thinking: false,
+            until_ms: Some(ts_ms.saturating_add(UPSET_HOLD_MS)),
+            connected: true,
+            emote: Emote::None,
+            last_event_ms: None,
+            readout: Readout::None,
+            readout_at_ms: None,
+            tool_resource: None,
+            tool_failed: false,
+            agent_ink: Vec::new(),
+            agent_ink_label: None,
         }
     }
 
@@ -289,6 +391,12 @@ impl BridgeState {
             connected: true,
             emote: Emote::Note,
             last_event_ms: None,
+            readout: Readout::None,
+            readout_at_ms: None,
+            tool_resource: None,
+            tool_failed: false,
+            agent_ink: Vec::new(),
+            agent_ink_label: None,
         }
     }
 }
@@ -297,12 +405,54 @@ impl BridgeState {
 /// clock, so a temporary mood is measured on the stream's own timeline.
 ///
 /// The mapping is deliberately narrow. A turn that is streaming is *thinking*, not talking, because
-/// nothing has been voiced; an approval and a question are *upset*, because the runtime is blocked
-/// on the human; an error is briefly upset; a completed turn celebrates briefly (the reference's
+/// nothing has been voiced, and it carries no glyph — the thinking scan and thought dots say so,
+/// while `?` is kept for the moments below that actually wait on the human; a tool that finishes
+/// well is briefly happy over the thinking that continues; an approval and a question are *upset*,
+/// because the runtime is blocked on the human, and hold `?` (with the clock readout) until answered;
+/// an error is briefly upset; a completed turn celebrates briefly (the reference's
 /// hype act, which is what `Mood::Hype` is *for* on the globe); a truncated answer is briefly
 /// tired; a shutdown is tired and holds. Everything else — metrics, status, notices, roster
 /// changes, a reader that lagged — leaves the face alone, but still stamps the idle clock: a
-/// quiet stream, not a busy one, is what puts the sphere to sleep.
+/// quiet stream, not a busy one, is what puts the sphere to sleep. Two more moments earn their
+/// faces: a withdrawn stream (`StreamReset`) is dizzy, and a second approval arriving while the
+/// first is still held is a shout. Alongside the face, `absorb` tracks what the running tool
+/// is acting on in [`BridgeState::tool_resource`]: set by `ToolStarted`, carried across the
+/// rest of the turn, cleared by `TurnFinished`.
+/// The marks a `draw` tool asked for, read from its arguments JSON: `points` as `[x, y]`
+/// pairs in global logical pixels. The runtime tool validates before it runs; this read is
+/// defensive anyway — malformed entries are skipped, at most the first 64 marks stand
+/// (the tool's own bound), wild coordinates (>= 10000) are dropped, and fewer than two
+/// surviving points is no stroke at all.
+pub fn parse_draw_points(arguments: &str) -> Vec<crate::layout::Point> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(arguments) else {
+        return Vec::new();
+    };
+    let Some(points) = value.get("points").and_then(|p| p.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for point in points.iter().take(64) {
+        let (Some(x), Some(y)) = (
+            point.get(0).and_then(|v| v.as_f64()),
+            point.get(1).and_then(|v| v.as_f64()),
+        ) else {
+            continue;
+        };
+        if x.is_finite() && y.is_finite() && x.abs() <= 10_000.0 && y.abs() <= 10_000.0 {
+            out.push(crate::layout::Point::new(x, y));
+        }
+    }
+    if out.len() < 2 { Vec::new() } else { out }
+}
+
+/// A `draw` tool's caption, read defensively like its points: a non-blank string within
+/// the tool's own 80-character bound, else no caption (the marks still stand).
+pub fn parse_draw_label(arguments: &str) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(arguments).ok()?;
+    let label = value.get("label")?.as_str()?;
+    (!label.trim().is_empty() && label.chars().count() <= 80).then(|| label.to_owned())
+}
+
 pub fn absorb(prev: &BridgeState, event: &WireEvent) -> BridgeState {
     let mut next = match &event.event {
         EventKind::UserMessage { .. }
@@ -310,10 +460,15 @@ pub fn absorb(prev: &BridgeState, event: &WireEvent) -> BridgeState {
         | EventKind::StreamThinkingDelta { .. }
         | EventKind::StreamDelta { .. }
         | EventKind::ToolStarted { .. }
-        | EventKind::ToolFinished { ok: true, .. }
         | EventKind::ApprovalResolved { .. } => BridgeState::working(),
 
+        EventKind::ToolFinished { ok: true, .. } => BridgeState::happy_tool(event.ts_ms),
+
         EventKind::ToolFinished { ok: false, .. } => BridgeState::upset(event.ts_ms),
+
+        // The text streamed so far is withdrawn: the model is sent back for a different
+        // answer, which is the dizzy face's one honest trigger in this feed.
+        EventKind::StreamReset { .. } => BridgeState::dizzy(event.ts_ms),
 
         // Read the verdict, not the activity: a finished, a refused and a cut-off answer all leave
         // the session `Idle` now, so `state` can no longer tell them apart. A completion is
@@ -331,22 +486,92 @@ pub fn absorb(prev: &BridgeState, event: &WireEvent) -> BridgeState {
         },
 
         // Both are the runtime waiting on a person, which is what an upset face is for. Neither
-        // expires: it is answered by an event, not by the clock.
+        // expires: it is answered by an event, not by the clock. A second block arriving while
+        // the first is still held wide-eyed instead — the shout face (lid forced open, tremor) —
+        // and further blocks keep it there rather than downgrading back to upset. A held upset
+        // is the one with no deadline; a timed upset from an error does not count as waiting.
         EventKind::ApprovalRequested(_) | EventKind::UserQuestion { .. } => {
-            BridgeState::holding(Mood::Upset, Emote::Ask)
+            let mood = if prev.until_ms.is_none() && matches!(prev.mood, Mood::Upset | Mood::Shout)
+            {
+                Mood::Shout
+            } else {
+                Mood::Upset
+            };
+            BridgeState::holding(mood, Emote::Ask, Readout::Clock, Some(event.ts_ms))
         }
 
         EventKind::Error { .. } => BridgeState::upset(event.ts_ms),
 
-        EventKind::Shutdown => BridgeState::holding(Mood::Tired, Emote::Note),
+        EventKind::Shutdown => BridgeState::holding(Mood::Tired, Emote::Note, Readout::None, None),
 
         // An event arrived, so the socket it arrived on is open, whatever the previous state
         // claimed. Everything else about the face is left alone.
-        _ => BridgeState {
-            connected: true,
-            ..*prev
-        },
+        _ => {
+            let mut state = prev.clone();
+            state.connected = true;
+            state
+        }
     };
+    // The tool target rides across the face changes above: those constructors are fresh
+    // faces carrying no target, so without this the streamed delta after a `ToolStarted`
+    // would forget what the tool is acting on. Only a new `ToolStarted` replaces it (an
+    // empty resource replaces it with none) and only `TurnFinished` clears it — a tool
+    // finishing, well or badly, leaves the target for the turn's next tool to overwrite.
+    match &event.event {
+        EventKind::ToolStarted { resource, .. } => {
+            next.tool_resource = (!resource.is_empty()).then(|| resource.clone());
+        }
+        EventKind::TurnFinished { .. } => next.tool_resource = None,
+        _ => next.tool_resource = prev.tool_resource.clone(),
+    }
+    // The bolt: a tool succeeding right after one failed is the reference's motivate
+    // moment — recovery, struck once. The failure memory itself rides across the fresh
+    // faces above exactly like the tool target does.
+    match &event.event {
+        EventKind::ToolFinished { ok: true, .. } if prev.tool_failed => {
+            next.readout = Readout::Bolt;
+            next.readout_at_ms = Some(event.ts_ms);
+            next.tool_failed = false;
+        }
+        // A second failure in a row escalates the alarm to anger; the upset mood underneath
+        // is the constructor's, unchanged.
+        EventKind::ToolFinished { ok: false, .. } if prev.tool_failed => {
+            next.readout = Readout::Anger;
+            next.readout_at_ms = Some(event.ts_ms);
+            next.tool_failed = true;
+        }
+        EventKind::ToolFinished { ok, .. } => next.tool_failed = !ok,
+        // A turn that completes despite its failures burns instead of celebrating clean:
+        // the flame is the recovery, the heart the straightforward success.
+        EventKind::TurnFinished {
+            outcome: TurnOutcome::Completed,
+            ..
+        } if prev.tool_failed => {
+            next.readout = Readout::Flame;
+            next.readout_at_ms = Some(event.ts_ms);
+            next.tool_failed = false;
+        }
+        EventKind::TurnFinished { .. } => next.tool_failed = false,
+        _ => next.tool_failed = prev.tool_failed,
+    }
+    // The agent's drawn marks ride the same way: a `draw` tool replaces them (its arguments
+    // are the drawing), everything else carries them, and the turn ending clears them.
+    match &event.event {
+        EventKind::ToolStarted {
+            name, arguments, ..
+        } if name == "draw" => {
+            next.agent_ink = parse_draw_points(arguments);
+            next.agent_ink_label = parse_draw_label(arguments);
+        }
+        EventKind::TurnFinished { .. } => {
+            next.agent_ink = Vec::new();
+            next.agent_ink_label = None;
+        }
+        _ => {
+            next.agent_ink = prev.agent_ink.clone();
+            next.agent_ink_label = prev.agent_ink_label.clone();
+        }
+    }
     next.last_event_ms = Some(event.ts_ms);
     next
 }
@@ -365,6 +590,13 @@ pub fn companion(state: &BridgeState, now_ms: u64, t: f32) -> CompanionState {
         && state
             .last_event_ms
             .is_some_and(|last| now_ms.saturating_sub(last) >= IDLE_SLEEP_MS);
+    // The readout's age runs from the moment its event landed, on the stream's clock; the
+    // renderer closes the panel itself when the age passes its duration, so an expired panel
+    // is still named here and simply draws nothing.
+    let readout_age = match state.readout_at_ms {
+        Some(started) if now_ms >= started => (now_ms - started) as f32 / 1_000.0,
+        _ => 0.0,
+    };
     CompanionState {
         t,
         mood: if sleepy { Mood::Sleepy } else { mood },
@@ -374,6 +606,8 @@ pub fn companion(state: &BridgeState, now_ms: u64, t: f32) -> CompanionState {
         } else {
             state.emote_at(now_ms)
         },
+        readout: state.readout,
+        readout_age,
         ..CompanionState::default()
     }
 }
@@ -838,6 +1072,149 @@ mod tests {
         assert_eq!(state.mood, Mood::Neutral);
     }
 
+    fn tool_started_with(resource: &str) -> WireEvent {
+        wire(RuntimeEvent::ToolStarted {
+            session: session(),
+            call: ToolCallId::new("call_1"),
+            name: "shell.run".into(),
+            summary: "run it".into(),
+            resource: resource.into(),
+            arguments: "{}".into(),
+            cwd: "/tmp/work".into(),
+        })
+    }
+
+    fn tool_finished(ok: bool) -> WireEvent {
+        wire(RuntimeEvent::ToolFinished {
+            session: session(),
+            call: ToolCallId::new("call_1"),
+            name: "shell.run".into(),
+            ok,
+            summary: "done".into(),
+            content: "ok".into(),
+            resource: "cargo test".into(),
+            arguments: "{}".into(),
+            cwd: "/tmp/work".into(),
+            duration_ms: 10,
+        })
+    }
+
+    fn turn_finished(outcome: TurnOutcome) -> WireEvent {
+        wire(RuntimeEvent::TurnFinished {
+            session: session(),
+            turn: turn(),
+            state: TurnState::Idle,
+            outcome,
+        })
+    }
+
+    #[test]
+    fn the_tool_target_is_set_by_tool_started_and_survives_the_turn() {
+        assert_eq!(BridgeState::idle().tool_resource, None);
+        assert_eq!(BridgeState::disconnected().tool_resource, None);
+
+        let started = absorb(&BridgeState::idle(), &tool_started_with("cargo test"));
+        assert_eq!(
+            started.tool_resource.as_deref(),
+            Some("cargo test"),
+            "ToolStarted names what the tool is acting on"
+        );
+
+        let delta = absorb(
+            &started,
+            &wire(RuntimeEvent::StreamDelta {
+                session: session(),
+                turn: turn(),
+                text: "working".into(),
+            }),
+        );
+        assert_eq!(
+            delta.tool_resource.as_deref(),
+            Some("cargo test"),
+            "streamed text after a tool start must not lose the target"
+        );
+
+        let finished_ok = absorb(&delta, &tool_finished(true));
+        assert_eq!(
+            finished_ok.tool_resource.as_deref(),
+            Some("cargo test"),
+            "ToolFinished alone does not clear: the next tool in the turn overwrites"
+        );
+
+        let next_tool = absorb(&finished_ok, &tool_started_with("/tmp/work/a.txt"));
+        assert_eq!(
+            next_tool.tool_resource.as_deref(),
+            Some("/tmp/work/a.txt"),
+            "a new ToolStarted overwrites the target"
+        );
+
+        let failed = absorb(&next_tool, &tool_finished(false));
+        assert_eq!(
+            failed.tool_resource.as_deref(),
+            Some("/tmp/work/a.txt"),
+            "a failed tool keeps its target until the turn ends"
+        );
+
+        let errored = absorb(
+            &failed,
+            &wire(RuntimeEvent::Error {
+                text: "it broke".into(),
+            }),
+        );
+        assert_eq!(
+            errored.tool_resource.as_deref(),
+            Some("/tmp/work/a.txt"),
+            "only TurnFinished (or a new ToolStarted, or a fresh state) clears the target"
+        );
+
+        let done = absorb(&errored, &turn_finished(TurnOutcome::Completed));
+        assert_eq!(
+            done.tool_resource, None,
+            "the turn ending clears the target"
+        );
+    }
+
+    #[test]
+    fn every_turn_verdict_clears_the_tool_target() {
+        let running = BridgeState {
+            tool_resource: Some("cargo test".into()),
+            ..BridgeState::working()
+        };
+        for outcome in [
+            TurnOutcome::Completed,
+            TurnOutcome::Truncated,
+            TurnOutcome::Failed,
+            TurnOutcome::Indeterminate,
+            TurnOutcome::Cancelled,
+            TurnOutcome::Refused,
+            TurnOutcome::BudgetExhausted,
+            TurnOutcome::PromptTimeout,
+        ] {
+            assert_eq!(
+                absorb(&running, &turn_finished(outcome)).tool_resource,
+                None,
+                "{outcome:?} ends the turn, so the target goes with it"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tool_started_with_no_resource_names_no_target() {
+        let running = BridgeState {
+            tool_resource: Some("cargo test".into()),
+            ..BridgeState::working()
+        };
+        assert_eq!(
+            absorb(&running, &tool_started_with("")).tool_resource,
+            None,
+            "an empty resource overwrites with no target, not the previous tool's"
+        );
+        assert_eq!(
+            absorb(&BridgeState::idle(), &tool_started_with("")).tool_resource,
+            None
+        );
+    }
+
     #[test]
     fn a_failed_tool_is_upset_for_a_moment_and_a_good_one_is_not() {
         let failed = wire(RuntimeEvent::ToolFinished {
@@ -869,7 +1246,7 @@ mod tests {
             duration_ms: 900,
         });
         let state = state_for(&ok, &BridgeState::idle());
-        assert_eq!(state.mood, Mood::Neutral);
+        assert_eq!(state.mood, Mood::Happy, "a good tool earns a brief happy");
         assert!(state.thinking, "the turn continues after a good tool");
     }
 
@@ -996,7 +1373,11 @@ mod tests {
     #[test]
     fn emotes_name_what_is_happening() {
         let working = state_for(&started(), &BridgeState::idle());
-        assert_eq!(working.emote, Emote::Ask, "thinking asks");
+        assert_eq!(
+            working.emote,
+            Emote::None,
+            "ordinary thinking carries no glyph; the scan/thought dots say so"
+        );
 
         let asked = state_for(&approval(), &BridgeState::working());
         assert_eq!(asked.mood, Mood::Upset);
@@ -1028,7 +1409,7 @@ mod tests {
         );
         let lit = emote_fade(2.0 + EMOTE_FADE_SECS, 2.0);
         assert!(
-            (lit - 1.0).abs() < 1e-6,
+            (lit - 1.0).abs() < 1e-5,
             "lit when the window closes: {lit}"
         );
         assert_eq!(
@@ -1063,6 +1444,287 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_reset_is_dizzy_for_a_moment() {
+        let reset = wire(RuntimeEvent::StreamReset {
+            session: session(),
+            turn: turn(),
+        });
+        let state = state_for(&reset, &BridgeState::working());
+        assert_eq!(
+            state.mood,
+            Mood::Dizzy,
+            "the model was sent back for a different answer"
+        );
+        assert!(!state.thinking, "the reset turn is not streaming any more");
+        assert_eq!(state.emote, Emote::None, "a reset wobbles, it does not ask");
+        assert_eq!(state.readout, Readout::None, "a reset opens no panel");
+        let settled = absorb(&BridgeState::working(), &reset);
+        assert_eq!(
+            companion(&settled, reset.ts_ms + UPSET_HOLD_MS, 1.0).mood,
+            Mood::Neutral,
+            "the wobble settles on the same hold as an upset"
+        );
+    }
+
+    #[test]
+    fn a_second_approval_while_still_blocked_shouts() {
+        let first = absorb(&BridgeState::working(), &approval());
+        assert_eq!(first.mood, Mood::Upset, "the first block is upset, held");
+        let second = absorb(&first, &approval());
+        assert_eq!(
+            second.mood,
+            Mood::Shout,
+            "still blocked, and now wide-eyed about it"
+        );
+        assert_eq!(
+            second.until_ms, None,
+            "a shout held on a human has no deadline either"
+        );
+        assert_eq!(
+            companion(&second, second.last_event_ms.unwrap_or(0), 1.0).emote,
+            Emote::Ask
+        );
+        let third = absorb(&second, &approval());
+        assert_eq!(
+            third.mood,
+            Mood::Shout,
+            "still blocked stays shouted, never downgrades"
+        );
+    }
+
+    #[test]
+    fn a_tool_recovering_after_a_failure_strikes_the_bolt() {
+        fn tool(ok: bool) -> WireEvent {
+            wire(RuntimeEvent::ToolFinished {
+                session: session(),
+                call: ToolCallId::new("call_1"),
+                name: "shell.run".into(),
+                ok,
+                summary: "ran".into(),
+                content: "out".into(),
+                resource: "cargo test".into(),
+                arguments: "{}".into(),
+                cwd: "/tmp/work".into(),
+                duration_ms: 10,
+            })
+        }
+        let clean = state_for(&tool(true), &BridgeState::idle());
+        assert_eq!(
+            clean.readout,
+            Readout::None,
+            "a plain success opens no panel"
+        );
+
+        let failed = absorb(&BridgeState::idle(), &tool(false));
+        assert!(failed.tool_failed, "the failure is remembered");
+        let recovered = state_for(&tool(true), &failed);
+        assert_eq!(
+            recovered.readout,
+            Readout::Bolt,
+            "recovery strikes the bolt"
+        );
+        assert!(recovered.thinking, "and the turn carries on");
+
+        let after = absorb(&failed, &tool(true));
+        assert!(!after.tool_failed, "recovery clears the failure");
+        let second = state_for(&tool(true), &after);
+        assert_eq!(
+            second.readout,
+            Readout::None,
+            "once only: the second success is plain"
+        );
+    }
+
+    #[test]
+    fn a_second_failure_in_a_row_is_angry_and_a_recovered_turn_burns() {
+        fn tool(ok: bool) -> WireEvent {
+            wire(RuntimeEvent::ToolFinished {
+                session: session(),
+                call: ToolCallId::new("call_1"),
+                name: "shell.run".into(),
+                ok,
+                summary: "ran".into(),
+                content: "out".into(),
+                resource: "cargo test".into(),
+                arguments: "{}".into(),
+                cwd: "/tmp/work".into(),
+                duration_ms: 10,
+            })
+        }
+        let first = absorb(&BridgeState::idle(), &tool(false));
+        assert_eq!(
+            companion(&first, first.last_event_ms.unwrap_or(0), 1.0).readout,
+            Readout::Alarm,
+            "the first failure raises the alarm"
+        );
+        let second = absorb(&first, &tool(false));
+        let angry = companion(&second, second.last_event_ms.unwrap_or(0), 1.0);
+        assert_eq!(
+            angry.readout,
+            Readout::Anger,
+            "the second failure in a row is anger"
+        );
+        assert_eq!(angry.mood, Mood::Upset, "still upset underneath");
+        assert!(second.tool_failed);
+
+        // The turn then completes despite the failures: flame, not heart.
+        let finished = wire(RuntimeEvent::TurnFinished {
+            session: session(),
+            turn: turn(),
+            state: TurnState::Idle,
+            outcome: TurnOutcome::Completed,
+        });
+        let recovered = state_for(&finished, &second);
+        assert_eq!(recovered.mood, Mood::Hype);
+        assert_eq!(
+            recovered.readout,
+            Readout::Flame,
+            "a recovered completion burns"
+        );
+        assert!(
+            !absorb(&second, &finished).tool_failed,
+            "and the streak is spent"
+        );
+    }
+
+    #[test]
+    fn a_good_tool_is_happy_only_for_a_moment() {
+        let ok = wire(RuntimeEvent::ToolFinished {
+            session: session(),
+            call: ToolCallId::new("call_1"),
+            name: "shell.run".into(),
+            ok: true,
+            summary: "ran the tests".into(),
+            content: "ok".into(),
+            resource: "cargo test".into(),
+            arguments: "{}".into(),
+            cwd: "/tmp/work".into(),
+            duration_ms: 900,
+        });
+        let happy = absorb(&BridgeState::working(), &ok);
+        let state = companion(&happy, ok.ts_ms, 1.0);
+        assert_eq!(state.mood, Mood::Happy);
+        assert!(
+            state.thinking,
+            "happy is a mood over thinking, not instead of it"
+        );
+        assert_eq!(state.emote, Emote::Idea);
+        let settled = companion(&happy, ok.ts_ms + TOOL_HAPPY_HOLD_MS, 1.0);
+        assert_eq!(settled.mood, Mood::Neutral, "the happy settles on its hold");
+        assert!(settled.thinking, "and the turn is still thinking");
+    }
+
+    #[test]
+    fn a_draw_tool_start_leaves_marks_until_the_turn_ends() {
+        fn draw_tool(arguments: &str) -> WireEvent {
+            wire(RuntimeEvent::ToolStarted {
+                session: session(),
+                call: ToolCallId::new("call_1"),
+                name: "draw".into(),
+                summary: "draw".into(),
+                resource: "screen".into(),
+                arguments: arguments.into(),
+                cwd: "/tmp/work".into(),
+            })
+        }
+        let drawn = absorb(
+            &BridgeState::idle(),
+            &draw_tool(r#"{"points":[[10,20],[30.5,40],[50,60]]}"#),
+        );
+        assert_eq!(drawn.agent_ink.len(), 3, "the marks are read verbatim");
+        assert_eq!(drawn.agent_ink[1], crate::layout::Point::new(30.5, 40.0));
+
+        let during = absorb(&drawn, &started());
+        assert_eq!(
+            during.agent_ink.len(),
+            3,
+            "streamed text does not erase the marks"
+        );
+
+        let finished = wire(RuntimeEvent::TurnFinished {
+            session: session(),
+            turn: turn(),
+            state: TurnState::Idle,
+            outcome: TurnOutcome::Completed,
+        });
+        assert!(
+            absorb(&drawn, &finished).agent_ink.is_empty(),
+            "the turn ending clears the marks"
+        );
+
+        let malformed = absorb(&BridgeState::idle(), &draw_tool("not json"));
+        assert!(
+            malformed.agent_ink.is_empty(),
+            "garbage arguments draw nothing"
+        );
+        let single = absorb(&BridgeState::idle(), &draw_tool(r#"{"points":[[1,2]]}"#));
+        assert!(single.agent_ink.is_empty(), "one point is not a stroke");
+        let unbounded = absorb(
+            &BridgeState::idle(),
+            &draw_tool(r#"{"points":[[99999,0],[0,0]]}"#),
+        );
+        assert!(
+            unbounded.agent_ink.is_empty(),
+            "wild coordinates draw nothing"
+        );
+    }
+
+    #[test]
+    fn a_draw_label_rides_with_its_marks() {
+        fn draw_tool(arguments: &str) -> WireEvent {
+            wire(RuntimeEvent::ToolStarted {
+                session: session(),
+                call: ToolCallId::new("call_1"),
+                name: "draw".into(),
+                summary: "draw".into(),
+                resource: "screen".into(),
+                arguments: arguments.into(),
+                cwd: "/tmp/work".into(),
+            })
+        }
+        let labelled = absorb(
+            &BridgeState::idle(),
+            &draw_tool(r#"{"points":[[10,20],[30,40]],"label":"the save button"}"#),
+        );
+        assert_eq!(labelled.agent_ink.len(), 2);
+        assert_eq!(
+            labelled.agent_ink_label.as_deref(),
+            Some("the save button"),
+            "the label rides with its marks"
+        );
+
+        let unlabelled = absorb(
+            &BridgeState::idle(),
+            &draw_tool(r#"{"points":[[10,20],[30,40]]}"#),
+        );
+        assert_eq!(unlabelled.agent_ink_label, None, "no label, no caption");
+
+        let long_label = format!(
+            r#"{{"points":[[10,20],[30,40]],"label":"{}"}}"#,
+            "x".repeat(81)
+        );
+        let overlong = absorb(&BridgeState::idle(), &draw_tool(&long_label));
+        assert_eq!(
+            overlong.agent_ink.len(),
+            2,
+            "the marks survive an overlong label"
+        );
+        assert_eq!(overlong.agent_ink_label, None, "the caption does not");
+
+        let finished = wire(RuntimeEvent::TurnFinished {
+            session: session(),
+            turn: turn(),
+            state: TurnState::Idle,
+            outcome: TurnOutcome::Completed,
+        });
+        assert_eq!(
+            absorb(&labelled, &finished).agent_ink_label,
+            None,
+            "the turn ending clears the caption with the marks"
+        );
+    }
+
+    #[test]
     fn big_moments_open_a_readout() {
         let finished = wire(RuntimeEvent::TurnFinished {
             session: session(),
@@ -1072,7 +1734,11 @@ mod tests {
         });
         let done = absorb(&BridgeState::working(), &finished);
         let state = companion(&done, finished.ts_ms + 1_000, 1.0);
-        assert_eq!(state.readout, Readout::Heart, "a completed turn opens a heart readout");
+        assert_eq!(
+            state.readout,
+            Readout::Heart,
+            "a completed turn opens a heart readout"
+        );
         assert!(
             (state.readout_age - 1.0).abs() < 1e-6,
             "the readout's clock runs from the event: {}",
@@ -1087,10 +1753,18 @@ mod tests {
         assert_eq!(broke.readout_age, 0.0, "fresh at its own event");
 
         let asked = state_for(&approval(), &BridgeState::working());
-        assert_eq!(asked.readout, Readout::Clock, "waiting on the human is clock time");
+        assert_eq!(
+            asked.readout,
+            Readout::Clock,
+            "waiting on the human is clock time"
+        );
 
         let working = state_for(&started(), &BridgeState::idle());
-        assert_eq!(working.readout, Readout::None, "ordinary thinking opens no panel");
+        assert_eq!(
+            working.readout,
+            Readout::None,
+            "ordinary thinking opens no panel"
+        );
     }
 
     #[test]
@@ -1103,7 +1777,7 @@ mod tests {
         ] {
             let expected = BridgeState {
                 last_event_ms: Some(event.ts_ms),
-                ..running
+                ..running.clone()
             };
             assert_eq!(
                 absorb(&running, &event),

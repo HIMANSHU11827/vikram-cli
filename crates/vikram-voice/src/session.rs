@@ -1397,6 +1397,21 @@ where
         self.phase = VoicePhase::Idle;
     }
 
+    /// Play a finished WAV clip as-is — a short act sound (a chime, a ping), not speech: no
+    /// synthesizer runs and no text is shaped, so the clip goes straight to the player under
+    /// the session's cancel token, `Speaking` for the play and `Idle` again after it, failure
+    /// included. An empty clip is refused before the player is touched.
+    pub fn play_wav(&mut self, wav: &[u8]) -> Result<()> {
+        self.cancel.check()?;
+        if wav.is_empty() {
+            return Err(VoiceError::InvalidAudio("no audio to play".into()));
+        }
+        self.phase = VoicePhase::Speaking;
+        let played = self.player.play_cancellable(wav, &self.cancel);
+        self.phase = VoicePhase::Idle;
+        played
+    }
+
     pub fn listen_once(&mut self) -> Result<Option<String>> {
         self.phase = VoicePhase::Capturing;
         let turn = self.listen_turn();
@@ -2209,6 +2224,41 @@ mod tests {
         session.speak("  ").unwrap_err();
         session.speak("turn on the lights").unwrap();
         assert_eq!(*heard.lock().unwrap(), b"RIFFfake".to_vec());
+    }
+
+    #[test]
+    fn play_wav_delivers_bytes_to_the_player_and_returns_to_idle() {
+        let (mut session, _, heard) = session(Vec::new(), None);
+        session.play_wav(b"RIFFchime").unwrap();
+        assert_eq!(*heard.lock().unwrap(), b"RIFFchime".to_vec());
+        assert_eq!(session.phase(), VoicePhase::Idle);
+    }
+
+    #[test]
+    fn play_wav_refuses_empty_audio_without_touching_the_player() {
+        let (mut session, _, heard) = session(Vec::new(), None);
+        let err = session.play_wav(b"").unwrap_err();
+        assert!(
+            matches!(err, VoiceError::InvalidAudio(_)),
+            "empty audio is refused as invalid, not played: {err}"
+        );
+        assert!(
+            heard.lock().unwrap().is_empty(),
+            "the player never saw the empty clip"
+        );
+        assert_eq!(session.phase(), VoicePhase::Idle);
+    }
+
+    #[test]
+    fn play_wav_refuses_a_cancelled_session_without_touching_the_player() {
+        let (mut session, _, heard) = session(Vec::new(), None);
+        session.cancel();
+        assert!(matches!(
+            session.play_wav(b"RIFFchime"),
+            Err(VoiceError::Cancelled)
+        ));
+        assert!(heard.lock().unwrap().is_empty());
+        assert_eq!(session.phase(), VoicePhase::Idle);
     }
 
     #[test]

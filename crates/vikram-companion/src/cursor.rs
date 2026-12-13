@@ -17,7 +17,7 @@ pub(crate) const BRACKET_FROM: f32 = 6.4;
 pub(crate) const BRACKET_TO: f32 = 7.4;
 pub(crate) const BRACKET_STEP: f32 = 0.5;
 /// From the hotspot (a pointer's tip) to the heart: four cells left, seven up.
-pub(crate) const TIP: (f32, f32) = (4.0, 7.0);
+pub const TIP: (f32, f32) = (4.0, 7.0);
 /// Segments round the ring, and how many of each sixteen are skipped to make the gaps.
 pub(crate) const SEGMENTS: i32 = 64;
 const QUADRANT: i32 = 16;

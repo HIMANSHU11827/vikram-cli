@@ -193,23 +193,34 @@ impl GoogleChatAdapter {
             .and_then(|quoted| quoted.get("name"))
             .and_then(Value::as_str)
             .map(str::to_owned);
+        // `createTime` is RFC-3339 (`2024-01-02T03:04:05.678Z`), not a unix stamp.
         event.platform_update_id = message
             .get("createTime")
             .and_then(Value::as_str)
-            .and_then(|stamp| stamp.parse::<i64>().ok());
+            .and_then(parse_rfc3339_epoch_ms);
         event.raw_message = Some(root);
         for attachment in attachments {
-            if let Some(content_type) = attachment.get("contentType").and_then(Value::as_str) {
-                event.media_types.push(content_type.to_string());
-            }
+            // `media_types`/`media_filenames` are index-parallel to `media_urls`, so a missing
+            // field pads with `""` rather than shifting the next attachment's metadata.
             if let Some(uri) = attachment.get("downloadUri").and_then(Value::as_str) {
                 event.media_urls.push(uri.to_string());
-            }
-            if let Some(name) = attachment.get("contentName").and_then(Value::as_str) {
-                event.media_filenames.push(name.to_string());
+                event.media_types.push(
+                    attachment
+                        .get("contentType")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                );
+                event.media_filenames.push(
+                    attachment
+                        .get("contentName")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                );
             }
         }
-        if event.message_type == MessageType::Text && !event.media_types.is_empty() {
+        if event.message_type == MessageType::Text && !event.media_urls.is_empty() {
             event.message_type = MessageType::Document;
         }
         Ok(vec![event])
@@ -522,6 +533,77 @@ fn cards_v2_entries(card: &Value) -> Result<(Vec<Value>, Option<String>), String
     Ok((validated, fallback_text))
 }
 
+/// Parse an RFC-3339 timestamp (`2024-01-02T03:04:05[.fff](Z|±HH:MM)`) into epoch
+/// milliseconds, or `None` when it does not fit that shape. Google Chat's `createTime` uses
+/// this form, so `parse::<i64>` on it always failed.
+fn parse_rfc3339_epoch_ms(stamp: &str) -> Option<i64> {
+    let (date, rest) = stamp.split_once('T')?;
+    let mut date_parts = date.split('-');
+    let year: i64 = date_parts.next()?.parse().ok()?;
+    let month: i64 = date_parts.next()?.parse().ok()?;
+    let day: i64 = date_parts.next()?.parse().ok()?;
+    if date_parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+
+    let zone_start = rest.find(['Z', '+', '-']).unwrap_or(rest.len());
+    let (time, zone) = rest.split_at(zone_start);
+    let zone_seconds = match zone {
+        "Z" => 0,
+        offset if offset.len() == 6 => {
+            let sign = match offset.as_bytes()[0] {
+                b'+' => 1,
+                b'-' => -1,
+                _ => return None,
+            };
+            let hours: i64 = offset.get(1..3)?.parse().ok()?;
+            let minutes: i64 = offset.get(4..6)?.parse().ok()?;
+            if offset.as_bytes()[3] != b':' || hours > 23 || minutes > 59 {
+                return None;
+            }
+            sign * (hours * 3600 + minutes * 60)
+        }
+        _ => return None,
+    };
+
+    let (clock, fraction) = time.split_once('.').unwrap_or((time, ""));
+    let mut clock_parts = clock.split(':');
+    let hour: i64 = clock_parts.next()?.parse().ok()?;
+    let minute: i64 = clock_parts.next()?.parse().ok()?;
+    let second: i64 = clock_parts.next()?.parse().ok()?;
+    if clock_parts.next().is_some()
+        || hour > 23
+        || minute > 59
+        || second > 59
+        || fraction.len() > 3
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let millis: i64 = if fraction.is_empty() {
+        0
+    } else {
+        format!("{fraction:0<3}").parse().ok()?
+    };
+
+    // Howard Hinnant's `days_from_civil`, the inverse of the `civil_from_days` in a2a.rs.
+    let adjusted_year = if month <= 2 { year - 1 } else { year };
+    let era = if adjusted_year >= 0 {
+        adjusted_year
+    } else {
+        adjusted_year - 399
+    } / 400;
+    let year_of_era = adjusted_year - era * 400;
+    let month_prime = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+
+    let epoch_ms = (days * 86_400 + hour * 3600 + minute * 60 + second) * 1_000 + millis
+        - zone_seconds * 1_000;
+    i64::try_from(epoch_ms).ok()
+}
+
 /// The JSON type of `value`, so a refusal says what arrived instead of echoing the payload.
 fn json_type_name(value: &Value) -> &'static str {
     match value {
@@ -737,6 +819,76 @@ mod tests {
         assert_eq!(events[0].media_types, vec!["image/png"]);
         assert_eq!(events[0].media_urls, vec!["https://x/y.png"]);
         assert_eq!(events[0].media_filenames, vec!["y.png"]);
+    }
+
+    #[test]
+    fn attachment_metadata_stays_index_parallel_and_unfetchable_ones_are_skipped() {
+        // An attachment with no `downloadUri` cannot be fetched, so it takes no slot; a missing
+        // `contentType`/`contentName` pads with `""` rather than shifting the next attachment.
+        let (adapter, _) = build(vec![]);
+        let body = json!({
+            "type": "MESSAGE",
+            "message": {
+                "name": "m",
+                "text": "files",
+                "sender": {"name": "u"},
+                "attachment": [
+                    {"contentType": "image/png"},
+                    {"downloadUri": "https://x/a.bin", "contentType": "application/pdf", "contentName": "a.pdf"},
+                    {"downloadUri": "https://x/b.png"}
+                ]
+            },
+            "space": {"name": "spaces/X"}
+        })
+        .to_string();
+        let events = adapter.parse_webhook(&body).unwrap();
+        assert_eq!(
+            events[0].media_urls,
+            vec!["https://x/a.bin", "https://x/b.png"]
+        );
+        assert_eq!(events[0].media_types, vec!["application/pdf", ""]);
+        assert_eq!(events[0].media_filenames, vec!["a.pdf", ""]);
+        assert_eq!(events[0].message_type, crate::event::MessageType::Document);
+    }
+
+    #[test]
+    fn create_time_is_parsed_as_rfc3339_not_a_unix_stamp() {
+        let (adapter, _) = build(vec![]);
+        let body = json!({
+            "type": "MESSAGE",
+            "message": {
+                "name": "m",
+                "text": "hi",
+                "createTime": "2023-11-14T22:13:20.000Z",
+                "sender": {"name": "u"}
+            },
+            "space": {"name": "spaces/X"}
+        })
+        .to_string();
+        let events = adapter.parse_webhook(&body).unwrap();
+        assert_eq!(events[0].platform_update_id, Some(1_700_000_000_000));
+    }
+
+    #[test]
+    fn rfc3339_parser_handles_offsets_fractions_and_rejects_garbage() {
+        assert_eq!(parse_rfc3339_epoch_ms("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_rfc3339_epoch_ms("1970-01-01T01:00:00+01:00"), Some(0));
+        assert_eq!(parse_rfc3339_epoch_ms("1970-01-01T00:00:00.5Z"), Some(500));
+        assert_eq!(
+            parse_rfc3339_epoch_ms("2024-02-29T12:34:56Z"),
+            parse_rfc3339_epoch_ms("2024-02-29T12:34:56.000Z")
+        );
+        for bad in [
+            "",
+            "1700000000",
+            "2024-13-01T00:00:00Z",
+            "2024-01-01T25:00:00Z",
+            "2024-01-01 00:00:00Z",
+            "2024-01-01T00:00:00",
+            "2024-01-01T00:00:00+25:00",
+        ] {
+            assert_eq!(parse_rfc3339_epoch_ms(bad), None, "{bad}");
+        }
     }
 
     #[tokio::test]

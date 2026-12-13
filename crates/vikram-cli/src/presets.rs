@@ -27,8 +27,8 @@ use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use vikram_contracts::PermissionMode;
 use vikram_runtime::config::{
-    CompanionMode, Config, ConfiguredProvider, FallbackEndpoint, SearchBackend, ThinkingEffort,
-    config_path, vikram_home,
+    CompanionForm, CompanionMode, Config, ConfiguredProvider, FallbackEndpoint, SearchBackend,
+    ThinkingEffort, config_path, vikram_home,
 };
 
 use crate::provider_registry::{self, CustomProvider, ProviderEntry};
@@ -320,6 +320,12 @@ pub struct PresetConfig {
     /// Where the desktop companion was last put: `off`, `docked` or `cursor`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub companion: Option<CompanionMode>,
+    /// The body the overlay draws: `sphere` or `cursor`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub companion_form: Option<CompanionForm>,
+    /// Draw the body at half size.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub companion_small: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub security: Option<PresetSecurity>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -467,6 +473,8 @@ fn capture(config: &Config) -> PresetConfig {
         thinking_effort: Some(config.thinking_effort),
         mode: Some(config.mode),
         companion: Some(config.companion),
+        companion_form: Some(config.companion_form),
+        companion_small: Some(config.companion_small),
         security: Some(PresetSecurity {
             ask_for_every_command: Some(config.security.ask_for_every_command),
             allow_push: Some(config.security.allow_push),
@@ -569,6 +577,12 @@ fn apply_to(config: &mut Config, preset: &PresetConfig) {
     }
     if let Some(v) = preset.companion {
         config.companion = v;
+    }
+    if let Some(v) = preset.companion_form {
+        config.companion_form = v;
+    }
+    if let Some(v) = preset.companion_small {
+        config.companion_small = v;
     }
     if let Some(security) = &preset.security {
         if let Some(v) = security.ask_for_every_command {
@@ -806,6 +820,15 @@ fn set_field(pc: &mut PresetConfig, key: &str, raw: &str) -> Result<(), String> 
                 )
             })?);
         }
+        "companion_form" => {
+            pc.companion_form = Some(CompanionForm::parse(raw).ok_or_else(|| {
+                format!(
+                    "unknown companion form `{raw}`; choose from {}",
+                    CompanionForm::NAMES
+                )
+            })?);
+        }
+        "companion_small" => pc.companion_small = Some(parse_bool(raw)?),
         "presence.enabled" => presence_of(pc).enabled = Some(parse_bool(raw)?),
         "security.ask_for_every_command" => {
             security_of(pc).ask_for_every_command = Some(parse_bool(raw)?);

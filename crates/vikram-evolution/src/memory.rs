@@ -194,22 +194,23 @@ impl LayeredMemory {
             if v.len() <= 1 {
                 continue;
             }
-            // keep highest confidence live entry
+            // keep highest confidence *live* entry: superseding rows onto an
+            // already-dead keeper (superseded or expired) would hide the whole
+            // group from recall. A group with no live entry is left alone.
             v.sort_by(|a, b| {
                 b.confidence
                     .partial_cmp(&a.confidence)
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
-            let keep = v[0].id.clone();
-            for m in &v[1..] {
-                if m.is_superseded() {
+            let Some(keep) = v.iter().find(|m| m.is_live(now)).map(|m| m.id.clone()) else {
+                continue;
+            };
+            for m in &v {
+                if m.id == keep || m.is_superseded() {
                     continue;
                 }
                 // mark superseded (by the keeper, never by itself)
                 if let Some(mut old) = self.store.get_memory(&m.id)? {
-                    if old.id == keep {
-                        continue;
-                    }
                     old.superseded_by = Some(keep.clone());
                     old.updated_ms = now;
                     self.store.save_memory(&old)?;
@@ -323,5 +324,125 @@ mod tests {
         assert!(memory.get_by_id(&entry.id).unwrap().is_none());
         assert!(!memory.forget(&entry.id).unwrap());
         assert!(!memory.forget("mem-unknown").unwrap());
+    }
+
+    fn seeded(
+        id: &str,
+        key: &str,
+        confidence: f32,
+        expires_ms: Option<u64>,
+        superseded_by: Option<String>,
+    ) -> MemoryEntry {
+        MemoryEntry {
+            id: id.to_string(),
+            layer: MemoryLayer::Semantic,
+            scope: "project:p1".to_string(),
+            key: key.to_string(),
+            value: format!("v-{id}"),
+            status: KnowledgeStatus::Observed,
+            confidence,
+            source_experience: None,
+            provenance: "consolidate-test".to_string(),
+            created_ms: now_ms(),
+            updated_ms: now_ms(),
+            expires_ms,
+            superseded_by,
+        }
+    }
+
+    #[test]
+    fn consolidate_keeps_a_live_entry_when_the_top_row_is_already_dead() {
+        let store = EvolutionStore::open_in_memory().unwrap();
+        let memory = LayeredMemory::new(store.clone());
+        // Highest-confidence row in the group is already superseded: it must
+        // not become the keeper, or every live row would point at a dead entry
+        // and the whole group would vanish from recall.
+        store
+            .save_memory(&seeded(
+                "dead-high",
+                "db",
+                0.99,
+                None,
+                Some("elsewhere".to_string()),
+            ))
+            .unwrap();
+        store
+            .save_memory(&seeded("live-mid", "db", 0.7, None, None))
+            .unwrap();
+        store
+            .save_memory(&seeded("live-low", "db", 0.5, None, None))
+            .unwrap();
+        // Same hazard via expiry instead of supersession, in a second group.
+        store
+            .save_memory(&seeded(
+                "expired-high",
+                "cache",
+                0.95,
+                Some(now_ms() - 1),
+                None,
+            ))
+            .unwrap();
+        store
+            .save_memory(&seeded("live-a", "cache", 0.6, None, None))
+            .unwrap();
+        store
+            .save_memory(&seeded("live-b", "cache", 0.4, None, None))
+            .unwrap();
+
+        memory.consolidate().unwrap();
+
+        let found_db = store
+            .find_memory(MemoryLayer::Semantic, "project:p1", "db")
+            .unwrap()
+            .expect("a live entry must survive consolidation");
+        assert_eq!(found_db.id, "live-mid");
+        let low = store.get_memory("live-low").unwrap().unwrap();
+        assert_eq!(low.superseded_by.as_deref(), Some("live-mid"));
+        // The already-dead row keeps its original pointer; consolidation does
+        // not re-point superseded rows.
+        let dead = store.get_memory("dead-high").unwrap().unwrap();
+        assert_eq!(dead.superseded_by.as_deref(), Some("elsewhere"));
+
+        let found_cache = store
+            .find_memory(MemoryLayer::Semantic, "project:p1", "cache")
+            .unwrap()
+            .expect("a live entry must survive consolidation");
+        assert_eq!(found_cache.id, "live-a");
+        let b = store.get_memory("live-b").unwrap().unwrap();
+        assert_eq!(b.superseded_by.as_deref(), Some("live-a"));
+    }
+
+    #[test]
+    fn consolidate_leaves_a_group_with_no_live_entry_alone() {
+        let store = EvolutionStore::open_in_memory().unwrap();
+        let memory = LayeredMemory::new(store.clone());
+        store
+            .save_memory(&seeded(
+                "dead-1",
+                "gone",
+                0.9,
+                None,
+                Some("other".to_string()),
+            ))
+            .unwrap();
+        store
+            .save_memory(&seeded("dead-2", "gone", 0.5, Some(now_ms() - 1), None))
+            .unwrap();
+
+        let removed = memory.consolidate().unwrap();
+
+        // No live keeper exists, so nothing is re-pointed: the expired row
+        // stays expired (already invisible) rather than gaining a
+        // superseded_by that names a dead entry.
+        assert_eq!(removed, 0);
+        let dead2 = store.get_memory("dead-2").unwrap().unwrap();
+        assert!(dead2.superseded_by.is_none());
+        assert!(
+            store
+                .find_memory(MemoryLayer::Semantic, "project:p1", "gone")
+                .unwrap()
+                .is_none(),
+            "no live entry exists to find — and none was invented"
+        );
     }
 }

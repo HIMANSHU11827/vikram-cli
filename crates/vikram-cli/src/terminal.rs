@@ -1293,14 +1293,20 @@ async fn event_loop(terminal: &mut Term, app: &mut App, handle: &TuiBackend) -> 
 
     // A companion turned on in an earlier session comes back with the interface that asked for
     // it. When it cannot, the notice names the reason and the sphere stays off. Attached, the
-    // companion belongs to the hosting surface: nothing to restore here. A restored sphere
-    // deliberately does not claim voice: like a saved `voice.json`, it is remembered state,
-    // and opening the microphone is this session's explicit act — `/companion on` (the
-    // already-on placement) or `/voice` claims it then.
-    if let Some(local) = handle.local()
-        && let Some(err) = crate::settings::restore(local)
-    {
-        app.push_notice(NoticeLevel::Warn, format!("companion: {err}"));
+    // companion belongs to the hosting surface: nothing to restore here. A restored sphere is a
+    // sight-only overlay process, so this terminal's voice worker is the only audio it can have:
+    // it comes back claimed, exactly like `Ctrl+J` or `/companion on` claims it, rather than
+    // leaving the operator to open the microphone by hand with `/voice`.
+    if let Some(local) = handle.local() {
+        match crate::settings::restore(local) {
+            crate::settings::Restore::Failed(err) => {
+                app.push_notice(NoticeLevel::Warn, format!("companion: {err}"));
+            }
+            crate::settings::Restore::Started => {
+                sync_voice_with_companion(app, &voice_mode_tx, &mut voice_mode, true);
+            }
+            crate::settings::Restore::Nothing => {}
+        }
     }
 
     loop {
@@ -1376,8 +1382,15 @@ async fn event_loop(terminal: &mut Term, app: &mut App, handle: &TuiBackend) -> 
             if matches!(command, UiCommand::Submit { .. } | UiCommand::Cancel { .. }) {
                 // A cancel (Esc/Ctrl+C stopping the turn) flushes the live speech queue
                 // the same way a typed submit does: the pending sentences are dropped,
-                // not read out behind the operator's stop.
-                hush(&mut voice_mode);
+                // not read out behind the operator's stop. A submit the voice worker queued
+                // itself is the exception: hushing there cancels the token the live speaker
+                // is about to check, so the reply it is waiting to read is silenced instead.
+                let voice_submit =
+                    matches!(command, UiCommand::Submit { .. }) && voice_mode.voice_submit_pending;
+                voice_mode.voice_submit_pending = false;
+                if !voice_submit {
+                    hush(&mut voice_mode);
+                }
             }
             execute(handle, app, command);
         }
@@ -1753,6 +1766,11 @@ struct VoiceMode {
     spoke: bool,
     /// How to stop the reply that is playing now, once the worker has handed its handle over.
     speaking: Option<vikram_voice::CancelToken>,
+    /// The next `Submit` command was queued by the voice worker itself (a heard utterance),
+    /// not typed. Hushing on it would cancel the very token the live speaker checks before
+    /// reading the reply, silencing every voice answer — so the submit path spends this flag
+    /// instead of hushing. Typed submits and cancels still hush.
+    voice_submit_pending: bool,
     /// Whether the running worker was started by the companion turning on, rather than by an
     /// explicit `/voice`. This provenance is the whole of [`sync_voice_with_companion`]'s
     /// contract: companion-off stops the worker only when this is set, so a voice session the
@@ -2205,6 +2223,7 @@ fn drain_voice_mode(app: &mut App, rx: &Receiver<VoiceEvent>, mode: &mut VoiceMo
                 mode.awaiting = Some((session.clone(), before));
                 mode.pending.clear();
                 mode.spoke = false;
+                mode.voice_submit_pending = true;
                 app.commands.push(UiCommand::Submit {
                     session,
                     text: submission,
@@ -2598,15 +2617,31 @@ fn execute(handle: &TuiBackend, app: &mut App, command: UiCommand) {
         }
         UiCommand::OpenPicker { kind } => open_panel(handle, app, kind),
         UiCommand::Queue { session, text } => {
-            if let Err(err) = handle.queue(&session, text) {
+            if let Err(err) = handle.queue(&session, text.clone()) {
                 report(app, err);
+            } else if let Some(view) = app.session_by_id_mut(&session) {
+                // Show it now, before the published snapshot lands: the words the operator just
+                // sent must not vanish from the screen while they wait (OpenCode renders
+                // accepted follow-ups optimistically for the same reason). The snapshot that
+                // follows carries the same text and simply overwrites this row.
+                view.queue.push(text);
+                view.queued = view.queue.len();
             }
         }
         UiCommand::Steer { session, text } => {
-            if let Err(err) = handle.steer(&session, text) {
+            // Accepted means pending, not injected: the ⇢ steering row the session publish
+            // draws is the acknowledgement, and "steered" is only said when the turn picks
+            // the instruction up at a safe point.
+            if let Err(err) = handle.steer(&session, text.clone()) {
                 report(app, err);
-            } else {
-                app.push_notice(NoticeLevel::Info, "steered the running turn");
+            } else if let Some(view) = app.session_by_id_mut(&session) {
+                match &mut view.steer_text {
+                    Some(existing) => {
+                        existing.push('\n');
+                        existing.push_str(&text);
+                    }
+                    slot => *slot = Some(text),
+                }
             }
         }
         UiCommand::EditPending {
@@ -5231,14 +5266,6 @@ fn apply_act(
                 if !skill.instructions.is_empty() {
                     lines.push(String::new());
                     lines.push(skill.instructions.clone());
-                } else {
-                    // load body on demand
-                    if let Some(full) = handle.skill_get(&value)
-                        && !full.instructions.is_empty()
-                    {
-                        lines.push(String::new());
-                        lines.push(full.instructions.clone());
-                    }
                 }
                 app.open_info(format!("Skill · {}", skill.name), lines);
             } else {
@@ -5423,14 +5450,39 @@ fn apply_act(
                 Ok(crate::settings::Change::Config { label, key, value }) => {
                     match crate::settings::write_config_setting(key, &value) {
                         // The runtime reads its configuration once, at boot; saying so is the
-                        // difference between a setting and a promise.
-                        Ok(path) => app.push_notice(
-                            NoticeLevel::Info,
-                            format!(
-                                "{label}: {value} — saved to {}; takes effect at the next vikram launch",
-                                path.display()
-                            ),
-                        ),
+                        // difference between a setting and a promise. The exception is a
+                        // companion form/small flip with an overlay on screen: those settings
+                        // are read from the file each time the overlay is activated, so the
+                        // running sphere is brought back up at its placement now instead.
+                        Ok(path) => {
+                            let respawned = handle.local().and_then(|local| {
+                                crate::settings::respawn_after_config_change(local, key)
+                            });
+                            app.push_notice(
+                                NoticeLevel::Info,
+                                if respawned.is_some() {
+                                    format!("{label}: {value} — saved to {}", path.display())
+                                } else {
+                                    format!(
+                                        "{label}: {value} — saved to {}; takes effect at the next vikram launch",
+                                        path.display()
+                                    )
+                                },
+                            );
+                            if let Some((ok, text)) = respawned {
+                                app.push_notice(
+                                    if ok {
+                                        NoticeLevel::Info
+                                    } else {
+                                        NoticeLevel::Warn
+                                    },
+                                    text,
+                                );
+                                // Same stack as the companion row: a respawn that landed keeps
+                                // the claimed worker, a failed one releases only that worker.
+                                app.commands.push(UiCommand::CompanionVoiceSync { on: ok });
+                            }
+                        }
                         Err(err) => {
                             app.push_notice(NoticeLevel::Warn, format!("{label}: {err}"));
                         }

@@ -109,9 +109,13 @@ impl History {
             .and_then(|h| h.entries.into_iter().last())
     }
 
-    /// The manifest before the newest one: what [`History::rollback`] would restore.
-    pub fn previous(&self) -> Option<&Manifest> {
-        self.entries.iter().rev().nth(1)
+    /// The manifest before the newest one: what [`History::rollback`] would restore. Read
+    /// from disk like [`History::latest`], so a manifest recorded since this history was
+    /// loaded is seen.
+    pub fn previous(&self) -> Option<Manifest> {
+        Self::load_in(&self.state_dir, &self.name)
+            .ok()
+            .and_then(|h| h.entries.into_iter().rev().nth(1))
     }
 
     /// True when the directory no longer matches its newest recorded hash. A skill with no
@@ -151,7 +155,7 @@ impl History {
             path: dir.to_path_buf(),
         };
         let latest = self.latest().ok_or_else(conflict)?;
-        let previous = self.previous().ok_or_else(conflict)?.clone();
+        let previous = self.previous().ok_or_else(conflict)?;
         let snapshot = self
             .find_snapshot(previous.installed_ms)
             .ok_or_else(conflict)?;
@@ -416,6 +420,25 @@ mod tests {
         assert_eq!(reloaded.entries()[0].installed_ms, 5);
         assert_eq!(reloaded.latest().map(|m| m.installed_ms), Some(24));
         assert_eq!(reloaded.previous().map(|m| m.installed_ms), Some(23));
+    }
+
+    #[test]
+    fn previous_sees_records_made_after_this_history_was_loaded() {
+        let tmp = tempfile::tempdir().expect("temp");
+        let history = History::load_in(tmp.path(), &id("alpha")).expect("load");
+        history
+            .record(manifest("alpha", "first", 1))
+            .expect("record");
+        history
+            .record(manifest("alpha", "second", 2))
+            .expect("record");
+        // `self.entries` is still empty: the on-disk log is the source of truth.
+        assert!(history.entries().is_empty());
+        assert_eq!(
+            history.previous().map(|m| m.installed_ms),
+            Some(1),
+            "previous must read the log, not the stale snapshot"
+        );
     }
 
     #[test]

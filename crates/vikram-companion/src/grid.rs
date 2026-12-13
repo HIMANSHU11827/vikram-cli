@@ -69,6 +69,20 @@ impl Grid {
         self.fill(left, top, dot, dot, quantise(level), false);
     }
 
+    /// Write one device pixel, brightest-wins. The bubble's text is drawn at the face's native
+    /// 7×14 px size — one pixel per font pixel — rather than as 2 px cells, so it needs a write
+    /// that is finer than [`Grid::put`].
+    pub(crate) fn pixel(&mut self, x: i32, y: i32, level: f32) {
+        self.fill(x, y, 1, 1, quantise(level), false);
+    }
+
+    /// Fill a device-pixel rectangle, brightest-wins. The bubble's body is a solid rectangle
+    /// rather than a field of dots: a dotted fill leaves three quarters of every cell empty, and
+    /// whatever is behind the overlay reads through the gaps.
+    pub(crate) fn solid(&mut self, left: i32, top: i32, wide: i32, high: i32, level: f32) {
+        self.fill(left, top, wide, high, quantise(level), false);
+    }
+
     /// The cells that intersect the frame, as `(first_x, first_y, columns, rows)`.
     pub(crate) fn cell_bounds(&self) -> (i32, i32, i32, i32) {
         let first_x = (-self.origin_x).div_euclid(self.cell);

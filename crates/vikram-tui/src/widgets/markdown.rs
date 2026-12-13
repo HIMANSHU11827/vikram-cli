@@ -46,7 +46,7 @@ pub(crate) fn markdown_lines_styled(
     theme: &Theme,
     base: Style,
 ) -> Vec<Line<'static>> {
-    let clean = strip_ansi(text);
+    let clean = normalized(text);
     let width = width.max(1);
     let rows: Vec<&str> = clean.split('\n').collect();
     let mut out: Vec<Line<'static>> = Vec::new();
@@ -58,11 +58,11 @@ pub(crate) fn markdown_lines_styled(
         let trimmed = row.trim();
 
         // ---- fenced code -------------------------------------------------
-        if let Some((fence, language)) = fence_open(trimmed) {
+        if let Some((marker, fence_len, language)) = fence_open(trimmed) {
             let mut body: Vec<String> = Vec::new();
             index += 1;
             while index < rows.len() {
-                if rows[index].trim().starts_with(fence) {
+                if is_fence_close(rows[index].trim(), marker, fence_len) {
                     index += 1;
                     break;
                 }
@@ -147,7 +147,7 @@ pub(crate) fn markdown_lines_styled(
 
 /// Wrap plain text (no Markdown) to `width`, one line per source line.
 pub(crate) fn wrap_plain(text: &str, width: usize, style: Style) -> Vec<Line<'static>> {
-    let clean = strip_ansi(text);
+    let clean = normalized(text);
     let mut out: Vec<Line<'static>> = Vec::new();
     for row in clean.split('\n') {
         out.extend(render(
@@ -762,14 +762,21 @@ fn table_rows(
     out
 }
 
-fn fence_open(trimmed: &str) -> Option<(&'static str, &str)> {
-    if let Some(rest) = trimmed.strip_prefix("```") {
-        return Some(("```", rest.trim()));
+fn fence_open(trimmed: &str) -> Option<(char, usize, &str)> {
+    let marker = trimmed.chars().next()?;
+    if marker != '`' && marker != '~' {
+        return None;
     }
-    if let Some(rest) = trimmed.strip_prefix("~~~") {
-        return Some(("~~~", rest.trim()));
+    let len = trimmed.chars().take_while(|ch| *ch == marker).count();
+    if len < 3 {
+        return None;
     }
-    None
+    Some((marker, len, trimmed[len..].trim()))
+}
+
+fn is_fence_close(line: &str, marker: char, len: usize) -> bool {
+    let run = line.chars().take_while(|ch| *ch == marker).count();
+    run >= len && line[run..].trim().is_empty()
 }
 
 fn is_table_separator(line: &str) -> bool {
@@ -1084,6 +1091,10 @@ fn line_is_blank(line: &Line<'_>) -> bool {
 // ansi
 // ---------------------------------------------------------------------------
 
+fn normalized(text: &str) -> String {
+    strip_ansi(text).replace("\r\n", "\n").replace('\r', "\n")
+}
+
 /// Strip ANSI escape sequences (CSI and OSC forms) without a dependency.
 fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -1118,9 +1129,14 @@ fn strip_ansi(text: &str) -> String {
                     }
                 }
             }
-            // Any other two-byte escape: drop the escape and its selector.
+            // Fe escapes can carry intermediate bytes before the final one (`ESC ( B`).
             Some(_) => {
-                chars.next();
+                while matches!(chars.peek().copied(), Some('\u{20}'..='\u{2f}')) {
+                    chars.next();
+                }
+                if matches!(chars.peek().copied(), Some('\u{40}'..='\u{7e}')) {
+                    chars.next();
+                }
             }
             None => {}
         }
@@ -1311,6 +1327,34 @@ mod tests {
     }
 
     #[test]
+    fn a_fence_with_an_info_string_does_not_close_the_block() {
+        let lines = markdown_lines("```\n```rust still code\n```", 60, &Theme::new(false));
+        let body = joined(&lines);
+        assert!(
+            body.contains("```rust still code"),
+            "an info string is not a closing fence: {body}"
+        );
+    }
+
+    #[test]
+    fn a_longer_fence_closes_a_shorter_one() {
+        let lines = markdown_lines("```\ncode\n````\nafter", 60, &Theme::new(false));
+        let body = joined(&lines);
+        assert!(body.contains("code"), "{body}");
+        assert!(body.contains("after"), "{body}");
+        assert!(!body.contains("````"), "{body}");
+    }
+
+    #[test]
+    fn crlf_fences_do_not_leak_carriage_returns_into_code() {
+        let lines = markdown_lines("```\r\nfn main() {}\r\n```\r\n", 60, &Theme::new(false));
+        for line in &lines {
+            assert!(!text_of(line).contains('\r'), "{:?}", text_of(line));
+        }
+        assert!(joined(&lines).contains("fn main() {}"));
+    }
+
+    #[test]
     fn headings_strip_their_marker() {
         let theme = Theme::new(false);
         let h1 = markdown_lines("# Title", 40, &theme);
@@ -1447,6 +1491,10 @@ mod tests {
             &theme,
         );
         assert_eq!(joined(&lines), "red and bold");
+        assert_eq!(
+            joined(&markdown_lines("\u{1b}(Bplain", 40, &theme)),
+            "plain"
+        );
     }
 
     #[test]

@@ -122,13 +122,29 @@ pub fn label(source: &ImageSource) -> String {
 }
 
 fn compute_data_label(home: &Path, media_type: &str, data: &str) -> String {
-    #[cfg(test)]
-    DECODE_COUNT.fetch_add(1, Ordering::Relaxed);
+    compute_data_label_with_limit(home, media_type, data, MAX_CACHED_IMAGE_BYTES)
+}
+
+fn compute_data_label_with_limit(
+    home: &Path,
+    media_type: &str,
+    data: &str,
+    max_bytes: usize,
+) -> String {
+    let encoded = data
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .count();
+    // Padding can account for two of the three-quarter estimate, so reject only when even the
+    // smallest valid decode is over the limit; the exact size check below still catches the rest.
+    if encoded.saturating_mul(3) / 4 > max_bytes.saturating_add(2) {
+        return format!("{media_type} · too large to cache");
+    }
     let Some(bytes) = base64_decode(data) else {
         return format!("{media_type} · unreadable data");
     };
     let size = bytes.len();
-    if size > MAX_CACHED_IMAGE_BYTES {
+    if size > max_bytes {
         return format!("{media_type} · {} · too large to cache", size_bytes(size));
     }
     match cache_artifact(home, media_type, data, &bytes) {
@@ -201,8 +217,10 @@ fn fnv1a_continue(mut hash: u64, bytes: &[u8]) -> u64 {
 }
 
 fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    #[cfg(test)]
+    DECODE_COUNT.fetch_add(1, Ordering::Relaxed);
     const TABLE: [i8; 256] = build_table();
-    let mut out = Vec::with_capacity(input.len() / 4 * 3);
+    let mut out = Vec::new();
     let mut acc: u32 = 0;
     let mut bits: u32 = 0;
     let mut padding = 0usize;
@@ -310,6 +328,28 @@ mod tests {
         let big = ImageSource::data("image/png", "A".repeat(MAX_CACHED_IMAGE_BYTES * 2));
         let text = label(&big);
         assert!(text.contains("too large to cache"), "got {text}");
+        assert!(!dir.path().join("cache").exists());
+    }
+
+    #[test]
+    fn padded_data_at_the_cache_limit_is_still_decoded() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = home_guard(&dir);
+        let before = DECODE_COUNT.load(Ordering::Relaxed);
+        let text = compute_data_label_with_limit(dir.path(), "image/png", "QUJDRA==", 4);
+        assert!(text.contains("4B"), "got {text}");
+        assert!(text.contains('→'), "got {text}");
+        assert_eq!(DECODE_COUNT.load(Ordering::Relaxed), before + 1);
+    }
+
+    #[test]
+    fn encoded_data_past_the_cache_limit_is_rejected_before_decode() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = home_guard(&dir);
+        let before = DECODE_COUNT.load(Ordering::Relaxed);
+        let text = compute_data_label_with_limit(dir.path(), "image/png", &"A".repeat(64), 8);
+        assert_eq!(text, "image/png · too large to cache");
+        assert_eq!(DECODE_COUNT.load(Ordering::Relaxed), before);
         assert!(!dir.path().join("cache").exists());
     }
 

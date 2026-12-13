@@ -20,6 +20,10 @@ pub type Mark = (usize, u16, ThoughtKey, bool);
 /// Nested sections fold in their own key space, so opening one never opens the row it lives in.
 pub const ACTIVITY_SECTION: usize = usize::MAX - 2;
 
+/// Section folds pack `position * SECTION_SLOTS + index`; the activity drain slides them by the
+/// same stride, so a row may not mint more sections than fit in one stride.
+const SECTION_SLOTS: usize = 8;
+
 /// Missing text, in the words the transcript uses for it wherever a body is gone.
 pub const MISSING: &str = "Deleted content unavailable";
 
@@ -268,6 +272,7 @@ fn draw_head(
         ),
     ];
     let labelled = lead + UnicodeWidthStr::width(head);
+    let mut used = labelled;
     // The arrow is the row's only affordance, so the detail gives way to it and never the other way
     // round: a head that spills past the edge loses the one mark that says the row opens.
     let reserved = UnicodeWidthStr::width(arrow)
@@ -280,22 +285,30 @@ fn draw_head(
         && !detail.is_empty()
         && room >= 6
     {
+        let detail = truncate(&redact(detail), room, theme);
+        let detail_width = UnicodeWidthStr::width(detail.as_str());
         spans.push(Span::raw("  "));
-        spans.push(Span::styled(
-            truncate(&redact(detail), room, theme),
-            theme.muted(),
-        ));
+        spans.push(Span::styled(detail, theme.muted()));
+        used += 2 + detail_width;
     }
     if let Some((text, ok)) = receipt {
-        spans.push(Span::raw("  "));
-        spans.push(Span::styled(
-            text,
-            if ok {
-                Style::default().fg(theme.faint)
-            } else {
-                Style::default().fg(theme.error)
-            },
-        ));
+        // A failure reason is long by nature. It is clipped to the cells left before the arrow,
+        // not appended whole: an unclipped receipt used to push the fold mark off the row.
+        let room = row
+            .width
+            .saturating_sub(used + 4 + UnicodeWidthStr::width(arrow));
+        let text = clip_exact(&text, room, theme);
+        if !text.is_empty() {
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(
+                text,
+                if ok {
+                    Style::default().fg(theme.faint)
+                } else {
+                    Style::default().fg(theme.error)
+                },
+            ));
+        }
     }
     // The arrow sits right after the label instead of being pushed to the right edge: a right-aligned
     // arrow has to be measured against the drawable width, and one column of error clips it.
@@ -768,7 +781,11 @@ impl Ctx<'_> {
             }
             if !result.snippet.is_empty() {
                 let body = format!("{}\n{}", result.title, result.snippet);
-                self.section(2 + index, "Details", &body);
+                if index < SECTION_SLOTS {
+                    self.section(index, "Details", &body);
+                } else {
+                    self.tail(&body, self.theme.body());
+                }
             }
         }
         if results.len() > RESULT_CAP {
@@ -853,7 +870,7 @@ impl Ctx<'_> {
 
     /// A nested fold: its own line, its own click, and its body only when it is open.
     fn section(&mut self, index: usize, title: &str, body: &str) {
-        let key: ThoughtKey = (ACTIVITY_SECTION, self.position * 8 + index);
+        let key: ThoughtKey = (ACTIVITY_SECTION, self.position * SECTION_SLOTS + index);
         let open = self.session.tool_expanded(key);
         let arrow = pointing(self.theme, open);
         let head = format!("{title} {arrow}");
@@ -925,10 +942,10 @@ struct Shell {
 fn parse_shell(content: &str) -> Shell {
     let mut body = content;
     let mut exit = None;
-    if let Some((head, tail)) = content.rsplit_once("[exit ") {
-        if let Ok(code) = tail.trim().trim_end_matches(']').parse::<i32>() {
-            exit = Some(code);
-        }
+    if let Some((head, tail)) = content.rsplit_once("[exit ")
+        && let Ok(code) = tail.trim().trim_end_matches(']').parse::<i32>()
+    {
+        exit = Some(code);
         body = head;
     }
     let (stdout, stderr) = match body.split_once("[stderr]\n") {
@@ -1097,6 +1114,44 @@ fn clip(text: &str, width: usize, theme: &Theme) -> String {
 
 fn truncate(text: &str, width: usize, theme: &Theme) -> String {
     clip(text, width.max(4), theme)
+}
+
+/// Clip to exactly `width` cells, with no minimum: used where the cells left are the budget, so a
+/// four-cell floor would itself overflow the row.
+fn clip_exact(text: &str, width: usize, theme: &Theme) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(text) <= width {
+        return text.to_string();
+    }
+    let mark = if theme.ascii { "..." } else { "…" };
+    let mark_width = UnicodeWidthStr::width(mark);
+    if width <= mark_width {
+        let mut out = String::new();
+        let mut used = 0;
+        for ch in text.chars() {
+            let w = UnicodeWidthStr::width(ch.to_string().as_str());
+            if used + w > width {
+                break;
+            }
+            out.push(ch);
+            used += w;
+        }
+        return out;
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let w = UnicodeWidthStr::width(ch.to_string().as_str());
+        if used + w + mark_width > width {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push_str(mark);
+    out
 }
 
 /// Replace anything that looks like a credential before it can reach the screen. The renderer
@@ -1487,6 +1542,29 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_row_clips_its_reason_before_the_arrow() {
+        let payload = payload(
+            "fs.read",
+            format!("error: {}", "x".repeat(200)),
+            serde_json::json!({"path": "big.rs"}),
+        );
+        let session = session();
+        let rows = draw_outcome(&payload, &session, 40, false, false);
+        let head = rows.first().expect("a head row");
+
+        assert!(
+            UnicodeWidthStr::width(head.as_str()) <= 40,
+            "a long failure reason pushed the row past its width: {head:?}"
+        );
+        assert!(head.contains('✕'), "the failure mark survives: {head:?}");
+        assert!(head.contains('▼'), "the fold arrow survives: {head:?}");
+        assert!(
+            head.contains("failed:"),
+            "the reason is still named: {head:?}"
+        );
+    }
+
+    #[test]
     fn a_run_row_reports_its_exit_code() {
         assert_eq!(
             outcome_receipt(Kind::Ran, "all good\n[exit 2]", true, &Theme::new(false)).as_deref(),
@@ -1532,6 +1610,73 @@ mod tests {
     #[test]
     fn a_shell_failure_keeps_its_code() {
         assert_eq!(parse_shell("boom\n[exit 101]").exit, Some(101));
+    }
+
+    #[test]
+    fn an_exit_marker_that_is_not_a_code_is_still_output() {
+        let shell = parse_shell("warn [exit soon]\nmore detail");
+        assert_eq!(shell.exit, None);
+        assert!(shell.stdout.contains("[exit soon]"));
+        assert!(shell.stdout.contains("more detail"));
+    }
+
+    #[test]
+    fn search_details_do_not_mint_section_keys_past_the_row_stride() {
+        let mut content = String::new();
+        for index in 0..10 {
+            content.push_str(&format!(
+                "{index}. Result {index}\n   URL: https://example.test/{index}\n   Snippet {index}\n"
+            ));
+        }
+        let payload = payload(
+            "web.search",
+            content,
+            serde_json::json!({"query": "vikram"}),
+        );
+        let mut session = session();
+        let fold: ThoughtKey = (ACTIVITY_SECTION - 1, 42);
+        session.tool_folds.insert(fold, true);
+        let theme = Theme::new(false);
+        let mut keys = Vec::new();
+        for position in 0..2 {
+            let mut lines = Vec::new();
+            let mut marks = Vec::new();
+            push_row(
+                &mut lines,
+                &mut marks,
+                Row {
+                    payload: &payload,
+                    key: (0, position),
+                    fold,
+                    position,
+                    open: true,
+                    ok: Some(true),
+                    waiting: false,
+                    width: 80,
+                    session: &session,
+                    theme: &theme,
+                },
+            );
+            for (_, _, key, _) in marks {
+                if key.0 == ACTIVITY_SECTION {
+                    keys.push((position, key.1));
+                }
+            }
+        }
+        assert_eq!(
+            keys.len(),
+            2 * SECTION_SLOTS,
+            "the foldable details fit one stride per row: {keys:?}"
+        );
+        let mut seen = std::collections::HashSet::new();
+        for (position, second) in keys {
+            let start = position * SECTION_SLOTS;
+            assert!(
+                (start..start + SECTION_SLOTS).contains(&second),
+                "row {position} minted section key {second}"
+            );
+            assert!(seen.insert(second), "section key {second} is shared");
+        }
     }
 
     #[test]

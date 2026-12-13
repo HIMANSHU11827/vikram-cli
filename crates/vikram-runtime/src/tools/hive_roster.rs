@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use vikram_contracts::{ActionKind, BotId, PermissionRequest, SideEffect, Trust, VikramError};
 
 use crate::config::database_path;
@@ -842,47 +842,26 @@ impl Tool for Diagnostics {
         // Wrap before stdio is configured: the wrapper rebuilds the command and only carries
         // program, argv and working directory across.
         ctx.sandbox.wrap_command(&mut cmd, &ctx.workspace_root);
-        cmd.stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
 
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
+        // `wait_with_timeout` drains the pipes from the first moment the child exists: a
+        // `cargo check` that writes more than a pipe buffer blocks on its next write, and a
+        // poll-then-read loop like the one this replaces deadlocked into the 120 s timeout on
+        // every nontrivial project.
+        let timeout_ms: u64 = 120_000;
+        let (output, timed_out) = match crate::verification::wait_with_timeout(
+            &mut cmd,
+            Duration::from_millis(timeout_ms),
+            ctx.cancel.as_ref(),
+        ) {
+            Ok(crate::verification::WaitOutcome::Finished(output)) => (output, false),
+            Ok(crate::verification::WaitOutcome::TimedOut(partial)) => (partial, true),
+            Err(error) => {
                 return Ok(ToolOutput {
-                    content: format!("failed to start diagnostics: {e}"),
+                    content: format!("failed to run diagnostics: {error}"),
                     ok: false,
                 });
             }
         };
-
-        let timeout_ms: u64 = 120_000;
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Ok(ToolOutput {
-                            content: format!("diagnostics timed out after {timeout_ms} ms"),
-                            ok: false,
-                        });
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Err(e) => {
-                    return Ok(ToolOutput {
-                        content: format!("failed while waiting: {e}"),
-                        ok: false,
-                    });
-                }
-            }
-        }
-
-        let output = child
-            .wait_with_output()
-            .map_err(|e| VikramError::EffectFailed(e.to_string()))?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -892,6 +871,14 @@ impl Tool for Diagnostics {
                 body.push('\n');
             }
             body.push_str(&stderr);
+        }
+        if timed_out {
+            if !body.is_empty() && !body.ends_with('\n') {
+                body.push('\n');
+            }
+            body.push_str(&format!(
+                "[diagnostics timed out after {timeout_ms} ms — output above is partial]"
+            ));
         }
         if body.trim().is_empty() {
             body = format!("(no output, exit {:?})", output.status.code());
@@ -912,7 +899,7 @@ impl Tool for Diagnostics {
         let content = format!("errors: {}, warnings: {}\n{}", errors, warnings, body);
         Ok(ToolOutput {
             content: carried(content, ctx),
-            ok: output.status.success(),
+            ok: output.status.success() && !timed_out,
         })
     }
 }

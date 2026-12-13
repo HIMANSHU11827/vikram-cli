@@ -19,7 +19,8 @@ use std::process::Command;
 use vikram_contracts::PermissionMode;
 use vikram_runtime::RuntimeHandle;
 use vikram_runtime::config::{
-    CompanionMode, Config, ConfiguredProvider, FallbackEndpoint, ModeAvailability, ThinkingEffort,
+    CompanionForm, CompanionMode, Config, ConfiguredProvider, FallbackEndpoint, ModeAvailability,
+    ThinkingEffort,
 };
 use vikram_runtime::provider::is_provider_kind;
 use vikram_voice::VoiceConfig;
@@ -71,6 +72,8 @@ pub(crate) const SETTING_KEYS: &[&str] = &[
     "search.brave_endpoint",
     "search.bing_endpoint",
     "companion",
+    "companion_form",
+    "companion_small",
     "presence.enabled",
 ];
 
@@ -355,6 +358,20 @@ pub fn apply_setting(config: &mut Config, key: &str, value: &str) -> Result<(), 
                 CompanionMode::NAMES
             )),
         },
+        "companion_form" => match CompanionForm::parse(value) {
+            Some(form) => {
+                config.companion_form = form;
+                Ok(())
+            }
+            None => Err(format!(
+                "unknown companion form `{value}`; choose from {}",
+                CompanionForm::NAMES
+            )),
+        },
+        "companion_small" => value
+            .parse::<bool>()
+            .map(|v| config.companion_small = v)
+            .map_err(|_| "expected true or false".to_owned()),
         other => Err(format!("unknown key `{other}`")),
     }
 }
@@ -594,6 +611,18 @@ pub fn rows(config: &Config, voice: &VoiceConfig, live: &Live) -> Vec<SettingRow
             detail: state().as_str().to_owned(),
             id: "companion",
         },
+        SettingRow {
+            section: Section::Companion,
+            label: "companion form",
+            detail: config.companion_form.as_str().to_owned(),
+            id: "companion-form",
+        },
+        SettingRow {
+            section: Section::Companion,
+            label: "companion small",
+            detail: switch(config.companion_small),
+            id: "companion-small",
+        },
     ]
 }
 
@@ -698,6 +727,16 @@ pub fn flip(id: &str, config: &Config, voice: &VoiceConfig, live: &Live) -> Resu
             value: (!config.presence.enabled).to_string(),
         }),
         "companion" => Ok(Change::Companion(state().next())),
+        "companion-form" => Ok(Change::Config {
+            label: "companion form",
+            key: "companion_form",
+            value: config.companion_form.next().as_str().to_owned(),
+        }),
+        "companion-small" => Ok(Change::Config {
+            label: "companion small",
+            key: "companion_small",
+            value: (!config.companion_small).to_string(),
+        }),
         other => Err(format!("no setting `{other}`")),
     }
 }
@@ -785,6 +824,45 @@ pub fn set_companion(handle: &RuntimeHandle, mode: CompanionMode) -> (bool, Stri
     }
 }
 
+/// Whether a written config `key` should bring a running overlay back at `running`.
+///
+/// Only the form and small keys change what a running overlay drew, so only they earn a
+/// respawn; the placement key (`companion`) already respawns through its own change, and a
+/// flip while nothing is running — or while off — persists only and draws nothing.
+pub(crate) fn respawn_after(key: &str, running: Option<CompanionMode>) -> Option<CompanionMode> {
+    match running {
+        Some(mode) if mode.is_on() && matches!(key, "companion_form" | "companion_small") => {
+            Some(mode)
+        }
+        _ => None,
+    }
+}
+
+/// The placement actually on screen, if any: the overlay this process started, else a recorded
+/// one at the placement the file last saved. `Off` in the file means nothing is drawn, however
+/// stale a record may look.
+fn running_placement(handle: &RuntimeHandle) -> Option<CompanionMode> {
+    let owned = state();
+    if owned.is_on() {
+        return Some(owned);
+    }
+    recorded()?;
+    let saved = Config::load().unwrap_or_else(|_| handle.config());
+    saved.companion.is_on().then_some(saved.companion)
+}
+
+/// After a config write in this process, bring a running overlay back up when the written key
+/// changed how it draws ([`respawn_after`]). [`set_companion`] reads the form and small back
+/// from the file and [`activate`] stops the old surface when they differ, so no spawn logic is
+/// repeated here. `None` means nothing was respawned; `Some` is `set_companion`'s own outcome.
+pub(crate) fn respawn_after_config_change(
+    handle: &RuntimeHandle,
+    key: &str,
+) -> Option<(bool, String)> {
+    let mode = respawn_after(key, running_placement(handle))?;
+    Some(set_companion(handle, mode))
+}
+
 /// Record the placement in the config file. Nothing live reads it: the next launch does.
 fn remember(handle: &RuntimeHandle, mode: CompanionMode) -> Result<(), String> {
     let mut config = Config::load().unwrap_or_else(|_| handle.config());
@@ -813,6 +891,8 @@ pub struct CompanionProgram {
 fn overlay_command(
     program: &CompanionProgram,
     mode: CompanionMode,
+    form: CompanionForm,
+    small: bool,
     url: &str,
     token: &str,
 ) -> Command {
@@ -825,6 +905,12 @@ fn overlay_command(
         .arg(mode.as_str())
         .arg("--connect")
         .arg(url)
+        .arg("--form")
+        .arg(form.as_str());
+    if small {
+        command.arg("--small");
+    }
+    command
         .env("VIKRAM_LINK_TOKEN", token)
         // The overlay draws on its own surface; its own chatter on our terminal would paint over
         // the interface it was started from.
@@ -879,6 +965,8 @@ struct Running {
     thread: Option<std::thread::JoinHandle<()>>,
     url: String,
     mode: CompanionMode,
+    form: CompanionForm,
+    small: bool,
 }
 
 impl Running {
@@ -1028,18 +1116,24 @@ pub fn activate(
         deactivate();
         return Ok(String::new());
     }
-    // Already up in the mode asked for: hand back where it connects instead of closing a window
-    // the operator is looking at and drawing it again.
+    // The form and size are read from the file, not the handle's boot snapshot: the settings
+    // rows write them there in this process, and a sphere started afterwards must draw what
+    // the rows now say. `remember` reads the same way.
+    let saved = Config::load().unwrap_or_else(|_| handle.config());
+    let (form, small) = (saved.companion_form, saved.companion_small);
+    // Already up in the mode and form asked for: hand back where it connects instead of closing
+    // a window the operator is looking at and drawing it again.
     {
         let mut slot = slot();
         if let Some(run) = slot.as_mut() {
             let gone = matches!(run.child.try_wait(), Ok(Some(_)));
-            if !gone && run.mode == mode {
+            if !gone && run.mode == mode && run.form == form && run.small == small {
                 return Ok(run.url.clone());
             }
         }
     }
-    // A different mode is a different surface: stop first, so two spheres never share the corner.
+    // A different mode or form is a different surface: stop first, so two spheres never share
+    // the corner.
     deactivate();
 
     let program = companion_binary()?;
@@ -1073,7 +1167,7 @@ pub fn activate(
         }
     };
 
-    let mut command = overlay_command(&program, mode, &url, &token);
+    let mut command = overlay_command(&program, mode, form, small, &url, &token);
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(err) => {
@@ -1106,29 +1200,49 @@ pub fn activate(
         thread: Some(thread),
         url: url.clone(),
         mode,
+        form,
+        small,
     });
     Ok(url)
 }
 
+/// What [`restore`] did with the companion a previous session left on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Restore {
+    /// Nothing was due: the file says off, this is a `vikram companion --with-tui` run, or the
+    /// sphere is already on screen.
+    Nothing,
+    /// A saved sphere is on screen because of this call.
+    Started,
+    /// The saved sphere could not be brought back, for the caller to say in its own words.
+    Failed(String),
+}
+
 /// Bring back the companion a previous session left on.
 ///
-/// `None` when the file says off or the sphere is already there; otherwise the reason it could
-/// not be brought back, for the caller to say in its own words.
-pub fn restore(handle: &RuntimeHandle) -> Option<String> {
+/// The caller needs to know whether *this* call put a sphere on screen: a `--with-tui` run and
+/// an already-present overlay both answer [`Restore::Nothing`], and neither may claim the voice
+/// worker a freshly started sphere brings up.
+pub fn restore(handle: &RuntimeHandle) -> Restore {
     // `vikram companion --with-tui` already put a sphere on screen from this process; resuming
     // the saved one as well would be two of them for one interface.
     if std::env::args().nth(1).as_deref() == Some("companion") {
-        return None;
+        return Restore::Nothing;
     }
     let wanted = handle.config().companion;
     if !wanted.is_on() || state() == wanted {
-        return None;
+        return Restore::Nothing;
     }
     let tokio = match tokio::runtime::Handle::try_current() {
         Ok(handle) => handle,
-        Err(err) => return Some(format!("the companion cannot be resumed here: {err}")),
+        Err(err) => {
+            return Restore::Failed(format!("the companion cannot be resumed here: {err}"));
+        }
     };
-    activate(handle, tokio, wanted).err()
+    match activate(handle, tokio, wanted) {
+        Ok(_) => Restore::Started,
+        Err(err) => Restore::Failed(err),
+    }
 }
 
 /// Stop the overlay this process started, if any: the interface calls this on the way out so a
@@ -1168,6 +1282,8 @@ mod tests {
         config.thinking = true;
         config.context.auto_compact = false;
         config.context.memory_retrieval = true;
+        config.companion_form = CompanionForm::Cursor;
+        config.companion_small = true;
         let voice = VoiceConfig {
             enabled: true,
             stt_enabled: false,
@@ -1194,6 +1310,16 @@ mod tests {
             "memory retrieval"
         );
         assert_eq!(row(&rows, "companion").detail, "off", "companion");
+        assert_eq!(
+            row(&rows, "companion-form").detail,
+            "cursor",
+            "companion form"
+        );
+        assert_eq!(
+            row(&rows, "companion-small").detail,
+            "on",
+            "companion small"
+        );
         let sections: Vec<Section> = rows.iter().map(|row| row.section).collect();
         assert_eq!(
             sections,
@@ -1208,6 +1334,8 @@ mod tests {
                 Section::Runtime,
                 Section::Runtime,
                 Section::Runtime,
+                Section::Companion,
+                Section::Companion,
                 Section::Companion,
             ],
             "four groups, in the order the note names them: {sections:?}"
@@ -1278,7 +1406,14 @@ mod tests {
     fn every_config_row_the_panel_offers_is_a_key_the_command_accepts() {
         let config = base_config();
         let voice = VoiceConfig::default();
-        for id in ["thinking", "auto-compact", "memory-retrieval", "presence"] {
+        for id in [
+            "thinking",
+            "auto-compact",
+            "memory-retrieval",
+            "presence",
+            "companion-form",
+            "companion-small",
+        ] {
             let Ok(Change::Config { key, value, .. }) = flip(id, &config, &voice, &live()) else {
                 panic!("`{id}` is a config row");
             };
@@ -1469,6 +1604,128 @@ mod tests {
     }
 
     #[test]
+    fn flipping_companion_form_and_small_cycles_and_persists() {
+        let tmp = tempfile::tempdir().expect("a temporary home");
+        let _guard = vikram_runtime::config::lock_security_env();
+        // SAFETY: the guard serialises this test against every other test that moves VIKRAM_HOME.
+        unsafe { std::env::set_var("VIKRAM_HOME", tmp.path()) };
+
+        let mut config = base_config();
+        assert_eq!(config.companion_form, CompanionForm::Sphere);
+        assert!(!config.companion_small);
+        let voice = VoiceConfig::default();
+
+        // Form cycles sphere -> cursor -> sphere through the config machinery.
+        let change = flip("companion-form", &config, &voice, &live()).expect("a form row");
+        assert_eq!(
+            change,
+            Change::Config {
+                label: "companion form",
+                key: "companion_form",
+                value: "cursor".to_owned(),
+            }
+        );
+        let Change::Config { key, value, .. } = &change else {
+            panic!("companion form is a config row, got {change:?}");
+        };
+        apply_setting(&mut config, key, value).expect("`cursor` is a form");
+        assert_eq!(config.companion_form, CompanionForm::Cursor);
+
+        let change = flip("companion-form", &config, &voice, &live()).expect("a form row");
+        let Change::Config { key, value, .. } = &change else {
+            panic!("companion form is a config row, got {change:?}");
+        };
+        apply_setting(&mut config, key, value).expect("`sphere` is a form");
+        assert_eq!(config.companion_form, CompanionForm::Sphere);
+
+        // Small toggles on -> off through the same machinery.
+        let change = flip("companion-small", &config, &voice, &live()).expect("a small row");
+        assert_eq!(
+            change,
+            Change::Config {
+                label: "companion small",
+                key: "companion_small",
+                value: "true".to_owned(),
+            }
+        );
+        let Change::Config { key, value, .. } = &change else {
+            panic!("companion small is a config row, got {change:?}");
+        };
+        apply_setting(&mut config, key, value).expect("`true` is a boolean");
+        assert!(config.companion_small);
+
+        let change = flip("companion-small", &config, &voice, &live()).expect("a small row");
+        let Change::Config { key, value, .. } = &change else {
+            panic!("companion small is a config row, got {change:?}");
+        };
+        apply_setting(&mut config, key, value).expect("`false` is a boolean");
+        assert!(!config.companion_small);
+
+        // The persisted choices survive a write and a reload, and the rows catch up.
+        apply_setting(&mut config, "companion_form", "cursor").expect("`cursor` is a form");
+        apply_setting(&mut config, "companion_small", "true").expect("`true` is a boolean");
+        config.save().expect("the config is written");
+        let reloaded = Config::load().expect("the config is read back");
+        assert_eq!(reloaded.companion_form, CompanionForm::Cursor);
+        assert!(reloaded.companion_small);
+        let rows = rows(&reloaded, &voice, &live());
+        assert_eq!(
+            row(&rows, "companion-form").detail,
+            "cursor",
+            "form row caught up"
+        );
+        assert_eq!(
+            row(&rows, "companion-small").detail,
+            "on",
+            "small row caught up"
+        );
+
+        // Refusals name the choices and change nothing.
+        let error = apply_setting(&mut config, "companion_form", "globe").unwrap_err();
+        assert!(
+            error.contains("sphere, cursor"),
+            "the refusal names the forms: {error:?}"
+        );
+        assert_eq!(config.companion_form, CompanionForm::Cursor);
+        assert!(apply_setting(&mut config, "companion_small", "yes").is_err());
+        assert!(config.companion_small);
+    }
+
+    #[test]
+    fn respawn_after_form_or_small_only_when_a_placement_is_running() {
+        assert_eq!(
+            respawn_after("companion_form", Some(CompanionMode::Docked)),
+            Some(CompanionMode::Docked),
+            "a form flip while docked respawns docked"
+        );
+        assert_eq!(
+            respawn_after("companion_small", Some(CompanionMode::Cursor)),
+            Some(CompanionMode::Cursor),
+            "a small flip while a cursor is running respawns cursor"
+        );
+        assert_eq!(
+            respawn_after("companion_form", None),
+            None,
+            "a form flip with nothing running persists only"
+        );
+        assert_eq!(
+            respawn_after("companion_form", Some(CompanionMode::Off)),
+            None,
+            "a form flip while off persists only"
+        );
+        assert_eq!(
+            respawn_after("thinking", Some(CompanionMode::Docked)),
+            None,
+            "an unrelated key never respawns the companion"
+        );
+        assert_eq!(
+            respawn_after("companion", Some(CompanionMode::Docked)),
+            None,
+            "the placement key respawns through its own change, not twice"
+        );
+    }
+
+    #[test]
     fn an_old_config_file_loads_without_the_companion_key() {
         let tmp = tempfile::tempdir().expect("a temporary home");
         let path = tmp.path().join("config.json");
@@ -1493,6 +1750,8 @@ mod tests {
                 subcommand: false,
             },
             CompanionMode::Cursor,
+            CompanionForm::Sphere,
+            false,
             &url,
             token,
         );
@@ -1515,7 +1774,9 @@ mod tests {
                 "--mode",
                 "cursor",
                 "--connect",
-                "ws://127.0.0.1:4711/events"
+                "ws://127.0.0.1:4711/events",
+                "--form",
+                "sphere"
             ],
             "the argv is the one an operator would type"
         );
@@ -1548,6 +1809,8 @@ mod tests {
                 subcommand: true,
             },
             CompanionMode::Docked,
+            CompanionForm::Sphere,
+            false,
             "ws://127.0.0.1:4711/events",
             "secret",
         );
@@ -1561,6 +1824,89 @@ mod tests {
             "the same binary answers the hidden subcommand"
         );
         assert_eq!(args.get(1).map(String::as_str), Some("--mode"));
+    }
+
+    #[test]
+    fn the_overlay_command_carries_the_form_and_small_choices() {
+        let args_of = |command: &Command| {
+            command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<String>>()
+        };
+        let url = "ws://127.0.0.1:4711/events";
+
+        // The standalone binary with the cursor form at half scale.
+        let command = overlay_command(
+            &CompanionProgram {
+                path: PathBuf::from("/opt/vikram/vikram-companion-overlay"),
+                subcommand: false,
+            },
+            CompanionMode::Docked,
+            CompanionForm::Cursor,
+            true,
+            url,
+            "secret",
+        );
+        assert_eq!(
+            args_of(&command),
+            vec![
+                "--mode",
+                "docked",
+                "--connect",
+                url,
+                "--form",
+                "cursor",
+                "--small"
+            ],
+            "the chosen form and the small flag ride the spawn"
+        );
+
+        // The single-binary spelling carries the same tail behind its subcommand.
+        let command = overlay_command(
+            &CompanionProgram {
+                path: PathBuf::from("/opt/vikram/vikram"),
+                subcommand: true,
+            },
+            CompanionMode::Docked,
+            CompanionForm::Cursor,
+            true,
+            url,
+            "secret",
+        );
+        assert_eq!(
+            args_of(&command),
+            vec![
+                "companion-overlay",
+                "--mode",
+                "docked",
+                "--connect",
+                url,
+                "--form",
+                "cursor",
+                "--small"
+            ],
+            "both spawn paths name the same form and size"
+        );
+
+        // Full size names the form and omits --small rather than passing a false flag.
+        let command = overlay_command(
+            &CompanionProgram {
+                path: PathBuf::from("/opt/vikram/vikram-companion-overlay"),
+                subcommand: false,
+            },
+            CompanionMode::Cursor,
+            CompanionForm::Sphere,
+            false,
+            url,
+            "secret",
+        );
+        let args = args_of(&command);
+        assert_eq!(
+            args,
+            vec!["--mode", "cursor", "--connect", url, "--form", "sphere"]
+        );
+        assert!(!args.iter().any(|arg| arg == "--small"));
     }
 
     #[test]

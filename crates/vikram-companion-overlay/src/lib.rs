@@ -121,6 +121,11 @@ mod run;
 #[cfg(target_os = "linux")]
 pub use run::run;
 
+/// The renderer's body form and scale, re-exported for [`surface::Spec`] builders: a host
+/// describing a surface names the drawn body without depending on the renderer crate
+/// directly (the way `vikram-cli` depends only on this overlay crate).
+pub use vikram_companion::{Form, Size};
+
 use layout::Config;
 
 /// The renderer's sphere radius for a UI `unit`.
@@ -137,12 +142,51 @@ pub fn sphere_radius(unit: f32) -> f64 {
     (unit as f64 * 0.15).clamp(28.0, 140.0)
 }
 
+/// Renderer cells above the globe's top that the HUD stack (emote glyph, readout panel)
+/// reaches: the readout's panel top sits twenty cells above the globe's top from the centre,
+/// brackets included, and the emote's glyph seventeen; twenty-two leaves a cell or two of
+/// slop for the radius rounding. Cells at the drawing's own pitch, not a pixel guess, so the
+/// headroom grows with the unit exactly like the drawing it has to hold.
+pub const HUD_HEADROOM_CELLS: f64 = 22.0;
+
+/// Extra logical pixels *per side* the automatic window leaves for the HUD stack, past the
+/// plain [`args::WINDOW_PADDING`] that surrounds every side. Per side, because the globe is
+/// centred in its frame: a single lump added to the side would land only half of it above
+/// the centre, which is how the readout's brackets used to slice off at the frame's top row
+/// while the arithmetic looked right on paper. Mirrors the renderer's LED pitch
+/// (`4 · round((unit / 110 · 1.3) / 4)`, clamped like its own) — the same kind of deliberate
+/// mirror as [`sphere_radius`], and for the same reason: the window must be sized from the
+/// drawing's numbers or the HUD is clipped by the frame it was drawn into, which is exactly
+/// how the emote used to vanish in the overlay while rendering fine in tests.
+pub fn sphere_headroom(unit: f32) -> f64 {
+    let cell_px = sphere_cell_px(unit);
+    (HUD_HEADROOM_CELLS * cell_px - args::WINDOW_PADDING).max(0.0)
+}
+
+/// The renderer's LED pitch in logical pixels for a UI `unit` (`4 · round((unit / 110 ·
+/// 1.3) / 4)`, clamped like its own): the mirror [`sphere_headroom`] sizes the frame
+/// from, extracted so reticle placement can seat the hotspot in the same cells the
+/// renderer drew it in.
+pub fn sphere_cell_px(unit: f32) -> f64 {
+    let unit = if unit.is_finite() && unit > 0.0 {
+        unit
+    } else {
+        args::DEFAULT_UNIT
+    };
+    let steps = ((f64::from(unit) / 110.0 * 1.3) / 4.0)
+        .round()
+        .clamp(1.0, 64.0);
+    4.0 * steps
+}
+
 /// The side of the square window, in logical pixels.
 pub fn window_side(unit: f32, explicit: Option<u32>) -> u32 {
     match explicit {
         Some(side) => side.max(args::MIN_SIZE),
         None => {
-            let wanted = 2.0 * sphere_radius(unit) + 2.0 * args::WINDOW_PADDING;
+            let wanted = 2.0 * sphere_radius(unit)
+                + 2.0 * args::WINDOW_PADDING
+                + 2.0 * sphere_headroom(unit);
             (wanted.ceil() as u32).max(args::MIN_SIZE)
         }
     }
@@ -166,7 +210,50 @@ mod tests {
         let side = window_side(args::DEFAULT_UNIT, None);
         assert_eq!(radius, 51.0);
         assert!(side as f64 >= 2.0 * radius + 2.0 * args::WINDOW_PADDING);
-        assert!(side < 160, "the default window grew to {side}");
+    }
+
+    #[test]
+    fn the_window_leaves_headroom_above_the_globe_for_the_hud() {
+        // The readout panel tops out twenty renderer cells above the globe's top (radius +
+        // 20 cells from centre, brackets included; measured 132 px above centre at the
+        // default unit). The globe is *centred* in its frame, so headroom added to the side
+        // lands half above the centre and half below it: each side needs 22*4 - 16 = 72 px
+        // past the plain padding for the top to clear. (A first cut added the whole 64 px to
+        // the side, putting only 32 px above the centre, and the smoke frames showed the
+        // readout's brackets sliced off at row 0.)
+        assert_eq!(sphere_headroom(args::DEFAULT_UNIT), 72.0);
+        assert_eq!(window_side(args::DEFAULT_UNIT, None), 278);
+        assert_eq!(
+            window_side(args::DEFAULT_UNIT, Some(300)),
+            300,
+            "an explicit size still wins; a cramped frame clips the HUD honestly"
+        );
+
+        // And the drawing proves it: a readout at the default size lights rows below the
+        // frame's top edge — nothing touches row 0.
+        let side = window_side(args::DEFAULT_UNIT, None);
+        let frame = vikram_companion::render(
+            &vikram_companion::CompanionState {
+                readout: vikram_companion::Readout::Heart,
+                readout_age: 0.3,
+                t: 1.0,
+                ..Default::default()
+            },
+            side,
+            side,
+            args::DEFAULT_UNIT,
+        );
+        let topmost = (0..side)
+            .find(|&y| {
+                frame.pixels[(y * side * 4) as usize..((y + 1) * side * 4) as usize]
+                    .iter()
+                    .any(|&b| b != 0)
+            })
+            .expect("the readout is drawn");
+        assert!(
+            topmost > 4,
+            "the readout's top sits inside the frame at row {topmost}"
+        );
     }
 
     #[test]
@@ -201,5 +288,21 @@ mod tests {
     #[test]
     fn a_tiny_explicit_size_is_lifted_to_the_floor() {
         assert!(window_side(args::DEFAULT_UNIT, Some(4)) >= args::MIN_SIZE);
+    }
+
+    #[test]
+    fn the_sphere_cell_pitch_mirrors_the_renderer_led_pitch() {
+        assert_eq!(sphere_cell_px(args::DEFAULT_UNIT), 4.0);
+        assert_eq!(sphere_cell_px(1.0), 4.0, "one four-pixel step is the floor");
+        assert_eq!(
+            sphere_cell_px(10_000_000.0),
+            256.0,
+            "64 steps is the ceiling"
+        );
+        assert_eq!(
+            sphere_cell_px(f32::NAN),
+            sphere_cell_px(args::DEFAULT_UNIT),
+            "a non-finite unit reads as the default, like the renderer"
+        );
     }
 }

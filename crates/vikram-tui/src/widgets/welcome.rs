@@ -7,6 +7,7 @@ use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use vikram_runtime::types::{RuntimeStatus, TurnState};
 
 use crate::app::{App, Focus};
@@ -195,7 +196,7 @@ pub fn status(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
 }
 
 fn layout_height(app: &App) -> u16 {
-    LOGO_HEIGHT + 1 + 1 + 1 + prompt_height(app) + 1 + 1 + 1
+    LOGO_HEIGHT + 1 + 1 + 1 + prompt_height(app) + 1 + 1
 }
 
 fn draft_lines(app: &App) -> u16 {
@@ -236,7 +237,7 @@ fn prompt_lines(
     let start = cursor_row.saturating_sub(visible.saturating_sub(1));
     for row in start..(start + visible).min(editor.line_count()) {
         let text = editor.line(row).unwrap_or("");
-        let clipped: String = text.chars().take(text_room).collect();
+        let clipped = clip_cells(text, text_room);
         let prefix = if row == 0 { " ❯ " } else { "   " };
         lines.push(Line::from(vec![
             Span::styled(
@@ -380,15 +381,18 @@ fn wordmark() -> Line<'static> {
 }
 
 fn render_ascii(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
-    let draft = app
-        .display_session()
-        .map(|session| session.editor.text())
-        .unwrap_or_default();
-    let prompt = if draft.is_empty() {
-        "> type a message and press Enter".to_owned()
-    } else {
-        format!("> {}", draft.lines().last().unwrap_or_default())
+    let session = app.display_session();
+    let (prompt, cursor_offset) = match session {
+        Some(session) if !session.editor.is_empty() => {
+            let (row, col) = session.editor.cursor();
+            let line = session.editor.line(row).unwrap_or("");
+            let before: String = line.chars().take(col).collect();
+            let offset = 2 + UnicodeWidthStr::width(before.as_str());
+            (format!("> {line}"), offset)
+        }
+        _ => ("> type a message and press Enter".to_owned(), 2),
     };
+    let prompt_width = UnicodeWidthStr::width(prompt.as_str());
     let directory = app
         .display_session()
         .map(|session| session.cwd.clone())
@@ -418,6 +422,13 @@ fn render_ascii(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         height,
     };
     frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), rect);
+    if app.focus == Focus::Input && area.width > 0 {
+        let visible = prompt_width.min(area.width as usize);
+        let start = area.width.saturating_sub(visible as u16).saturating_div(2);
+        let offset = u16::try_from(cursor_offset).unwrap_or(u16::MAX);
+        let x = (rect.x + start + offset).min(area.x + area.width - 1);
+        frame.set_cursor_position((x, rect.y + 2));
+    }
 }
 
 fn display_path(path: &Path) -> String {
@@ -431,15 +442,40 @@ fn display_path(path: &Path) -> String {
     }
 }
 
+fn clip_cells(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + width > max {
+            break;
+        }
+        out.push(ch);
+        used += width;
+    }
+    out
+}
+
 fn clip(text: &str, max: usize) -> String {
     let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() <= max {
+    if UnicodeWidthStr::width(flat.as_str()) <= max {
         return flat;
     }
-    format!(
-        "{}…",
-        flat.chars().take(max.saturating_sub(1)).collect::<String>()
-    )
+    if max == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in flat.chars() {
+        let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + width + 1 > max {
+            break;
+        }
+        out.push(ch);
+        used += width;
+    }
+    out.push('…');
+    out
 }
 
 #[cfg(test)]
@@ -447,7 +483,7 @@ mod tests {
     use super::*;
     use crate::app::SessionView;
     use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
+    use ratatui::backend::{Backend, TestBackend};
     use vikram_contracts::SessionId;
     use vikram_runtime::types::SessionSnapshot;
 
@@ -537,5 +573,49 @@ mod tests {
         empty(&mut app);
         assert!(!fits(Rect::new(0, 0, 40, 10), &app));
         assert!(fits(Rect::new(0, 0, 100, 32), &app));
+    }
+
+    #[test]
+    fn the_landing_screen_fits_in_exactly_the_height_it_lays_out() {
+        let mut app = App::new(false);
+        empty(&mut app);
+        let height = layout_height(&app);
+        assert!(fits(Rect::new(0, 0, 100, height), &app));
+        assert!(!fits(Rect::new(0, 0, 100, height - 1), &app));
+    }
+
+    #[test]
+    fn ascii_mode_still_places_the_terminal_cursor_on_the_prompt() {
+        let mut app = App::new(false);
+        empty(&mut app);
+        let mut terminal = Terminal::new(TestBackend::new(100, 32)).expect("terminal");
+        terminal
+            .draw(|frame| render(frame, frame.area(), &app, &Theme::new(true)))
+            .expect("draw");
+        let position = terminal
+            .backend_mut()
+            .get_cursor_position()
+            .expect("cursor");
+        assert_eq!(position.y, 16);
+        assert!(position.x > 0);
+    }
+
+    #[test]
+    fn ascii_mode_places_the_cursor_inside_the_draft() {
+        let mut app = App::new(false);
+        empty(&mut app);
+        app.sessions[0].editor.set_text("ab");
+        app.sessions[0].editor.move_left();
+        let mut terminal = Terminal::new(TestBackend::new(100, 32)).expect("terminal");
+        terminal
+            .draw(|frame| render(frame, frame.area(), &app, &Theme::new(true)))
+            .expect("draw");
+        let position = terminal
+            .backend_mut()
+            .get_cursor_position()
+            .expect("cursor");
+        // `> ab` is centred in 100 columns: it starts at 48, and the cursor before `b` is
+        // three cells in (`> ` plus `a`).
+        assert_eq!((position.x, position.y), (51, 16));
     }
 }

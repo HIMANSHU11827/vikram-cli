@@ -875,12 +875,14 @@ pub fn shortcuts(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         .buffer_mut()
         .set_style(area, Style::default().bg(theme.surface));
 
-    let busy = app
-        .display_session()
-        .is_some_and(|session| session.is_busy());
-    let enter = if busy { app.send_mode.label() } else { "send" };
+    let session = app.display_session();
+    let busy = session.is_some_and(|session| session.is_busy());
+    let send_mode = session
+        .map(|session| session.send_mode)
+        .unwrap_or(crate::app::SendMode::Steer);
+    let enter = if busy { send_mode.label() } else { "send" };
     let tab = if busy {
-        app.send_mode.other().label()
+        send_mode.other().label()
     } else {
         "queue/steer"
     };
@@ -891,6 +893,7 @@ pub fn shortcuts(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
             ("Enter", enter),
             // While a turn runs the footer names what Enter does now and what Tab switches to.
             ("Tab", tab),
+            ("Ctrl+X Enter", "queue"),
             ("Esc", "interrupt"),
             ("Ctrl+C", "stop"),
         ]
@@ -2402,14 +2405,14 @@ mod tests {
     fn the_footer_names_the_mode_while_a_turn_runs() {
         let mut app = app_with_default_bots();
         app.sessions[0].turn = vikram_runtime::types::TurnState::Streaming;
-        app.send_mode = crate::app::SendMode::Queue;
+        app.sessions[0].send_mode = crate::app::SendMode::Queue;
         let queue = draw(80, 1, |frame| {
             shortcuts(frame, frame.area(), &app, &Theme::new(false))
         });
         assert!(queue.contains("queue"), "{queue}");
         assert!(queue.contains("steer"), "{queue}");
 
-        app.send_mode = crate::app::SendMode::Steer;
+        app.sessions[0].send_mode = crate::app::SendMode::Steer;
         let steer = draw(80, 1, |frame| {
             shortcuts(frame, frame.area(), &app, &Theme::new(false))
         });

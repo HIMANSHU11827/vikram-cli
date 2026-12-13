@@ -391,6 +391,99 @@ fn the_globe_turns_toward_the_look() {
 }
 
 #[test]
+fn squash_widens_and_shortens_the_globe() {
+    let plain = CompanionState {
+        t: 1.0,
+        ..Default::default()
+    };
+    let wide = CompanionState {
+        t: 1.0,
+        squash: 1.0,
+        ..Default::default()
+    };
+    let tall = CompanionState {
+        t: 1.0,
+        squash: -1.0,
+        ..Default::default()
+    };
+    // bounding_box reports (left, top, width, height).
+    let (_, _, pw, ph) = bounding_box(&frame_of(&plain), 1);
+    let (_, _, ww, wh) = bounding_box(&frame_of(&wide), 1);
+    let (_, _, tw, th) = bounding_box(&frame_of(&tall), 1);
+    assert!(
+        ww > pw,
+        "a positive squash stretches the globe wider: plain {pw}, squashed {ww}"
+    );
+    assert!(
+        wh < ph,
+        "a positive squash shortens the globe: plain {ph}, squashed {wh}"
+    );
+    assert!(
+        tw < pw,
+        "a negative squash narrows the globe again: plain {pw}, squashed {tw}"
+    );
+    // Against the wide globe rather than the plain one: the projector pool under the globe
+    // is not squashed, so it pins the plain frame's bottom row and ties the heights there.
+    assert!(
+        th > wh,
+        "a negative squash stretches it taller than a positive one: wide {wh}, tall {th}"
+    );
+}
+
+#[test]
+fn spin_rates_are_the_references() {
+    use crate::spin_rate;
+    assert_eq!(spin_rate(Mood::Neutral, false), 0.32, "rest");
+    assert_eq!(spin_rate(Mood::Neutral, true), 1.6, "thinking by flag");
+    assert_eq!(spin_rate(Mood::Thinking, false), 1.6, "thinking by mood");
+    assert_eq!(spin_rate(Mood::Hype, false), 3.0, "hype whirls");
+    assert_eq!(spin_rate(Mood::Sleepy, false), 0.1, "asleep all but stops");
+    assert_eq!(
+        spin_rate(Mood::Hype, true),
+        1.6,
+        "thinking outranks hype, as the frame computation always did"
+    );
+}
+
+#[test]
+fn accumulated_spin_turns_without_snapping() {
+    // The reference accumulates yaw (`spin += rate * dt`), so switching mode changes the
+    // speed, never the angle. A caller who accumulates passes spin_yaw; the angle is then
+    // the caller's, whatever the clock says.
+    let early = CompanionState {
+        t: 10.0,
+        accumulate_spin: true,
+        spin_yaw: 1.0,
+        ..Default::default()
+    };
+    let later = CompanionState {
+        t: 10.0,
+        accumulate_spin: true,
+        spin_yaw: 2.0,
+        ..Default::default()
+    };
+    let differing = changed_pixels(&frame_of(&early), &frame_of(&later));
+    assert!(
+        differing > 100,
+        "different accumulated yaw draws a turned globe at the same t ({differing} pixels)"
+    );
+    // And the accumulated angle does not move with t alone: same yaw, later clock, still
+    // differs only by the other t-driven terms (breath/ripple), which is the caller's clock
+    // to advance when it chooses.
+    let same_yaw_later = CompanionState {
+        t: 100.0,
+        accumulate_spin: true,
+        spin_yaw: 1.0,
+        ..Default::default()
+    };
+    assert_eq!(
+        scene_of(&same_yaw_later).yaw,
+        1.0,
+        "yaw is the accumulated angle, not rate*t"
+    );
+}
+
+#[test]
 fn the_small_form_is_half_the_radius_and_uses_the_sparse_dots() {
     let full = CompanionState {
         t: 0.0,
@@ -518,7 +611,7 @@ fn the_voice_level_is_the_reference_mapping() {
 
 #[test]
 fn the_spin_rates_are_the_reference_rates() {
-    let spin_at = |state: &CompanionState| scene_of(state).spin;
+    let spin_at = |state: &CompanionState| scene_of(state).yaw;
     let base = CompanionState {
         t: 2.0,
         ..Default::default()
@@ -561,9 +654,9 @@ fn the_spin_rates_are_the_reference_rates() {
         ..base
     });
     assert!(
-        (dizzy.spin - 0.16).abs() < 1e-5,
+        (dizzy.yaw - 0.16).abs() < 1e-5,
         "dizzy keeps the idle spin, saw {}",
-        dizzy.spin
+        dizzy.yaw
     );
     let expected = -0.42 + (9.0f32 * 0.5).sin() * 0.3;
     assert!(
@@ -1003,7 +1096,7 @@ fn a_mood_shakes_but_does_not_spin_the_wrong_way() {
     for mood in [Mood::Upset, Mood::Shout] {
         let state = tremor(mood);
         assert!(state.tweaks.tremor > 0.0, "{mood:?} shakes");
-        assert_eq!(state.spin, 0.32 * 0.25, "{mood:?} keeps the idle spin");
+        assert_eq!(state.yaw, 0.32 * 0.25, "{mood:?} keeps the idle spin");
     }
     for mood in [Mood::Neutral, Mood::Happy, Mood::Sad] {
         assert_eq!(tremor(mood).tweaks.tremor, 0.0, "{mood:?} holds still");
@@ -1047,7 +1140,7 @@ fn reduced_motion_holds_the_frame_still() {
     };
     let later = CompanionState { t: 10.0, ..first };
     let scene = scene_of(&first);
-    assert_eq!(scene.spin, 0.0, "reduced motion stops the spin");
+    assert_eq!(scene.yaw, 0.0, "reduced motion stops the spin");
     assert_eq!(scene.wavy, 0.0, "reduced motion flattens the ripple");
     assert_eq!(scene.breath, 0.0, "reduced motion stops the breath");
     assert_eq!(scene.t, 0.0, "animated terms see a frozen clock");
@@ -1553,7 +1646,7 @@ mod companion_panels {
     use super::*;
     use crate::PANEL_CELL;
     use crate::bubble::{
-        BubbleSize, BubbleState, CORNER, EQ_BARS, EQ_MAX, LINE, PAD_X, PAD_Y, TailSide,
+        BORDER, BubbleSize, BubbleState, EQ_BARS, EQ_MAX, LINE, PAD_X, PAD_Y, TailSide,
         bubble_size, equalizer_column, equalizer_heights, render_bubble, tail_dots,
     };
     use crate::card::{
@@ -1626,59 +1719,45 @@ mod companion_panels {
     }
 
     #[test]
-    fn a_bubble_border_is_dotted_not_solid() {
+    fn a_bubble_border_is_a_solid_rectangle() {
         let state = bubble("listening", 9, 0.5);
         let frame = render_bubble(&state, 200);
         let (w, h) = bubble_size(&state);
         let (w, h) = (i32::from(w), i32::from(h));
 
-        // The top edge alternates: no two neighbouring cells are both lit, and both states occur.
-        let mut lit = 0;
-        let mut dark = 0;
-        for x in CORNER..w - CORNER {
-            match panel_cell(&frame, x, 0) {
-                Some(level) => {
-                    assert_eq!(level, 2, "border dot at ({x}, 0) is a level-2 teal");
-                    lit += 1;
-                }
-                None => dark += 1,
-            }
-            if x + 1 < w - CORNER {
-                assert!(
-                    panel_cell(&frame, x, 0).is_none() || panel_cell(&frame, x + 1, 0).is_none(),
-                    "cells ({x}, 0) and ({}, 0) are both lit: the border is solid",
-                    x + 1
-                );
-            }
+        // The outline is the body's outer BORDER pixels on every edge: a solid rectangle.
+        // At PANEL_CELL that is one cell thick, in level-2 teal, corners included.
+        assert_eq!(BORDER, 2, "the border is two pixels: one panel cell");
+        for x in 0..w {
+            assert_eq!(
+                panel_cell(&frame, x, 0),
+                Some(2),
+                "top edge cell ({x}, 0) is border teal"
+            );
+            assert_eq!(
+                panel_cell(&frame, x, h - 1),
+                Some(2),
+                "bottom edge cell ({x}, {}) is border teal",
+                h - 1
+            );
+        }
+        for y in 0..h {
+            assert_eq!(
+                panel_cell(&frame, 0, y),
+                Some(2),
+                "left edge cell (0, {y}) is border teal"
+            );
+            assert_eq!(
+                panel_cell(&frame, w - 1, y),
+                Some(2),
+                "right edge cell ({}, {y}) is border teal",
+                w - 1
+            );
         }
         assert_eq!(
-            lit + dark,
-            (w - 2 * CORNER) as usize,
-            "the whole top edge between the corner cuts is accounted for"
-        );
-        assert!(
-            lit > 0 && dark > 0 && lit.abs_diff(dark) <= 1,
-            "a dotted border is half dots and half gaps: {lit} lit, {dark} dark"
-        );
-
-        // The left edge is dotted the same way.
-        let left_lit = (CORNER..h - CORNER)
-            .filter(|y| panel_cell(&frame, 0, *y).is_some())
-            .count();
-        assert!(
-            left_lit > 0 && left_lit.abs_diff((h - 2 * CORNER) as usize / 2) <= 1,
-            "the left edge is dotted too: {left_lit} dots"
-        );
-
-        // Corners are stepped: the corner cell is cut away and the edge starts `CORNER` cells in.
-        assert!(
-            panel_cell(&frame, 0, 0).is_none(),
-            "the corner cell is cut, so the outline steps instead of squaring"
-        );
-        assert!(
-            panel_cell(&frame, CORNER + 1, 0).is_some(),
-            "the top edge resumes {} cells in",
-            CORNER + 1
+            panel_cell(&frame, w / 2, 1),
+            Some(0),
+            "one cell in from the top edge is the dark fill, not more border"
         );
     }
 
@@ -1753,16 +1832,19 @@ mod companion_panels {
             "silence is one cell a bar"
         );
 
-        // And the bars drawn in the frame are the heights the maths promised.
+        // And the bars drawn in the frame are the heights the maths promised. The layout is
+        // in pixels now: equalizer_column takes the px width and returns a px column, the
+        // heights are px, and text_bottom is a px row — count lit pixels in the bar's left
+        // pixel column below the text.
         let bar = 2;
         let count_bar = |level: f32| {
             let state = bubble("hello", 5, level);
             let frame = render_bubble(&state, 200);
-            let (w, h) = bubble_size(&state);
-            let column = equalizer_column(i32::from(w), bar);
-            let text_bottom = 1 + PAD_Y + LINE;
-            (text_bottom..i32::from(h))
-                .filter(|y| panel_cell(&frame, column, *y) == Some(3))
+            let (w, _) = bubble_size(&state);
+            let column = equalizer_column(i32::from(w) * PANEL_CELL as i32, bar);
+            let text_bottom = BORDER + PAD_Y + LINE;
+            (text_bottom..frame.height as i32)
+                .filter(|&y| column >= 0 && level_at(&frame, column as u32, y as u32) == Some(3))
                 .count() as i32
         };
         assert_eq!(

@@ -1288,6 +1288,10 @@ fn feedback(shared: &Shared, auth: &Auth, id: &str, request: &Request) -> Respon
 #[derive(Deserialize)]
 struct SubmitBody {
     text: String,
+    /// A model pinned to this one turn. Absent (or `null`) is an ordinary submit on the
+    /// session's standing model; present, it never switches that model.
+    #[serde(default)]
+    model: Option<String>,
 }
 
 /// The session a route names, loaded if this runtime has not seen it yet.
@@ -1327,15 +1331,29 @@ fn submit(shared: &Shared, auth: &Auth, id: &str, request: &Request) -> Response
             Err(err) => {
                 return Response::json(
                     400,
-                    json!({"error": err, "expected": {"text": "the turn to run"}}),
+                    json!({"error": err, "expected": {"text": "the turn to run", "model": "optional; a model pinned to this turn only"}}),
                 );
             }
         };
         if body.text.trim().is_empty() {
             return Response::json(400, json!({"error": "`text` cannot be empty"}));
         }
-        match shared.handle.submit(&SessionId::new(id), body.text) {
-            Ok(()) => Response::json(202, json!({"accepted": true, "session": id})),
+        let model = body.model.as_deref().map(str::trim);
+        if model == Some("") {
+            return Response::json(400, json!({"error": "`model` cannot be empty"}));
+        }
+        match shared.handle.submit_with_model(
+            &SessionId::new(id),
+            body.text,
+            model.map(str::to_owned),
+        ) {
+            Ok(()) => {
+                let mut reply = json!({"accepted": true, "session": id});
+                if let Some(model) = model {
+                    reply["model"] = json!(model);
+                }
+                Response::json(202, reply)
+            }
             Err(err) => Response::json(409, json!({"error": err.to_string()})),
         }
     })
@@ -3150,6 +3168,143 @@ mod tests {
 
         stopper.stop();
         let _ = serving.join();
+    }
+
+    /// A submit may carry a model pinned to that one turn. The client sends it, the server
+    /// accepts and echoes it, an empty pin is a 400, and none of it moves the session's own
+    /// (standing) model on the hosting runtime.
+    #[test]
+    fn a_submit_can_pin_a_model_for_one_turn_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = vikram_runtime::config::lock_security_env();
+        unsafe { std::env::set_var("VIKRAM_HOME", dir.path().join("home")) };
+        let tokio = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let runtime = tokio
+            .block_on(Runtime::start(Config {
+                model: "test-model".into(),
+                workspace_root: Some(dir.path().to_path_buf()),
+                ..Config::default()
+            }))
+            .unwrap();
+        let handle = runtime.handle();
+        let session = handle
+            .create_session(Some("pin probe".into()))
+            .expect("the session is created");
+        let model_before = handle
+            .snapshot()
+            .sessions
+            .iter()
+            .find(|row| row.id == session)
+            .and_then(|row| row.model.clone());
+
+        let server = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".into(),
+            tls_cert: None,
+            tls_key: None,
+            env_token: Some("probe-admin-secret".into()),
+        })
+        .unwrap();
+        let addr = server.local_addr();
+        let shutdown = server.shutdown();
+        let stopper = shutdown.clone();
+        let serving_handle = handle.clone();
+        let runtime_handle = tokio.handle().clone();
+        let serving = std::thread::spawn(move || {
+            let _ = server.serve_until(serving_handle, runtime_handle, shutdown);
+        });
+
+        let client = crate::local::Client::from_file(crate::local::HubFile {
+            version: 1,
+            pid: 0,
+            addr: addr.to_string(),
+            token: "probe-admin-secret".into(),
+            surface: "test".into(),
+            started_ms: 0,
+        });
+        client
+            .submit_with_model(&session, "check the door", Some("pinned-model"))
+            .expect("the pinned submit is accepted");
+        client
+            .submit(&session, "an ordinary turn")
+            .expect("the plain submit still works");
+
+        let path = format!("/sessions/{session}/submit");
+        let (status, body, _) = raw_request_with_body(
+            addr,
+            "POST",
+            &path,
+            Some("probe-admin-secret"),
+            r#"{"text":"raw pinned","model":"raw-model"}"#,
+        );
+        assert_eq!(status, 202, "the raw pinned submit is accepted: {body}");
+        assert_eq!(body["model"], "raw-model", "the pin is echoed: {body}");
+
+        let (status, body, _) = raw_request_with_body(
+            addr,
+            "POST",
+            &path,
+            Some("probe-admin-secret"),
+            r#"{"text":"x","model":"  "}"#,
+        );
+        assert_eq!(status, 400, "an empty pin is refused: {body}");
+
+        let model_after = handle
+            .snapshot()
+            .sessions
+            .iter()
+            .find(|row| row.id == session)
+            .and_then(|row| row.model.clone());
+        assert_eq!(
+            model_after, model_before,
+            "a one-turn pin never becomes the session's standing model"
+        );
+
+        stopper.stop();
+        let _ = serving.join();
+    }
+
+    fn raw_request_with_body(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: &str,
+    ) -> (u16, Value, Option<String>) {
+        let mut stream = TcpStream::connect(addr).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: link\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        if let Some(token) = token {
+            head.push_str(&format!("Authorization: Bearer {token}\r\n"));
+        }
+        head.push_str("\r\n");
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(body.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).expect("read the answer");
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0);
+        let id = head
+            .lines()
+            .find_map(|line| line.strip_prefix("X-Request-Id: "))
+            .map(str::to_owned);
+        (
+            status,
+            serde_json::from_str(body).unwrap_or(Value::Null),
+            id,
+        )
     }
 
     fn raw_request(

@@ -28,7 +28,7 @@ use crate::pipeline::{
 };
 use crate::provider::{CompletionRequest, Provider, ProviderEvent, StopReason, ToolSpec};
 use crate::runtime::{PendingApproval, RuntimeInner, ServedModels};
-use crate::session::SessionRuntime;
+use crate::session::{QueuedFollowUp, SessionRuntime};
 use crate::types::{
     ApprovalPrompt, BotState, CompletionEvidence, ContextMeter, ContextPart, NoticeLevel,
     RuntimeEvent, TaskState, TurnOutcome, TurnState, now_ms,
@@ -1435,7 +1435,10 @@ fn record_tree_work(
             evidence.ledger.record(entry.clone());
         }
         // The gate's answer is a claim's answer: a passing attempt supports these edits only when
-        // it is strictly later than the batch that made them.
+        // it is strictly later than the batch that made them. `unverified` is cleared here as
+        // well as in the `checked` branch above because `checked` only sees the named check
+        // tools — a `shell.run "cargo test"` is verification evidence through its claim, and
+        // leaving the mark set would disagree with `evidence_since_edit` on every command check.
         if entries.iter().any(|entry| {
             entry
                 .claim
@@ -1443,6 +1446,7 @@ fn record_tree_work(
                 .is_some_and(|claim| claim.passed() && claim.supports(evidence.tree.last_edit_seq))
         }) {
             evidence.tree.evidence_since_edit = true;
+            evidence.tree.unverified = false;
             evidence.tree.verification_unavailable = false;
         }
         if blocked && !passed {
@@ -2161,16 +2165,20 @@ pub(crate) fn spawn_turn(
     session: Arc<SessionRuntime>,
     message: Message,
     agent: Option<AgentRun>,
+    model: Option<String>,
 ) {
     // The claim is taken before the task exists, not inside it: `is_busy` and the spawn are
     // separate steps, so two submits can both see an idle session. The loser queues its text —
     // the same slot the queue drain claims through here — rather than starting a second turn.
     if !session.claim_turn() {
-        match session.enqueue(message.text_body()) {
-            Some(depth) => inner.emit(RuntimeEvent::Notice {
-                level: NoticeLevel::Info,
-                text: format!("queued ({depth} waiting)"),
-            }),
+        match session.enqueue_with_model(message.text_body(), model) {
+            Some(depth) => {
+                inner.emit(RuntimeEvent::Notice {
+                    level: NoticeLevel::Info,
+                    text: format!("queued ({depth} waiting)"),
+                });
+                inner.publish_session(&session);
+            }
             None => inner.emit(RuntimeEvent::Notice {
                 level: NoticeLevel::Warn,
                 text: format!(
@@ -2182,7 +2190,7 @@ pub(crate) fn spawn_turn(
         return;
     }
     tokio::spawn(async move {
-        run_turn(inner, session, message, agent).await;
+        run_turn(inner, session, message, agent, model).await;
     });
 }
 
@@ -2191,6 +2199,7 @@ pub(crate) async fn run_turn(
     session: Arc<SessionRuntime>,
     message: Message,
     agent: Option<AgentRun>,
+    turn_model: Option<String>,
 ) {
     let turn = TurnId::generate();
     let started = Instant::now();
@@ -2798,6 +2807,7 @@ pub(crate) async fn run_turn(
                 messages: request_messages,
                 prefix_len,
                 volatile_start,
+                model: turn_model.clone(),
                 request: None,
             }),
         );
@@ -3480,10 +3490,9 @@ pub(crate) async fn run_turn(
     // A steer that arrived after the last tool-call checkpoint has no safe point left in this
     // turn. Leaving it pending would inject it into the *next* turn, landing after newer queued
     // instructions the operator wrote later, so it is spent here: demoted to the back of the
-    // queue, where it runs as an ordinary follow-up in order.
-    if let Some(steer_text) = session.take_steer() {
-        session.enqueue(steer_text);
-    }
+    // queue, where it runs as an ordinary follow-up in order. `steer_to_queue` keeps it a steer
+    // when the queue is full — `enqueue` alone would drop an instruction already sent.
+    session.steer_to_queue();
 
     note_unsupported_claims(&inner, &ts.written, &ts.final_text);
     // Pick up memory-file writes this turn made, once, so the next turn sees them without the
@@ -3505,9 +3514,14 @@ pub(crate) async fn run_turn(
         ts.reported_input,
         ts.reported_output.or(Some(ts.output_tokens)),
     );
+    // The model that served this turn is the one its first request named (see the growth
+    // record); a one-turn pin or a session model differing from the live default must be
+    // metered and calibrated under its own name, falling back to the live model only when
+    // no request ever went out.
+    let served_model = ts.growth.model.clone().unwrap_or_else(|| inner.model());
     if let (Some(input), Some(output)) = (ts.reported_input, ts.reported_output) {
         // Compare what we predicted for this exact prompt with what the provider charged for it.
-        session.observe_reported_usage(&inner.model(), ts.last_estimated_input, input, output);
+        session.observe_reported_usage(&served_model, ts.last_estimated_input, input, output);
     }
     // Account for the turn durably. A provider-reported pair is written as `measured`; anything
     // else is the estimator's figure and is labelled so, never passed off as a billed count. The
@@ -3527,7 +3541,7 @@ pub(crate) async fn run_turn(
             id: 0,
             session: session.id.clone(),
             ts_ms: now_ms(),
-            model: inner.model(),
+            model: served_model.clone(),
             prompt_tokens,
             completion_tokens,
             total_tokens: prompt_tokens + completion_tokens,
@@ -4259,7 +4273,9 @@ async fn decide_stop(
                 truncation_continues = ts.truncation_continues
             ),
         });
-        ts.final_text = answer;
+        // The answer was committed above; keeping it as the held answer would commit it a
+        // second time if the continue round exits early (cancel, deadline, step limit).
+        ts.final_text.clear();
         return StepDecision::Continue;
     }
     ts.final_text = answer;
@@ -4756,7 +4772,14 @@ impl RepairVerdict {
 /// to open — a repair the model cannot act on is not worth a provider round.
 fn verify_repair(content: &str) -> Option<VerifyRepair> {
     let (_, report) = content.split_once('\n')?;
-    let payload: serde_json::Value = serde_json::from_str(report.trim()).ok()?;
+    // The JSON report is followed by the expectations tally line — and, when the result was
+    // too large to carry whole, a spool pointer — so the report is the first JSON value in
+    // the remainder, not the remainder itself. Parsing the whole remainder never succeeds
+    // against real `verify` output, which is what kept auto-repair from ever firing.
+    let payload: serde_json::Value = serde_json::Deserializer::from_str(report)
+        .into_iter::<serde_json::Value>()
+        .next()?
+        .ok()?;
     let repair = payload.get("repairs")?.as_array()?.last()?;
     let kind = repair.get("kind")?.as_str()?.to_owned();
     if kind == FailureKind::Timeout.as_str() {
@@ -5233,7 +5256,11 @@ struct OperatorTurnRestore {
 
 impl Drop for OperatorTurnRestore {
     fn drop(&mut self) {
-        self.session.set_turn(self.prior);
+        // A turn that claimed the slot while this call ran owns the state now; handing back
+        // the pre-call state would mark a live turn idle.
+        if !self.session.turn_claimed() {
+            self.session.set_turn(self.prior);
+        }
     }
 }
 
@@ -5380,10 +5407,11 @@ fn finish(
     // How the turn ended is knowledge that dies with the process unless it is written down. A
     // cancellation gets the vocabulary's own record; everything else is a status row, which replay
     // and the transcript projection already ignore, so the conversation is unchanged by it.
+    let served_model = growth.model.clone().unwrap_or_else(|| inner.model());
     let mut finish_payload = serde_json::json!({
         "turn": turn.as_str(),
         "turn_outcome": terminal.as_str(),
-        "model": inner.model(),
+        "model": served_model,
         "steps": steps,
         "output_tokens": output_tokens,
         "duration_ms": elapsed_ms,
@@ -5407,7 +5435,7 @@ fn finish(
     // every turn at its own model (turns served while unpriced contribute 0).
     let (turn_cost, cost_threshold) = {
         let config = inner.config.read().unwrap_or_else(|e| e.into_inner());
-        let priced = config.pricing.get(&inner.model()).map(|price| {
+        let priced = config.pricing.get(&served_model).map(|price| {
             price.estimated_cost_usd(
                 prompt_tokens,
                 completion_tokens,
@@ -5522,15 +5550,22 @@ fn drain_follow_up(
     session: &Arc<SessionRuntime>,
     agent: Option<&AgentRun>,
 ) {
-    let Some(next) = session.dequeue() else {
+    let Some(next) = session.dequeue_follow_up() else {
         session.release_turn();
         // The dequeue above and the release are separate steps. A submit that landed between them
         // saw the slot still claimed, so it queued instead of spawning — and now no turn is
-        // scheduled to drain it. Look once more after the release and start whatever is waiting.
-        let Some(next) = session.dequeue() else {
-            // Still nothing. Re-check once: a submit that enqueued immediately after that second
-            // dequeue would otherwise strand its text. When the queue is empty, release the slot
-            // again only if nobody raced in and claimed it; otherwise that turn owns the release.
+        // scheduled to drain it. Take the slot back before dequeuing again: if a racing submit
+        // claimed it first, that turn drains the queue itself, and nothing was dequeued only to
+        // be handed back — which used to reorder the follow-up behind items that arrived later
+        // and could drop it entirely on a full queue.
+        if !session.claim_turn() {
+            return;
+        }
+        let Some(next) = session.dequeue_follow_up() else {
+            // Still nothing. Re-check once: a submit that enqueued while the slot was ours
+            // would otherwise strand its text. When the queue is empty, release the slot again
+            // only if nobody raced in and claimed it; otherwise that turn owns the release.
+            session.release_turn();
             if session.queue_len() > 0 {
                 inner.emit(RuntimeEvent::Notice {
                     level: NoticeLevel::Warn,
@@ -5541,20 +5576,6 @@ fn drain_follow_up(
             }
             return;
         };
-        // The slot was just released, so this follow-up has to take it before it can run. If a
-        // racing submit claimed it first, hand the text back for that running turn to drain.
-        if !session.claim_turn() {
-            if session.enqueue(next).is_none() {
-                inner.emit(RuntimeEvent::Notice {
-                    level: NoticeLevel::Warn,
-                    text: format!(
-                        "the follow-up queue is full ({} waiting); the message was not queued",
-                        SessionRuntime::MAX_QUEUED_FOLLOW_UPS
-                    ),
-                });
-            }
-            return;
-        }
         spawn_follow_up(inner, session, next, agent);
         return;
     };
@@ -5566,15 +5587,16 @@ fn drain_follow_up(
 fn spawn_follow_up(
     inner: &Arc<RuntimeInner>,
     session: &Arc<SessionRuntime>,
-    next: String,
+    next: QueuedFollowUp,
     agent: Option<&AgentRun>,
 ) {
     // A queued follow-up keeps the same agent (if any) but gets its own
     // background task id so progress and completion are tracked rather than
     // being silently dropped (the previous `String::new()` lost the task).
+    let task_text = next.text.clone();
     let queued_agent = agent.map(|run| {
         run.agent.set_state(BotState::Thinking);
-        run.agent.set_task(Some(next.clone()));
+        run.agent.set_task(Some(task_text.clone()));
         inner.publish_bot(&run.agent);
         let bg = inner.tasks.start(
             format!("agent: {}", run.agent.profile.name),
@@ -5585,14 +5607,22 @@ fn spawn_follow_up(
             task_id: bg.id.clone(),
         }
     });
-    // The queue holds text only, so a follow-up that was queued while this turn ran starts
-    // without the images that were refused at submit time. The claim stays held: the spawned
-    // turn's `finish`/`TurnGuard` releases it, exactly as if `spawn_turn` had claimed it here.
+    // The queue holds text and an optional one-turn model pin, so a follow-up that was queued
+    // while this turn ran starts without the images that were refused at submit time but on
+    // the model it was submitted with. The claim stays held: the spawned turn's
+    // `finish`/`TurnGuard` releases it, exactly as if `spawn_turn` had claimed it here.
     tokio::spawn({
         let inner = Arc::clone(inner);
         let session = Arc::clone(session);
         async move {
-            run_turn(inner, session, Message::user(next), queued_agent).await;
+            run_turn(
+                inner,
+                session,
+                Message::user(next.text),
+                queued_agent,
+                next.model,
+            )
+            .await;
         }
     });
 }
@@ -6503,16 +6533,25 @@ async fn run_tool_once(
         }),
     );
 
-    // The operator's `!` runs beside whatever the session is already doing, so it may only publish
-    // turn state when nothing else owns the turn; a model call owns it by definition.
-    let owns_turn = origin == Origin::Model || !session.is_busy();
+    // The operator's `!` runs beside whatever the session is already doing, so it may only
+    // borrow turn state when nothing else owns it; a model call owns it by definition. The
+    // borrow is decided once, up front: the slot must be unclaimed *and* the published state
+    // idle, so the state handed back on exit is never a busy one another borrower left behind.
+    // Whether the borrow still holds is re-checked at every publish against the claim — not
+    // `is_busy`, which cannot tell this call's own `WaitingApproval` from a real turn's
+    // `Streaming`, so a turn that starts while an operator call waits on an approval would
+    // have its state overwritten when the answer lands.
+    let may_borrow = origin == Origin::Operator && !session.turn_claimed() && !session.is_busy();
     // When an operator `!` *is* the only thing running, the states published below are borrowed,
     // not owned: no turn will ever call `finish_turn` to hand them back, so the prior state is
     // restored on every exit path — denial, timeout, cancel and success alike.
-    let _operator_turn = (origin == Origin::Operator && owns_turn).then(|| OperatorTurnRestore {
+    let _operator_turn = may_borrow.then(|| OperatorTurnRestore {
         session: Arc::clone(session),
         prior: session.turn(),
     });
+    let owns_turn = |session: &Arc<SessionRuntime>| {
+        origin == Origin::Model || (_operator_turn.is_some() && !session.turn_claimed())
+    };
 
     match decision {
         Decision::Deny { reason } => {
@@ -6581,7 +6620,7 @@ async fn run_tool_once(
                     respond: tx,
                 },
             );
-            if owns_turn {
+            if owns_turn(session) {
                 session.set_turn(TurnState::WaitingApproval);
             }
             if let Some(run) = agent {
@@ -6707,7 +6746,7 @@ async fn run_tool_once(
                 });
                 return ("permission denied by operator".into(), false);
             }
-            if owns_turn {
+            if owns_turn(session) {
                 session.set_turn(TurnState::Tooling);
             }
             if let Some(run) = agent {
@@ -6746,7 +6785,7 @@ async fn run_tool_once(
         arguments: arguments_text.clone(),
         cwd: cwd.clone(),
     });
-    if owns_turn {
+    if owns_turn(session) {
         session.set_turn(TurnState::Tooling);
     }
     if let Some(run) = agent {
@@ -7557,6 +7596,7 @@ async fn assemble_context(
 /// The `provider_request` stage's builtin body: apply the `model_request` hooks to the assembled
 /// messages and build the [`CompletionRequest`] the provider is sent. `Err(reason)` is the
 /// hook's refusal, surfaced as [`StageOutcome::Refused`].
+#[allow(clippy::too_many_arguments)]
 async fn build_completion_request(
     inner: &Arc<RuntimeInner>,
     session: &Arc<SessionRuntime>,
@@ -7565,25 +7605,29 @@ async fn build_completion_request(
     mut messages: Vec<Message>,
     prefix_len: usize,
     volatile_start: usize,
+    turn_model: Option<String>,
 ) -> Result<CompletionRequest, String> {
-    // An explicit session model wins — subject to the same served check as a routed
-    // candidate. A session pinned to a stale or removed model (created under an older
-    // config, or a picker choice the endpoint no longer lists) must not hard-fail
-    // every turn with a raw provider 400 and no fallback. Without an explicit model,
-    // the agent's own recorded outcomes route the turn, again only to a model the
-    // endpoint says it serves: experience outlives the provider it was recorded
-    // against, and a name the server does not list is a request that fails the same
-    // way every time. The live default itself gets a final guard below, so a stale
+    // A model pinned for this turn alone wins over every standing choice, then an explicit
+    // session model — both subject to the same served check as a routed candidate. A pinned
+    // or session model that is stale or removed (created under an older config, or a picker
+    // choice the endpoint no longer lists) must not hard-fail every turn with a raw provider
+    // 400 and no fallback. Without either, the agent's own recorded outcomes route the turn,
+    // again only to a model the endpoint says it serves: experience outlives the provider it
+    // was recorded against, and a name the server does not list is a request that fails the
+    // same way every time. The live default itself gets a final guard below, so a stale
     // persona/config name cannot ride the fallback either.
-    let chosen = match session.model() {
+    let chosen = match turn_model {
         Some(model) => Some(model),
-        None => {
-            let agent_id = session
-                .bot()
-                .map(|id| id.to_string())
-                .unwrap_or_else(|| "main".to_owned());
-            routed_model(inner, &agent_id, session.id.as_str())
-        }
+        None => match session.model() {
+            Some(model) => Some(model),
+            None => {
+                let agent_id = session
+                    .bot()
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "main".to_owned());
+                routed_model(inner, &agent_id, session.id.as_str())
+            }
+        },
     };
     let model = match chosen {
         Some(candidate) if model_is_usable(inner, &candidate).await => candidate,
@@ -8051,6 +8095,7 @@ impl StageHandler for DefaultProviderRequest {
             let messages = std::mem::take(&mut payload.messages);
             let prefix_len = payload.prefix_len;
             let volatile_start = payload.volatile_start;
+            let turn_model = payload.model.take();
             match build_completion_request(
                 &ctx.inner,
                 &ctx.session,
@@ -8059,6 +8104,7 @@ impl StageHandler for DefaultProviderRequest {
                 messages,
                 prefix_len,
                 volatile_start,
+                turn_model,
             )
             .await
             {

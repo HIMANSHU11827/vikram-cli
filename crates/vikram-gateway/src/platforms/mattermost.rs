@@ -233,9 +233,10 @@ impl MattermostAdapter {
     /// `create_at`, because a map has no order of its own.
     ///
     /// Each post becomes a [`MessageEvent`]: `source.chat_id` is the channel, `message_id` the
-    /// post id, `platform_update_id` its `create_at` (so `/restart` can advance past it),
-    /// `reply_to_message_id` its `root_id` when it is a thread reply, and `raw_message` the
-    /// untouched post object. Posts without an `id` cannot be routed and are skipped.
+    /// post id, `platform_update_id` its `update_at` (the timestamp the `since` filter compares,
+    /// falling back to `create_at`), `reply_to_message_id` its `root_id` when it is a thread
+    /// reply, and `raw_message` the untouched post object. Posts without an `id` cannot be routed
+    /// and are skipped.
     pub async fn poll_once(
         &self,
         channel_id: &str,
@@ -299,6 +300,14 @@ fn post_to_event(post: &Value, channel_id: &str) -> Option<(i64, MessageEvent)> 
         .and_then(Value::as_str)
         .filter(|root| !root.trim().is_empty());
     let create_at = post.get("create_at").and_then(Value::as_i64).unwrap_or(0);
+    // `since` filters on `UpdateAt`, so the cursor clock is `update_at`: a post edited after it
+    // was seen comes back with a newer stamp and is not stranded behind a `create_at` cursor.
+    // A non-positive stamp is treated as absent so `create_at` can still answer.
+    let update_stamp = [post.get("update_at"), post.get("create_at")]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_i64)
+        .find(|stamp| *stamp > 0);
 
     let mut source = SessionSource::new(mattermost_platform(), channel_id.to_string());
     source.chat_type = "channel".to_string();
@@ -309,7 +318,7 @@ fn post_to_event(post: &Value, channel_id: &str) -> Option<(i64, MessageEvent)> 
     event.user_id = user_id.map(str::to_string);
     event.message_id = Some(id.to_string());
     event.reply_to_message_id = root_id.map(str::to_string);
-    event.platform_update_id = Some(create_at);
+    event.platform_update_id = update_stamp;
     event.raw_message = Some(post.clone());
     Some((create_at, event))
 }
@@ -1420,6 +1429,51 @@ mod tests {
         assert_eq!(events[1].reply_to_message_id.as_deref(), Some("p1"));
         assert_eq!(events[1].platform_update_id, Some(3000));
         assert_eq!(events[1].user_id.as_deref(), Some("u2"));
+    }
+
+    #[tokio::test]
+    async fn poll_once_stamps_events_with_update_at_for_the_since_cursor() {
+        // `since` filters on `UpdateAt`, so an edited post must carry its update stamp: a
+        // `create_at` cursor would strand it behind the high-water mark forever.
+        let mock = MockTransport::with(vec![json_response(
+            200,
+            json!({
+                "order": ["p1", "p2", "p3"],
+                "posts": {
+                    "p1": {
+                        "id": "p1",
+                        "user_id": "u1",
+                        "message": "edited later",
+                        "create_at": 2000,
+                        "update_at": 9000,
+                    },
+                    "p2": {
+                        "id": "p2",
+                        "user_id": "u1",
+                        "message": "zero update falls back",
+                        "create_at": 3000,
+                        "update_at": 0,
+                    },
+                    "p3": {
+                        "id": "p3",
+                        "user_id": "u1",
+                        "message": "no stamps at all",
+                    },
+                },
+            }),
+        )]);
+        let events = adapter(&mock)
+            .poll_once("chan1", 0)
+            .await
+            .expect("poll should succeed");
+        assert_eq!(events.len(), 3);
+        // Sorted by create_at: p3 (0), p1 (2000), p2 (3000).
+        assert_eq!(events[0].message_id.as_deref(), Some("p3"));
+        assert_eq!(events[0].platform_update_id, None);
+        assert_eq!(events[1].message_id.as_deref(), Some("p1"));
+        assert_eq!(events[1].platform_update_id, Some(9000));
+        assert_eq!(events[2].message_id.as_deref(), Some("p2"));
+        assert_eq!(events[2].platform_update_id, Some(3000));
     }
 
     #[tokio::test]

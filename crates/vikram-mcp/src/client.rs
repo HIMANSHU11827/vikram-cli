@@ -427,6 +427,14 @@ fn render_tool_result(result: &Value) -> std::result::Result<String, String> {
     Ok(text)
 }
 
+/// A JSON-RPC response carries `id` plus `result`/`error` and never `method`.
+/// A server-initiated request (sampling, elicitation, roots) has both `id` and
+/// `method`, and its id can collide with an in-flight request's: matching on
+/// `id` alone would feed that request back as our response.
+fn is_response_for(value: &Value, id: u64) -> bool {
+    value.get("method").is_none() && value.get("id").and_then(Value::as_u64) == Some(id)
+}
+
 /// Record a notification that would otherwise be skipped while waiting for a
 /// response. No live refresh happens here; the runtime decides what to do.
 fn note_notification(conn: &mut Connection, value: &Value) {
@@ -551,7 +559,7 @@ impl McpRegistry {
                 Ok(v) => v,
                 Err(_) => continue,
             };
-            if value.get("id").and_then(Value::as_u64) != Some(id) {
+            if !is_response_for(&value, id) {
                 note_notification(conn, &value);
                 continue;
             }
@@ -609,7 +617,7 @@ impl McpRegistry {
                 Ok(v) => v,
                 Err(_) => continue,
             };
-            if value.get("id").and_then(Value::as_u64) != Some(id) {
+            if !is_response_for(&value, id) {
                 note_notification(conn, &value);
                 continue;
             }
@@ -632,6 +640,21 @@ impl McpRegistry {
         }
     }
 
+    /// Like [`McpRegistry::take`] but leaves a metadata snapshot behind: the
+    /// connections move to the caller for the duration of one call, while
+    /// `servers()`, `configured_count()` and friends still answer from the
+    /// registry that stays shared. Without this, every reader of the shared
+    /// registry sees an empty one for as long as a `tools/call` runs.
+    pub fn take_for_call(&mut self) -> Self {
+        Self {
+            configured: self.configured.clone(),
+            states: self.states.clone(),
+            connections: std::mem::take(&mut self.connections),
+            reconnects: self.reconnects.clone(),
+            disabled: self.disabled.clone(),
+        }
+    }
+
     pub async fn connect_all(mut self) -> (Self, std::result::Result<(), String>) {
         let servers = self.configured.clone();
         let mut states = Vec::with_capacity(servers.len());
@@ -647,6 +670,7 @@ impl McpRegistry {
                     prompts,
                     instructions,
                     timeout_secs,
+                    next_id,
                 )) => {
                     let count = tools.len();
                     let rcount = resources.len();
@@ -660,7 +684,7 @@ impl McpRegistry {
                             tools,
                             resources,
                             prompts,
-                            next_id: 10,
+                            next_id,
                             timeout_secs,
                             tools_dirty: false,
                         },
@@ -755,7 +779,17 @@ impl McpRegistry {
         // follows is still the explicit ask, so clear it again before establishing.
         self.disabled.remove(&server.name);
         match establish(server).await {
-            Ok((child, stdin, lines, tools, resources, prompts, instructions, timeout_secs)) => {
+            Ok((
+                child,
+                stdin,
+                lines,
+                tools,
+                resources,
+                prompts,
+                instructions,
+                timeout_secs,
+                next_id,
+            )) => {
                 let count = tools.len();
                 let rcount = resources.len();
                 let pcount = prompts.len();
@@ -768,7 +802,7 @@ impl McpRegistry {
                         tools,
                         resources,
                         prompts,
-                        next_id: 10,
+                        next_id,
                         timeout_secs,
                         tools_dirty: false,
                     },
@@ -804,6 +838,8 @@ impl McpRegistry {
                 if let Some(state) = self.states.iter_mut().find(|s| s.name == server.name) {
                     state.connected = false;
                     state.tools = 0;
+                    state.resources = 0;
+                    state.prompts = 0;
                     state.error = Some(err.clone());
                     state.instructions = None;
                 } else {
@@ -840,6 +876,8 @@ impl McpRegistry {
         if let Some(state) = self.states.iter_mut().find(|s| s.name == name) {
             state.connected = false;
             state.tools = 0;
+            state.resources = 0;
+            state.prompts = 0;
             state.error = None;
             state.instructions = None;
         }
@@ -934,6 +972,7 @@ impl McpRegistry {
             &mut conn.stdin,
             &mut conn.lines,
             &mut conn.next_id,
+            &mut conn.tools_dirty,
             "tools/list",
             "tools",
         )
@@ -941,7 +980,6 @@ impl McpRegistry {
         let tools = tools_from_entries(server_name, &items);
         let count = tools.len();
         conn.tools = tools;
-        conn.tools_dirty = false;
         if let Some(state) = self.states.iter_mut().find(|s| s.name == server_name) {
             state.tools = count;
         }
@@ -999,7 +1037,7 @@ impl McpRegistry {
                 Ok(v) => v,
                 Err(_) => continue,
             };
-            if value.get("id").and_then(Value::as_u64) != Some(id) {
+            if !is_response_for(&value, id) {
                 note_notification(conn, &value);
                 continue;
             }
@@ -1025,6 +1063,7 @@ async fn establish(
         Vec<PromptInfo>,
         Option<String>,
         Option<u64>,
+        u64,
     ),
     String,
 > {
@@ -1061,21 +1100,25 @@ async fn establish(
         }
     });
 
+    // Notifications seen during the handshake and listings have no connection
+    // to mark yet, so they land on a throwaway flag.
+    let mut tools_dirty = false;
     write_line(&mut stdin, &initialize).await?;
-    let init_line = read_line(&mut lines, "initialize").await?;
-    let init_value: Value = serde_json::from_str(&init_line)
-        .map_err(|err| format!("initialize response was not JSON: {err}"))?;
-    if init_value.get("error").is_some() {
-        // Best-effort cleanup of the just-spawned child; report both failures if any.
-        let cleanup = terminate(&mut child).await;
-        let rejected = format!("initialize rejected: {}", init_value["error"]);
-        return Err(match cleanup {
-            Ok(()) => rejected,
-            Err(err) => format!("{rejected} (also failed to stop child: {err})"),
-        });
-    }
+    // The handshake is a request like any other: a server may emit notifications or requests
+    // before its initialize response, and a rejection arriving after them must still fail the
+    // connect rather than slip into the stream and be skipped by id mismatch.
+    let init_result = match wait_for_result(&mut lines, 1, &mut tools_dirty, "initialize").await {
+        Ok(result) => result,
+        Err(err) => {
+            let cleanup = terminate(&mut child).await;
+            return Err(match cleanup {
+                Ok(()) => err,
+                Err(cleanup_err) => format!("{err} (also failed to stop child: {cleanup_err})"),
+            });
+        }
+    };
 
-    let instructions = parse_instructions(&init_value);
+    let instructions = parse_instructions(&init_result);
 
     write_line(
         &mut stdin,
@@ -1087,19 +1130,27 @@ async fn establish(
     // JSON-RPC request. `tools/list` is required: a rejection or a broken
     // stream here fails the connection.
     let mut next_id: u64 = 2;
-    let tool_items =
-        match list_paginated(&mut stdin, &mut lines, &mut next_id, "tools/list", "tools").await {
-            Ok(items) => items,
-            Err(err) => {
-                let cleanup = terminate(&mut child).await;
-                return Err(match cleanup {
-                    Ok(()) => err,
-                    Err(cleanup_err) => {
-                        format!("{err} (also failed to stop child: {cleanup_err})")
-                    }
-                });
-            }
-        };
+    let tool_items = match list_paginated(
+        &mut stdin,
+        &mut lines,
+        &mut next_id,
+        &mut tools_dirty,
+        "tools/list",
+        "tools",
+    )
+    .await
+    {
+        Ok(items) => items,
+        Err(err) => {
+            let cleanup = terminate(&mut child).await;
+            return Err(match cleanup {
+                Ok(()) => err,
+                Err(cleanup_err) => {
+                    format!("{err} (also failed to stop child: {cleanup_err})")
+                }
+            });
+        }
+    };
     let tools = tools_from_entries(&server.name, &tool_items);
 
     // `resources` and `prompts` are optional MCP capabilities: a server may
@@ -1110,6 +1161,7 @@ async fn establish(
         &mut stdin,
         &mut lines,
         &mut next_id,
+        &mut tools_dirty,
         "resources/list",
         "resources",
     )
@@ -1149,6 +1201,7 @@ async fn establish(
         &mut stdin,
         &mut lines,
         &mut next_id,
+        &mut tools_dirty,
         "prompts/list",
         "prompts",
     )
@@ -1185,6 +1238,7 @@ async fn establish(
         prompts,
         instructions,
         server.timeout_secs,
+        next_id,
     ))
 }
 
@@ -1195,6 +1249,7 @@ async fn list_paginated(
     stdin: &mut ChildStdin,
     lines: &mut tokio::io::Lines<BufReader<ChildStdout>>,
     next_id: &mut u64,
+    tools_dirty: &mut bool,
     method: &str,
     result_key: &str,
 ) -> std::result::Result<Vec<Value>, String> {
@@ -1211,7 +1266,7 @@ async fn list_paginated(
         };
         write_line(stdin, &request).await?;
 
-        let result = wait_for_result(lines, id, method).await?;
+        let result = wait_for_result(lines, id, tools_dirty, method).await?;
         if let Some(page) = result.get(result_key).and_then(Value::as_array) {
             items.extend(page.iter().cloned());
         }
@@ -1233,6 +1288,7 @@ async fn list_paginated(
 async fn wait_for_result(
     lines: &mut tokio::io::Lines<BufReader<ChildStdout>>,
     id: u64,
+    tools_dirty: &mut bool,
     method: &str,
 ) -> std::result::Result<Value, String> {
     for _ in 0..10 {
@@ -1241,7 +1297,10 @@ async fn wait_for_result(
             Ok(value) => value,
             Err(_) => continue,
         };
-        if value.get("id").and_then(Value::as_u64) != Some(id) {
+        if !is_response_for(&value, id) {
+            if is_tools_changed_notification(&value) {
+                *tools_dirty = true;
+            }
             continue;
         }
         if let Some(err) = value.get("error") {
@@ -1919,6 +1978,233 @@ done"#;
         assert!(
             registry.reconnect_wait("dead").is_none(),
             "a disabled server is never spawned, so no failure is recorded"
+        );
+    }
+
+    #[test]
+    fn a_server_request_with_a_colliding_id_is_not_a_response() {
+        // JSON-RPC responses never carry `method`; a server-initiated request
+        // (sampling, elicitation) can reuse the numeric id we happen to be
+        // waiting on and must be skipped, not consumed as the response.
+        let request: Value = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","id":10,"method":"sampling/createMessage","params":{}}"#,
+        )
+        .unwrap();
+        assert!(!is_response_for(&request, 10));
+        let response: Value =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","id":10,"result":{"content":[]}}"#).unwrap();
+        assert!(is_response_for(&response, 10));
+        assert!(!is_response_for(&response, 11));
+        let error: Value =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","id":10,"error":{"code":-1}}"#).unwrap();
+        assert!(is_response_for(&error, 10));
+    }
+
+    /// The fake server answers `tools/call` by first emitting a server→client
+    /// request that reuses the call's own id, then the real response. The
+    /// request must be skipped: consuming it would return `null` as the tool
+    /// result and leave the real response to poison the next call.
+    #[tokio::test]
+    async fn a_server_request_during_a_call_does_not_correlate_as_the_response() {
+        let script = r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"fake","version":"0"}}}' ;;
+    *notifications/initialized*) : ;;
+    *'"method":"tools/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"t","description":"d","inputSchema":{"type":"object"}}]}}' ;;
+    *'"method":"resources/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":3,"error":{"code":-32601,"message":"nf"}}' ;;
+    *'"method":"prompts/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":4,"error":{"code":-32601,"message":"nf"}}' ;;
+    *'"method":"tools/call"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"sampling/createMessage\",\"params\":{}}"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"done"}]}}\n' "$id"
+      ;;
+  esac
+done"#;
+        let registry = McpRegistry::load(vec![ServerSpec {
+            name: "fake".into(),
+            command: "sh".into(),
+            args: vec!["-c".into(), script.to_string()],
+            env: Default::default(),
+            timeout_secs: None,
+        }]);
+        let (mut registry, result) = registry.connect_all().await;
+        assert!(result.is_ok(), "fake server connects: {result:?}");
+        assert_eq!(
+            registry.call_tool("fake", "t", json!({})).await.unwrap(),
+            "done",
+            "the colliding server request was skipped, not consumed as the response"
+        );
+        let _ = registry.shutdown_all().await;
+    }
+
+    /// A server that emits a notification and then rejects `initialize` must
+    /// fail the connect: reading only the first line would take the
+    /// notification for the handshake and let the rejection slip into the
+    /// stream, where id-mismatch skipping would hide it from `tools/list`.
+    #[tokio::test]
+    async fn an_initialize_rejection_after_a_notification_still_fails_connect() {
+        let script = r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"booting"}}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"bad protocol version"}}'
+      ;;
+    *'"method":"tools/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"t"}]}}' ;;
+  esac
+done"#;
+        let registry = McpRegistry::load(vec![ServerSpec {
+            name: "fake".into(),
+            command: "sh".into(),
+            args: vec!["-c".into(), script.to_string()],
+            env: Default::default(),
+            timeout_secs: None,
+        }]);
+        let (registry, result) = registry.connect_all().await;
+        let err = result.expect_err("a rejected initialize is a failed connect");
+        assert!(err.contains("initialize rejected"), "{err}");
+        assert_eq!(registry.connected_count(), 0);
+    }
+
+    /// Listing pages consume request ids during `establish`; the live
+    /// connection must continue from there, not restart at 10, or a late
+    /// listing response could be mistaken for a later call's response.
+    #[tokio::test]
+    async fn the_connection_continues_the_id_sequence_used_by_the_listings() {
+        let dir = std::env::temp_dir().join(format!("vikram-mcp-ids-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let counter = dir.join("pages");
+        // Nine tools/list pages (ids 2..=10), then one id each for the
+        // resources and prompts probes: the next free id is 13, past the old
+        // hardcoded restart at 10.
+        let script = format!(
+            r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2024-11-05","capabilities":{{}},"serverInfo":{{"name":"fake","version":"0"}}}}}}' ;;
+    *notifications/initialized*) : ;;
+    *'"method":"resources/list"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":11,"error":{{"code":-32601,"message":"nf"}}}}' ;;
+    *'"method":"prompts/list"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":12,"error":{{"code":-32601,"message":"nf"}}}}' ;;
+    *'"method":"tools/list"'*)
+      n=$(cat "{counter}" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "{counter}"
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      if [ "$n" -ge 9 ]; then
+        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"tools\":[{{\"name\":\"t$n\"}}]}}}}"
+      else
+        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"tools\":[{{\"name\":\"t$n\"}}],\"nextCursor\":\"c$n\"}}}}"
+      fi ;;
+  esac
+done"#,
+            counter = counter.display()
+        );
+        let registry = McpRegistry::load(vec![ServerSpec {
+            name: "fake".into(),
+            command: "sh".into(),
+            args: vec!["-c".into(), script],
+            env: Default::default(),
+            timeout_secs: None,
+        }]);
+        let (registry, result) = registry.connect_all().await;
+        assert!(result.is_ok(), "nine-page listing connects: {result:?}");
+        assert_eq!(registry.tools_count(), 9);
+        let next_id = registry.connections.get("fake").expect("connected").next_id;
+        assert_eq!(next_id, 13, "ids 2..=12 were used by the listings");
+        let _ = registry.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `notifications/tools/list_changed` that arrives while
+    /// `refresh_tools` is reading must still mark the list dirty: the refresh
+    /// may have listed the state before the change, so the next call has to
+    /// look again rather than trust a snapshot that is already stale.
+    #[tokio::test]
+    async fn a_list_changed_seen_during_a_refresh_stays_dirty() {
+        let dir = std::env::temp_dir().join(format!("vikram-mcp-dirty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let counter = dir.join("listings");
+        let script = format!(
+            r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2024-11-05","capabilities":{{}},"serverInfo":{{"name":"fake","version":"0"}}}}}}' ;;
+    *notifications/initialized*) : ;;
+    *'"method":"resources/list"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":3,"error":{{"code":-32601,"message":"nf"}}}}' ;;
+    *'"method":"prompts/list"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":4,"error":{{"code":-32601,"message":"nf"}}}}' ;;
+    *'"method":"tools/list"'*)
+      n=$(cat "{counter}" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "{counter}"
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      if [ "$n" -ge 2 ]; then
+        printf '%s\n' '{{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}}'
+      fi
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"tools\":[{{\"name\":\"t$n\"}}]}}}}" ;;
+  esac
+done"#,
+            counter = counter.display()
+        );
+        let registry = McpRegistry::load(vec![ServerSpec {
+            name: "fake".into(),
+            command: "sh".into(),
+            args: vec!["-c".into(), script],
+            env: Default::default(),
+            timeout_secs: None,
+        }]);
+        let (mut registry, result) = registry.connect_all().await;
+        assert!(result.is_ok(), "{result:?}");
+        assert!(!registry.take_tools_dirty("fake"));
+
+        registry.refresh_tools("fake").await.unwrap();
+        assert!(
+            registry.take_tools_dirty("fake"),
+            "the notification seen mid-refresh was recorded, not dropped"
+        );
+        let _ = registry.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `disconnect` must not leave the last-known resource and prompt counts
+    /// behind: a disconnected server publishes nothing, and `servers()` is
+    /// what the UI and `mcp.access` report.
+    #[tokio::test]
+    async fn disconnect_clears_resource_and_prompt_counts() {
+        let script = r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"fake","version":"0"}}}' ;;
+    *notifications/initialized*) : ;;
+    *'"method":"tools/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"t"}]}}' ;;
+    *'"method":"resources/list"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"resources":[{"uri":"file:///x","name":"x"}]}}\n' "$id" ;;
+    *'"method":"prompts/list"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"prompts":[{"name":"p"}]}}\n' "$id" ;;
+  esac
+done"#;
+        let registry = McpRegistry::load(vec![ServerSpec {
+            name: "fake".into(),
+            command: "sh".into(),
+            args: vec!["-c".into(), script.to_string()],
+            env: Default::default(),
+            timeout_secs: None,
+        }]);
+        let (mut registry, result) = registry.connect_all().await;
+        assert!(result.is_ok(), "{result:?}");
+        let state = registry
+            .servers()
+            .iter()
+            .find(|s| s.name == "fake")
+            .unwrap();
+        assert_eq!((state.resources, state.prompts), (1, 1));
+
+        registry.disconnect("fake").await.unwrap();
+        let state = registry
+            .servers()
+            .iter()
+            .find(|s| s.name == "fake")
+            .unwrap();
+        assert!(!state.connected);
+        assert_eq!(
+            (state.tools, state.resources, state.prompts),
+            (0, 0, 0),
+            "a disconnected server reports no capabilities"
         );
     }
 

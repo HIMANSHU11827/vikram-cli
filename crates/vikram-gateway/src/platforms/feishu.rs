@@ -1722,9 +1722,10 @@ fn parse_message(root: &Value, event: &Value, message: &Value) -> Option<Message
         // The key is what a follow-up `GET /im/v1/messages/{id}/resources/{file_key}` needs; the
         // event carries no MIME type and no name for every kind, so those stay empty.
         parsed.media_urls.push(key);
-        if let Some(name) = text_field(Some(&content), "file_name") {
-            parsed.media_filenames.push(name);
-        }
+        // `media_filenames` stays index-parallel to `media_urls`: `""` marks the unknown name.
+        parsed
+            .media_filenames
+            .push(text_field(Some(&content), "file_name").unwrap_or_default());
     }
     Some(parsed)
 }
@@ -3279,6 +3280,24 @@ mod tests {
         let events = client.parse_webhook(&body).unwrap_or_default();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].media_filenames, vec!["a.pdf".to_string()]);
+
+        // A media message with no `file_name` still keeps `media_filenames` parallel to
+        // `media_urls`, padded with `""` for the unknown name.
+        let body = webhook_body(
+            MESSAGE_RECEIVE_EVENT,
+            json!({
+                "message": {
+                    "message_id": "om_img",
+                    "chat_id": "oc_chat",
+                    "message_type": "image",
+                    "content": json!({ "image_key": "img_v2_y" }).to_string(),
+                },
+            }),
+        );
+        let events = client.parse_webhook(&body).unwrap_or_default();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].media_urls, vec!["img_v2_y".to_string()]);
+        assert_eq!(events[0].media_filenames, vec![String::new()]);
     }
 
     #[test]

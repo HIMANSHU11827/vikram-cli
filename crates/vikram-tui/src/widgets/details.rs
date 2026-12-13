@@ -5,6 +5,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::App;
 use crate::theme::Theme;
@@ -130,15 +131,19 @@ fn section(title: &str, theme: &Theme) -> Line<'static> {
 
 fn kv(label: &str, value: impl Into<String>, width: usize, theme: &Theme) -> Line<'static> {
     let value = value.into();
-    let label_width = label.chars().count();
-    let value_width = value.chars().count();
-    let gap = width.saturating_sub(label_width + value_width);
-    if gap == 0 {
-        return Line::from(Span::styled(label.to_owned(), theme.muted()));
+    let value = clip(
+        &value,
+        width.saturating_sub(UnicodeWidthStr::width(label) + 1),
+    );
+    if value.is_empty() {
+        return Line::from(Span::styled(clip(label, width), theme.muted()));
     }
+    let label_width = UnicodeWidthStr::width(label);
+    let value_width = UnicodeWidthStr::width(value.as_str());
+    let gap = width.saturating_sub(label_width + 1 + value_width);
     Line::from(vec![
         Span::styled(label.to_owned(), theme.muted()),
-        Span::raw(" ".repeat(gap)),
+        Span::raw(" ".repeat(1 + gap)),
         Span::styled(value, Style::default().fg(theme.text)),
     ])
 }
@@ -176,13 +181,24 @@ fn duration(ms: u64) -> String {
 }
 
 fn clip(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
+    if UnicodeWidthStr::width(text) <= max {
         return text.to_owned();
     }
-    format!(
-        "{}…",
-        text.chars().take(max.saturating_sub(1)).collect::<String>()
-    )
+    if max == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + width + 1 > max {
+            break;
+        }
+        out.push(ch);
+        used += width;
+    }
+    out.push('…');
+    out
 }
 
 #[cfg(test)]
@@ -259,5 +275,27 @@ mod tests {
         assert_eq!(count(999), "999");
         assert_eq!(count(1_000), "1,000");
         assert_eq!(count(343_481), "343,481");
+    }
+
+    #[test]
+    fn a_tight_row_still_shows_that_it_has_a_value() {
+        let line = kv("Configured", "123", 12, &Theme::new(false));
+        let text: String = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(text, "Configured …");
+    }
+
+    #[test]
+    fn wide_characters_do_not_overflow_a_detail_row() {
+        let line = kv("Model", "漢字abc", 10, &Theme::new(false));
+        let width: usize = line
+            .spans
+            .iter()
+            .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+            .sum();
+        assert!(width <= 10, "row is {width} columns");
     }
 }

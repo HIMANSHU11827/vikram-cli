@@ -273,7 +273,7 @@ fn render_empty(frame: &mut Frame, area: Rect, theme: &Theme) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn send_tag(app: &App, session: &crate::app::SessionView) -> Option<String> {
+fn send_tag(session: &crate::app::SessionView) -> Option<String> {
     if session.steer_text.is_some() {
         return Some("steer".to_owned());
     }
@@ -282,9 +282,9 @@ fn send_tag(app: &App, session: &crate::app::SessionView) -> Option<String> {
     }
     let pending = session.queue.len().max(session.queued);
     Some(if pending > 0 {
-        format!("{} {pending}", app.send_mode.label())
+        format!("{} {pending}", session.send_mode.label())
     } else {
-        app.send_mode.label().to_owned()
+        session.send_mode.label().to_owned()
     })
 }
 
@@ -340,7 +340,7 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let prefix: u16 = 3;
     let visible_rows = text_area.height.max(1) as usize;
 
-    let tag = send_tag(app, session);
+    let tag = send_tag(session);
     let mut lines: Vec<Line> = Vec::new();
     let mut cursor_row: u16 = 0;
     let mut hscroll = 0usize;
@@ -692,17 +692,17 @@ mod tests {
     #[test]
     fn the_composer_tag_is_quiet_while_idle() {
         let app = app_with_tag_session();
-        assert_eq!(send_tag(&app, &app.sessions[0]), None);
+        assert_eq!(send_tag(&app.sessions[0]), None);
     }
 
     #[test]
     fn the_composer_tag_names_the_queue_count_while_busy() {
         let mut app = app_with_tag_session();
         app.sessions[0].turn = TurnState::Streaming;
+        app.sessions[0].send_mode = crate::app::SendMode::Queue;
         app.sessions[0].queue.push("later".to_owned());
         app.sessions[0].queued = 1;
-        app.send_mode = crate::app::SendMode::Queue;
-        assert_eq!(send_tag(&app, &app.sessions[0]).as_deref(), Some("queue 1"));
+        assert_eq!(send_tag(&app.sessions[0]).as_deref(), Some("queue 1"));
     }
 
     #[test]
@@ -710,6 +710,6 @@ mod tests {
         let mut app = app_with_tag_session();
         app.sessions[0].turn = TurnState::Streaming;
         app.sessions[0].steer_text = Some("focus".to_owned());
-        assert_eq!(send_tag(&app, &app.sessions[0]).as_deref(), Some("steer"));
+        assert_eq!(send_tag(&app.sessions[0]).as_deref(), Some("steer"));
     }
 }

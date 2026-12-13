@@ -101,7 +101,7 @@ pub use provider::{CompletionRequest, Provider, ProviderEvent, ProviderStream, T
 pub use providers::{PROVIDER_PRESETS, ProviderPreset, provider_preset};
 pub use rules::RuleBook;
 pub use runtime::{BotControl, PendingMessage, Runtime, RuntimeHandle};
-pub use session::SessionRuntime;
+pub use session::{QueuedFollowUp, SessionRuntime};
 pub use skills::{Skill, SkillRegistry};
 pub use tickets::TicketManager;
 pub use tools::{Tool, ToolContext, ToolOutput, ToolRegistry};

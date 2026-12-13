@@ -163,6 +163,31 @@ async fn queueing_on_an_idle_session_starts_the_turn_instead_of_stranding_it() {
     );
 }
 
+/// `/queue` → edit on a waiting steer must rewrite it. Routing the edit through `steer()`
+/// appended `\n` + the new text to the old instruction, so the operator's correction ran
+/// as two concatenated instructions instead of the one they typed.
+#[tokio::test]
+async fn editing_a_pending_steer_replaces_it_instead_of_appending() {
+    let dir = tempfile::tempdir().unwrap();
+    let _home = isolated_home(dir.path());
+    let runtime = Runtime::start(config_for(dir.path())).await.unwrap();
+    let handle = runtime.handle();
+    let id = handle.snapshot().sessions[0].id.clone();
+
+    let session = handle.inner.session(&id).expect("the session exists");
+    session.steer("first instruction".into());
+
+    handle
+        .pending_update(&id, "steer", "second instruction".into())
+        .expect("the steer target exists");
+
+    assert_eq!(
+        session.pending_steer().as_deref(),
+        Some("second instruction"),
+        "an edit rewrites the pending steer; it does not append to it"
+    );
+}
+
 #[tokio::test]
 async fn an_endpoint_switch_is_saved_and_keeps_the_model_that_was_chosen() {
     let dir = tempfile::tempdir().unwrap();

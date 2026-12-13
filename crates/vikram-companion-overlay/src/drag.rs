@@ -78,13 +78,14 @@ pub fn sphere_input(panel_size: (u32, u32), sphere_side: u32, radius: f64) -> Re
         side,
         side,
     );
-    // The bubble's tail hangs into the top of the sphere's square; the input rect stops below it.
-    let below_tail = Rect::new(
-        frame.x,
-        frame.y + f64::from(panel::TAIL_REACH),
-        frame.w,
-        (frame.h - f64::from(panel::TAIL_REACH)).max(0.0),
-    );
+    // The bubble's tail hangs into the top of the globe itself — the frame's centre minus the
+    // radius, plus the tail's reach into it; the input rect stops below that mark. The frame
+    // centre is the globe's centre by construction (the renderer draws the globe centred), so
+    // this needs no headroom figure of its own and stays right however much HUD room the
+    // frame carries above the globe.
+    let tail_y = (frame.y + frame.h / 2.0 - radius + f64::from(panel::TAIL_REACH))
+        .clamp(frame.y, frame.bottom());
+    let below_tail = Rect::new(frame.x, tail_y, frame.w, (frame.bottom() - tail_y).max(0.0));
     intersect(centred, below_tail).rounded()
 }
 
@@ -120,9 +121,10 @@ pub fn bubble_rect(bubble: Rect, panel_size: (u32, u32)) -> Rect {
 ///
 /// With no pointer bound the sphere takes no input at all (there is nothing that could act on a
 /// press), but the bubble, the close cross and the menu rows are still stated, as they always
-/// were. While `dragging` the whole panel is one rect: the hand leaves the sphere's small rect
-/// within a few pixels, and a compositor that routes motion by input region would otherwise stop
-/// sending it. The menu rows join only while the menu is visible.
+/// were. While `dragging` (or `drawing`, the draw-to-talk stroke) the whole panel is one rect:
+/// the hand leaves the sphere's small rect within a few pixels, and a compositor that routes
+/// motion by input region would otherwise stop sending it. The menu rows join only while the
+/// menu is visible.
 #[derive(Clone, Debug)]
 pub struct RegionSpec<'a> {
     pub panel_size: (u32, u32),
@@ -131,6 +133,9 @@ pub struct RegionSpec<'a> {
     pub lift: i32,
     pub has_pointer: bool,
     pub dragging: bool,
+    /// Draw-to-talk is armed: the operator may press anywhere on the panel to start a stroke,
+    /// so the whole panel takes input exactly as it does for a drag.
+    pub drawing: bool,
     pub menu_visible: bool,
     pub bubble: Option<Rect>,
     pub card_close: Option<Rect>,
@@ -142,7 +147,7 @@ pub struct RegionSpec<'a> {
 pub fn region_rects(spec: &RegionSpec<'_>) -> Vec<Rect> {
     let mut rects = Vec::new();
     if spec.has_pointer {
-        if spec.dragging {
+        if spec.dragging || spec.drawing {
             rects.push(Rect::new(
                 0.0,
                 0.0,
@@ -400,9 +405,12 @@ mod tests {
             frame.centre().x,
             "the grab area is centred on the sphere"
         );
+        // The clip cuts the disc at the globe's top plus the tail's reach: the disc's margin
+        // above the limb (GRAB_MARGIN) plus the reach into it, halved onto the centre.
+        let nudge = (GRAB_MARGIN + f64::from(panel::TAIL_REACH)) / 2.0;
         assert!(
-            (centre.y - frame.centre().y).abs() <= f64::from(panel::TAIL_REACH) / 2.0,
-            "the tail clip may only nudge the box down the sphere's own square, got {input:?}"
+            (centre.y - frame.centre().y - nudge).abs() <= 1.0,
+            "the tail clip nudges the box down by the margin-plus-reach half, got {input:?}"
         );
         for unit in [90.0, 180.0, 340.0, 700.0, 1500.0] {
             let side = crate::window_side(unit, None);
@@ -458,6 +466,7 @@ mod tests {
                     title: "PLAN 2/3",
                     steps: &steps,
                 }),
+                ink: &[],
             },
         );
         let input = sphere_input(PANEL, side(), radius());
@@ -522,6 +531,7 @@ mod tests {
             lift: 0,
             has_pointer: true,
             dragging: false,
+            drawing: false,
             menu_visible,
             bubble,
             card_close: None,
@@ -568,6 +578,19 @@ mod tests {
             }),
             Vec::<Rect>::new(),
             "no pointer and nothing drawn interactive: an empty region"
+        );
+    }
+
+    #[test]
+    fn drawing_states_the_whole_panel_like_a_drag() {
+        let rects = region_rects(&RegionSpec {
+            drawing: true,
+            ..region_spec(None, false, &[])
+        });
+        assert_eq!(
+            rects,
+            vec![Rect::new(0.0, 0.0, f64::from(PANEL.0), f64::from(PANEL.1))],
+            "a stroke can start anywhere on the panel: {rects:?}"
         );
     }
 

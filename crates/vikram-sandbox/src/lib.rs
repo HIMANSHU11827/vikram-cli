@@ -1750,29 +1750,40 @@ fn extract_endpoint(stderr: &str) -> (Option<String>, Option<u16>) {
 
 fn rewrap<S: Into<String>>(cmd: &mut Command, wrapper: &str, preargs: Vec<S>) {
     let previous = std::mem::replace(cmd, Command::new(wrapper));
-    let program_ok = previous.get_program().to_str().map(str::to_owned);
+    // The program stays an `OsString`: a non-UTF-8 path used to restore the *unsandboxed*
+    // command, which ran with full host access while the caller believed it was wrapped.
+    let program = previous.get_program().to_os_string();
     let args: Vec<std::ffi::OsString> = previous.get_args().map(|a| a.to_os_string()).collect();
     let dir = previous.get_current_dir().map(|d| d.to_path_buf());
+    let envs: Vec<(std::ffi::OsString, Option<std::ffi::OsString>)> = previous
+        .get_envs()
+        .map(|(key, value)| (key.to_os_string(), value.map(std::ffi::OsStr::to_os_string)))
+        .collect();
 
     let new_cmd = cmd;
     for arg in preargs {
         new_cmd.arg(arg.into());
     }
-    match program_ok {
-        Some(program) => {
-            new_cmd.arg(program);
-        }
-        None => {
-            *new_cmd = previous;
-            return;
-        }
-    }
+    new_cmd.arg(program);
     for arg in args {
         new_cmd.arg(arg);
     }
-    if let Some(dir) = dir
-        && dir.to_str().is_some()
-    {
+    // Environment set before wrapping belongs to the child command, not the wrapper: under
+    // Seatbelt the wrapper execs the child in place, so dropping these both lost caller intent
+    // (`env_clear` + an allowlist in `git`) and leaked the runtime's full environment — provider
+    // keys included — to every sandboxed command. Under bwrap `--clearenv` still filters them,
+    // which is the passthrough list's job.
+    for (key, value) in envs {
+        match value {
+            Some(value) => {
+                new_cmd.env(key, value);
+            }
+            None => {
+                new_cmd.env_remove(key);
+            }
+        }
+    }
+    if let Some(dir) = dir {
         new_cmd.current_dir(dir);
     }
 }

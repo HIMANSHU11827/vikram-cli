@@ -55,7 +55,7 @@ own result message in call order, and the whole round counts as one step.
 
 ## Tool surface
 
-179 built-ins are registered; `specs_for_mode` decides what the model is told exists. The gate is
+180 built-ins are registered; `specs_for_mode` decides what the model is told exists. The gate is
 a posture filter (plan keeps reads plus `update_plan`; unattended drops interactive and destructive
 tools), then family admission (`tools/families.rs`): `Core` is always sent; `CodeIntelligence`,
 `Desktop`, `Plugins`, `Messaging`+`Remote` and `Media` are opened by detected facts; `Fs`, `Search`,

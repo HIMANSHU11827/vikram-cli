@@ -1241,14 +1241,24 @@ fn parse_discord_message(payload: &Value, allowed_roles: &[String]) -> Option<Me
         .map(str::to_owned);
     event.raw_message = Some(payload.clone());
     for attachment in attachments {
+        // `media_types`/`media_filenames` are index-parallel to `media_urls`, so a missing
+        // field pads with `""` rather than shifting the next attachment's metadata.
         if let Some(url) = attachment.get("url").and_then(Value::as_str) {
             event.media_urls.push(url.to_string());
-        }
-        if let Some(kind) = attachment.get("content_type").and_then(Value::as_str) {
-            event.media_types.push(kind.to_string());
-        }
-        if let Some(name) = attachment.get("filename").and_then(Value::as_str) {
-            event.media_filenames.push(name.to_string());
+            event.media_types.push(
+                attachment
+                    .get("content_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            );
+            event.media_filenames.push(
+                attachment
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            );
         }
     }
     Some(event)
@@ -2830,6 +2840,24 @@ mod gateway_tests {
         assert_eq!(second.source.chat_type, "dm");
         assert_eq!(second.text, "dm text");
         assert_eq!(gateway.seq.load(Ordering::Relaxed), 7);
+    }
+
+    #[tokio::test]
+    async fn attachment_metadata_stays_index_parallel_when_fields_are_missing() {
+        // `media_types`/`media_filenames` are parallel to `media_urls`: an attachment without a
+        // content type or filename pads with `""` instead of shifting the next one's metadata.
+        let (gateway, _) = gateway(vec![json!({"op": 0, "t": "MESSAGE_CREATE", "s": 1, "d": {
+            "id": "m1", "channel_id": "C1", "content": "files",
+            "author": {"id": "U1", "username": "Asha"},
+            "attachments": [
+                {"url": "https://cdn/a.png"},
+                {"url": "https://cdn/b.png", "content_type": "image/png", "filename": "b.png"}
+            ]
+        }})]);
+        let event = gateway.next_event().await.unwrap().expect("event");
+        assert_eq!(event.media_urls.len(), 2);
+        assert_eq!(event.media_types, vec!["", "image/png"]);
+        assert_eq!(event.media_filenames, vec!["", "b.png"]);
     }
 
     #[tokio::test]

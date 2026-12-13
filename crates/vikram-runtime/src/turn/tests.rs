@@ -5505,6 +5505,124 @@ async fn a_served_session_override_is_used_as_chosen() {
     );
 }
 
+/// A model pinned for one submit rides that turn's requests only: the runtime's live model, the
+/// session's own model and the next ordinary turn all stay where they were, and the turn's usage
+/// is metered under the model that actually served it.
+#[tokio::test]
+async fn a_pinned_model_applies_to_one_turn_only() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let _home = isolated_home(dir.path());
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ProviderEvent::TextDelta("pinned answer".into()), finished()],
+        vec![
+            ProviderEvent::TextDelta("ordinary answer".into()),
+            finished(),
+        ],
+    ]));
+    let runtime = Runtime::start_with_provider(
+        config_for(dir.path()),
+        Arc::clone(&provider) as Arc<dyn Provider>,
+    )
+    .await
+    .expect("runtime starts");
+    let handle = runtime.handle();
+    let id = handle
+        .create_session(Some("Pinned probe".into()))
+        .expect("the session is created");
+    let session_model_before = handle
+        .inner
+        .session(&id)
+        .expect("the session exists")
+        .model();
+    serve_models(&handle, &["test-model", "pinned-model"]);
+    let mut events = handle.events();
+    handle
+        .submit_with_model(&id, "run pinned".into(), Some("pinned-model".into()))
+        .expect("the pinned turn is accepted");
+    drain_turn(&mut events).await;
+    assert_eq!(
+        provider.models(),
+        vec!["pinned-model".to_owned()],
+        "the pinned model rides the request"
+    );
+    assert_eq!(
+        handle.inner.model(),
+        "test-model",
+        "the runtime's live model is not switched by a one-turn pin"
+    );
+    assert_eq!(
+        handle
+            .inner
+            .session(&id)
+            .expect("the session exists")
+            .model(),
+        session_model_before,
+        "the session's own model is not rewritten by a one-turn pin"
+    );
+    let usage = handle.inner.store.list_usage(&id).expect("usage is read");
+    assert!(
+        usage.iter().any(|row| row.model == "pinned-model"),
+        "the turn is metered under the model that served it: {usage:?}"
+    );
+
+    handle
+        .submit(&id, "run ordinary".into())
+        .expect("the next turn is accepted");
+    drain_turn(&mut events).await;
+    assert_eq!(
+        provider.models(),
+        vec!["pinned-model".to_owned(), "test-model".to_owned()],
+        "the pin does not leak into the next turn"
+    );
+}
+
+/// A pin submitted behind a running turn is queued with its text, so the follow-up that drains
+/// when the slot frees still runs on the pinned model — and only that follow-up.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn a_queued_follow_up_keeps_its_pinned_model() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let _home = isolated_home(dir.path());
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![
+        ProviderEvent::TextDelta("queued answer".into()),
+        finished(),
+    ]]));
+    let runtime = Runtime::start_with_provider(
+        config_for(dir.path()),
+        Arc::clone(&provider) as Arc<dyn Provider>,
+    )
+    .await
+    .expect("runtime starts");
+    let handle = runtime.handle();
+    let id = handle
+        .create_session(Some("Queued pin probe".into()))
+        .expect("the session is created");
+    let live = handle.inner.session(&id).expect("the session exists");
+    serve_models(&handle, &["test-model", "pinned-model"]);
+    assert!(live.claim_turn(), "the turn slot is held by a running turn");
+    let mut events = handle.events();
+    handle
+        .submit_with_model(&id, "run queued".into(), Some("pinned-model".into()))
+        .expect("the queued turn is accepted");
+    assert_eq!(
+        live.queue_len(),
+        1,
+        "the pinned submit queued behind the turn"
+    );
+    drain_follow_up(&handle.inner, &live, None);
+    drain_turn(&mut events).await;
+    assert_eq!(
+        provider.models(),
+        vec!["pinned-model".to_owned()],
+        "the drained follow-up kept its pin"
+    );
+    assert_eq!(
+        handle.inner.model(),
+        "test-model",
+        "the live model never moved"
+    );
+}
+
 #[tokio::test]
 async fn a_session_routes_on_its_own_last_task_not_another_sessions() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -6302,9 +6420,10 @@ async fn a_strict_verification_failure_is_surfaced_with_the_unmet_expectation() 
 
 // ---- an automatic repair of a failed verification -----------------------------------------
 
-/// A `verify` that fails with the full report `verify.rs` renders: the verdict line, then the
-/// JSON carrying the repair instruction the turn reads back. Each call pops the next report, so
-/// one turn can be driven through two distinct failures.
+/// A `verify` that fails with the full report `verify.rs` renders: the verdict line, the JSON
+/// carrying the repair instruction the turn reads back, then the expectations tally line that
+/// always follows it. Each call pops the next report, so one turn can be driven through two
+/// distinct failures.
 struct RepairVerifyStub {
     reports: Mutex<VecDeque<(String, bool)>>,
 }
@@ -6363,7 +6482,7 @@ fn failed_verify_report(step: &str, kind: &str, file: &str) -> String {
              error[E0425]: cannot find value `x` in this scope\n  --> {file}:4:5"
     );
     format!(
-        "verify: FAIL step={step} kind={kind}\n{}",
+        "verify: FAIL step={step} kind={kind}\n{}\nverify.expectations {{\"declared\":0,\"unmet\":0}}",
         serde_json::json!({
             "ok": false,
             "strict": true,
@@ -11562,5 +11681,243 @@ async fn a_wrong_typed_argument_is_refused_before_the_tool_runs() {
         runs.load(std::sync::atomic::Ordering::SeqCst),
         0,
         "the tool body never ran"
+    );
+}
+
+// ---- audit regressions: evidence marks, held answers, queue hand-off, operator state ------
+
+/// A `shell.run "cargo test"` is verification evidence through its claim even though it is
+/// not one of the named check tools. A pass after an edit must clear the unverified mark the
+/// same way `verify` does — the mark and `evidence_since_edit` are two readings of one fact,
+/// and a command check that set only one left the prefix line disagreeing with the gate.
+#[tokio::test]
+async fn a_passing_command_check_clears_the_unverified_mark() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let _home = isolated_home(dir.path());
+    let runtime = Runtime::start_with_provider(
+        config_for(dir.path()),
+        Arc::new(ScriptedProvider::new(vec![])),
+    )
+    .await
+    .expect("runtime starts");
+    let handle = runtime.handle();
+    let session = named_session(&handle);
+    let live = handle.inner.session(&session).expect("live session");
+    let turn = TurnId::generate();
+
+    let write = ToolCall::new("fs.write", serde_json::json!({"path": "src/lib.rs"}));
+    record_tree_work(
+        &handle.inner,
+        &live,
+        &turn,
+        std::slice::from_ref(&write),
+        &[("wrote it".to_owned(), true)],
+    );
+    assert!(
+        session_tree_unverified(&session),
+        "the edit leaves the tree unverified"
+    );
+
+    let check = ToolCall::new("shell.run", serde_json::json!({"command": "cargo test"}));
+    record_tree_work(
+        &handle.inner,
+        &live,
+        &turn,
+        std::slice::from_ref(&check),
+        &[("tests passed".to_owned(), true)],
+    );
+    assert!(
+        has_evidence_since_last_edit(&session),
+        "the passing check supports the edit"
+    );
+    assert!(
+        !session_tree_unverified(&session),
+        "a passing command check is evidence the tree was verified"
+    );
+}
+
+/// Round one truncates mid-answer; every later round never speaks, so the turn sits inside
+/// the automatic "continue" — partial already committed — when the cancel lands.
+struct TruncateThenPendingProvider {
+    rounds: Mutex<usize>,
+}
+
+impl TruncateThenPendingProvider {
+    fn new() -> Self {
+        Self {
+            rounds: Mutex::new(0),
+        }
+    }
+
+    fn rounds(&self) -> usize {
+        *self.rounds.lock().expect("rounds lock")
+    }
+}
+
+impl Provider for TruncateThenPendingProvider {
+    fn name(&self) -> &str {
+        "truncate-then-pending"
+    }
+
+    fn model(&self) -> &str {
+        "test-model"
+    }
+
+    fn context_window(&self) -> Option<u64> {
+        Some(8192)
+    }
+
+    fn stream(&self, _request: CompletionRequest) -> ProviderStream {
+        let round = {
+            let mut rounds = self.rounds.lock().expect("rounds lock");
+            *rounds += 1;
+            *rounds
+        };
+        if round == 1 {
+            Box::pin(futures_util::stream::iter(vec![
+                Ok(ProviderEvent::TextDelta("half an ans".into())),
+                Ok(finished_with(StopReason::MaxTokens)),
+            ]))
+        } else {
+            Box::pin(futures_util::stream::pending::<
+                Result<ProviderEvent, VikramError>,
+            >())
+        }
+    }
+}
+
+/// The truncation "continue" commits the partial answer before asking for the rest. If the
+/// turn then exits early — here a cancel while the continue round is still waiting — the
+/// committed text must not be committed a second time as the held answer.
+#[tokio::test]
+async fn a_cancel_during_a_truncation_continue_does_not_commit_the_partial_twice() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let _home = isolated_home(dir.path());
+    let provider = Arc::new(TruncateThenPendingProvider::new());
+    let model: Arc<dyn Provider> = provider.clone();
+    let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
+        .await
+        .expect("runtime starts");
+    let handle = runtime.handle();
+    let mut events = handle.events();
+    let session = named_session(&handle);
+    handle
+        .submit(&session, "explain the parser".into())
+        .expect("the turn is accepted");
+
+    // Round one truncated and was committed; round two is the pending stream the cancel
+    // interrupts. Poll the counter rather than guessing a startup delay.
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while provider.rounds() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the truncation continue round never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    handle.cancel(&session).expect("the stop is accepted");
+    run_to_end(&mut events).await;
+
+    let messages = handle
+        .inner
+        .session(&session)
+        .expect("the session survives the turn")
+        .messages();
+    let partials = messages
+        .iter()
+        .filter(|message| {
+            message.role == Role::Assistant && message.text_body().contains("half an ans")
+        })
+        .count();
+    assert_eq!(
+        partials, 1,
+        "the truncated partial is committed once, not once per exit path: {messages:?}"
+    );
+}
+
+/// A steer demoted at turn end goes to the back of the follow-up queue. When that queue is
+/// already full the instruction must survive — as the pending steer the next turn picks up —
+/// rather than being dropped by a bare `enqueue`.
+#[tokio::test]
+async fn a_demoted_steer_survives_a_full_follow_up_queue() {
+    const STEER: &str = "also check the docs";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let _home = isolated_home(dir.path());
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![
+        ProviderEvent::TextDelta("done".into()),
+        finished(),
+    ]]));
+    let model: Arc<dyn Provider> = provider.clone();
+    let runtime = Runtime::start_with_provider(config_for(dir.path()), model)
+        .await
+        .expect("runtime starts");
+    let handle = runtime.handle();
+    let mut events = handle.events();
+    let session = named_session(&handle);
+    let live = handle.inner.session(&session).expect("live session");
+    for index in 0..SessionRuntime::MAX_QUEUED_FOLLOW_UPS {
+        assert!(
+            live.enqueue(format!("queued {index}")).is_some(),
+            "the queue fills exactly"
+        );
+    }
+    handle
+        .submit(&session, "say done".into())
+        .expect("the turn is accepted");
+    live.steer(STEER.into());
+    run_to_end(&mut events).await;
+
+    // The demotion ran before the turn finished. The follow-up it spawned may already have
+    // re-demoted the steer into the (now non-full) queue, so either resting place proves the
+    // text survived; pre-fix it was gone from both.
+    let preserved = live.pending_steer().as_deref() == Some(STEER)
+        || live.queue_items().iter().any(|item| item == STEER);
+    assert!(
+        preserved,
+        "the steer text must not be lost when the queue is full: pending={:?} queue={:?}",
+        live.pending_steer(),
+        live.queue_items()
+    );
+}
+
+/// An operator `!` borrows turn state only while no turn owns it. The guard restores the
+/// pre-call state on exit — unless a turn claimed the slot while the call ran, in which case
+/// the live turn owns the state and restoring `Idle` would mark it finished early.
+#[tokio::test]
+async fn an_operator_turn_restore_yields_to_a_claimed_turn() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let _home = isolated_home(dir.path());
+    let runtime = Runtime::start_with_provider(
+        config_for(dir.path()),
+        Arc::new(ScriptedProvider::new(vec![])),
+    )
+    .await
+    .expect("runtime starts");
+    let handle = runtime.handle();
+    let session = named_session(&handle);
+    let live = handle.inner.session(&session).expect("live session");
+
+    live.set_turn(TurnState::Streaming);
+    live.claim_turn();
+    drop(OperatorTurnRestore {
+        session: Arc::clone(&live),
+        prior: TurnState::Idle,
+    });
+    assert_eq!(
+        live.turn(),
+        TurnState::Streaming,
+        "a claimed turn keeps its state"
+    );
+
+    live.release_turn();
+    live.set_turn(TurnState::Tooling);
+    drop(OperatorTurnRestore {
+        session: Arc::clone(&live),
+        prior: TurnState::Idle,
+    });
+    assert_eq!(
+        live.turn(),
+        TurnState::Idle,
+        "with no turn running the borrowed state is handed back"
     );
 }

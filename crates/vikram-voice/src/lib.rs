@@ -401,6 +401,15 @@ pub struct VoiceConfig {
     /// on open speakers the microphone hears the reply itself, which no energy gate can
     /// tell from the operator — headphones are the honest use. Default off.
     pub barge_in: bool,
+    /// Wake-word gating (companion ears only): when on, an utterance is submitted only
+    /// if it starts with [`Self::wake_word`] (after an optional hey/hi/ok/okay), or it
+    /// follows a bare wake phrase in the next take. Default off, so the companion keeps
+    /// its always-on behaviour until the operator opts in.
+    pub wake_enabled: bool,
+    /// The wake phrase, matched case-insensitively as whole words at the start of an
+    /// utterance. `"vikram"` by default; may be a longer phrase such as
+    /// `"assistant vikram"`. Must be non-blank while [`Self::wake_enabled`] is on.
+    pub wake_word: String,
     /// Input device name, matched case-insensitively against cpal's list. None = default.
     pub input_device: Option<String>,
     /// Output device name. None = default.
@@ -456,6 +465,8 @@ impl Default for VoiceConfig {
             min_speech_ms: 250,
             floor_ratio: 2.5,
             barge_in: false,
+            wake_enabled: false,
+            wake_word: "vikram".into(),
             input_device: None,
             output_device: None,
         }
@@ -603,6 +614,13 @@ impl VoiceConfig {
                     "tts_language `{language}` contains whitespace; use an espeak voice tag like en-gb"
                 )));
             }
+        }
+        if self.wake_enabled && self.wake_word.trim().is_empty() {
+            return Err(VoiceError::Config(
+                "wake_word is empty while wake_enabled is on; name the phrase that wakes \
+                 the companion ears, or turn wake_enabled off"
+                    .into(),
+            ));
         }
         Ok(())
     }
@@ -1418,6 +1436,57 @@ mod tests {
     fn an_older_voice_json_gets_the_webspeech_default() {
         let config: VoiceConfig = serde_json::from_str(r#"{"stt_provider": "local"}"#).unwrap();
         assert_eq!(config.webspeech_timeout_ms, 60_000);
+    }
+
+    #[test]
+    fn wake_gating_is_off_and_named_vikram_by_default() {
+        let config = VoiceConfig::default();
+        assert!(
+            !config.wake_enabled,
+            "always-on ears stay the default until the operator opts in"
+        );
+        assert_eq!(config.wake_word, "vikram");
+        config.validate().expect("the defaults are valid");
+
+        let older: VoiceConfig = serde_json::from_str(r#"{"enabled": true}"#).unwrap();
+        assert!(!older.wake_enabled, "an older voice.json inherits wake off");
+        assert_eq!(older.wake_word, "vikram", "and the vikram wake phrase");
+    }
+
+    #[test]
+    fn the_wake_settings_round_trip_through_the_config_file() {
+        let config = VoiceConfig {
+            wake_enabled: true,
+            wake_word: "assistant".into(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains("\"wake_enabled\":true"), "{json}");
+        assert!(json.contains("\"wake_word\":\"assistant\""), "{json}");
+        let parsed: VoiceConfig = serde_json::from_str(&json).unwrap();
+        assert!(parsed.wake_enabled);
+        assert_eq!(parsed.wake_word, "assistant");
+        parsed.validate().expect("a named wake phrase is valid");
+    }
+
+    #[test]
+    fn an_enabled_wake_word_must_not_be_blank() {
+        let blank = VoiceConfig {
+            wake_enabled: true,
+            wake_word: "  ".into(),
+            ..Default::default()
+        };
+        let err = blank.validate().unwrap_err().to_string();
+        assert!(err.contains("wake_word"), "{err}");
+
+        let off_and_blank = VoiceConfig {
+            wake_enabled: false,
+            wake_word: String::new(),
+            ..Default::default()
+        };
+        off_and_blank
+            .validate()
+            .expect("a disabled gate does not brick an older file");
     }
 
     #[test]

@@ -1,7 +1,14 @@
 # The companion on the desktop
 
-**Implemented** — the overlay renders, toggles, drags, pins and follows a live event feed today; what this doc must not claim is a presence session, liveness-aware behaviour inside the sphere, or proactive turns, none of which exist.
-> Verified against `101895d` on 2026-11-27.
+**Implemented** — the overlay renders, toggles, drags, pins and follows a live event feed today, and
+`vikram companion`'s ears, speaker and composer all resolve turns into the durable presence session
+(the same binding the TUI, gateway DMs and event-driven daemon jobs use). What it still must not
+claim: liveness-aware behaviour inside the sphere (the overlay's idle clock is a rendering timer,
+not the daemon's awake/dozing/asleep state), or live proactive speech — a daemon-originated turn
+lands in the presence session's journal, but its events are not on the companion's own bus, so the
+sphere does not reliably animate or speak it as it happens.
+> Verified against the working tree on 2026-12-13 (post-`a3aca5e`, with the JARVIS-behaviour slice
+> described below).
 
 Two crates make the desktop presence: `crates/vikram-companion` draws the sphere into an in-memory
 RGBA8 buffer (pure `std`, no GPU, no display, no `unsafe`), and `crates/vikram-companion-overlay`
@@ -40,7 +47,8 @@ other.
 ```
 vikram companion [--mode docked|cursor] [--entrance materialize|crt|drop|none]
                  [--connect <ws-url>] [--reset-pin] [--with-tui] [--toggle]
-                 [--unit N] [--size PX] [--exit-after-secs N]
+                 [--unit N] [--size PX] [--form sphere|cursor] [--small]
+                 [--exit-after-secs N]
 ```
 
 | Flag | What it does |
@@ -54,7 +62,24 @@ vikram companion [--mode docked|cursor] [--entrance materialize|crt|drop|none]
 | `--toggle` | Show the companion, or take the one on screen away, and exit — for an external keybind. The TUI does not use it: `Ctrl+J` calls `settings::set_companion` in-process (`crates/vikram-cli/src/terminal.rs:173-188`). |
 | `--unit N` | Renderer unit, which sets the sphere radius (default 340). |
 | `--size PX` | Side of the square window, overriding the renderer's own sizing. |
+| `--form sphere\|cursor` | The body drawn in the frame: the globe, or the small HUD reticle. Placement (`--mode`) is separate. The reticle draws no emote, readout or entrance. |
+| `--small` | Draw the body at half size. Not the window `--size`. |
+| `--output NAME_OR_INDEX` | Draw on this monitor (name like `HDMI-A-1`, or 0-based index), chosen at startup and followed across hot-plug while that output exists. Unset: the compositor picks. |
+| `--tray` | Put a system tray icon up (Show/Hide sphere, Quit). Best effort: no StatusNotifier host, no tray, same run. Not in `--with-tui`. |
 | `--exit-after-secs N` | Stop after N seconds — a smoke run that proves the surface came up. |
+
+Keybinds (Hyprland examples; any compositor binder works the same way):
+
+```ini
+bind = SUPER, C, exec, vikram companion --toggle   # show the idle sphere, or take it away
+bind = SUPER, V, exec, vikram companion --talk     # arm one addressed utterance (needs a running ears companion)
+bind = SUPER SHIFT, C, exec, vikram companion      # launch the full companion (ears + speaker)
+```
+
+`--talk` toggles push-to-talk in the already-running companion over a local socket
+(`$VIKRAM_HOME/companion/talk.sock`); with no companion listening it says so and exits nonzero.
+`--toggle` draws the docked sphere detached with no feed of its own (idle animation only) or
+takes down whichever sphere is on screen, whoever started it.
 
 The overlay **binary** (`vikram-companion-overlay`) is still runnable on its own, which is how you
 work on the surface in isolation. The same command is built into `vikram` behind the hidden
@@ -79,6 +104,11 @@ environment only — never in the command line, never printed
 server. The choice is saved as `companion` in `config.json`, so the next `vikram` brings it back on
 its own; a launch that cannot start it says why in one line and leaves the setting `off`.
 
+Two companion rows sit beside it: **companion form** (sphere/cursor reticle) and **companion
+small** (on/off). They persist the same way and are passed to the spawned overlay as `--form` /
+`--small`; flipping either while a sphere is on screen respawns it live with the new body (on an
+attached runtime there is no local handle to respawn through, so it applies at the next launch).
+
 The same state is reachable from the CLI, which is what scripts should use:
 
 ```sh
@@ -98,6 +128,9 @@ appears above it with two rows:
   the line to the presence session, `Esc` closes it and gives the keyboard back to your app.
 - **Look at screen** — captures the current screen once with `grim` and sends it with "tell me what
   you see". Nothing is written to disk, and the row only appears when `grim` is on `PATH`.
+- **Ask about area** — arms drawing: drag on the panel to circle a region (ink shows as you draw;
+  a tap cancels), release sends that exact rectangle through `grim -g` as an image turn asking
+  what is in it. Also only when `grim` is on `PATH`.
 - **Stop turn** — cancels the turn currently running in that session.
 
 While the runtime is blocked on an approval, the card becomes **Allow** / **Deny** / **Stop turn**
@@ -134,9 +167,38 @@ binary follow somebody else's feed, so they are read-only and show no menu.
 - **Auto-hide (opt-in, standalone binary).** With `--auto-hide`, 1.5 s with nothing happening fades
   the presence out; the next event brings it back. The surface stays mapped and transparent, so
   nothing flickers.
-- **Reactions.** A successful tool bounces the sphere; a failed or cancelled turn dims the panel for
-  120 ms. Moods change the sphere's motion, level and heart as events stream in — they never change
-  the palette.
+- **Reactions.** Moods change the sphere's motion, level and heart as events stream in — they never
+  change the palette. The bridge projection (`bridge.rs`) is: streaming/tool work is *thinking*;
+  a **completed** turn celebrates briefly (the hype act: fast spin, deep ripple, bigger heart); a
+  failed, refused, budget-spent or cancelled turn is briefly upset; a truncated answer is briefly
+  tired; an approval or question holds upset until a human answers (a second block while the first
+  is still held shouts — wide-eyed, still held); a withdrawn stream is dizzy for a moment; thirty
+  seconds of stream quiet falls sleepy. Reaction glyphs are reserved for the moments that earn them
+  (approval/question `?` held until answered, celebration `*`, error `x`, tired `-`); ordinary
+  thinking/streaming carries no glyph. For big moments, a HUD readout panel above the globe (heart,
+  alarm, clock) opens, scans and times itself out after 2.8 s (`readout.rs` in the renderer).
+- **Voice-driven globe.** The sphere ripples with *real* audio now, not a raised flag: playback RMS
+  from the cpal player (through a smoothing pump with a floor during synthesis, and a synthesised
+  wobble on the raw-PCM path that reports no level) moves `speaking`, and the ears' per-chunk RMS
+  moves `listening`. The globe also *looks at the pointer* — yaw, pitch and heart offset follow the
+  compositor's cursor against the sphere's centre — and a mood change earns a squash-and-stretch
+  impulse that settles over a couple of seconds. While a turn thinks with nothing said yet, the
+  bubble carries cycling thought dots until the first streamed characters replace them.
+- **Wake word (opt-in).** With `wake_enabled` on in the voice config, the ears submit only an
+  utterance that starts with the wake phrase (`wake_word`, default `vikram`, optionally after a
+  hey/hi/okay) — or the one take after a bare wake phrase, which arms a single addressed reply.
+  A wake phrase heard in a live partial caption mid-take latches the take as addressed even if
+  the finished transcript drops the greeting. Off by default: the ears keep their always-on
+  behaviour until the operator opts in. Matching is whole-word; speech heard over the sphere's
+  own voice never reaches the gate. After a spoken reply that ends with a question, the ears
+  stay addressed for a 60-second follow-up window, so the answer needs no wake phrase.
+- **Act sounds.** Short synthesized tones ride the speaker: a rising chime when a turn completes,
+  a low buzz on errors and failed tools, a soft ping when an approval waits — rate-limited to one
+  per 1.5 s, through the same playback path (and ears gate) as speech.
+- **Headroom for the HUD stack.** The automatic sphere frame leaves room above the globe for the
+  emote glyph and readout panel (`sphere_headroom` in the overlay crate — per side, because the
+  globe is centred in its frame), and the bubble anchors to the measured top of the whole stack
+  rather than the frame's top edge, so the bubble rests on the readout when one is open.
 - **Click-through except the interactive parts.** The `.wl_region` input region is the sphere's
   grab disc (its radius plus a 6 px margin, the top 12 px clipped so the bubble tail stays
   click-through) plus, while they are drawn, the menu rows, the bubble and the card's close cross.
@@ -152,28 +214,56 @@ binary follow somebody else's feed, so they are read-only and show no menu.
   and other scripts render as spaces rather than tofu; a glyph table for them would be far larger
   than the panel's budget.
 - **Audio needs `vikram companion`.** The voice envelopes are fed by that command, which owns the
-  microphone and speaker, so the equalizer moves and the menu can offer Stop turn & speech. A
+  microphone and speaker: live playback RMS drives the globe's ripple and the bubble's equalizer,
+  and the ears' chunk RMS drives its listening level, so the menu can offer Stop turn & speech. A
   `--connect` run and the standalone `vikram-companion-overlay` binary take no audio and draw a
-  flat equalizer.
+  flat equalizer. The companion speaker sentence-streams each committed reply (the first sentence
+  is audible while the rest synthesizes), like the TUI's speaker.
+- **A restored sphere brings its voice.** The sphere the TUI started last session comes back on
+  the next launch (the overlay is a sight-only process), and the terminal now claims its voice
+  worker on that restore, exactly as `Ctrl+J` or `/companion on` does — listening and speaking
+  are on without a second `/voice`. Turning the companion off still releases only a worker it
+  claimed; a `/voice` session the operator started stays.
 - **No liveness coupling.** The sphere does not know whether the daemon is awake, dozing or asleep.
   The overlay has its own idle clock (`presence.rs`), which is a rendering timer, not the daemon's
   presence state.
-- **No proactive turns.** Nothing makes the sphere speak unasked; it only animates events the
-  runtime emits.
+- **Proactive turns, partially live.** Event-driven daemon agent jobs that resolve to the presence
+  session now run through the local hub when one is reachable (hub not disabled), so a hub-attached
+  or in-process companion animates and speaks them as they happen; a job's model pin rides that
+  one turn only (never the hub's standing model). Clock jobs and runs with no hub stay
+  journal-only, exactly as before. Approvals during a hub-run proactive turn are refused and
+  questions auto-answered unattended, as on the transient path — the operator's surface may glimpse
+  the prompt for the milliseconds until the deny lands.
+- **No flee.** Clicking the sphere drags/pins it by design, so it does not dart away from clicks
+  the way the reference's buddy does.
+- **Drawn instructions are single-stroke.** The agent's `draw` tool leaves ordered marks (with an
+  optional bubble caption) on the overlay until its turn ends — enough to point at the thing being
+  discussed. With `wait_for_click`, a draw step blocks (30 s) until you click near its marks and
+  returns where you clicked, so steps can sequence off your click; that needs the companion
+  controller in the tool's process (`vikram companion`/`--with-tui`), and clicks only reach the
+  surface inside its panel — marks drawn off-panel cannot be clicked.
+- **Push-to-talk is a command, not a chord.** `vikram companion --talk` toggles one-shot
+  addressed listening in the running companion over a local socket
+  (`$VIKRAM_HOME/companion/talk.sock`) — bind a compositor key to it. There is no global key
+  watching: on Wayland apps cannot snoop chords, and the toggle needs no such permission. It
+  exists only where ears run (`vikram companion` standalone/attached), not in `--with-tui`.
 
 ## Design intent (not behaviour)
 
-- The sphere is a presence, not an assistant surface: no text entry, no buttons, no menu.
+- The sphere is a presence, not an assistant surface: no text entry, no buttons, no menu. (The
+  proximity menu and composer above are the deliberate, narrow exceptions: answering the runtime
+  and typing one line, nothing more.)
 - Moods stand in for the act that would have produced them, because the renderer has no locomotion
-  and no pointer.
+  and no act clock. The pointer half of that gap is closed — the look terms are real — and the
+  bounce arrives as one caller-owned squash impulse, but there is still no performance script.
 - The panel hangs off the sphere's bottom-right corner so docked mode puts the sphere exactly where
   it always was.
 
 ## Verifying it
 
 ```sh
-cargo test -p vikram-companion           # 48 tests, no display needed — verified passing
-cargo test -p vikram-companion-overlay   # 164 tests, mostly pure — verified passing
+cargo test -p vikram-companion           # 66 tests at the time of writing, no display needed
+cargo test -p vikram-companion-overlay   # 235 tests at the time of writing, mostly pure
 cargo run -p vikram-companion-overlay -- --mode docked --exit-after-secs 3
 ```
 

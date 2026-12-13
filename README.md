@@ -37,7 +37,7 @@ what is still missing.
   WhatsApp bridge + Cloud API, email, IRC, Matrix, Mattermost, Signal and more) behind
   per-sender authorization. A daemon runs cron- and event-triggered agent jobs with retries,
   delivery targets, and heartbeats.
-- **A tool surface that admits what it costs** — 179 built-in tools are registered, but a request
+- **A tool surface that admits what it costs** — 180 built-in tools are registered, but a request
   carries **23** by default: a working set of files (`fs.glob/list/read/stat/edit/patch/write`),
   search (`search.text`, `git`, `web.search`), execution (`shell.run`, `verify`), memory
   (`memory.search/save`), output (`output.read/list`), workers (`worker.collect/status`,
@@ -135,7 +135,8 @@ animation. See [`docs/companion.md`](docs/companion.md).
 ## The terminal interface
 
 `vikram` opens a responsive TUI: session tabs, transcript, optional BOTS and HIVE panes, a notice
-row, and a composer with an explicit send mode (`Tab` flips between *queue* and *steer* — the
+row, and a composer with an explicit send mode (while a turn runs `Enter` steers by default like
+OpenCode, `Ctrl+X` then `Enter` queues, and `Tab` flips between *queue* and *steer* — the
 border title always says which is armed).
 
 - **50 slash commands** behind one table — popup, `/help`, and palette read the same list

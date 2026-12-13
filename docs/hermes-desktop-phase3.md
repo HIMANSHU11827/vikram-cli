@@ -331,6 +331,18 @@ platforms under `$VIKRAM_HOME/platforms/`, live gateway status/control
 (`vikram gateway check` stays CLI-only). Same-machine caveat as §1: this
 reads/writes the desktop machine's `$VIKRAM_HOME`, not a remote hub's.
 
+**Update (desktop, host-local, 2026-12-13):** the on/off toggles above are
+now handled in the same module: `PlatformInfo.enabled` and
+`set_enabled(platform, enabled)` mirror the CLI's `GatewayConfig`
+(`crates/vikram-cli/src/gateway_config.rs:429-491`, shape
+`{"platforms": {"<name>": {"enabled": bool}}}` in
+`$VIKRAM_HOME/gateway.json`). Only an explicit `enabled: false` disables a
+platform — `enabled: true` and absence (auto) both report `enabled: true`,
+mirroring `toggle`/`is_disabled` (`:470-478`); `configured` is unchanged.
+Toggle writes preserve other platforms/keys, go through the same atomic
+0600 temp+rename as credential writes, and refuse unknown platforms and a
+corrupt `gateway.json` without touching/overwriting the file.
+
 ### 5b. Webhooks — trigger hooks exist; Hermes-style route CRUD is a GAP
 
 Two different things share the name:

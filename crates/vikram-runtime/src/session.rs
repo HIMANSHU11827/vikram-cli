@@ -181,6 +181,15 @@ impl PostFoldAttachment {
     }
 }
 
+/// One follow-up waiting behind a running turn: its text, and the model its submitter pinned
+/// for that turn alone when it gave one. The pin rides the queue so a drained follow-up runs
+/// on the model it was submitted with; `None` is an ordinary follow-up on the session's model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedFollowUp {
+    pub text: String,
+    pub model: Option<String>,
+}
+
 #[derive(Debug)]
 pub struct SessionRuntime {
     pub id: SessionId,
@@ -199,7 +208,7 @@ pub struct SessionRuntime {
     pub cancel: Mutex<CancellationToken>,
     /// An operator-requested pause on this conversation's turns, honored between steps.
     pub paused: Mutex<bool>,
-    pub queue: Mutex<VecDeque<String>>,
+    pub queue: Mutex<VecDeque<QueuedFollowUp>>,
     /// A pending steer instruction injected at a safe point during a running turn.
     pub steer: Mutex<Option<String>>,
     pub bot: Mutex<Option<BotId>>,
@@ -1185,6 +1194,11 @@ impl SessionRuntime {
 
     /// Enqueue a follow-up, returning the new depth, or `None` when the queue is at the cap.
     pub fn enqueue(&self, text: String) -> Option<usize> {
+        self.enqueue_with_model(text, None)
+    }
+
+    /// Enqueue a follow-up pinned to `model` for its turn alone (see [`QueuedFollowUp`]).
+    pub fn enqueue_with_model(&self, text: String, model: Option<String>) -> Option<usize> {
         let mut queue = self.queue.lock().unwrap_or_else(|e| {
             eprintln!("vikram: session queue lock mutex poisoned; recovering");
             e.into_inner()
@@ -1192,11 +1206,16 @@ impl SessionRuntime {
         if queue.len() >= Self::MAX_QUEUED_FOLLOW_UPS {
             return None;
         }
-        queue.push_back(text);
+        queue.push_back(QueuedFollowUp { text, model });
         Some(queue.len())
     }
 
     pub fn dequeue(&self) -> Option<String> {
+        self.dequeue_follow_up().map(|queued| queued.text)
+    }
+
+    /// Take the next follow-up with its pin, so the drain can run it on the model it carried.
+    pub fn dequeue_follow_up(&self) -> Option<QueuedFollowUp> {
         self.queue
             .lock()
             .unwrap_or_else(|e| {
@@ -1225,11 +1244,12 @@ impl SessionRuntime {
                 e.into_inner()
             })
             .iter()
-            .cloned()
+            .map(|queued| queued.text.clone())
             .collect()
     }
 
-    /// Rewrite one queued follow-up. Returns false when the index is gone.
+    /// Rewrite one queued follow-up's text, keeping any model it was pinned to. Returns false
+    /// when the index is gone.
     pub fn update_queue(&self, index: usize, text: String) -> bool {
         let mut queue = self.queue.lock().unwrap_or_else(|e| {
             eprintln!("vikram: session queue lock mutex poisoned; recovering");
@@ -1237,21 +1257,21 @@ impl SessionRuntime {
         });
         match queue.get_mut(index) {
             Some(slot) => {
-                *slot = text;
+                slot.text = text;
                 true
             }
             None => false,
         }
     }
 
-    /// Drop one queued follow-up and hand it back, if the index was real.
+    /// Drop one queued follow-up and hand its text back, if the index was real.
     pub fn remove_queue(&self, index: usize) -> Option<String> {
         let mut queue = self.queue.lock().unwrap_or_else(|e| {
             eprintln!("vikram: session queue lock mutex poisoned; recovering");
             e.into_inner()
         });
         if index < queue.len() {
-            queue.remove(index)
+            queue.remove(index).map(|queued| queued.text)
         } else {
             None
         }
@@ -1327,6 +1347,16 @@ impl SessionRuntime {
         }
     }
 
+    /// Replace the pending steer instruction outright. Editing a waiting steer through the
+    /// pending-message surface must rewrite it, not append to it — [`Self::steer`] keeps its
+    /// append semantics for newly typed steers.
+    pub fn replace_steer(&self, text: String) {
+        *self.steer.lock().unwrap_or_else(|e| {
+            eprintln!("vikram: session steer lock mutex poisoned; recovering");
+            e.into_inner()
+        }) = Some(text);
+    }
+
     /// Take the pending steer instruction, if any.
     pub fn take_steer(&self) -> Option<String> {
         self.steer
@@ -1368,7 +1398,7 @@ impl SessionRuntime {
                 e.into_inner()
             })
             .back()
-            .cloned()
+            .map(|queued| queued.text.clone())
     }
 
     pub fn set_bot(&self, bot: Option<BotId>, now_ms: u64) {

@@ -10,9 +10,13 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use vikram_contracts::{Block, BotId, Message, PermissionMode, Role, SessionId};
+use vikram_contracts::{
+    ApprovalId, Block, BotId, Message, PermissionMode, Role, SessionId, TurnId,
+};
+use vikram_link::local::Client as HubClient;
+use vikram_link::wire::{EventKind, WireEvent};
 use vikram_runtime::config::Config;
-use vikram_runtime::types::{RuntimeEvent, RuntimeStatus, TurnOutcome, TurnState};
+use vikram_runtime::types::{RuntimeEvent, RuntimeStatus, StateSnapshot, TurnOutcome, TurnState};
 use vikram_runtime::{BotControl, Runtime, RuntimeHandle};
 
 use crate::presence::{DISK_REASON, Liveness, Presence};
@@ -238,6 +242,9 @@ impl Drop for ActiveTurnGuard {
 /// also cancels the turn itself — the runtime owns it in a separate task, so dropping the waiting
 /// future alone would leave it editing files after the job was marked timed out.
 pub async fn run_agent(config: Config, request: AgentRequest, timeout: Duration) -> RunOutcome {
+    if let Some(outcome) = run_agent_via_hub(&request, timeout).await {
+        return outcome;
+    }
     let title = request
         .title
         .clone()
@@ -550,11 +557,22 @@ async fn turn(
         let _ = handle.wait_for_learning(Duration::from_secs(20)).await;
     }
 
-    let session_id = Some(session.to_string());
+    agent_outcome(output, failure, denied, audits, Some(session.to_string()))
+}
+
+/// What one settled agent turn amounts to, shared by the transient runtime loop and the
+/// hub-routed loop so the two cannot drift on what counts as the answer or the failure.
+fn agent_outcome(
+    output: String,
+    failure: Option<String>,
+    denied: usize,
+    audits: Vec<RunAudit>,
+    session: Option<String>,
+) -> RunOutcome {
     if let Some(error) = failure {
         let mut outcome = RunOutcome::failed(error);
-        outcome.output = clip(std::mem::take(&mut output));
-        outcome.session = session_id;
+        outcome.output = clip(output);
+        outcome.session = session;
         outcome.audit = audits;
         if denied > 0 {
             outcome.error = Some(format!(
@@ -565,9 +583,422 @@ async fn turn(
         }
         outcome
     } else {
-        let mut outcome = RunOutcome::finished(output, session_id);
+        let mut outcome = RunOutcome::finished(output, session);
         outcome.audit = audits;
         outcome
+    }
+}
+
+/// Whether `VIKRAM_HUB`'s value turns hub hosting and attaching off, spelled once here so the
+/// daemon honours the same kill switch the CLI surfaces do.
+fn hub_disabled_value(value: Option<&str>) -> bool {
+    matches!(
+        value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+fn hub_disabled() -> bool {
+    hub_disabled_value(std::env::var("VIKRAM_HUB").ok().as_deref())
+}
+
+/// Whether a turn may run on the hub's runtime instead of a transient one. Only the presence
+/// session qualifies: it is the one conversation attached surfaces already watch, so a turn
+/// submitted there is the turn they animate and speak. A model pin no longer disqualifies: it
+/// rides the one submit (`submit_with_model`) instead of switching the hub runtime's standing
+/// model. An attended turn still disqualifies because the hub path answers questions for
+/// nobody present.
+fn hub_route_eligible(request: &AgentRequest) -> bool {
+    request.session.is_some() && request.unattended
+}
+
+/// One thing a hub turn must do on the hosting runtime because nobody is at its keyboard.
+enum HubEffect {
+    DenyApproval(ApprovalId),
+    AnswerQuestion {
+        request_id: String,
+        question: String,
+    },
+}
+
+/// The wire mirror of the transient turn loop's bookkeeping: deltas into the answer, a reset
+/// discarding them, refusals counted, questions handed back as effects for the caller to answer.
+/// The hub runtime is shared, so the loop first captures its own turn id from the `UserMessage`
+/// its submit committed: an operator turn already running in the presence session finishes on
+/// the same stream, and its deltas, finish and approvals are not this job's to report or refuse.
+struct HubTurnCollector {
+    session: SessionId,
+    turn: Option<TurnId>,
+    output: String,
+    denied: usize,
+    failure: Option<String>,
+    audits: Vec<RunAudit>,
+    done: bool,
+}
+
+impl HubTurnCollector {
+    fn new(session: SessionId) -> Self {
+        Self {
+            session,
+            turn: None,
+            output: String::new(),
+            denied: 0,
+            failure: None,
+            audits: Vec::new(),
+            done: false,
+        }
+    }
+
+    fn ours(&self, turn: &TurnId) -> bool {
+        self.turn.as_ref() == Some(turn)
+    }
+
+    fn on_event(&mut self, event: &WireEvent) -> Option<HubEffect> {
+        match &event.event {
+            EventKind::UserMessage { session, turn, .. }
+                if *session == self.session && self.turn.is_none() =>
+            {
+                self.turn = Some(turn.clone());
+                None
+            }
+            EventKind::StreamDelta {
+                session,
+                turn,
+                text,
+            } if *session == self.session && self.ours(turn) => {
+                self.output.push_str(text);
+                None
+            }
+            EventKind::StreamReset { session, turn }
+                if *session == self.session && self.ours(turn) =>
+            {
+                self.output.clear();
+                None
+            }
+            EventKind::ApprovalRequested(row)
+                if row.session == self.session && self.turn.is_some() =>
+            {
+                self.denied += 1;
+                self.failure.get_or_insert_with(|| {
+                    format!("{} {} was refused: nobody to ask", row.verb, row.resource)
+                });
+                Some(HubEffect::DenyApproval(row.approval.clone()))
+            }
+            EventKind::UserQuestion {
+                session,
+                question,
+                request_id,
+                ..
+            } if *session == self.session && self.turn.is_some() => {
+                Some(HubEffect::AnswerQuestion {
+                    request_id: request_id.clone(),
+                    question: question.clone(),
+                })
+            }
+            EventKind::Error { text } if self.turn.is_some() => {
+                self.failure.get_or_insert_with(|| text.clone());
+                None
+            }
+            EventKind::TurnFinished {
+                session,
+                turn,
+                outcome,
+                ..
+            } if *session == self.session && self.ours(turn) => {
+                if !matches!(outcome, TurnOutcome::Completed | TurnOutcome::Cancelled) {
+                    self.failure
+                        .get_or_insert_with(|| format!("the turn ended {}", outcome.as_str()));
+                }
+                self.done = true;
+                None
+            }
+            EventKind::Shutdown => {
+                self.failure
+                    .get_or_insert_with(|| "the runtime shut down mid-turn".to_string());
+                self.done = true;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn record_question(&mut self, request_id: &str, question: &str, result: &Result<(), String>) {
+        let detail = match result {
+            Ok(()) => format!(
+                "session {} question `{request_id}` answered automatically: \"{}\" (asked: {})",
+                self.session,
+                unattended_question_answer(),
+                clip_line(question)
+            ),
+            Err(err) => format!(
+                "session {} question `{request_id}` could not be answered ({err}); the turn \
+                 may wait (asked: {})",
+                self.session,
+                clip_line(question)
+            ),
+        };
+        self.audits.push(RunAudit {
+            kind: "job.question_unattended".to_string(),
+            detail,
+        });
+    }
+
+    fn finish(self) -> RunOutcome {
+        agent_outcome(
+            self.output,
+            self.failure,
+            self.denied,
+            self.audits,
+            Some(self.session.to_string()),
+        )
+    }
+}
+
+/// The hub operations one presence turn needs, behind a trait so the turn loop is testable
+/// against a scripted fake instead of a live hub.
+trait HubTransport {
+    fn events(&self) -> Result<std::sync::mpsc::Receiver<WireEvent>, String>;
+    fn open_session(&self, session: &SessionId) -> Result<SessionId, String>;
+    fn set_verify_command(&self, session: &SessionId, command: Option<&str>) -> Result<(), String>;
+    fn submit(&self, session: &SessionId, text: &str, model: Option<&str>) -> Result<(), String>;
+    fn cancel(&self, session: &SessionId) -> Result<(), String>;
+    fn answer_approval(&self, approval: &ApprovalId, allow: bool) -> Result<(), String>;
+    fn answer_question(&self, request_id: &str, answer: &str) -> Result<(), String>;
+    fn session_idle(&self, session: &SessionId) -> bool;
+    /// The hosting runtime's own refusal to run (`no model configured`, …), when it has one.
+    fn status_error(&self) -> Option<String> {
+        None
+    }
+}
+
+struct LiveHubTransport(HubClient);
+
+impl HubTransport for LiveHubTransport {
+    fn events(&self) -> Result<std::sync::mpsc::Receiver<WireEvent>, String> {
+        self.0.events()
+    }
+
+    fn open_session(&self, session: &SessionId) -> Result<SessionId, String> {
+        self.0.open_session(session)
+    }
+
+    fn set_verify_command(&self, session: &SessionId, command: Option<&str>) -> Result<(), String> {
+        self.0.set_verify_command(session, command)
+    }
+
+    fn submit(&self, session: &SessionId, text: &str, model: Option<&str>) -> Result<(), String> {
+        self.0.submit_with_model(session, text, model)
+    }
+
+    fn cancel(&self, session: &SessionId) -> Result<(), String> {
+        self.0.cancel(session)
+    }
+
+    fn answer_approval(&self, approval: &ApprovalId, allow: bool) -> Result<(), String> {
+        self.0.answer_approval(approval, allow, false)
+    }
+
+    fn answer_question(&self, request_id: &str, answer: &str) -> Result<(), String> {
+        self.0.answer_question(request_id, answer)
+    }
+
+    fn session_idle(&self, session: &SessionId) -> bool {
+        match self.0.snapshot() {
+            Ok(snapshot) => idle_in_snapshot(&snapshot, session),
+            Err(_) => false,
+        }
+    }
+
+    fn status_error(&self) -> Option<String> {
+        match self.0.status() {
+            Ok(RuntimeStatus::Error(reason)) => Some(reason),
+            _ => None,
+        }
+    }
+}
+
+fn idle_in_snapshot(snapshot: &StateSnapshot, session: &SessionId) -> bool {
+    snapshot
+        .sessions
+        .iter()
+        .find(|candidate| candidate.id == *session)
+        .map(|candidate| candidate.turn == TurnState::Idle)
+        // A session that no longer exists cannot be running a turn.
+        .unwrap_or(true)
+}
+
+fn clear_hub_verify<T: HubTransport>(
+    transport: &T,
+    session: &SessionId,
+    verify_command: Option<&str>,
+) {
+    if verify_command.is_some() {
+        let _ = transport.set_verify_command(session, None);
+    }
+}
+
+fn wait_hub_idle<T: HubTransport>(transport: &T, session: &SessionId, grace: Duration) -> bool {
+    let deadline = Instant::now() + grace;
+    loop {
+        if transport.session_idle(session) {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(50)));
+    }
+}
+
+/// Run one presence turn on the hub's runtime and wait for it on the hub's event stream, which
+/// is the stream attached companions animate and speak. The hub's mode is never touched and its
+/// standing model is never switched — a pin rides this one submit only — so approvals are
+/// refused and questions answered here, exactly as the transient loop refuses them. The verify
+/// declaration is per-session, so it is set for the turn and cleared on the way out.
+fn hub_turn_blocking<T: HubTransport>(
+    transport: &T,
+    session: &SessionId,
+    prompt: &str,
+    model: Option<&str>,
+    verify_command: Option<&str>,
+    timeout: Duration,
+) -> RunOutcome {
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let known_session = || Some(session.to_string());
+    let refused = |error: String| {
+        let mut outcome = RunOutcome::failed(error);
+        outcome.session = known_session();
+        outcome
+    };
+
+    if let Some(reason) = transport.status_error() {
+        return refused(format!(
+            "{reason}; run `vikram config set model <id>` and export the key"
+        ));
+    }
+    if let Err(err) = transport.open_session(session) {
+        return refused(format!(
+            "could not open the presence session on the hub: {err}"
+        ));
+    }
+    if let Some(command) = verify_command
+        && let Err(err) = transport.set_verify_command(session, Some(command))
+    {
+        return refused(format!("could not declare the verify command: {err}"));
+    }
+    let events = match transport.events() {
+        Ok(events) => events,
+        Err(err) => {
+            clear_hub_verify(transport, session, verify_command);
+            return refused(format!(
+                "could not subscribe to the hub event stream: {err}"
+            ));
+        }
+    };
+    if let Err(err) = transport.submit(session, prompt, model) {
+        clear_hub_verify(transport, session, verify_command);
+        return refused(format!("could not submit the job: {err}"));
+    }
+
+    let mut collector = HubTurnCollector::new(session.clone());
+    collector.audits.push(RunAudit {
+        kind: "job.hub_turn".to_string(),
+        detail: match model {
+            Some(model) => format!(
+                "presence session {session} ran on the hub runtime with model `{model}` for \
+                 this turn only, so attached surfaces saw the turn live"
+            ),
+            None => format!(
+                "presence session {session} ran on the hub runtime, so attached surfaces saw \
+                 the turn live"
+            ),
+        },
+    });
+    loop {
+        if collector.done {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            // Cancelling the session cancels whatever turn is running in it, which may be the
+            // operator's while this job is still queued behind it. Only a turn this loop
+            // captured is this job's to cancel; a queued turn's stop is unconfirmed, so the
+            // run is recorded unknown rather than failed.
+            let (cancelled, settled) = if collector.turn.is_some() {
+                let cancelled = transport.cancel(session);
+                let settled = wait_hub_idle(transport, session, CANCEL_GRACE);
+                (cancelled, settled)
+            } else {
+                (Ok(()), false)
+            };
+            clear_hub_verify(transport, session, verify_command);
+            return timeout_outcome(
+                timeout,
+                started.elapsed(),
+                known_session(),
+                cancelled,
+                settled,
+            );
+        }
+        match events.recv_timeout((deadline - now).min(Duration::from_millis(100))) {
+            Ok(wire) => match collector.on_event(&wire) {
+                Some(HubEffect::DenyApproval(approval)) => {
+                    let _ = transport.answer_approval(&approval, false);
+                }
+                Some(HubEffect::AnswerQuestion {
+                    request_id,
+                    question,
+                }) => {
+                    let result =
+                        transport.answer_question(&request_id, unattended_question_answer());
+                    collector.record_question(&request_id, &question, &result);
+                }
+                None => {}
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                collector.failure.get_or_insert_with(|| {
+                    "event stream closed: the hub event stream ended".to_string()
+                });
+                break;
+            }
+        }
+    }
+    clear_hub_verify(transport, session, verify_command);
+    collector.finish()
+}
+
+/// The hub-routed attempt at a presence turn: `Some` when the turn was settled by (or refused
+/// by) a reachable hub, `None` when no hub turn was started and the transient runtime should
+/// run the job exactly as it always has. The client is blocking, so the whole attempt lives on
+/// a blocking thread; a panic there is a settled failure, never a reason to run the turn twice.
+async fn run_agent_via_hub(request: &AgentRequest, timeout: Duration) -> Option<RunOutcome> {
+    if !hub_route_eligible(request) || hub_disabled() {
+        return None;
+    }
+    let session = request.session.clone()?;
+    let prompt = request.prompt.clone();
+    let model = request.model.clone();
+    let verify_command = request.verify_command.clone();
+    let joined = tokio::task::spawn_blocking(move || {
+        let client = HubClient::discover()?;
+        Some(hub_turn_blocking(
+            &LiveHubTransport(client),
+            &session,
+            &prompt,
+            model.as_deref(),
+            verify_command.as_deref(),
+            timeout,
+        ))
+    })
+    .await;
+    match joined {
+        Ok(outcome) => outcome,
+        Err(_) => Some(RunOutcome::failed(
+            "the turn sent to the hub did not complete; it may still be running there",
+        )),
     }
 }
 
@@ -2427,6 +2858,599 @@ mod tests {
             Presence::load(&dozed).unwrap().state,
             Liveness::Dozing,
             "unknown evidence cannot take a standing state back"
+        );
+    }
+
+    use std::sync::mpsc::Receiver as StdReceiver;
+    use vikram_contracts::{ApprovalId, TurnId};
+    use vikram_link::wire::{ApprovalRow, EventKind, WireEvent};
+    use vikram_runtime::types::{SessionSnapshot, StateSnapshot};
+
+    fn presence_session() -> SessionId {
+        SessionId::new("ses-presence")
+    }
+
+    fn wire(kind: EventKind) -> WireEvent {
+        WireEvent {
+            event: kind,
+            ts_ms: 1,
+        }
+    }
+
+    fn delta(session: &SessionId, text: &str) -> WireEvent {
+        delta_in(session, "turn_1", text)
+    }
+
+    fn delta_in(session: &SessionId, turn: &str, text: &str) -> WireEvent {
+        wire(EventKind::StreamDelta {
+            session: session.clone(),
+            turn: TurnId::new(turn),
+            text: text.to_string(),
+        })
+    }
+
+    fn user_message(session: &SessionId, turn: &str) -> WireEvent {
+        wire(EventKind::UserMessage {
+            session: session.clone(),
+            turn: TurnId::new(turn),
+            text: "the job's prompt".to_string(),
+        })
+    }
+
+    fn finished(session: &SessionId, outcome: TurnOutcome) -> WireEvent {
+        finished_in(session, "turn_1", outcome)
+    }
+
+    fn finished_in(session: &SessionId, turn: &str, outcome: TurnOutcome) -> WireEvent {
+        wire(EventKind::TurnFinished {
+            session: session.clone(),
+            turn: TurnId::new(turn),
+            state: TurnState::Idle,
+            outcome,
+        })
+    }
+
+    #[derive(Default)]
+    struct FakeHub {
+        calls: Arc<Mutex<Vec<String>>>,
+        script: Vec<WireEvent>,
+        hold_open: bool,
+        idle: bool,
+        open_error: Option<String>,
+        submit_error: Option<String>,
+        answer_error: Option<String>,
+        status_error: Option<String>,
+    }
+
+    impl FakeHub {
+        fn new(script: Vec<WireEvent>) -> Self {
+            Self {
+                script,
+                idle: true,
+                ..Self::default()
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+
+        fn note(&self, line: String) {
+            self.calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(line);
+        }
+    }
+
+    impl HubTransport for FakeHub {
+        fn events(&self) -> Result<StdReceiver<WireEvent>, String> {
+            self.note("events".to_string());
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1024);
+            for event in &self.script {
+                let _ = sender.send(event.clone());
+            }
+            if self.hold_open {
+                std::mem::forget(sender);
+            }
+            Ok(receiver)
+        }
+
+        fn open_session(&self, session: &SessionId) -> Result<SessionId, String> {
+            self.note(format!("open:{session}"));
+            match &self.open_error {
+                Some(err) => Err(err.clone()),
+                None => Ok(session.clone()),
+            }
+        }
+
+        fn set_verify_command(
+            &self,
+            session: &SessionId,
+            command: Option<&str>,
+        ) -> Result<(), String> {
+            self.note(format!("verify:{session}:{command:?}"));
+            Ok(())
+        }
+
+        fn submit(
+            &self,
+            session: &SessionId,
+            text: &str,
+            model: Option<&str>,
+        ) -> Result<(), String> {
+            self.note(format!("submit:{session}:{text}:{model:?}"));
+            match &self.submit_error {
+                Some(err) => Err(err.clone()),
+                None => Ok(()),
+            }
+        }
+
+        fn cancel(&self, session: &SessionId) -> Result<(), String> {
+            self.note(format!("cancel:{session}"));
+            Ok(())
+        }
+
+        fn answer_approval(&self, approval: &ApprovalId, allow: bool) -> Result<(), String> {
+            self.note(format!("deny:{approval}:{allow}"));
+            Ok(())
+        }
+
+        fn answer_question(&self, request_id: &str, answer: &str) -> Result<(), String> {
+            self.note(format!("answer:{request_id}:{answer}"));
+            match &self.answer_error {
+                Some(err) => Err(err.clone()),
+                None => Ok(()),
+            }
+        }
+
+        fn session_idle(&self, session: &SessionId) -> bool {
+            self.note(format!("idle:{session}"));
+            self.idle
+        }
+
+        fn status_error(&self) -> Option<String> {
+            self.status_error.clone()
+        }
+    }
+
+    #[test]
+    fn only_unattended_presence_turns_run_through_the_hub() {
+        let session = presence_session();
+        let presence = AgentRequest::new("check the door").in_session(session.clone());
+        assert!(hub_route_eligible(&presence));
+
+        let clock_job = AgentRequest::new("nightly report");
+        assert!(
+            !hub_route_eligible(&clock_job),
+            "a clock job's own session is never rerouted onto the operator's runtime"
+        );
+
+        let mut attended = presence.clone();
+        attended.unattended = false;
+        assert!(
+            !hub_route_eligible(&attended),
+            "an attended turn may wait for a human; the hub path answers for nobody"
+        );
+
+        let pinned = presence.model("some-other-model");
+        assert!(
+            hub_route_eligible(&pinned),
+            "a model pin rides the one hub turn; the hub's standing model is never switched"
+        );
+    }
+
+    #[test]
+    fn the_hub_kill_switch_is_the_spelled_off_values() {
+        for value in ["0", "false", "off", "no", " OFF "] {
+            assert!(hub_disabled_value(Some(value)), "`{value}` disables");
+        }
+        for value in [None, Some(""), Some("1"), Some("yes")] {
+            assert!(!hub_disabled_value(value), "{value:?} keeps the hub");
+        }
+    }
+
+    #[test]
+    fn a_hub_turn_streams_the_answer_and_names_the_presence_session() {
+        let session = presence_session();
+        let other = SessionId::new("ses-other");
+        let hub = FakeHub::new(vec![
+            user_message(&session, "turn_1"),
+            delta(&session, "draft that was withdrawn"),
+            wire(EventKind::StreamReset {
+                session: session.clone(),
+                turn: TurnId::new("turn_1"),
+            }),
+            delta(&other, "not this conversation"),
+            finished(&other, TurnOutcome::Completed),
+            delta(&session, "the door is shut"),
+            wire(EventKind::Lagged { missed: 2 }),
+            finished(&session, TurnOutcome::Completed),
+        ]);
+        let outcome = hub_turn_blocking(&hub, &session, "check the door", None, None, seconds(10));
+        assert!(outcome.ok, "{outcome:?}");
+        assert_eq!(outcome.output, "the door is shut");
+        assert_eq!(outcome.session.as_deref(), Some("ses-presence"));
+        let calls = hub.calls();
+        let open_at = calls.iter().position(|c| c == "open:ses-presence").unwrap();
+        let events_at = calls.iter().position(|c| c == "events").unwrap();
+        let submit_at = calls
+            .iter()
+            .position(|c| c == "submit:ses-presence:check the door:None")
+            .unwrap();
+        assert!(
+            open_at < events_at && events_at < submit_at,
+            "subscribe before submit, or the first events are missed: {calls:?}"
+        );
+        assert!(
+            outcome.audit.iter().any(|note| note.kind == "job.hub_turn"),
+            "the ledger says the turn ran on the hub: {:?}",
+            outcome.audit
+        );
+    }
+
+    #[test]
+    fn a_pinned_hub_turn_carries_its_model_for_that_turn_only() {
+        let session = presence_session();
+        let hub = FakeHub::new(vec![
+            user_message(&session, "turn_1"),
+            delta(&session, "pinned answer"),
+            finished(&session, TurnOutcome::Completed),
+        ]);
+        let outcome = hub_turn_blocking(
+            &hub,
+            &session,
+            "check the door",
+            Some("pinned-model"),
+            None,
+            seconds(10),
+        );
+        assert!(outcome.ok, "{outcome:?}");
+        let calls = hub.calls();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "submit:ses-presence:check the door:Some(\"pinned-model\")"),
+            "the pin rides the submit, never a standing model switch: {calls:?}"
+        );
+        assert!(
+            outcome
+                .audit
+                .iter()
+                .any(|note| note.kind == "job.hub_turn" && note.detail.contains("pinned-model")),
+            "the ledger names the model the turn ran on: {:?}",
+            outcome.audit
+        );
+    }
+
+    #[test]
+    fn a_hub_turn_denies_approvals_and_answers_questions_unattended() {
+        let session = presence_session();
+        let hub = FakeHub::new(vec![
+            user_message(&session, "turn_1"),
+            wire(EventKind::ApprovalRequested(ApprovalRow {
+                approval: ApprovalId::new("apv_1"),
+                session: session.clone(),
+                verb: "fs.write".to_string(),
+                resource: "/tmp/report.txt".to_string(),
+                reason: "the agent wants to write".to_string(),
+                amendment: None,
+                preview: None,
+            })),
+            wire(EventKind::UserQuestion {
+                session: session.clone(),
+                question: "which port?".to_string(),
+                choices: vec!["a".to_string()],
+                request_id: "q-1".to_string(),
+            }),
+            delta(&session, "partial answer"),
+            finished(&session, TurnOutcome::Completed),
+        ]);
+        let outcome = hub_turn_blocking(&hub, &session, "do the thing", None, None, seconds(10));
+        assert!(
+            !outcome.ok,
+            "a refused approval fails the run, exactly as on the transient bus: {outcome:?}"
+        );
+        let error = outcome.error.unwrap_or_default();
+        assert!(
+            error.contains("fs.write /tmp/report.txt was refused"),
+            "{error}"
+        );
+        assert!(error.contains("nobody to ask"), "{error}");
+        assert!(error.contains("1 request(s) refused"), "{error}");
+        let calls = hub.calls();
+        assert!(
+            calls.iter().any(|c| c == "deny:apv_1:false"),
+            "the approval was refused at once: {calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.starts_with("answer:q-1:unattended:")),
+            "the question got the unattended answer: {calls:?}"
+        );
+        assert!(
+            outcome
+                .audit
+                .iter()
+                .any(|note| note.kind == "job.question_unattended"
+                    && note.detail.contains("which port?")),
+            "the automatic answer is audited: {:?}",
+            outcome.audit
+        );
+    }
+
+    #[test]
+    fn a_hub_turn_sets_the_verify_command_and_clears_it_after() {
+        let session = presence_session();
+        let hub = FakeHub::new(vec![
+            user_message(&session, "turn_1"),
+            delta(&session, "done"),
+            finished(&session, TurnOutcome::Completed),
+        ]);
+        let outcome = hub_turn_blocking(
+            &hub,
+            &session,
+            "fix it",
+            None,
+            Some("make check"),
+            seconds(10),
+        );
+        assert!(outcome.ok, "{outcome:?}");
+        let calls = hub.calls();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "verify:ses-presence:Some(\"make check\")"),
+            "declared before submit: {calls:?}"
+        );
+        assert_eq!(
+            calls.last().map(String::as_str),
+            Some("verify:ses-presence:None"),
+            "the operator's session keeps no check the job declared: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn a_hub_turn_that_cannot_submit_fails_honestly_and_clears_the_check() {
+        let session = presence_session();
+        let mut hub = FakeHub::new(vec![]);
+        hub.submit_error = Some("no session".to_string());
+        let outcome = hub_turn_blocking(
+            &hub,
+            &session,
+            "fix it",
+            None,
+            Some("make check"),
+            seconds(10),
+        );
+        assert!(!outcome.ok);
+        assert_eq!(
+            outcome.error.as_deref(),
+            Some("could not submit the job: no session")
+        );
+        assert_eq!(outcome.session.as_deref(), Some("ses-presence"));
+        let calls = hub.calls();
+        assert!(
+            calls.iter().any(|c| c == "verify:ses-presence:None"),
+            "the declared check is cleared on the way out: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn a_hub_turn_whose_session_will_not_open_never_submits() {
+        let session = presence_session();
+        let mut hub = FakeHub::new(vec![]);
+        hub.open_error = Some("unknown session".to_string());
+        let outcome = hub_turn_blocking(&hub, &session, "fix it", None, None, seconds(10));
+        assert!(!outcome.ok);
+        assert!(
+            outcome
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("could not open the presence session on the hub"),
+            "{outcome:?}"
+        );
+        assert!(
+            !hub.calls().iter().any(|c| c.starts_with("submit:")),
+            "nothing was submitted"
+        );
+    }
+
+    #[test]
+    fn a_hub_turn_on_a_broken_runtime_is_refused_before_submit() {
+        let session = presence_session();
+        let mut hub = FakeHub::new(vec![]);
+        hub.status_error = Some("no model configured".to_string());
+        let outcome = hub_turn_blocking(&hub, &session, "fix it", None, None, seconds(10));
+        assert!(!outcome.ok);
+        assert!(
+            outcome
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("no model configured"),
+            "{outcome:?}"
+        );
+        assert!(
+            !hub.calls().iter().any(|c| c.starts_with("submit:")),
+            "a broken hub runtime never starts the turn"
+        );
+    }
+
+    #[test]
+    fn a_hub_turn_past_its_deadline_is_cancelled_and_confirmed_idle() {
+        let session = presence_session();
+        let mut hub = FakeHub::new(vec![
+            user_message(&session, "turn_1"),
+            delta(&session, "still thinking"),
+        ]);
+        hub.hold_open = true;
+        let outcome = hub_turn_blocking(
+            &hub,
+            &session,
+            "take forever",
+            None,
+            None,
+            Duration::from_millis(150),
+        );
+        assert!(!outcome.ok, "{outcome:?}");
+        assert!(
+            !outcome.unconfirmed,
+            "the fake confirmed it stopped: {outcome:?}"
+        );
+        assert!(
+            outcome.error.as_deref().unwrap_or("").contains("timed out"),
+            "{outcome:?}"
+        );
+        let calls = hub.calls();
+        assert!(
+            calls.iter().any(|c| c == "cancel:ses-presence"),
+            "the deadline cancelled the turn on the hub: {calls:?}"
+        );
+        assert!(
+            outcome
+                .audit
+                .iter()
+                .any(|note| note.kind == "job.timed_out"),
+            "the deadline is audited as on the transient path: {:?}",
+            outcome.audit
+        );
+    }
+
+    #[test]
+    fn a_hub_turn_whose_stream_ends_mid_turn_fails_honestly() {
+        let session = presence_session();
+        let hub = FakeHub::new(vec![
+            user_message(&session, "turn_1"),
+            delta(&session, "half an answer"),
+        ]);
+        let outcome = hub_turn_blocking(&hub, &session, "fix it", None, None, seconds(10));
+        assert!(!outcome.ok);
+        assert_eq!(outcome.output, "half an answer");
+        assert!(
+            outcome
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("event stream closed"),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn an_operator_turn_finishing_first_is_not_the_hub_jobs_turn() {
+        let session = presence_session();
+        let hub = FakeHub::new(vec![
+            delta_in(&session, "turn_0", "the operator's words"),
+            finished_in(&session, "turn_0", TurnOutcome::Completed),
+            wire(EventKind::ApprovalRequested(ApprovalRow {
+                approval: ApprovalId::new("apv_op"),
+                session: session.clone(),
+                verb: "fs.write".to_string(),
+                resource: "/tmp/operator.txt".to_string(),
+                reason: "the operator asked for this".to_string(),
+                amendment: None,
+                preview: None,
+            })),
+            user_message(&session, "turn_1"),
+            delta(&session, "our answer"),
+            finished(&session, TurnOutcome::Completed),
+        ]);
+        let outcome = hub_turn_blocking(&hub, &session, "check the door", None, None, seconds(10));
+        assert!(outcome.ok, "{outcome:?}");
+        assert_eq!(outcome.output, "our answer");
+        assert!(
+            !hub.calls().iter().any(|c| c.starts_with("deny:")),
+            "the operator's approval was never the job's to refuse: {:?}",
+            hub.calls()
+        );
+    }
+
+    #[test]
+    fn a_hub_turn_still_queued_at_its_deadline_cancels_nothing_and_is_unknown() {
+        let session = presence_session();
+        let mut hub = FakeHub::new(vec![delta_in(&session, "turn_0", "operator still going")]);
+        hub.hold_open = true;
+        let outcome = hub_turn_blocking(
+            &hub,
+            &session,
+            "queued behind the operator",
+            None,
+            None,
+            Duration::from_millis(120),
+        );
+        assert!(!outcome.ok, "{outcome:?}");
+        assert!(
+            outcome.unconfirmed,
+            "a turn that never started here may still run on the hub: {outcome:?}"
+        );
+        assert!(
+            !hub.calls().iter().any(|c| c.starts_with("cancel:")),
+            "the session's running turn is the operator's, not the job's to cancel: {:?}",
+            hub.calls()
+        );
+    }
+
+    fn session_snapshot(id: &str, turn: TurnState) -> SessionSnapshot {
+        SessionSnapshot {
+            id: SessionId::new(id),
+            title: "presence".to_string(),
+            cwd: "/tmp".into(),
+            model: None,
+            messages: vec![],
+            turn,
+            outcome: None,
+            tokens: Default::default(),
+            created_ms: 1,
+            updated_ms: 1,
+            bot: None,
+            queued: 0,
+            queue: vec![],
+            steer_text: None,
+            queue_text: None,
+            project_id: None,
+            status: "active".to_string(),
+            title_source: "generic".to_string(),
+            title_status: "ready".to_string(),
+            turn_times: vec![],
+        }
+    }
+
+    #[test]
+    fn idle_is_read_from_the_hub_snapshot_and_a_missing_session_is_idle() {
+        let session = presence_session();
+        let snapshot = StateSnapshot {
+            status: RuntimeStatus::Active,
+            metrics: Default::default(),
+            sessions: vec![
+                session_snapshot("ses-presence", TurnState::Streaming),
+                session_snapshot("ses-other", TurnState::Idle),
+            ],
+            bots: vec![],
+            rosters: vec![],
+            tasks: vec![],
+            workers: vec![],
+            approvals: vec![],
+            skills: vec![],
+            workspace_root: "/tmp".into(),
+            mode: PermissionMode::Ask,
+        };
+        assert!(
+            !idle_in_snapshot(&snapshot, &session),
+            "a streaming session is not idle"
+        );
+        assert!(
+            idle_in_snapshot(&snapshot, &SessionId::new("ses-other")),
+            "an idle session is idle"
+        );
+        assert!(
+            idle_in_snapshot(&snapshot, &SessionId::new("ses-gone")),
+            "a session that no longer exists cannot be running a turn"
         );
     }
 }

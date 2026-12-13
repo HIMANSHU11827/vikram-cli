@@ -144,8 +144,8 @@ pub fn layout_with_details(
     show_notice: bool,
 ) -> Regions {
     let compact = area.height < BOTS_COLLAPSE_HEIGHT;
-    let max_input = if prefs.compact() { 8 } else { 14 };
-    let input_height = ((input_lines.max(1) as u16) + 3).clamp(4, max_input);
+    let max_input: usize = if prefs.compact() { 8 } else { 14 };
+    let input_height = (input_lines.max(1).saturating_add(3)).clamp(4, max_input) as u16;
     let tabs_height: u16 = u16::from(prefs.tabs);
     // The hint row is gone: the one action that matters is drawn in the status row. The pref is
     // kept for config compatibility, but a saved `shortcuts = true` no longer resurrects the row.
@@ -437,5 +437,18 @@ mod tests {
         assert_eq!(one, 4);
         assert_eq!(five, 8);
         assert_eq!(fifty, 14);
+    }
+
+    #[test]
+    fn a_paste_taller_than_u16_still_lands_on_the_input_cap() {
+        let regions = layout(
+            Rect::new(0, 0, 120, 40),
+            &LayoutPrefs::default(),
+            true,
+            true,
+            usize::MAX,
+            false,
+        );
+        assert_eq!(regions.input.height, 14);
     }
 }

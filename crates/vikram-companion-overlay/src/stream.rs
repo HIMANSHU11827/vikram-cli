@@ -5,21 +5,23 @@
 //! a [`WireEvent`] and a wall-clock reading and touch nothing — so the streaming behaviour is
 //! testable without a socket or a sleep.
 //!
-//! # The rate, as specified
+//! # The whole answer, at once
 //!
-//! `docs/design/ui-language.md` §6 fixes the typing rate at **38 characters a second for speech
-//! and 75 for thought, with punctuation pauses**. The speech rate is what the bubble uses: one
-//! character every `1_000_000 / 38` µs. The design document names the pauses but not their length,
-//! so the two constants here are this module's choice: [`STOP_PAUSE_US`] after `.`, `!` and `?`,
-//! and [`CLAUSE_PAUSE_US`] after `,`, `;` and `:`. Thought deltas (`StreamThinkingDelta`) are not
-//! drawn at all: the bubble is the answer, not the reasoning, and mixing the two would put text
-//! on screen that the runtime never committed.
+//! The bubble shows every character it holds from the first frame. An earlier design typed the
+//! text out at 38 characters a second, which made a paragraph arrive as a moving line: the
+//! beginning left the panel before the end was readable. The panel is now sized to the answer
+//! (`crate::panel`), so the words land in one piece and the post-finish hold is stretched by
+//! [`READ_MS_PER_CHAR`] to give the reader the time the typing head used to.
+//!
+//! Thought deltas (`StreamThinkingDelta`) are still not drawn at all: the bubble is the answer,
+//! not the reasoning, and mixing the two would put text on screen that the runtime never
+//! committed.
 //!
 //! # The voice level
 //!
 //! The stream itself has no audio, so [`Stream::set_voice`] is how the host hands it the speaking
 //! envelope it owns: `vikram companion` raises it from its speaker thread, and a run with no
-//! voice leaves it at zero — the bubble's equalizer then draws its one-cell floor, which is what
+//! voice leaves it at zero — the bubble's equalizer then draws its one-pixel floor, which is what
 //! silence looks like.
 //!
 //! # One bubble at a time
@@ -32,28 +34,21 @@
 use vikram_contracts::message::{Block, Message, Role};
 use vikram_link::wire::{EventKind, WireEvent};
 
-/// Speech typing rate, from `docs/design/ui-language.md` §6.
-pub const PROSE_CHARS_PER_SEC: u64 = 38;
-
-/// Thought typing rate, from the same table. Not drawn here; kept so the numbers live together.
-pub const THOUGHT_CHARS_PER_SEC: u64 = 75;
-
 /// How long a finished bubble holds before it closes.
-pub const HOLD_MS: u64 = 1_200;
+pub const HOLD_MS: u64 = 1_000;
 
-/// The pause after a sentence stops: the document specifies pauses, not their length.
-pub const STOP_PAUSE_US: u64 = 180_000;
+/// Extra hold per character of the answer: long enough to actually read the words on screen
+/// (the operator asked for reading time), short enough that the bubble clears soon after the
+/// turn — and any speech — ends instead of lingering over the next thing.
+pub const READ_MS_PER_CHAR: u64 = 16;
 
-/// The pause after a clause break, same caveat.
-pub const CLAUSE_PAUSE_US: u64 = 90_000;
+/// The most the per-character hold can add, so a long answer does not pin the bubble forever.
+pub const MAX_READ_HOLD_MS: u64 = 5_000;
 
 /// How much of the answer the bubble keeps: an answer can be a megabyte, and the bubble only ever
 /// shows the end of it. Older text is dropped from the front as new text arrives, so memory and
 /// per-frame cost stay bounded however long the turn runs.
 pub const MAX_TEXT_CHARS: usize = 2_000;
-
-/// Microseconds one character of speech takes.
-const MICROS_PER_CHAR: u64 = 1_000_000 / PROSE_CHARS_PER_SEC;
 
 /// What the bubble should draw right now.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -89,20 +84,9 @@ impl PlanCard {
 #[derive(Clone, Debug, Default)]
 pub struct Stream {
     text: String,
-    visible: usize,
-    /// The byte offset of the character at `visible`: the typing head. Kept so [`Stream::advance`]
-    /// reads one character instead of walking the answer from the start on every frame.
-    head_at: usize,
-    /// When the character at index `visible` becomes due, on the stream's clock, in µs.
-    at_us: u64,
     session: Option<String>,
     turn: Option<String>,
     done_at: Option<u64>,
-    /// Whether the post-finish hold has been restarted at the moment the typing head caught
-    /// up with the finished text. The hold always runs from that catch-up, never from the
-    /// finish itself: a long answer types out slower than it arrived, and expiring at
-    /// finish+`HOLD_MS` would cut its last words off mid-sentence.
-    hold_restarted: bool,
     plan: Option<PlanCard>,
     /// The session the live plan belongs to. The bubble is one session's words; a plan from
     /// another session is not its card, however recently it arrived.
@@ -146,8 +130,12 @@ impl Stream {
                 turn,
                 text,
             } => {
+                let late = self.finished_for(session.as_str(), turn.as_str());
                 self.begin(session.as_str(), turn.as_str());
-                self.append(text, event.ts_ms);
+                self.append(text);
+                if late {
+                    self.done_at = Some(event.ts_ms);
+                }
             }
             // The answer was withdrawn before delivery: the bubble must not keep words that are
             // no longer part of the reply.
@@ -165,8 +153,12 @@ impl Stream {
                 if message.role != Role::Assistant {
                     return;
                 }
+                let late = self.finished_for(session.as_str(), "");
                 self.begin(session.as_str(), "");
-                self.commit(&committed_text(message), event.ts_ms);
+                self.commit(&committed_text(message));
+                if late {
+                    self.done_at = Some(event.ts_ms);
+                }
             }
             EventKind::PlanUpdated { session, plan } => match PlanCard::from_plan(plan) {
                 Some(card) => {
@@ -195,7 +187,7 @@ impl Stream {
                         .turn
                         .as_deref()
                         .is_none_or(|own| own.is_empty() || own == turn.as_str());
-                if ours && self.done_at.is_none() && !self.text.is_empty() {
+                if ours && self.done_at.is_none() {
                     self.done_at = Some(event.ts_ms);
                 }
             }
@@ -210,7 +202,8 @@ impl Stream {
         }
     }
 
-    /// What to draw at `now_ms`, if anything. Advances the typing head, closes an expired bubble.
+    /// What to draw at `now_ms`, if anything. Closes an expired bubble; the text it holds is
+    /// drawn whole.
     pub fn view(&mut self, now_ms: u64) -> Option<View<'_>> {
         if self.voice > 0.0 && self.done_at.is_some() {
             self.done_at = Some(now_ms);
@@ -218,26 +211,18 @@ impl Stream {
         if self.text.is_empty() {
             return None;
         }
-        self.advance(now_ms);
-        // The hold runs from when the last word was both said and shown: a backlog of
-        // untyped text keeps the bubble open past the finish, and when the head catches
-        // up the deadline restarts from that moment, once.
-        if self.done_at.is_some() && self.head_at >= self.text.len() && !self.hold_restarted {
-            self.done_at = Some(now_ms);
-            self.hold_restarted = true;
-        }
         if self.is_done(now_ms) {
             self.clear();
             return None;
         }
         Some(View {
             text: &self.text,
-            visible_chars: self.visible,
+            visible_chars: self.text.chars().count(),
             level: self.voice,
         })
     }
 
-    /// Whether the bubble still has words to draw at `now_ms`, without advancing the typing head.
+    /// Whether the bubble still has words to draw at `now_ms`.
     ///
     /// The host asks this before it decides whether the presence is on screen: a hidden presence
     /// must not pay for reading the answer, and this is the one fact it needs from the stream.
@@ -245,17 +230,29 @@ impl Stream {
         !self.text.is_empty() && !self.is_done(now_ms)
     }
 
-    /// Whether the hold after the turn's last word has run out. While speech is still playing, the
-    /// bubble stays open until silence returns and the post-speech hold elapses; and while
-    /// untyped text remains, the hold has not started yet (see `hold_restarted`).
+    /// Whether the hold after the turn's last word has run out. While speech is still playing,
+    /// the bubble stays open until silence returns and the post-speech hold elapses.
     fn is_done(&self, now_ms: u64) -> bool {
         if self.voice > 0.0 {
             return false;
         }
-        self.head_at >= self.text.len()
-            && self
-                .done_at
-                .is_some_and(|done| now_ms >= done.saturating_add(HOLD_MS))
+        self.done_at
+            .is_some_and(|done| now_ms >= done.saturating_add(self.hold_ms()))
+    }
+
+    /// The post-finish hold for the answer on screen: the floor plus reading time for the words
+    /// that now arrive together, capped.
+    fn hold_ms(&self) -> u64 {
+        let chars = self.text.chars().count() as u64;
+        HOLD_MS + (chars * READ_MS_PER_CHAR).min(MAX_READ_HOLD_MS)
+    }
+
+    /// Whether this session/turn already finished, so late-arriving final text keeps a close
+    /// deadline instead of reopening a bubble that would stay up with no finish left to come.
+    fn finished_for(&self, session: &str, turn: &str) -> bool {
+        self.done_at.is_some()
+            && self.session.as_deref() == Some(session)
+            && (turn.is_empty() || self.turn.as_deref() == Some(turn))
     }
 
     /// The voice envelope the bubble's equalizer draws, 0..1. Called once per frame by the host
@@ -280,18 +277,14 @@ impl Stream {
     /// Drop the bubble and the card: no feed, no words.
     pub fn clear(&mut self) {
         self.text.clear();
-        self.visible = 0;
-        self.head_at = 0;
-        self.at_us = 0;
         self.session = None;
         self.turn = None;
         self.done_at = None;
-        self.hold_restarted = false;
         self.plan = None;
         self.plan_session = None;
     }
 
-    /// A different session or turn starts a new bubble; the same one keeps typing and stops
+    /// A different session or turn starts a new bubble; the same one keeps its words and stops
     /// holding. The card is not touched here: a plan can arrive before its turn's first delta,
     /// and [`Stream::plan`] already keeps another session's card off the bubble's panel.
     fn begin(&mut self, session: &str, turn: &str) {
@@ -299,47 +292,31 @@ impl Stream {
             && (turn.is_empty() || self.turn.as_deref() == Some(turn));
         if !same {
             self.text.clear();
-            self.visible = 0;
-            self.head_at = 0;
-            self.at_us = 0;
             self.session = Some(session.to_string());
             self.turn = Some(turn.to_string());
         }
         self.done_at = None;
-        self.hold_restarted = false;
     }
 
-    fn append(&mut self, text: &str, ts_ms: u64) {
+    fn append(&mut self, text: &str) {
         if text.is_empty() {
             return;
         }
-        // The head is at the end of the text exactly when every character so far has been typed.
-        let caught_up = self.head_at == self.text.len();
         self.text.push_str(text);
-        if caught_up {
-            let due = ts_ms.saturating_mul(1_000).saturating_add(MICROS_PER_CHAR);
-            self.at_us = self.at_us.max(due);
-        }
         self.trim_tail();
     }
 
     /// The committed form of the answer. The deltas have usually already shown it, so it is only
-    /// folded in when it says something the bubble does not.
-    ///
-    /// A commit is a source of text like a delta: when the typing head had caught up, the new
-    /// characters are scheduled from `ts_ms`, so an answer whose only source is `MessageCommitted`
-    /// still types at the documented rate instead of landing in one frame.
-    fn commit(&mut self, committed: &str, ts_ms: u64) {
+    /// folded in when it says something the bubble does not. A commit is a source of text like a
+    /// delta: an answer whose only source is `MessageCommitted` lands whole, the same as one the
+    /// deltas carried.
+    fn commit(&mut self, committed: &str) {
         let committed = committed.trim();
         if committed.is_empty() || self.text.ends_with(committed) {
             return;
         }
-        // The head is at the end of the text exactly when every character so far has been typed.
-        // Measure before the text grows, the same as `append`.
-        let caught_up = self.head_at == self.text.len();
         if committed.starts_with(self.text.as_str()) {
-            // The fuller form of what is on screen: the prefix — and the typing head inside it —
-            // are unchanged, so only the tail is new.
+            // The fuller form of what is on screen: the prefix is unchanged, only the tail is new.
             self.text.clear();
             self.text.push_str(committed);
         } else {
@@ -348,17 +325,13 @@ impl Stream {
             }
             self.text.push_str(committed);
         }
-        if caught_up {
-            let due = ts_ms.saturating_mul(1_000).saturating_add(MICROS_PER_CHAR);
-            self.at_us = self.at_us.max(due);
-        }
         self.trim_tail();
     }
 
     /// Keep only the newest [`MAX_TEXT_CHARS`] characters.
     ///
     /// The cut is found from the back, so it costs the kept tail rather than the whole dropped
-    /// head; the typing head moves back by the bytes that went with it.
+    /// head.
     fn trim_tail(&mut self) {
         let total = self.text.chars().count();
         if total <= MAX_TEXT_CHARS {
@@ -368,39 +341,6 @@ impl Stream {
             return;
         };
         self.text.drain(..cut);
-        self.visible = self.visible.saturating_sub(total - MAX_TEXT_CHARS);
-        self.head_at = self.head_at.saturating_sub(cut);
-    }
-
-    /// Reveal every character whose turn has come.
-    fn advance(&mut self, now_ms: u64) {
-        let now_us = now_ms.saturating_mul(1_000);
-        // `head_at` points at the first character not yet revealed, so each character costs one
-        // `next()` however long the answer is. Running out of text ends the loop; `get` means a
-        // head that ever drifted off a character boundary would stop the typing, not panic.
-        while now_us >= self.at_us {
-            let Some(character) = self
-                .text
-                .get(self.head_at..)
-                .and_then(|rest| rest.chars().next())
-            else {
-                break;
-            };
-            self.head_at += character.len_utf8();
-            self.visible += 1;
-            self.at_us = self
-                .at_us
-                .saturating_add(MICROS_PER_CHAR + pause_us(character));
-        }
-    }
-}
-
-/// The extra wait after `character`, if it ends a sentence or a clause.
-fn pause_us(character: char) -> u64 {
-    match character {
-        '.' | '!' | '?' => STOP_PAUSE_US,
-        ',' | ';' | ':' => CLAUSE_PAUSE_US,
-        _ => 0,
     }
 }
 
@@ -469,34 +409,20 @@ mod tests {
     }
 
     #[test]
-    fn a_stream_delta_grows_the_visible_text_at_the_documented_rate() {
+    fn a_delta_shows_the_whole_text_at_once() {
         let mut stream = Stream::new();
-        let start = 1_000_000;
-        let text = "a".repeat(PROSE_CHARS_PER_SEC as usize * 2);
         stream.absorb(&timed(
             RuntimeEvent::StreamDelta {
                 session: session(),
                 turn: turn(),
-                text,
+                text: "the whole answer, in one frame".into(),
             },
-            start,
+            1_000_000,
         ));
 
-        assert_eq!(
-            stream
-                .view(start)
-                .expect("a delta opens a bubble")
-                .visible_chars,
-            0
-        );
-        assert_eq!(
-            stream.view(start + 1_000).unwrap().visible_chars as u64,
-            PROSE_CHARS_PER_SEC,
-            "one second of speech is exactly the documented rate"
-        );
-        assert!(
-            stream.view(start + 5_000).unwrap().visible_chars as u64 <= PROSE_CHARS_PER_SEC * 5 + 1
-        );
+        let view = stream.view(1_000_000).expect("a delta opens a bubble");
+        assert_eq!(view.visible_chars, view.text.chars().count());
+        assert_eq!(view.text, "the whole answer, in one frame");
     }
 
     #[test]
@@ -522,18 +448,64 @@ mod tests {
         ));
 
         assert!(stream.view(start + 500).is_some(), "the last words hold");
+        let hold = stream.hold_ms();
         assert!(
-            stream.view(start + 500 + HOLD_MS).is_none(),
+            stream.view(start + 500 + hold - 1).is_some(),
+            "the reading hold has not run out yet"
+        );
+        assert!(
+            stream.view(start + 500 + hold).is_none(),
             "and then the bubble closes"
         );
-        assert_eq!(stream.view(start + 5_000), None, "nothing is left to draw");
+        assert_eq!(stream.view(start + 60_000), None, "nothing is left to draw");
     }
 
     #[test]
-    fn a_long_answer_types_out_past_the_finish_before_the_hold_runs() {
-        // 200 characters at ~38cps take over five seconds to type; the hold measured from
-        // the finish would have closed the bubble at finish+1.2s with most of the answer
-        // still untyped.
+    fn late_final_text_after_the_finish_still_disappears() {
+        let mut stream = Stream::new();
+        let start = 20_000;
+        stream.absorb(&timed(
+            RuntimeEvent::StreamDelta {
+                session: session(),
+                turn: turn(),
+                text: "late".into(),
+            },
+            start,
+        ));
+        stream.absorb(&timed(
+            RuntimeEvent::TurnFinished {
+                session: session(),
+                turn: turn(),
+                state: vikram_runtime::types::TurnState::Idle,
+                outcome: vikram_runtime::types::TurnOutcome::Completed,
+            },
+            start + 100,
+        ));
+        // The committed fuller answer lands after the finish event; it gets a short hold from its
+        // own arrival, not an open-ended stay.
+        stream.absorb(&timed(
+            RuntimeEvent::MessageCommitted {
+                session: session(),
+                message: Message::text(
+                    Role::Assistant,
+                    "late words",
+                    vikram_contracts::Trust::Model,
+                ),
+            },
+            start + 200,
+        ));
+        let view = stream.view(start + 200).expect("the late words show");
+        assert_eq!(view.text, "late words");
+        let hold = stream.hold_ms();
+        assert!(stream.view(start + 200 + hold - 1).is_some());
+        assert!(stream.view(start + 200 + hold).is_none(), "then it goes");
+        assert_eq!(stream.view(start + 60_000), None);
+    }
+
+    #[test]
+    fn a_long_answer_holds_long_enough_to_read() {
+        // The whole 200 characters are on screen from the first frame, so the hold is what gives
+        // the reader time: the floor plus a short per-character allowance, capped.
         let mut stream = Stream::new();
         let start = 10_000;
         stream.absorb(&timed(
@@ -554,24 +526,17 @@ mod tests {
             start + 100,
         ));
 
-        let mid = stream
-            .view(start + 100 + HOLD_MS + 500)
-            .expect("the bubble is still typing, past finish+hold");
-        assert!(
-            mid.visible_chars > 0 && mid.visible_chars < 200,
-            "partly typed: {}",
-            mid.visible_chars
-        );
-
-        let caught_up = start + 60_000;
         let whole = stream
-            .view(caught_up)
-            .expect("the full answer shows before the hold runs out");
+            .view(start + 100)
+            .expect("the answer is on screen at once");
         assert_eq!(whole.visible_chars, 200);
+        let hold = stream.hold_ms();
+        assert_eq!(hold, HOLD_MS + 200 * READ_MS_PER_CHAR);
         assert!(
-            stream.view(caught_up + HOLD_MS).is_none(),
-            "and only then does the bubble close"
+            stream.view(start + 100 + hold - 1).is_some(),
+            "long enough to read the paragraph"
         );
+        assert!(stream.view(start + 100 + hold).is_none());
     }
 
     #[test]
@@ -639,35 +604,28 @@ mod tests {
     }
 
     #[test]
-    fn a_commit_that_is_the_only_source_still_types_at_the_documented_rate() {
+    fn a_commit_that_is_the_only_source_lands_whole() {
         let mut stream = Stream::new();
-        let start = 2_000;
-        let text = "a".repeat(PROSE_CHARS_PER_SEC as usize * 2);
+        let text = "a".repeat(76);
         stream.absorb(&timed(
             RuntimeEvent::MessageCommitted {
                 session: session(),
-                message: Message::text(Role::Assistant, text, vikram_contracts::Trust::Model),
+                message: Message::text(
+                    Role::Assistant,
+                    text.clone(),
+                    vikram_contracts::Trust::Model,
+                ),
             },
-            start,
+            2_000,
         ));
 
-        assert_eq!(
-            stream
-                .view(start)
-                .expect("a commit opens a bubble")
-                .visible_chars,
-            0,
-            "the committed answer does not land whole in one frame"
-        );
-        assert_eq!(
-            stream.view(start + 1_000).unwrap().visible_chars as u64,
-            PROSE_CHARS_PER_SEC,
-            "a commit types at the same rate a delta does"
-        );
+        let view = stream.view(2_000).expect("a commit opens a bubble");
+        assert_eq!(view.text, text);
+        assert_eq!(view.visible_chars, 76);
     }
 
     #[test]
-    fn a_longer_commit_types_the_new_tail_instead_of_showing_it_at_once() {
+    fn a_longer_commit_replaces_the_shorter_text_at_once() {
         let mut stream = Stream::new();
         let start = 5_000;
         stream.absorb(&timed(
@@ -678,8 +636,7 @@ mod tests {
             },
             start,
         ));
-        // The deltas have caught up: all three characters are out.
-        assert_eq!(stream.view(start + 100).expect("a bubble").visible_chars, 3);
+        assert_eq!(stream.view(start + 100).expect("a bubble").text, "abc");
 
         stream.absorb(&timed(
             RuntimeEvent::MessageCommitted {
@@ -688,34 +645,26 @@ mod tests {
             },
             start + 200,
         ));
-        assert_eq!(
-            stream.view(start + 200).unwrap().visible_chars,
-            3,
-            "the longer commit's tail waits its turn"
-        );
-        assert_eq!(
-            stream.view(start + 1_200).unwrap().visible_chars,
-            6,
-            "and then it types out from the old head"
-        );
+        let view = stream.view(start + 200).expect("the bubble stays up");
+        assert_eq!(view.text, "abcdef");
+        assert_eq!(view.visible_chars, 6);
     }
 
     #[test]
-    fn punctuation_holds_the_typing_head_for_the_named_pause() {
+    fn punctuation_does_not_stage_the_text() {
         let mut stream = Stream::new();
-        let start = 2_000;
         stream.absorb(&timed(
             RuntimeEvent::StreamDelta {
                 session: session(),
                 turn: turn(),
                 text: "ab. and on".into(),
             },
-            start,
+            2_000,
         ));
-        // Three characters take three character-times; the stop then costs its pause, so at
-        // 200 ms only "ab." is out instead of the seven characters the raw rate would give.
-        let view = stream.view(start + 200).expect("a bubble");
-        assert_eq!(view.visible_chars, 3);
+        // No pause, no typing head: the sentence is whole on the first frame.
+        let view = stream.view(2_000).expect("a bubble");
+        assert_eq!(view.text, "ab. and on");
+        assert_eq!(view.visible_chars, 10);
     }
 
     #[test]
@@ -776,9 +725,7 @@ mod tests {
             },
             ts,
         ));
-        // One character per ~26 ms: the whole retained tail takes under a minute to type out.
-        let typed_at = ts + 60_000;
-        let view = stream.view(typed_at).expect("a huge answer still draws");
+        let view = stream.view(ts).expect("a huge answer still draws");
         assert_eq!(view.visible_chars, MAX_TEXT_CHARS);
         let (shown, length) = crate::panel::window(view.text, view.visible_chars, 66);
         assert!(shown.ends_with("the last line"), "{shown}");
@@ -786,9 +733,8 @@ mod tests {
     }
 
     #[test]
-    fn the_typing_head_stays_put_when_the_oldest_text_is_dropped() {
+    fn the_visible_count_follows_the_trimmed_tail() {
         let mut stream = Stream::new();
-        let mut ts = 1_000;
         let chunk = "a".repeat(500);
         for _ in 0..10 {
             stream.absorb(&timed(
@@ -797,14 +743,12 @@ mod tests {
                     turn: turn(),
                     text: chunk.clone(),
                 },
-                ts,
+                1_000,
             ));
-            ts += 1;
         }
-        // Let the whole retained tail be typed, then append more: the reveal continues from where
-        // it was, not from the front of the trimmed text.
+        // The bubble shows all of the retained tail, not a typing head part-way through it.
         assert_eq!(
-            stream.view(ts + 200_000).expect("a bubble").visible_chars,
+            stream.view(1_000).expect("a bubble").visible_chars,
             MAX_TEXT_CHARS
         );
         stream.absorb(&timed(
@@ -813,14 +757,11 @@ mod tests {
                 turn: turn(),
                 text: "tail".into(),
             },
-            ts + 200_001,
+            1_001,
         ));
-        // The four new characters are due one character-time after the delta, so the clock has to
-        // pass the moment they become due, not just the delta's own stamp.
-        assert_eq!(
-            stream.view(ts + 201_000).unwrap().visible_chars,
-            MAX_TEXT_CHARS
-        );
+        let view = stream.view(1_001).expect("the trimmed tail still draws");
+        assert_eq!(view.visible_chars, MAX_TEXT_CHARS);
+        assert!(view.text.ends_with("tail"), "the newest words are kept");
     }
 
     #[test]
@@ -876,7 +817,7 @@ mod tests {
             start + 100,
         ));
         assert!(
-            stream.view(start + 100 + HOLD_MS + 1).is_some(),
+            stream.view(start + 60_000).is_some(),
             "a turn finishing elsewhere is not this answer's end"
         );
 
@@ -890,7 +831,7 @@ mod tests {
             },
             start + 200,
         ));
-        assert!(stream.view(start + 200 + HOLD_MS + 1).is_some());
+        assert!(stream.view(start + 120_000).is_some());
     }
 
     #[test]
@@ -915,19 +856,20 @@ mod tests {
             start + 500,
         ));
 
-        // Past the normal 1.2s hold, speech is still active so the bubble remains visible.
-        let while_speaking = start + 500 + HOLD_MS + 3_000;
+        // Past the hold, speech is still active so the bubble remains visible.
+        let hold = stream.hold_ms();
+        let while_speaking = start + 500 + hold + 3_000;
         stream.set_voice_at(0.6, while_speaking);
         assert!(stream.open(while_speaking));
         assert!(stream.view(while_speaking).is_some());
 
-        // Speech stops: the bubble holds for the full HOLD_MS from when speech ended.
+        // Speech stops: the bubble holds for the full hold from when speech ended.
         let speech_ended = while_speaking + 50;
         stream.set_voice_at(0.0, speech_ended);
         assert!(stream.open(speech_ended));
-        assert!(stream.view(while_speaking + HOLD_MS - 1).is_some());
-        assert!(!stream.open(while_speaking + HOLD_MS));
-        assert!(stream.view(while_speaking + HOLD_MS).is_none());
+        assert!(stream.view(while_speaking + hold - 1).is_some());
+        assert!(!stream.open(while_speaking + hold));
+        assert!(stream.view(while_speaking + hold).is_none());
     }
 
     /// A wire event with a chosen `ts_ms`, for a deterministic clock.

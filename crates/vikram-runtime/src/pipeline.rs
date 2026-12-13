@@ -201,6 +201,10 @@ pub struct ProviderRequestPayload {
     /// transcript. Hook prepends must land here, never at index 0: ahead of the prefix they would
     /// poison every provider's cache on each turn.
     pub volatile_start: usize,
+    /// The model this turn was submitted with, when its caller pinned one for this turn alone.
+    /// `None` is the ordinary choice (session model, routed model, then the live default). The
+    /// builtin stage reads it; a handler replacing this stage owns the request it builds.
+    pub model: Option<String>,
     /// The [`CompletionRequest`] the stage built. `None` after `Done` is a stage bug; the turn
     /// fails on it rather than sending nothing.
     pub request: Option<CompletionRequest>,

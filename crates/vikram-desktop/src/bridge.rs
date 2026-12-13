@@ -1,10 +1,13 @@
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 
 use vikram_contracts::{ApprovalId, SessionId};
 use vikram_link::wire::WireEvent;
 use vikram_link::{Client, local::SessionBrief};
+use vikram_runtime::config::{CompanionForm, CompanionMode};
 use vikram_runtime::skills::Skill;
 use vikram_runtime::types::{ApprovalPrompt, BotSnapshot, StateSnapshot};
+
+use crate::companion_proc::{self, CompanionProcess, SavedCompanion};
 
 #[path = "import_sessions.rs"]
 pub(crate) mod import_sessions;
@@ -141,6 +144,11 @@ pub enum DesktopCommand {
         field: String,
         value: String,
     },
+    /// Enable/disable one gateway platform (host-local gateway.json).
+    SetPlatformEnabled {
+        platform: String,
+        enabled: bool,
+    },
     /// List Cactus local models + download state.
     RefreshCactusModels,
     /// Download one Cactus model by slug (blocking; bridge thread).
@@ -153,6 +161,16 @@ pub enum DesktopCommand {
     BotOpenChat(vikram_contracts::BotId),
     /// Open a fresh conversation for the bot and load it.
     BotNewChat(vikram_contracts::BotId),
+    /// Start (or retarget) the companion this app owns; the choice is saved.
+    StartCompanion {
+        mode: String,
+        form: String,
+        small: bool,
+    },
+    /// Stop the companion child this app owns and save the placement off.
+    StopCompanion,
+    /// Re-read the owned child, the saved choice, and any sphere started elsewhere.
+    RefreshCompanion,
     /// Read the runtime's skills.
     RefreshSkills,
     /// Create a skill, then re-read the skill list.
@@ -173,6 +191,8 @@ pub enum DesktopCommand {
     SkillDisable {
         name: String,
     },
+    /// Read one skill by name, instructions included.
+    SkillDetail(String),
     /// Scan this computer for Claude Code / Codex sessions (host-local).
     RefreshImports,
     /// Parse one external session file into preview messages (host-local).
@@ -210,6 +230,8 @@ pub enum BridgeEvent {
     Platforms(Vec<crate::gateway_config::PlatformInfo>),
     CactusModels(Vec<crate::cactus_models::LocalModelInfo>),
     Skills(Vec<Skill>),
+    /// One skill by name, instructions included (`None` = not found).
+    SkillDetail(Option<Skill>),
     Imports {
         sessions: Vec<import_sessions::ExternalSession>,
         skipped_huge: usize,
@@ -226,6 +248,16 @@ pub enum BridgeEvent {
         session: SessionId,
         snapshot: Box<StateSnapshot>,
     },
+    /// The companion child this app owns (`running`/`pid`) plus the saved
+    /// choice. A sphere started elsewhere is named in `note`, never killed.
+    CompanionStatus {
+        running: bool,
+        pid: Option<u32>,
+        mode: String,
+        form: String,
+        small: bool,
+        note: Option<String>,
+    },
     AllowList(Vec<vikram_policy::Rule>),
     Mode {
         current: String,
@@ -238,6 +270,164 @@ pub enum BridgeEvent {
 pub struct BridgeHandle {
     pub commands: mpsc::Sender<DesktopCommand>,
     pub events: async_channel::Receiver<BridgeEvent>,
+    /// The companion child shared with `main`, so a normal exit stops exactly
+    /// the sphere this app started.
+    pub companion: SharedCompanion,
+}
+
+/// The companion child this app owns. Shared so the command thread starts and
+/// stops it while `main` can stop it on the way out.
+pub type SharedCompanion = Arc<Mutex<Option<CompanionProcess>>>;
+
+fn lock_companion(slot: &SharedCompanion) -> std::sync::MutexGuard<'_, Option<CompanionProcess>> {
+    slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The owned child's pid, reaping it when it has left.
+fn owned_pid(slot: &SharedCompanion) -> Option<u32> {
+    let mut guard = lock_companion(slot);
+    let running = guard.as_mut().is_some_and(|process| process.running());
+    if running {
+        guard.as_ref().map(CompanionProcess::pid)
+    } else {
+        *guard = None;
+        None
+    }
+}
+
+/// The owned child's pid (reaping it if it left), the saved choice, and a
+/// load error when the file cannot be read.
+fn companion_snapshot(slot: &SharedCompanion) -> (Option<u32>, SavedCompanion, Option<String>) {
+    let owned_pid = owned_pid(slot);
+    match companion_proc::load_saved() {
+        Ok(saved) => (owned_pid, saved, None),
+        Err(error) => (
+            owned_pid,
+            SavedCompanion::default(),
+            Some(format!("saved companion choice: {error}")),
+        ),
+    }
+}
+
+/// One status event: `running`/`pid` describe only the child this app owns.
+/// A live sphere started elsewhere becomes the note instead of a false claim,
+/// and never a kill.
+fn companion_status(slot: &SharedCompanion, note: Option<String>) -> BridgeEvent {
+    let (owned_pid, saved, load_note) = companion_snapshot(slot);
+    let external = companion_proc::sphere_running_elsewhere()
+        .filter(|pid| Some(*pid) != owned_pid)
+        .map(|pid| {
+            format!("a companion is already on screen (pid {pid}); started outside this app, stop it there first")
+        });
+    let note = note.or(load_note).or(external);
+    BridgeEvent::CompanionStatus {
+        running: owned_pid.is_some(),
+        pid: owned_pid,
+        mode: saved.mode.as_str().to_owned(),
+        form: saved.form.as_str().to_owned(),
+        small: saved.small,
+        note,
+    }
+}
+
+fn start_companion(
+    slot: &SharedCompanion,
+    mode: &str,
+    form: &str,
+    small: bool,
+) -> Result<Option<BridgeEvent>, String> {
+    let mode = CompanionMode::parse(mode).ok_or_else(|| {
+        format!("unknown companion placement `{mode}`; choose off, docked or cursor")
+    })?;
+    let form = CompanionForm::parse(form)
+        .ok_or_else(|| format!("unknown companion form `{form}`; choose sphere or cursor"))?;
+    // Save first: the rows reflect the operator's choice, and a launch after a
+    // failed start can try again from the same intent.
+    companion_proc::save_saved(mode, form, small)?;
+
+    let owned_pid = owned_pid(slot);
+
+    if let Some(pid) =
+        companion_proc::sphere_running_elsewhere().filter(|pid| Some(*pid) != owned_pid)
+    {
+        return Ok(Some(companion_status(
+            slot,
+            Some(format!(
+                "a companion is already on screen (pid {pid}); stop it there first"
+            )),
+        )));
+    }
+
+    if !mode.is_on() {
+        let stopped = lock_companion(slot).take().map(|process| {
+            let pid = process.pid();
+            process.stop();
+            pid
+        });
+        let note = match stopped {
+            Some(pid) => format!("companion: off — stopped pid {pid}"),
+            None => "companion: off".to_owned(),
+        };
+        return Ok(Some(companion_status(slot, Some(note))));
+    }
+
+    if let Some(pid) = owned_pid {
+        let same = {
+            let guard = lock_companion(slot);
+            guard.as_ref().is_some_and(|process| {
+                process.mode() == mode && process.form() == form && process.small() == small
+            })
+        };
+        if same {
+            return Ok(Some(companion_status(
+                slot,
+                Some(format!(
+                    "companion: {} — running (pid {pid})",
+                    mode.as_str()
+                )),
+            )));
+        }
+        if let Some(process) = lock_companion(slot).take() {
+            process.stop();
+        }
+    }
+
+    match CompanionProcess::start(mode, form, small) {
+        Ok(process) => {
+            let pid = process.pid();
+            *lock_companion(slot) = Some(process);
+            Ok(Some(companion_status(
+                slot,
+                Some(format!(
+                    "companion: {} — running (pid {pid})",
+                    mode.as_str()
+                )),
+            )))
+        }
+        Err(error) => Ok(Some(companion_status(
+            slot,
+            Some(format!("companion: {} — {error}", mode.as_str())),
+        ))),
+    }
+}
+
+fn stop_companion(slot: &SharedCompanion) -> Result<Option<BridgeEvent>, String> {
+    let saved = companion_proc::load_saved()?;
+    companion_proc::save_saved(CompanionMode::Off, saved.form, saved.small)?;
+    let stopped = lock_companion(slot).take().map(|process| {
+        let pid = process.pid();
+        process.stop();
+        pid
+    });
+    let external = companion_proc::sphere_running_elsewhere();
+    let note = match (stopped, external) {
+        (Some(pid), _) => format!("companion: off — stopped pid {pid}"),
+        (None, Some(pid)) => format!(
+            "companion: off — a companion started outside this app (pid {pid}) is still on screen"
+        ),
+        (None, None) => "companion: off".to_owned(),
+    };
+    Ok(Some(companion_status(slot, Some(note))))
 }
 
 /// Merge-enable Cactus in the host-local voice.json (same file the CLI voice
@@ -381,6 +571,7 @@ fn import_external(
 pub fn spawn_bridge(client: Client) -> BridgeHandle {
     let (command_tx, command_rx) = mpsc::channel::<DesktopCommand>();
     let (event_tx, event_rx) = async_channel::bounded::<BridgeEvent>(512);
+    let companion: SharedCompanion = Arc::new(Mutex::new(None));
 
     let forward_client = client.clone();
     let forward_tx = event_tx.clone();
@@ -404,6 +595,7 @@ pub fn spawn_bridge(client: Client) -> BridgeHandle {
 
     let command_client = client.clone();
     let command_tx_events = event_tx.clone();
+    let command_companion = companion.clone();
     let command_thread = std::thread::Builder::new()
         .name("vikram-desktop-commands".to_owned())
         .spawn(move || {
@@ -623,6 +815,15 @@ pub fn spawn_bridge(client: Client) -> BridgeHandle {
                         },
                         Err(error) => Err(error),
                     },
+                    DesktopCommand::SetPlatformEnabled { platform, enabled } => {
+                        match crate::gateway_config::set_enabled(platform, *enabled) {
+                            Ok(()) => match crate::gateway_config::list_platforms() {
+                                Ok(platforms) => Ok(Some(BridgeEvent::Platforms(platforms))),
+                                Err(error) => Err(error),
+                            },
+                            Err(error) => Err(error),
+                        }
+                    }
                     DesktopCommand::RefreshCactusModels => Ok(Some(BridgeEvent::CactusModels(
                         crate::cactus_models::list_models(),
                     ))),
@@ -645,6 +846,13 @@ pub fn spawn_bridge(client: Client) -> BridgeHandle {
                     }
                     DesktopCommand::BotNewChat(bot) => {
                         open_bot_session(&command_client, command_client.bot_new_chat(bot))
+                    }
+                    DesktopCommand::StartCompanion { mode, form, small } => {
+                        start_companion(&command_companion, mode, form, *small)
+                    }
+                    DesktopCommand::StopCompanion => stop_companion(&command_companion),
+                    DesktopCommand::RefreshCompanion => {
+                        Ok(Some(companion_status(&command_companion, None)))
                     }
                     DesktopCommand::RefreshSkills => refresh_skills(&command_client),
                     DesktopCommand::SkillCreate {
@@ -673,6 +881,10 @@ pub fn spawn_bridge(client: Client) -> BridgeHandle {
                             Err(error) => Err(error),
                         }
                     }
+                    DesktopCommand::SkillDetail(name) => match command_client.skill_get(name) {
+                        Ok(skill) => Ok(Some(BridgeEvent::SkillDetail(skill))),
+                        Err(error) => Err(error),
+                    },
                     DesktopCommand::RefreshImports => {
                         let discovery = import_sessions::discover_home();
                         Ok(Some(BridgeEvent::Imports {
@@ -767,6 +979,7 @@ pub fn spawn_bridge(client: Client) -> BridgeHandle {
     BridgeHandle {
         commands: command_tx,
         events: event_rx,
+        companion,
     }
 }
 

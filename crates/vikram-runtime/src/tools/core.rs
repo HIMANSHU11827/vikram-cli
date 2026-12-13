@@ -719,6 +719,7 @@ impl ToolRegistry {
         registry.register(Box::new(Task));
         registry.register(Box::new(UpdatePlan));
         registry.register(Box::new(AskUser));
+        registry.register(Box::new(Draw));
         registry.register(Box::new(MessagePoll));
         registry.register(Box::new(MessageCard));
         registry.register(Box::new(MessageDraft));
@@ -1416,14 +1417,14 @@ mod gate_tests {
         assert_eq!(
             counts,
             vec![
-                ("ask", 179),
-                ("accept edit", 179),
-                ("allow list", 179),
-                ("auto", 179),
-                ("auto safe", 179),
-                ("unattended", 166),
-                ("bypass", 179),
-                ("plan", 76),
+                ("ask", 180),
+                ("accept edit", 180),
+                ("allow list", 180),
+                ("auto", 180),
+                ("auto safe", 180),
+                ("unattended", 167),
+                ("bypass", 180),
+                ("plan", 77),
             ]
         );
     }
@@ -1438,7 +1439,7 @@ mod gate_tests {
         assert!(unknown.is_empty(), "unclassified tools: {unknown:?}");
         assert_eq!(
             names.len(),
-            179,
+            180,
             "the builtin tool surface changed; classify the new tool in `gate_for` and update this \
              number only when the change is deliberate"
         );

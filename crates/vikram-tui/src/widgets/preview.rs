@@ -129,9 +129,7 @@ fn share(before: usize, after: usize, total: usize) -> (usize, usize) {
 fn diff_rows(path: &str, before: &str, after: &str, budget: usize, ascii: bool) -> Vec<Row> {
     let (before_note, before) = split_note(before.lines().collect());
     let (after_note, after) = split_note(after.lines().collect());
-    let notes = usize::from(before_note.is_some()) + usize::from(after_note.is_some());
-    let (room_before, room_after) =
-        share(before.len(), after.len(), budget.saturating_sub(1 + notes));
+    let (room_before, room_after) = share(before.len(), after.len(), budget.saturating_sub(1));
     let mut rows = vec![(Kind::Path, path.to_owned())];
     rows.extend(side_rows(
         Kind::Minus,
@@ -158,11 +156,14 @@ fn side_rows(
         _ => '-',
     };
     let mut rows = Vec::new();
+    if room == 0 {
+        return rows;
+    }
     let content = room.saturating_sub(usize::from(note.is_some()));
     if lines.len() <= content {
         rows.extend(lines.iter().map(|line| (kind, format!("{marker}{line}"))));
-    } else {
-        let keep = content.saturating_sub(1);
+    } else if content > 0 {
+        let keep = content - 1;
         rows.extend(
             lines[..keep]
                 .iter()
@@ -193,7 +194,12 @@ fn command_rows(program: &str, args: &[String], cwd: &str, budget: usize, ascii:
     }
     let wrapped = wrap(&command, WRAP);
     let room = budget.saturating_sub(1);
-    for (index, line) in wrapped.iter().take(room).enumerate() {
+    let shown = if wrapped.len() > room {
+        room.saturating_sub(1)
+    } else {
+        room
+    };
+    for (index, line) in wrapped.iter().take(shown).enumerate() {
         // A wrapped command reads as one command: the continuation is indented under the first
         // word rather than starting a new one at the margin.
         let text = if index == 0 {
@@ -203,8 +209,8 @@ fn command_rows(program: &str, args: &[String], cwd: &str, budget: usize, ascii:
         };
         rows.push((Kind::Command, text));
     }
-    if wrapped.len() > room {
-        rows.push((Kind::Note, elision(wrapped.len() - room, ascii)));
+    if wrapped.len() > shown {
+        rows.push((Kind::Note, elision(wrapped.len() - shown, ascii)));
     }
     rows
 }
@@ -213,14 +219,19 @@ fn body_rows(title: &str, text: &str, budget: usize, ascii: bool) -> Vec<Row> {
     let mut rows = vec![(Kind::Title, title.to_owned())];
     let lines: Vec<&str> = text.lines().collect();
     let room = budget.saturating_sub(1);
+    let shown = if lines.len() > room {
+        room.saturating_sub(1)
+    } else {
+        room
+    };
     rows.extend(
         lines
             .iter()
-            .take(room)
+            .take(shown)
             .map(|line| (Kind::Text, (*line).to_owned())),
     );
-    if lines.len() > room {
-        rows.push((Kind::Note, elision(lines.len() - room, ascii)));
+    if lines.len() > shown {
+        rows.push((Kind::Note, elision(lines.len() - shown, ascii)));
     }
     rows
 }
@@ -368,6 +379,49 @@ mod tests {
         let rendered = texts(&preview_lines(&preview, &Theme::new(false), 4));
         assert!(rendered.len() <= 4, "{rendered:#?}");
         assert!(rendered[0] == "big.txt");
+    }
+
+    #[test]
+    fn a_wrapped_command_counts_its_elision_inside_the_budget() {
+        let preview = ApprovalPreview::Command {
+            program: "cargo".to_owned(),
+            args: (0..30).map(|index| format!("--flag-{index}")).collect(),
+            cwd: "/work".to_owned(),
+        };
+        let rendered = texts(&preview_lines(&preview, &Theme::new(false), 5));
+        assert!(rendered.len() <= 5, "{rendered:#?}");
+        assert!(rendered.iter().any(|line| line.contains("more lines")));
+    }
+
+    #[test]
+    fn a_long_body_counts_its_elision_inside_the_budget() {
+        let preview = ApprovalPreview::Body {
+            title: "message".to_owned(),
+            text: (0..10)
+                .map(|index| format!("line {index}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        };
+        let rendered = texts(&preview_lines(&preview, &Theme::new(false), 5));
+        assert_eq!(rendered.len(), 5, "{rendered:#?}");
+        assert!(
+            rendered
+                .last()
+                .is_some_and(|line| line.contains("more lines"))
+        );
+    }
+
+    #[test]
+    fn a_two_row_diff_still_fits_path_and_note() {
+        let preview = ApprovalPreview::Diff {
+            path: "big.txt".to_owned(),
+            before: capped_side("old"),
+            after: String::new(),
+        };
+        let rendered = texts(&preview_lines(&preview, &Theme::new(false), 2));
+        assert_eq!(rendered.len(), 2, "{rendered:#?}");
+        assert_eq!(rendered[0], "big.txt");
+        assert!(rendered[1].contains("lines shown"));
     }
 
     #[test]

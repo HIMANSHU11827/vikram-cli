@@ -1426,14 +1426,18 @@ impl GatewayPlatform for MattermostPlatform {
     async fn next_events(&self) -> Result<Vec<MessageEvent>, String> {
         let since = *self.cursor.lock().unwrap_or_else(|err| err.into_inner());
         let events = self.adapter.poll_once(&self.channel_id, since).await?;
+        // `since` compares on `UpdateAt` strictly (`UpdateAt > since`), and
+        // `platform_update_id` carries that stamp, so the high-water mark is the max stamp
+        // itself — storing `+1` would skip a post stamped exactly at the bound.
         let next = events
             .iter()
             .filter_map(|event| event.platform_update_id)
+            .filter(|stamp| *stamp > 0)
             .max()
             .map(|stamp| stamp as u64)
             .unwrap_or(since);
-        if next != since {
-            *self.cursor.lock().unwrap_or_else(|err| err.into_inner()) = next + 1;
+        if next > since {
+            *self.cursor.lock().unwrap_or_else(|err| err.into_inner()) = next;
         }
         Ok(events)
     }
@@ -2322,6 +2326,64 @@ mod tests {
         );
         // The inner platform is untouched, so polling resumes on the old transport.
         assert_eq!(supervised.name(), "fake");
+    }
+
+    /// A transport that replays queued responses — enough for a one-shot adapter poll.
+    struct QueueTransport {
+        responses: Mutex<std::collections::VecDeque<crate::transport::HttpResponse>>,
+    }
+
+    #[async_trait]
+    impl crate::transport::Transport for QueueTransport {
+        async fn execute(
+            &self,
+            _request: crate::transport::HttpRequest,
+        ) -> Result<crate::transport::HttpResponse, crate::transport::TransportError> {
+            Ok(self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("queued response"))
+        }
+    }
+
+    #[tokio::test]
+    async fn mattermost_cursor_is_the_max_update_stamp_not_plus_one() {
+        let transport = Arc::new(QueueTransport {
+            responses: Mutex::new(std::collections::VecDeque::from([
+                crate::transport::HttpResponse {
+                    status: 200,
+                    body: serde_json::json!({
+                        "order": ["p1"],
+                        "posts": {
+                            "p1": {
+                                "id": "p1",
+                                "user_id": "u1",
+                                "message": "hi",
+                                "create_at": 2000,
+                                "update_at": 9000,
+                            },
+                        },
+                    })
+                    .to_string(),
+                    retry_after: None,
+                },
+            ])),
+        });
+        let platform = MattermostPlatform::new(
+            MattermostAdapter::new(transport, "https://mm.test", "tok"),
+            "chan1",
+        );
+        platform.seed_cursor("chan1", "1000");
+        let events = platform.next_events().await.expect("poll");
+        assert_eq!(events.len(), 1);
+        // `since` compares `UpdateAt` strictly (`UpdateAt > since`), so the high-water mark is
+        // the stamp itself: storing stamp+1 would skip a post updated at exactly the bound.
+        assert_eq!(
+            platform.cursor(),
+            Some(("chan1".to_string(), "9000".to_string()))
+        );
     }
 
     struct ChunkingAdapter {

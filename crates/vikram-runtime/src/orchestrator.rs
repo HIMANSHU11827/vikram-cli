@@ -1052,7 +1052,7 @@ impl RuntimeInner {
             prompt.push_str("\n\n");
             prompt.push_str(feedback);
         }
-        crate::turn::spawn_turn(Arc::clone(self), session, Message::user(prompt), None);
+        crate::turn::spawn_turn(Arc::clone(self), session, Message::user(prompt), None, None);
         // Every live resume reaches here — `worker.resume`, a verify-driven resume, and the
         // boot-restore relaunch in `resume_restored_workers` — so re-arming here is what makes
         // the persisted `deadline_ms` enforceable again after a restart or a partial stop. The
@@ -1297,6 +1297,7 @@ impl RuntimeInner {
                         Arc::clone(self),
                         Arc::clone(session),
                         Message::user("Retry the brief from the start."),
+                        None,
                         None,
                     );
                     // The retry is a fresh live turn under the same deadline; re-arm so the
@@ -1874,6 +1875,7 @@ impl RuntimeHandle {
             Arc::clone(&self.inner),
             Arc::clone(&child),
             Message::user(brief.objective),
+            None,
             None,
         );
         if let Some(deadline_ms) = deadline_ms {

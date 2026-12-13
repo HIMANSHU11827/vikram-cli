@@ -1099,7 +1099,13 @@ impl Store {
             };
         }
         let conn = self.lock();
-        let like = format!("%{}%", query.replace('%', "\\%").replace('_', "\\_"));
+        let like = format!(
+            "%{}%",
+            query
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        );
         let status = if include_archived {
             String::new()
         } else {
@@ -2475,7 +2481,21 @@ impl Store {
         steps: &str,
         now_ms: u64,
     ) -> Result<()> {
-        self.lock().execute(
+        let mut conn = self.lock();
+        // Like `set_session_workspace`, a plan for a session that does not exist is a caller
+        // bug, not a row to keep: the upsert would otherwise orphan `session_plans` forever.
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+            params![session.as_str()],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Err(StoreError::NotFound(format!(
+                "session {}",
+                session.as_str()
+            )));
+        }
+        conn.execute(
             "INSERT INTO session_plans (session, revision, steps, updated_ms)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(session) DO UPDATE SET revision = excluded.revision,
@@ -3147,6 +3167,7 @@ impl Store {
                 )?;
                 tx.execute("DELETE FROM artifacts WHERE session = ?1", params![sid])?;
                 tx.execute("DELETE FROM file_changes WHERE session = ?1", params![sid])?;
+                tx.execute("DELETE FROM session_plans WHERE session = ?1", params![sid])?;
                 tx.execute("DELETE FROM usage WHERE session = ?1", params![sid])?;
                 // FTS5 is best-effort: the table may not exist where the virtual table is unavailable.
                 let _ = tx.execute("DELETE FROM session_fts WHERE session = ?1", params![sid]);
@@ -3275,7 +3296,11 @@ impl Store {
             )?;
             tx.execute("DELETE FROM artifacts WHERE session = ?1", params![sid])?;
             tx.execute("DELETE FROM file_changes WHERE session = ?1", params![sid])?;
+            tx.execute("DELETE FROM session_plans WHERE session = ?1", params![sid])?;
             tx.execute("DELETE FROM usage WHERE session = ?1", params![sid])?;
+            // Same orphan rule as `delete_session`: workers of a deleted session must not be
+            // resumed on the next boot.
+            tx.execute("DELETE FROM workers WHERE session = ?1", params![sid])?;
             // FTS5 is best-effort: the table may not exist where the virtual table is unavailable.
             let _ = tx.execute("DELETE FROM session_fts WHERE session = ?1", params![sid]);
             tx.execute(
@@ -3426,7 +3451,11 @@ impl Store {
             )?;
             tx.execute("DELETE FROM artifacts WHERE session = ?1", params![sid])?;
             tx.execute("DELETE FROM file_changes WHERE session = ?1", params![sid])?;
+            tx.execute("DELETE FROM session_plans WHERE session = ?1", params![sid])?;
             tx.execute("DELETE FROM usage WHERE session = ?1", params![sid])?;
+            // Same orphan rule as `delete_session`: a worker row whose session is gone would be
+            // offered for resume on the next boot with nowhere to report back.
+            tx.execute("DELETE FROM workers WHERE session = ?1", params![sid])?;
             // FTS5 is best-effort: the table may not exist where the virtual table is unavailable.
             let _ = tx.execute("DELETE FROM session_fts WHERE session = ?1", params![sid]);
             tx.execute(
@@ -4062,10 +4091,18 @@ impl Store {
 
     pub fn search_tickets(&self, query: &str) -> Result<Vec<TicketRow>> {
         let conn = self.lock();
-        let like = format!("%{query}%");
+        // Same escaping as `search_sessions_page`: a literal `%` or `_` in the query must not
+        // become a LIKE wildcard that matches more than was asked for.
+        let like = format!(
+            "%{}%",
+            query
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        );
         let mut stmt = conn.prepare(
             "SELECT id, owner_key, owner_kind, title, description, request, kind, status, parent_ticket, hive_id, session_id, strategy, result, failure_reason, created_ms, updated_ms, closed_ms
-             FROM tickets WHERE title LIKE ?1 OR description LIKE ?1 OR request LIKE ?1 ORDER BY updated_ms DESC",
+             FROM tickets WHERE title LIKE ?1 ESCAPE '\\' OR description LIKE ?1 ESCAPE '\\' OR request LIKE ?1 ESCAPE '\\' ORDER BY updated_ms DESC",
         )?;
         let rows = stmt
             .query_map(params![like], parse_ticket_row)?

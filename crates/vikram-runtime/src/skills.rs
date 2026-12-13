@@ -22,7 +22,7 @@ pub struct Skill {
     /// body is loaded. The host admits them into the session's catalogue; a skill cannot restrict
     /// or widen a permission, it only says what it is about to use.
     pub allowed_tools: Vec<String>,
-    /// Path to the `SKILL.md` file.
+    /// Path to the skill's markdown file (`SKILL.md` or `skill.md`).
     pub path: PathBuf,
     /// Whether the skill's frontmatter validated.
     pub loaded: bool,
@@ -306,7 +306,15 @@ impl SkillRegistry {
     }
 
     fn to_skill(&self, summary: &SkillSummary, load_body: bool) -> Skill {
-        let path = summary.dir.join("SKILL.md");
+        // Discovery accepts `skill.md` as well as `SKILL.md`; report the file that exists.
+        // Builtin skills have no on-disk file, so they keep the canonical path.
+        let upper = summary.dir.join("SKILL.md");
+        let lower = summary.dir.join("skill.md");
+        let path = if !upper.is_file() && lower.is_file() {
+            lower
+        } else {
+            upper
+        };
         let (instructions, allowed_tools) = if load_body {
             match self.loader.load(summary) {
                 Ok(loaded) => (loaded.instructions, loaded.skill.metadata.allowed_tools),
@@ -399,5 +407,21 @@ mod tests {
         if let Some(skill) = reg.get("alpha") {
             assert_eq!(skill.name, "alpha");
         }
+    }
+
+    #[test]
+    fn the_reported_path_is_the_skill_file_that_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill_dir = dir.path().join("alpha");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("skill.md"),
+            "---\nname: alpha\ndescription: desc\n---\nbody",
+        )
+        .unwrap();
+        let reg = SkillRegistry::scan(dir.path());
+        let skill = reg.get("alpha").expect("skill discovered");
+        assert!(skill.path.ends_with("skill.md"), "{}", skill.path.display());
+        assert!(skill.path.is_file());
     }
 }

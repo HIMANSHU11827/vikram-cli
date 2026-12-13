@@ -202,7 +202,7 @@ impl Catalog {
             }
         };
         catalog.disabled_names = disabled.clone();
-        let mut policies: BTreeMap<SkillId, ActivationPolicy> = BTreeMap::new();
+        let mut policies: BTreeMap<(SkillId, PathBuf), ActivationPolicy> = BTreeMap::new();
 
         if opts.include_builtin {
             catalog.stats.sources += 1;
@@ -300,7 +300,18 @@ impl Catalog {
                 ));
             }
         }
-        catalog.policies = policies;
+        // The policy belongs to the resolved candidate: a shadowed skill's activation
+        // setting must not decide the winner's policy.
+        catalog.policies = catalog
+            .entries
+            .iter()
+            .filter_map(|(name, list)| {
+                let winner = list.first()?;
+                policies
+                    .get(&(name.clone(), winner.dir.clone()))
+                    .map(|policy| (name.clone(), *policy))
+            })
+            .collect();
         catalog
     }
 
@@ -544,7 +555,7 @@ fn record(
     catalog: &mut Catalog,
     summary: SkillSummary,
     policy: ActivationPolicy,
-    policies: &mut BTreeMap<SkillId, ActivationPolicy>,
+    policies: &mut BTreeMap<(SkillId, PathBuf), ActivationPolicy>,
 ) {
     catalog.stats.skills += 1;
     if !summary.valid {
@@ -554,12 +565,13 @@ fn record(
         catalog.stats.disabled += 1;
     }
     let name = summary.name.clone();
+    let dir = summary.dir.clone();
     catalog
         .entries
         .entry(name.clone())
         .or_default()
         .push(summary);
-    policies.entry(name).or_insert(policy);
+    policies.insert((name, dir), policy);
 }
 
 /// One root to walk plus the origin recorded on every skill found under it.
@@ -1059,6 +1071,48 @@ mod tests {
         assert_eq!(catalog.entries["alpha"][1].scope, Scope::Project);
         assert_eq!(catalog.stats.duplicates, 1);
         assert!(catalog.entries.values().any(|list| list.len() > 1));
+    }
+
+    #[test]
+    fn the_activation_policy_belongs_to_the_winning_duplicate() {
+        let tmp = tempfile::tempdir().expect("temp");
+        let project = tmp.path().join("ws/skills");
+        let user = tmp.path().join("home/skills");
+        write_skill(
+            &project,
+            "alpha",
+            "---\nname: alpha\ndescription: from project\nvikram:\n  activation: manual\n---\n# alpha\n",
+        );
+        write_skill(&user, "alpha", &skill_doc("alpha", "from user"));
+        write_skill(
+            &project,
+            "beta",
+            "---\nname: beta\ndescription: from project\nvikram:\n  activation: auto\n---\n# beta\n",
+        );
+        write_skill(
+            &user,
+            "beta",
+            "---\nname: beta\ndescription: from user\nvikram:\n  activation: manual\n---\n# beta\n",
+        );
+
+        let options = DiscoveryOptions::roots_only()
+            .with_root(Scope::Project, Compat::Native, project)
+            .with_root(Scope::User, Compat::Native, user)
+            .with_state_dir(tmp.path().to_path_buf())
+            .with_trust(TrustPolicy::default());
+        let catalog = Catalog::discover(&options);
+
+        // The user copy wins both names; its policy is the one that applies.
+        assert_eq!(catalog.resolve("alpha").expect("alpha").scope, Scope::User);
+        assert_eq!(
+            catalog.activation_policy(&SkillId::new("alpha").expect("id")),
+            ActivationPolicy::Suggested
+        );
+        assert_eq!(catalog.resolve("beta").expect("beta").scope, Scope::User);
+        assert_eq!(
+            catalog.activation_policy(&SkillId::new("beta").expect("id")),
+            ActivationPolicy::Manual
+        );
     }
 
     #[test]

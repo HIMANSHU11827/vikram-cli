@@ -439,6 +439,10 @@ fn handle_input(app: &mut App, key: KeyEvent) -> bool {
 fn handle_input_inner(app: &mut App, key: KeyEvent) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    // The Ctrl+X leader is spent by the next key handled here: only a plain Enter right after
+    // it queues (OpenCode's `<leader>Enter`); anything else disarms it and runs normally.
+    let leader_queue = app.queue_leader;
+    app.queue_leader = false;
 
     match key.code {
         KeyCode::Enter if shift => {
@@ -459,14 +463,22 @@ fn handle_input_inner(app: &mut App, key: KeyEvent) -> bool {
             true
         }
         KeyCode::Enter => {
-            let busy = app
-                .display_session()
-                .is_some_and(|session| session.is_busy());
-            if app.send_mode == crate::app::SendMode::Steer && busy {
-                steer(app);
+            if leader_queue {
+                queue(app);
             } else {
-                submit(app);
+                let steer_armed = app.display_session().is_some_and(|session| {
+                    session.is_busy() && session.send_mode == crate::app::SendMode::Steer
+                });
+                if steer_armed {
+                    steer(app);
+                } else {
+                    submit(app);
+                }
             }
+            true
+        }
+        KeyCode::Char('x') if ctrl => {
+            app.queue_leader = true;
             true
         }
         KeyCode::Tab => {
@@ -489,7 +501,9 @@ fn handle_input_inner(app: &mut App, key: KeyEvent) -> bool {
                     return true;
                 }
             }
-            app.send_mode = app.send_mode.other();
+            if let Some(session) = app.display_session_mut() {
+                session.send_mode = session.send_mode.other();
+            }
             true
         }
         KeyCode::Backspace => {
@@ -1158,6 +1172,34 @@ fn steer(app: &mut App) {
     session.editor.clear();
     let resolved = resolve_references(&trimmed, session.cwd.clone());
     app.commands.push(UiCommand::Steer {
+        session: id,
+        text: resolved,
+    });
+}
+
+/// Ctrl+X then Enter: queue behind the running turn (OpenCode's `<leader>Enter`), whatever the
+/// armed send mode is. On an idle session there is nothing to wait behind, so it submits.
+fn queue(app: &mut App) {
+    if !app
+        .display_session()
+        .is_some_and(|session| session.is_busy())
+    {
+        submit(app);
+        return;
+    }
+    let Some(session) = app.display_session_mut() else {
+        return;
+    };
+    let text = session.editor.text();
+    if text.trim().is_empty() {
+        return;
+    }
+    let trimmed = text.trim().to_owned();
+    let id = session.id.clone();
+    session.editor.remember(&text);
+    session.editor.clear();
+    let resolved = resolve_references(&trimmed, session.cwd.clone());
+    app.commands.push(UiCommand::Queue {
         session: id,
         text: resolved,
     });
@@ -2767,6 +2809,7 @@ mod tests {
     #[test]
     fn enter_while_a_turn_runs_emits_queue_instead_of_submit() {
         let mut app = app_with_session();
+        app.sessions[0].send_mode = crate::app::SendMode::Queue;
         app.sessions[0].turn = vikram_runtime::types::TurnState::Streaming;
         for ch in "later".chars() {
             handle_key(&mut app, key(KeyCode::Char(ch)));
@@ -2778,9 +2821,28 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_x_then_enter_queues_even_in_steer_mode() {
+        let mut app = app_with_session();
+        app.sessions[0].turn = vikram_runtime::types::TurnState::Streaming;
+        assert_eq!(app.sessions[0].send_mode, crate::app::SendMode::Steer);
+        for ch in "later".chars() {
+            handle_key(&mut app, key(KeyCode::Char(ch)));
+        }
+        handle_key(&mut app, ctrl(KeyCode::Char('x')));
+        handle_key(&mut app, key(KeyCode::Enter));
+        let commands = app.take_commands();
+        assert_eq!(commands.len(), 1);
+        assert!(
+            matches!(commands[0], UiCommand::Queue { .. }),
+            "Ctrl+X then Enter queues behind the running turn, like OpenCode's <leader>Enter"
+        );
+        assert!(!app.queue_leader, "the leader is spent by the Enter");
+    }
+
+    #[test]
     fn enter_in_steer_mode_submits_when_the_session_is_idle() {
         let mut app = app_with_session();
-        app.send_mode = crate::app::SendMode::Steer;
+        app.sessions[0].send_mode = crate::app::SendMode::Steer;
         for ch in "hello".chars() {
             handle_key(&mut app, key(KeyCode::Char(ch)));
         }
@@ -2795,7 +2857,7 @@ mod tests {
     fn enter_in_steer_mode_steers_while_a_turn_runs() {
         let mut app = app_with_session();
         app.sessions[0].turn = vikram_runtime::types::TurnState::Streaming;
-        app.send_mode = crate::app::SendMode::Steer;
+        app.sessions[0].send_mode = crate::app::SendMode::Steer;
         for ch in "focus".chars() {
             handle_key(&mut app, key(KeyCode::Char(ch)));
         }
@@ -2822,11 +2884,11 @@ mod tests {
     #[test]
     fn tab_flips_the_send_mode_and_typing_still_reaches_the_input() {
         let mut app = app_with_session();
-        assert_eq!(app.send_mode, crate::app::SendMode::Queue);
+        assert_eq!(app.sessions[0].send_mode, crate::app::SendMode::Steer);
         handle_key(&mut app, key(KeyCode::Tab));
-        assert_eq!(app.send_mode, crate::app::SendMode::Steer);
+        assert_eq!(app.sessions[0].send_mode, crate::app::SendMode::Queue);
         handle_key(&mut app, key(KeyCode::Tab));
-        assert_eq!(app.send_mode, crate::app::SendMode::Queue);
+        assert_eq!(app.sessions[0].send_mode, crate::app::SendMode::Steer);
 
         for ch in "hi".chars() {
             handle_key(&mut app, key(KeyCode::Char(ch)));
@@ -2838,7 +2900,7 @@ mod tests {
     fn enter_sends_steer_when_the_mode_is_armed() {
         let mut app = app_with_session();
         app.sessions[0].turn = vikram_runtime::types::TurnState::Streaming;
-        app.send_mode = crate::app::SendMode::Steer;
+        app.sessions[0].send_mode = crate::app::SendMode::Steer;
         handle_key(&mut app, key(KeyCode::Char('x')));
         handle_key(&mut app, key(KeyCode::Enter));
         let commands = app.take_commands();
@@ -2925,7 +2987,7 @@ mod tests {
         let mut app = app_with_session();
         handle_key(&mut app, key(KeyCode::Char('x')));
         handle_key(&mut app, key(KeyCode::Tab));
-        assert_eq!(app.send_mode, crate::app::SendMode::Steer);
+        assert_eq!(app.sessions[0].send_mode, crate::app::SendMode::Queue);
         assert!(
             app.take_commands().is_empty(),
             "Tab flips queue/steer; it must not send the draft"

@@ -558,7 +558,22 @@ impl Client {
     }
 
     pub fn submit(&self, session: &SessionId, text: &str) -> Result<(), String> {
-        let body = json!({ "text": text });
+        self.submit_with_model(session, text, None)
+    }
+
+    /// Submit one turn pinned to `model` for that turn alone — the hosting runtime's standing
+    /// model (and this session's) is not switched, unlike [`Self::set_model`]. `None` is an
+    /// ordinary submit and sends no `model` field at all.
+    pub fn submit_with_model(
+        &self,
+        session: &SessionId,
+        text: &str,
+        model: Option<&str>,
+    ) -> Result<(), String> {
+        let mut body = json!({ "text": text });
+        if let Some(model) = model {
+            body["model"] = json!(model);
+        }
         self.request("POST", &format!("/sessions/{session}/submit"), Some(&body))?;
         Ok(())
     }

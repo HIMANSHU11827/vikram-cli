@@ -201,6 +201,7 @@ fn every_builtin_declares_a_permission_shape() {
             "computer.windows" | "computer.status" | "computer.clipboard_read" => json!({}),
             "computer.clipboard_write" => json!({"text": "hello"}),
             "computer.notify" => json!({"title": "t"}),
+            "draw" => json!({"points": [[0, 0], [10, 10]]}),
             "lsp.hover" | "lsp.definition" | "lsp.references" => {
                 json!({"path": "a.rs", "line": 0, "column": 0})
             }

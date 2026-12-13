@@ -118,6 +118,19 @@ impl Hyprland {
     pub fn event_socket(&self) -> PathBuf {
         self.socket_dir().join(".socket2.sock")
     }
+
+    /// Ask Hyprland for its client windows over the command socket: one `j/clients`
+    /// request (the JSON form of `clients` — the plain spelling answers human text),
+    /// parsed by [`parse_clients`]. No thread is started; this is a single bounded
+    /// request, like `query_cursorpos`.
+    ///
+    /// `None` when the socket does not answer in time — the caller falls back rather
+    /// than pointing at a guessed window. A reply that does arrive but does not parse
+    /// is `Some` of no windows: the compositor answered, it just named none.
+    pub fn clients(&self) -> Option<Vec<ClientWindow>> {
+        let reply = command(&self.command_socket(), "j/clients").ok()?;
+        Some(parse_clients(&reply))
+    }
 }
 
 /// Parse a `cursorpos` reply, which Hyprland spells `"1234, 567"`.
@@ -229,16 +242,35 @@ pub fn parse_event_line(line: &str) -> Option<Point> {
     }
 }
 
-/// One client window, as the handoff needs it: compositor address and owning pid.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One client window from a `j/clients` reply: where it is, what it is, and whether it is
+/// mapped (visible). `address`/`pid` serve the focus handoff ([`pick_focus_address`]);
+/// `class`/`title`/`centre` are what tool-target pointing reads.
+#[derive(Clone, Debug, PartialEq)]
 pub struct ClientWindow {
     pub address: String,
     pub pid: u32,
+    /// The window's compositor class (`firefox`, `Code`, …), or empty when the reply omitted it.
+    pub class: String,
+    /// The window's title, or empty when the reply omitted it.
+    pub title: String,
+    /// The window's centre in compositor pixels: `at + size / 2`. [`Point::default`] when a
+    /// reply carries no usable `at` — the window can still be named, it just has nowhere
+    /// honest to point.
+    pub centre: Point,
+    /// Whether the window is mapped, i.e. has a surface on screen. A reply that omits the
+    /// field is read as mapped; real Hyprland always sends it.
+    pub mapped: bool,
 }
 
-/// Parse a `j/clients` reply: an array of window objects carrying at least `address` and
-/// `pid`. Anything malformed yields what did parse — a handoff that finds no window is a
-/// fallback, not a failure worth inventing.
+/// Parse a `j/clients` reply (the JSON form of Hyprland's `clients` request): an array of
+/// window objects. Only `address`, `pid`, `class`, `title`, `at`, `size` and `mapped` are
+/// read; everything else (`workspace`, `floating`, `initialClass`, …) is ignored.
+///
+/// Tolerance is per field, never a panic: a reply that is not a JSON array yields no
+/// windows; a window with no usable `address` or `pid` is skipped (it can neither be
+/// focused nor found); missing `class`/`title` default to empty, missing geometry to no
+/// centre, missing `mapped` to mapped. Anything malformed yields what did parse — a
+/// handoff or a glance that finds no window is a fallback, not a failure worth inventing.
 pub fn parse_clients(reply: &str) -> Vec<ClientWindow> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(reply) else {
         return Vec::new();
@@ -250,9 +282,114 @@ pub fn parse_clients(reply: &str) -> Vec<ClientWindow> {
         .filter_map(|client| {
             let address = client.get("address")?.as_str()?.to_owned();
             let pid = u32::try_from(client.get("pid")?.as_u64()?).ok()?;
-            Some(ClientWindow { address, pid })
+            let text = |field: &str| {
+                client
+                    .get(field)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            let centre = point_pair(client.get("at")).map_or_else(Point::default, |(x, y)| {
+                let (w, h) = point_pair(client.get("size")).unwrap_or((0.0, 0.0));
+                Point::new(x + w / 2.0, y + h / 2.0)
+            });
+            Some(ClientWindow {
+                address,
+                pid,
+                class: text("class"),
+                title: text("title"),
+                centre,
+                mapped: client
+                    .get("mapped")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(true),
+            })
         })
         .collect()
+}
+
+/// A `[x, y]`-shaped field as a pair, when both entries are finite numbers.
+fn point_pair(value: Option<&serde_json::Value>) -> Option<(f64, f64)> {
+    let pair = value?.as_array()?;
+    let x = pair.first()?.as_f64().filter(|v| v.is_finite())?;
+    let y = pair.get(1)?.as_f64().filter(|v| v.is_finite())?;
+    Some((x, y))
+}
+
+/// The last path segment of a tool resource, ignoring trailing separators: the file or
+/// program a path points at (`/usr/bin/firefox` → `firefox`, `…/main.rs` → `main.rs`).
+fn needle_basename(needle: &str) -> &str {
+    let trimmed = needle.trim_end_matches(['/', '\\']);
+    trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed)
+}
+
+/// A basename without its final extension: `firefox.desktop` → `firefox`,
+/// `org.mozilla.firefox.desktop` → `org.mozilla.firefox`. A leading dot is a dotfile's
+/// name, not an extension separator, so `.gitignore` stays whole.
+fn needle_stem(base: &str) -> &str {
+    match base.rfind('.') {
+        Some(dot) if dot > 0 => &base[..dot],
+        _ => base,
+    }
+}
+
+/// Find the mapped window a tool is most likely acting on, from its resource string —
+/// which may be an app name (`firefox`), a file path (`…/src/main.rs`), a command
+/// (`cargo test`), or a URL.
+///
+/// Matching is case-insensitive and tiered; the first window (in list order) winning a
+/// tier is returned before any later tier is consulted:
+///
+/// 1. the class equals the needle's basename minus directory and extension
+///    (`/usr/bin/firefox`, `firefox.desktop` → class `firefox`);
+/// 2. the class contains that stem, or the whole needle (class `org.mozilla.firefox`);
+/// 3. the title contains the whole needle, its basename, or its stem.
+///
+/// Unmapped windows are skipped in every tier: they have no surface to glance at. An
+/// empty (or all-separator) needle finds nothing.
+///
+/// The limits are the tiers': substring matching over free-form titles and natural
+/// command strings is a guess with known false positives — a short stem (`a.rs` → `a`)
+/// class-contains almost anything, a title mentioning the needle beats nothing, and
+/// several windows of one class resolve to whichever Hyprland lists first. A tool
+/// editing a file in an editor is found only when the editor's class matches the stem
+/// or its title names the file; a shell command usually names no window at all. That
+/// is the honest first half: know the likely window, or plainly know of none.
+pub fn find_window<'a>(clients: &'a [ClientWindow], needle: &str) -> Option<&'a ClientWindow> {
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let base = needle_basename(needle);
+    if base.is_empty() {
+        return None;
+    }
+    let needle_l = needle.to_lowercase();
+    let base_l = base.to_lowercase();
+    let stem_l = needle_stem(base).to_lowercase();
+    let mapped_find = |matches: &dyn Fn(&ClientWindow) -> bool| {
+        clients
+            .iter()
+            .filter(|client| client.mapped)
+            .find(|client| matches(client))
+    };
+    if !stem_l.is_empty()
+        && let Some(window) = mapped_find(&|client| client.class.to_lowercase() == stem_l)
+    {
+        return Some(window);
+    }
+    if let Some(window) = mapped_find(&|client| {
+        let class = client.class.to_lowercase();
+        (!stem_l.is_empty() && class.contains(&stem_l)) || class.contains(&needle_l)
+    }) {
+        return Some(window);
+    }
+    mapped_find(&|client| {
+        let title = client.title.to_lowercase();
+        title.contains(&needle_l)
+            || (!base_l.is_empty() && title.contains(&base_l))
+            || (!stem_l.is_empty() && title.contains(&stem_l))
+    })
 }
 
 /// The ppid chain above `start`, nearest ancestor first. `read_stat` supplies
@@ -756,15 +893,247 @@ mod tests {
                 ClientWindow {
                     address: "0x5558".to_owned(),
                     pid: 4448,
+                    class: String::new(),
+                    title: String::new(),
+                    centre: Point::default(),
+                    mapped: true,
                 },
                 ClientWindow {
                     address: "0x5559".to_owned(),
                     pid: 5071,
+                    class: String::new(),
+                    title: String::new(),
+                    centre: Point::default(),
+                    mapped: true,
                 },
             ]
         );
         assert!(parse_clients("not json").is_empty());
         assert!(parse_clients("{}").is_empty());
+    }
+
+    /// A realistic `j/clients` reply: extra fields (`workspace`, `floating`, `initialClass`)
+    /// are ignored, and `centre` is `at + size / 2`.
+    const CLIENTS_FIXTURE: &str = r#"[
+      {"address":"0x5558a1b2c3d4","mapped":true,"hidden":false,"at":[10,20],"size":[1200,800],
+       "workspace":{"id":1,"name":"1"},"floating":false,"pid":4448,"class":"firefox",
+       "title":"YouTube — Mozilla Firefox","initialClass":"firefox","initialTitle":"YouTube"},
+      {"address":"0x5559e5f60718","mapped":true,"hidden":false,"at":[1220,20],"size":[600,800],
+       "workspace":{"id":2,"name":"code"},"floating":true,"pid":5071,"class":"Code",
+       "title":"main.rs — vikram-cli","initialClass":"code","initialTitle":"Code"},
+      {"address":"0x555be5f60718","mapped":false,"hidden":true,"at":[0,0],"size":[800,600],
+       "workspace":{"id":1,"name":"1"},"floating":false,"pid":6100,"class":"mpv","title":"Movie Night"}
+    ]"#;
+
+    #[test]
+    fn clients_fixture_parses_class_title_centre_and_mapped() {
+        let clients = parse_clients(CLIENTS_FIXTURE);
+        assert_eq!(clients.len(), 3);
+        assert_eq!(clients[0].address, "0x5558a1b2c3d4");
+        assert_eq!(clients[0].pid, 4448);
+        assert_eq!(clients[0].class, "firefox");
+        assert_eq!(clients[0].title, "YouTube — Mozilla Firefox");
+        // at [10, 20] + size [1200, 800] / 2
+        assert_eq!(clients[0].centre, Point::new(610.0, 420.0));
+        assert!(clients[0].mapped);
+        assert_eq!(clients[1].class, "Code");
+        assert_eq!(clients[1].centre, Point::new(1520.0, 420.0));
+        assert_eq!(clients[2].class, "mpv");
+        assert!(!clients[2].mapped, "an unmapped window is kept but flagged");
+        assert_eq!(clients[2].centre, Point::new(400.0, 300.0));
+    }
+
+    #[test]
+    fn clients_parser_tolerates_missing_fields_and_refuses_garbage() {
+        // No class/title/at/size/mapped: defaults, window kept (address + pid are the floor,
+        // as they were for the focus handoff).
+        let bare = parse_clients(r#"[{"address":"0x1","pid":1}]"#);
+        assert_eq!(bare.len(), 1);
+        assert_eq!(bare[0].class, "");
+        assert_eq!(bare[0].title, "");
+        assert_eq!(bare[0].centre, Point::new(0.0, 0.0));
+        assert!(
+            bare[0].mapped,
+            "a reply that omits `mapped` assumes visible"
+        );
+
+        // Position without size: the centre is the position itself.
+        let no_size = parse_clients(r#"[{"address":"0x1","pid":1,"class":"kitty","at":[5,6]}]"#);
+        assert_eq!(no_size[0].centre, Point::new(5.0, 6.0));
+
+        // Malformed geometry fields degrade to no geometry, not to a lost window.
+        let bent =
+            parse_clients(r#"[{"address":"0x1","pid":1,"class":"kitty","at":"soon","size":[1]}]"#);
+        assert_eq!(bent.len(), 1);
+        assert_eq!(bent[0].centre, Point::new(0.0, 0.0));
+
+        // A window with no address or no pid cannot be focused or found: skipped, as before.
+        assert!(parse_clients(r#"[{"pid":1,"class":"kitty"}]"#).is_empty());
+        assert!(parse_clients(r#"[{"address":"0x1","class":"kitty"}]"#).is_empty());
+
+        for garbage in [
+            "",
+            "not json",
+            "{}",
+            "123",
+            r#"{"address":"0x1"}"#,
+            "[1,\"x\",null]",
+        ] {
+            assert!(
+                parse_clients(garbage).is_empty(),
+                "garbage must parse to no windows, never panic: {garbage:?}"
+            );
+        }
+    }
+
+    fn window(class: &str, title: &str) -> ClientWindow {
+        ClientWindow {
+            address: format!("0x{class}"),
+            pid: 1,
+            class: class.to_owned(),
+            title: title.to_owned(),
+            centre: Point::new(100.0, 100.0),
+            mapped: true,
+        }
+    }
+
+    #[test]
+    fn find_window_prefers_exact_class_then_class_contains_then_title() {
+        let clients = vec![
+            window("code", "firefox bugs — editor"),
+            window("foot", "shell"),
+            window("firefox", "Inbox"),
+        ];
+        // Exact class wins over an earlier window whose title merely mentions the needle.
+        assert_eq!(
+            find_window(&clients, "firefox").map(|w| w.class.as_str()),
+            Some("firefox")
+        );
+
+        let clients = vec![
+            window("terminal", "org.mozilla.firefox release notes"),
+            window("org.mozilla.firefox", "Inbox"),
+        ];
+        // Class-contains wins over title-contains, whatever the order.
+        assert_eq!(
+            find_window(&clients, "firefox").map(|w| w.class.as_str()),
+            Some("org.mozilla.firefox")
+        );
+
+        // Title is the last resort, and it works when no class matches at all.
+        let clients = vec![
+            window("code", "main.rs — vikram-cli"),
+            window("foot", "shell"),
+        ];
+        assert_eq!(
+            find_window(&clients, "/home/u/vikram-cli/src/main.rs").map(|w| w.class.as_str()),
+            Some("code"),
+            "a file path needle matches the title naming that file"
+        );
+    }
+
+    #[test]
+    fn find_window_strips_dirs_and_extensions_from_the_needle() {
+        let clients = vec![window("firefox", "Inbox"), window("mpv", "Movie")];
+        for needle in [
+            "firefox",
+            "Firefox",
+            "/usr/bin/firefox",
+            "/usr/bin/firefox/",
+            "/usr/share/applications/firefox.desktop",
+            "firefox.desktop",
+        ] {
+            assert_eq!(
+                find_window(&clients, needle).map(|w| w.class.as_str()),
+                Some("firefox"),
+                "{needle:?} should find the firefox window"
+            );
+        }
+        // A URL needle finds the window titled with its last path segment.
+        let clients = vec![window("firefox", "org/repo · GitHub")];
+        assert_eq!(
+            find_window(&clients, "https://github.com/org/repo").map(|w| w.class.as_str()),
+            Some("firefox")
+        );
+    }
+
+    #[test]
+    fn find_window_misses_honestly() {
+        let clients = vec![window("firefox", "Inbox"), window("code", "main.rs")];
+        assert_eq!(find_window(&clients, ""), None);
+        assert_eq!(find_window(&clients, "   "), None);
+        assert_eq!(find_window(&clients, "/"), None);
+        assert_eq!(
+            find_window(&clients, "cargo test"),
+            None,
+            "a shell command names no window"
+        );
+        assert_eq!(find_window(&clients, "thunderbird"), None);
+        assert_eq!(find_window(&[], "firefox"), None);
+
+        // An unmapped window has no surface to glance at: skipped even on an exact class.
+        let clients = vec![
+            ClientWindow {
+                mapped: false,
+                ..window("firefox", "Inbox")
+            },
+            window("mail", "firefox account settings"),
+        ];
+        assert_eq!(
+            find_window(&clients, "firefox").map(|w| w.class.as_str()),
+            Some("mail"),
+            "the mapped window mentioning firefox beats the unmapped firefox"
+        );
+        let only_unmapped = vec![ClientWindow {
+            mapped: false,
+            ..window("firefox", "Inbox")
+        }];
+        assert_eq!(find_window(&only_unmapped, "firefox"), None);
+    }
+
+    #[test]
+    fn the_clients_request_is_answered_by_a_listening_socket() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let runtime_dir = std::env::temp_dir().join(format!(
+            "vikram-hypr-clients-{}-{stamp}",
+            std::process::id()
+        ));
+        let hypr = Hyprland::from_env(
+            Some(runtime_dir.to_string_lossy().into_owned()),
+            Some("test_sig".to_string()),
+        )
+        .unwrap();
+        std::fs::create_dir_all(hypr.socket_dir()).unwrap();
+        let listener = UnixListener::bind(hypr.command_socket()).unwrap();
+        let server = thread::spawn(move || {
+            let (mut client, _) = listener.accept().expect("one client");
+            let mut request = [0u8; 16];
+            let read = client.read(&mut request).expect("the request");
+            assert_eq!(&request[..read], b"j/clients");
+            client
+                .write_all(CLIENTS_FIXTURE.as_bytes())
+                .expect("the reply");
+        });
+
+        let clients = hypr.clients().expect("the reply parses");
+        assert_eq!(clients.len(), 3);
+        assert_eq!(clients[0].class, "firefox");
+        assert_eq!(clients[0].centre, Point::new(610.0, 420.0));
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&runtime_dir);
+    }
+
+    #[test]
+    fn a_missing_command_socket_answers_no_clients_rather_than_guessing() {
+        let hypr = Hyprland::from_env(
+            Some("/nonexistent/vikram-test-runtime".into()),
+            Some("no_such_instance".into()),
+        )
+        .unwrap();
+        assert_eq!(hypr.clients(), None);
     }
 
     #[test]
@@ -794,10 +1163,18 @@ mod tests {
             ClientWindow {
                 address: "0xTERM".to_owned(),
                 pid: 40,
+                class: "foot".to_owned(),
+                title: "shell".to_owned(),
+                centre: Point::default(),
+                mapped: true,
             },
             ClientWindow {
                 address: "0xOTHER".to_owned(),
                 pid: 777,
+                class: "firefox".to_owned(),
+                title: "Inbox".to_owned(),
+                centre: Point::default(),
+                mapped: true,
             },
         ];
         assert_eq!(

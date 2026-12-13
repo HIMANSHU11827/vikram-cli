@@ -1540,6 +1540,16 @@ impl Tool for CodeReview {
             .and_then(Value::as_str)
             .unwrap_or("HEAD")
             .to_string();
+        // `base` lands in argv verbatim: a leading `-` would hand git an option
+        // instead of a revision — `--output=<path>` writes the diff to an arbitrary
+        // file and `--ext-diff` runs a configured diff driver — under a permission
+        // that only ever asked to read. Every git.rs verb rejects this spelling.
+        if base.starts_with('-') {
+            return Ok(ToolOutput {
+                content: format!("`{base}` looks like an option, not a git revision"),
+                ok: false,
+            });
+        }
         let scope = args
             .get("scope")
             .and_then(Value::as_str)
@@ -1944,6 +1954,26 @@ mod tests {
         assert_eq!(out.content, "pong");
 
         crate::browser::close_for("bot:list-a", "browser-list-a").unwrap();
+    }
+
+    #[test]
+    fn code_review_refuses_an_option_spelled_base() {
+        // `base` reaches `git diff` argv verbatim; a leading `-` would turn the read-only
+        // review into `git diff --output=<path>` (an arbitrary file write) or `--ext-diff`
+        // (a configured driver). The refusal must come before git is even invoked.
+        let out = CodeReview
+            .run(
+                &json!({"base": "--output=/tmp/vikram-review-should-not-exist.diff"}),
+                &ToolContext::default(),
+            )
+            .unwrap();
+        assert!(!out.ok, "{}", out.content);
+        assert!(
+            out.content.contains("not a git revision"),
+            "{}",
+            out.content
+        );
+        assert!(!std::path::Path::new("/tmp/vikram-review-should-not-exist.diff").exists());
     }
 
     #[test]

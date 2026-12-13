@@ -41,17 +41,21 @@ disappears without the operator touching anything.
 `Tab` flips the send mode; the border title always says which mode is armed:
 
 ```
-┏❯ queue …      Enter sends, the turn starts now
-┏❯ steer …      Enter is not the trigger; Ctrl+Enter steers the running turn
+┏❯ steer …      Enter steers the running turn; Ctrl+X then Enter queues behind it
+┏❯ queue …      Enter queues behind the running turn; Ctrl+X then Enter queues too
 ```
+
+While a turn runs, `Enter` follows the armed mode — **steer by default**, like OpenCode — and
+`Ctrl+X` then `Enter` always queues for later, whatever mode is armed. `Tab` flips the armed mode.
 
 With work in flight the title also carries the pending text: `┏❯ steer <first 48 chars> …` for a
 steer, `┏❯ queue <text or "N pending"> …` when turns are queued behind the current one. The mode
 and the payload are visible at the same time, so a message cannot be sent in the wrong mode by
 accident.
 
-`Enter` sends, `Shift+Enter` inserts a newline, `Ctrl+Enter` steers. There is no `/steer` command:
-steering is a property of the composer, not a verb.
+`Enter` sends (and, while a turn runs, steers or queues per the armed mode), `Shift+Enter`
+inserts a newline, `Ctrl+Enter` steers, and `Ctrl+X` then `Enter` queues. There is no `/steer`
+command: steering is a property of the composer, not a verb.
 
 ## Slash commands
 
@@ -162,6 +166,7 @@ Composer:
 | `Enter` | Send |
 | `Shift+Enter` | Newline |
 | `Ctrl+Enter` | Steer the running turn |
+| `Ctrl+X` then `Enter` | Queue behind the running turn |
 | `Tab` | Flip send mode (queue ↔ steer) |
 | `Ctrl+U` | Clear the line |
 | `Ctrl+W` | Delete the previous word |

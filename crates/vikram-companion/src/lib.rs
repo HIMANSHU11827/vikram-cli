@@ -26,8 +26,9 @@
 //! to look at, a squash spring from bounces, an act with its own clock — and this API compresses
 //! those into the look terms ([`CompanionState::look_x`]/[`CompanionState::look_y`], clamped to
 //! `-1..=1`): the globe yaws and pitches toward the look and its heart sits offset that way, the
-//! same `0.5`/`0.25` rad and `0.18`/`0.14` heart offsets the reference uses. Squash and the act
-//! clock still have no API here: a mood stands in for the act that would have produced it.
+//! same `0.5`/`0.25` rad and `0.18`/`0.14` heart offsets the reference uses. The bounce spring
+//! likewise arrives as one caller-owned impulse ([`CompanionState::squash`]); the act clock
+//! itself still has no API here: a mood stands in for the act that would have produced it.
 
 #![forbid(unsafe_code)]
 
@@ -49,10 +50,11 @@ use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
 pub use bubble::{
-    BubbleSize, BubbleState, TailSide, bubble_size, fit_text, render_bubble, render_bubble_fitted,
-    text_columns,
+    BubbleSize, BubbleState, TailSide, bubble_size, content_width_cells, fit_text, render_bubble,
+    render_bubble_at_width, render_bubble_fitted, text_columns,
 };
 pub use card::{CardBody, CardRects, CardState, Rect, card_rects, render_card};
+pub use cursor::TIP as CURSOR_TIP;
 pub use mood::Mood;
 pub use readout::{DUR as READOUT_DUR, Readout};
 
@@ -128,7 +130,7 @@ pub enum Emote {
     /// No glyph.
     #[default]
     None,
-    /// A question mark: "thinking about it".
+    /// A question mark: waiting for the human (an approval or a question).
     Ask,
     /// An asterisk: an idea.
     Idea,
@@ -200,6 +202,19 @@ pub struct CompanionState {
     /// past that duration nothing is drawn. Under `reduced_motion` a live readout is frozen
     /// fully open (as if at half its duration); an expired one stays expired.
     pub readout_age: f32,
+    /// Squash-and-stretch, `-1..=1` (clamped here): positive stretches the globe wide and
+    /// short by `0.05`/`0.04` of its reach — the reference's bounce spring, turned into a
+    /// caller-owned impulse. Zero is the unsquashed globe. The sphere form only.
+    pub squash: f32,
+    /// The caller's accumulated spin angle in radians, used as the yaw base when
+    /// [`CompanionState::accumulate_spin`] is set. The reference accumulates
+    /// (`spin += rate * dt`) so a mode switch changes the speed without snapping the
+    /// angle; a caller who accumulates owns the integration (see [`spin_rate`]) and
+    /// freezes it under reduced motion by not advancing it.
+    pub spin_yaw: f32,
+    /// Use [`CompanionState::spin_yaw`] as the yaw base instead of `rate * t` (the legacy
+    /// computation, kept for callers—and tests—that derive the angle from the clock).
+    pub accumulate_spin: bool,
     /// The value of `t` on the frame the mood changed. A caller that switches mood MUST stamp
     /// this (and set [`CompanionState::prev_mood`]) so the heart, scale and ripple blend instead of
     /// jumping. Left at its default, no blending happens.
@@ -232,6 +247,9 @@ impl Default for CompanionState {
             emote_t: 0.0,
             readout: Readout::None,
             readout_age: 0.0,
+            squash: 0.0,
+            spin_yaw: 0.0,
+            accumulate_spin: false,
             mood_changed_at: f32::NEG_INFINITY,
             prev_mood: Mood::Neutral,
             reduced_motion: false,
@@ -317,9 +335,8 @@ pub(crate) struct Scene {
     pub(crate) t: f32,
     /// The globe's radius in cells.
     pub(crate) radius: f32,
-    pub(crate) spin: f32,
-    /// `spin + 0.5 · look_x`: the yaw the globe is actually drawn at, so looking aside turns
-    /// the point field instead of only moving the heart.
+    /// The spin so far plus `0.5 · look_x`: the yaw the globe is actually drawn at, so
+    /// looking aside turns the point field instead of only moving the heart.
     pub(crate) yaw: f32,
     pub(crate) pitch: f32,
     /// How deep the ripple runs: the voice level while talking or listening, 0.7 while hyped,
@@ -348,7 +365,26 @@ pub(crate) struct Scene {
     /// The readout's effective age: the caller's age sanitised (negative or non-finite reads as
     /// zero), or frozen mid-moment under reduced motion for a readout that has not expired.
     pub(crate) readout_age: f32,
+    /// The caller's squash impulse, sanitised to `-1..=1` (non-finite reads as zero).
+    pub(crate) squash: f32,
     pub(crate) tweaks: mood::Tweaks,
+}
+
+/// The globe's spin rate in radians per second for a mood and thinking flag: slow at rest,
+/// faster thinking, a whirl while hyped, all but stopped asleep. Thinking outranks hype, as
+/// the frame computation always did. Exposed so a caller who accumulates
+/// ([`CompanionState::accumulate_spin`]) integrates with the same rates the renderer uses —
+/// the reference's `spin += rate * dt`, with no snap when the mode changes.
+pub fn spin_rate(mood: Mood, thinking: bool) -> f32 {
+    if thinking || mood == Mood::Thinking {
+        1.6
+    } else if mood::tweaks(mood).hype {
+        3.0
+    } else if mood::tweaks(mood).sleepy {
+        0.1
+    } else {
+        0.32
+    }
 }
 
 impl Scene {
@@ -385,15 +421,7 @@ impl Scene {
         };
 
         // Spin: slow at rest, 1.6 thinking, 3 while hyped, all but stopped asleep.
-        let rate = if thinking {
-            1.6
-        } else if tweaks.hype {
-            3.0
-        } else if tweaks.sleepy {
-            0.1
-        } else {
-            0.32
-        };
+        let rate = spin_rate(state.mood, thinking);
 
         let wavy = if state.reduced_motion {
             0.0
@@ -429,7 +457,13 @@ impl Scene {
         } else {
             0.0
         };
-        let spin = if state.reduced_motion {
+        let spin = if state.accumulate_spin {
+            if state.spin_yaw.is_finite() {
+                state.spin_yaw
+            } else {
+                0.0
+            }
+        } else if state.reduced_motion {
             0.0
         } else {
             rate * animation_t
@@ -466,7 +500,6 @@ impl Scene {
             t: animation_t,
             radius,
             yaw: spin + look_x * 0.5,
-            spin,
             pitch,
             look_x,
             look_y,
@@ -488,6 +521,11 @@ impl Scene {
             emote_t: state.emote_t,
             readout: state.readout,
             readout_age,
+            squash: if state.squash.is_finite() {
+                state.squash.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            },
             tweaks,
         }
     }

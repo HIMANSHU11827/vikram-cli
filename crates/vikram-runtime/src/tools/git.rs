@@ -129,6 +129,10 @@ fn run_git(argv: &[String], ctx: &ToolContext) -> ToolOutput {
     }
     let mut cmd = std::process::Command::new("git");
     cmd.args(&args).current_dir(&ctx.workspace_root);
+    // Wrap before touching the environment: `env_clear`/`env` must land on the final command
+    // (the sandbox wrapper), or under Seatbelt the child would inherit the runtime's whole
+    // environment — provider keys included — instead of the allowlist below.
+    ctx.sandbox.wrap_command(&mut cmd, &ctx.workspace_root);
     match git_env(argv) {
         Some(allowlist) => {
             cmd.env_clear();
@@ -155,7 +159,6 @@ fn run_git(argv: &[String], ctx: &ToolContext) -> ToolOutput {
             }
         }
     }
-    ctx.sandbox.wrap_command(&mut cmd, &ctx.workspace_root);
     match crate::verification::wait_with_timeout(&mut cmd, GIT_TIMEOUT, ctx.cancel.as_ref()) {
         Ok(crate::verification::WaitOutcome::Finished(output)) => {
             let mut body = String::from_utf8_lossy(&output.stdout).to_string();
@@ -777,6 +780,25 @@ impl Tool for GitCheckout {
                 if looks_like_option(reference) {
                     return Ok(refused(format!(
                         "`{reference}` looks like an option, not a revision"
+                    )));
+                }
+                // `git checkout <arg>` falls back to a pathspec restore when `arg`
+                // is not a revision: a filename passed as `ref` would silently
+                // discard that file's uncommitted changes. Prove it is a revision
+                // first — `paths` is the documented way to restore files.
+                let probe = run_git(
+                    &[
+                        "rev-parse".to_string(),
+                        "--verify".to_string(),
+                        "--quiet".to_string(),
+                        reference.to_string(),
+                    ],
+                    ctx,
+                );
+                if !probe.ok {
+                    return Ok(refused(format!(
+                        "`{reference}` is not a revision; to restore files from the index \
+                         or HEAD, pass them in `paths` instead"
                     )));
                 }
                 argv.push(reference.to_string());
@@ -1562,6 +1584,28 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&branch.stdout).trim(), "feature");
         let listed = GitBranch.run(&json!({"list": true}), &c).unwrap();
         assert!(listed.content.contains("feature"), "{}", listed.content);
+    }
+
+    #[test]
+    fn git_checkout_refuses_a_path_that_is_not_a_revision() {
+        let dir = tempdir().unwrap();
+        let c = ctx(dir.path());
+        init_repo(dir.path());
+        commit_file(dir.path(), "a.txt", "one\n", "initial");
+        // `git checkout <arg>` falls back to a pathspec restore when `arg` is not
+        // a revision: without the guard this call would silently discard the edit.
+        std::fs::write(dir.path().join("a.txt"), "edited\n").unwrap();
+        let out = GitCheckout.run(&json!({"ref": "a.txt"}), &c).unwrap();
+        assert!(!out.ok, "{}", out.content);
+        assert!(out.content.contains("not a revision"), "{}", out.content);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "edited\n",
+            "a refused checkout must not touch the file"
+        );
+        // A real revision still checks out.
+        let back = GitCheckout.run(&json!({"ref": "master"}), &c).unwrap();
+        assert!(back.ok, "{}", back.content);
     }
 
     #[test]

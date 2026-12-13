@@ -97,7 +97,15 @@ fn grep_walk(dir: &Path, query: &str, hits: &mut Vec<String>, depth: usize, scan
         {
             continue;
         }
-        if path.is_dir() {
+        // A symlink entry is neither walked nor read: a link planted inside the workspace cannot
+        // smuggle a read outside the root the caller confined (`search.text` applies the same rule).
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
             grep_walk(&path, query, hits, depth + 1, scan);
             continue;
         }
@@ -230,7 +238,15 @@ fn source_modified_after_walk(
         {
             continue;
         }
-        if path.is_dir() {
+        // Same skip as the grep fallback: a symlink is neither walked nor sampled, so a link
+        // planted inside the workspace cannot make the staleness scan read outside it.
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
             if source_modified_after_walk(&path, threshold, depth + 1, files, started) {
                 return true;
             }
@@ -820,6 +836,54 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         check()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grep_fallback_does_not_follow_symlinks_out_of_the_workspace() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(
+            outside.path().join("secrets.rs"),
+            "fn needle_outside() {}\n",
+        )
+        .unwrap();
+        std::fs::write(workspace.path().join("real.rs"), "fn needle_inside() {}\n").unwrap();
+        std::os::unix::fs::symlink(outside.path(), workspace.path().join("dir-link")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secrets.rs"),
+            workspace.path().join("file-link.rs"),
+        )
+        .unwrap();
+
+        let out = grep_fallback(workspace.path(), "needle_outside");
+        assert!(
+            out.contains("no matches"),
+            "a symlinked directory or file must not leak outside content: {out}"
+        );
+        assert!(!out.contains("secrets.rs"), "{out}");
+        let out = grep_fallback(workspace.path(), "needle_inside");
+        assert!(out.contains("real.rs"), "{out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staleness_scan_does_not_follow_symlinks_out_of_the_workspace() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        // The only "newer" file lives outside the workspace behind a symlinked directory.
+        std::fs::write(outside.path().join("new.rs"), "fn x() {}\n").unwrap();
+        std::os::unix::fs::symlink(outside.path(), workspace.path().join("dir-link")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("new.rs"),
+            workspace.path().join("file-link.rs"),
+        )
+        .unwrap();
+        let threshold = SystemTime::now() - Duration::from_secs(3600);
+        assert!(
+            !source_modified_after(workspace.path(), threshold),
+            "symlinked entries outside the workspace must not count as newer sources"
+        );
     }
 
     #[cfg(unix)]

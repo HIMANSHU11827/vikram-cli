@@ -5,14 +5,15 @@
 //! frame in the panel's bottom-right corner, the bubble directly above it with its tail nearest
 //! the sphere, and at most one card above the bubble.
 //!
-//! # The bound: 560 × 420
+//! # The bound: 560 × 760
 //!
-//! 560 × 420 logical pixels — 280 × 210 cells at [`CELL`] = 2 — holds the default stack: a
-//! 134 px sphere frame at `unit = 340` (radius 51 plus 16 px of bloom padding) that the bubble's
-//! tail reaches 12 px into, a bubble of up to six rows (212 px), an 8 px gap and a three-bullet
-//! card (136 px). With a card present the bubble's row budget shrinks first (see [`compose_with`]),
-//! so 136 + 8 + 152 + 134 − 12 = 418 for a four-row bubble with the card. The width is the 480 px
-//! card plus 40 px either side, and a 296 px bubble at the default unit sits well inside it.
+//! 560 × 760 logical pixels — 280 × 380 cells at [`CELL`] = 2 — holds the default stack: the
+//! sphere frame in the panel's bottom-right corner, the bubble above the top of its HUD stack
+//! (globe, emote or readout panel, whichever is on top), and at most one card above the bubble.
+//! The bubble is a solid rectangle with small native-size text, content-sized up to 336 px wide
+//! and at most [`MAX_BUBBLE_ROWS`] of 16 px rows; with a card present its row budget shrinks first
+//! (see [`compose_with`]). It stays a glance-sized rectangle beside the sphere: short answers are
+//! a line or two, and longer ones wrap inside the cap instead of covering the screen.
 //!
 //! Nothing is ever clipped: a part that does not fit above the sphere is not drawn, and the panel
 //! itself is clamped to the output by the caller. A larger sphere (`--unit`) shrinks the bubble's
@@ -30,7 +31,7 @@
 //! Everything here is a pure function of frames and strings: no Wayland, no clock, no socket.
 
 use vikram_companion::bubble::{
-    BubbleSize, BubbleState, TailSide, render_bubble_fitted, text_columns,
+    BubbleSize, BubbleState, TailSide, content_width_cells, render_bubble_at_width, text_columns,
 };
 use vikram_companion::card::{CardBody, CardState, bullet_rects, card_rects, render_card};
 use vikram_companion::{Frame, PALETTE};
@@ -43,34 +44,37 @@ pub const CELL: u32 = vikram_companion::PANEL_CELL as u32;
 /// The panel's widest form, in logical pixels. See the module docs for the arithmetic.
 pub const PANEL_WIDTH: u32 = 560;
 
-/// The panel's tallest form, in logical pixels.
-pub const PANEL_HEIGHT: u32 = 420;
+/// The panel's tallest form, in logical pixels. It is tall because the bubble is: the text is
+/// drawn at its native 14 px height, and the room above the sphere has to hold a whole answer
+/// rather than the four rows the old cell-drawn glyphs allowed.
+pub const PANEL_HEIGHT: u32 = 760;
 
-/// The bubble's body width, [`BubbleSize::Medium`]'s cells: the width is taken from the
-/// renderer so the two cannot drift. At [`CELL`] = 2 px that is 296 px and 17 columns —
-/// the same pixel footprint the 74-cell bubble had at 4 px, with half-size glyphs.
-pub const BUBBLE_CELLS: u16 = 148;
+/// The bubble's widest body, in cells: the panel's width less a cell of margin either side.
+/// The bubble is still content-sized (`bubble::content_width_cells`), so a short line stays a
+/// short rectangle and a long one uses this.
+pub const BUBBLE_CELLS: u16 = 168;
 
 /// The card's width in cells: 480 px at [`CELL`], wide enough for 27 glyph columns of a
 /// plan step past the bullet marker.
 pub const CARD_CELLS: u16 = 240;
 
-/// The most text rows a bubble ever shows.
-pub const MAX_BUBBLE_ROWS: usize = 6;
+/// The most text rows a bubble ever shows. The panel fit shrinks this to the room actually
+/// available above the sphere (and below any card), so the cap only binds on very tall panels.
+pub const MAX_BUBBLE_ROWS: usize = 16;
 
-/// Glyph columns inside the bubble's padding at full width: `(148 − 2·4) / 8`.
-pub const BUBBLE_COLUMNS: usize = 17;
+/// Glyph columns inside a full-width bubble at the default size.
+pub const BUBBLE_COLUMNS: usize = 40;
 
 /// How many plan steps one card may show before it counts the rest.
 pub const MAX_BULLETS: usize = 3;
 
-/// Cells a bubble spends on its border, padding, equalizer band and tail, above the text rows.
-const BUBBLE_CHROME_CELLS: u32 = 16;
+/// Pixels a bubble spends on its border, padding and equalizer band, above the text rows.
+const BUBBLE_CHROME_PX: u32 = 30;
 
-/// Cells per text row in a bubble: the 14-cell glyph plus its gap.
-const BUBBLE_ROW_CELLS: u32 = 15;
+/// Pixels per text row in a bubble: the 14 px glyph plus its two-pixel gap.
+const BUBBLE_ROW_PX: u32 = 16;
 
-/// Cells the bubble's three-dot tail takes below the body.
+/// Cells the bubble's three-dot tail takes outside its body.
 const TAIL_CELLS: u32 = 3;
 
 /// The gap between the card and the bubble above it, in pixels.
@@ -101,13 +105,16 @@ pub struct Content<'a> {
     pub sphere_lift: i32,
     /// The streamed text, whole; [`window`] keeps the part that fits.
     pub text: &'a str,
-    /// How many characters of `text` the stream has revealed.
+    /// How many leading characters of `text` to draw. The stream passes the whole answer.
     pub visible_chars: usize,
     /// The speaking envelope for the bubble's equalizer, 0..1. Zero is silence: the equalizer
-    /// draws its one-cell floor.
+    /// draws its one-pixel floor.
     pub level: f32,
     /// The plan to draw, when one is live.
     pub plan: Option<Plan<'a>>,
+    /// The draw-to-talk stroke in progress, in panel pixels. Drawn last, over the sphere, so
+    /// the freehand ink sits on top like a marker over the screen; empty when not drawing.
+    pub ink: &'a [(f64, f64)],
 }
 
 /// A plan as a card states it: a title and its steps.
@@ -187,15 +194,13 @@ pub fn panel_size(sphere_side: u32) -> (u32, u32) {
 
 /// How many text rows fit in `room_px` above the sphere, between one and [`MAX_BUBBLE_ROWS`].
 pub fn bubble_rows(room_px: u32) -> usize {
-    let cells = room_px / CELL;
-    let rows = cells.saturating_sub(BUBBLE_CHROME_CELLS) / BUBBLE_ROW_CELLS;
+    let rows = room_px.saturating_sub(BUBBLE_CHROME_PX) / BUBBLE_ROW_PX;
     (rows as usize).clamp(1, MAX_BUBBLE_ROWS)
 }
 
-/// The pixel height of a fitted bubble frame: the chrome plus one row band per text row,
-/// at [`CELL`] px and with the equalizer/tail chrome the renderer adds.
+/// The pixel height of a fitted bubble frame: the chrome plus one row band per text row.
 fn bubble_frame_px(rows: usize) -> u32 {
-    (BUBBLE_CHROME_CELLS + BUBBLE_ROW_CELLS * rows as u32) * CELL
+    BUBBLE_CHROME_PX + BUBBLE_ROW_PX * rows as u32
 }
 
 /// One bubble, measured against the panel it must fit before anything is drawn.
@@ -218,8 +223,8 @@ pub struct FittedBubble {
 }
 
 /// Measure `text` against a `max_width_px` × `room_height_px` bubble box and return the
-/// windowed text, columns and rows that provably fit it. The width is capped by the
-/// panel, the rows by the room; a box too small for one row (or for the renderer's
+/// windowed text, columns and rows that provably fit it. The width follows the text up to the
+/// panel's cap, the rows by the room; a box too small for one row (or for the renderer's
 /// narrowest body) reports `fits: false` instead of a size that would overflow.
 pub fn fit_text(
     text: &str,
@@ -227,12 +232,17 @@ pub fn fit_text(
     max_width_px: u32,
     room_height_px: u32,
 ) -> FittedBubble {
-    let width_cells = (max_width_px / CELL).min(u32::from(BUBBLE_CELLS));
+    let max_cells = (max_width_px / CELL).min(u32::from(BUBBLE_CELLS)) as i32;
     let rows = bubble_rows(room_height_px);
-    // 15 cells is the narrowest body whose one glyph column fits between the padding.
-    let fits = width_cells >= 15 && bubble_frame_px(rows) <= room_height_px;
+    // 12 cells is the narrowest body whose one glyph column fits between the padding.
+    let fits = max_cells >= 12 && bubble_frame_px(rows) <= room_height_px;
+    let width_cells = if fits {
+        content_width_cells(text, max_cells)
+    } else {
+        max_cells.max(12)
+    };
     let columns = if fits {
-        text_columns(width_cells as i32).max(1) as usize
+        text_columns(width_cells).max(1) as usize
     } else {
         1
     };
@@ -250,16 +260,15 @@ pub fn fit_text(
 
 /// The characters of `text` a bubble of `capacity` characters shows.
 ///
-/// The typing head is `visible`; when the text behind it overruns the bubble, the oldest
+/// Only the first `visible` characters are eligible; when they overrun the bubble, the oldest
 /// characters scroll out and a two-dot mark says so, so the last thing said is always on screen.
 ///
-/// The window is taken by walking backwards from the head, so a frame costs the window rather than
-/// the answer: once the text is typed out — the steady state a held bubble is in — the cost is
-/// `capacity` characters whatever the answer's length. Mid-typing the head sits inside the string,
-/// and the walk to it is bounded by the stream's own tail cap rather than by the answer.
+/// The window is taken by walking backwards from the visible end, so a frame costs the window
+/// rather than the answer: at most `capacity + 1` characters are walked, whatever the answer's
+/// length. A partial `visible` count still bounds the walk inside the string.
 pub fn window(text: &str, visible: usize, capacity: usize) -> (String, usize) {
     // UTF-8 is at least one byte per character, so `visible` ≥ the byte length means every
-    // character has been typed and the head is the whole string.
+    // character is visible and the head is the whole string.
     if visible >= text.len() {
         return tail_window(text, capacity);
     }
@@ -312,10 +321,13 @@ fn card_height(rows: usize) -> u32 {
     CARD_HEAD_CELLS + CARD_ROW_CELLS * rows as u32
 }
 
-/// How many text rows a rendered bubble actually used, from its own height.
+/// How many text rows a rendered bubble actually used, from its own height. The frame may carry
+/// a tail on the side it points at, so the tail's pixels come off before the rows are counted.
 fn text_rows(frame: &Frame) -> usize {
-    let cells = frame.height / CELL;
-    (cells.saturating_sub(BUBBLE_CHROME_CELLS) / BUBBLE_ROW_CELLS) as usize
+    frame
+        .height
+        .saturating_sub(BUBBLE_CHROME_PX + TAIL_CELLS * CELL) as usize
+        / BUBBLE_ROW_PX as usize
 }
 
 /// The interactive layer the host can add without changing [`Content`]: the proximity menu as a
@@ -338,12 +350,37 @@ impl Default for Extra<'_> {
     }
 }
 
+/// The topmost lit row of a sphere frame, in frame pixels: the top of whatever stack the
+/// frame currently carries — the globe alone, the scan arc while thinking, an emote glyph,
+/// a readout panel. The bubble rests on this row (plus its tail's reach into it), so adding
+/// a taller HUD moment to the frame moves the bubble up instead of drawing over it.
+///
+/// The scan only walks rows until the first lit pixel, and the frame's own centre rows are
+/// always lit, so the walk is the empty headroom and no more. A wholly transparent frame
+/// reports 0 — the historical frame-top anchor — rather than inventing a globe.
+pub fn sphere_top_px(frame: &Frame) -> u32 {
+    // The renderer writes lit pixels fully opaque and leaves the rest zeroed, so any nonzero
+    // byte in a row is a lit row. Chunks, not a scan per row: the walk costs the lit rows it
+    // passes, once.
+    let row_bytes = (frame.width.saturating_mul(4)) as usize;
+    if row_bytes == 0 {
+        return 0;
+    }
+    frame
+        .pixels
+        .chunks(row_bytes)
+        .position(|row| row.iter().any(|&b| b != 0))
+        .map(|y| y as u32)
+        .unwrap_or(0)
+}
+
 /// Compose without the interactive layer: the historical surface.
 pub fn compose(panel: (u32, u32), content: &Content<'_>) -> Composed {
     compose_with(panel, content, Extra::default())
 }
 
-/// Compose one panel: card, then bubble, then the sphere last so nothing ever covers it.
+/// Compose one panel: card, then bubble, then the sphere, then any draw-to-talk ink last so
+/// the freehand marks sit on top of everything.
 pub fn compose_with(panel: (u32, u32), content: &Content<'_>, extra: Extra<'_>) -> Composed {
     let (width, height) = panel;
     // A `--size` of 4096 is 64 MiB of pixels; the arithmetic is done in `usize` so the multiply
@@ -358,8 +395,16 @@ pub fn compose_with(panel: (u32, u32), content: &Content<'_>, extra: Extra<'_>) 
         width.saturating_sub(content.sphere.width),
         height.saturating_sub(content.sphere.height),
     );
-    // The bubble hangs off the sphere's *rest* corner: a bounce lifts the sphere alone.
-    let bubble_bottom = sphere_at.1.saturating_add(TAIL_REACH);
+    // The bubble hangs off the sphere's *rest* stack: a bounce lifts the sphere alone, and
+    // the tail reaches into the top of whatever the frame carries — globe, emote or readout.
+    // Clamped to the panel's own height: a frame taller than the panel (a tiny panel, an
+    // explicit `--size`) must not float the anchor past the panel's bottom edge, where a
+    // bubble would fit against a room that is not on screen.
+    let bubble_bottom = sphere_at
+        .1
+        .saturating_add(sphere_top_px(content.sphere))
+        .saturating_add(TAIL_REACH)
+        .min(height);
     let lifted_at = (
         sphere_at.0,
         sphere_at
@@ -375,7 +420,10 @@ pub fn compose_with(panel: (u32, u32), content: &Content<'_>, extra: Extra<'_>) 
     };
     // A card takes its room before the bubble does: the bubble is shortened to make space.
     let card_room = match (extra.menu, content.plan) {
-        (Some(rows), _) => card_height(rows.len().min(MAX_BULLETS)) * CELL + GAP,
+        // A menu draws every row it is handed (the renderer sizes the card to the rows), so its
+        // room is every row's, not the plan's three-bullet budget: a fourth menu row must not
+        // overlap the bubble it was placed above.
+        (Some(rows), _) => card_height(rows.len()) * CELL + GAP,
         (None, Some(plan)) => card_height(plan.steps.len().min(MAX_BULLETS)) * CELL + GAP,
         (None, None) => 0,
     };
@@ -394,7 +442,7 @@ pub fn compose_with(panel: (u32, u32), content: &Content<'_>, extra: Extra<'_>) 
                     text: &text,
                     visible_chars,
                     // The host's speaking envelope, handed through the stream: zero draws the
-                    // equalizer's one-cell floor, which is what silence looks like.
+                    // equalizer's one-pixel floor, which is what silence looks like.
                     level: content.level,
                     tail: TailSide::Bottom,
                     size: BubbleSize::Medium,
@@ -405,7 +453,7 @@ pub fn compose_with(panel: (u32, u32), content: &Content<'_>, extra: Extra<'_>) 
                     // compose is a pure function with no clock. One is the settled frame.
                     pop_t: 1.0,
                 };
-                let drawn = render_bubble_fitted(&state, fitted.width_cells, fitted.rows);
+                let drawn = render_bubble_at_width(&state, fitted.width_cells, fitted.rows);
                 // The fitted render keeps the newest rows, so this is a backstop: a row's
                 // worth of characters comes off until the frame is inside the room, and a
                 // bubble that still does not fit is omitted rather than drawn clipped at
@@ -430,7 +478,7 @@ pub fn compose_with(panel: (u32, u32), content: &Content<'_>, extra: Extra<'_>) 
     let top = bubble.as_ref().map(|(_, y)| *y).unwrap_or(bubble_bottom);
     if let Some(rows) = extra.menu {
         if !rows.is_empty() {
-            let tall = card_height(rows.len().min(MAX_BULLETS)) * CELL;
+            let tall = card_height(rows.len()) * CELL;
             if top >= tall + GAP {
                 let state = CardState {
                     title: extra.menu_title,
@@ -533,6 +581,7 @@ pub fn compose_with(panel: (u32, u32), content: &Content<'_>, extra: Extra<'_>) 
     }
 
     blit(&mut frame, content.sphere, lifted_at.0, lifted_at.1);
+    draw_ink(&mut frame, content.ink);
     Composed {
         frame,
         placement,
@@ -568,6 +617,98 @@ fn blit(frame: &mut Frame, source: &Frame, x: u32, y: u32) {
             }
         }
     }
+}
+
+/// Paint a freehand stroke as a 2 px polyline in the brightest palette level: the ink the
+/// operator draws with draw-to-talk, in panel pixels. Segments are clipped to the frame, so a
+/// stroke that leaves the panel paints only its on-frame part; a lone point paints its dot, and
+/// an empty stroke paints nothing.
+pub fn draw_ink(frame: &mut Frame, points: &[(f64, f64)]) {
+    if points.is_empty() || frame.width == 0 || frame.height == 0 {
+        return;
+    }
+    fn paint(frame: &mut Frame, x: f64, y: f64) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        let x = x.round() as i32;
+        let y = y.round() as i32;
+        for dy in 0..2_i32 {
+            for dx in 0..2_i32 {
+                let (x, y) = (x + dx, y + dy);
+                if x < 0 || y < 0 || x >= frame.width as i32 || y >= frame.height as i32 {
+                    continue;
+                }
+                let at = (y as usize * frame.width as usize + x as usize) * 4;
+                if let Some(pixel) = frame.pixels.get_mut(at..at + 4) {
+                    pixel[0] = PALETTE[4][0];
+                    pixel[1] = PALETTE[4][1];
+                    pixel[2] = PALETTE[4][2];
+                    pixel[3] = 255;
+                }
+            }
+        }
+    }
+    if points.len() == 1 {
+        paint(frame, points[0].0, points[0].1);
+        return;
+    }
+    for segment in points.windows(2) {
+        let Some((ax, ay, bx, by)) = clip_segment(
+            segment[0],
+            segment[1],
+            f64::from(frame.width),
+            f64::from(frame.height),
+        ) else {
+            continue;
+        };
+        let steps = ((bx - ax).abs().max((by - ay).abs()).ceil() as u32).max(1);
+        for step in 0..=steps {
+            let t = f64::from(step) / f64::from(steps);
+            paint(frame, ax + (bx - ax) * t, ay + (by - ay) * t);
+        }
+    }
+}
+
+/// One segment clipped to the frame (one pixel of slack for the 2 px brush), Liang–Barsky:
+/// `None` when the segment lies wholly outside or carries a non-finite coordinate.
+fn clip_segment(
+    a: (f64, f64),
+    b: (f64, f64),
+    width: f64,
+    height: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    if ![a.0, a.1, b.0, b.1].iter().all(|value| value.is_finite()) {
+        return None;
+    }
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
+    for (p, q) in [
+        (-dx, a.0 + 1.0),
+        (dx, width - a.0),
+        (-dy, a.1 + 1.0),
+        (dy, height - a.1),
+    ] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                t0 = t0.max(r);
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                t1 = t1.min(r);
+            }
+        }
+    }
+    Some((a.0 + dx * t0, a.1 + dy * t0, a.0 + dx * t1, a.1 + dy * t1))
 }
 
 /// Whether every lit pixel of `frame` is one of the five palette colours.
@@ -609,6 +750,7 @@ mod tests {
                 visible_chars: visible,
                 level: 0.0,
                 plan,
+                ink: &[],
             },
         )
     }
@@ -627,6 +769,7 @@ mod tests {
                 visible_chars: 0,
                 level: 0.0,
                 plan: None,
+                ink: &[],
             },
         );
         assert_eq!(
@@ -647,8 +790,8 @@ mod tests {
 
         assert_eq!(
             by + bubble.h as u32 + TAIL_CELLS * CELL,
-            sy + TAIL_REACH,
-            "the bubble frame's bottom edge, tail included, reaches the sphere frame's top"
+            sy + sphere_top_px(&sphere(340.0)) + TAIL_REACH,
+            "the bubble frame's bottom edge, tail included, reaches into the sphere stack's top"
         );
         assert_eq!(
             bx + bubble.w as u32,
@@ -671,6 +814,47 @@ mod tests {
     }
 
     #[test]
+    fn the_bubble_rests_on_whatever_sits_above_the_globe() {
+        let side = crate::window_side(340.0, None);
+        let plain = vikram_companion::render(&CompanionState::default(), side, side, 340.0);
+        let asking = vikram_companion::render(
+            &CompanionState {
+                emote: vikram_companion::Emote::Ask,
+                emote_t: 1.0,
+                ..Default::default()
+            },
+            side,
+            side,
+            340.0,
+        );
+        assert!(
+            sphere_top_px(&asking) < sphere_top_px(&plain),
+            "the emote glyph really does sit above the globe's own top"
+        );
+
+        let composed = compose(
+            panel_size(side),
+            &Content {
+                sphere: &asking,
+                sphere_lift: 0,
+                text: "thinking about it",
+                visible_chars: 17,
+                level: 0.0,
+                plan: None,
+                ink: &[],
+            },
+        );
+        let (_, by) = composed.placement.bubble.expect("the text draws a bubble");
+        let (_, sy) = composed.placement.sphere;
+        let bubble = composed.hits.bubble.expect("a bubble body has a rect");
+        assert_eq!(
+            by + bubble.h as u32 + TAIL_CELLS * CELL,
+            sy + sphere_top_px(&asking) + TAIL_REACH,
+            "the bubble's tail rests on the top of the whole stack, emote included"
+        );
+    }
+
+    #[test]
     fn a_plan_draws_one_card_of_bullets_above_the_bubble() {
         let steps = plan(&["read the wire", "compose the panel", "run the tests"]);
         // A taller panel than the default: at the current glyph size a three-bullet card
@@ -689,6 +873,7 @@ mod tests {
                     title: "PLAN 1/3",
                     steps: &steps,
                 }),
+                ink: &[],
             },
         );
         let (cx, cy) = composed.placement.card.expect("a plan draws a card");
@@ -715,6 +900,7 @@ mod tests {
                 visible_chars: 0,
                 level: 0.0,
                 plan: None,
+                ink: &[],
             },
             Extra {
                 menu: Some(&["Type a message", "Stop turn"]),
@@ -744,6 +930,7 @@ mod tests {
                 visible_chars: 0,
                 level: 0.0,
                 plan: None,
+                ink: &[],
             },
             Extra {
                 menu: None,
@@ -834,6 +1021,19 @@ mod tests {
     }
 
     #[test]
+    fn a_long_answer_uses_the_full_rectangle_the_fit_measured() {
+        let long = "Goodbye! Take care, and I'll see you again in the next video. Bye for now, \
+                    and thanks for watching all the way to the end of this one.";
+        let composed = composed(long, long.len(), None);
+        let bubble = composed.hits.bubble.expect("a bubble");
+        assert_eq!(
+            bubble.w,
+            f64::from(BUBBLE_CELLS) * f64::from(CELL),
+            "the drawn rectangle is as wide as fit_text measured"
+        );
+    }
+
+    #[test]
     fn the_bubble_window_keeps_the_newest_words_and_says_it_cut() {
         let (text, shown) = window("abcdefghij", 10, 6);
         assert_eq!(text, "..ghij");
@@ -877,6 +1077,7 @@ mod tests {
                 visible_chars: 3,
                 level: 0.0,
                 plan: None,
+                ink: &[],
             },
         );
         assert_eq!(
@@ -888,13 +1089,14 @@ mod tests {
 
     #[test]
     fn the_bubble_row_budget_follows_the_room_above_the_sphere() {
-        // CELL is 2px: 424px is 212 cells, (212 − 16) / 15 = 13 rows, capped at 6.
-        assert_eq!(bubble_rows(424), MAX_BUBBLE_ROWS);
-        assert_eq!(bubble_rows(400), MAX_BUBBLE_ROWS);
-        assert_eq!(bubble_rows(298), MAX_BUBBLE_ROWS);
-        assert_eq!(bubble_rows(130), 3);
-        assert_eq!(bubble_rows(92), 2);
-        assert_eq!(bubble_rows(62), 1);
+        // 30px of chrome, then a 16px row: (room − 30) / 16, capped at MAX_BUBBLE_ROWS.
+        assert_eq!(bubble_rows(700), MAX_BUBBLE_ROWS);
+        assert_eq!(bubble_rows(480), MAX_BUBBLE_ROWS);
+        assert_eq!(bubble_rows(318), MAX_BUBBLE_ROWS);
+        assert_eq!(bubble_rows(270), 15);
+        assert_eq!(bubble_rows(94), 4);
+        assert_eq!(bubble_rows(62), 2);
+        assert_eq!(bubble_rows(46), 1);
         assert_eq!(bubble_rows(20), 1);
     }
 
@@ -906,15 +1108,21 @@ mod tests {
         assert!(fitted.fits);
         assert_eq!(fitted.width_cells, BUBBLE_CELLS);
         assert_eq!(fitted.columns, BUBBLE_COLUMNS);
-        assert_eq!(fitted.rows, MAX_BUBBLE_ROWS);
-        assert_eq!(fitted.visible_chars, fitted.rows * fitted.columns);
+        assert_eq!(
+            fitted.rows, MAX_BUBBLE_ROWS,
+            "the row cap binds before the room does"
+        );
+        assert_eq!(
+            fitted.visible_chars, 500,
+            "the whole word is inside the room"
+        );
         assert!(fitted.text.chars().count() <= fitted.visible_chars);
 
-        // Exactly at the bound: 17 columns × 1 row of room stays whole.
-        let exact = fit_text("12345678901234567", 17, 296, 62);
+        // Exactly at the bound: one row's worth of columns stays whole.
+        let line = "x".repeat(BUBBLE_COLUMNS);
+        let exact = fit_text(&line, BUBBLE_COLUMNS, 560, 62);
         assert!(exact.fits);
-        assert_eq!(exact.rows, 1);
-        assert_eq!(exact.text, "12345678901234567");
+        assert_eq!(exact.text, line);
 
         // Empty text fits as an empty window.
         let empty = fit_text("", 0, 560, 420);
@@ -925,21 +1133,21 @@ mod tests {
 
     #[test]
     fn fit_text_refuses_a_box_too_small_for_one_row_or_one_column() {
-        // 61px of room is one pixel short of a one-row bubble frame (62px at CELL=2).
-        assert!(!fit_text("hello", 5, 560, 61).fits);
-        assert!(fit_text("hello", 5, 560, 62).fits);
-        // 29px wide cannot hold one glyph column between the padding (needs 30px).
-        assert!(!fit_text("hello", 5, 29, 420).fits);
-        assert!(fit_text("hello", 5, 30, 420).fits);
+        // 45px of room is one pixel short of a one-row bubble frame (46px).
+        assert!(!fit_text("hello", 5, 560, 45).fits);
+        assert!(fit_text("hello", 5, 560, 46).fits);
+        // 23px wide cannot hold one glyph column between the padding (needs 24px).
+        assert!(!fit_text("hello", 5, 23, 420).fits);
+        assert!(fit_text("hello", 5, 24, 420).fits);
     }
 
     #[test]
     fn fit_text_caps_the_body_by_the_panel_width() {
-        // A 100px panel cuts the body to 50 cells and 5 columns, never the full 296px.
+        // A 100px panel cuts the body to 50 cells and 10 columns, never the full 336px.
         let fitted = fit_text("hello world, hello", 18, 100, 420);
         assert!(fitted.fits);
         assert_eq!(fitted.width_cells, 50);
-        assert_eq!(fitted.columns, 5);
+        assert_eq!(fitted.columns, 10);
     }
 
     #[test]
@@ -955,6 +1163,7 @@ mod tests {
                 visible_chars: 17,
                 level: 0.0,
                 plan: None,
+                ink: &[],
             },
         );
         assert!(composed.placement.bubble.is_none());
@@ -978,6 +1187,7 @@ mod tests {
                 visible_chars: 2,
                 level: 0.0,
                 plan: None,
+                ink: &[],
             },
         );
         assert_eq!(composed.frame.pixels.len(), 200 * 200 * 4);
@@ -1032,6 +1242,7 @@ mod tests {
                 visible_chars: 15,
                 level: 0.0,
                 plan: Some(plan),
+                ink: &[],
             },
         );
         let lifted = compose(
@@ -1043,6 +1254,7 @@ mod tests {
                 visible_chars: 15,
                 level: 0.0,
                 plan: Some(plan),
+                ink: &[],
             },
         );
         assert_eq!(lifted.placement.sphere.1, rest.placement.sphere.1 - 6);
@@ -1058,6 +1270,97 @@ mod tests {
     #[test]
     fn a_sphere_too_large_for_the_panel_still_fits_it() {
         let panel = panel_size(700);
-        assert_eq!(panel, (700, 700));
+        assert_eq!(panel, (700, PANEL_HEIGHT.max(700)));
+    }
+
+    fn blank_frame(side: u32) -> Frame {
+        Frame {
+            width: side,
+            height: side,
+            pixels: vec![0; side as usize * side as usize * 4],
+        }
+    }
+
+    fn ink_pixel(frame: &Frame, x: u32, y: u32) -> Vec<u8> {
+        let at = ((y * frame.width + x) * 4) as usize;
+        frame.pixels[at..at + 4].to_vec()
+    }
+
+    #[test]
+    fn ink_paints_a_two_pixel_polyline_in_the_brightest_palette_level() {
+        let mut frame = blank_frame(32);
+        draw_ink(&mut frame, &[(2.0, 3.0), (20.0, 3.0), (20.0, 12.0)]);
+        let bright = vec![PALETTE[4][0], PALETTE[4][1], PALETTE[4][2], 255];
+        assert_eq!(ink_pixel(&frame, 10, 3), bright, "the horizontal run");
+        assert_eq!(ink_pixel(&frame, 10, 4), bright, "two pixels thick");
+        assert_eq!(ink_pixel(&frame, 10, 5), vec![0, 0, 0, 0], "and no thicker");
+        assert_eq!(
+            ink_pixel(&frame, 20, 8),
+            bright,
+            "the turn joins the segments"
+        );
+        assert_eq!(
+            ink_pixel(&frame, 2, 3),
+            bright,
+            "the first point is painted"
+        );
+    }
+
+    #[test]
+    fn empty_ink_paints_nothing_and_a_lone_point_paints_a_dot() {
+        let mut frame = blank_frame(16);
+        draw_ink(&mut frame, &[]);
+        assert!(
+            frame.pixels.iter().all(|&byte| byte == 0),
+            "empty is a no-op"
+        );
+        draw_ink(&mut frame, &[(5.0, 5.0)]);
+        assert_eq!(
+            ink_pixel(&frame, 5, 5)[3],
+            255,
+            "a press paints its dot at once"
+        );
+    }
+
+    #[test]
+    fn ink_outside_the_frame_is_clipped_not_wrapped_or_panicked() {
+        let mut frame = blank_frame(32);
+        // A segment crossing the corner paints only its on-frame part.
+        draw_ink(&mut frame, &[(-40.0, -40.0), (10.0, 10.0)]);
+        assert_eq!(ink_pixel(&frame, 5, 5)[3], 255);
+        // Wholly outside segments and points paint nothing.
+        let mut outside = blank_frame(32);
+        draw_ink(&mut outside, &[(100.0, 100.0), (200.0, 100.0)]);
+        draw_ink(&mut outside, &[(1000.0, 1000.0)]);
+        draw_ink(&mut outside, &[(f64::NAN, 1.0), (5.0, 5.0)]);
+        assert!(
+            outside.pixels.iter().all(|&byte| byte == 0),
+            "nothing outside reaches the frame"
+        );
+    }
+
+    #[test]
+    fn compose_draws_ink_last_on_top_of_the_panel() {
+        let sphere = sphere(340.0);
+        let composed = compose(
+            panel_size(sphere.width),
+            &Content {
+                sphere: &sphere,
+                sphere_lift: 0,
+                text: "",
+                visible_chars: 0,
+                level: 0.0,
+                plan: None,
+                ink: &[(4.0, 4.0), (40.0, 4.0)],
+            },
+        );
+        let bright = vec![PALETTE[4][0], PALETTE[4][1], PALETTE[4][2], 255];
+        assert_eq!(
+            ink_pixel(&composed.frame, 20, 4),
+            bright,
+            "ink sits in the panel's empty corner, over the transparent ground"
+        );
+        assert_eq!(ink_pixel(&composed.frame, 20, 20), vec![0, 0, 0, 0]);
+        assert!(palette_only(&composed.frame), "ink stays in the palette");
     }
 }

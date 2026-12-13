@@ -38,7 +38,7 @@ use smithay_client_toolkit::{
     delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
     delegate_registry, delegate_seat, delegate_shm, registry_handlers,
 };
-use vikram_companion::{CompanionState, Emote, Frame, Mood};
+use vikram_companion::{CompanionState, Emote, Form, Frame, Mood, Size};
 use vikram_link::wire::{ApprovalRow, EventKind, WireEvent};
 
 use crate::buffer;
@@ -51,7 +51,7 @@ use crate::pin;
 use crate::presence::{self, Entrance, Presence};
 use crate::spring::Spring;
 use crate::voice::VoiceLevels;
-use crate::{bridge, layout_for, panel, sphere_radius, window_side};
+use crate::{bridge, layout_for, panel, sphere_cell_px, sphere_radius, window_side};
 
 /// The layer-shell namespace: what `hyprctl layers` shows.
 pub const NAMESPACE: &str = "vikram-companion";
@@ -77,6 +77,11 @@ const CURSOR_GRACE: Duration = Duration::from_millis(750);
 /// How long the compositor has to send its first configure and its output geometry.
 const OUTPUT_GRACE: Duration = Duration::from_secs(2);
 
+/// How long a layer `closed` (with a `--output` selector) waits for the matching
+/// `output_destroyed` to turn it into a move, before it is the old unconditional exit. The
+/// two events are sent back to back, so this only covers a queue split across reads.
+const CLOSED_MOVE_GRACE: Duration = Duration::from_millis(250);
+
 /// How often the in-process forwarder looks up from its channel to check whether it should stop.
 const BUS_POLL: Duration = Duration::from_millis(100);
 
@@ -87,8 +92,9 @@ const MENU_ROWS: [&str; 2] = ["Type a message", "Stop turn"];
 /// the operator's voice from the reply echoing off the room).
 const MENU_ROWS_SPEAKING: [&str; 2] = ["Type a message", "Stop turn & speech"];
 
-/// The rows for the current state. Three at most, because the panel's card budget is three
-/// bullets; an approval replaces the ordinary actions rather than growing past the card.
+/// The rows for the current state. Four at most, the panel's hit-rect cap: an approval replaces
+/// the ordinary actions rather than growing past it, and Ask about area joins only in the
+/// capture branch beside Look — both need a screenshot, so both hide without `grim`.
 fn menu_rows_for(pending: bool, capture: bool, speaking: bool) -> &'static [&'static str] {
     if pending {
         if speaking {
@@ -98,9 +104,19 @@ fn menu_rows_for(pending: bool, capture: bool, speaking: bool) -> &'static [&'st
         }
     } else if capture {
         if speaking {
-            &["Type a message", "Look at screen", "Stop turn & speech"]
+            &[
+                "Type a message",
+                "Look at screen",
+                "Ask about area",
+                "Stop turn & speech",
+            ]
         } else {
-            &["Type a message", "Look at screen", "Stop turn"]
+            &[
+                "Type a message",
+                "Look at screen",
+                "Ask about area",
+                "Stop turn",
+            ]
         }
     } else if speaking {
         &MENU_ROWS_SPEAKING
@@ -116,8 +132,65 @@ fn approval_caption(row: &ApprovalRow) -> String {
     format!("{}\n{}\n{}", row.verb, row.resource, row.reason)
 }
 
-/// A command the sphere can send back to the runtime it is attached to.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The smallest box, in panel pixels, a draw-to-talk stroke must span in both dimensions
+/// before it counts as circling an area rather than a tap.
+const ASK_AREA_MIN_PX: f64 = 8.0;
+
+/// The box a stroke circles, in panel pixels: the extremes of its points, when there are at
+/// least two points and the box is at least `min_size` wide and tall. A tap, a dot, or a wiggle
+/// smaller than the minimum is `None` — the caller cancels draw mode without asking.
+fn stroke_rect(points: &[(f64, f64)], min_size: f64) -> Option<Rect> {
+    if points.len() < 2 {
+        return None;
+    }
+    let mut points_iter = points.iter();
+    let (mut min_x, mut min_y) = *points_iter.next()?;
+    let (mut max_x, mut max_y) = (min_x, min_y);
+    for (x, y) in points_iter {
+        min_x = min_x.min(*x);
+        min_y = min_y.min(*y);
+        max_x = max_x.max(*x);
+        max_y = max_y.max(*y);
+    }
+    let (w, h) = (max_x - min_x, max_y - min_y);
+    if w >= min_size && h >= min_size {
+        Some(Rect::new(min_x, min_y, w, h))
+    } else {
+        None
+    }
+}
+
+/// The asked-about area in GLOBAL logical pixels: the stroke's panel-local box shifted by the
+/// panel's own top-left (`window`). This is exactly the geometry `grim -g "x,y wxh"` consumes,
+/// so the runtime slice that screenshots the area needs no further offset arithmetic.
+fn ask_area_rect(window: Rect, points: &[(f64, f64)], min_size: f64) -> Option<Rect> {
+    stroke_rect(points, min_size)
+        .map(|local| Rect::new(window.x + local.x, window.y + local.y, local.w, local.h))
+}
+
+/// How close, in global logical pixels, a click must land to any of the agent's marks to count
+/// as the walkthrough answer.
+const DRAW_CLICK_RADIUS_PX: f64 = 48.0;
+
+/// Whether `point` (global) is within `radius` of any mark in `ink` (global). A non-finite
+/// point or mark is never near: its distance is NaN, which compares false.
+fn near_ink(point: Point, ink: &[Point], radius: f64) -> bool {
+    ink.iter()
+        .any(|mark| (point.x - mark.x).hypot(point.y - mark.y) <= radius)
+}
+
+/// The walkthrough answer a release earns, if any: a click that never travelled, outside the
+/// operator's own draw-to-talk mode, landing near a standing agent mark. `click` is global.
+fn draw_clicked_point(click: Point, ink: &[Point], moved: bool, drawing: bool) -> Option<Point> {
+    if moved || drawing {
+        return None;
+    }
+    near_ink(click, ink, DRAW_CLICK_RADIUS_PX).then_some(click)
+}
+
+/// A command the sphere can send back to the runtime it is attached to. No `Eq`: an
+/// [`Control::AskArea`] rect carries `f64`s.
+#[derive(Clone, Debug, PartialEq)]
 pub enum Control {
     /// A typed line from the composer.
     Submit(String),
@@ -127,6 +200,13 @@ pub enum Control {
     Look,
     /// Answer a waiting approval.
     Approval { id: String, allow: bool },
+    /// The operator circled an area to ask about: `rect` is in global logical pixels (the
+    /// panel's top-left plus the stroke's panel-local box), ready for `grim -g`.
+    AskArea { rect: Rect },
+    /// The operator clicked near the agent's drawn marks while a `draw` walkthrough waits:
+    /// `point` is in global logical pixels. Only clicks the overlay itself receives (its
+    /// input region) can produce this; a click on the application underneath never arrives.
+    DrawClicked { point: Point },
 }
 
 /// Where the face's events come from.
@@ -144,6 +224,21 @@ pub enum Source {
     Channel(Receiver<WireEvent>),
 }
 
+/// A command from the host's other surfaces into the overlay: the tray's Show/Hide/Quit.
+/// The reverse direction of [`Spec::control`] (which carries what the sphere sends back):
+/// this one carries what the operator asks of the sphere from outside it. Forwarded into
+/// the event loop on its own channel by a thread mirroring [`Bus`], so Show/Hide/Quit read
+/// exactly like feed events from the loop's point of view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayCmd {
+    /// Bring the sphere back (clearing a tray Hide; a no-op wake otherwise).
+    Show,
+    /// Put the sphere away until Show: no event or busy clock wakes it while held.
+    Hide,
+    /// End the run: the event loop stops and the host reports as usual.
+    Quit,
+}
+
 /// What to draw and for how long.
 #[derive(Debug)]
 pub struct Spec {
@@ -154,7 +249,15 @@ pub struct Spec {
     /// The entrance played once on the first frame, and again on every wake.
     pub entrance: Entrance,
     pub unit: f32,
+    /// The window's side in logical pixels, when one was asked for. Not the body's scale:
+    /// that is `body_size` below, and the frame stays globe-sized whichever body is drawn.
     pub size: Option<u32>,
+    /// Which body is drawn inside the frame. This is the form, not the placement: `mode`
+    /// above still decides where the frame lives.
+    pub form: Form,
+    /// The body's scale inside the frame (`--small`): the renderer enum itself, so the
+    /// overlay cannot drift from the drawing. Named apart from the window `size` above.
+    pub body_size: Size,
     /// Forget the saved pin: delete the file and dock bottom-right.
     pub reset_pin: bool,
     /// Fade the sphere away when nothing has happened for [`presence::IDLE_AFTER`]. Off by
@@ -174,6 +277,9 @@ pub struct Spec {
     /// that cannot focus a terminal window opens this in the browser instead of spawning a
     /// new terminal. `None` keeps the spawn fallback.
     pub web_url: Option<String>,
+    /// Commands from the host's tray (Show/Hide/Quit), forwarded into the event loop.
+    /// `None` is a sphere nobody outside can put away: the standalone binary's behaviour.
+    pub commands: Option<Receiver<OverlayCmd>>,
 }
 
 /// What actually happened, for the caller to report.
@@ -233,7 +339,7 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
         ))
     })?;
 
-    let (globals, event_queue) = registry_queue_init(&connection).map_err(|error| {
+    let (globals, mut event_queue) = registry_queue_init(&connection).map_err(|error| {
         OverlayError::NoCompositor(format!(
             "cannot enumerate the compositor's globals: {error}"
         ))
@@ -287,17 +393,12 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
     if let Some(pid) = instance.replaced {
         eprintln!("vikram-companion-overlay: replaced instance {pid}");
     }
-    let surface = compositor.create_surface(&qh);
-    let layer =
-        layer_shell.create_layer_surface(&qh, surface, Layer::Overlay, Some(NAMESPACE), None);
-    layer.set_layer(Layer::Overlay);
-    layer.set_anchor(Anchor::TOP | Anchor::LEFT);
-    layer.set_exclusive_zone(0);
-    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-    layer.set_size(panel_size.0, panel_size.1);
-    // The window is transparent by design; saying so explicitly keeps the compositor from
-    // treating the unlit pixels as opaque if the default ever changes.
-    layer.set_opaque_region(None);
+    // The layer surface is created later, once the `Overlay` exists: when a `--output`
+    // selector was given, the startup roundtrip below has to fill in the outputs' names and
+    // geometry first, because layer-shell fixes a surface's output at creation and offers no
+    // way to move it afterwards — a later move is a destroy-and-recreate (see
+    // `Overlay::move_to_desired_output`). With no selector, creation is unchanged in effect
+    // — output `None`, the compositor's pick — it merely happens a few lines later.
 
     // The pin is read once, before the first frame: `--reset-pin` deletes it and docks.
     let pin_path = pin::path();
@@ -349,13 +450,16 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
         seat_state,
         pointer: None,
         compositor,
+        layer_shell,
         shm,
         qh,
-        layer,
+        layer: None,
         pool,
         buffers: Vec::new(),
         panel: panel_size,
         sphere_side: side,
+        form: spec.form,
+        size: spec.body_size,
         unit: spec.unit,
         radius: sphere_radius(spec.unit),
         config,
@@ -382,6 +486,8 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
         web_url: spec.web_url,
         menu_visible: false,
         menu_left_at: None,
+        drawing: false,
+        stroke: Vec::new(),
         composer: None,
         pending_approvals: Vec::new(),
         dismissed_plan: None,
@@ -391,13 +497,21 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
         input_key: None,
         cleared: false,
         last_mood: Mood::Neutral,
+        mood_changed_at: f32::NEG_INFINITY,
         last_emote: Emote::None,
         emote_changed_at: f32::NEG_INFINITY,
         look_x: 0.0,
         look_y: 0.0,
+        spin_yaw: 0.0,
+        tool_resource_seen: None,
+        tool_centre: None,
         tracker,
         cursor_note,
         output: None,
+        layer_output: None,
+        layer_since: now,
+        closed_move_since: None,
+        output_selector: crate::args::requested_output(),
         configured: false,
         placed: false,
         placed_mode: spec.mode,
@@ -407,6 +521,7 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
         degraded_logged: false,
         link: None,
         bus: None,
+        cmds: None,
         link_state: None,
         link_url: None,
         stream: crate::stream::Stream::new(),
@@ -429,6 +544,48 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
         error: None,
     };
 
+    // With a `--output` selector, roundtrip once before creating the layer surface, so the
+    // bound outputs' names and logical geometry have arrived and the selector can name its
+    // `wl_output` at creation. No surface exists yet, so nothing can draw or be committed on
+    // the wrong monitor meanwhile (the seat may bind a pointer; with no layer, restating the
+    // input region is a no-op). A failed roundtrip — or a selector matching nothing right now
+    // — falls back to the compositor's pick, logged once here. After creation, a chosen
+    // output is still followed across hot-plug by recreating the surface (layer-shell has
+    // no rebind; `move_to_desired_output` below), and `output_info` keeps preferring the
+    // output the surface actually entered.
+    if overlay.output_selector.is_some()
+        && let Err(error) = event_queue.roundtrip(&mut overlay)
+    {
+        eprintln!(
+            "vikram-companion-overlay: cannot enumerate outputs before placing the sphere \
+             ({error}); the compositor's default output is used"
+        );
+    }
+    let chosen_output = overlay.chosen_output();
+    if let Some(selector) = overlay.output_selector.as_deref()
+        && chosen_output.is_none()
+    {
+        let available: Vec<String> = overlay
+            .output_descriptors()
+            .iter()
+            .map(|(_, descriptor)| {
+                if descriptor.name.is_empty() {
+                    "(unnamed)".to_owned()
+                } else {
+                    descriptor.name.clone()
+                }
+            })
+            .collect();
+        if !available.is_empty() {
+            eprintln!(
+                "vikram-companion-overlay: output {selector:?} not found among [{}]; using \
+                 the first output",
+                available.join(", ")
+            );
+        }
+    }
+    overlay.create_layer(chosen_output.as_ref());
+
     overlay.ensure_buffers().map_err(OverlayError::Shm)?;
     // The input region is stated before the first commit. Until the seat offers a pointer it is
     // empty — the panel stays wholly click-through, as it always was — and it becomes the sphere's
@@ -436,7 +593,9 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
     overlay
         .apply_input_region()
         .map_err(OverlayError::Protocol)?;
-    overlay.layer.commit();
+    if let Some(layer) = overlay.layer.as_ref() {
+        layer.commit();
+    }
 
     let mut event_loop = EventLoop::<Overlay>::try_new()
         .map_err(|error| OverlayError::Protocol(format!("cannot start the event loop: {error}")))?;
@@ -479,6 +638,22 @@ pub fn run(spec: Spec) -> Result<Report, OverlayError> {
             overlay.link_state = Some(bridge::BridgeState::idle());
             overlay.bus = Some(Bus::spawn(receiver, sender));
         }
+    }
+
+    // The host's tray commands ride their own channel into the same loop, forwarded by a
+    // thread mirroring the bus above: Show/Hide/Quit are just more things that arrive.
+    if let Some(receiver) = spec.commands {
+        let (cmd_sender, cmd_feed) = channel::channel();
+        loop_handle
+            .insert_source(cmd_feed, |cmd, _, state: &mut Overlay| {
+                if let channel::Event::Msg(cmd) = cmd {
+                    state.overlay_cmd(cmd);
+                }
+            })
+            .map_err(|error| {
+                OverlayError::Protocol(format!("cannot watch the command channel: {error}"))
+            })?;
+        overlay.cmds = Some(CmdForwarder::spawn(receiver, cmd_sender));
     }
 
     while !overlay.exit {
@@ -545,6 +720,43 @@ fn tracking_mode_for(visible: bool, mode: Mode, pinned: bool, has_control: bool)
     } else {
         TrackingMode::Paused
     }
+}
+
+/// Whether the reticle sits on the pointer tip: the cursor form in cursor mode. Every
+/// other form/mode combination keeps the beside-the-pointer placement.
+fn reticle_at_tip(form: Form, mode: Mode) -> bool {
+    form == Form::Cursor && mode == Mode::Cursor
+}
+
+/// Whether mere proximity to the sphere may open the menu. A reticle glued to the
+/// pointer is always within reach, so there the menu opens by click instead.
+fn menu_auto_show(form: Form, mode: Mode) -> bool {
+    !reticle_at_tip(form, mode)
+}
+
+/// Whether the proximity freeze may hold cursor-follow still. A reticle follows the
+/// pointer every frame; only a drag or a pin holds it (through `drag::anchor_centre`).
+fn freeze_applies(form: Form, mode: Mode) -> bool {
+    mode == Mode::Cursor && !reticle_at_tip(form, mode)
+}
+
+/// The menu's visibility after a no-travel click on the sphere. Off the tip a click
+/// only ever opens (proximity owns closing); on the tip a click toggles.
+fn menu_after_click(form: Form, mode: Mode, visible: bool) -> bool {
+    if reticle_at_tip(form, mode) {
+        !visible
+    } else {
+        true
+    }
+}
+
+/// The hotspot's offset from the frame centre in logical pixels: `draw_hotspot` seats
+/// its first tick at (-TIP.x, -TIP.y) cells from the heart, TIP being the renderer's
+/// `CURSOR_TIP`, so the tip sits left and up from the centre at the drawing's pitch.
+fn cursor_hotspot_offset(unit: f32) -> Point {
+    let pitch = sphere_cell_px(unit);
+    let (dx, dy) = vikram_companion::CURSOR_TIP;
+    Point::new(-f64::from(dx) * pitch, -f64::from(dy) * pitch)
 }
 
 /// Whether cursor-follow should hold still this frame because the pointer is near the sphere.
@@ -672,15 +884,30 @@ struct Overlay {
     pointer: Option<wl_pointer::WlPointer>,
     /// Kept to mint the `wl_region` every time the input region has to be re-stated.
     compositor: CompositorState,
+    /// Kept to recreate the layer surface on another output when a chosen `--output`
+    /// appears or disappears after startup: layer-shell fixes the output at creation, so
+    /// following a monitor means destroying the surface and making a new one on it.
+    layer_shell: LayerShell,
     shm: Shm,
     qh: QueueHandle<Self>,
-    layer: LayerSurface,
+    /// Created after the optional startup output roundtrip in `run`, so a `--output`
+    /// selector can name its output at creation, and recreated by hot-plug moves since.
+    /// `None` only in the startup window before the first creation: restating the input
+    /// region and the draw paths treat a missing layer as "nothing to commit yet".
+    layer: Option<LayerSurface>,
     pool: SlotPool,
     buffers: Vec<Buffer>,
     /// The whole surface, in logical pixels: sphere, bubble and card.
     panel: (u32, u32),
     /// The sphere's own square inside that panel, in logical pixels.
     sphere_side: u32,
+    /// Which body is drawn inside that square: globe or reticle. Set at launch; the frame
+    /// itself (panel, `sphere_side`, window) is sized the same either way, so the reticle
+    /// sits centred in a globe-sized frame.
+    form: Form,
+    /// The body's scale inside the frame. Renderer `Size`, not a pixel side: `sphere_side`
+    /// above is the frame, and it does not shrink when the body does.
+    size: Size,
     unit: f32,
     radius: f64,
     config: Config,
@@ -705,6 +932,9 @@ struct Overlay {
     cleared: bool,
     /// The mood drawn last frame, so a change can be stamped for the renderer's blend.
     last_mood: Mood,
+    /// When the drawn mood last changed, on the animation clock — the squash impulse runs
+    /// from here long after the renderer's 120 ms mood blend is done.
+    mood_changed_at: f32,
     /// The emote drawn last frame, and when it changed on the animation clock, so its fade-in
     /// can be stamped the same way the mood's blend is.
     last_emote: Emote,
@@ -713,9 +943,36 @@ struct Overlay {
     /// travels instead of snapping with every cursor sample.
     look_x: f32,
     look_y: f32,
+    /// The accumulated spin angle, advanced per drawn frame at the mood's rate (see
+    /// [`advance_spin`]) so mode switches change the speed without snapping the globe.
+    spin_yaw: f32,
+    /// The tool resource the gaze was last resolved for, and where its window sits: resolved
+    /// once per distinct resource (one bounded IPC request on the draw thread), so a turn's
+    /// worth of tool events costs one `clients` call, not one per frame.
+    tool_resource_seen: Option<String>,
+    tool_centre: Option<Point>,
     tracker: Option<CursorTracker>,
     cursor_note: Option<String>,
     output: Option<wl_output::WlOutput>,
+    /// The output named at the current layer surface's creation (`None` for the
+    /// compositor's pick). Between a recreation and the new surface's `enter`, this is
+    /// where the surface is heading, so a second hot-plug event in that window does not
+    /// mistake "not entered yet" for "entered output gone" and recreate pointlessly.
+    layer_output: Option<wl_output::WlOutput>,
+    /// When the current layer surface was created, for the configure/output grace in
+    /// `tick` and `draw` — reset on every recreation, since the old surface's age says
+    /// nothing about the new one's first configure.
+    layer_since: Instant,
+    /// When the current layer surface was closed while a `--output` selector is set: a
+    /// chosen output going away can close the surface just before `output_destroyed`
+    /// arrives to say why, and that callback then recreates instead of exiting. Cleared
+    /// by the move it enables; `tick` exits once [`CLOSED_MOVE_GRACE`] passes with no move.
+    closed_move_since: Option<Instant>,
+    /// The `--output` selector this run was launched with, if any, so `output_info` can
+    /// re-resolve the intended monitor as outputs arrive, change, or vanish — and so a
+    /// hot-plug move can follow it: the surface is recreated on the output this now
+    /// resolves to whenever that differs from where the surface actually is.
+    output_selector: Option<String>,
     configured: bool,
     placed: bool,
     placed_mode: Mode,
@@ -727,6 +984,8 @@ struct Overlay {
     link: Option<bridge::Link>,
     /// The forwarder's thread, when the feed is this process's own bus.
     bus: Option<Bus>,
+    /// The forwarder's thread, when the host gave this run a tray command channel.
+    cmds: Option<CmdForwarder>,
     /// What the feed believes, once it has connected. `None` is "no live feed", which is not the
     /// same thing as "idle": the face says nothing about a stream it cannot see.
     link_state: Option<bridge::BridgeState>,
@@ -753,6 +1012,13 @@ struct Overlay {
     /// The proximity menu, and the point the pointer last left it.
     menu_visible: bool,
     menu_left_at: Option<Instant>,
+    /// Draw-to-talk is armed (see [`Control::AskArea`]): the next press anywhere on the panel
+    /// starts a stroke. Pointer-only: keyboard interactivity stays off here, so there is no
+    /// Esc-to-cancel — a tap that circles nothing cancels, as a release does.
+    drawing: bool,
+    /// The stroke in progress, in panel pixels, from the press that started it until the
+    /// release that ends it (or the presence hiding, which frees it like the composer).
+    stroke: Vec<(f64, f64)>,
     /// The one-line composer, when the operator is typing.
     composer: Option<String>,
     /// Approvals the runtime is waiting on, oldest first. The menu turns into Allow/Deny
@@ -803,8 +1069,18 @@ impl Overlay {
             self.exit = true;
             return;
         }
+        // A closed surface with a selector gets one grace window for the
+        // `output_destroyed` that explains it to recreate the surface; with none
+        // forthcoming, the close stands as the exit it always was.
+        if let Some(since) = self.closed_move_since
+            && since.elapsed() >= CLOSED_MOVE_GRACE
+        {
+            self.closed_move_since = None;
+            self.exit = true;
+            return;
+        }
         if !self.configured {
-            if self.started.elapsed() > OUTPUT_GRACE {
+            if self.layer_since.elapsed() > OUTPUT_GRACE {
                 self.fail("the compositor never configured the layer surface");
             }
             self.schedule_next(now);
@@ -871,6 +1147,9 @@ impl Overlay {
     /// frame it is drawn. It commits, so the region takes effect whether or not a frame is being
     /// drawn — a hidden presence draws nothing.
     fn apply_input_region(&mut self) -> Result<(), String> {
+        let Some(layer) = self.layer.as_ref() else {
+            return Ok(());
+        };
         let menu_rows: Vec<Rect> = if self.menu_visible {
             self.hits.menu_rows.iter().flatten().copied().collect()
         } else {
@@ -884,6 +1163,7 @@ impl Overlay {
             lift,
             has_pointer: self.pointer.is_some(),
             dragging: self.drag.is_some(),
+            drawing: self.drawing,
             menu_visible: self.menu_visible,
             bubble: self.hits.bubble,
             card_close: self.hits.card_close,
@@ -915,18 +1195,30 @@ impl Overlay {
                 rect.h.round() as i32,
             );
         }
-        self.layer.set_input_region(Some(region.wl_region()));
-        self.layer.commit();
+        layer.set_input_region(Some(region.wl_region()));
+        layer.commit();
         self.input_key = Some(key);
         Ok(())
     }
 
     /// A left press on the surface. `local` is in panel pixels, which are surface pixels.
     fn pointer_press(&mut self, local: Point) {
+        // Held (tray Hide): the sphere is away on purpose; a press where it was must not
+        // start a drag, a stroke or a menu on an invisible presence. Show brings it back.
+        if self.presence.held() {
+            return;
+        }
         // A press is the one input that can arrive while the sphere is faded out, so it is what
         // wakes the presence. Nothing else is needed for an entrance: `activity` starts one.
         self.presence.activity(Instant::now());
         self.bubble_click = false;
+        // Draw mode owns every press: anywhere on the panel starts the stroke (the input
+        // region is the whole panel), and no menu row, bubble or drag sees this press.
+        if self.drawing {
+            self.stroke = vec![(local.x, local.y)];
+            self.request_redraw();
+            return;
+        }
         // The menu is hit-tested before the sphere: a row is a button, not a drag handle.
         if self.menu_visible {
             for (row, rect) in self.hits.menu_rows.iter().flatten().copied().enumerate() {
@@ -995,6 +1287,22 @@ impl Overlay {
         if !self.placed || !drag::hits_sphere(self.input, local) {
             return;
         }
+        // A press beside the agent's marks is the walkthrough answer, decided on release: it
+        // starts the same potential drag as any sphere press (so travel still makes it a
+        // drag), but it must not arm the double click above — a second such press would
+        // reset the pin before the release could answer.
+        let global = Point::new(self.window.x + local.x, self.window.y + local.y);
+        let near_marks = self.link_state.as_ref().is_some_and(|state| {
+            draw_clicked_point(global, &state.agent_ink, false, self.drawing).is_some()
+        });
+        if near_marks {
+            self.drag = Some(Drag::start(local));
+            if let Err(error) = self.apply_input_region() {
+                eprintln!("vikram-companion-overlay: {error}");
+            }
+            self.request_redraw();
+            return;
+        }
         let now_ms = self.millis();
         if self.clicks.press(now_ms, local) {
             // Two clicks, one spot, no drag between them: home, and forget the pin.
@@ -1013,6 +1321,19 @@ impl Overlay {
 
     /// The pointer moved while it is on the surface.
     fn pointer_motion(&mut self, local: Point) {
+        if self.drawing {
+            // Motion before the press that starts a stroke (an enter, a hover) draws nothing.
+            if self.stroke.is_empty() {
+                return;
+            }
+            self.presence.activity(Instant::now());
+            let point = (local.x, local.y);
+            if self.stroke.last() != Some(&point) {
+                self.stroke.push(point);
+            }
+            self.request_redraw();
+            return;
+        }
         let Some(mut drag) = self.drag else {
             return;
         };
@@ -1038,12 +1359,42 @@ impl Overlay {
     /// terminal, on the sphere it opens the menu. A drag writes its drop point to the pin file,
     /// so the next run can start there. Leaving the surface is *not* a release — see
     /// [`Self::pointer_leave`].
-    fn pointer_release(&mut self) {
+    fn pointer_release(&mut self, local: Option<Point>) {
         let bubble_click = std::mem::take(&mut self.bubble_click);
+        if self.drawing {
+            // The stroke ends however the release arrived (on- or off-surface). A box big
+            // enough in both dimensions asks about its area; anything smaller is a tap, which
+            // cancels draw mode silently — that tap is the Esc of this pointer-only mode.
+            self.drawing = false;
+            let stroke = std::mem::take(&mut self.stroke);
+            if let Some(rect) = ask_area_rect(self.window, &stroke, ASK_AREA_MIN_PX) {
+                self.send_control(Control::AskArea { rect });
+            }
+            if let Err(error) = self.apply_input_region() {
+                eprintln!("vikram-companion-overlay: {error}");
+            }
+            self.request_redraw();
+            return;
+        }
         let Some(drag) = self.drag.take() else {
             return;
         };
         if !drag.moved() {
+            // A still click beside the agent's marks answers its waiting `draw` call instead
+            // of the usual behaviour below (handoff, menu toggle). The click point is the
+            // release's panel position, or the press's when the release arrived off-surface
+            // (its coordinates belong to another surface); with no travel the panel has not
+            // moved, so either names the same global spot.
+            let at = local.unwrap_or_else(|| drag.grab().at);
+            let global = Point::new(self.window.x + at.x, self.window.y + at.y);
+            let clicked = self.link_state.as_ref().and_then(|state| {
+                draw_clicked_point(global, &state.agent_ink, false, self.drawing)
+            });
+            if let Some(point) = clicked {
+                self.send_control(Control::DrawClicked { point });
+                self.request_redraw();
+                return;
+            }
             if bubble_click {
                 // A bubble click that never travelled is the handoff, exactly as a bubble
                 // press behaved before a bubble press could become a drag.
@@ -1051,13 +1402,17 @@ impl Overlay {
                 return;
             }
             // A click without travel is the universal way in, for compositors where the global
-            // pointer is not readable (hover is the Hyprland path).
-            if self.control.is_some() && !self.menu_visible && self.composer.is_none() {
-                self.menu_visible = true;
-                self.menu_left_at = None;
-                self.wants_keyboard(true);
-                if let Err(error) = self.apply_input_region() {
-                    eprintln!("vikram-companion-overlay: {error}");
+            // pointer is not readable (hover is the Hyprland path). On the reticle at the
+            // tip it toggles instead of only opening: proximity never opened it there.
+            if self.control.is_some() && self.composer.is_none() {
+                let visible = menu_after_click(self.form, self.mode, self.menu_visible);
+                if visible != self.menu_visible {
+                    self.menu_visible = visible;
+                    self.menu_left_at = None;
+                    self.wants_keyboard(visible);
+                    if let Err(error) = self.apply_input_region() {
+                        eprintln!("vikram-companion-overlay: {error}");
+                    }
                 }
             }
             self.request_redraw();
@@ -1079,6 +1434,12 @@ impl Overlay {
     /// A press that never travelled is an aborted click, not a drag and not a menu: it is
     /// cancelled outright, and the input region shrinks back to the sphere's rect.
     fn pointer_leave(&mut self) {
+        // A stroke survives leaving, like a travelled drag: the points collected so far stand,
+        // the next motion inside appends, and the release — wherever the compositor delivers
+        // it — ends the stroke over exactly the box drawn.
+        if self.drawing {
+            return;
+        }
         let Some(drag) = self.drag else {
             return;
         };
@@ -1269,12 +1630,19 @@ impl Overlay {
     /// Show the menu when the pointer is near, hide it after it has been away for a moment.
     /// Hysteresis keeps a pointer resting at the edge from flickering it.
     fn update_menu(&mut self, cursor: Option<Point>) {
-        if self.control.is_none() {
+        if self.control.is_none() || self.presence.held() {
+            // Held (tray Hide): the sphere is put away on purpose, so no menu stirs it back.
             self.menu_visible = false;
             return;
         }
-        if self.composer.is_some() {
+        if self.composer.is_some() || self.drawing {
             self.menu_visible = false;
+            return;
+        }
+        if !menu_auto_show(self.form, self.mode) {
+            // The reticle rides the pointer, so proximity is always true and owns
+            // neither opening nor timing out the menu: a click toggles it, and it
+            // stays until toggled, acted on, or its card is closed.
             return;
         }
         let Some(cursor) = cursor else {
@@ -1329,35 +1697,60 @@ impl Overlay {
     }
 
     fn menu_action(&mut self, row: usize) {
-        let approval = self
-            .pending_approval()
-            .map(|prompt| prompt.approval.as_str().to_owned());
-        match (approval.as_deref(), row) {
-            (Some(id), 0) => self.send_control(Control::Approval {
-                id: id.to_owned(),
-                allow: true,
-            }),
-            (Some(id), 1) => self.send_control(Control::Approval {
-                id: id.to_owned(),
-                allow: false,
-            }),
-            (Some(_), 2) | (None, 2) => {
-                self.menu_visible = false;
-                self.send_control(Control::Stop);
-                self.wants_keyboard(false);
-                let _ = self.apply_input_region();
-                self.request_redraw();
+        // Act on the row's label, not its index: the rows shift with the capabilities (Look
+        // and Ask about area appear only with capture, an approval replaces the set), and an
+        // index that meant Look in one branch meant Stop in another.
+        let Some(label) = self.menu_rows().get(row).copied() else {
+            return;
+        };
+        match label {
+            "Allow" | "Deny" => {
+                if let Some(prompt) = self.pending_approval() {
+                    let id = prompt.approval.as_str().to_owned();
+                    self.send_control(Control::Approval {
+                        id,
+                        allow: label == "Allow",
+                    });
+                }
             }
-            (None, 1) => {
-                self.menu_visible = false;
+            "Type a message" => self.open_composer(),
+            "Look at screen" => {
+                self.dismiss_menu();
                 self.send_control(Control::Look);
-                self.wants_keyboard(false);
-                let _ = self.apply_input_region();
-                self.request_redraw();
             }
-            (None, 0) => self.open_composer(),
+            "Ask about area" => self.enter_draw_mode(),
+            "Stop turn" | "Stop turn & speech" => {
+                self.dismiss_menu();
+                self.send_control(Control::Stop);
+            }
             _ => {}
         }
+    }
+
+    /// Close the menu the ordinary way (keyboard off, region restated) before an action that
+    /// sends a control: Look and Stop both did this inline, by row index, before.
+    fn dismiss_menu(&mut self) {
+        self.menu_visible = false;
+        self.menu_left_at = None;
+        self.wants_keyboard(false);
+        let _ = self.apply_input_region();
+        self.request_redraw();
+    }
+
+    /// Arm draw-to-talk: the menu closes and the whole panel takes pointer input (see
+    /// [`drag::RegionSpec::drawing`]) so the next press anywhere starts the stroke the release
+    /// will turn into an [`Control::AskArea`]. No keyboard is taken — drawing is pointer-only.
+    fn enter_draw_mode(&mut self) {
+        self.menu_visible = false;
+        self.menu_left_at = None;
+        self.drawing = true;
+        self.stroke.clear();
+        self.presence.activity(Instant::now());
+        self.wants_keyboard(false);
+        if let Err(error) = self.apply_input_region() {
+            eprintln!("vikram-companion-overlay: {error}");
+        }
+        self.request_redraw();
     }
 
     fn open_composer(&mut self) {
@@ -1386,12 +1779,14 @@ impl Overlay {
             return;
         }
         self.keyboard_on = on;
-        self.layer.set_keyboard_interactivity(if on {
-            KeyboardInteractivity::OnDemand
-        } else {
-            KeyboardInteractivity::None
-        });
-        self.layer.commit();
+        if let Some(layer) = self.layer.as_ref() {
+            layer.set_keyboard_interactivity(if on {
+                KeyboardInteractivity::OnDemand
+            } else {
+                KeyboardInteractivity::None
+            });
+            layer.commit();
+        }
     }
 
     fn send_control(&self, control: Control) {
@@ -1439,7 +1834,7 @@ impl Overlay {
         let now = Instant::now();
 
         let Some(screen) = self.screen_rect() else {
-            if self.started.elapsed() > OUTPUT_GRACE {
+            if self.layer_since.elapsed() > OUTPUT_GRACE {
                 self.fail("the compositor never reported an output geometry, so the sphere has nowhere to go");
             }
             return;
@@ -1460,7 +1855,8 @@ impl Overlay {
         // A hand holding the sphere still counts as busy: motion events refresh the idle clock,
         // a held-still drag sends none, and the sphere must not fade out from under the hand.
         let busy = presence::busy(self.link_state.as_ref(), self.stream.open(now_ms), now_ms)
-            || self.drag.is_some();
+            || self.drag.is_some()
+            || !self.stroke.is_empty();
         let presence = self.presence.observe(now, busy);
 
         if let Some(tracker) = &self.tracker {
@@ -1468,10 +1864,13 @@ impl Overlay {
         }
 
         if !presence.draw() {
-            // A hidden presence has no menu and no composer: release both before the blank frame.
-            if self.composer.is_some() || self.menu_visible {
+            // A hidden presence has no menu, no composer and no stroke: release all three
+            // before the blank frame (a stroke freed here asks about nothing).
+            if self.composer.is_some() || self.menu_visible || self.drawing {
                 self.composer = None;
                 self.menu_visible = false;
+                self.drawing = false;
+                self.stroke.clear();
                 self.wants_keyboard(false);
                 if let Err(error) = self.apply_input_region() {
                     eprintln!("vikram-companion-overlay: {error}");
@@ -1500,7 +1899,7 @@ impl Overlay {
             self.pacer.mark_dirty();
         }
 
-        let placement = layout::place(
+        let mut placement = layout::place(
             self.mode,
             cursor,
             screen,
@@ -1508,13 +1907,29 @@ impl Overlay {
             self.radius,
             &mut self.side_memory,
         );
+        // The reticle form in cursor mode sits on the pointer tip instead of beside it:
+        // the centre is offset by the hotspot's (-4, -7)-cell seat, clamped to the
+        // output. A missing or non-finite pointer keeps `place`'s docked fallback, and a
+        // pin or a drag still outranks this centre through `anchor_centre` below.
+        if reticle_at_tip(self.form, self.mode)
+            && let Some(cursor) = cursor.filter(|point| point.x.is_finite() && point.y.is_finite())
+        {
+            placement.rect = layout::on_tip(
+                cursor,
+                screen,
+                self.config,
+                cursor_hotspot_offset(self.unit),
+            );
+            placement.mode = Mode::Cursor;
+        }
         // Cursor mode stops following once the pointer is near enough to press the sphere (see
         // `proximity_frozen`): at follow equilibrium the pointer rests `radius + gap` from the
         // centre, outside the grab rect, so the sphere evaded every press. Frozen, it stands
-        // still for the press; a drag then pins it where it was dropped.
+        // still for the press; a drag then pins it where it was dropped. The reticle on
+        // the tip is exempt (`freeze_applies`): it follows the pointer every frame.
         self.cursor_frozen = proximity_frozen(
             self.cursor_frozen,
-            self.mode == Mode::Cursor
+            freeze_applies(self.form, self.mode)
                 && self.pinned.is_none()
                 && self.drag.is_none()
                 && self.placed,
@@ -1527,7 +1942,9 @@ impl Overlay {
         // placement next: the sphere stays at the centre of the panel it already has until the
         // hand moves it (see `drag::anchor_centre`). The centre is clamped first so the whole
         // sphere stays on the output even when the monitors changed under an older pin.
-        let hold = self.drag.is_some() || self.cursor_frozen;
+        // Drawing holds the panel still too: a panel that followed the cursor mid-stroke would
+        // move the ground under the ink and skew the global box the release reports.
+        let hold = self.drag.is_some() || self.cursor_frozen || self.drawing;
         let target = drag::anchor_centre(
             self.pinned,
             hold,
@@ -1616,8 +2033,26 @@ impl Overlay {
             _ => None,
         };
         let view = self.stream.view(now_ms);
+        // The thought cloud: while the turn is thinking and no character has arrived yet,
+        // the bubble carries cycling dots instead of staying empty above the sphere. The
+        // first streamed characters replace them — the bubble morphs by swapping its text.
+        let thinking_bare = self.link_state.as_ref().is_some_and(|feed| feed.thinking)
+            && view.is_none_or(|view| view.visible_chars == 0);
+        let dots = thinking_dots(t);
+        // The agent's draw caption rides the bubble while its marks stand and no streamed
+        // text has arrived — the marks say "this", the caption says what "this" is.
+        let agent_label = self
+            .link_state
+            .as_ref()
+            .filter(|state| !state.agent_ink.is_empty())
+            .and_then(|state| state.agent_ink_label.clone());
         let (text, visible_chars) = match &approval_text {
             Some(caption) => (caption.as_str(), caption.chars().count()),
+            None if agent_label.is_some() && thinking_bare => {
+                let label = agent_label.as_deref().unwrap_or_default();
+                (label, label.chars().count())
+            }
+            None if thinking_bare => (dots, dots.len()),
             None => (
                 view.map(|view| view.text).unwrap_or_default(),
                 view.map(|view| view.visible_chars).unwrap_or(0),
@@ -1644,8 +2079,10 @@ impl Overlay {
         // global layout: on a second monitor at x=1920, sending the global x
         // placed the panel 1920 px to the right of where it belongs.
         let wanted = margins_for(panel_rect, screen);
-        if takes_margins(&mut self.last_margins, wanted) {
-            self.layer.set_margin(wanted.0, 0, 0, wanted.1);
+        if takes_margins(&mut self.last_margins, wanted)
+            && let Some(layer) = self.layer.as_ref()
+        {
+            layer.set_margin(wanted.0, 0, 0, wanted.1);
         }
 
         let mut state = match &self.link_state {
@@ -1660,8 +2097,16 @@ impl Overlay {
         if state.mood != self.last_mood {
             state.prev_mood = self.last_mood;
             state.mood_changed_at = t;
+            self.mood_changed_at = t;
             self.last_mood = state.mood;
         }
+        // The mood change's squash impulse, damped over the next couple of seconds; reduced
+        // motion stills it like every other movement.
+        state.squash = if self.reduced_motion {
+            0.0
+        } else {
+            squash_impulse(t - self.mood_changed_at)
+        };
         state.entrance = self.presence.entrance().render();
         state.entrance_t = presence.entrance_t;
         state.reduced_motion = self.reduced_motion;
@@ -1674,11 +2119,42 @@ impl Overlay {
         // The globe looks at the pointer: the raw look, smoothed per drawn frame so the gaze
         // travels toward the cursor instead of teleporting with each Hyprland sample. No
         // pointer sample (non-Hyprland wlroots) decays the look back to straight ahead.
-        let (look_x, look_y) = layout::look_at(position, cursor);
+        // While a tool runs, the gaze goes to its window instead (see
+        // [`effective_look_point`]); resolving it costs one bounded `clients` request per
+        // distinct resource, on the change only.
+        let tool_resource = self
+            .link_state
+            .as_ref()
+            .and_then(|state| state.tool_resource.clone());
+        if tool_resource != self.tool_resource_seen {
+            self.tool_resource_seen = tool_resource.clone();
+            self.tool_centre = tool_resource.and_then(|needle| {
+                Hyprland::detect()
+                    .ok()
+                    .and_then(|hypr| hypr.clients())
+                    .and_then(|clients| {
+                        crate::hypr::find_window(&clients, &needle).map(|w| w.centre)
+                    })
+            });
+        }
+        let (look_x, look_y) =
+            layout::look_at(position, effective_look_point(cursor, self.tool_centre));
         self.look_x += (look_x - self.look_x) * 0.3;
         self.look_y += (look_y - self.look_y) * 0.3;
         state.look_x = self.look_x;
         state.look_y = self.look_y;
+        // Accumulated spin: advance at this frame's mood rate and hand the renderer the
+        // angle, so switching mood changes the speed instead of snapping the globe to
+        // rate*t's new value mid-turn.
+        self.spin_yaw = advance_spin(
+            self.spin_yaw,
+            state.mood,
+            state.thinking,
+            delta as f32,
+            self.reduced_motion,
+        );
+        state.accumulate_spin = true;
+        state.spin_yaw = self.spin_yaw;
         // The voice envelopes are the host's, not the feed's: `vikram companion` raises them from
         // its speaker and ears threads, and a run with no audio leaves both at zero. Read every
         // frame so a level that drops mid-word is seen on the next one.
@@ -1693,8 +2169,39 @@ impl Overlay {
         } else {
             0.0
         };
+        // The drawn form is a launch choice, not the feed's: `bridge::companion` and the
+        // default state both leave the globe, so stamp it last, like voice/look/emote above.
+        // The cursor form is reticle-only in the renderer: emote, readout, entrance and
+        // squash are drawn inside its Sphere arm, so none of them appear there (a blink
+        // still reaches it through `blink_t`, which the cursor draw reads itself). The panel
+        // bubble/card are this crate's own drawing, anchored to the frame's measured top, so
+        // they are untouched by the form drawn inside the sphere's square.
+        state.form = self.form;
+        state.size = self.size;
         let sphere: Frame =
             vikram_companion::render(&state, self.sphere_side, self.sphere_side, self.unit);
+
+        // Marks the agent drew for the operator this turn, shifted from global logical
+        // pixels into this frame's panel pixels. They take the ink layer over the user's
+        // own in-progress stroke: the two are never on screen together in practice (the
+        // operator draws between turns, the agent during one), and if they were, the
+        // agent's instructions are the ones that must stay readable.
+        let agent_ink: Vec<(f64, f64)> = self
+            .link_state
+            .as_ref()
+            .map(|state| {
+                state
+                    .agent_ink
+                    .iter()
+                    .map(|point| (point.x - self.window.x, point.y - self.window.y))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ink: &[(f64, f64)] = if agent_ink.is_empty() {
+            &self.stroke
+        } else {
+            &agent_ink
+        };
 
         let content = panel::Content {
             sphere: &sphere,
@@ -1706,6 +2213,9 @@ impl Overlay {
                 title: &plan.title,
                 steps: &plan.steps,
             }),
+            // The user's stroke while drawing (empty whenever not: every exit path —
+            // release, presence hide — clears it), or the agent's marks while a turn drew.
+            ink,
         };
         let composer_display = self.composer.as_ref().map(|text| format!("> {text}_"));
         let extra = panel::Extra {
@@ -1732,6 +2242,9 @@ impl Overlay {
     }
 
     fn upload(&mut self, frame: &Frame, intensity: f32) -> Result<bool, String> {
+        let Some(layer) = self.layer.clone() else {
+            return Ok(false);
+        };
         let stride = buffer::stride_for(self.panel.0);
         for index in 0..self.buffers.len() {
             let buffer = &mut self.buffers[index];
@@ -1740,13 +2253,13 @@ impl Overlay {
             };
             buffer::write_at(frame, canvas, stride, intensity)
                 .map_err(|error| error.to_string())?;
-            let wl_surface = self.layer.wl_surface();
+            let wl_surface = layer.wl_surface().clone();
             buffer
-                .attach_to(wl_surface)
+                .attach_to(&wl_surface)
                 .map_err(|error| format!("cannot attach the buffer: {error}"))?;
             wl_surface.damage(0, 0, self.panel.0 as i32, self.panel.1 as i32);
             wl_surface.frame(&self.qh, wl_surface.clone());
-            self.layer.commit();
+            layer.commit();
             return Ok(true);
         }
         Ok(false)
@@ -1756,6 +2269,9 @@ impl Overlay {
     /// compositor keeps a mapped, transparent layer, and the next event draws into it again.
     /// `Ok(false)` means every buffer is still in flight; the caller tries again next frame.
     fn clear_surface(&mut self) -> Result<bool, String> {
+        let Some(layer) = self.layer.clone() else {
+            return Ok(false);
+        };
         for index in 0..self.buffers.len() {
             let buffer = &mut self.buffers[index];
             let Some(canvas) = buffer.canvas(&mut self.pool) else {
@@ -1763,12 +2279,12 @@ impl Overlay {
             };
             canvas.fill(0);
             buffer
-                .attach_to(self.layer.wl_surface())
+                .attach_to(layer.wl_surface())
                 .map_err(|error| format!("cannot attach the blank buffer: {error}"))?;
-            self.layer
+            layer
                 .wl_surface()
                 .damage(0, 0, self.panel.0 as i32, self.panel.1 as i32);
-            self.layer.commit();
+            layer.commit();
             return Ok(true);
         }
         Ok(false)
@@ -1802,21 +2318,201 @@ impl Overlay {
         Ok(())
     }
 
+    /// Create the layer surface on `output` with the fixed launch state, and remember
+    /// both the target and the moment: the target stands in for the not-yet-arrived
+    /// `enter`, and the moment restarts the configure grace. Used once at startup (after
+    /// the roundtrip that names a chosen output) and by every hot-plug recreation.
+    fn create_layer(&mut self, output: Option<&wl_output::WlOutput>) {
+        let layer_output = output.cloned();
+        let surface = self.compositor.create_surface(&self.qh);
+        let layer = self.layer_shell.create_layer_surface(
+            &self.qh,
+            surface,
+            Layer::Overlay,
+            Some(NAMESPACE),
+            output,
+        );
+        configure_layer(&layer, self.panel);
+        self.layer = Some(layer);
+        self.layer_output = layer_output;
+        self.layer_since = Instant::now();
+        self.configured = false;
+    }
+
+    /// Recreate the layer surface on the output a `--output` selector now resolves to,
+    /// when that differs from where the surface is. Returns whether it recreated.
+    ///
+    /// Layer-shell offers no rebind, so a move destroys the old `wl_surface` and makes a
+    /// new one; SCTK's drop does exactly that (the layer object, then the surface). What
+    /// survives the move is everything that is not tied to that surface: the pin (kept
+    /// verbatim, and clamped into the new output by the draw path's existing logic), the
+    /// buffer pool and its buffers (pool objects are surface-independent; a buffer still
+    /// attached to the dead surface simply has no canvas until the compositor releases
+    /// it), the stream, approvals, mood and animation state. What is cancelled, mirroring
+    /// the presence-hide cleanup in `draw`, is the transient input state whose
+    /// coordinates named the old surface: drag, draw stroke, composer (typed text is
+    /// lost, like a presence hide loses it), menu and its keyboard ask. Per-surface
+    /// caches (input-region key, margins, frame-pending, entered output, placed) are
+    /// reset so the new surface restates its region and margins and snaps — springs do
+    /// not travel across monitors — to the clamped pin or the new output's placement.
+    ///
+    /// `gone` is an output being destroyed right now: SCTK calls `output_destroyed`
+    /// before removing it from `OutputState`, so positions taken from the live list
+    /// would still name the dead output as both current and desired. Callers outside
+    /// that callback pass `None`.
+    fn move_to_desired_output(&mut self, gone: Option<&wl_output::WlOutput>) -> bool {
+        // Only an established surface moves: before the first configure/enter the
+        // startup choice in `run` still owns placement, and re-deciding from a
+        // not-yet-entered surface would recreate on every early output event.
+        if self.layer.is_none() || self.exit || (!self.configured && self.output.is_none()) {
+            return false;
+        }
+        let Some(selector) = self.output_selector.clone() else {
+            return false;
+        };
+        let pairs: Vec<(wl_output::WlOutput, layout::OutputInfo)> = self
+            .output_descriptors()
+            .into_iter()
+            .filter(|(output, _)| gone.is_none_or(|gone| output != gone))
+            .collect();
+        let descriptors: Vec<layout::OutputInfo> = pairs
+            .iter()
+            .map(|(_, descriptor)| descriptor.clone())
+            .collect();
+        let position_of =
+            |needle: &wl_output::WlOutput| pairs.iter().position(|(output, _)| output == needle);
+        let resolved = layout::resolve_output(&descriptors, Some(&selector));
+        let matched = resolved.as_ref().is_some_and(|resolved| resolved.matched);
+        let desired = resolved.and_then(|resolved| {
+            descriptors
+                .iter()
+                .position(|descriptor| std::ptr::eq(descriptor, resolved.info))
+        });
+        // The entered output wins while it still exists; the creation target covers
+        // the window after a recreation, before the new surface's `enter`.
+        let current = self
+            .output
+            .as_ref()
+            .and_then(&position_of)
+            .or_else(|| self.layer_output.as_ref().and_then(position_of));
+        if !layout::output_move_needed(current, desired) {
+            return false;
+        }
+        let desired_output = desired
+            .and_then(|index| pairs.get(index))
+            .map(|(output, _)| output.clone());
+        let where_to = match desired
+            .and_then(|index| pairs.get(index))
+            .map(|(_, descriptor)| descriptor.name.clone())
+        {
+            Some(name) if !name.is_empty() => format!("output {name}"),
+            _ if matched => "the chosen output".to_owned(),
+            _ => "the first available output".to_owned(),
+        };
+
+        self.composer = None;
+        self.menu_visible = false;
+        self.menu_left_at = None;
+        self.drawing = false;
+        self.stroke.clear();
+        self.drag = None;
+        self.bubble_click = false;
+        self.button_down = false;
+        self.clicks.cancel();
+        self.cursor_frozen = false;
+        self.keyboard_on = false;
+        self.keyboard_focused = false;
+        self.hits = panel::Hits::default();
+        self.output = None;
+        self.input_key = None;
+        self.last_margins = None;
+        // The dead surface's frame callback will never arrive; leaving it pending
+        // would gate every draw on the new surface forever.
+        self.pacer.frame_pending = false;
+        self.pacer.mark_dirty();
+        self.closed_move_since = None;
+        self.placed = false;
+
+        // Dropping the layer destroys the layer object and its `wl_surface` once the
+        // last clone drops; a dispatch frame holding one (the `closed` path) defers
+        // that destroy only until the handler returns, which is still before any new
+        // event is dispatched.
+        self.layer.take();
+        self.create_layer(desired_output.as_ref());
+        if let Err(error) = self.ensure_buffers() {
+            self.fail(error);
+            return true;
+        }
+        // The new surface starts with keyboard interactivity `None` (`configure_layer`)
+        // and no input region: restate the sphere's region on it now, as at startup.
+        if let Err(error) = self.apply_input_region() {
+            eprintln!("vikram-companion-overlay: {error}");
+        }
+        if let Some(layer) = self.layer.as_ref() {
+            layer.commit();
+        }
+        eprintln!(
+            "vikram-companion-overlay: moved the sphere to {where_to} for --output {selector:?}"
+        );
+        true
+    }
+
     fn screen_rect(&self) -> Option<Rect> {
-        let info = self.output_info()?;
-        let (width, height) = info.logical_size?;
-        let (x, y) = info.logical_position.unwrap_or((0, 0));
-        Some(Rect::new(
-            f64::from(x),
-            f64::from(y),
-            f64::from(width),
-            f64::from(height),
-        ))
+        rect_of(&self.output_info()?)
+    }
+
+    /// Every output the toolkit currently knows, paired with its pure descriptor, in the
+    /// toolkit's order — the order a numeric `--output` index counts in.
+    fn output_descriptors(&self) -> Vec<(wl_output::WlOutput, layout::OutputInfo)> {
+        self.output_state
+            .outputs()
+            .map(|output| {
+                let info = self.output_state.info(&output);
+                let descriptor = layout::OutputInfo {
+                    name: info
+                        .as_ref()
+                        .and_then(|info| info.name.clone())
+                        .unwrap_or_default(),
+                    rect: info.as_ref().and_then(rect_of).unwrap_or_default(),
+                };
+                (output, descriptor)
+            })
+            .collect()
+    }
+
+    /// The output a `--output` selector genuinely matched, if this run has one. `None` for no
+    /// selector and for a miss (the miss is logged once, at startup in `run`); a miss never
+    /// masks the entered output or the first one, which `output_info` falls through to.
+    fn chosen_output(&self) -> Option<wl_output::WlOutput> {
+        let selector = self.output_selector.as_deref()?;
+        let pairs = self.output_descriptors();
+        let descriptors: Vec<layout::OutputInfo> = pairs
+            .iter()
+            .map(|(_, descriptor)| descriptor.clone())
+            .collect();
+        let resolved = layout::resolve_output(&descriptors, Some(selector))?;
+        if !resolved.matched {
+            return None;
+        }
+        let index = descriptors
+            .iter()
+            .position(|descriptor| std::ptr::eq(descriptor, resolved.info))?;
+        pairs.get(index).map(|(output, _)| output.clone())
     }
 
     fn output_info(&self) -> Option<smithay_client_toolkit::output::OutputInfo> {
+        // The output the surface actually entered wins: it is where the compositor put the
+        // layer, selector or not. Before that enter arrives, a matched `--output` selector
+        // names the intended monitor; failing both, the first output, as before. Placement,
+        // margins and the pin clamp all read through `screen_rect`, so they follow whichever
+        // output this settles on — a pin saved for another monitor clamps inside this one.
         if let Some(output) = self.output.as_ref()
             && let Some(info) = self.output_state.info(output)
+        {
+            return Some(info);
+        }
+        if let Some(chosen) = self.chosen_output()
+            && let Some(info) = self.output_state.info(&chosen)
         {
             return Some(info);
         }
@@ -1865,6 +2561,19 @@ impl Overlay {
              output's bottom-right corner instead"
         );
         self.degraded_logged = true;
+    }
+
+    /// One command from the host's tray: show or put away the presence, or end the run.
+    /// Show and Hide go through the presence's own hold, so a shown sphere plays its
+    /// entrance and a hidden one stays hidden through whatever the feed does next.
+    fn overlay_cmd(&mut self, cmd: OverlayCmd) {
+        let now = Instant::now();
+        match cmd {
+            OverlayCmd::Show => self.presence.show(now),
+            OverlayCmd::Hide => self.presence.dismiss(now),
+            OverlayCmd::Quit => self.exit = true,
+        }
+        self.request_redraw();
     }
 
     /// One thing the feed said: the only place a mood reaches the face.
@@ -1936,6 +2645,48 @@ fn blink_t(t: f32) -> f32 {
     (phase / SPAN * std::f32::consts::PI).sin()
 }
 
+/// The squash impulse a mood change earns, `elapsed` seconds after the change on the
+/// animation clock: a damped spring in closed form — wide first, overshooting tall, settling
+/// within a couple of seconds. The reference springs its squash from the body's bounces; a
+/// mood flip is our bounce. Pure, like the blink.
+fn squash_impulse(elapsed: f32) -> f32 {
+    if !elapsed.is_finite() || elapsed <= 0.0 {
+        return 0.0;
+    }
+    ((elapsed * 14.0).sin() * (-elapsed * 3.5).exp()).clamp(-1.0, 1.0)
+}
+
+/// The thought cloud's text while a turn is thinking but has said nothing yet: one dot per
+/// 0.4 s, wrapping. The reference shows a thinking cloud before the speech bubble morphs in;
+/// here the bubble itself carries the dots until the first real characters arrive.
+fn thinking_dots(t: f32) -> &'static str {
+    if !t.is_finite() || t <= 0.0 {
+        return ".";
+    }
+    match (t / 0.4).floor() as i64 % 3 {
+        0 => ".",
+        1 => "..",
+        _ => "...",
+    }
+}
+
+/// Advance the accumulated spin by one frame's worth: the renderer's rate for this mood
+/// over `dt` seconds, wrapped into one turn so the angle never grows without bound. Reduced
+/// motion freezes it, a backwards or non-finite step is no step. Pure, like the blink.
+fn advance_spin(yaw: f32, mood: Mood, thinking: bool, dt: f32, reduced_motion: bool) -> f32 {
+    if reduced_motion || !dt.is_finite() || dt <= 0.0 || !yaw.is_finite() {
+        return yaw;
+    }
+    (yaw + vikram_companion::spin_rate(mood, thinking) * dt).rem_euclid(std::f32::consts::TAU)
+}
+
+/// Where the globe looks this frame: the window a tool is working in, while one is known,
+/// over the pointer. The reference hops to its tool's spot; ours stays planted and glances —
+/// the placement (spring, pin, panel anchor) is never disturbed by a tool it cannot see.
+fn effective_look_point(cursor: Option<Point>, tool_centre: Option<Point>) -> Option<Point> {
+    tool_centre.or(cursor)
+}
+
 /// What one feed event does to the face: the state it leaves, the words it adds, and the reaction
 /// it earns. The host keeps the clock and the wake-up, and everything else is here, so the event
 /// path can be driven without a compositor.
@@ -1945,7 +2696,7 @@ fn absorb_event(
     pending: &mut Vec<ApprovalRow>,
     wire: &WireEvent,
 ) -> presence::Reaction {
-    let prev = link_state.unwrap_or_default();
+    let prev = link_state.clone().unwrap_or_default();
     *link_state = Some(bridge::absorb(&prev, wire));
     stream.absorb(wire);
     // The menu turns into Allow/Deny only while the runtime is actually blocked. Approvals
@@ -2019,6 +2770,81 @@ impl Drop for Bus {
             let _ = worker.join();
         }
     }
+}
+
+/// The tray-command forwarder's thread: the [`Bus`] pattern for [`OverlayCmd`] — a std
+/// receiver from the host, polled on the same cadence, forwarded into the event loop. When
+/// every sender is gone (the host's tray died with its process) the thread returns and the
+/// sphere simply has no outside commands any more, exactly like a closed feed.
+struct CmdForwarder {
+    stop: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl CmdForwarder {
+    fn spawn(
+        receiver: std::sync::mpsc::Receiver<OverlayCmd>,
+        out: channel::Sender<OverlayCmd>,
+    ) -> CmdForwarder {
+        let stop = Arc::new(AtomicBool::new(false));
+        let asked = Arc::clone(&stop);
+        let worker = std::thread::Builder::new()
+            .name("vikram-companion-cmds".to_owned())
+            .spawn(move || {
+                loop {
+                    match receiver.recv_timeout(BUS_POLL) {
+                        Ok(cmd) => {
+                            if out.send(cmd).is_err() {
+                                return;
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if asked.load(Ordering::Relaxed) {
+                                return;
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            })
+            .ok();
+        CmdForwarder { stop, worker }
+    }
+}
+
+impl Drop for CmdForwarder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// An output's box in global logical pixels, from its advertised logical geometry. `None`
+/// while the compositor has not reported one — the same not-yet-known the draw path waits out.
+fn rect_of(info: &smithay_client_toolkit::output::OutputInfo) -> Option<Rect> {
+    let (width, height) = info.logical_size?;
+    let (x, y) = info.logical_position.unwrap_or((0, 0));
+    Some(Rect::new(
+        f64::from(x),
+        f64::from(y),
+        f64::from(width),
+        f64::from(height),
+    ))
+}
+
+/// The layer surface's fixed launch state, applied in the one place it is created (`run`),
+/// after the optional startup output roundtrip has named the chosen output.
+fn configure_layer(layer: &LayerSurface, panel_size: (u32, u32)) {
+    layer.set_layer(Layer::Overlay);
+    layer.set_anchor(Anchor::TOP | Anchor::LEFT);
+    layer.set_exclusive_zone(0);
+    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+    layer.set_size(panel_size.0, panel_size.1);
+    // The window is transparent by design; saying so explicitly keeps the compositor from
+    // treating the unlit pixels as opaque if the default ever changes.
+    layer.set_opaque_region(None);
 }
 
 /// Top/left layer-shell margins for a global panel rect on `screen`. Margins are
@@ -2133,10 +2959,18 @@ impl CompositorHandler for Overlay {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
         output: &wl_output::WlOutput,
     ) {
-        self.output = Some(output.clone());
+        // An enter queued for a surface a hot-plug move just destroyed must not claim
+        // the new surface sits on the old surface's output.
+        if self
+            .layer
+            .as_ref()
+            .is_some_and(|layer| layer.wl_surface() == surface)
+        {
+            self.output = Some(output.clone());
+        }
         self.request_redraw();
     }
 
@@ -2161,6 +2995,12 @@ impl OutputHandler for Overlay {
         _qh: &QueueHandle<Self>,
         _output: wl_output::WlOutput,
     ) {
+        // `OutputState` has already stored this output's info; redraw so placement and the
+        // pin clamp re-resolve against the current list instead of the settled frame. With
+        // a selector, a chosen output that only appeared now is also a move: the surface
+        // was created on the fallback output because this one did not exist yet.
+        self.move_to_desired_output(None);
+        self.request_redraw();
     }
 
     fn update_output(
@@ -2169,6 +3009,11 @@ impl OutputHandler for Overlay {
         _qh: &QueueHandle<Self>,
         _output: wl_output::WlOutput,
     ) {
+        // A refresh is the other snapshot a move can be decided from (a name or geometry
+        // landing after the output first appeared); the decision helper no-ops when the
+        // surface already sits on the desired output.
+        self.move_to_desired_output(None);
+        self.request_redraw();
     }
 
     fn output_destroyed(
@@ -2180,11 +3025,32 @@ impl OutputHandler for Overlay {
         if self.output.as_ref() == Some(&output) {
             self.output = None;
         }
+        // SCTK is still listing this output inside this callback (it removes it after
+        // the handler returns), so it is passed as `gone`: a chosen output that just
+        // disappeared moves the surface to the first remaining one, here, rather than
+        // drawing one more frame against the dead monitor's geometry.
+        self.move_to_desired_output(Some(&output));
+        self.request_redraw();
     }
 }
 
 impl LayerShellHandler for Overlay {
-    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _layer: &LayerSurface) {
+    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
+        // A close for a surface a move already replaced is stale and says nothing.
+        if self.layer.as_ref() != Some(layer) {
+            return;
+        }
+        if self.output_selector.is_some() {
+            // A chosen output going away can close the surface just before its
+            // `output_destroyed` arrives; that callback (with the output passed as
+            // gone) recreates the surface elsewhere and clears this. If the destroy
+            // never comes, `tick` exits after `CLOSED_MOVE_GRACE`, as a close always
+            // did. When the destroy came first instead, the move already dropped
+            // this surface and SCTK never dispatches this `closed` at all, because
+            // its weak handle to the destroyed surface no longer upgrades.
+            self.closed_move_since.get_or_insert_with(Instant::now);
+            return;
+        }
         self.exit = true;
     }
 
@@ -2398,10 +3264,16 @@ impl PointerHandler for Overlay {
                 && (self.button_down || self.drag.is_some())
             {
                 self.button_down = false;
-                self.pointer_release();
+                // Off-surface: the event's position belongs to another surface, so the
+                // release falls back to the press point inside `pointer_release`.
+                self.pointer_release(None);
                 continue;
             }
-            if &event.surface != self.layer.wl_surface() {
+            let on_surface = self
+                .layer
+                .as_ref()
+                .is_some_and(|layer| &event.surface == layer.wl_surface());
+            if !on_surface {
                 continue;
             }
             let local = Point::new(event.position.0, event.position.1);
@@ -2418,7 +3290,7 @@ impl PointerHandler for Overlay {
                 }
                 PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
                     self.button_down = false;
-                    self.pointer_release();
+                    self.pointer_release(Some(local));
                 }
                 PointerEventKind::Leave { .. } => self.pointer_leave(),
                 _ => {}
@@ -2625,7 +3497,12 @@ mod tests {
         );
         assert_eq!(
             menu_rows_for(false, true, false),
-            &["Type a message", "Look at screen", "Stop turn"]
+            &[
+                "Type a message",
+                "Look at screen",
+                "Ask about area",
+                "Stop turn"
+            ]
         );
         assert_eq!(
             menu_rows_for(true, true, false),
@@ -2637,8 +3514,150 @@ mod tests {
             menu_rows_for(false, false, true),
             &["Type a message", "Stop turn & speech"]
         );
-        assert_eq!(menu_rows_for(false, true, true)[2], "Stop turn & speech");
+        assert_eq!(menu_rows_for(false, true, true)[3], "Stop turn & speech");
         assert_eq!(menu_rows_for(true, false, true)[2], "Stop turn & speech");
+        // Ask-about-area needs a screenshot, exactly like Look: capture gates both.
+        for pending in [false, true] {
+            for speaking in [false, true] {
+                assert!(
+                    !menu_rows_for(pending, false, speaking).contains(&"Ask about area"),
+                    "pending={pending} speaking={speaking} offers Ask without capture"
+                );
+                assert!(
+                    menu_rows_for(pending, false, speaking).len() <= 4,
+                    "pending={pending} speaking={speaking} exceeds the four-row cap"
+                );
+                assert!(menu_rows_for(pending, true, speaking).len() <= 4);
+            }
+        }
+        assert!(
+            menu_rows_for(false, true, false).contains(&"Ask about area"),
+            "capture offers Ask about area beside Look"
+        );
+        assert!(
+            !menu_rows_for(true, true, false).contains(&"Ask about area"),
+            "an approval keeps its three rows: Ask joins only where Look does"
+        );
+    }
+
+    #[test]
+    fn a_stroke_becomes_its_bounding_box_once_it_is_big_enough() {
+        assert_eq!(stroke_rect(&[], ASK_AREA_MIN_PX), None);
+        assert_eq!(stroke_rect(&[(10.0, 10.0)], ASK_AREA_MIN_PX), None);
+        assert_eq!(
+            stroke_rect(&[(10.0, 10.0), (30.0, 40.0)], ASK_AREA_MIN_PX),
+            Some(Rect::new(10.0, 10.0, 20.0, 30.0))
+        );
+        // Order is irrelevant: the box is over the extremes, not first-to-last.
+        assert_eq!(
+            stroke_rect(&[(30.0, 40.0), (25.0, 15.0), (10.0, 10.0)], ASK_AREA_MIN_PX),
+            Some(Rect::new(10.0, 10.0, 20.0, 30.0))
+        );
+        // Exactly the minimum in both dimensions counts.
+        assert_eq!(
+            stroke_rect(&[(10.0, 10.0), (18.0, 18.0)], ASK_AREA_MIN_PX),
+            Some(Rect::new(10.0, 10.0, 8.0, 8.0))
+        );
+        // Too narrow or too short in either dimension is a tap, not a circle.
+        assert_eq!(
+            stroke_rect(&[(10.0, 10.0), (17.0, 50.0)], ASK_AREA_MIN_PX),
+            None
+        );
+        assert_eq!(
+            stroke_rect(&[(10.0, 10.0), (50.0, 17.0)], ASK_AREA_MIN_PX),
+            None
+        );
+        // The caller's minimum is honoured, not the constant baked in.
+        assert_eq!(stroke_rect(&[(10.0, 10.0), (28.0, 40.0)], 20.0), None);
+    }
+
+    #[test]
+    fn near_ink_answers_within_and_beyond_the_radius() {
+        let ink = [Point::new(100.0, 100.0), Point::new(300.0, 200.0)];
+        assert!(near_ink(Point::new(100.0, 100.0), &ink, 48.0), "on a mark");
+        assert!(
+            near_ink(Point::new(148.0, 100.0), &ink, 48.0),
+            "exactly at the radius"
+        );
+        assert!(
+            near_ink(Point::new(130.0, 130.0), &ink, 48.0),
+            "hypot(30, 30) is inside"
+        );
+        assert!(
+            near_ink(Point::new(260.0, 200.0), &ink, 48.0),
+            "near the second mark, not just the first"
+        );
+        assert!(
+            !near_ink(Point::new(149.0, 100.0), &ink, 48.0),
+            "just past the radius"
+        );
+        assert!(
+            !near_ink(Point::new(200.0, 150.0), &ink, 48.0),
+            "between the marks but far from both"
+        );
+        assert!(
+            !near_ink(Point::new(100.0, 100.0), &[], 48.0),
+            "no marks, no near"
+        );
+        assert!(
+            !near_ink(Point::new(f64::NAN, 100.0), &ink, 48.0),
+            "a non-finite click is never near"
+        );
+        assert!(
+            !near_ink(
+                Point::new(100.0, 100.0),
+                &[Point::new(f64::INFINITY, 100.0)],
+                48.0
+            ),
+            "a non-finite mark matches nothing"
+        );
+    }
+
+    #[test]
+    fn a_draw_click_needs_no_travel_no_drawing_mode_and_a_nearby_mark() {
+        let ink = [Point::new(100.0, 100.0)];
+        let click = Point::new(120.0, 110.0);
+        assert_eq!(
+            draw_clicked_point(click, &ink, false, false),
+            Some(click),
+            "a still click beside the marks is the walkthrough answer"
+        );
+        assert_eq!(
+            draw_clicked_point(click, &ink, true, false),
+            None,
+            "travel made it a drag, not a click"
+        );
+        assert_eq!(
+            draw_clicked_point(click, &ink, false, true),
+            None,
+            "the user's own draw-to-talk stroke is never mistaken for the answer"
+        );
+        assert_eq!(
+            draw_clicked_point(Point::new(500.0, 500.0), &ink, false, false),
+            None,
+            "a click far from every mark answers nothing"
+        );
+        assert_eq!(
+            draw_clicked_point(click, &[], false, false),
+            None,
+            "with no marks standing there is nothing to answer"
+        );
+    }
+
+    #[test]
+    fn an_asked_area_is_reported_in_global_pixels() {
+        // The panel's top-left in global logical pixels, as the surface knows it.
+        let window = Rect::new(1000.0, 500.0, 560.0, 500.0);
+        assert_eq!(
+            ask_area_rect(window, &[(10.0, 10.0), (30.0, 40.0)], ASK_AREA_MIN_PX),
+            Some(Rect::new(1010.0, 510.0, 20.0, 30.0)),
+            "grim's -g geometry takes this global box verbatim"
+        );
+        assert_eq!(
+            ask_area_rect(window, &[(10.0, 10.0)], ASK_AREA_MIN_PX),
+            None,
+            "a tap asks about nothing"
+        );
     }
 
     #[test]
@@ -2737,6 +3756,96 @@ mod tests {
         assert_eq!(blink_t(1.0), 0.0, "most of the period is open");
         // One full period later the same phase draws the same lid.
         assert_eq!(blink_t(3.7 + 0.08), blink_t(0.08));
+    }
+
+    #[test]
+    fn a_mood_change_squashes_the_globe_then_settles() {
+        assert_eq!(squash_impulse(0.0), 0.0, "the impulse starts unsquashed");
+        assert!(
+            squash_impulse(0.12) > 0.3,
+            "just after the change the globe stretches wide: {}",
+            squash_impulse(0.12)
+        );
+        assert!(
+            squash_impulse(0.35) < 0.0,
+            "the spring overshoots the other way: {}",
+            squash_impulse(0.35)
+        );
+        assert!(
+            squash_impulse(2.0).abs() < 0.01,
+            "and settles within a couple of seconds: {}",
+            squash_impulse(2.0)
+        );
+        assert_eq!(squash_impulse(-1.0), 0.0, "before the stamp, nothing");
+        assert_eq!(
+            squash_impulse(f32::INFINITY),
+            0.0,
+            "an unstamped change (the far past) has long settled"
+        );
+    }
+
+    #[test]
+    fn thinking_dots_cycle_while_the_turn_is_bare() {
+        assert_eq!(thinking_dots(0.0), ".");
+        assert_eq!(thinking_dots(0.39), ".");
+        assert_eq!(thinking_dots(0.41), "..");
+        assert_eq!(thinking_dots(0.81), "...");
+        assert_eq!(thinking_dots(1.21), ".", "the cycle wraps");
+        assert_eq!(
+            thinking_dots(-3.0),
+            ".",
+            "a clock before the start reads as the first dot"
+        );
+    }
+
+    #[test]
+    fn accumulated_spin_advances_at_the_moods_rate_and_wraps() {
+        use vikram_companion::Mood;
+        let advanced = advance_spin(1.0, Mood::Neutral, false, 0.5, false);
+        assert!(
+            (advanced - 1.16).abs() < 1e-6,
+            "rest rate 0.32 for half a second: {advanced}"
+        );
+        let thinking = advance_spin(0.0, Mood::Neutral, true, 1.0, false);
+        assert!((thinking - 1.6).abs() < 1e-6, "thinking rate: {thinking}");
+        let wrapped = advance_spin(6.0, Mood::Hype, false, 1.0, false);
+        assert!(
+            (0.0..std::f32::consts::TAU).contains(&wrapped),
+            "the yaw wraps into one turn instead of growing forever: {wrapped}"
+        );
+        assert_eq!(
+            advance_spin(2.0, Mood::Hype, false, 1.0, true),
+            2.0,
+            "reduced motion freezes the accumulation"
+        );
+        assert_eq!(
+            advance_spin(2.0, Mood::Hype, false, -1.0, false),
+            2.0,
+            "a backwards step is no step"
+        );
+        assert_eq!(advance_spin(2.0, Mood::Hype, false, f32::NAN, false), 2.0);
+    }
+
+    #[test]
+    fn the_globe_glances_at_the_tools_window_over_the_pointer() {
+        let pointer = Point::new(10.0, 20.0);
+        let window = Point::new(900.0, 400.0);
+        assert_eq!(
+            effective_look_point(Some(pointer), Some(window)),
+            Some(window),
+            "while a tool runs, its window wins the gaze"
+        );
+        assert_eq!(
+            effective_look_point(Some(pointer), None),
+            Some(pointer),
+            "no tool window, the pointer again"
+        );
+        assert_eq!(effective_look_point(None, None), None, "neither, no look");
+        assert_eq!(
+            effective_look_point(None, Some(window)),
+            Some(window),
+            "a tool window alone still earns the glance"
+        );
     }
 
     #[test]
@@ -2937,6 +4046,57 @@ mod tests {
         assert!(
             !proximity_frozen(true, true, None, centre, radius),
             "no cursor sample means no freeze"
+        );
+    }
+
+    #[test]
+    fn the_reticle_at_the_tip_keeps_the_menu_for_clicks_and_never_freezes() {
+        // Only the cursor form in cursor mode sits on the pointer; every other
+        // combination keeps the beside-the-pointer behaviour byte-identical.
+        assert!(reticle_at_tip(Form::Cursor, Mode::Cursor));
+        assert!(!reticle_at_tip(Form::Sphere, Mode::Cursor));
+        assert!(!reticle_at_tip(Form::Cursor, Mode::Docked));
+        assert!(!reticle_at_tip(Form::Sphere, Mode::Docked));
+
+        assert!(
+            !menu_auto_show(Form::Cursor, Mode::Cursor),
+            "glued to the pointer, proximity would show the menu always"
+        );
+        assert!(menu_auto_show(Form::Sphere, Mode::Cursor));
+        assert!(menu_auto_show(Form::Cursor, Mode::Docked));
+        assert!(menu_auto_show(Form::Sphere, Mode::Docked));
+
+        assert!(!freeze_applies(Form::Cursor, Mode::Cursor));
+        assert!(freeze_applies(Form::Sphere, Mode::Cursor));
+        assert!(!freeze_applies(Form::Cursor, Mode::Docked));
+        assert!(!freeze_applies(Form::Sphere, Mode::Docked));
+    }
+
+    #[test]
+    fn a_sphere_click_opens_the_menu_and_a_reticle_click_toggles_it() {
+        assert!(menu_after_click(Form::Sphere, Mode::Cursor, false));
+        assert!(
+            menu_after_click(Form::Sphere, Mode::Cursor, true),
+            "a globe click never closes what proximity opened"
+        );
+        assert!(menu_after_click(Form::Sphere, Mode::Docked, true));
+        assert!(menu_after_click(Form::Cursor, Mode::Docked, false));
+        assert!(menu_after_click(Form::Cursor, Mode::Docked, true));
+        assert!(menu_after_click(Form::Cursor, Mode::Cursor, false));
+        assert!(
+            !menu_after_click(Form::Cursor, Mode::Cursor, true),
+            "a reticle click toggles the click-opened menu closed"
+        );
+    }
+
+    #[test]
+    fn the_reticle_hotspot_sits_four_cells_left_and_seven_up_from_the_heart() {
+        // `draw_hotspot` puts its first tick at (-TIP.x, -TIP.y) cells from the heart:
+        // four left, seven up. At the default unit's 4 px pitch that is (-16, -28) px.
+        assert_eq!(vikram_companion::CURSOR_TIP, (4.0, 7.0));
+        assert_eq!(
+            cursor_hotspot_offset(crate::args::DEFAULT_UNIT),
+            Point::new(-16.0, -28.0)
         );
     }
 

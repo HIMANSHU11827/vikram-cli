@@ -5257,7 +5257,21 @@ impl RuntimeHandle {
     }
 
     pub fn submit(&self, session: &SessionId, text: String) -> Result<()> {
-        self.submit_message(session, Message::user(text))
+        self.submit_message_with_model(session, Message::user(text), None)
+    }
+
+    /// Submit one turn pinned to `model` for that turn alone. Unlike [`Self::set_model`] this
+    /// moves nothing standing: the runtime's live model, the session's stored model and the
+    /// saved config all stay, and the next submit picks its model as it always did. The turn's
+    /// usage and finish record still name the pin, because they name the model that served it.
+    /// A pin queued behind a running turn rides the queue with its text.
+    pub fn submit_with_model(
+        &self,
+        session: &SessionId,
+        text: String,
+        model: Option<String>,
+    ) -> Result<()> {
+        self.submit_message_with_model(session, Message::user(text), model)
     }
 
     /// Declare (or clear, with `None`) the shell check a session's turns must pass before a
@@ -5295,6 +5309,22 @@ impl RuntimeHandle {
     /// only for now. A queued message that carries images is refused rather than silently stripped:
     /// the turn would otherwise run without the attachment the operator meant it to have.
     pub fn submit_message(&self, session: &SessionId, message: Message) -> Result<()> {
+        self.submit_message_with_model(session, message, None)
+    }
+
+    /// [`Self::submit_message`] with a model pinned to this one turn; see [`Self::submit_with_model`].
+    pub fn submit_message_with_model(
+        &self,
+        session: &SessionId,
+        message: Message,
+        model: Option<String>,
+    ) -> Result<()> {
+        let model = model.map(|model| model.trim().to_owned());
+        if matches!(&model, Some(model) if model.is_empty()) {
+            return Err(RuntimeError::InvalidState(
+                "a model name cannot be empty".into(),
+            ));
+        }
         let Some(session) = self.inner.session(session) else {
             return Err(RuntimeError::SessionNotFound(session.clone()));
         };
@@ -5304,7 +5334,7 @@ impl RuntimeHandle {
                     "images cannot be queued behind a running turn; wait for it to finish".into(),
                 ));
             }
-            let Some(depth) = session.enqueue(message.text_body()) else {
+            let Some(depth) = session.enqueue_with_model(message.text_body(), model) else {
                 return Err(RuntimeError::InvalidState(format!(
                     "the follow-up queue is full ({} waiting); let the turn finish or cancel it first",
                     SessionRuntime::MAX_QUEUED_FOLLOW_UPS
@@ -5317,7 +5347,7 @@ impl RuntimeHandle {
             self.inner.publish_session(&session);
             return Ok(());
         }
-        crate::turn::spawn_turn(Arc::clone(&self.inner), session, message, None);
+        crate::turn::spawn_turn(Arc::clone(&self.inner), session, message, None, model);
         Ok(())
     }
 
@@ -5807,10 +5837,9 @@ impl RuntimeHandle {
         };
         if session.is_busy() {
             session.steer(text);
-            self.inner.emit(RuntimeEvent::Notice {
-                level: NoticeLevel::Info,
-                text: "steered".into(),
-            });
+            // No "steered" notice here: the instruction is only pending, not yet seen by the
+            // model. The turn emits the notice when it actually injects the steer at a safe
+            // point, and the session publish already puts the waiting row on screen.
             self.inner.publish_session(&session);
             Ok(())
         } else {
@@ -5847,7 +5876,7 @@ impl RuntimeHandle {
         let session = self.pending_session(session)?;
         let ok = match pending_index(target) {
             Some(PendingTarget::Steer) => {
-                session.steer(text);
+                session.replace_steer(text);
                 true
             }
             Some(PendingTarget::Queue(index)) => session.update_queue(index, text),
@@ -6724,6 +6753,7 @@ impl RuntimeHandle {
                 agent,
                 task_id: bg.id.clone(),
             }),
+            None,
         );
         Ok(())
     }

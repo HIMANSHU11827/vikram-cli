@@ -127,10 +127,16 @@ impl Editor {
         }
         // Splice once: per-character insertion called `char_indices().nth()` for
         // every byte of a paste, which froze the event loop on real log dumps.
+        let original_col = self.col;
         let added_lines = segments.len() - 1;
+        let last_len = segments.last().map_or(0, |segment| segment.chars().count());
         self.lines.splice(self.row..=self.row, lines);
         self.row += added_lines;
-        self.col = segments.last().map_or(0, |segment| segment.chars().count());
+        self.col = if added_lines == 0 {
+            original_col + last_len
+        } else {
+            last_len
+        };
         self.history_cursor = None;
         self.preferred_col = None;
     }
@@ -168,24 +174,25 @@ impl Editor {
         let rest = &line[Self::char_index_to_byte(line, indent_chars)..];
         let mut chars = rest.chars();
         let first = chars.next()?;
-        let marker = if matches!(first, '-' | '*' | '+') {
-            first.to_string()
+        let (marker, source_marker_len) = if matches!(first, '-' | '*' | '+') {
+            (first.to_string(), 1)
         } else if first.is_ascii_digit() {
             let digits = rest.chars().take_while(char::is_ascii_digit).count();
             if rest.chars().nth(digits) != Some('.') {
                 return None;
             }
             let number: u64 = rest[..digits].parse().ok()?;
-            format!("{}.", number.saturating_add(1))
+            // The next number can be wider than the one on the line (`9.` → `10.`), so the
+            // marker being read and the marker being written have different lengths.
+            (format!("{}.", number.saturating_add(1)), digits + 1)
         } else {
             return None;
         };
-        let marker_len = marker.chars().count();
-        let after_marker = rest.chars().nth(marker_len)?;
+        let after_marker = rest.chars().nth(source_marker_len)?;
         if !after_marker.is_whitespace() {
             return None;
         }
-        let body: String = rest.chars().skip(marker_len + 1).collect();
+        let body: String = rest.chars().skip(source_marker_len + 1).collect();
         if body.trim().is_empty() {
             return None;
         }
@@ -323,8 +330,12 @@ impl Editor {
         while start > 0 && !chars[start - 1].is_whitespace() {
             start -= 1;
         }
+        let start_byte = Self::char_index_to_byte(self.current(), start);
+        let end_byte = Self::char_index_to_byte(self.current(), self.col);
+        self.current_mut().replace_range(start_byte..end_byte, "");
         self.col = start;
-        self.delete();
+        self.history_cursor = None;
+        self.preferred_col = None;
     }
 
     /// Delete the word after the cursor, taking the whitespace in front of it with the word.
@@ -492,6 +503,20 @@ mod tests {
     }
 
     #[test]
+    fn a_single_line_paste_keeps_the_cursor_after_the_inserted_text() {
+        let mut e = Editor::from_text("ab");
+        e.move_left();
+        e.insert_str("X");
+        assert_eq!(e.text(), "aXb");
+        assert_eq!(e.cursor(), (0, 2));
+
+        let mut e = Editor::from_text("ab");
+        e.insert_str("c");
+        assert_eq!(e.text(), "abc");
+        assert_eq!(e.cursor(), (0, 3));
+    }
+
+    #[test]
     fn history_walks_backwards_and_restores_the_draft() {
         let mut e = Editor::new();
         e.remember("first");
@@ -512,6 +537,18 @@ mod tests {
         assert_eq!(e.cursor(), (0, 6));
         e.word_left();
         assert_eq!(e.cursor(), (0, 0));
+    }
+
+    #[test]
+    fn ctrl_backspace_removes_the_previous_word_and_the_space_before_it() {
+        let mut e = Editor::from_text("alpha   beta gamma");
+        for _ in 0..5 {
+            e.move_left();
+        }
+        assert_eq!(e.cursor(), (0, 13));
+        e.delete_word_left();
+        assert_eq!(e.text(), "alpha   gamma");
+        assert_eq!(e.cursor(), (0, 8));
     }
 
     #[test]
@@ -585,6 +622,14 @@ mod tests {
         e.insert_newline();
         assert_eq!(e.text(), "3. step\n4. ");
         assert_eq!(e.cursor(), (1, 3));
+    }
+
+    #[test]
+    fn shift_enter_continues_an_ordered_list_across_a_digit_boundary() {
+        let mut e = Editor::from_text("9. step");
+        e.insert_newline();
+        assert_eq!(e.text(), "9. step\n10. ");
+        assert_eq!(e.cursor(), (1, 4));
     }
 
     #[test]

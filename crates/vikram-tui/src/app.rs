@@ -734,6 +734,9 @@ pub struct SessionView {
     pub steer_text: Option<String>,
     /// The newest queued follow-up, previewed by the input box title.
     pub queue_text: Option<String>,
+    /// Where Enter sends this session's draft while a turn runs. Per-session, not per-app: arming
+    /// steer on one tab must not silently retarget another conversation's Enter.
+    pub send_mode: SendMode,
     pub activity: Vec<Activity>,
     pub selected_activity: Option<usize>,
     pub expanded_thought: bool,
@@ -831,6 +834,7 @@ impl SessionView {
             queue: snapshot.queue,
             steer_text: snapshot.steer_text,
             queue_text: snapshot.queue_text,
+            send_mode: SendMode::Steer,
             activity,
             selected_activity: None,
             expanded_thought: false,
@@ -1288,8 +1292,8 @@ pub struct App {
     pub notices: VecDeque<Notice>,
     pub overlay: Option<Overlay>,
     pub focus: Focus,
-    /// Queue or steer — what Enter does with the draft. Tab flips it.
-    pub send_mode: SendMode,
+    /// The `Ctrl+X` leader is armed: the next Enter queues instead of steering/sending.
+    pub queue_leader: bool,
     pub ascii: bool,
     /// The operator's window colour, when the config names one.
     pub theme_bg: Option<Color>,
@@ -1414,7 +1418,7 @@ impl App {
             notices: VecDeque::new(),
             overlay: None,
             focus: Focus::Input,
-            send_mode: SendMode::Queue,
+            queue_leader: false,
             ascii,
             theme_bg: None,
             theme_accent: None,

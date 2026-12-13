@@ -73,8 +73,10 @@ pub(crate) fn draw(grid: &mut Grid, scene: &Scene) {
         let y = point[1] * cos_pitch - z * sin_pitch;
         let z = point[1] * sin_pitch + z * cos_pitch;
 
-        let px = x * reach + tremor;
-        let py = y * reach;
+        // Squash-and-stretch, the reference's bounce terms: a positive impulse stretches the
+        // globe wide and short, a negative one tall and narrow.
+        let px = x * reach * (1.0 + scene.squash * 0.05) + tremor;
+        let py = y * reach * (1.0 - scene.squash * 0.04);
 
         // A point on the far side is only a hint of the globe: level 1, and only where the
         // ordered dither lets it through, so the back reads as a fine veil.

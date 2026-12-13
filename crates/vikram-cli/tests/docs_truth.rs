@@ -76,7 +76,7 @@ fn the_counts_the_docs_quote_are_the_counts_the_code_holds() {
     // The room this test protects. If one of these ever reads as a surprise, the count came from
     // the code and the prose below is what needs to move.
     assert_eq!(
-        tools, 179,
+        tools, 180,
         "the registry count changed; update the docs with it"
     );
     assert_eq!(

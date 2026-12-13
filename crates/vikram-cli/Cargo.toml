@@ -53,6 +53,9 @@ libc = "0.2"
 # `vikram companion` subcommand is the same binary as the terminal: one install, no sidecar.
 [target.'cfg(target_os = "linux")'.dependencies]
 vikram-companion-overlay = { path = "../vikram-companion-overlay" }
+# `vikram companion --tray`: the StatusNotifier item (blocking API — ksni runs its own
+# runtime internally, so the companion needs no async plumbing for the tray thread).
+ksni = { version = "0.3", features = ["blocking"] }
 
 [dev-dependencies]
 async-trait.workspace = true

@@ -74,9 +74,9 @@ impl Loader {
         if !summary.enabled {
             return Err(SkillError::Disabled { name });
         }
-        let text = match summary.scope {
+        let (text, skill_file) = match summary.scope {
             Scope::Builtin => match builtin::find(&name) {
-                Some(skill) => skill.content.to_string(),
+                Some(skill) => (skill.content.to_string(), summary.dir.join("SKILL.md")),
                 None => return Err(SkillError::NotFound { name, sources: 1 }),
             },
             _ => {
@@ -86,11 +86,10 @@ impl Loader {
                         sources: 1,
                     }
                 })?;
-                fs::read_to_string(&file).map_err(|err| SkillError::io(&file, &err))?
+                let text = fs::read_to_string(&file).map_err(|err| SkillError::io(&file, &err))?;
+                (text, file)
             }
         };
-
-        let skill_file = summary.dir.join("SKILL.md");
         let frontmatter = Frontmatter::parse_at(&text, &skill_file)?;
         let (metadata, _warnings) = SkillMetadata::from_frontmatter(&frontmatter, &name)?;
 

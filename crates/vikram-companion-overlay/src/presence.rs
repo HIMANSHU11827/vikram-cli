@@ -222,6 +222,10 @@ pub struct Presence {
     /// is meant to stay where they put it, and vanishing one and a half seconds later reads as a
     /// crash, not as presence.
     auto_hide: bool,
+    /// Whether the operator has explicitly put this presence away (tray Hide): while held, no
+    /// event or busy clock wakes it — only [`Presence::show`] does. Distinct from auto-hide,
+    /// which is the idle clock's own doing and any activity undoes.
+    held: bool,
 }
 
 impl Presence {
@@ -241,6 +245,7 @@ impl Presence {
             bounce_at: None,
             dim_at: None,
             auto_hide: false,
+            held: false,
         }
     }
 
@@ -274,11 +279,39 @@ impl Presence {
 
     /// Something arrived: reset the idle clock, and wake from a fade or a hide if one is running.
     /// The startup entrance is not restarted by an event that lands while it is still playing.
+    /// While held (see [`Presence::dismiss`]) activity only resets the clock: the operator put
+    /// this presence away on purpose, and a turn happening elsewhere is not a summons.
     pub fn activity(&mut self, now: Instant) {
         self.last_activity = now;
+        if self.held {
+            return;
+        }
         if matches!(self.phase, Phase::Exiting | Phase::Hidden) {
             self.begin_entrance(now);
         }
+    }
+
+    /// Whether the operator has explicitly put this presence away.
+    pub fn held(&self) -> bool {
+        self.held
+    }
+
+    /// Put the presence away now, whatever it was doing: fade out at once (an entrance is cut
+    /// short), then stay hidden — busy clocks and incoming events no longer wake it — until
+    /// [`Presence::show`]. Distinct from auto-hide, which needs the idle threshold and any
+    /// activity undoes.
+    pub fn dismiss(&mut self, now: Instant) {
+        self.held = true;
+        if matches!(self.phase, Phase::Entering | Phase::Showing) {
+            self.phase = Phase::Exiting;
+            self.exit_at = Some(now);
+        }
+    }
+
+    /// Bring a dismissed presence back: clear the hold and wake as any activity would.
+    pub fn show(&mut self, now: Instant) {
+        self.held = false;
+        self.activity(now);
     }
 
     /// A tool finished successfully: bump the bounce.
@@ -524,6 +557,65 @@ mod tests {
     }
 
     #[test]
+    fn a_dismissed_presence_stays_gone_until_shown() {
+        let base = base();
+        // Static entrance so the presence starts Showing with no entrance to wait out.
+        let mut presence = Presence::new(base, Entrance::None, Mode::Docked);
+        let shown = presence.observe(base, false);
+        assert_eq!(shown.phase, Phase::Showing);
+        assert!(!presence.held());
+
+        presence.dismiss(at(base, 1_000));
+        assert!(presence.held(), "dismiss holds the presence down");
+        let exiting = presence.observe(at(base, 1_000), true);
+        assert_eq!(
+            exiting.phase,
+            Phase::Exiting,
+            "dismiss fades immediately, busy or not"
+        );
+        let hidden = presence.observe(at(base, 1_000) + EXIT_DURATION, true);
+        assert_eq!(
+            hidden.phase,
+            Phase::Hidden,
+            "and stays hidden even while busy"
+        );
+
+        presence.activity(at(base, 5_000));
+        let still = presence.observe(at(base, 5_000), false);
+        assert_eq!(
+            still.phase,
+            Phase::Hidden,
+            "events do not wake a held presence"
+        );
+
+        presence.show(at(base, 6_000));
+        assert!(!presence.held());
+        let back = presence.observe(at(base, 6_000), false);
+        assert_eq!(
+            back.phase,
+            Phase::Showing,
+            "show brings it back (static entrance)"
+        );
+        assert_eq!(back.alpha, 1.0);
+    }
+
+    #[test]
+    fn a_dismissal_cuts_an_entrance_short() {
+        let base = base();
+        let mut presence = Presence::new(base, Entrance::Materialize, Mode::Docked);
+        let _ = presence.observe(base, false);
+        assert_eq!(presence.phase(), Phase::Entering);
+        presence.dismiss(at(base, 10));
+        assert_eq!(
+            presence.phase(),
+            Phase::Exiting,
+            "dismissing mid-entrance exits at once"
+        );
+        let hidden = presence.observe(at(base, 10) + EXIT_DURATION, false);
+        assert_eq!(hidden.phase, Phase::Hidden);
+    }
+
+    #[test]
     fn a_busy_clock_is_the_turn_an_approval_or_an_open_bubble() {
         let thinking = BridgeState {
             mood: Mood::Neutral,
@@ -532,6 +624,12 @@ mod tests {
             connected: true,
             emote: Default::default(),
             last_event_ms: None,
+            readout: Default::default(),
+            readout_at_ms: None,
+            tool_resource: None,
+            tool_failed: false,
+            agent_ink: Vec::new(),
+            agent_ink_label: None,
         };
         assert!(busy(Some(&thinking), false, 10));
 
@@ -542,6 +640,12 @@ mod tests {
             connected: true,
             emote: Default::default(),
             last_event_ms: None,
+            readout: Default::default(),
+            readout_at_ms: None,
+            tool_resource: None,
+            tool_failed: false,
+            agent_ink: Vec::new(),
+            agent_ink_label: None,
         };
         assert!(busy(Some(&approval), false, 10));
 
@@ -552,6 +656,12 @@ mod tests {
             connected: true,
             emote: Default::default(),
             last_event_ms: None,
+            readout: Default::default(),
+            readout_at_ms: None,
+            tool_resource: None,
+            tool_failed: false,
+            agent_ink: Vec::new(),
+            agent_ink_label: None,
         };
         assert!(busy(Some(&upset_hold), false, 2_499));
         assert!(!busy(Some(&upset_hold), false, 2_500));
@@ -572,6 +682,12 @@ mod tests {
             connected: false,
             emote: Default::default(),
             last_event_ms: None,
+            readout: Default::default(),
+            readout_at_ms: None,
+            tool_resource: None,
+            tool_failed: false,
+            agent_ink: Vec::new(),
+            agent_ink_label: None,
         };
         assert!(!busy(Some(&stale), false, 10));
         assert!(!busy(Some(&BridgeState::disconnected()), false, 10));

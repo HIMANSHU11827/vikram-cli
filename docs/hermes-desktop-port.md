@@ -57,10 +57,10 @@ Settings views from `app/settings/types.ts` (`SettingsView`).
 | Settings: Notifications, keybinds, sessions, usage, about, backup, billing, plugins, system, web-access | Corresponding Vikram settings sections where a backend exists; others documented as no-backend gaps | Phased / gap-documented |
 | Command palette (`app/command-palette/`) | GPUI palette overlay (same actions as buttons) | Phase 2 |
 | Command center (`app/command-center/`) | Vikram command center view | Phased |
-| Cron (`app/cron/`) | `vikram-daemon` cron jobs view | Phased |
+| Cron (`app/cron/`) | `vikram-daemon` cron jobs view | Phase 2 done (list/toggle/delete/create + blueprints) |
 | Agents / profiles (`app/agents/`, `app/profiles/`) | Vikram bot/entity views | Phased |
-| Artifacts (`app/artifacts/`) | Session artifacts/files pane | Phased |
-| Messaging / webhooks (`app/messaging/`, `app/webhooks/`) | `vikram-gateway` platform surfaces | Phased |
+| Artifacts (`app/artifacts/`) | Session artifacts/files pane | Phase 2 done (host-local scan; Links tab gap) |
+| Messaging / webhooks (`app/messaging/`, `app/webhooks/`) | `vikram-gateway` platform surfaces | Phase 2 done (28 platforms: credentials + enable toggles; live status gap) |
 | Inbox (`app/inbox/`) | Notifications/inbox from runtime events | Phased |
 | Starmap / design-system / discovery / hud / pet / learning / library / routines / quick-entry / wake-indicator | Hermes-specific surfaces with no Vikram backend equivalent yet — port only with a real backend or document as excluded | Excluded for now (documented, not faked) |
 | Dialogs/popovers/menus (`components/ui/dialog.tsx`, `dropdown-menu.tsx`, …) | GPUI overlay primitives (`ui.rs`) | Phase 1 as needed |
@@ -101,6 +101,12 @@ Settings views from `app/settings/types.ts` (`SettingsView`).
      no-turn import via new `POST /sessions/<id>/post` link route.
    - [x] Local models (Cactus) settings: download Whistle/Mirage/Needle3
      via the `cactus` CLI, enable speech/vision in host-local voice.json.
+   - [x] Desktop Companion section (`companion_proc.rs`): placement
+     Off/Docked/Cursor, form Sphere/Cursor, Small toggle, Start/Stop, and
+     honest voice readiness from `voice.json`; the app spawns
+     `vikram companion` as an owned child (saved mode auto-starts at launch
+     when no sphere is live) and a sphere started elsewhere is reported,
+     never killed (single-sphere honesty).
    - [x] Palette rename sub-flow; Settings Runtime/Permission-mode/Bots
      sections (live `mode()`/`bots()`/`Metrics` data, refresh on entry).
    - [x] Settings editors: Acceptance check (`set_verify_command`), Provider
@@ -114,10 +120,10 @@ Settings views from `app/settings/types.ts` (`SettingsView`).
    - [x] Lucide SVG icons (vendored `assets/icons/`, embedded via
      `svg().data()`): top bar, sidebar nav/search/settings, send, tabs,
      refresh/remove, section headers, folder, chevrons, check.
-   - [x] Sidebar nav parity: Capabilities opens Settings ▸ Skills;
-     Messaging/Artifacts/Scheduled jobs render honest placeholder screens
-     (backend gaps per `hermes-desktop-phase3.md`) — never dead buttons.
-     Import session is a real page (below).
+   - [x] Sidebar nav parity: Capabilities is a real page (Skills with a
+     detail pane, Tools, MCP); Messaging, Artifacts and Scheduled jobs are
+     real pages over the backends that exist — never dead buttons, and the
+     gaps inside them are labelled (`hermes-desktop-phase3.md`).
    - [x] PINNED section: shift-click a chat to pin (persisted to
      `$VIKRAM_HOME/desktop-pins.json`), pinned chats move above SESSIONS.
    - [x] Bots management: create (name/role/description), per-bot Chat /
@@ -128,13 +134,16 @@ Settings views from `app/settings/types.ts` (`SettingsView`).
      enable/disable, delete — via `Client::skill_list`/`skill_create`/
      `skill_delete`/`skill_enable`/`skill_disable`. Editing an existing
      skill's body remains a backend GAP (phase-3 audit §3); the Capabilities
-     placeholder now routes to Settings ▸ Skills.
+     Skills tab has the read-only detail pane.
    - [x] §4b cron: Scheduled-jobs screen over host-local `JobManager`
      (`src/cron.rs`, same store path as the TUI) — list/toggle/delete/create
      (+ blueprint presets). Interactive PTY pane remains BLOCKED (no link
      PTY routes/wire events, no GPUI VT widget; contract in the phase-2 spec).
    - [x] Capabilities page: Skills / Tools (enable-disable) / MCP
      (visibility toggle) tabs over `Client::tool_specs`/`mcp_servers`.
+     Skills rows are clickable: the selected skill's path, description,
+     allowed tools and full instructions (via `Client::skill_get`) show in
+     a detail block below the list.
    - [x] Artifacts page: bounded host-local workspace scan (All/Images/
      Files tabs; Links honestly empty — no link registry backend).
      Interactive PTY pane remains BLOCKED (no link PTY routes/wire events,
@@ -143,11 +152,11 @@ Settings views from `app/settings/types.ts` (`SettingsView`).
      of Claude Code (`~/.claude/projects`) and Codex (`~/.codex/sessions`)
      sessions on this computer — newest 50 per source, files over 8 MiB
      skipped with a note — with source tabs, a message preview pane, and
-     Start. True no-turn history append remains BLOCKED over the hub
-     (`RuntimeHandle::post_message` is in-process only; no link route or
-     `Client` method), so Start creates a new Vikram session whose first
-     message is the headed transcript and the agent replies to it — the
-     button and pane say exactly that (phase-3 audit §9).
+     Start. Start is a TRUE no-turn import: the new link route
+     `POST /sessions/<id>/post` (owner-gated like Submit) appends the
+     headed transcript as a host message through `Client::post_message`,
+     so the agent does not reply to it (phase-3 audit §9). This machine has
+     no Claude/Codex corpora, so the parsers are fixture-tested only.
    - [x] Polish: centered 860px transcript column, stick-to-bottom scroll,
      inline streaming cursor, empty-chat state, derived session titles
      (first-message fallback), window title, IME composer (real IME +

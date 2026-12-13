@@ -498,6 +498,12 @@ fn within_root(resource: &str, root: Option<&str>) -> bool {
         None => false,
         Some(root) => {
             let root = root.trim_end_matches('/');
+            // A root that trims to nothing ("" or "/") is no confinement: `format!("{root}/")`
+            // would be "/", and every absolute path would count as inside it. Fail closed,
+            // matching the mandatory floor's answer for the same input.
+            if root.is_empty() {
+                return false;
+            }
             let resource = normalize_lexical(resource);
             resource == root || resource.starts_with(&format!("{root}/"))
         }
@@ -1153,6 +1159,22 @@ mod tests {
                     .is_allowed(),
                 "`{resource}` stays inside `/work`"
             );
+        }
+    }
+
+    #[test]
+    fn an_empty_or_filesystem_root_confines_nothing() {
+        // `""` and `"/"` both trim to an empty prefix; without the guard every absolute path
+        // would satisfy `starts_with("/")` and auto-modes would allow writes anywhere.
+        for root in ["", "/", "///"] {
+            let req = gated(ActionKind::Write, "/etc/passwd", SideEffect::LocalMutation);
+            for mode in [PermissionMode::AcceptEdits, PermissionMode::Auto] {
+                let after = mode.resolve(prompt(), &req, posture(Some(root)));
+                assert!(
+                    matches!(after, Decision::RequireApproval { .. }),
+                    "root `{root}` must not auto-allow a write under {mode}: {after:?}"
+                );
+            }
         }
     }
 

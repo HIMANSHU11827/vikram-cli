@@ -367,13 +367,23 @@ fn parse_message(
             let media_id = block.get("id").and_then(Value::as_str);
             let caption = block.get("caption").and_then(Value::as_str);
             if let Some(media_id) = media_id {
+                // `media_types`/`media_filenames` are index-parallel to `media_urls`, so they
+                // only land alongside a fetchable id and pad with `""` when a field is absent.
                 event.media_urls.push(media_id.to_string());
-            }
-            if let Some(mime) = block.get("mime_type").and_then(Value::as_str) {
-                event.media_types.push(mime.to_string());
-            }
-            if let Some(name) = block.get("filename").and_then(Value::as_str) {
-                event.media_filenames.push(name.to_string());
+                event.media_types.push(
+                    block
+                        .get("mime_type")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                );
+                event.media_filenames.push(
+                    block
+                        .get("filename")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                );
             }
             event.text = caption.unwrap_or_default().to_string();
         }
@@ -1128,6 +1138,27 @@ mod tests {
         assert_eq!(event.media_urls, vec!["media-123"]);
         assert_eq!(event.media_types, vec!["image/jpeg"]);
         assert_eq!(event.reply_to_message_id.as_deref(), Some("wamid.QUOTED"));
+    }
+
+    #[test]
+    fn media_metadata_stays_index_parallel_and_needs_a_fetchable_id() {
+        // `media_types`/`media_filenames` are parallel to `media_urls`: a missing field pads
+        // with `""`, and a block with no media id contributes nothing at all.
+        let (adapter, _) = adapter(vec![]);
+        let body = json!({
+            "entry": [{"changes": [{"value": {"messages": [{
+                "from": "1",
+                "id": "wamid.DOC",
+                "type": "document",
+                "document": {"id": "media-9", "caption": "doc"}
+            }]}}]}]
+        })
+        .to_string();
+        let events = adapter.parse_webhook(&body).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].media_urls, vec!["media-9"]);
+        assert_eq!(events[0].media_types, vec![""]);
+        assert_eq!(events[0].media_filenames, vec![""]);
     }
 
     #[test]

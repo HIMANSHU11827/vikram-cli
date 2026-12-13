@@ -586,13 +586,16 @@ const CATALOGUE: &[Class] = &[
         false,
         &["deploy.run"],
     ),
-    // Screenshots, synthetic input, OCR, clipboard, notifications.
+    // Screenshots, synthetic input, OCR, clipboard, notifications, overlay marks. `draw` keeps
+    // the Read gate with the read-only desktop verbs: it renders nothing itself and runs no
+    // command — it only returns validated points for the surface to draw.
     class(
         ToolFamily::Desktop,
         ActionKind::Read,
         false,
         false,
         &[
+            "draw",
             "computer.clipboard_read",
             "computer.look",
             "computer.ocr",
@@ -1145,6 +1148,7 @@ mod tests {
             ("browser.fetch", ToolFamily::Browser),
             ("deploy.run", ToolFamily::Remote),
             ("computer.click", ToolFamily::Desktop),
+            ("draw", ToolFamily::Desktop),
             ("verify.status", ToolFamily::Meta),
             ("system.status", ToolFamily::Shell),
         ];

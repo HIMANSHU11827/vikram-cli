@@ -141,7 +141,7 @@ impl RegistryLease {
         let _permit = gate.lock_owned().await;
         let taken = {
             let mut guard = target.lock().unwrap_or_else(|e| e.into_inner());
-            guard.take()
+            guard.take_for_call()
         };
         Self {
             target,
@@ -305,28 +305,33 @@ impl Tool for McpAccess {
                 self.server_public(&server)?;
                 match action {
                     "resources" => {
-                        let guard = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-                        let resources: Vec<_> = guard
-                            .all_resources()
-                            .into_iter()
-                            .filter(|r| r.server == server)
-                            .collect();
-                        if resources.is_empty() {
-                            format!("server `{server}` publishes no resources")
-                        } else {
-                            resources
-                                .iter()
-                                .map(|r| {
-                                    format!(
-                                        "{} — {} ({})",
-                                        r.uri,
-                                        r.name,
-                                        r.mime_type.as_deref().unwrap_or("unknown mime")
-                                    )
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        }
+                        let registry = Arc::clone(&self.registry);
+                        let server = server.clone();
+                        block_on_registry(ctx, async move {
+                            let mut lease = RegistryLease::acquire(registry).await;
+                            let resources: Vec<_> = lease
+                                .as_mut()
+                                .all_resources()
+                                .into_iter()
+                                .filter(|r| r.server == server)
+                                .collect();
+                            if resources.is_empty() {
+                                format!("server `{server}` publishes no resources")
+                            } else {
+                                resources
+                                    .iter()
+                                    .map(|r| {
+                                        format!(
+                                            "{} — {} ({})",
+                                            r.uri,
+                                            r.name,
+                                            r.mime_type.as_deref().unwrap_or("unknown mime")
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            }
+                        })?
                     }
                     "resource" => {
                         let uri = arg_str(args, "uri")?;
@@ -343,27 +348,32 @@ impl Tool for McpAccess {
                         })??
                     }
                     "prompts" => {
-                        let guard = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-                        let prompts: Vec<_> = guard
-                            .all_prompts()
-                            .into_iter()
-                            .filter(|p| p.server == server)
-                            .collect();
-                        if prompts.is_empty() {
-                            format!("server `{server}` publishes no prompts")
-                        } else {
-                            prompts
-                                .iter()
-                                .map(|p| {
-                                    if p.description.is_empty() {
-                                        p.name.clone()
-                                    } else {
-                                        format!("{} — {}", p.name, p.description)
-                                    }
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        }
+                        let registry = Arc::clone(&self.registry);
+                        let server = server.clone();
+                        block_on_registry(ctx, async move {
+                            let mut lease = RegistryLease::acquire(registry).await;
+                            let prompts: Vec<_> = lease
+                                .as_mut()
+                                .all_prompts()
+                                .into_iter()
+                                .filter(|p| p.server == server)
+                                .collect();
+                            if prompts.is_empty() {
+                                format!("server `{server}` publishes no prompts")
+                            } else {
+                                prompts
+                                    .iter()
+                                    .map(|p| {
+                                        if p.description.is_empty() {
+                                            p.name.clone()
+                                        } else {
+                                            format!("{} — {}", p.name, p.description)
+                                        }
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            }
+                        })?
                     }
                     _ => {
                         let name = arg_str(args, "name")?;
@@ -608,6 +618,35 @@ mod tests {
             1,
             "registry must be restored after async tool call completes"
         );
+    }
+
+    /// While a call holds the registry out for its `.await`, readers of the
+    /// shared mutex (metrics, `mcp.access servers`) must still see the
+    /// configured servers — `take_for_call` leaves the metadata snapshot
+    /// behind instead of an empty registry.
+    #[tokio::test]
+    async fn a_held_lease_keeps_server_metadata_visible_to_readers() {
+        let spec = crate::mcp::ServerSpec {
+            name: "remote".into(),
+            command: "/nonexistent-mcp-binary".into(),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            timeout_secs: None,
+        };
+        let registry = Arc::new(std::sync::Mutex::new(McpRegistry::load(vec![spec])));
+        let lease = RegistryLease::acquire(Arc::clone(&registry)).await;
+        {
+            let guard = registry.lock().unwrap();
+            assert_eq!(
+                guard.servers().len(),
+                1,
+                "server states survive the call window"
+            );
+            assert_eq!(guard.configured_count(), 1);
+            assert_eq!(guard.connected_count(), 0);
+        }
+        drop(lease);
+        assert_eq!(registry.lock().unwrap().configured_count(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

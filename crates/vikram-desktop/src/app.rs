@@ -9,6 +9,7 @@ use gpui::{
 use vikram_contracts::SessionId;
 use vikram_link::local::SessionBrief;
 use vikram_link::wire::EventKind;
+use vikram_runtime::config::{CompanionForm, CompanionMode};
 use vikram_runtime::skills::Skill;
 use vikram_runtime::types::{
     ActivityEvent, ApprovalPreview, ApprovalPrompt, BackgroundTask, BotSnapshot, PlanStepView,
@@ -19,6 +20,7 @@ use crate::bridge::import_sessions::{
     ExternalRole, ExternalSession, ExternalSource, PreviewMessage,
 };
 use crate::bridge::{BridgeEvent, DesktopCommand, Row, cap_output, row_for_message};
+use crate::companion_proc::{self, SavedCompanion, VoiceReadiness};
 use crate::icons::{Icon, icon};
 use crate::input::Composer;
 use crate::terminal_output::terminal_output;
@@ -323,6 +325,8 @@ pub struct DesktopApp {
     bot_role_input: Entity<Composer>,
     bot_desc_input: Entity<Composer>,
     skills: Vec<Skill>,
+    skill_detail: Option<Skill>,
+    skill_detail_name: Option<String>,
     tools: Vec<(vikram_runtime::provider::ToolSpec, bool)>,
     mcp_servers: Vec<(String, String, usize)>,
     artifacts: Vec<crate::bridge::ArtifactRow>,
@@ -366,6 +370,11 @@ pub struct DesktopApp {
     palette_selection: usize,
     allowed_modes: Vec<String>,
     current_mode: String,
+    companion: SavedCompanion,
+    companion_running: bool,
+    companion_pid: Option<u32>,
+    companion_note: Option<String>,
+    companion_voice: VoiceReadiness,
 }
 
 #[derive(Clone, Debug)]
@@ -476,6 +485,8 @@ impl DesktopApp {
             bot_role_input: themed_input(cx, "role"),
             bot_desc_input: themed_input(cx, "description"),
             skills: Vec::new(),
+            skill_detail: None,
+            skill_detail_name: None,
             tools: Vec::new(),
             mcp_servers: Vec::new(),
             artifacts: Vec::new(),
@@ -516,8 +527,14 @@ impl DesktopApp {
             palette_selection: 0,
             allowed_modes: Vec::new(),
             current_mode: String::new(),
+            companion: SavedCompanion::default(),
+            companion_running: false,
+            companion_pid: None,
+            companion_note: None,
+            companion_voice: companion_proc::voice_readiness(),
         };
         app.send(DesktopCommand::RefreshSessions);
+        app.send(DesktopCommand::RefreshCompanion);
         app
     }
 
@@ -529,6 +546,8 @@ impl DesktopApp {
         self.send(DesktopCommand::RefreshSkills);
         self.send(DesktopCommand::RefreshAllowList);
         self.send(DesktopCommand::RefreshCactusModels);
+        self.companion_voice = companion_proc::voice_readiness();
+        self.send(DesktopCommand::RefreshCompanion);
         cx.notify();
     }
 
@@ -668,6 +687,27 @@ impl DesktopApp {
             BridgeEvent::Bots(bots) => {
                 self.bots = bots;
             }
+            BridgeEvent::CompanionStatus {
+                running,
+                pid,
+                mode,
+                form,
+                small,
+                note,
+            } => {
+                self.companion = SavedCompanion {
+                    mode: CompanionMode::parse(&mode).unwrap_or(CompanionMode::Off),
+                    form: CompanionForm::parse(&form).unwrap_or(CompanionForm::Sphere),
+                    small,
+                };
+                self.companion_running = running;
+                self.companion_pid = pid;
+                self.companion_note = note.clone();
+                self.companion_voice = companion_proc::voice_readiness();
+                if let Some(note) = note {
+                    self.notice = Some(note);
+                }
+            }
             BridgeEvent::CronJobs(jobs) => {
                 self.cron_jobs = jobs;
             }
@@ -681,6 +721,20 @@ impl DesktopApp {
             BridgeEvent::Skills(skills) => {
                 self.skills = skills;
             }
+            BridgeEvent::SkillDetail(detail) => match detail {
+                Some(skill) => {
+                    self.skill_detail_name = Some(skill.name.clone());
+                    self.skill_detail = Some(skill);
+                }
+                None => {
+                    self.skill_detail = None;
+                    let name = self
+                        .skill_detail_name
+                        .take()
+                        .unwrap_or_else(|| "unknown".to_owned());
+                    self.notice = Some(format!("skill not found: {name}"));
+                }
+            },
             BridgeEvent::Tools(tools) => {
                 self.tools = tools;
             }
@@ -3260,6 +3314,184 @@ impl DesktopApp {
             );
         }
 
+        let mut companion_section = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(section_title(Icon::Sparkles, "Companion"))
+            .child(small_line(
+                "A living presence on this desktop: it attaches to this app's hub, speaks replies and listens through the microphone."
+                    .to_owned(),
+            ));
+
+        let mut placement_row = div().flex().gap_2();
+        for (label, mode) in [
+            ("Off", CompanionMode::Off),
+            ("Docked", CompanionMode::Docked),
+            ("Cursor", CompanionMode::Cursor),
+        ] {
+            let selected = self.companion.mode == mode;
+            let mut chip = div()
+                .id(format!("companion-placement-{label}"))
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border())
+                .text_size(px(13.0))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.send(if mode.is_on() {
+                        DesktopCommand::StartCompanion {
+                            mode: mode.as_str().to_owned(),
+                            form: this.companion.form.as_str().to_owned(),
+                            small: this.companion.small,
+                        }
+                    } else {
+                        DesktopCommand::StopCompanion
+                    });
+                    cx.notify();
+                }));
+            chip = if selected {
+                chip.bg(theme.primary())
+                    .text_color(theme.primary_foreground())
+            } else {
+                chip.text_color(theme.foreground())
+                    .hover(|style| style.bg(theme.accent()))
+            };
+            placement_row = placement_row.child(chip.child(label));
+        }
+        companion_section = companion_section
+            .child(small_line("Placement".to_owned()))
+            .child(placement_row);
+
+        let mut form_row = div().flex().gap_2();
+        for (label, form) in [
+            ("Sphere", CompanionForm::Sphere),
+            ("Cursor", CompanionForm::Cursor),
+        ] {
+            let selected = self.companion.form == form;
+            let mut chip = div()
+                .id(format!("companion-form-{label}"))
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border())
+                .text_size(px(13.0))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.send(DesktopCommand::StartCompanion {
+                        mode: this.companion.mode.as_str().to_owned(),
+                        form: form.as_str().to_owned(),
+                        small: this.companion.small,
+                    });
+                    cx.notify();
+                }));
+            chip = if selected {
+                chip.bg(theme.primary())
+                    .text_color(theme.primary_foreground())
+            } else {
+                chip.text_color(theme.foreground())
+                    .hover(|style| style.bg(theme.accent()))
+            };
+            form_row = form_row.child(chip.child(label));
+        }
+        let small_label = if self.companion.small {
+            "Small: on"
+        } else {
+            "Small: off"
+        };
+        companion_section = companion_section
+            .child(small_line("Form".to_owned()))
+            .child(form_row)
+            .child(
+                div()
+                    .id("companion-small")
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border())
+                    .text_size(px(13.0))
+                    .text_color(theme.foreground())
+                    .hover(|style| style.bg(theme.accent()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.send(DesktopCommand::StartCompanion {
+                            mode: this.companion.mode.as_str().to_owned(),
+                            form: this.companion.form.as_str().to_owned(),
+                            small: !this.companion.small,
+                        });
+                        cx.notify();
+                    }))
+                    .child(small_label),
+            );
+
+        let companion_status = if self.companion_running {
+            match self.companion_pid {
+                Some(pid) => format!("Running (pid {pid})"),
+                None => "Running".to_owned(),
+            }
+        } else if let Some(note) = self
+            .companion_note
+            .as_deref()
+            .filter(|note| !note.trim().is_empty())
+        {
+            note.to_owned()
+        } else {
+            "Stopped".to_owned()
+        };
+        let companion_stop = self.companion_running;
+        let companion_mode = if self.companion.mode.is_on() {
+            self.companion.mode
+        } else {
+            CompanionMode::Docked
+        };
+        let companion_form = self.companion.form;
+        let companion_small = self.companion.small;
+        companion_section = companion_section
+            .child(small_line(format!("status: {companion_status}")))
+            .child(
+                div()
+                    .id("companion-toggle")
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .bg(theme.primary())
+                    .text_color(theme.primary_foreground())
+                    .text_size(px(13.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.send(if companion_stop {
+                            DesktopCommand::StopCompanion
+                        } else {
+                            DesktopCommand::StartCompanion {
+                                mode: companion_mode.as_str().to_owned(),
+                                form: companion_form.as_str().to_owned(),
+                                small: companion_small,
+                            }
+                        });
+                        cx.notify();
+                    }))
+                    .child(if companion_stop { "Stop" } else { "Start" }),
+            );
+
+        let voice = &self.companion_voice;
+        companion_section = companion_section
+            .child(small_line(format!(
+                "voice: {}",
+                if voice.enabled {
+                    "enabled".to_owned()
+                } else {
+                    "disabled".to_owned()
+                }
+            )))
+            .child(small_line(match &voice.asr_ready {
+                Some(note) => format!("asr: {note}"),
+                None => "asr: ready".to_owned(),
+            }))
+            .child(small_line(match &voice.tts_ready {
+                Some(note) => format!("tts: {note}"),
+                None => "tts: ready".to_owned(),
+            }));
+
         let verify_section = div()
             .flex()
             .flex_col()
@@ -3587,6 +3819,7 @@ impl DesktopApp {
             .child(verify_section)
             .child(provider_section)
             .child(cactus_section)
+            .child(companion_section)
             .child(allow_section)
             .child(about_section)
             .child(connections_section)
@@ -3737,6 +3970,10 @@ impl DesktopApp {
                     .hover(|style| style.bg(theme.accent()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.cap_tab = tab;
+                        if tab != CapTab::Skills {
+                            this.skill_detail = None;
+                            this.skill_detail_name = None;
+                        }
                         cx.notify();
                     }))
                     .child(label)
@@ -3757,14 +3994,65 @@ impl DesktopApp {
                     body = body.child(small("No skills installed.".to_owned()));
                 }
                 for skill in &self.skills {
-                    body = body.child(small(format!(
+                    let skill_name = skill.name.clone();
+                    let selected = self.skill_detail_name.as_deref() == Some(skill.name.as_str());
+                    let mut row = div()
+                        .id(format!("cap-skill-{}", skill.name))
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.skill_detail = None;
+                            this.skill_detail_name = Some(skill_name.clone());
+                            this.send(DesktopCommand::SkillDetail(skill_name.clone()));
+                            cx.notify();
+                        }));
+                    row = if selected {
+                        row.bg(theme.secondary())
+                    } else {
+                        row.hover(|style| style.bg(theme.accent()))
+                    };
+                    body = body.child(row.child(small(format!(
                         "{} · {} · {} · {} · {}",
                         skill.name,
                         crate::bridge::truncate(&skill.description, 80),
                         if skill.enabled { "enabled" } else { "disabled" },
                         skill.scope,
                         skill.trust.label()
-                    )));
+                    ))));
+                }
+                if let Some(detail) = &self.skill_detail {
+                    let mut block = div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .px_2()
+                        .py_2()
+                        .child(
+                            div()
+                                .text_size(px(15.0))
+                                .text_color(theme.foreground())
+                                .child(detail.name.clone()),
+                        )
+                        .child(small(detail.path.display().to_string()))
+                        .child(small(detail.description.clone()))
+                        .child(small(if detail.allowed_tools.is_empty() {
+                            "Tools: —".to_owned()
+                        } else {
+                            format!("Tools: {}", detail.allowed_tools.join(", "))
+                        }));
+                    if detail.instructions.trim().is_empty() {
+                        block =
+                            block.child(small("No instructions loaded for this skill.".to_owned()));
+                    } else {
+                        block = block.child(crate::terminal_output::terminal_output_h(
+                            "cap-skill-detail".into(),
+                            &cap_output(&detail.instructions),
+                            theme,
+                            320.0,
+                        ));
+                    }
+                    body = body.child(block);
                 }
                 body = body.child(small(
                     "Create, enable and delete skills in Settings ▸ Skills.".to_owned(),
@@ -4232,7 +4520,33 @@ impl DesktopApp {
                                 "Configured".to_owned()
                             } else {
                                 "Needs setup".to_owned()
-                            })),
+                            }))
+                            .child({
+                                let platform_name = platform.name.clone();
+                                let enabled = platform.enabled;
+                                div()
+                                    .id(format!("platform-toggle-{}", platform.name))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(theme.border())
+                                    .text_size(px(12.0))
+                                    .text_color(if enabled {
+                                        theme.primary()
+                                    } else {
+                                        theme.muted_foreground()
+                                    })
+                                    .hover(|style| style.bg(theme.accent()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.send(DesktopCommand::SetPlatformEnabled {
+                                            platform: platform_name.clone(),
+                                            enabled: !enabled,
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(if enabled { "Enabled" } else { "Enable" })
+                            }),
                     )
                     .child(small(
                         "Credentials are stored in ~/.vikram/.env on this machine (0600) and never shown back."
