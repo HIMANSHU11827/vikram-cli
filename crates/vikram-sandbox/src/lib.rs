@@ -159,6 +159,9 @@ pub struct SandboxRules {
     pub network: bool,
     /// Present only for `Build`: the cargo target directory that must stay writable.
     pub target_dir: Option<PathBuf>,
+    /// Variables the caller declares for this one child (an MCP server's configured `env`).
+    /// Emitted after the allowlist so an explicit declaration wins over an inherited value.
+    pub child_env: Vec<(String, String)>,
 }
 
 /// VCS control paths that stay read-only even when their workspace root is writable. A sandboxed
@@ -208,6 +211,7 @@ impl SandboxRules {
             hidden_home,
             network,
             target_dir,
+            child_env: Vec::new(),
         }
     }
 
@@ -304,6 +308,12 @@ impl SandboxRules {
                 args.push(var);
                 args.push(value);
             }
+        }
+        // Caller-declared variables come last so they win over an inherited name.
+        for (name, value) in &self.child_env {
+            args.push("--setenv".into());
+            args.push(name.clone());
+            args.push(value.clone());
         }
         args
     }
@@ -996,6 +1006,10 @@ pub struct Sandbox {
     network_requested: bool,
     extra_read_only: Vec<PathBuf>,
     grants: Vec<SandboxGrant>,
+    /// Variables the caller declares for the child process (an MCP server's configured
+    /// `env`, for example). They are passed explicitly and never read from the runtime's
+    /// own environment, so a declared secret reaches only that child.
+    child_env: Vec<(String, String)>,
     passthrough_reason: Option<String>,
     /// Set when an enforcing mechanism fails at wrap time (e.g. the Seatbelt profile
     /// cannot be written): the command then runs on the host and must say so. Shared
@@ -1028,6 +1042,7 @@ impl Sandbox {
                 network_requested: true,
                 extra_read_only: Vec::new(),
                 grants: Vec::new(),
+                child_env: Vec::new(),
                 passthrough_reason: Some("sandbox disabled by profile (off)".into()),
                 degraded: Arc::new(std::sync::Mutex::new(None)),
                 profile_dir: None,
@@ -1047,6 +1062,7 @@ impl Sandbox {
             network_requested: allow_network,
             extra_read_only,
             grants: Vec::new(),
+            child_env: Vec::new(),
             passthrough_reason,
             degraded: Arc::new(std::sync::Mutex::new(None)),
             profile_dir,
@@ -1061,6 +1077,7 @@ impl Sandbox {
             network_requested: true,
             extra_read_only: Vec::new(),
             grants: Vec::new(),
+            child_env: Vec::new(),
             passthrough_reason: Some(reason.into()),
             degraded: Arc::new(std::sync::Mutex::new(None)),
             profile_dir: None,
@@ -1069,6 +1086,17 @@ impl Sandbox {
 
     pub fn mechanism(&self) -> SandboxMechanism {
         self.mechanism
+    }
+
+    /// Declares environment variables the child must receive.
+    ///
+    /// Meant for a caller that owns the variables — an MCP server's configured `env`, for
+    /// example. These are passed explicitly to that one child; under bubblewrap they become
+    /// `--setenv` flags after `--clearenv`, so they bypass the allowlist by design. Never pass
+    /// the runtime's own environment through here: that is what `apply_scrubbed_env` prevents.
+    pub fn with_child_env(mut self, vars: impl IntoIterator<Item = (String, String)>) -> Self {
+        self.child_env.extend(vars);
+        self
     }
     pub fn profile(&self) -> SandboxProfile {
         self.profile
@@ -1099,6 +1127,7 @@ impl Sandbox {
 
         let mut rules = SandboxRules::for_profile(self.profile, &paths);
         rules.read_only = self.extra_read_only.clone();
+        rules.child_env = self.child_env.clone();
         if self.profile != SandboxProfile::Off {
             rules.network = rules.network && self.network_requested;
         }
@@ -1290,7 +1319,8 @@ impl Sandbox {
     /// `env_clear` state, so scrubbing before wrap would leak the parent env.
     pub fn apply_scrubbed_env(&self, cmd: &mut Command, workspace_root: &Path) {
         cmd.env_clear();
-        for name in self.rules_for(workspace_root).env_passthrough() {
+        let rules = self.rules_for(workspace_root);
+        for name in rules.env_passthrough() {
             if is_secret_env_name(&name) {
                 continue;
             }
@@ -1302,6 +1332,10 @@ impl Sandbox {
                 };
                 cmd.env(&name, value);
             }
+        }
+        // Declared by the caller for this one child, so it is applied rather than inherited.
+        for (name, value) in &rules.child_env {
+            cmd.env(name, value);
         }
     }
 
@@ -1322,6 +1356,7 @@ impl Sandbox {
             network_requested: false,
             extra_read_only: Vec::new(),
             grants: Vec::new(),
+            child_env: Vec::new(),
             passthrough_reason: reason,
             degraded: Arc::new(std::sync::Mutex::new(None)),
             profile_dir: None,
@@ -2492,6 +2527,7 @@ mod tests {
             network_requested: false,
             extra_read_only: Vec::new(),
             grants: Vec::new(),
+            child_env: Vec::new(),
             passthrough_reason: None,
             degraded: Arc::new(std::sync::Mutex::new(None)),
             profile_dir: None,
@@ -2588,6 +2624,7 @@ mod tests {
             network_requested: false,
             extra_read_only: Vec::new(),
             grants: Vec::new(),
+            child_env: Vec::new(),
             passthrough_reason: Some("bubblewrap not installed".into()),
             degraded: Arc::new(std::sync::Mutex::new(None)),
             profile_dir: None,
@@ -3013,6 +3050,7 @@ mod tests {
             network_requested: false,
             extra_read_only: Vec::new(),
             grants: Vec::new(),
+            child_env: Vec::new(),
             passthrough_reason: reason,
             degraded: Arc::new(std::sync::Mutex::new(None)),
             profile_dir: None,
@@ -3080,6 +3118,67 @@ mod tests {
             .any(|(key, _)| key == "VIKRAM_TEST_SECRET_XYZ");
         unsafe { std::env::remove_var("VIKRAM_TEST_SECRET_XYZ") };
         assert!(!leaked, "secret parent vars must never reach the child env");
+    }
+
+    #[test]
+    fn declared_child_env_is_set_after_clearenv_so_bubblewrap_keeps_it() {
+        let rules = SandboxRules::for_profile(SandboxProfile::Strict, &paths());
+        let mut rules = rules;
+        rules.child_env = vec![("MCP_TOKEN".into(), "s3cret".into())];
+        let args = rules.bwrap_args();
+
+        let clear = args
+            .iter()
+            .position(|arg| arg == "--clearenv")
+            .expect("the profile clears the environment");
+        let set = args
+            .iter()
+            .position(|arg| arg == "MCP_TOKEN")
+            .expect("the declared variable must be emitted");
+        assert!(
+            set > clear,
+            "a declared variable must follow --clearenv or bubblewrap drops it: {args:?}"
+        );
+        assert_eq!(args[set - 1], "--setenv");
+        assert_eq!(args[set + 1], "s3cret");
+    }
+
+    #[test]
+    fn declared_child_env_reaches_the_command_when_scrubbing() {
+        let mut cmd = Command::new("sh");
+        let sandbox = literal_sandbox(SandboxProfile::Strict, SandboxMechanism::Bubblewrap, None)
+            .with_child_env(vec![("MCP_TOKEN".to_string(), "s3cret".to_string())]);
+        sandbox.apply_scrubbed_env(&mut cmd, Path::new("/work/project"));
+
+        let value = cmd
+            .get_envs()
+            .find(|(key, _)| *key == "MCP_TOKEN")
+            .and_then(|(_, value)| value)
+            .map(|value| value.to_string_lossy().into_owned());
+        assert_eq!(
+            value.as_deref(),
+            Some("s3cret"),
+            "a declared variable must survive env_clear"
+        );
+    }
+
+    #[test]
+    fn declared_child_env_shadows_an_inherited_allowlist_name() {
+        // PATH is always in the allowlist, so declaring it proves the caller's value is emitted
+        // after the inherited one and therefore wins.
+        let mut rules = SandboxRules::for_profile(SandboxProfile::Strict, &paths());
+        rules.child_env = vec![("PATH".into(), "/declared/bin".into())];
+        let args = rules.bwrap_args();
+
+        let last = args
+            .windows(3)
+            .filter(|window| window[0] == "--setenv" && window[1] == "PATH")
+            .next_back()
+            .expect("PATH is forwarded to the child");
+        assert_eq!(
+            last[2], "/declared/bin",
+            "the declared value must be the final --setenv for that name: {args:?}"
+        );
     }
 
     #[test]
