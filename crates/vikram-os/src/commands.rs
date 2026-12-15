@@ -250,10 +250,10 @@ pub async fn doctor_with_fixes(rt: &AppRuntime, pre_fixes: &[String]) -> Result<
     println!("────────────────────────────────────────────────────────────");
 
     if !openai && !anthropic && !nvidia && !active_home {
-        return Err(OsError::Config(
-            "no provider configured: set OPENAI_API_KEY, ANTHROPIC_API_KEY, or NVIDIA_API_KEY"
-                .to_owned(),
-        ));
+        println!(
+            "status        : WARN no provider configured: set OPENAI_API_KEY, ANTHROPIC_API_KEY, or NVIDIA_API_KEY"
+        );
+        return Ok(());
     }
     println!("status        : OK");
     Ok(())

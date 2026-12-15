@@ -188,7 +188,7 @@ async fn tool_registry_deferred_tools_are_opt_in() {
 }
 
 #[test]
-fn doctor_fails_clearly_without_credentials() {
+fn doctor_warns_without_credentials_but_exits_zero() {
     let dir = tempfile::TempDir::new().unwrap();
     let empty_home = dir.path().join("empty-vikram-home");
     std::fs::create_dir_all(&empty_home).unwrap();
@@ -206,15 +206,45 @@ fn doctor_fails_clearly_without_credentials() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        !output.status.success(),
-        "doctor should fail without a provider"
+        output.status.success(),
+        "doctor should exit 0 (WARN) when only the provider is missing: {stderr}"
     );
     assert!(
-        stderr.contains("no provider configured"),
-        "unexpected stderr: {stderr}"
+        stdout.contains("WARN no provider configured"),
+        "expected WARN status line: {stdout}"
+    );
+    assert!(
+        !stderr.contains("error:"),
+        "WARN path must not print an error: {stderr}"
     );
     assert!(stdout.contains("sqlite wal"), "doctor ran: {stdout}");
     assert!(stdout.contains("core tools"), "doctor ran: {stdout}");
+}
+
+#[test]
+fn cli_doctor_exits_one_on_real_failure() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let data_file = dir.path().join("not-a-directory");
+    std::fs::write(&data_file, b"x").unwrap();
+    let output = Command::new(BIN)
+        .arg("--workspace")
+        .arg(dir.path())
+        .arg("--data-dir")
+        .arg(&data_file)
+        .arg("doctor")
+        .env("VIKRAM_HOME", dir.path().join("home"))
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("NVIDIA_API_KEY")
+        .output()
+        .expect("binary runs");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "doctor should exit non-zero on a real failure (data-dir is a file)"
+    );
+    assert!(stderr.contains("error:"), "unexpected stderr: {stderr}");
 }
 
 #[test]
