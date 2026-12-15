@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::debug;
 use vikram_kernel::{
     BlackboardTuple, CapabilityLease, EntityType, EventBus, EventMsg, KernelStore,
-    RegistryChangeKind, SharedBeliefStore, now_ms,
+    RegistryChangeKind, SharedBeliefStore, TurnOutcome, now_ms,
 };
 use vikram_loop::{
     Provider, Tool, ToolContext, ToolEffectClass, ToolError, ToolOutput, ToolRegistry,
@@ -455,7 +455,11 @@ impl Tool for BotRunTool {
 
         let body = serde_json::to_string_pretty(&result)
             .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
-        Ok(ToolOutput::ok(body))
+        if result.outcome == TurnOutcome::Completed {
+            Ok(ToolOutput::ok(body))
+        } else {
+            Ok(ToolOutput::error(body))
+        }
     }
 }
 

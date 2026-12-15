@@ -878,7 +878,11 @@ impl Tool for SubagentSpawnTool {
 
         let body = serde_json::to_string_pretty(&result)
             .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
-        Ok(ToolOutput::ok(body))
+        if result.outcome == TurnOutcome::Completed {
+            Ok(ToolOutput::ok(body))
+        } else {
+            Ok(ToolOutput::error(body))
+        }
     }
 }
 
