@@ -50,6 +50,9 @@ pub enum HiveError {
     #[error("git command `{command}` failed: {stderr}")]
     Git { command: String, stderr: String },
 
+    #[error("sandbox refused `{command}`: {reason}")]
+    SandboxRefused { command: String, reason: String },
+
     #[error("merge conflict on branch `{branch}`: {detail}")]
     MergeConflict { branch: String, detail: String },
 

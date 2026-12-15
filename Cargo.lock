@@ -8190,6 +8190,7 @@ dependencies = [
  "uuid",
  "vikram-kernel",
  "vikram-loop",
+ "vikram-sandbox",
  "vikram-tools",
 ]
 

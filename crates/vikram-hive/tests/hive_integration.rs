@@ -20,6 +20,7 @@ use vikram_loop::{
     ScriptedResponse, StopReason, Tool, ToolCall, ToolContext, ToolEffectClass, ToolRegistry,
     locks::FileStampTracker, locks::PathLockTable,
 };
+use vikram_sandbox::SandboxProfile;
 use vikram_tools::{FsReadTool, FsWriteTool};
 
 fn init_temp_git_repo() -> TempDir {
@@ -300,6 +301,7 @@ async fn subagent_runs_on_loop_in_isolated_worktree_and_returns_cas_artifact() {
             store.clone(),
             bus.clone(),
             belief.clone(),
+            SandboxProfile::Off,
             CancellationToken::new(),
         )
         .await
@@ -339,6 +341,7 @@ async fn subagent_runs_on_loop_in_isolated_worktree_and_returns_cas_artifact() {
         registry,
         bus,
         belief,
+        SandboxProfile::Off,
     );
     let spawn_out = vikram_loop::Tool::execute(
         &spawn_tool,
@@ -475,6 +478,7 @@ async fn bot_persists_in_store_and_executes_reusably_with_scoped_lease() {
             store.clone(),
             bus.clone(),
             belief.clone(),
+            SandboxProfile::Off,
             CancellationToken::new(),
         )
         .await
@@ -483,7 +487,13 @@ async fn bot_persists_in_store_and_executes_reusably_with_scoped_lease() {
     assert!(!repo_root.join("hacked.txt").exists());
 
     // Invoke second time via BotRunTool
-    let bot_run_tool = BotRunTool::new(Arc::new(provider.clone()), tool_reg.clone(), bus, belief);
+    let bot_run_tool = BotRunTool::new(
+        Arc::new(provider.clone()),
+        tool_reg.clone(),
+        bus,
+        belief,
+        SandboxProfile::Off,
+    );
     let run2_out = vikram_loop::Tool::execute(
         &bot_run_tool,
         serde_json::json!({
@@ -835,6 +845,7 @@ async fn hive_connects_bots_and_subagents_merges_parallel_worktrees_rolls_back_b
             bus,
             belief,
             &BadMarkerWorkspaceCheck,
+            SandboxProfile::Off,
             CancellationToken::new(),
         )
         .await
@@ -875,7 +886,7 @@ async fn hive_connects_bots_and_subagents_merges_parallel_worktrees_rolls_back_b
     }
 
     // Verify SerialMergeIntegrator rolls back cleanly on git merge conflict as well
-    let integrator = SerialMergeIntegrator::new();
+    let integrator = SerialMergeIntegrator::new(SandboxProfile::Off);
     let head_before_conflict = String::from_utf8_lossy(
         &StdCommand::new("git")
             .arg("-C")
@@ -1036,7 +1047,7 @@ async fn integrator_refuses_dirty_repo_without_clobbering_uncommitted_files() {
     std::fs::write(repo_root.join("README.md"), "# Uncommitted User Edit\n").unwrap();
     std::fs::write(repo_root.join("scratch_notes.txt"), "do not lose me\n").unwrap();
 
-    let integrator = SerialMergeIntegrator::new();
+    let integrator = SerialMergeIntegrator::new(SandboxProfile::Off);
     let err = integrator
         .merge_branch(repo_root, "main", "candidate", &BadMarkerWorkspaceCheck)
         .await
@@ -1082,8 +1093,11 @@ async fn command_workspace_check_executes_real_command_in_repo_root() {
     };
 
     // Passing check: test -f README.md runs in repo_root
-    let pass_check =
-        CommandWorkspaceCheck::new("sh", vec!["-c".to_owned(), "test -f README.md".to_owned()]);
+    let pass_check = CommandWorkspaceCheck::new(
+        "sh",
+        vec!["-c".to_owned(), "test -f README.md".to_owned()],
+        SandboxProfile::Off,
+    );
     pass_check.verify(repo_root).await.unwrap();
 
     // Failing check triggers rollback in SerialMergeIntegrator
@@ -1107,8 +1121,9 @@ async fn command_workspace_check_executes_real_command_in_repo_root() {
     let fail_check = CommandWorkspaceCheck::new(
         "sh",
         vec!["-c".to_owned(), "test -f must_exist.txt".to_owned()],
+        SandboxProfile::Off,
     );
-    let err = SerialMergeIntegrator::new()
+    let err = SerialMergeIntegrator::new(SandboxProfile::Off)
         .merge_branch(repo_root, "main", "cand-fail", &fail_check)
         .await
         .unwrap_err();
@@ -1344,6 +1359,7 @@ async fn hive_rolls_back_target_branch_on_verifier_reject_and_skips_empty_diff()
             bus.clone(),
             belief.clone(),
             &BadMarkerWorkspaceCheck,
+            SandboxProfile::Off,
             CancellationToken::new(),
         )
         .await
@@ -1410,6 +1426,7 @@ async fn hive_rolls_back_target_branch_on_verifier_reject_and_skips_empty_diff()
             bus,
             belief,
             &BadMarkerWorkspaceCheck,
+            SandboxProfile::Off,
             CancellationToken::new(),
         )
         .await
@@ -1518,6 +1535,7 @@ async fn hive_confines_bot_task_to_task_writable_paths_and_classifies_bot_run_mu
         tool_reg.clone(),
         bus.clone(),
         belief.clone(),
+        SandboxProfile::Off,
     );
     assert_eq!(
         bot_run_tool.effect_class(&serde_json::json!({
@@ -1664,6 +1682,7 @@ async fn hive_confines_bot_task_to_task_writable_paths_and_classifies_bot_run_mu
             bus,
             belief,
             &BadMarkerWorkspaceCheck,
+            SandboxProfile::Off,
             CancellationToken::new(),
         )
         .await
@@ -1743,6 +1762,7 @@ async fn subagent_worktree_maps_subdir_parent_lease_and_lives_outside_dot_git() 
             store.clone(),
             bus.clone(),
             belief.clone(),
+            SandboxProfile::Off,
             CancellationToken::new(),
         )
         .await
@@ -1772,6 +1792,7 @@ async fn subagent_worktree_maps_subdir_parent_lease_and_lives_outside_dot_git() 
             store.clone(),
             bus,
             belief,
+            SandboxProfile::Off,
             CancellationToken::new(),
         )
         .await

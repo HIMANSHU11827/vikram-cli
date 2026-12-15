@@ -620,7 +620,11 @@ async fn e2e_full_four_plane_hive_presence_memory_and_gateway() {
         )
         .unwrap();
 
-    let check = CommandWorkspaceCheck::new("cargo", vec!["check".into(), "--quiet".into()]);
+    let check = CommandWorkspaceCheck::new(
+        "cargo",
+        vec!["check".into(), "--quiet".into()],
+        app.sandbox_profile,
+    );
     let report = HiveOrchestrator
         .execute(
             &hive,
@@ -635,6 +639,7 @@ async fn e2e_full_four_plane_hive_presence_memory_and_gateway() {
             app.bus.clone(),
             app.belief.clone(),
             &check,
+            app.sandbox_profile,
             CancellationToken::new(),
         )
         .await

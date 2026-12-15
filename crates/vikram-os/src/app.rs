@@ -158,12 +158,14 @@ impl VikramOsApp {
             Arc::clone(&registry),
             bus.clone(),
             belief.clone(),
+            sandbox_profile,
         )));
         registry.register_core(Arc::new(SubagentSpawnTool::new(
             Arc::clone(&provider),
             Arc::clone(&registry),
             bus.clone(),
             belief.clone(),
+            sandbox_profile,
         )));
         registry.register_core(Arc::new(HiveMessageTool));
         registry.register_core(Arc::new(HiveStatusTool));

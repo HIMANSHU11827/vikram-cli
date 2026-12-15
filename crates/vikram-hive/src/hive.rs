@@ -26,6 +26,7 @@ use vikram_kernel::{
 use vikram_loop::{
     Provider, Tool, ToolContext, ToolEffectClass, ToolError, ToolOutput, ToolRegistry,
 };
+use vikram_sandbox::SandboxProfile;
 
 pub const HIVES_SPACE: &str = "hives";
 const HIVE_KIND: &str = "hive_definition";
@@ -311,6 +312,7 @@ impl HiveOrchestrator {
         bus: EventBus,
         belief_store: SharedBeliefStore,
         workspace_check: &dyn WorkspaceCheck,
+        sandbox_profile: SandboxProfile,
         cancel: CancellationToken,
     ) -> Result<HiveMissionReport> {
         graph.validate_acyclic()?;
@@ -330,22 +332,25 @@ impl HiveOrchestrator {
         hive_registry.save_hive(hive).await?;
         hive_registry.save_graph_status(&hive.id, graph).await?;
 
-        let wt_mgr = GitWorktreeManager;
+        let wt_mgr = GitWorktreeManager::new(sandbox_profile);
         let current_branch = wt_mgr.current_branch(repo_root).await?;
         if current_branch != target_branch {
-            let status = crate::worktree::run_git(repo_root, &["status", "--porcelain"]).await?;
+            let status =
+                crate::worktree::run_git(sandbox_profile, repo_root, &["status", "--porcelain"])
+                    .await?;
             if !status.trim().is_empty() {
                 return Err(HiveError::DirtyWorkspace(format!(
                     "refusing to switch from `{current_branch}` to `{target_branch}` in dirty workspace `{}`",
                     repo_root.display()
                 )));
             }
-            crate::worktree::run_git(repo_root, &["checkout", target_branch]).await?;
+            crate::worktree::run_git(sandbox_profile, repo_root, &["checkout", target_branch])
+                .await?;
         }
         let base_head = wt_mgr.current_head(repo_root).await?;
 
         let lease_registry = PathLeaseRegistry::new(store.clone());
-        let integrator = SerialMergeIntegrator::new();
+        let integrator = SerialMergeIntegrator::new(sandbox_profile);
         let mut task_reports = Vec::new();
         let mut merged_branches = Vec::new();
 
@@ -448,6 +453,7 @@ impl HiveOrchestrator {
                                                 st,
                                                 bs,
                                                 bf,
+                                                sandbox_profile,
                                                 cn,
                                             )
                                             .await
@@ -478,6 +484,7 @@ impl HiveOrchestrator {
                                                 st,
                                                 bs,
                                                 bf,
+                                                sandbox_profile,
                                                 cn,
                                             )
                                             .await
@@ -612,8 +619,12 @@ impl HiveOrchestrator {
                 )
                 .await?;
             if matches!(v, Verdict::Reject { .. }) {
-                let status =
-                    crate::worktree::run_git(repo_root, &["status", "--porcelain"]).await?;
+                let status = crate::worktree::run_git(
+                    sandbox_profile,
+                    repo_root,
+                    &["status", "--porcelain"],
+                )
+                .await?;
                 if !status.trim().is_empty() {
                     return Err(HiveError::DirtyWorkspace(format!(
                         "refusing to roll back `{target_branch}` to `{base_head}` in dirty workspace `{}`:\n{}",
@@ -623,9 +634,19 @@ impl HiveOrchestrator {
                 }
                 let cur_branch = wt_mgr.current_branch(repo_root).await?;
                 if cur_branch != target_branch {
-                    crate::worktree::run_git(repo_root, &["checkout", target_branch]).await?;
+                    crate::worktree::run_git(
+                        sandbox_profile,
+                        repo_root,
+                        &["checkout", target_branch],
+                    )
+                    .await?;
                 }
-                crate::worktree::run_git(repo_root, &["reset", "--hard", &base_head]).await?;
+                crate::worktree::run_git(
+                    sandbox_profile,
+                    repo_root,
+                    &["reset", "--hard", &base_head],
+                )
+                .await?;
                 final_head = wt_mgr.current_head(repo_root).await?;
                 warn!(
                     hive_id = %hive.id,
@@ -728,6 +749,7 @@ pub struct SubagentSpawnTool {
     registry: Arc<ToolRegistry>,
     bus: EventBus,
     belief_store: SharedBeliefStore,
+    sandbox_profile: SandboxProfile,
 }
 
 impl std::fmt::Debug for SubagentSpawnTool {
@@ -737,18 +759,21 @@ impl std::fmt::Debug for SubagentSpawnTool {
 }
 
 impl SubagentSpawnTool {
-    /// Creates a `subagent.spawn` tool backed by `provider`, `registry`, `bus`, and `belief_store`.
+    /// Creates a `subagent.spawn` tool backed by `provider`, `registry`, `bus`, and
+    /// `belief_store`, whose worktree `git` calls are gated by `sandbox_profile`.
     pub fn new(
         provider: Arc<dyn Provider>,
         registry: Arc<ToolRegistry>,
         bus: EventBus,
         belief_store: SharedBeliefStore,
+        sandbox_profile: SandboxProfile,
     ) -> Self {
         Self {
             provider,
             registry,
             bus,
             belief_store,
+            sandbox_profile,
         }
     }
 }
@@ -871,6 +896,7 @@ impl Tool for SubagentSpawnTool {
                 ctx.store,
                 self.bus.clone(),
                 self.belief_store.clone(),
+                self.sandbox_profile,
                 ctx.cancel,
             )
             .await

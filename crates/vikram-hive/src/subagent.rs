@@ -19,6 +19,7 @@ use vikram_loop::{
     ChatMessage, ContextAssembler, FileStampTracker, LcmManager, PathLockTable, PromptCacheGuard,
     Provider, ToolRegistry, TurnContext, TurnPolicyConfig, run_turn,
 };
+use vikram_sandbox::SandboxProfile;
 
 /// Specification for an ephemeral one-shot Subagent worker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +61,7 @@ impl SubagentRunner {
         store: KernelStore,
         bus: EventBus,
         belief_store: SharedBeliefStore,
+        sandbox_profile: SandboxProfile,
         cancel: CancellationToken,
     ) -> Result<SubagentResult> {
         let model_note = spec
@@ -89,6 +91,7 @@ impl SubagentRunner {
             store,
             bus,
             belief_store,
+            sandbox_profile,
             cancel,
         })
         .await
@@ -112,6 +115,7 @@ pub(crate) struct AgentTurnRequest<'a> {
     pub store: KernelStore,
     pub bus: EventBus,
     pub belief_store: SharedBeliefStore,
+    pub sandbox_profile: SandboxProfile,
     pub cancel: CancellationToken,
 }
 
@@ -126,7 +130,7 @@ pub(crate) async fn execute_agent_turn(req: AgentTurnRequest<'_>) -> Result<Suba
     let run_uuid = Uuid::new_v4();
     let session_id = format!("{}-{safe_name}-{run_uuid}", req.kind_label);
 
-    let wt_mgr = GitWorktreeManager;
+    let wt_mgr = GitWorktreeManager::new(req.sandbox_profile);
     let worktree_dir = canonical_or_normalized(&std::env::temp_dir())
         .join("vikram-worktrees")
         .join(run_uuid.to_string());

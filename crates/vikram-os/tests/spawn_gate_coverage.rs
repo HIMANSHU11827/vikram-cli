@@ -43,31 +43,13 @@ const SPAWN_MARKER: &str = "Command::new(";
 
 /// Functions that spawn without the gate, with the reason. Removing an entry requires gating the
 /// function.
-const PENDING_GATE: &[(&str, &str)] = &[
-    (
-        "crates/vikram-hive/src/integrator.rs::CommandWorkspaceCheck::verify",
-        "hive runs integrator checks without a sandbox handle",
-    ),
-    (
-        "crates/vikram-hive/src/worktree.rs::GitWorktreeManager::delete_branch_if_exists",
-        "hive crate has no sandbox handle yet",
-    ),
-    (
-        "crates/vikram-hive/src/worktree.rs::run_git",
-        "hive crate has no sandbox handle yet",
-    ),
-    (
-        "crates/vikram-hive/src/worktree.rs::git_config_present",
-        "hive crate has no sandbox handle yet",
-    ),
-    (
-        "crates/vikram-mcp/src/client.rs::establish",
-        "v1-only crate: built for vikram-cli/vikram-runtime, not linked by v2. Its v2 \
+const PENDING_GATE: &[(&str, &str)] = &[(
+    "crates/vikram-mcp/src/client.rs::establish",
+    "v1-only crate: built for vikram-cli/vikram-runtime, not linked by v2. Its v2 \
          replacement is gated in os/mcp_client.rs::spawn_stdio_server. Kept in SCANNED_CRATES \
          so a future v2 dependency on vikram-mcp fails this test instead of inheriting an \
          ungated spawner.",
-    ),
-];
+)];
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

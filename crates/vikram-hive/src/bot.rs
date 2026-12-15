@@ -17,6 +17,7 @@ use vikram_kernel::{
 use vikram_loop::{
     Provider, Tool, ToolContext, ToolEffectClass, ToolError, ToolOutput, ToolRegistry,
 };
+use vikram_sandbox::SandboxProfile;
 
 pub const BOTS_SPACE: &str = "bots";
 const BOT_KIND: &str = "bot_definition";
@@ -167,6 +168,7 @@ impl BotRunner {
         store: KernelStore,
         bus: EventBus,
         belief_store: SharedBeliefStore,
+        sandbox_profile: SandboxProfile,
         cancel: CancellationToken,
     ) -> Result<SubagentResult> {
         self.run_bot_scoped(
@@ -182,6 +184,7 @@ impl BotRunner {
             store,
             bus,
             belief_store,
+            sandbox_profile,
             cancel,
         )
         .await
@@ -204,6 +207,7 @@ impl BotRunner {
         store: KernelStore,
         bus: EventBus,
         belief_store: SharedBeliefStore,
+        sandbox_profile: SandboxProfile,
         cancel: CancellationToken,
     ) -> Result<SubagentResult> {
         let bot = BotRegistry::new(store.clone())
@@ -245,6 +249,7 @@ impl BotRunner {
             store,
             bus,
             belief_store,
+            sandbox_profile,
             cancel,
         })
         .await
@@ -344,6 +349,7 @@ pub struct BotRunTool {
     registry: Arc<ToolRegistry>,
     bus: EventBus,
     belief_store: SharedBeliefStore,
+    sandbox_profile: SandboxProfile,
 }
 
 impl std::fmt::Debug for BotRunTool {
@@ -353,18 +359,21 @@ impl std::fmt::Debug for BotRunTool {
 }
 
 impl BotRunTool {
-    /// Creates a `bot.run` tool backed by `provider`, `registry`, `bus`, and `belief_store`.
+    /// Creates a `bot.run` tool backed by `provider`, `registry`, `bus`, and `belief_store`,
+    /// whose worktree `git` calls are gated by `sandbox_profile`.
     pub fn new(
         provider: Arc<dyn Provider>,
         registry: Arc<ToolRegistry>,
         bus: EventBus,
         belief_store: SharedBeliefStore,
+        sandbox_profile: SandboxProfile,
     ) -> Self {
         Self {
             provider,
             registry,
             bus,
             belief_store,
+            sandbox_profile,
         }
     }
 }
@@ -448,6 +457,7 @@ impl Tool for BotRunTool {
                 ctx.store,
                 self.bus.clone(),
                 self.belief_store.clone(),
+                self.sandbox_profile,
                 ctx.cancel,
             )
             .await
