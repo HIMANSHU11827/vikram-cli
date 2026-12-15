@@ -3022,10 +3022,7 @@ pub fn sidebar_click_target(
     items.get(line_idx).and_then(|(_, target)| target.clone())
 }
 
-fn sidebar_viewport_rect_for_inner(
-    inner: Rect,
-    text_line_count: usize,
-) -> Option<(u16, Rect)> {
+fn sidebar_viewport_rect_for_inner(inner: Rect, text_line_count: usize) -> Option<(u16, Rect)> {
     if inner.width == 0 || inner.height <= 2 {
         return None;
     }
@@ -3105,7 +3102,10 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &TuiState) {
         if let Some((used_text_h, vp_rect)) = sidebar_viewport_rect_for_inner(inner, lines.len()) {
             (used_text_h as usize, Some(vp_rect))
         } else {
-            ((lines.len() as u16).min(body_h.saturating_sub(2)) as usize, None)
+            (
+                (lines.len() as u16).min(body_h.saturating_sub(2)) as usize,
+                None,
+            )
         }
     } else {
         (body_h as usize, None)

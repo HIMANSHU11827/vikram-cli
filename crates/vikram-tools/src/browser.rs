@@ -1419,7 +1419,9 @@ impl Tool for BrowserNavigateTool {
             &snapshot.png,
         )
         .await;
-        self.manager.ensure_auto_stream(ctx.session_id.clone()).await;
+        self.manager
+            .ensure_auto_stream(ctx.session_id.clone())
+            .await;
 
         Ok(json_output(json!({
             "url": snapshot.url,
@@ -1541,7 +1543,9 @@ impl Tool for BrowserClickTool {
             &snapshot.png,
         )
         .await;
-        self.manager.ensure_auto_stream(ctx.session_id.clone()).await;
+        self.manager
+            .ensure_auto_stream(ctx.session_id.clone())
+            .await;
 
         Ok(json_output(json!({
             "x": clicked_x,
@@ -1656,7 +1660,9 @@ impl Tool for BrowserTypeTool {
             &snapshot.png,
         )
         .await;
-        self.manager.ensure_auto_stream(ctx.session_id.clone()).await;
+        self.manager
+            .ensure_auto_stream(ctx.session_id.clone())
+            .await;
 
         Ok(json_output(json!({
             "typed_chars": char_count,
@@ -1810,7 +1816,9 @@ impl Tool for BrowserEvalTool {
             .manager
             .with_cdp(false, &ctx.cancel, move |cdp| cdp.eval_value(&expression))
             .await?;
-        self.manager.ensure_auto_stream(ctx.session_id.clone()).await;
+        self.manager
+            .ensure_auto_stream(ctx.session_id.clone())
+            .await;
 
         Ok(json_output(json!({ "result": result })))
     }
@@ -2031,7 +2039,9 @@ impl Tool for BrowserScrollTool {
 
         let artifact_uri =
             record_screenshot_frame(self.manager.bus(), &ctx, &snapshot, &action).await?;
-        self.manager.ensure_auto_stream(ctx.session_id.clone()).await;
+        self.manager
+            .ensure_auto_stream(ctx.session_id.clone())
+            .await;
 
         Ok(json_output(json!({
             "url": snapshot.url,
@@ -2999,7 +3009,9 @@ mod tests {
 
         // Without an EventBus, ensure_auto_stream updates activity but does not start a stream.
         let headless_mgr = BrowserManager::new(None);
-        headless_mgr.ensure_auto_stream("ses-no-bus".to_owned()).await;
+        headless_mgr
+            .ensure_auto_stream("ses-no-bus".to_owned())
+            .await;
         assert!(headless_mgr.last_activity.load(Ordering::Relaxed) > 0);
         assert_eq!(headless_mgr.stream_status().await, (false, None));
 

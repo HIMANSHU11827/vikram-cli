@@ -5061,14 +5061,8 @@ And a compact summary:
             modal_txt.contains("Live Desktop — Desktop Screen"),
             "modal:\n{modal_txt}"
         );
-        assert!(
-            modal_txt.contains("p protocol"),
-            "modal:\n{modal_txt}"
-        );
-        assert!(
-            modal_txt.contains("+/- zoom"),
-            "modal:\n{modal_txt}"
-        );
+        assert!(modal_txt.contains("p protocol"), "modal:\n{modal_txt}");
+        assert!(modal_txt.contains("+/- zoom"), "modal:\n{modal_txt}");
 
         // `p` cycles graphics protocol inside modal.
         state.handle_key(key(KeyCode::Char('p')), 140);

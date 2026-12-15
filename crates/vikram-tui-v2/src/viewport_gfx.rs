@@ -1,8 +1,8 @@
 //! High-resolution terminal graphics support (`Sixel`, `Kitty`, `iTerm2`, and `Halfblocks`)
 //! backed by `ratatui-image` and `image`.
 
-use image::{DynamicImage, ImageBuffer, Rgb};
 use image::imageops::FilterType;
+use image::{DynamicImage, ImageBuffer, Rgb};
 use ratatui::layout::Size;
 use ratatui_image::Resize;
 use ratatui_image::picker::{Picker, ProtocolType};
