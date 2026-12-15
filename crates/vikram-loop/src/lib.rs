@@ -5,6 +5,7 @@ pub mod ask_user;
 pub mod context;
 pub mod coordinator;
 pub mod locks;
+pub mod permissions;
 pub mod policy;
 pub mod provider;
 pub mod step;
