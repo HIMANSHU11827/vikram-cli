@@ -806,6 +806,90 @@ async fn main() {
                 Vec::new()
             };
 
+            // Run commands execute on the NEW loop's full wiring (VikramOsApp:
+            // full tool registry incl. bot/hive/memory/cron/MCP tools, coordinator,
+            // hooks, verify runner) — not the lean AppRuntime registry. CRUD/info
+            // commands below stay on AppRuntime and keep working without credentials.
+            let full_run_cmd = matches!(
+                &other_cmd,
+                Command::Subagent { .. }
+                    | Command::Bot {
+                        cmd: BotCommand::Run { .. }
+                    }
+                    | Command::Hive {
+                        cmd: HiveCommand::Run { .. }
+                    }
+            );
+            if full_run_cmd {
+                let (provider, _, _) = match resolve_provider(
+                    cli.provider.as_deref(),
+                    cli.model.as_deref(),
+                    cli.base_url.as_deref(),
+                ) {
+                    Ok(v) => v,
+                    Err(err) => exit_with(err),
+                };
+                let app = match VikramOsApp::open_with_options(
+                    &cli.workspace,
+                    &data_dir,
+                    provider,
+                    sandbox,
+                    cli.allow_code_mode,
+                    TurnPolicyConfig::default(),
+                    Some(std::sync::Arc::new(CargoCheckRunner::new())),
+                )
+                .await
+                {
+                    Ok(app) => app,
+                    Err(err) => exit_with(err),
+                };
+                let result = match other_cmd {
+                    Command::Subagent {
+                        objective,
+                        name,
+                        worktree,
+                        max_steps,
+                    } => commands::subagent(&app, &name, &objective, worktree, max_steps).await,
+                    Command::Bot {
+                        cmd:
+                            BotCommand::Run {
+                                name,
+                                objective,
+                                worktree,
+                                max_steps,
+                            },
+                    } => commands::bot_run(&app, &name, &objective, worktree, max_steps).await,
+                    Command::Hive {
+                        cmd:
+                            HiveCommand::Run {
+                                name,
+                                acceptance,
+                                tasks,
+                                deps,
+                                target_branch,
+                                no_verify,
+                            },
+                    } => {
+                        commands::hive_run(
+                            &app,
+                            &name,
+                            &acceptance,
+                            &tasks,
+                            &deps,
+                            &target_branch,
+                            !no_verify,
+                        )
+                        .await
+                    }
+                    _ => Ok(()),
+                };
+                app.shutdown().await;
+                if let Err(err) = result {
+                    exit_with(err);
+                }
+                return;
+            }
+
             let mut opts = RuntimeOptions::new(cli.workspace.clone(), data_dir);
             let needs_model_override = matches!(
                 &other_cmd,
@@ -834,12 +918,8 @@ async fn main() {
 
             let result = match other_cmd {
                 Command::Doctor { .. } => commands::doctor_with_fixes(&runtime, &pre_fixes).await,
-                Command::Subagent {
-                    objective,
-                    name,
-                    worktree,
-                    max_steps,
-                } => commands::subagent(&runtime, &name, &objective, worktree, max_steps).await,
+                // handled by the full-run VikramOsApp path above; unreachable here
+                Command::Subagent { .. } => Ok(()),
                 Command::Bot { cmd } => match cmd {
                     BotCommand::List => commands::bot_list(&runtime).await,
                     BotCommand::Create {
@@ -849,12 +929,8 @@ async fn main() {
                         model,
                         tools,
                     } => commands::bot_create(&runtime, &name, &role, &soul, model, tools).await,
-                    BotCommand::Run {
-                        name,
-                        objective,
-                        worktree,
-                        max_steps,
-                    } => commands::bot_run(&runtime, &name, &objective, worktree, max_steps).await,
+                    // handled by the full-run VikramOsApp path above; unreachable here
+                    BotCommand::Run { .. } => Ok(()),
                     BotCommand::Delete { name } => commands::bot_delete(&runtime, &name).await,
                 },
                 Command::Hive { cmd } => match cmd {
@@ -865,25 +941,8 @@ async fn main() {
                         members,
                     } => commands::hive_create(&runtime, &name, &description, &members).await,
                     HiveCommand::Status { name } => commands::hive_show(&runtime, &name).await,
-                    HiveCommand::Run {
-                        name,
-                        acceptance,
-                        tasks,
-                        deps,
-                        target_branch,
-                        no_verify,
-                    } => {
-                        commands::hive_run(
-                            &runtime,
-                            &name,
-                            &acceptance,
-                            &tasks,
-                            &deps,
-                            &target_branch,
-                            !no_verify,
-                        )
-                        .await
-                    }
+                    // handled by the full-run VikramOsApp path above; unreachable here
+                    HiveCommand::Run { .. } => Ok(())
                 },
                 Command::Presence {
                     utterance,

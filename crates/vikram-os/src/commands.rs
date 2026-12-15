@@ -888,7 +888,7 @@ fn print_status(belief: &vikram_kernel::SharedBeliefStore) {
 
 /// Runs one ephemeral subagent on the same `vikram-loop` engine.
 pub async fn subagent(
-    rt: &AppRuntime,
+    app: &VikramOsApp,
     name: &str,
     objective: &str,
     use_worktree: bool,
@@ -899,23 +899,23 @@ pub async fn subagent(
         objective: objective.to_owned(),
         model_hint: None,
         allowed_tools: None,
-        writable_roots: vec![rt.workspace_root.clone()],
+        writable_roots: vec![app.workspace_root.clone()],
         use_worktree,
         max_steps,
     };
 
-    let provider = rt.require_provider()?;
-    let pump = EventPump::spawn(rt.bus.subscribe(), EventRenderer::new(true));
+    let provider = app.provider.clone();
+    let pump = EventPump::spawn(app.bus.subscribe(), EventRenderer::new(true));
     let result = SubagentRunner
         .run(
             &spec,
-            &rt.lease,
-            &rt.workspace_root,
+            &app.root_lease,
+            &app.workspace_root,
             provider.as_ref(),
-            rt.registry.clone(),
-            rt.store.clone(),
-            rt.bus.clone(),
-            rt.belief.clone(),
+            app.registry.clone(),
+            app.store.clone(),
+            app.bus.clone(),
+            app.belief.clone(),
             CancellationToken::new(),
         )
         .await?;
@@ -1020,27 +1020,27 @@ pub async fn bot_delete(rt: &AppRuntime, name: &str) -> Result<()> {
 }
 
 pub async fn bot_run(
-    rt: &AppRuntime,
+    app: &VikramOsApp,
     name: &str,
     objective: &str,
     use_worktree: bool,
     max_steps: u32,
 ) -> Result<()> {
-    let provider = rt.require_provider()?;
-    let pump = EventPump::spawn(rt.bus.subscribe(), EventRenderer::new(true));
+    let provider = app.provider.clone();
+    let pump = EventPump::spawn(app.bus.subscribe(), EventRenderer::new(true));
     let result = BotRunner
         .run_bot(
             name,
             objective,
             use_worktree,
             max_steps,
-            &rt.lease,
-            &rt.workspace_root,
+            &app.root_lease,
+            &app.workspace_root,
             provider.as_ref(),
-            rt.registry.clone(),
-            rt.store.clone(),
-            rt.bus.clone(),
-            rt.belief.clone(),
+            app.registry.clone(),
+            app.store.clone(),
+            app.bus.clone(),
+            app.belief.clone(),
             CancellationToken::new(),
         )
         .await?;
@@ -1139,7 +1139,7 @@ pub async fn hive_create(
 }
 
 pub async fn hive_show(rt: &AppRuntime, name: &str) -> Result<()> {
-    let hive = find_hive(rt, name).await?;
+    let hive = find_hive(&rt.store, name).await?;
     println!("hive {} ({})", hive.name, hive.description);
     for member in &hive.members {
         let kind = match &member.kind {
@@ -1165,8 +1165,8 @@ pub async fn hive_show(rt: &AppRuntime, name: &str) -> Result<()> {
     Ok(())
 }
 
-async fn find_hive(rt: &AppRuntime, name: &str) -> Result<HiveDefinition> {
-    let registry = HiveRegistry::new(rt.store.clone());
+async fn find_hive(store: &KernelStore, name: &str) -> Result<HiveDefinition> {
+    let registry = HiveRegistry::new(store.clone());
     let hives = registry.list_hives().await?;
     hives
         .into_iter()
@@ -1177,7 +1177,7 @@ async fn find_hive(rt: &AppRuntime, name: &str) -> Result<HiveDefinition> {
 /// Executes a hive mission. Refuses to run on a dirty repo because the serial merge integrator
 /// mutates the live checkout.
 pub async fn hive_run(
-    rt: &AppRuntime,
+    app: &VikramOsApp,
     name: &str,
     acceptance: &str,
     tasks: &[String],
@@ -1185,10 +1185,10 @@ pub async fn hive_run(
     target_branch: &str,
     with_verify: bool,
 ) -> Result<()> {
-    let hive = find_hive(rt, name).await?;
-    let provider = rt.require_provider()?;
+    let hive = find_hive(&app.store, name).await?;
+    let provider = app.provider.clone();
 
-    ensure_clean_git_worktree(&rt.workspace_root).await?;
+    ensure_clean_git_worktree(&app.workspace_root).await?;
 
     let mut graph = TaskGraph::new();
     for raw in tasks {
@@ -1218,7 +1218,7 @@ pub async fn hive_run(
         graph = rebuild_with_deps(&graph, task.with_depends_on(depends))?;
     }
 
-    let pump = EventPump::spawn(rt.bus.subscribe(), EventRenderer::new(true));
+    let pump = EventPump::spawn(app.bus.subscribe(), EventRenderer::new(true));
     let check: Box<dyn WorkspaceCheck> = if with_verify {
         Box::new(CargoCheckRunner::new())
     } else {
@@ -1230,14 +1230,14 @@ pub async fn hive_run(
             &hive,
             &mut graph,
             acceptance,
-            &rt.lease,
-            &rt.workspace_root,
+            &app.root_lease,
+            &app.workspace_root,
             target_branch,
             provider.as_ref(),
-            rt.registry.clone(),
-            rt.store.clone(),
-            rt.bus.clone(),
-            rt.belief.clone(),
+            app.registry.clone(),
+            app.store.clone(),
+            app.bus.clone(),
+            app.belief.clone(),
             check.as_ref(),
             CancellationToken::new(),
         )
