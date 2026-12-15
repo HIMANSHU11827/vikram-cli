@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -15,9 +15,10 @@ use vikram_kernel::{
 use vikram_loop::{
     ChatMessage, CompletionRequest, ContextAssembler, CoordinatorConfig, HookDecision, LcmManager,
     LoopError, LoopHook, PromptCacheGuard, ProviderEvent, Role, ScriptedItem, ScriptedProvider,
-    ScriptedResponse, SessionCoordinator, StopReason, StreamingToolExecutor, Tool, ToolCall,
-    ToolContext, ToolEffectClass, ToolError, ToolOutput, ToolRegistry, TurnContext,
-    TurnPolicyConfig, TurnPolicyState, load_instruction_ladder, run_step, run_turn,
+    ScriptedResponse, SessionCoordinator, StopChain, StopDecision, StopGate, StopReason,
+    StreamingToolExecutor, Tool, ToolCall, ToolContext, ToolEffectClass, ToolError, ToolOutput,
+    ToolRegistry, TurnContext, TurnPolicyConfig, TurnPolicyState, VerifyResult, VerifyRunner,
+    load_instruction_ladder, run_step, run_turn,
 };
 
 fn permissive_lease(workspace: PathBuf) -> CapabilityLease {
@@ -995,6 +996,85 @@ async fn test_6_stop_chain_vetoes_unverified_edits_and_stuck_detector_guides() {
     );
 
     store.shutdown().await.unwrap();
+}
+
+struct SkippedPassVerifyRunner;
+
+#[async_trait]
+impl VerifyRunner for SkippedPassVerifyRunner {
+    async fn verify(
+        &self,
+        _workspace_root: &Path,
+        edited_paths: &[PathBuf],
+    ) -> Result<VerifyResult, LoopError> {
+        Ok(VerifyResult {
+            passed: true,
+            skipped: true,
+            summary: format!(
+                "skipped verification: no matching checker for {} edited path(s)",
+                edited_paths.len()
+            ),
+        })
+    }
+}
+
+#[tokio::test]
+async fn test_6b_skipped_verification_vetoes_unverified_edits_and_is_not_a_verified_pass() {
+    let dir = TempDir::new().unwrap();
+    let config = TurnPolicyConfig::default();
+    let mut state = TurnPolicyState::from_config(&config);
+    let edited = dir.path().join("README.md");
+    state.unverified_edits.insert(edited.clone());
+
+    let runner = SkippedPassVerifyRunner;
+    let chain = StopChain::new(config.max_vetoes, config.strict_completion);
+
+    let decision = chain
+        .evaluate(
+            "done editing README.md",
+            &mut state,
+            Some(&runner),
+            dir.path(),
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(
+            &decision,
+            StopDecision::Veto {
+                gate: StopGate::UnverifiedEdits,
+                ..
+            }
+        ),
+        "skipped verification must veto at UnverifiedEdits, got: {decision:?}"
+    );
+    assert!(
+        state.unverified_edits.contains(&edited),
+        "skipped verification must not clear unverified edits"
+    );
+    assert!(
+        !state.has_verified_pass,
+        "skipped verification must not set has_verified_pass"
+    );
+
+    state.unverified_edits.clear();
+    let claim_decision = chain
+        .evaluate("All tests pass.", &mut state, Some(&runner), dir.path())
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(
+            &claim_decision,
+            StopDecision::Veto {
+                gate: StopGate::UnverifiedClaim,
+                ..
+            }
+        ),
+        "skipped verification must not satisfy strict completion claims, got: {claim_decision:?}"
+    );
+    assert!(!state.has_verified_pass);
 }
 
 struct BarrierTool {

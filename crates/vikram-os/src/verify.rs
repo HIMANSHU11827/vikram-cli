@@ -47,6 +47,7 @@ impl VerifyRunner for CargoCheckRunner {
         if edited_paths.is_empty() {
             return Ok(VerifyResult {
                 passed: true,
+                skipped: true,
                 summary: "no edited paths to verify".to_owned(),
             });
         }
@@ -125,6 +126,7 @@ impl VerifyRunner for CargoCheckRunner {
 
         Ok(VerifyResult {
             passed: true,
+            skipped: true,
             summary: format!(
                 "skipped verification: no matching checker for {} edited path(s)",
                 edited_paths.len()
@@ -211,16 +213,19 @@ async fn run_verify_cmd(
     match outcome {
         Err(_) => VerifyResult {
             passed: false,
+            skipped: false,
             summary: format!("{label} timed out after {}s", timeout.as_secs()),
         },
         Ok(Err(err)) => VerifyResult {
             passed: false,
+            skipped: false,
             summary: format!("failed to spawn {label}: {err}"),
         },
         Ok(Ok(output)) => {
             if output.status.success() {
                 VerifyResult {
                     passed: true,
+                    skipped: false,
                     summary: format!("{label} passed"),
                 }
             } else {
@@ -233,6 +238,7 @@ async fn run_verify_cmd(
                 };
                 VerifyResult {
                     passed: false,
+                    skipped: false,
                     summary: format!(
                         "{label} failed ({}): {}",
                         output.status,
@@ -274,6 +280,7 @@ mod tests {
             .await
             .unwrap();
         assert!(result.passed);
+        assert!(result.skipped);
         assert!(result.summary.contains("no edited paths"));
     }
 
@@ -285,6 +292,7 @@ mod tests {
             .await
             .unwrap();
         assert!(result.passed);
+        assert!(result.skipped);
         assert!(result.summary.contains("skipped verification"));
     }
 
@@ -303,6 +311,7 @@ mod tests {
             "expected py_compile pass, got: {}",
             pass.summary
         );
+        assert!(!pass.skipped, "executed checker pass must not be skipped");
 
         std::fs::write(&py_file, "def broken(:\n    pass\n").unwrap();
         let fail = VerifyRunner::verify(&runner, dir.path(), &[py_file])

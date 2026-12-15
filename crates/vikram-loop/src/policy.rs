@@ -236,6 +236,9 @@ impl StuckDetector {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyResult {
     pub passed: bool,
+    /// True when no checker actually ran (e.g. no matching checker for the edited
+    /// paths). A skipped result must never count as a verified pass.
+    pub skipped: bool,
     pub summary: String,
 }
 
@@ -312,7 +315,17 @@ impl StopChain {
             let edited: Vec<PathBuf> = state.unverified_edits.iter().cloned().collect();
             if let Some(runner) = verify_runner {
                 let res = runner.verify(workspace_root, &edited).await?;
-                if res.passed {
+                if res.passed && res.skipped {
+                    let reason = format!(
+                        "verification was skipped (no checker ran): {}",
+                        res.summary
+                    );
+                    state.record_veto(reason.clone());
+                    return Ok(StopDecision::Veto {
+                        gate: StopGate::UnverifiedEdits,
+                        reason,
+                    });
+                } else if res.passed {
                     state.unverified_edits.clear();
                     state.has_verified_pass = true;
                 } else {
