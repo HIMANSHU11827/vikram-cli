@@ -2010,8 +2010,13 @@ pub async fn mcp_call(rt: &AppRuntime, server: &str, tool: &str, input: &str) ->
             "MCP server `{server}` is not configured in .vikram/mcp.json or ~/.vikram/mcp.json"
         )));
     }
-    let mgr =
-        crate::mcp_client::McpClientManager::connect_configs(target_configs, &rt.registry).await;
+    let mgr = crate::mcp_client::McpClientManager::connect_configs(
+        target_configs,
+        &rt.registry,
+        rt.sandbox,
+        &rt.workspace_root,
+    )
+    .await;
     if let Some(st) = mgr.statuses.first()
         && let Some(err) = &st.error
     {
@@ -2036,7 +2041,13 @@ pub async fn mcp_list(rt: &AppRuntime) -> Result<()> {
         println!("no external MCP servers configured in .vikram/mcp.json or ~/.vikram/mcp.json");
         return Ok(());
     }
-    let mgr = crate::mcp_client::McpClientManager::connect_configs(configs, &rt.registry).await;
+    let mgr = crate::mcp_client::McpClientManager::connect_configs(
+        configs,
+        &rt.registry,
+        rt.sandbox,
+        &rt.workspace_root,
+    )
+    .await;
     for st in &mgr.statuses {
         match &st.error {
             Some(err) => println!("{}\t{}\ttools=0\terror={}", st.name, st.transport_kind, err),

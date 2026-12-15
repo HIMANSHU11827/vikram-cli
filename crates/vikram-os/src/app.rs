@@ -195,8 +195,13 @@ impl VikramOsApp {
         }));
 
         let mcp = Arc::new(
-            McpClientManager::connect_and_register(&workspace_root, home_dir.as_deref(), &registry)
-                .await,
+            McpClientManager::connect_and_register(
+                &workspace_root,
+                home_dir.as_deref(),
+                &registry,
+                sandbox_profile,
+            )
+            .await,
         );
 
         let plugin_host = Arc::new(WasmPluginHost::new());

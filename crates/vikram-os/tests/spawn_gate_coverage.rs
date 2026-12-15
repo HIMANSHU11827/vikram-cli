@@ -56,10 +56,6 @@ const PENDING_GATE: &[(&str, &str)] = &[
         "xdg-open opens the host browser; sandbox rules cannot bind the display/DBus session",
     ),
     (
-        "crates/vikram-os/src/mcp_client.rs::McpClientManager::connect_configs",
-        "stdio spawn happens before the tool layer's sandbox",
-    ),
-    (
         "crates/vikram-tools/src/browser.rs::spawn_browser_session",
         "Chromium needs the host display/DBus session; SandboxRules cannot bind those sockets yet",
     ),

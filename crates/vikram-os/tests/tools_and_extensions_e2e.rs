@@ -814,6 +814,8 @@ for line in sys.stdin:
             },
         }],
         &http_registry,
+        SandboxProfile::Off,
+        std::path::Path::new("."),
     )
     .await;
     assert_eq!(mgr.statuses.len(), 1);

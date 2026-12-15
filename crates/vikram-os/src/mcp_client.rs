@@ -16,6 +16,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 use vikram_loop::{Tool, ToolContext, ToolEffectClass, ToolError, ToolOutput, ToolRegistry};
+use vikram_sandbox::{Sandbox, SandboxProfile};
 
 const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -302,6 +303,49 @@ impl LiveServer {
     }
 }
 
+/// Spawns a stdio MCP server under the runtime's confinement.
+///
+/// The server is third-party code: it gets the sandbox the user selected and only the
+/// environment its own config declares, never the runtime's provider keys. A profile that
+/// cannot be enforced refuses the connection instead of running the server on the host.
+async fn spawn_stdio_server(
+    sandbox_profile: SandboxProfile,
+    workspace_root: &Path,
+    command: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+) -> Result<Arc<LiveServer>, String> {
+    let sandbox =
+        Sandbox::detect_with_profile(sandbox_profile, sandbox_profile.wants_network(), Vec::new())
+            .with_child_env(env.iter().map(|(k, v)| (k.clone(), v.clone())));
+
+    let mut std_cmd = std::process::Command::new(command);
+    std_cmd
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    sandbox
+        .wrap_command_enforced(&mut std_cmd, workspace_root)
+        .map_err(|err| format!("cannot confine `{command}`: {err}"))?;
+    sandbox.apply_scrubbed_env(&mut std_cmd, workspace_root);
+
+    let mut child = Command::from(std_cmd)
+        .spawn()
+        .map_err(|err| format!("failed spawning `{command}`: {err}"))?;
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        return Err("failed capturing stdio pipes".to_owned());
+    };
+    Ok(Arc::new(LiveServer {
+        transport: LiveTransport::Stdio(Arc::new(Mutex::new(StdioConnection {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+        }))),
+        next_id: AtomicU64::new(1),
+    }))
+}
+
 /// Manages active external MCP server connections and shuts down stdio child processes cleanly.
 #[derive(Default)]
 pub struct McpClientManager {
@@ -316,13 +360,22 @@ impl McpClientManager {
         workspace_root: &Path,
         vikram_home: Option<&Path>,
         registry: &ToolRegistry,
+        sandbox_profile: SandboxProfile,
     ) -> Self {
         let configs = load_mcp_configs(workspace_root, vikram_home);
-        Self::connect_configs(configs, registry).await
+        Self::connect_configs(configs, registry, sandbox_profile, workspace_root).await
     }
 
     /// Connects explicit [`McpServerConfig`] entries and registers discovered deferred tools.
-    pub async fn connect_configs(configs: Vec<McpServerConfig>, registry: &ToolRegistry) -> Self {
+    ///
+    /// A stdio server is third-party code, so its process is spawned through the same
+    /// confinement gate as every other child and can be refused outright.
+    pub async fn connect_configs(
+        configs: Vec<McpServerConfig>,
+        registry: &ToolRegistry,
+        sandbox_profile: SandboxProfile,
+        workspace_root: &Path,
+    ) -> Self {
         let mut manager = Self::default();
         if configs.is_empty() {
             return manager;
@@ -344,33 +397,7 @@ impl McpClientManager {
                     next_id: AtomicU64::new(1),
                 })),
                 McpServerTransport::Stdio { command, args, env } => {
-                    let mut cmd = Command::new(&command);
-                    cmd.args(&args)
-                        .envs(&env)
-                        .stdin(Stdio::piped())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::null());
-                    match cmd.spawn() {
-                        Ok(mut child) => {
-                            if let (Some(stdin), Some(stdout)) =
-                                (child.stdin.take(), child.stdout.take())
-                            {
-                                Ok(Arc::new(LiveServer {
-                                    transport: LiveTransport::Stdio(Arc::new(Mutex::new(
-                                        StdioConnection {
-                                            child,
-                                            stdin,
-                                            stdout: BufReader::new(stdout),
-                                        },
-                                    ))),
-                                    next_id: AtomicU64::new(1),
-                                }))
-                            } else {
-                                Err("failed capturing stdio pipes".to_owned())
-                            }
-                        }
-                        Err(err) => Err(format!("failed spawning `{command}`: {err}")),
-                    }
+                    spawn_stdio_server(sandbox_profile, workspace_root, &command, &args, &env).await
                 }
             };
 
@@ -594,6 +621,55 @@ mod tests {
     use vikram_kernel::{CapabilityLease, KernelStore, now_ms};
     use vikram_loop::{FileStampTracker, PathLockTable};
 
+    #[tokio::test]
+    async fn a_stdio_server_sees_only_its_declared_env_and_never_the_provider_key() {
+        unsafe { std::env::set_var("VIKRAM_TEST_PROVIDER_KEY", "sk-do-not-leak") };
+        let mut env = BTreeMap::new();
+        env.insert("MCP_DECLARED".to_string(), "s3cret".to_string());
+
+        let server = spawn_stdio_server(
+            SandboxProfile::Off,
+            Path::new("."),
+            "sh",
+            &[
+                "-c".to_string(),
+                "echo KEY=$VIKRAM_TEST_PROVIDER_KEY; \
+                 echo DECLARED=$MCP_DECLARED; \
+                 echo PATH_SET=${PATH:+yes}"
+                    .to_string(),
+            ],
+            &env,
+        )
+        .await;
+        unsafe { std::env::remove_var("VIKRAM_TEST_PROVIDER_KEY") };
+        let server = server.expect("spawn the probe server");
+
+        let LiveTransport::Stdio(conn) = &server.transport else {
+            panic!("the probe server is stdio");
+        };
+        let mut conn = conn.lock().await;
+        let mut output = String::new();
+        conn.stdout
+            .read_to_string(&mut output)
+            .await
+            .expect("read the probe output");
+        drop(conn);
+        server.shutdown().await;
+
+        assert!(
+            output.contains("KEY=\n") || output.contains("KEY=\r\n"),
+            "the provider key must not reach a third-party server: {output:?}"
+        );
+        assert!(
+            output.contains("DECLARED=s3cret"),
+            "the server's own configured env must arrive: {output:?}"
+        );
+        assert!(
+            output.contains("PATH_SET=yes"),
+            "the allowlist still supplies the basics: {output:?}"
+        );
+    }
+
     #[test]
     fn loads_and_merges_mcp_json_with_workspace_precedence_and_disable_flag() {
         let dir = TempDir::new().unwrap();
@@ -713,6 +789,8 @@ mod tests {
                 },
             }],
             &registry,
+            SandboxProfile::Off,
+            Path::new("."),
         )
         .await;
 
