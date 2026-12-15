@@ -321,9 +321,20 @@ Full design: `docs/v2/04_CONFINEMENT_MODES.md`. Summary the agent must not re-li
 - **Single-gate invariant:** every `Command::new` goes through the sandbox gate. The coverage
   test is **function-level** (`crates/vikram-os/tests/spawn_gate_coverage.rs`, `syn`-parsed);
   `PENDING_GATE` lists remaining debt by `path::fn` and fails when an entry goes stale. Gated:
-  `shell`, `process`, all six git tools (one `run_git`), `tools/verify` git probes,
-  `os/verify` (`CargoCheckRunner`), `os/commands`. Still ungated: `browser`, `computer`, `lsp`,
-  `doc`, `media`, `vikram-mcp/client.rs`, `vikram-hive/{worktree,integrator}.rs`.
+  `shell`, `process`, all six git tools (one `run_git`), `tools/verify` git probes, `doc.read`,
+  `os/verify` (`CargoCheckRunner`), `os/commands`, `os/mcp_client` stdio servers. Still ungated:
+  `browser`, `computer`, `lsp`, `media`, `vikram-mcp/client.rs` (v1-only crate), `vikram-hive/{worktree,integrator}.rs`.
+- **Stdio must be configured *after* `wrap_command*`.** The wrap rebuilds the `Command`
+  (`rewrap`) and `std::process::Command` has no stdio getter, so `stdin`/`stdout`/`stderr` set
+  before the wrap are silently dropped and the child inherits the runtime's descriptors. The
+  failure is silent: a wrapped `unzip` exited 0 with an empty capture; a wrapped MCP server
+  would have written to the terminal instead of its JSON-RPC pipe. `Command::output()` and
+  `status()` mask it by forcing pipes — only manual `spawn()` + `.take()` exposes it.
+  Enforced by `every_wrapped_command_configures_stdio_after_the_wrap`.
+- **A relative workspace root must never reach `--bind`.** `--bind . .` resolves the destination
+  inside the new root, rebinding `/` onto the workspace (`bwrap: execvp sh: No such file or
+  directory`). `rules_for` and `push_bind` absolutise; `a_relative_workspace_root_never_rebinds_the_root`
+  guards it.
 - **A skipped verification is never a pass:** `VerifyRunner` `passed && skipped` vetoes the stop,
   and the hive `WorkspaceCheck` returns an error — a merge cannot be reported verified when no
   checker ran (it used to: `passed` alone was checked).
