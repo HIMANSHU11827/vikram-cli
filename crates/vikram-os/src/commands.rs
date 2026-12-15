@@ -1308,7 +1308,7 @@ impl WorkspaceCheck for SkipCheck {
 async fn ensure_clean_git_worktree(root: &Path, sandbox_profile: SandboxProfile) -> Result<()> {
     let sandbox =
         Sandbox::detect_with_profile(sandbox_profile, sandbox_profile.wants_network(), Vec::new());
-    let mut probe = |args: &[&str]| -> Result<std::process::Command> {
+    let probe = |args: &[&str]| -> Result<std::process::Command> {
         let mut cmd = std::process::Command::new("git");
         cmd.args(args).current_dir(root);
         sandbox

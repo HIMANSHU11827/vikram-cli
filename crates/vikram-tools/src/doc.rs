@@ -12,6 +12,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use vikram_loop::{Tool, ToolContext, ToolEffectClass, ToolError, ToolOutput};
+use vikram_sandbox::{Sandbox, SandboxProfile};
 
 /// Maximum document file size accepted by `doc.read` (16 MiB).
 pub const MAX_DOC_BYTES: u64 = 16 * 1024 * 1024;
@@ -52,8 +53,25 @@ impl DocKind {
 }
 
 /// Reads extracted text from workspace `.pdf`, `.docx`, and `.xlsx` documents (`doc.read`).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct DocReadTool;
+///
+/// The extractors are host programs, so each one runs under the runtime's confinement: a
+/// profile that cannot be enforced refuses the read instead of running `pdftotext` on the host.
+#[derive(Debug, Clone, Copy)]
+pub struct DocReadTool {
+    sandbox_profile: SandboxProfile,
+}
+
+impl DocReadTool {
+    pub fn new(sandbox_profile: SandboxProfile) -> Self {
+        Self { sandbox_profile }
+    }
+}
+
+impl Default for DocReadTool {
+    fn default() -> Self {
+        Self::new(SandboxProfile::default())
+    }
+}
 
 #[async_trait]
 impl Tool for DocReadTool {
@@ -182,10 +200,29 @@ impl Tool for DocReadTool {
             )));
         }
 
+        // One sandbox handle for the whole read: the extractors are host programs.
+        let sandbox = Sandbox::detect_with_profile(
+            self.sandbox_profile,
+            self.sandbox_profile.wants_network(),
+            Vec::new(),
+        );
         let extracted = match kind {
-            DocKind::Pdf => extract_pdf_text(&resolved, &ctx.cancel).await?,
-            DocKind::Docx => extract_docx_text(&resolved, &ctx.cancel).await?,
-            DocKind::Xlsx => extract_xlsx_text(&resolved, sheet.as_deref(), &ctx.cancel).await?,
+            DocKind::Pdf => {
+                extract_pdf_text(&resolved, &sandbox, &ctx.workspace_root, &ctx.cancel).await?
+            }
+            DocKind::Docx => {
+                extract_docx_text(&resolved, &sandbox, &ctx.workspace_root, &ctx.cancel).await?
+            }
+            DocKind::Xlsx => {
+                extract_xlsx_text(
+                    &resolved,
+                    sheet.as_deref(),
+                    &sandbox,
+                    &ctx.workspace_root,
+                    &ctx.cancel,
+                )
+                .await?
+            }
         };
 
         if extracted.trim().is_empty() {
@@ -256,6 +293,8 @@ fn require_helper(program: &str) -> Result<PathBuf, ToolError> {
 async fn run_helper_bytes(
     program: &str,
     args: &[OsString],
+    sandbox: &Sandbox,
+    ws_root: &Path,
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>, ToolError> {
     if cancel.is_cancelled() {
@@ -263,12 +302,31 @@ async fn run_helper_bytes(
     }
 
     let bin = require_helper(program)?;
-    let mut cmd = Command::new(&bin);
-    cmd.args(args)
+    if !sandbox.rules_for(ws_root).allows_read(&bin) {
+        // Refuse before spawning: a doomed helper would surface as an extraction failure and
+        // read like a broken document.
+        return Err(ToolError::CapabilityDenied(format!(
+            "`{program}` resolves to {}, which the `{}` sandbox hides; install it on a system \
+             path (for example /usr/bin) or run with `--sandbox off`",
+            bin.display(),
+            sandbox.profile().as_str()
+        )));
+    }
+    let mut std_cmd = std::process::Command::new(&bin);
+    std_cmd.args(args);
+    sandbox
+        .wrap_command_enforced(&mut std_cmd, ws_root)
+        .map_err(|err| ToolError::CapabilityDenied(format!("`{program}` refused: {err}")))?;
+    sandbox.apply_scrubbed_env(&mut std_cmd, ws_root);
+    // Stdio goes on after `wrap_command_enforced`: wrapping rebuilds the `Command` and stdio has
+    // no getter, so anything configured first is dropped and the helper inherits the runtime's
+    // descriptors — which silently yields an empty capture with a success status.
+    std_cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
+    let mut cmd = Command::from(std_cmd);
+    cmd.kill_on_drop(true);
 
     let mut child = cmd.spawn().map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
@@ -350,13 +408,18 @@ async fn run_helper_bytes(
     Ok(stdout)
 }
 
-async fn extract_pdf_text(path: &Path, cancel: &CancellationToken) -> Result<String, ToolError> {
+async fn extract_pdf_text(
+    path: &Path,
+    sandbox: &Sandbox,
+    ws_root: &Path,
+    cancel: &CancellationToken,
+) -> Result<String, ToolError> {
     let args = [
         OsString::from("-layout"),
         path.as_os_str().to_owned(),
         OsString::from("-"),
     ];
-    let bytes = run_helper_bytes("pdftotext", &args, cancel).await?;
+    let bytes = run_helper_bytes("pdftotext", &args, sandbox, ws_root, cancel).await?;
     let text = String::from_utf8_lossy(&bytes).into_owned();
     Ok(text.replace('\u{c}', "\n\n"))
 }
@@ -364,6 +427,8 @@ async fn extract_pdf_text(path: &Path, cancel: &CancellationToken) -> Result<Str
 async fn unzip_entry(
     path: &Path,
     entry: &str,
+    sandbox: &Sandbox,
+    ws_root: &Path,
     cancel: &CancellationToken,
 ) -> Result<String, ToolError> {
     let args = [
@@ -371,16 +436,18 @@ async fn unzip_entry(
         path.as_os_str().to_owned(),
         OsString::from(entry),
     ];
-    let bytes = run_helper_bytes("unzip", &args, cancel).await?;
+    let bytes = run_helper_bytes("unzip", &args, sandbox, ws_root, cancel).await?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 async fn unzip_list_entries(
     path: &Path,
+    sandbox: &Sandbox,
+    ws_root: &Path,
     cancel: &CancellationToken,
 ) -> Result<Vec<String>, ToolError> {
     let args = [OsString::from("-Z1"), path.as_os_str().to_owned()];
-    let bytes = run_helper_bytes("unzip", &args, cancel).await?;
+    let bytes = run_helper_bytes("unzip", &args, sandbox, ws_root, cancel).await?;
     let text = String::from_utf8_lossy(&bytes);
     Ok(text
         .lines()
@@ -390,35 +457,44 @@ async fn unzip_list_entries(
         .collect())
 }
 
-async fn extract_docx_text(path: &Path, cancel: &CancellationToken) -> Result<String, ToolError> {
-    let xml = unzip_entry(path, "word/document.xml", cancel).await?;
+async fn extract_docx_text(
+    path: &Path,
+    sandbox: &Sandbox,
+    ws_root: &Path,
+    cancel: &CancellationToken,
+) -> Result<String, ToolError> {
+    let xml = unzip_entry(path, "word/document.xml", sandbox, ws_root, cancel).await?;
     Ok(docx_xml_to_text(&xml))
 }
 
 async fn extract_xlsx_text(
     path: &Path,
     sheet_filter: Option<&str>,
+    sandbox: &Sandbox,
+    ws_root: &Path,
     cancel: &CancellationToken,
 ) -> Result<String, ToolError> {
     let _ = require_helper("unzip")?;
 
-    let entries = unzip_list_entries(path, cancel).await.unwrap_or_default();
+    let entries = unzip_list_entries(path, sandbox, ws_root, cancel)
+        .await
+        .unwrap_or_default();
     let workbook = if entries.is_empty() || entries.iter().any(|e| e == "xl/workbook.xml") {
-        unzip_entry(path, "xl/workbook.xml", cancel)
+        unzip_entry(path, "xl/workbook.xml", sandbox, ws_root, cancel)
             .await
             .unwrap_or_default()
     } else {
         String::new()
     };
     let rels = if entries.is_empty() || entries.iter().any(|e| e == "xl/_rels/workbook.xml.rels") {
-        unzip_entry(path, "xl/_rels/workbook.xml.rels", cancel)
+        unzip_entry(path, "xl/_rels/workbook.xml.rels", sandbox, ws_root, cancel)
             .await
             .unwrap_or_default()
     } else {
         String::new()
     };
     let shared_xml = if entries.is_empty() || entries.iter().any(|e| e == "xl/sharedStrings.xml") {
-        unzip_entry(path, "xl/sharedStrings.xml", cancel)
+        unzip_entry(path, "xl/sharedStrings.xml", sandbox, ws_root, cancel)
             .await
             .unwrap_or_default()
     } else {
@@ -484,7 +560,7 @@ async fn extract_xlsx_text(
 
     let mut sections = Vec::new();
     for (name, entry_path) in selected {
-        let sheet_xml = match unzip_entry(path, &entry_path, cancel).await {
+        let sheet_xml = match unzip_entry(path, &entry_path, sandbox, ws_root, cancel).await {
             Ok(xml) => xml,
             Err(_) if sheet_filter.is_none() => continue,
             Err(err) => return Err(err),
@@ -1018,18 +1094,18 @@ mod tests {
         let ctx = make_ctx(&ws).await;
 
         assert_eq!(
-            DocReadTool.effect_class(&json!({})),
+            DocReadTool::new(SandboxProfile::Off).effect_class(&json!({})),
             ToolEffectClass::PureRead
         );
 
-        let missing = DocReadTool
+        let missing = DocReadTool::new(SandboxProfile::Off)
             .execute(json!({ "path": "missing.pdf" }), ctx.clone())
             .await
             .unwrap_err();
         assert!(matches!(missing, ToolError::NotFound(_)), "got {missing:?}");
 
         std::fs::write(ws.path().join("notes.txt"), "hello").unwrap();
-        let unsupported = DocReadTool
+        let unsupported = DocReadTool::new(SandboxProfile::Off)
             .execute(json!({ "path": "notes.txt" }), ctx.clone())
             .await
             .unwrap_err();
@@ -1040,7 +1116,7 @@ mod tests {
 
         let outside_file = outside.path().join("secret.pdf");
         std::fs::write(&outside_file, b"%PDF-1.4").unwrap();
-        let escaped = DocReadTool
+        let escaped = DocReadTool::new(SandboxProfile::Off)
             .execute(
                 json!({ "path": outside_file.to_string_lossy() }),
                 ctx.clone(),
@@ -1052,7 +1128,7 @@ mod tests {
             "got {escaped:?}"
         );
 
-        let traversal = DocReadTool
+        let traversal = DocReadTool::new(SandboxProfile::Off)
             .execute(json!({ "path": "../escape.pdf" }), ctx)
             .await
             .unwrap_err();
@@ -1132,6 +1208,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_confined_read_still_extracts_or_refuses_honestly() {
+        if find_on_path("unzip").is_none() {
+            return;
+        }
+        let ws = TempDir::new().unwrap();
+        let ctx = make_ctx(&ws).await;
+        write_zip(
+            &ws.path().join("sample.docx"),
+            &[(
+                "word/document.xml",
+                "<w:document><w:body><w:p><w:r><w:t>Hello Docx</w:t></w:r></w:p></w:body></w:document>",
+            )],
+        );
+
+        let probe = Sandbox::detect_with_profile(SandboxProfile::Strict, false, Vec::new());
+        let result = DocReadTool::new(SandboxProfile::Strict)
+            .execute(json!({ "path": "sample.docx" }), ctx)
+            .await;
+
+        if probe.is_enforced() {
+            let out = result.expect("a confined read must still extract the document");
+            assert!(out.text.contains("Hello Docx"), "{}", out.text);
+        } else {
+            match result {
+                Err(ToolError::CapabilityDenied(msg)) => {
+                    assert!(msg.contains("unzip"), "refusal must name the helper: {msg}");
+                }
+                _ => panic!("an unenforceable profile must refuse instead of running on the host"),
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn reads_xlsx_and_docx_fixtures_when_unzip_installed() {
         if find_on_path("unzip").is_none() {
             return;
@@ -1146,7 +1255,7 @@ mod tests {
                 "<w:document><w:body><w:p><w:r><w:t>Hello Docx</w:t></w:r></w:p></w:body></w:document>",
             )],
         );
-        let docx_out = DocReadTool
+        let docx_out = DocReadTool::new(SandboxProfile::Off)
             .execute(json!({ "path": "sample.docx" }), ctx.clone())
             .await
             .unwrap();
@@ -1175,7 +1284,7 @@ mod tests {
             ],
         );
 
-        let xlsx_out = DocReadTool
+        let xlsx_out = DocReadTool::new(SandboxProfile::Off)
             .execute(json!({ "path": "book.xlsx", "sheet": "Sales" }), ctx)
             .await
             .unwrap();

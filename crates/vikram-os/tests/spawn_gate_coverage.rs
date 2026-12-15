@@ -9,6 +9,12 @@
 //! the test fails — as soon as the function is gated, renamed, or removed, so the debt list cannot
 //! rot silently.
 //!
+//! The second invariant is stdio order: wrapping rebuilds the `Command`, so `stdin`/`stdout`/
+//! `stderr` configured *before* the gate are dropped and the child inherits the runtime's
+//! descriptors. That is how a wrapped `unzip` returned zero bytes with a success status, and how
+//! a wrapped MCP server would talk to the terminal instead of its pipe. Stdio must follow the
+//! wrap in the same function.
+//!
 //! Scope is the crates the v2 binary links. `vikram-runtime` is the v1 runtime and is intentionally
 //! not scanned here.
 
@@ -62,10 +68,6 @@ const PENDING_GATE: &[(&str, &str)] = &[
     (
         "crates/vikram-tools/src/computer.rs::run_helper_with_limit",
         "input automation needs X11/Wayland session sockets",
-    ),
-    (
-        "crates/vikram-tools/src/doc.rs::run_helper_bytes",
-        "document helper runs before a sandbox profile is threaded into DocReadTool",
     ),
     (
         "crates/vikram-tools/src/lsp.rs::LspClient::spawn_and_initialize",
@@ -154,22 +156,43 @@ fn self_ty_name(ty: &syn::Type) -> String {
     }
 }
 
+struct FnInfo {
+    label: String,
+    gated: bool,
+    /// The stdio method configured before the wrap, if any.
+    stdio_before_wrap: Option<&'static str>,
+}
+
+const STDIO_MARKERS: &[&str] = &[".stdin(", ".stdout(", ".stderr("];
+
 fn collect_block(
     label: String,
     block: &syn::Block,
     source: &str,
     starts: &[usize],
-    out: &mut Vec<(String, bool)>,
+    out: &mut Vec<FnInfo>,
 ) {
     let body = body_text(source, starts, block);
     if !body.contains(SPAWN_MARKER) {
         return;
     }
     let gated = GATE_MARKERS.iter().any(|marker| body.contains(marker));
-    out.push((label, gated));
+    let stdio_before_wrap = body.find("wrap_command").and_then(|wrap| {
+        let head = body.get(..wrap).unwrap_or_default();
+        STDIO_MARKERS
+            .iter()
+            .filter_map(|marker| head.find(marker).map(|at| (*marker, at)))
+            .min_by_key(|(_, at)| *at)
+            .map(|(marker, _)| marker)
+    });
+    out.push(FnInfo {
+        label,
+        gated,
+        stdio_before_wrap,
+    });
 }
 
-fn walk_items(items: &[syn::Item], source: &str, starts: &[usize], out: &mut Vec<(String, bool)>) {
+fn walk_items(items: &[syn::Item], source: &str, starts: &[usize], out: &mut Vec<FnInfo>) {
     for item in items {
         match item {
             syn::Item::Fn(function) => {
@@ -236,8 +259,8 @@ fn walk_items(items: &[syn::Item], source: &str, starts: &[usize], out: &mut Vec
     }
 }
 
-/// Every ungated spawning function in the scanned crates, as `path::label`.
-fn ungated_spawners() -> Vec<String> {
+/// Every spawning function in the scanned crates, keyed `path::label`.
+fn scanned_functions() -> Vec<(String, FnInfo)> {
     let root = repo_root();
     let mut files = Vec::new();
     for krate in SCANNED_CRATES {
@@ -245,7 +268,7 @@ fn ungated_spawners() -> Vec<String> {
     }
     files.sort();
 
-    let mut ungated = Vec::new();
+    let mut scanned = Vec::new();
     for path in &files {
         let source = fs::read_to_string(path).unwrap_or_default();
         if !source.contains(SPAWN_MARKER) {
@@ -257,18 +280,21 @@ fn ungated_spawners() -> Vec<String> {
         let mut functions = Vec::new();
         walk_items(&file.items, &source, &starts, &mut functions);
         let file = relative(path, &root);
-        for (label, gated) in functions {
-            if !gated {
-                ungated.push(format!("{file}::{label}"));
-            }
+        for function in functions {
+            let key = format!("{file}::{}", function.label);
+            scanned.push((key, function));
         }
     }
-    ungated
+    scanned
 }
 
 #[test]
 fn every_spawn_site_passes_through_the_confinement_gate() {
-    let spawners = ungated_spawners();
+    let spawners: Vec<String> = scanned_functions()
+        .into_iter()
+        .filter(|(_, function)| !function.gated)
+        .map(|(key, _)| key)
+        .collect();
     let pending: BTreeSet<&str> = PENDING_GATE.iter().map(|(key, _)| *key).collect();
 
     let unexpected: Vec<&String> = spawners
@@ -300,5 +326,27 @@ fn every_spawn_site_passes_through_the_confinement_gate() {
             .map(|key| format!("  {key}"))
             .collect::<Vec<_>>()
             .join("\n")
+    );
+}
+
+/// Wrapping rebuilds the command, and `Command` has no stdio getter, so pipes configured before
+/// the gate are silently dropped: the child inherits the runtime's descriptors instead. That
+/// produced a wrapped `unzip` that exited 0 with an empty capture, and would have made a wrapped
+/// MCP server speak to the terminal rather than its JSON-RPC pipe.
+#[test]
+fn every_wrapped_command_configures_stdio_after_the_wrap() {
+    let offenders: Vec<String> = scanned_functions()
+        .into_iter()
+        .filter_map(|(key, function)| {
+            function
+                .stdio_before_wrap
+                .map(|marker| format!("  {key} — `{marker}` before the wrap"))
+        })
+        .collect();
+    assert!(
+        offenders.is_empty(),
+        "stdio is configured before `wrap_command*`, so the wrapping will drop it — move the \
+         `stdin`/`stdout`/`stderr` calls after the gate:\n{}",
+        offenders.join("\n")
     );
 }

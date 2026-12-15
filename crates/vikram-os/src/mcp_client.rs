@@ -320,15 +320,18 @@ async fn spawn_stdio_server(
             .with_child_env(env.iter().map(|(k, v)| (k.clone(), v.clone())));
 
     let mut std_cmd = std::process::Command::new(command);
-    std_cmd
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    std_cmd.args(args);
     sandbox
         .wrap_command_enforced(&mut std_cmd, workspace_root)
         .map_err(|err| format!("cannot confine `{command}`: {err}"))?;
     sandbox.apply_scrubbed_env(&mut std_cmd, workspace_root);
+    // Stdio goes on after `wrap_command_enforced`: wrapping rebuilds the `Command` and stdio has
+    // no getter, so pipes configured first are dropped and the server would run against the
+    // runtime's own stdin/stdout instead of the JSON-RPC pipes.
+    std_cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
 
     let mut child = Command::from(std_cmd)
         .spawn()
@@ -621,15 +624,20 @@ mod tests {
     use vikram_kernel::{CapabilityLease, KernelStore, now_ms};
     use vikram_loop::{FileStampTracker, PathLockTable};
 
-    #[tokio::test]
-    async fn a_stdio_server_sees_only_its_declared_env_and_never_the_provider_key() {
+    /// Spawns the env probe under `profile` and returns what the server printed. `None` means the
+    /// profile cannot be enforced on this host, so there is nothing honest to assert.
+    async fn probe_server_output(profile: SandboxProfile) -> Option<String> {
+        if !profile_allows_host_spawn(profile) {
+            return None;
+        }
         unsafe { std::env::set_var("VIKRAM_TEST_PROVIDER_KEY", "sk-do-not-leak") };
         let mut env = BTreeMap::new();
         env.insert("MCP_DECLARED".to_string(), "s3cret".to_string());
+        let workspace = TempDir::new().unwrap();
 
         let server = spawn_stdio_server(
-            SandboxProfile::Off,
-            Path::new("."),
+            profile,
+            workspace.path(),
             "sh",
             &[
                 "-c".to_string(),
@@ -655,7 +663,15 @@ mod tests {
             .expect("read the probe output");
         drop(conn);
         server.shutdown().await;
+        Some(output)
+    }
 
+    fn profile_allows_host_spawn(profile: SandboxProfile) -> bool {
+        profile == SandboxProfile::Off
+            || Sandbox::detect_with_profile(profile, false, Vec::new()).is_enforced()
+    }
+
+    fn assert_confined_env(output: &str) {
         assert!(
             output.contains("KEY=\n") || output.contains("KEY=\r\n"),
             "the provider key must not reach a third-party server: {output:?}"
@@ -668,6 +684,24 @@ mod tests {
             output.contains("PATH_SET=yes"),
             "the allowlist still supplies the basics: {output:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_stdio_server_sees_only_its_declared_env_and_never_the_provider_key() {
+        let output = probe_server_output(SandboxProfile::Off)
+            .await
+            .expect("Off always spawns");
+        assert_confined_env(&output);
+    }
+
+    /// The wrapped spawn must keep the JSON-RPC pipes: `wrap_command_enforced` rebuilds the
+    /// command and would otherwise drop them, leaving the server on the runtime's own stdio.
+    #[tokio::test]
+    async fn a_wrapped_stdio_server_still_gets_its_pipes_and_only_its_declared_env() {
+        let Some(output) = probe_server_output(SandboxProfile::Strict).await else {
+            return;
+        };
+        assert_confined_env(&output);
     }
 
     #[test]

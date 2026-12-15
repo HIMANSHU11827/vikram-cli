@@ -451,16 +451,18 @@ async fn git_status_porcelain_paths(
     let mut top_std = std::process::Command::new("git");
     top_std
         .args(["rev-parse", "--show-toplevel"])
-        .current_dir(ws_root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .current_dir(ws_root);
     sandbox
         .wrap_command_enforced(&mut top_std, ws_root)
         .map_err(|e| ToolError::CapabilityDenied(e.to_string()))?;
     sandbox.apply_scrubbed_env(&mut top_std, ws_root);
+    // Stdio goes on after wrapping: `rewrap` rebuilds the command and stdio has no getter, so a
+    // pipe configured first is dropped and the child writes to the runtime's descriptors.
+    top_std
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut top_cmd = Command::from(top_std);
-    top_cmd.kill_on_drop(true);
     top_cmd.kill_on_drop(true);
 
     let top_out = tokio::select! {
@@ -486,16 +488,16 @@ async fn git_status_porcelain_paths(
         let mut ign_std = std::process::Command::new("git");
         ign_std
             .args(["check-ignore", "-q", "."])
-            .current_dir(ws_root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .current_dir(ws_root);
         sandbox
             .wrap_command_enforced(&mut ign_std, ws_root)
             .map_err(|e| ToolError::CapabilityDenied(e.to_string()))?;
         sandbox.apply_scrubbed_env(&mut ign_std, ws_root);
+        ign_std
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         let mut ign_cmd = Command::from(ign_std);
-        ign_cmd.kill_on_drop(true);
         ign_cmd.kill_on_drop(true);
         let is_ignored = tokio::select! {
             biased;
@@ -520,14 +522,15 @@ async fn git_status_porcelain_paths(
     let mut status_std = std::process::Command::new("git");
     status_std
         .args(["status", "--porcelain", "--", "."])
-        .current_dir(ws_root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .current_dir(ws_root);
     sandbox
         .wrap_command_enforced(&mut status_std, ws_root)
         .map_err(|e| ToolError::CapabilityDenied(e.to_string()))?;
     sandbox.apply_scrubbed_env(&mut status_std, ws_root);
+    status_std
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut cmd = Command::from(status_std);
     cmd.kill_on_drop(true);
 

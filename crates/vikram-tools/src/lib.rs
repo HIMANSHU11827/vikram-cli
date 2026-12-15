@@ -207,7 +207,7 @@ pub fn register_core_tools_with_handles(
     registry.register_core(Arc::new(TicketUpdateTool));
     registry.register_core(Arc::new(TicketCommentTool));
 
-    registry.register_core(Arc::new(DocReadTool));
+    registry.register_core(Arc::new(DocReadTool::new(sandbox_profile)));
 
     let media_mgr = Arc::new(MediaPlayerManager::default());
     registry.register_core(Arc::new(MediaPlayTool::new(Arc::clone(&media_mgr))));
