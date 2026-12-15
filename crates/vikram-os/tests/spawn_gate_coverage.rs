@@ -52,10 +52,6 @@ const PENDING_GATE: &[(&str, &str)] = &[
         "stdio servers spawn from config before a session sandbox exists",
     ),
     (
-        "crates/vikram-os/src/commands.rs::ensure_clean_git_worktree",
-        "CLI git probe runs before the tool layer is built",
-    ),
-    (
         "crates/vikram-os/src/commands.rs::web",
         "xdg-open opens the host browser; sandbox rules cannot bind the display/DBus session",
     ),

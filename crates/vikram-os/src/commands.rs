@@ -1192,7 +1192,7 @@ pub async fn hive_run(
     let hive = find_hive(&app.store, name).await?;
     let provider = app.provider.clone();
 
-    ensure_clean_git_worktree(&app.workspace_root).await?;
+    ensure_clean_git_worktree(&app.workspace_root, app.sandbox_profile).await?;
 
     let mut graph = TaskGraph::new();
     for raw in tasks {
@@ -1305,10 +1305,22 @@ impl WorkspaceCheck for SkipCheck {
 ///
 /// The hive serial merge integrator checks out and resets branches in the live repository, so
 /// running it over a dirty tree can destroy uncommitted user work.
-async fn ensure_clean_git_worktree(root: &Path) -> Result<()> {
-    let in_tree = Command::new("git")
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .current_dir(root)
+async fn ensure_clean_git_worktree(root: &Path, sandbox_profile: SandboxProfile) -> Result<()> {
+    let sandbox =
+        Sandbox::detect_with_profile(sandbox_profile, sandbox_profile.wants_network(), Vec::new());
+    let mut probe = |args: &[&str]| -> Result<std::process::Command> {
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(args).current_dir(root);
+        sandbox
+            .wrap_command_enforced(&mut cmd, root)
+            .map_err(|err| {
+                OsError::Config(format!("git refused: confinement unavailable ({err})"))
+            })?;
+        sandbox.apply_scrubbed_env(&mut cmd, root);
+        Ok(cmd)
+    };
+
+    let in_tree = Command::from(probe(&["rev-parse", "--is-inside-work-tree"])?)
         .output()
         .await?;
     if !in_tree.status.success() {
@@ -1318,9 +1330,7 @@ async fn ensure_clean_git_worktree(root: &Path) -> Result<()> {
         )));
     }
 
-    let status = Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(root)
+    let status = Command::from(probe(&["status", "--porcelain"])?)
         .output()
         .await?;
     let dirty = String::from_utf8_lossy(&status.stdout);
