@@ -1117,12 +1117,17 @@ impl Sandbox {
     /// Rules for an explicit workspace root. Applies the caller's network narrowing, the extra
     /// read-only mounts, and any one-command escalations.
     pub fn rules_for(&self, workspace_root: &Path) -> SandboxRules {
+        // Absolute, because a relative root reaches bubblewrap as `--bind . .`: the destination
+        // is resolved inside the new root, so that argv rebinds `/` onto the workspace and the
+        // toolchain disappears (`bwrap: execvp sh: No such file or directory`).
+        let workspace_root =
+            std::path::absolute(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
         let mut paths = self.paths.clone();
         if paths.workspace_root != workspace_root {
             if paths.target_dir == paths.workspace_root.join("target") {
                 paths.target_dir = workspace_root.join("target");
             }
-            paths.workspace_root = workspace_root.to_path_buf();
+            paths.workspace_root = workspace_root;
         }
 
         let mut rules = SandboxRules::for_profile(self.profile, &paths);
@@ -1401,6 +1406,15 @@ impl Sandbox {
     }
 
     /// Wrap `cmd` so it runs inside the sandbox.
+    ///
+    /// **Stdio is not carried over.** Wrapping rebuilds the command (`rewrap`), and
+    /// `std::process::Command` has no stdio getter, so `stdin`/`stdout`/`stderr` configured
+    /// *before* this call are silently dropped and the child inherits the runtime's own
+    /// descriptors. That failure is quiet and dangerous: a caller that spawned a wrapped
+    /// helper with `stdout(Stdio::piped())` read zero bytes while the child exited 0, and a
+    /// wrapped MCP server talked to the terminal instead of its JSON-RPC pipe. Configure
+    /// stdio after wrapping; `crates/vikram-os/tests/spawn_gate_coverage.rs` enforces the
+    /// order for the v2 crates.
     pub fn wrap_command(&self, cmd: &mut Command, workspace_root: &Path) {
         let rules = self.rules_for(workspace_root);
         match self.mechanism {
@@ -1610,11 +1624,14 @@ fn push_one(args: &mut Vec<String>, flag: &str, value: &Path) {
     args.push(value.display().to_string());
 }
 
-/// A bind mount takes SRC and DEST; both are the same host path here.
+/// A bind mount takes SRC and DEST; both are the same host path here. The path is absolutised
+/// so a relative one can never be resolved against the new root and shadow it.
 fn push_bind(args: &mut Vec<String>, flag: &str, path: &Path) {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = path.display().to_string();
     args.push(flag.to_string());
-    args.push(path.display().to_string());
-    args.push(path.display().to_string());
+    args.push(path.clone());
+    args.push(path);
 }
 
 fn env_path(var: &str) -> Option<PathBuf> {
@@ -1946,6 +1963,11 @@ fn extract_endpoint(stderr: &str) -> (Option<String>, Option<u16>) {
     (host, port)
 }
 
+/// Rebuild `cmd` as `wrapper <preargs...> <program> <args...>`, preserving program, args,
+/// environment and cwd.
+///
+/// Stdio is **not** preserved: `Command` exposes getters for everything else but not for
+/// stdio, so a caller must configure `stdin`/`stdout`/`stderr` after wrapping.
 fn rewrap<S: Into<String>>(cmd: &mut Command, wrapper: &str, preargs: Vec<S>) {
     let previous = std::mem::replace(cmd, Command::new(wrapper));
     // The program stays an `OsString`: a non-UTF-8 path used to restore the *unsandboxed*
@@ -2104,6 +2126,45 @@ mod tests {
             cargo_home: Some(PathBuf::from("/home/dev/.cargo")),
             rustup_home: Some(PathBuf::from("/home/dev/.rustup")),
             target_dir: PathBuf::from("/work/project/target"),
+        }
+    }
+
+    #[test]
+    fn a_relative_workspace_root_never_rebinds_the_root() {
+        // `--bind . .` resolves the destination inside the new root, so bubblewrap would mount
+        // the workspace over `/` and every helper would vanish. Both the rules and the argv must
+        // carry an absolute path instead.
+        let sandbox = Sandbox {
+            profile: SandboxProfile::Strict,
+            ..Sandbox::detect_with_profile(SandboxProfile::Strict, false, Vec::new())
+        };
+        let rules = sandbox.rules_for(Path::new("."));
+        assert!(
+            rules.workspace_root.is_absolute(),
+            "rules root must be absolute: {:?}",
+            rules.workspace_root
+        );
+
+        let args = rules.bwrap_args();
+        let bind_flags = [
+            "--bind",
+            "--bind-try",
+            "--ro-bind",
+            "--ro-bind-try",
+            "--dev-bind",
+            "--dev-bind-try",
+        ];
+        for (index, arg) in args.iter().enumerate() {
+            if !bind_flags.contains(&arg.as_str()) {
+                continue;
+            }
+            let Some(dest) = args.get(index + 2) else {
+                panic!("bind without a destination: {args:?}");
+            };
+            assert!(
+                Path::new(dest).is_absolute(),
+                "bind destination `{dest}` must be absolute"
+            );
         }
     }
 
@@ -3170,13 +3231,12 @@ mod tests {
         rules.child_env = vec![("PATH".into(), "/declared/bin".into())];
         let args = rules.bwrap_args();
 
-        let last = args
+        let index = args
             .windows(3)
-            .filter(|window| window[0] == "--setenv" && window[1] == "PATH")
-            .next_back()
+            .rposition(|window| window[0] == "--setenv" && window[1] == "PATH")
             .expect("PATH is forwarded to the child");
         assert_eq!(
-            last[2], "/declared/bin",
+            args[index + 2], "/declared/bin",
             "the declared value must be the final --setenv for that name: {args:?}"
         );
     }
