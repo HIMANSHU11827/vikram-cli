@@ -16,6 +16,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 use vikram_loop::{Tool, ToolContext, ToolEffectClass, ToolError, ToolOutput};
+use vikram_sandbox::{Sandbox, SandboxProfile};
 
 const LSP_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const PUBLISH_DIAGNOSTICS_SETTLE_TIMEOUT: Duration = Duration::from_millis(400);
@@ -193,16 +194,34 @@ impl LspClient {
         workspace_canon: &Path,
         lang_id: &str,
         cmd: &[String],
+        sandbox_profile: SandboxProfile,
     ) -> Result<Self, ToolError> {
         let bin = cmd.first().ok_or_else(|| {
             ToolError::ExecutionFailed(format!("empty LSP server command for `{lang_id}`"))
         })?;
-        let mut command = Command::new(bin);
+        let sandbox = Sandbox::detect_with_profile(
+            sandbox_profile,
+            sandbox_profile.wants_network(),
+            Vec::new(),
+        );
+        let mut std_command = std::process::Command::new(bin);
         if cmd.len() > 1 {
-            command.args(&cmd[1..]);
+            std_command.args(&cmd[1..]);
         }
+        std_command.current_dir(workspace_canon);
+        // A third-party language server is exactly the code the sandbox exists for: it parses
+        // untrusted repositories and may shell out to build tooling of its own.
+        sandbox
+            .wrap_command_enforced(&mut std_command, workspace_canon)
+            .map_err(|err| {
+                ToolError::CapabilityDenied(format!(
+                    "refusing to start the `{lang_id}` language server: confinement unavailable ({err})"
+                ))
+            })?;
+        sandbox.apply_scrubbed_env(&mut std_command, workspace_canon);
+        let mut command = Command::from(std_command);
+        // After the wrap: `rewrap` rebuilds the `Command` and would drop these pipes.
         command
-            .current_dir(workspace_canon)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -425,10 +444,14 @@ type LspClientKey = (PathBuf, String);
 type SharedLspClient = Arc<Mutex<LspClient>>;
 
 /// Manages lazy stdio LSP server processes keyed by `(workspace_root, language_id)`.
-#[derive(Debug, Default)]
+///
+/// No `Default`: a manager that quietly ran unconfined is exactly the failure this type is
+/// supposed to prevent, so the caller must name the profile it wants.
+#[derive(Debug)]
 pub struct LspManager {
     clients: Mutex<HashMap<LspClientKey, SharedLspClient>>,
     command_overrides: HashMap<String, Vec<String>>,
+    sandbox_profile: SandboxProfile,
 }
 
 impl std::fmt::Debug for LspClient {
@@ -441,15 +464,22 @@ impl std::fmt::Debug for LspClient {
 }
 
 impl LspManager {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(sandbox_profile: SandboxProfile) -> Self {
+        Self {
+            clients: Mutex::new(HashMap::new()),
+            command_overrides: HashMap::new(),
+            sandbox_profile,
+        }
     }
 
+    /// Test helper: a fake language server runs under `Off`, because the tests assert on the
+    /// protocol, not on confinement.
     #[cfg(test)]
     pub(crate) fn with_command_overrides(command_overrides: HashMap<String, Vec<String>>) -> Self {
         Self {
             clients: Mutex::new(HashMap::new()),
             command_overrides,
+            sandbox_profile: SandboxProfile::Off,
         }
     }
 
@@ -472,7 +502,9 @@ impl LspManager {
             return Ok(existing);
         }
 
-        let client = LspClient::spawn_and_initialize(workspace_canon, lang_id, cmd).await?;
+        let client =
+            LspClient::spawn_and_initialize(workspace_canon, lang_id, cmd, self.sandbox_profile)
+                .await?;
         let arc = Arc::new(Mutex::new(client));
         let mut guard = self.clients.lock().await;
         let entry = guard.entry(key).or_insert_with(|| Arc::clone(&arc));
@@ -1168,7 +1200,7 @@ mod tests {
         let ws = TempDir::new().unwrap();
         std::fs::write(ws.path().join(".env"), "SECRET=1\n").unwrap();
         let ctx = make_ctx(&ws).await;
-        let mgr = Arc::new(LspManager::new());
+        let mgr = Arc::new(LspManager::new(SandboxProfile::Off));
 
         let diag = LspDiagnosticsTool::new(Arc::clone(&mgr));
         let def = LspDefinitionTool::new(Arc::clone(&mgr));
@@ -1186,24 +1218,8 @@ mod tests {
         assert!(matches!(env_err, ToolError::CapabilityDenied(_)));
     }
 
-    #[tokio::test]
-    async fn mock_python_lsp_server_end_to_end() {
-        if !binary_on_path("python3") {
-            return;
-        }
-
-        let ws = TempDir::new().unwrap();
-        std::fs::create_dir_all(ws.path().join("src")).unwrap();
-        std::fs::write(
-            ws.path().join("src/lib.rs"),
-            "pub fn greet() -> i32 {\n    42\n}\n",
-        )
-        .unwrap();
-
-        let mock_script = ws.path().join("mock_lsp.py");
-        std::fs::write(
-            &mock_script,
-            r#"import json, sys
+    /// A minimal JSON-RPC language server: enough to prove the transport survives confinement.
+    const MOCK_LSP_SERVER: &str = r#"import json, sys
 
 def read_msg():
     content_length = None
@@ -1284,9 +1300,24 @@ while True:
                 "range": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 12}}
             }]
         })
-"#,
+"#;
+
+    #[tokio::test]
+    async fn mock_python_lsp_server_end_to_end() {
+        if !binary_on_path("python3") {
+            return;
+        }
+
+        let ws = TempDir::new().unwrap();
+        std::fs::create_dir_all(ws.path().join("src")).unwrap();
+        std::fs::write(
+            ws.path().join("src/lib.rs"),
+            "pub fn greet() -> i32 {\n    42\n}\n",
         )
         .unwrap();
+
+        let mock_script = ws.path().join("mock_lsp.py");
+        std::fs::write(&mock_script, MOCK_LSP_SERVER).unwrap();
 
         let mut overrides = HashMap::new();
         overrides.insert(

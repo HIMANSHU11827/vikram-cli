@@ -67,10 +67,6 @@ const PENDING_GATE: &[(&str, &str)] = &[
          so a future v2 dependency on vikram-mcp fails this test instead of inheriting an \
          ungated spawner.",
     ),
-    (
-        "crates/vikram-tools/src/lsp.rs::LspClient::spawn_and_initialize",
-        "sandbox profile not threaded into LspManager yet",
-    ),
 ];
 
 fn repo_root() -> PathBuf {

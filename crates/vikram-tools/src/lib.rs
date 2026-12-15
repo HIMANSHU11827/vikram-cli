@@ -193,7 +193,7 @@ pub fn register_core_tools_with_handles(
     registry.register_core(Arc::new(ComputerKeyTool::new(Arc::clone(&computer_ctrl))));
     registry.register_core(Arc::new(ComputerScrollTool::new(computer_ctrl)));
 
-    let lsp_mgr = Arc::new(LspManager::new());
+    let lsp_mgr = Arc::new(LspManager::new(sandbox_profile));
     registry.register_core(Arc::new(LspDiagnosticsTool::new(Arc::clone(&lsp_mgr))));
     registry.register_core(Arc::new(LspDefinitionTool::new(Arc::clone(&lsp_mgr))));
     registry.register_core(Arc::new(LspHoverTool::new(Arc::clone(&lsp_mgr))));
