@@ -1,0 +1,37 @@
+[package]
+name = "vikram-tools"
+description = "Core async tools, fail-closed Bash AST, <1ms Code Mode, and capability-sandboxed wasmi 6-hook plugins."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+vikram-codeindex = { path = "../vikram-codeindex" }
+vikram-kernel.workspace = true
+vikram-loop.workspace = true
+vikram-sandbox.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+rusqlite.workspace = true
+async-trait.workspace = true
+ignore.workspace = true
+globset.workspace = true
+png = "0.18"
+regex.workspace = true
+tungstenite = "0.28"
+wasmi.workspace = true
+ed25519-dalek.workspace = true
+arc-swap.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

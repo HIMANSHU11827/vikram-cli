@@ -1,0 +1,263 @@
+//! Core async tools, fail-closed Bash AST, `<1ms` Code Mode, and capability-sandboxed
+//! `wasmi` 6-hook plugins for Vikram.
+
+pub mod bash_ast;
+pub mod browser;
+pub mod checkpoint;
+pub mod codeindex;
+pub mod codemode;
+pub mod computer;
+pub mod db;
+pub mod doc;
+pub mod fs;
+pub mod git;
+pub mod lsp;
+pub mod media;
+pub mod output;
+pub mod plugins;
+pub mod process;
+pub mod search;
+pub mod session_search;
+pub mod shell;
+pub mod skill_create;
+pub mod system;
+pub mod tickets;
+pub mod time;
+pub mod verify;
+pub mod viewport;
+pub mod web;
+
+pub use bash_ast::{
+    BashVerdict, PROTECTED_SUBPATHS, analyze_command, is_protected_path,
+    looks_like_passing_test_command,
+};
+pub use browser::{
+    BrowserClickTool, BrowserCloseTool, BrowserConsoleTool, BrowserDomTool, BrowserEvalTool,
+    BrowserLinksTool, BrowserManager, BrowserNavigateTool, BrowserScreenshotTool,
+    BrowserScrollTool, BrowserStreamTool, BrowserTabsTool, BrowserTextTool, BrowserTypeTool,
+    discover_browser_binary,
+};
+pub use checkpoint::{
+    CheckpointListTool, CheckpointRestoreTool, FileCheckpointRecord, list_checkpoints,
+    restore_checkpoint,
+};
+pub use codeindex::{CodeOutlineTool, CodeReferencesTool, CodeRepoMapTool, CodeSymbolsTool};
+pub use codemode::{CodeCallSpec, CodeExecuteTool, TransformSpec};
+pub use computer::{
+    ComputerClickTool, ComputerController, ComputerFocusTool, ComputerKeyTool,
+    ComputerScreenshotTool, ComputerScrollTool, ComputerTypeTool, ComputerWindowsTool,
+};
+pub use db::{DbQueryTool, DbTablesTool};
+pub use doc::DocReadTool;
+pub use ed25519_dalek::{SigningKey, VerifyingKey};
+pub use fs::{
+    FsCopyTool, FsDeleteTool, FsEditTool, FsListTool, FsMoveTool, FsPatchTool, FsReadTool,
+    FsStatTool, FsWriteTool,
+};
+pub use git::{
+    GitBranchTool, GitCheckoutTool, GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool,
+};
+pub use lsp::{LspDefinitionTool, LspDiagnosticsTool, LspHoverTool, LspManager, LspReferencesTool};
+pub use media::{
+    MediaPlayTool, MediaPlayerManager, MediaProbeTool, MediaStatusTool, MediaStopTool,
+};
+pub use output::{OutputReadTool, PlanStepInput, PlanUpdateTool};
+pub use plugins::{
+    HookDecision, HookExecutionResult, HookPoint6, LoadedPlugin, PluginCatalog, PluginError,
+    PluginManifest, SkillDocument, SkillLoader, SkillSummary, WasmPluginHost,
+    canonical_signing_bytes, sha256_hex, sign_manifest, verify_manifest,
+};
+pub use process::{
+    ProcessKillTool, ProcessListTool, ProcessManager, ProcessReadTool, ProcessSpawnTool,
+    ProcessWriteTool,
+};
+pub use search::{SearchGlobTool, SearchGrepTool};
+pub use session_search::SessionSearchTool;
+pub use shell::ShellRunTool;
+pub use skill_create::SkillCreateTool;
+pub use system::SystemInfoTool;
+pub use tickets::{
+    TicketComment, TicketCommentTool, TicketCreateTool, TicketListTool, TicketUpdateTool,
+    WorkspaceTicket,
+};
+pub use time::TimeNowTool;
+pub use verify::VerifyRunTool;
+pub use viewport::{
+    VIEWPORT_HEIGHT, VIEWPORT_WIDTH, decode_png_to_viewport_rgb, publish_viewport_closed,
+    publish_viewport_frame,
+};
+pub use web::{WebFetchTool, WebSearchTool, validate_public_url};
+
+use std::sync::Arc;
+use vikram_kernel::EventBus;
+use vikram_loop::ToolRegistry;
+use vikram_sandbox::SandboxProfile;
+
+/// Registers all core workspace tools on `registry` without a live viewport event bus.
+pub fn register_core_tools(
+    registry: &ToolRegistry,
+    allow_code_mode: bool,
+    sandbox_profile: SandboxProfile,
+) {
+    register_core_tools_with_bus(registry, allow_code_mode, sandbox_profile, None);
+}
+
+/// Registers all core workspace tools on `registry`, optionally streaming live
+/// browser & desktop viewport frames onto `bus`.
+pub fn register_core_tools_with_bus(
+    registry: &ToolRegistry,
+    allow_code_mode: bool,
+    sandbox_profile: SandboxProfile,
+    bus: Option<EventBus>,
+) {
+    let _ = register_core_tools_with_handles(registry, allow_code_mode, sandbox_profile, bus);
+}
+
+/// Registers all core workspace tools on `registry` and returns the shared [`ProcessManager`].
+pub fn register_core_tools_with_handles(
+    registry: &ToolRegistry,
+    allow_code_mode: bool,
+    sandbox_profile: SandboxProfile,
+    bus: Option<EventBus>,
+) -> Arc<ProcessManager> {
+    let proc_mgr = Arc::new(ProcessManager::new(sandbox_profile));
+
+    registry.register_core(Arc::new(FsReadTool));
+    registry.register_core(Arc::new(FsWriteTool));
+    registry.register_core(Arc::new(FsEditTool));
+    registry.register_core(Arc::new(FsPatchTool));
+    registry.register_core(Arc::new(FsListTool));
+    registry.register_core(Arc::new(FsDeleteTool));
+    registry.register_core(Arc::new(FsMoveTool));
+    registry.register_core(Arc::new(FsCopyTool));
+    registry.register_core(Arc::new(FsStatTool));
+    registry.register_core(Arc::new(SearchGlobTool));
+    registry.register_core(Arc::new(SearchGrepTool));
+    registry.register_core(Arc::new(ShellRunTool::with_process_manager(
+        sandbox_profile,
+        Arc::clone(&proc_mgr),
+    )));
+    registry.register_core(Arc::new(OutputReadTool));
+    registry.register_core(Arc::new(PlanUpdateTool));
+    registry.register_core(Arc::new(GitStatusTool));
+    registry.register_core(Arc::new(GitDiffTool));
+    registry.register_core(Arc::new(GitLogTool));
+    registry.register_core(Arc::new(GitBranchTool));
+    registry.register_core(Arc::new(GitCommitTool));
+    registry.register_core(Arc::new(GitCheckoutTool::new(sandbox_profile)));
+    registry.register_core(Arc::new(TimeNowTool));
+    registry.register_core(Arc::new(WebFetchTool::default()));
+    registry.register_core(Arc::new(WebSearchTool::default()));
+    registry.register_core(Arc::new(CheckpointListTool));
+    registry.register_core(Arc::new(CheckpointRestoreTool));
+    registry.register_core(Arc::new(SessionSearchTool));
+    registry.register_core(Arc::new(CodeSymbolsTool));
+    registry.register_core(Arc::new(CodeOutlineTool));
+    registry.register_core(Arc::new(CodeReferencesTool));
+    registry.register_core(Arc::new(CodeRepoMapTool));
+    registry.register_core(Arc::new(SystemInfoTool));
+
+    registry.register_core(Arc::new(ProcessSpawnTool::new(Arc::clone(&proc_mgr))));
+    registry.register_core(Arc::new(ProcessReadTool::new(Arc::clone(&proc_mgr))));
+    registry.register_core(Arc::new(ProcessWriteTool::new(Arc::clone(&proc_mgr))));
+    registry.register_core(Arc::new(ProcessListTool::new(Arc::clone(&proc_mgr))));
+    registry.register_core(Arc::new(ProcessKillTool::new(Arc::clone(&proc_mgr))));
+
+    let browser_mgr = Arc::new(BrowserManager::new(bus.clone()));
+    registry.register_core(Arc::new(BrowserNavigateTool::new(Arc::clone(&browser_mgr))));
+    registry.register_core(Arc::new(BrowserClickTool::new(Arc::clone(&browser_mgr))));
+    registry.register_core(Arc::new(BrowserTypeTool::new(Arc::clone(&browser_mgr))));
+    registry.register_core(Arc::new(BrowserScreenshotTool::new(Arc::clone(
+        &browser_mgr,
+    ))));
+    registry.register_core(Arc::new(BrowserEvalTool::new(Arc::clone(&browser_mgr))));
+    registry.register_core(Arc::new(BrowserScrollTool::new(Arc::clone(&browser_mgr))));
+    registry.register_core(Arc::new(BrowserTextTool::new(Arc::clone(&browser_mgr))));
+    registry.register_core(Arc::new(BrowserLinksTool::new(Arc::clone(&browser_mgr))));
+    registry.register_core(Arc::new(BrowserDomTool::new(Arc::clone(&browser_mgr))));
+    registry.register_core(Arc::new(BrowserTabsTool::new(Arc::clone(&browser_mgr))));
+    registry.register_core(Arc::new(BrowserConsoleTool::new(Arc::clone(&browser_mgr))));
+    registry.register_core(Arc::new(BrowserStreamTool::new(Arc::clone(&browser_mgr))));
+    registry.register_core(Arc::new(BrowserCloseTool::new(browser_mgr)));
+
+    let computer_ctrl = Arc::new(ComputerController::new(bus));
+    registry.register_core(Arc::new(ComputerScreenshotTool::new(Arc::clone(
+        &computer_ctrl,
+    ))));
+    registry.register_core(Arc::new(ComputerWindowsTool::new(Arc::clone(
+        &computer_ctrl,
+    ))));
+    registry.register_core(Arc::new(ComputerFocusTool::new(Arc::clone(&computer_ctrl))));
+    registry.register_core(Arc::new(ComputerClickTool::new(Arc::clone(&computer_ctrl))));
+    registry.register_core(Arc::new(ComputerTypeTool::new(Arc::clone(&computer_ctrl))));
+    registry.register_core(Arc::new(ComputerKeyTool::new(Arc::clone(&computer_ctrl))));
+    registry.register_core(Arc::new(ComputerScrollTool::new(computer_ctrl)));
+
+    let lsp_mgr = Arc::new(LspManager::new());
+    registry.register_core(Arc::new(LspDiagnosticsTool::new(Arc::clone(&lsp_mgr))));
+    registry.register_core(Arc::new(LspDefinitionTool::new(Arc::clone(&lsp_mgr))));
+    registry.register_core(Arc::new(LspHoverTool::new(Arc::clone(&lsp_mgr))));
+    registry.register_core(Arc::new(LspReferencesTool::new(lsp_mgr)));
+
+    registry.register_core(Arc::new(DbTablesTool));
+    registry.register_core(Arc::new(DbQueryTool));
+
+    registry.register_core(Arc::new(TicketCreateTool));
+    registry.register_core(Arc::new(TicketListTool));
+    registry.register_core(Arc::new(TicketUpdateTool));
+    registry.register_core(Arc::new(TicketCommentTool));
+
+    registry.register_core(Arc::new(DocReadTool));
+
+    let media_mgr = Arc::new(MediaPlayerManager::default());
+    registry.register_core(Arc::new(MediaPlayTool::new(Arc::clone(&media_mgr))));
+    registry.register_core(Arc::new(MediaStopTool::new(Arc::clone(&media_mgr))));
+    registry.register_core(Arc::new(MediaStatusTool::new(media_mgr)));
+    registry.register_core(Arc::new(MediaProbeTool));
+
+    registry.register_core(Arc::new(SkillCreateTool));
+
+    registry.register_core(Arc::new(VerifyRunTool::new(sandbox_profile)));
+
+    if allow_code_mode {
+        registry.register_core(Arc::new(CodeExecuteTool::new(registry.clone())));
+    }
+
+    proc_mgr
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn register_core_tools_registers_all_74_tools() {
+        let registry = ToolRegistry::new();
+        let _proc_mgr =
+            register_core_tools_with_handles(&registry, true, SandboxProfile::Off, None);
+
+        let specs = registry.core_tool_specs();
+        assert_eq!(specs.len(), 74);
+
+        for name in [
+            "browser.scroll",
+            "browser.stream",
+            "browser.text",
+            "browser.links",
+            "browser.dom",
+            "browser.tabs",
+            "browser.console",
+            "computer.focus",
+            "fs.copy",
+            "fs.stat",
+            "git.checkout",
+            "media.probe",
+            "skill.create",
+        ] {
+            assert!(
+                registry.get(name).is_some(),
+                "expected `{name}` to be registered"
+            );
+        }
+    }
+}

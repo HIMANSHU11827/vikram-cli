@@ -1,0 +1,331 @@
+//! Polyglot workspace verification runner wired into both the agent loop's `StopChain`
+//! (`VerifyRunner`) and the hive serial merge integrator (`WorkspaceCheck`).
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde::Deserialize;
+use tokio::process::Command;
+use vikram_hive::WorkspaceCheck;
+use vikram_loop::{LoopError, VerifyResult, VerifyRunner};
+
+/// Default wall-clock budget for one verification invocation.
+pub const VERIFY_TIMEOUT: Duration = Duration::from_secs(600);
+
+#[derive(Debug, Deserialize)]
+struct CustomVerifyConfig {
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+}
+
+/// Polyglot workspace verifier (supports `.vikram/verify.json`, Rust `cargo check`,
+/// TypeScript `tsc --noEmit`, Python `py_compile`, and Go `go vet`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CargoCheckRunner {
+    pub timeout: Option<Duration>,
+}
+
+impl CargoCheckRunner {
+    pub fn new() -> Self {
+        Self { timeout: None }
+    }
+
+    fn budget(&self) -> Duration {
+        self.timeout.unwrap_or(VERIFY_TIMEOUT)
+    }
+}
+
+#[async_trait]
+impl VerifyRunner for CargoCheckRunner {
+    async fn verify(
+        &self,
+        workspace_root: &Path,
+        edited_paths: &[PathBuf],
+    ) -> Result<VerifyResult, LoopError> {
+        if edited_paths.is_empty() {
+            return Ok(VerifyResult {
+                passed: true,
+                summary: "no edited paths to verify".to_owned(),
+            });
+        }
+
+        if let Some(custom) = load_custom_verify(workspace_root) {
+            let arg_refs: Vec<&str> = custom.args.iter().map(String::as_str).collect();
+            return Ok(run_verify_cmd(
+                workspace_root,
+                &custom.command,
+                &arg_refs,
+                self.budget(),
+                &custom.command,
+            )
+            .await);
+        }
+
+        let has_ext = |exts: &[&str]| {
+            edited_paths.iter().any(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| exts.iter().any(|x| x.eq_ignore_ascii_case(e)))
+            })
+        };
+
+        if has_ext(&["rs", "toml"]) && workspace_root.join("Cargo.toml").exists() {
+            return Ok(run_cargo_check(workspace_root, self.budget()).await);
+        }
+
+        if has_ext(&["ts", "tsx"])
+            && workspace_root.join("tsconfig.json").exists()
+            && which_exists("npx")
+        {
+            return Ok(run_verify_cmd(
+                workspace_root,
+                "npx",
+                &["--no-install", "tsc", "--noEmit"],
+                self.budget(),
+                "tsc --noEmit",
+            )
+            .await);
+        }
+
+        let py_files: Vec<String> = edited_paths
+            .iter()
+            .filter(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("py"))
+                    && p.is_file()
+            })
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        if !py_files.is_empty() && which_exists("python3") {
+            let mut args: Vec<&str> = vec!["-m", "py_compile"];
+            args.extend(py_files.iter().map(String::as_str));
+            return Ok(run_verify_cmd(
+                workspace_root,
+                "python3",
+                &args,
+                self.budget(),
+                "python3 py_compile",
+            )
+            .await);
+        }
+
+        if has_ext(&["go"]) && workspace_root.join("go.mod").exists() && which_exists("go") {
+            return Ok(run_verify_cmd(
+                workspace_root,
+                "go",
+                &["vet", "./..."],
+                self.budget(),
+                "go vet",
+            )
+            .await);
+        }
+
+        Ok(VerifyResult {
+            passed: true,
+            summary: format!(
+                "skipped verification: no matching checker for {} edited path(s)",
+                edited_paths.len()
+            ),
+        })
+    }
+}
+
+#[async_trait]
+impl WorkspaceCheck for CargoCheckRunner {
+    async fn verify(&self, repo_root: &Path) -> std::result::Result<(), String> {
+        let result = if let Some(custom) = load_custom_verify(repo_root) {
+            let arg_refs: Vec<&str> = custom.args.iter().map(String::as_str).collect();
+            run_verify_cmd(
+                repo_root,
+                &custom.command,
+                &arg_refs,
+                self.budget(),
+                &custom.command,
+            )
+            .await
+        } else if repo_root.join("Cargo.toml").exists() {
+            run_cargo_check(repo_root, self.budget()).await
+        } else if repo_root.join("tsconfig.json").exists() && which_exists("npx") {
+            run_verify_cmd(
+                repo_root,
+                "npx",
+                &["--no-install", "tsc", "--noEmit"],
+                self.budget(),
+                "tsc --noEmit",
+            )
+            .await
+        } else if repo_root.join("go.mod").exists() && which_exists("go") {
+            run_verify_cmd(repo_root, "go", &["vet", "./..."], self.budget(), "go vet").await
+        } else {
+            return Ok(());
+        };
+
+        if result.passed {
+            Ok(())
+        } else {
+            Err(result.summary)
+        }
+    }
+}
+
+fn load_custom_verify(workspace_root: &Path) -> Option<CustomVerifyConfig> {
+    let raw = std::fs::read_to_string(workspace_root.join(".vikram").join("verify.json")).ok()?;
+    let cfg: CustomVerifyConfig = serde_json::from_str(&raw).ok()?;
+    (!cfg.command.trim().is_empty()).then_some(cfg)
+}
+
+fn which_exists(bin: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file()))
+}
+
+async fn run_cargo_check(workspace_root: &Path, timeout: Duration) -> VerifyResult {
+    run_verify_cmd(
+        workspace_root,
+        "cargo",
+        &["check", "--quiet"],
+        timeout,
+        "cargo check",
+    )
+    .await
+}
+
+async fn run_verify_cmd(
+    workspace_root: &Path,
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    label: &str,
+) -> VerifyResult {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(workspace_root)
+        .kill_on_drop(true);
+
+    let outcome = tokio::time::timeout(timeout, command.output()).await;
+
+    match outcome {
+        Err(_) => VerifyResult {
+            passed: false,
+            summary: format!("{label} timed out after {}s", timeout.as_secs()),
+        },
+        Ok(Err(err)) => VerifyResult {
+            passed: false,
+            summary: format!("failed to spawn {label}: {err}"),
+        },
+        Ok(Ok(output)) => {
+            if output.status.success() {
+                VerifyResult {
+                    passed: true,
+                    summary: format!("{label} passed"),
+                }
+            } else {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let combined = if stderr.trim().is_empty() {
+                    stdout
+                } else {
+                    stderr
+                };
+                VerifyResult {
+                    passed: false,
+                    summary: format!(
+                        "{label} failed ({}): {}",
+                        output.status,
+                        tail(&combined, 4_000)
+                    ),
+                }
+            }
+        }
+    }
+}
+
+fn tail(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.trim().to_owned();
+    }
+    let mut start = text.len() - max_bytes;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("…{}", text[start..].trim())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tail_never_splits_utf8_boundaries() {
+        let text = format!("{}é", "a".repeat(100));
+        let out = tail(&text, 10);
+        assert!(out.starts_with('…'));
+        assert!(out.ends_with('é'));
+    }
+
+    #[tokio::test]
+    async fn empty_edits_pass_without_spawning_cargo() {
+        let runner = CargoCheckRunner::new();
+        let result = VerifyRunner::verify(&runner, Path::new("/nonexistent-workspace"), &[])
+            .await
+            .unwrap();
+        assert!(result.passed);
+        assert!(result.summary.contains("no edited paths"));
+    }
+
+    #[tokio::test]
+    async fn non_rust_edits_skip_cargo() {
+        let runner = CargoCheckRunner::new();
+        let dir = tempfile::TempDir::new().unwrap();
+        let result = VerifyRunner::verify(&runner, dir.path(), &[dir.path().join("README.md")])
+            .await
+            .unwrap();
+        assert!(result.passed);
+        assert!(result.summary.contains("skipped verification"));
+    }
+
+    #[tokio::test]
+    async fn python_edits_verify_syntax_pass_and_fail() {
+        let runner = CargoCheckRunner::new();
+        let dir = tempfile::TempDir::new().unwrap();
+        let py_file = dir.path().join("ok.py");
+        std::fs::write(&py_file, "def add(a, b):\n    return a + b\n").unwrap();
+
+        let pass = VerifyRunner::verify(&runner, dir.path(), std::slice::from_ref(&py_file))
+            .await
+            .unwrap();
+        assert!(
+            pass.passed,
+            "expected py_compile pass, got: {}",
+            pass.summary
+        );
+
+        std::fs::write(&py_file, "def broken(:\n    pass\n").unwrap();
+        let fail = VerifyRunner::verify(&runner, dir.path(), &[py_file])
+            .await
+            .unwrap();
+        assert!(!fail.passed, "expected py_compile fail");
+    }
+
+    #[tokio::test]
+    async fn custom_verify_json_runs_configured_command() {
+        let runner = CargoCheckRunner::new();
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join(".vikram")).unwrap();
+        std::fs::write(
+            dir.path().join(".vikram").join("verify.json"),
+            r#"{"command":"sh","args":["-c","exit 0"]}"#,
+        )
+        .unwrap();
+
+        let res = VerifyRunner::verify(&runner, dir.path(), &[dir.path().join("app.txt")])
+            .await
+            .unwrap();
+        assert!(res.passed, "unexpected failure: {}", res.summary);
+        assert!(res.summary.contains("passed"));
+    }
+}

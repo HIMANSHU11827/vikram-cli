@@ -1,0 +1,65 @@
+//! `vikram-loop`: System 2 durable agent execution engine with streaming tool execution,
+//! prompt-cache prefix guard, lossless context management, and scoped coordination.
+
+pub mod ask_user;
+pub mod context;
+pub mod coordinator;
+pub mod locks;
+pub mod policy;
+pub mod provider;
+pub mod step;
+pub mod streaming_executor;
+pub mod tool;
+pub mod turn;
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum LoopError {
+    #[error("kernel error: {0}")]
+    Kernel(#[from] vikram_kernel::KernelError),
+
+    #[error("provider error: {0}")]
+    Provider(#[from] provider::ProviderError),
+
+    #[error("tool error: {0}")]
+    Tool(#[from] tool::ToolError),
+
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("turn cancelled")]
+    Cancelled,
+
+    #[error("invalid state: {0}")]
+    InvalidState(String),
+
+    #[error("coordinator shut down")]
+    CoordinatorClosed,
+}
+
+pub use ask_user::{AskUserTool, PendingQuestionRegistry};
+pub use context::{
+    CacheBreak, ContextAssembler, DeterministicSummarizer, LcmManager, PromptCacheGuard,
+    Summarizer, VolatileContext, load_instruction_ladder,
+};
+pub use coordinator::{CoordinatorConfig, SessionCoordinator};
+pub use locks::{FileStamp, FileStampTracker, PathLockTable};
+pub use policy::{
+    HookDecision, LoopHook, StopChain, StopDecision, StopGate, StuckDetector, StuckShape,
+    StuckSignal, TurnPolicyConfig, TurnPolicyState, VerifyResult, VerifyRunner,
+};
+pub use provider::{
+    ChatMessage, CompletionRequest, ImageAttachment, Provider, ProviderError, ProviderEvent,
+    ProviderStream, Role, ScriptedItem, ScriptedProvider, ScriptedResponse, StopReason, ToolCall,
+    ToolSpec,
+};
+pub use step::{StepOutcome, StepParams, run_step};
+pub use streaming_executor::{DEFAULT_MAX_CONCURRENCY, ExecutedToolResult, StreamingToolExecutor};
+pub use tool::{
+    LcmExpandTool, SessionApprovals, Tool, ToolContext, ToolEffectClass, ToolError, ToolOutput,
+    ToolRegistry, ToolsSearchTool,
+};
+pub use turn::{
+    StepTransition, TurnContext, TurnResult, TurnState, run_turn, run_turn_with_approvals,
+};

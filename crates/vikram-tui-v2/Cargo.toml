@@ -1,0 +1,24 @@
+[package]
+name = "vikram-tui-v2"
+description = "OpenCode-ditto terminal UI in ratatui 0.30 + crossterm 0.29 over vikram-kernel Op/EventMsg and SharedBeliefStore."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+vikram-kernel.workspace = true
+serde.workspace = true
+tokio.workspace = true
+ratatui.workspace = true
+ratatui-image.workspace = true
+image.workspace = true
+tui-markdown.workspace = true
+crossterm.workspace = true
+unicode-width.workspace = true
+ignore.workspace = true
+thiserror.workspace = true
+futures-util.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,849 @@
+//! Capability-sandboxed 6-hook Wasm plugin host (`wasmi` + Ed25519 + `ArcSwap`)
+//! and progressive-disclosure `SkillLoader` for `SKILL.md` frontmatter.
+
+use arc_swap::ArcSwap;
+use async_trait::async_trait;
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use globset::Glob;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use thiserror::Error;
+use tracing::debug;
+use vikram_kernel::LcmNodeRecord;
+use vikram_loop::{
+    ChatMessage, CompletionRequest, LoopError, LoopHook, ToolCall, ToolOutput, TurnPolicyState,
+};
+use wasmi::{Caller, Config, Engine, Linker, Module, Store};
+
+const MAX_LOG_LEN: usize = 4096;
+const MAX_LOGS_PER_CALL: usize = 32;
+
+/// Strict 6-hook plugin lifecycle surface (no `StagePoint`, no capability bypass).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HookPoint6 {
+    PreRequest,
+    PreToolUse,
+    PostToolUse,
+    PreCompact,
+    PostCompact,
+    Stop,
+}
+
+impl HookPoint6 {
+    pub fn as_code(self) -> i32 {
+        match self {
+            Self::PreRequest => 0,
+            Self::PreToolUse => 1,
+            Self::PostToolUse => 2,
+            Self::PreCompact => 3,
+            Self::PostCompact => 4,
+            Self::Stop => 5,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PreRequest => "pre_request",
+            Self::PreToolUse => "pre_tool_use",
+            Self::PostToolUse => "post_tool_use",
+            Self::PreCompact => "pre_compact",
+            Self::PostCompact => "post_compact",
+            Self::Stop => "stop",
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum PluginError {
+    #[error("invalid plugin manifest: {0}")]
+    InvalidManifest(String),
+
+    #[error("sha256 mismatch: expected `{expected}`, got `{actual}`")]
+    HashMismatch { expected: String, actual: String },
+
+    #[error("invalid Ed25519 signature: {0}")]
+    SignatureInvalid(String),
+
+    #[error("wasm error: {0}")]
+    Wasm(#[from] wasmi::Error),
+
+    #[error("wasm linker error: {0}")]
+    WasmLinker(#[from] wasmi::errors::LinkerError),
+
+    #[error("wasm module missing required hook export")]
+    MissingHookExport,
+
+    #[error("hook `{0}` is not declared in plugin manifest")]
+    HookNotDeclared(String),
+
+    #[error("skill error: {0}")]
+    Skill(String),
+
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginManifest {
+    pub name: String,
+    pub version: String,
+    pub hooks: Vec<HookPoint6>,
+    pub fuel_limit: u64,
+    pub sha256: String,
+    pub signature_hex: String,
+}
+
+/// Computes lowercase hex SHA-256 digest of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Canonical byte sequence covered by `PluginManifest::signature_hex`.
+pub fn canonical_signing_bytes(manifest: &PluginManifest) -> Vec<u8> {
+    let hooks_str: Vec<&str> = manifest.hooks.iter().map(|h| h.as_str()).collect();
+    let canonical = serde_json::json!({
+        "name": manifest.name,
+        "version": manifest.version,
+        "hooks": hooks_str,
+        "fuel_limit": manifest.fuel_limit,
+        "sha256": manifest.sha256.to_ascii_lowercase(),
+    });
+    serde_json::to_vec(&canonical).unwrap_or_default()
+}
+
+/// Computes `sha256` over `wasm_bytes` and signs `manifest` using Ed25519.
+pub fn sign_manifest(manifest: &mut PluginManifest, signing_key: &SigningKey, wasm_bytes: &[u8]) {
+    manifest.sha256 = sha256_hex(wasm_bytes);
+    let msg = canonical_signing_bytes(manifest);
+    let sig: Signature = signing_key.sign(&msg);
+    manifest.signature_hex = hex_encode(&sig.to_bytes());
+}
+
+/// Verifies `wasm_bytes` SHA-256 and Ed25519 signature before compilation.
+pub fn verify_manifest(
+    manifest: &PluginManifest,
+    wasm_bytes: &[u8],
+    verifying_key: &VerifyingKey,
+) -> Result<(), PluginError> {
+    if manifest.name.trim().is_empty() {
+        return Err(PluginError::InvalidManifest(
+            "plugin `name` must not be empty".to_owned(),
+        ));
+    }
+    if manifest.fuel_limit == 0 {
+        return Err(PluginError::InvalidManifest(
+            "plugin `fuel_limit` must be > 0".to_owned(),
+        ));
+    }
+
+    let actual_sha = sha256_hex(wasm_bytes);
+    let expected_sha = manifest.sha256.trim().to_ascii_lowercase();
+    if actual_sha != expected_sha {
+        return Err(PluginError::HashMismatch {
+            expected: expected_sha,
+            actual: actual_sha,
+        });
+    }
+
+    let sig_bytes = hex_decode_64(&manifest.signature_hex)?;
+    let signature = Signature::from_bytes(&sig_bytes);
+    let msg = canonical_signing_bytes(manifest);
+    verifying_key
+        .verify(&msg, &signature)
+        .map_err(|e| PluginError::SignatureInvalid(e.to_string()))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn hex_decode_64(hex_str: &str) -> Result<[u8; 64], PluginError> {
+    let clean = hex_str.trim();
+    if clean.len() != 128 {
+        return Err(PluginError::SignatureInvalid(format!(
+            "expected 128 hex chars (64 bytes), got {}",
+            clean.len()
+        )));
+    }
+    let mut out = [0u8; 64];
+    let (chunks, _) = clean.as_bytes().as_chunks::<2>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let pair =
+            std::str::from_utf8(chunk).map_err(|e| PluginError::SignatureInvalid(e.to_string()))?;
+        out[idx] = u8::from_str_radix(pair, 16).map_err(|e| {
+            PluginError::SignatureInvalid(format!("invalid hex byte `{pair}`: {e}"))
+        })?;
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookDecision {
+    Allow,
+    Deny { reason: String },
+    Annotate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookExecutionResult {
+    pub decision: HookDecision,
+    pub logs: Vec<String>,
+    pub fuel_consumed: u64,
+    pub fuel_remaining: u64,
+}
+
+#[derive(Default)]
+struct PluginHostState {
+    logs: Vec<String>,
+}
+
+#[derive(Clone)]
+pub struct LoadedPlugin {
+    pub manifest: PluginManifest,
+    module: Arc<Module>,
+}
+
+impl std::fmt::Debug for LoadedPlugin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedPlugin")
+            .field("manifest", &self.manifest)
+            .finish()
+    }
+}
+
+/// Capability-sandboxed Wasm plugin compiler and runner powered by `wasmi` with fuel metering.
+#[derive(Clone)]
+pub struct WasmPluginHost {
+    engine: Engine,
+    catalog: Arc<PluginCatalog>,
+}
+
+impl Default for WasmPluginHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WasmPluginHost {
+    pub fn new() -> Self {
+        Self::with_catalog(Arc::new(PluginCatalog::new()))
+    }
+
+    pub fn with_catalog(catalog: Arc<PluginCatalog>) -> Self {
+        let mut config = Config::default();
+        config.consume_fuel(true);
+        let engine = Engine::new(&config);
+        Self { engine, catalog }
+    }
+
+    pub fn catalog(&self) -> &Arc<PluginCatalog> {
+        &self.catalog
+    }
+
+    pub fn load_and_verify(
+        &self,
+        manifest: PluginManifest,
+        wasm_or_wat_bytes: &[u8],
+        verifying_key: &VerifyingKey,
+    ) -> Result<(), PluginError> {
+        self.catalog
+            .load_and_verify(self, manifest, wasm_or_wat_bytes, verifying_key)
+    }
+
+    /// Runs all plugins registered for `hook` against `payload` and maps their decisions
+    /// into a `vikram_loop::HookDecision`.
+    pub fn run_hook(
+        &self,
+        hook: HookPoint6,
+        payload: &str,
+    ) -> Result<vikram_loop::HookDecision, LoopError> {
+        let plugins = self.catalog.plugins_for_hook(hook);
+        let mut annotations = Vec::new();
+        for plugin in plugins {
+            let result = self.execute_hook(&plugin, hook, payload).map_err(|err| {
+                LoopError::InvalidState(format!(
+                    "wasm plugin `{}` failed on hook `{}`: {err}",
+                    plugin.manifest.name,
+                    hook.as_str()
+                ))
+            })?;
+            match result.decision {
+                HookDecision::Allow => {}
+                HookDecision::Deny { reason } => {
+                    return Ok(vikram_loop::HookDecision::Deny(reason));
+                }
+                HookDecision::Annotate => {
+                    if !result.logs.is_empty() {
+                        annotations.extend(result.logs);
+                    }
+                }
+            }
+        }
+        if annotations.is_empty() {
+            Ok(vikram_loop::HookDecision::Continue)
+        } else {
+            Ok(vikram_loop::HookDecision::ModifyText(
+                annotations.join("\n"),
+            ))
+        }
+    }
+
+    pub fn compile_verified(
+        &self,
+        manifest: PluginManifest,
+        wasm_or_wat_bytes: &[u8],
+        verifying_key: &VerifyingKey,
+    ) -> Result<LoadedPlugin, PluginError> {
+        verify_manifest(&manifest, wasm_or_wat_bytes, verifying_key)?;
+        let module = Module::new(&self.engine, wasm_or_wat_bytes)?;
+        Ok(LoadedPlugin {
+            manifest,
+            module: Arc::new(module),
+        })
+    }
+
+    pub fn execute_hook(
+        &self,
+        plugin: &LoadedPlugin,
+        hook: HookPoint6,
+        payload: &str,
+    ) -> Result<HookExecutionResult, PluginError> {
+        if !plugin.manifest.hooks.contains(&hook) {
+            return Err(PluginError::HookNotDeclared(hook.as_str().to_owned()));
+        }
+
+        let mut store = Store::new(&self.engine, PluginHostState::default());
+        store.set_fuel(plugin.manifest.fuel_limit)?;
+
+        let mut linker = <Linker<PluginHostState>>::new(&self.engine);
+        linker.func_wrap(
+            "vikram",
+            "log",
+            |mut caller: Caller<'_, PluginHostState>, ptr: i32, len: i32| {
+                if ptr < 0 || len <= 0 {
+                    return;
+                }
+                let bounded_len = (len as usize).min(MAX_LOG_LEN);
+                let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+                    return;
+                };
+                let mut buf = vec![0u8; bounded_len];
+                if mem.read(&caller, ptr as usize, &mut buf).is_ok() {
+                    let msg = String::from_utf8_lossy(&buf).into_owned();
+                    debug!(log = %msg, "wasm plugin log");
+                    let state = caller.data_mut();
+                    if state.logs.len() < MAX_LOGS_PER_CALL {
+                        state.logs.push(msg);
+                    }
+                }
+            },
+        )?;
+
+        let instance = linker.instantiate_and_start(&mut store, &plugin.module)?;
+
+        let code: i32 =
+            if let Ok(func) = instance.get_typed_func::<(i32, i32, i32), i32>(&store, "on_hook") {
+                let (ptr, len) = write_payload_if_supported(&instance, &mut store, payload);
+                func.call(&mut store, (hook.as_code(), ptr, len))?
+            } else if let Ok(func) = instance.get_typed_func::<i32, i32>(&store, "on_hook") {
+                func.call(&mut store, hook.as_code())?
+            } else if let Ok(func) = instance.get_typed_func::<i32, i32>(&store, "hook_decision") {
+                func.call(&mut store, hook.as_code())?
+            } else {
+                return Err(PluginError::MissingHookExport);
+            };
+
+        let fuel_remaining = store.get_fuel().unwrap_or(0);
+        let fuel_consumed = plugin.manifest.fuel_limit.saturating_sub(fuel_remaining);
+        let logs = std::mem::take(&mut store.data_mut().logs);
+
+        let decision = match code {
+            0 => HookDecision::Allow,
+            1 => HookDecision::Deny {
+                reason: logs
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| format!("plugin `{}` denied hook", plugin.manifest.name)),
+            },
+            2 => HookDecision::Annotate,
+            other => HookDecision::Deny {
+                reason: format!(
+                    "plugin `{}` returned unrecognized decision code {other}",
+                    plugin.manifest.name
+                ),
+            },
+        };
+
+        Ok(HookExecutionResult {
+            decision,
+            logs,
+            fuel_consumed,
+            fuel_remaining,
+        })
+    }
+}
+
+#[async_trait]
+impl LoopHook for WasmPluginHost {
+    async fn on_pre_request(
+        &self,
+        session_id: &str,
+        step_num: u32,
+        request: &mut CompletionRequest,
+    ) -> Result<vikram_loop::HookDecision, LoopError> {
+        let payload = serde_json::json!({
+            "hook": HookPoint6::PreRequest.as_str(),
+            "session_id": session_id,
+            "step_num": step_num,
+            "transcript_len": request.transcript.len(),
+            "tools_count": request.tools.len(),
+            "max_output_tokens": request.max_output_tokens,
+        })
+        .to_string();
+        self.run_hook(HookPoint6::PreRequest, &payload)
+    }
+
+    async fn on_pre_tool_use(
+        &self,
+        session_id: &str,
+        call: &mut ToolCall,
+    ) -> Result<vikram_loop::HookDecision, LoopError> {
+        let payload = serde_json::json!({
+            "hook": HookPoint6::PreToolUse.as_str(),
+            "session_id": session_id,
+            "call_id": call.id,
+            "tool": call.name,
+            "arguments": call.arguments,
+        })
+        .to_string();
+        self.run_hook(HookPoint6::PreToolUse, &payload)
+    }
+
+    async fn on_post_tool_use(
+        &self,
+        session_id: &str,
+        call: &ToolCall,
+        output: &mut ToolOutput,
+    ) -> Result<vikram_loop::HookDecision, LoopError> {
+        let payload = serde_json::json!({
+            "hook": HookPoint6::PostToolUse.as_str(),
+            "session_id": session_id,
+            "call_id": call.id,
+            "tool": call.name,
+            "is_error": output.is_error,
+            "verified_pass": output.verified_pass,
+            "text_len": output.text.len(),
+        })
+        .to_string();
+        self.run_hook(HookPoint6::PostToolUse, &payload)
+    }
+
+    async fn on_pre_compact(
+        &self,
+        session_id: &str,
+        transcript: &[ChatMessage],
+    ) -> Result<vikram_loop::HookDecision, LoopError> {
+        let payload = serde_json::json!({
+            "hook": HookPoint6::PreCompact.as_str(),
+            "session_id": session_id,
+            "transcript_len": transcript.len(),
+        })
+        .to_string();
+        self.run_hook(HookPoint6::PreCompact, &payload)
+    }
+
+    async fn on_post_compact(
+        &self,
+        session_id: &str,
+        node: &LcmNodeRecord,
+    ) -> Result<vikram_loop::HookDecision, LoopError> {
+        let payload = serde_json::json!({
+            "hook": HookPoint6::PostCompact.as_str(),
+            "session_id": session_id,
+            "node_id": node.node_id,
+            "depth": node.depth,
+        })
+        .to_string();
+        self.run_hook(HookPoint6::PostCompact, &payload)
+    }
+
+    async fn on_stop(
+        &self,
+        session_id: &str,
+        assistant_text: &str,
+        state: &TurnPolicyState,
+    ) -> Result<vikram_loop::HookDecision, LoopError> {
+        let payload = serde_json::json!({
+            "hook": HookPoint6::Stop.as_str(),
+            "session_id": session_id,
+            "assistant_text_len": assistant_text.len(),
+            "unverified_edits": state.unverified_edits.len(),
+            "has_verified_pass": state.has_verified_pass,
+            "veto_count": state.veto_count,
+        })
+        .to_string();
+        self.run_hook(HookPoint6::Stop, &payload)
+    }
+}
+
+fn write_payload_if_supported(
+    instance: &wasmi::Instance,
+    store: &mut Store<PluginHostState>,
+    payload: &str,
+) -> (i32, i32) {
+    let bytes = payload.as_bytes();
+    if bytes.is_empty() {
+        return (0, 0);
+    }
+    let Ok(alloc) = instance.get_typed_func::<i32, i32>(&*store, "alloc") else {
+        return (0, 0);
+    };
+    let Some(mem) = instance.get_memory(&*store, "memory") else {
+        return (0, 0);
+    };
+    let Ok(len_i32) = i32::try_from(bytes.len()) else {
+        return (0, 0);
+    };
+    let Ok(ptr) = alloc.call(&mut *store, len_i32) else {
+        return (0, 0);
+    };
+    if ptr < 0 {
+        return (0, 0);
+    }
+    if mem.write(&mut *store, ptr as usize, bytes).is_err() {
+        return (0, 0);
+    }
+    (ptr, len_i32)
+}
+
+/// Lock-free hot-reloadable catalog of verified Wasm plugins using `ArcSwap`.
+#[derive(Default)]
+pub struct PluginCatalog {
+    plugins: ArcSwap<Vec<LoadedPlugin>>,
+}
+
+impl PluginCatalog {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn load_and_verify(
+        &self,
+        host: &WasmPluginHost,
+        manifest: PluginManifest,
+        wasm_or_wat_bytes: &[u8],
+        verifying_key: &VerifyingKey,
+    ) -> Result<(), PluginError> {
+        let loaded = host.compile_verified(manifest, wasm_or_wat_bytes, verifying_key)?;
+        let current = self.plugins.load();
+        let mut next: Vec<LoadedPlugin> = current
+            .iter()
+            .filter(|p| p.manifest.name != loaded.manifest.name)
+            .cloned()
+            .collect();
+        next.push(loaded);
+        self.plugins.store(Arc::new(next));
+        Ok(())
+    }
+
+    pub fn reload(&self, plugins: Vec<LoadedPlugin>) {
+        self.plugins.store(Arc::new(plugins));
+    }
+
+    pub fn plugins_for_hook(&self, hook: HookPoint6) -> Vec<LoadedPlugin> {
+        self.plugins
+            .load()
+            .iter()
+            .filter(|p| p.manifest.hooks.contains(&hook))
+            .cloned()
+            .collect()
+    }
+
+    pub fn manifests(&self) -> Vec<PluginManifest> {
+        self.plugins
+            .load()
+            .iter()
+            .map(|p| p.manifest.clone())
+            .collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.plugins.load().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Frontmatter-only summary of a `SKILL.md` file (body is deferred until triggered).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillSummary {
+    pub name: String,
+    pub description: String,
+    pub globs: Vec<String>,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillDocument {
+    pub summary: SkillSummary,
+    pub body: String,
+}
+
+/// Progressive-disclosure loader for `SKILL.md` files.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SkillLoader;
+
+impl SkillLoader {
+    /// Parses only the YAML-lite frontmatter (`name`, `description`, `globs`) from `path`
+    /// without loading the markdown body.
+    pub fn parse_frontmatter(path: &Path) -> Result<SkillSummary, PluginError> {
+        let file = File::open(path)?;
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+
+        let first_len = reader.read_line(&mut line)?;
+        if first_len == 0 || line.trim() != "---" {
+            return Err(PluginError::Skill(format!(
+                "missing YAML frontmatter `---` in `{}`",
+                path.display()
+            )));
+        }
+
+        let mut name: Option<String> = None;
+        let mut description = String::new();
+        let mut globs: Vec<String> = Vec::new();
+        let mut in_globs_list = false;
+        let mut closed = false;
+
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed == "---" {
+                closed = true;
+                break;
+            }
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if in_globs_list {
+                if let Some(item) = trimmed.strip_prefix("- ") {
+                    globs.push(strip_quotes(item.trim()));
+                    continue;
+                }
+                in_globs_list = false;
+            }
+
+            if let Some((key, raw_val)) = trimmed.split_once(':') {
+                let key = key.trim();
+                let val = raw_val.trim();
+                match key {
+                    "name" => name = Some(strip_quotes(val)),
+                    "description" => description = strip_quotes(val),
+                    "globs" | "trigger_globs" => {
+                        if val.is_empty() {
+                            in_globs_list = true;
+                        } else if val.starts_with('[') && val.ends_with(']') {
+                            let inner = &val[1..val.len() - 1];
+                            for part in inner.split(',') {
+                                let clean = strip_quotes(part.trim());
+                                if !clean.is_empty() {
+                                    globs.push(clean);
+                                }
+                            }
+                        } else {
+                            let clean = strip_quotes(val);
+                            if !clean.is_empty() {
+                                globs.push(clean);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if !closed {
+            return Err(PluginError::Skill(format!(
+                "unclosed YAML frontmatter in `{}`",
+                path.display()
+            )));
+        }
+
+        let name = name
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| PluginError::Skill(format!("missing `name` in `{}`", path.display())))?;
+
+        Ok(SkillSummary {
+            name,
+            description,
+            globs,
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// Discovers skill markdown files under `root` (`<root>/SKILL.md`, `<root>/<name>/SKILL.md`,
+    /// `<root>/<name>.md`, `<root>/skills/<name>/SKILL.md`, and `<root>/skills/<name>.md`),
+    /// reading only their frontmatter.
+    pub fn discover(root: &Path) -> Result<Vec<SkillSummary>, PluginError> {
+        let mut summaries = Vec::new();
+        let mut seen_paths = HashSet::new();
+        Self::discover_dir(root, &mut summaries, &mut seen_paths)?;
+        let skills_sub = root.join("skills");
+        if skills_sub.is_dir() {
+            Self::discover_dir(&skills_sub, &mut summaries, &mut seen_paths)?;
+        }
+        summaries.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
+        Ok(summaries)
+    }
+
+    fn discover_dir(
+        dir: &Path,
+        summaries: &mut Vec<SkillSummary>,
+        seen_paths: &mut HashSet<PathBuf>,
+    ) -> Result<(), PluginError> {
+        let direct = dir.join("SKILL.md");
+        if direct.is_file() {
+            Self::push_discovered_skill(&direct, summaries, seen_paths)?;
+        }
+        if dir.is_dir() {
+            for entry in std::fs::read_dir(dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if path.is_file() {
+                    let is_md = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("md"));
+                    let is_skill_md = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n == "SKILL.md");
+                    if is_md && !is_skill_md {
+                        Self::push_discovered_skill(&path, summaries, seen_paths)?;
+                    }
+                } else if path.is_dir() {
+                    let candidate = path.join("SKILL.md");
+                    if candidate.is_file() {
+                        Self::push_discovered_skill(&candidate, summaries, seen_paths)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn push_discovered_skill(
+        path: &Path,
+        summaries: &mut Vec<SkillSummary>,
+        seen_paths: &mut HashSet<PathBuf>,
+    ) -> Result<(), PluginError> {
+        let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if seen_paths.insert(key) {
+            summaries.push(Self::parse_frontmatter(path)?);
+        }
+        Ok(())
+    }
+
+    /// Returns skills whose `globs` match any of `touched_paths`.
+    pub fn matching_for_paths(
+        summaries: &[SkillSummary],
+        touched_paths: &[PathBuf],
+    ) -> Vec<SkillSummary> {
+        summaries
+            .iter()
+            .filter(|summary| summary_matches_paths(summary, touched_paths))
+            .cloned()
+            .collect()
+    }
+
+    /// Loads the markdown body of a skill only after it is selected or matched.
+    pub fn load_body(summary: &SkillSummary) -> Result<SkillDocument, PluginError> {
+        let raw = std::fs::read_to_string(&summary.path)?;
+        let mut lines = raw.lines();
+        if lines.next().map(str::trim) != Some("---") {
+            return Err(PluginError::Skill(format!(
+                "missing frontmatter in `{}`",
+                summary.path.display()
+            )));
+        }
+        let mut body_lines = Vec::new();
+        let mut in_body = false;
+        for line in lines {
+            if !in_body {
+                if line.trim() == "---" {
+                    in_body = true;
+                }
+            } else {
+                body_lines.push(line);
+            }
+        }
+        if !in_body {
+            return Err(PluginError::Skill(format!(
+                "unclosed frontmatter in `{}`",
+                summary.path.display()
+            )));
+        }
+
+        Ok(SkillDocument {
+            summary: summary.clone(),
+            body: body_lines.join("\n"),
+        })
+    }
+}
+
+fn summary_matches_paths(summary: &SkillSummary, touched_paths: &[PathBuf]) -> bool {
+    for raw_glob in &summary.globs {
+        let Ok(glob) = Glob::new(raw_glob) else {
+            continue;
+        };
+        let matcher = glob.compile_matcher();
+        for path in touched_paths {
+            let norm = path.to_string_lossy().replace('\\', "/");
+            if matcher.is_match(&norm) {
+                return true;
+            }
+            if !raw_glob.contains('/')
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| matcher.is_match(name))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn strip_quotes(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        trimmed[1..trimmed.len() - 1].to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}

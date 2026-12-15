@@ -1,0 +1,2627 @@
+//! Subcommand implementations for the `vikram-os` binary.
+
+use std::collections::{BTreeMap, HashSet};
+use std::future::Future;
+use std::net::SocketAddr;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use tokio::io::AsyncBufReadExt;
+use tokio::process::Command;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use vikram_gateway_v2::{AcpHandler, GatewayAuth, GatewayServer, GatewayState};
+use vikram_hive::{
+    BotDefinition, BotRegistry, BotRunner, HiveDefinition, HiveMember, HiveMemberKind,
+    HiveOrchestrator, HiveRegistry, HiveTask, SubagentRunner, SubagentSpec, TaskGraph, Verdict,
+    WorkspaceCheck,
+};
+use vikram_kernel::{
+    ApprovalDecision, BlackboardTuple, DeliveryMode, EventMsg, ImageAttachment, KernelStore, Op,
+    Submission, TurnOutcome, now_ms,
+};
+use vikram_loop::{TurnPolicyConfig, VerifyRunner};
+use vikram_memory::MemoryFabric;
+use vikram_providers::catalog::{
+    CustomProvider, add_custom_provider, effective_providers, fetch_provider_models, find_provider,
+    remove_custom_provider, resolve_secret_for_env, set_active_provider, set_home_env_secret,
+};
+use vikram_providers::{ProviderEnvConfig, vikram_home_dir};
+use vikram_sandbox::{Sandbox, SandboxPaths, SandboxProfile, SandboxRules};
+use vikram_tools::{
+    HookPoint6, PluginManifest, ProcessManager, SigningKey, SkillLoader, WasmPluginHost,
+    sha256_hex, sign_manifest,
+};
+use vikram_tui_v2::{
+    TuiBotInfo, TuiConfig, TuiCustomCommand, TuiHiveInfo, TuiHiveMessage, TuiProviderItem,
+    TuiRuntimeInfo, TuiTaskItem, TuiTaskProvider,
+};
+
+use crate::app::VikramOsApp;
+use crate::cron::{CronRegistry, dispatch_job};
+use crate::extensions::{discover_skills, load_verified_plugins};
+use crate::mcp_client::load_mcp_configs;
+use crate::render::{EventPump, EventRenderer};
+use crate::runtime::{AppRuntime, OsError, Result};
+use crate::verify::CargoCheckRunner;
+
+/// Upper bound for a single one-shot `run` invocation, including all tool round-trips.
+pub const RUN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+fn new_session_id(kind: &str) -> String {
+    format!("{kind}-{}", &Uuid::new_v4().to_string()[..8])
+}
+
+fn submission(session_id: &str, epoch: u64, op: Op) -> Submission {
+    Submission {
+        id: Uuid::new_v4().to_string(),
+        session_id: session_id.to_owned(),
+        epoch,
+        op,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// doctor
+// ---------------------------------------------------------------------------
+
+/// Applies idempotent local directory and `$VIKRAM_HOME/.env` permission fixes for `doctor --fix`.
+pub fn apply_doctor_fixes(data_dir: &Path, home_dir: Option<&Path>) -> Result<Vec<String>> {
+    let mut actions = Vec::new();
+    if !data_dir.exists() {
+        std::fs::create_dir_all(data_dir)?;
+        actions.push(format!("created directory {}", data_dir.display()));
+    }
+    let memory_dir = data_dir.join("memory");
+    if !memory_dir.exists() {
+        std::fs::create_dir_all(&memory_dir)?;
+        actions.push(format!("created directory {}", memory_dir.display()));
+    }
+    #[cfg(unix)]
+    if let Some(home) = home_dir {
+        let env_path = home.join(".env");
+        if env_path.is_file() {
+            let meta = std::fs::metadata(&env_path)?;
+            let mode = meta.permissions().mode() & 0o777;
+            if (mode & 0o177) != 0 {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o600);
+                std::fs::set_permissions(&env_path, perms)?;
+                actions.push(format!(
+                    "set 0600 permissions on {} (was {:04o})",
+                    env_path.display(),
+                    mode
+                ));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = home_dir;
+
+    Ok(actions)
+}
+
+/// Prints a health report for the workspace, SQLite WAL, provider config, sandbox, and tools.
+pub async fn doctor(rt: &AppRuntime) -> Result<()> {
+    doctor_with_fixes(rt, &[]).await
+}
+
+/// Runs `doctor` and optionally applies `--fix` repairs first.
+pub async fn doctor_with_options(rt: &AppRuntime, fix: bool) -> Result<()> {
+    let fixes = if fix {
+        apply_doctor_fixes(&rt.data_dir, vikram_home_dir().as_deref())?
+    } else {
+        Vec::new()
+    };
+    doctor_with_fixes(rt, &fixes).await
+}
+
+/// Prints the `doctor` report including any pre-applied fix actions.
+pub async fn doctor_with_fixes(rt: &AppRuntime, pre_fixes: &[String]) -> Result<()> {
+    println!("vikram-os doctor");
+    println!("────────────────────────────────────────────────────────────");
+
+    for action in pre_fixes {
+        println!("fix           : {action}");
+    }
+
+    // Workspace
+    let is_git = which("git").is_some() && rt.workspace_root.join(".git").exists();
+    println!("workspace     : {}", rt.workspace_root.display());
+    println!(
+        "git repo      : {}",
+        if is_git {
+            "yes"
+        } else {
+            "no (hive/worktree features unavailable)"
+        }
+    );
+    println!("data dir      : {}", rt.data_dir.display());
+
+    // SQLite WAL round-trip
+    let seq = rt
+        .store
+        .append_event(
+            "doctor",
+            0,
+            now_ms(),
+            &EventMsg::BeliefUpdated { version: 1 },
+        )
+        .await?;
+    let events = rt.store.list_events("doctor", 0).await?;
+    println!(
+        "sqlite wal    : ok ({} event(s) readable, last seq {seq})",
+        events.len()
+    );
+
+    // Provider
+    let env = ProviderEnvConfig::from_env();
+    let openai = env.openai_api_key.is_some();
+    let anthropic = env.anthropic_api_key.is_some();
+    let nvidia = env.nvidia_api_key.is_some();
+    let active_home = env.active_home_provider.is_some();
+    println!(
+        "providers     : openai={} ({}, model {}) | anthropic={} ({}, model {}) | nvidia={} ({}, model {})",
+        on(openai),
+        env.openai_base_url,
+        env.openai_model,
+        on(anthropic),
+        env.anthropic_base_url,
+        env.anthropic_model,
+        on(nvidia),
+        env.nvidia_base_url,
+        env.nvidia_model
+    );
+    if let Some(active) = &env.active_home_provider {
+        println!(
+            "active home   : {} via {} (model {}, key_env {}, source {})",
+            active.provider, active.base_url, active.model, active.api_key_env, active.source
+        );
+    }
+
+    // Sandbox
+    let paths = SandboxPaths::from_env(&rt.workspace_root);
+    let rules = SandboxRules::for_profile(rt.sandbox, &paths);
+    let allow_net = rt.sandbox.wants_network() || matches!(rt.sandbox, SandboxProfile::Off);
+    let detected = Sandbox::detect_with_profile(rt.sandbox, allow_net, Vec::new());
+    let bwrap = which("bwrap").is_some();
+    println!(
+        "sandbox       : profile={} mechanism={:?} enforced={} noop={} bwrap={} code_mode={}",
+        rt.sandbox.as_str(),
+        detected.mechanism(),
+        detected.is_enforced(),
+        rules.is_noop(),
+        if bwrap { "available" } else { "missing" },
+        rt.allow_code_mode
+    );
+
+    // Tools
+    let tools: Vec<String> = rt
+        .registry
+        .core_tool_specs()
+        .into_iter()
+        .map(|spec| spec.name)
+        .collect();
+    println!("core tools    : {} [{}]", tools.len(), tools.join(", "));
+
+    // Skills, Wasm plugins, Cron, External MCP
+    let home_dir = vikram_home_dir();
+    let skills = discover_skills(&rt.workspace_root, home_dir.as_deref());
+    let plugin_host = WasmPluginHost::new();
+    let plugin_report =
+        load_verified_plugins(&plugin_host, &rt.workspace_root, home_dir.as_deref());
+    let cron_jobs = CronRegistry::new(rt.store.clone()).list().await?;
+    let mcp_configs = load_mcp_configs(&rt.workspace_root, home_dir.as_deref());
+    println!(
+        "extensions    : {} skill(s), {} verified plugin(s) ({} warning(s)), {} cron job(s), {} mcp server(s)",
+        skills.len(),
+        plugin_report.loaded.len(),
+        plugin_report.warnings.len(),
+        cron_jobs.len(),
+        mcp_configs.len()
+    );
+
+    // Memory / MemFS
+    let fabric = MemoryFabric::open(rt.memory_dir()).await?;
+    let memfs_files = fabric.memfs.list_files().await?;
+    let memfs_head = fabric
+        .memfs
+        .log(1)
+        .await?
+        .into_iter()
+        .next()
+        .map(|c| c.sha)
+        .unwrap_or_else(|| "none".to_owned());
+    println!(
+        "memfs         : ok ({} file(s), head {}, dir {})",
+        memfs_files.len(),
+        short(&memfs_head),
+        rt.memory_dir().display()
+    );
+    fabric.shutdown().await?;
+
+    println!("────────────────────────────────────────────────────────────");
+
+    if !openai && !anthropic && !nvidia && !active_home {
+        return Err(OsError::Config(
+            "no provider configured: set OPENAI_API_KEY, ANTHROPIC_API_KEY, or NVIDIA_API_KEY"
+                .to_owned(),
+        ));
+    }
+    println!("status        : OK");
+    Ok(())
+}
+
+fn on(flag: bool) -> &'static str {
+    if flag { "set" } else { "unset" }
+}
+
+fn which(bin: &str) -> Option<PathBuf> {
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join(bin))
+            .find(|candidate| candidate.is_file())
+    })
+}
+
+// ---------------------------------------------------------------------------
+// run
+// ---------------------------------------------------------------------------
+
+/// Adapter exposing [`ProcessManager`] to `vikram-tui-v2`'s `/tasks` manager.
+pub struct ProcMgrTaskProvider(pub Arc<ProcessManager>);
+
+impl TuiTaskProvider for ProcMgrTaskProvider {
+    fn list_tasks(&self) -> Pin<Box<dyn Future<Output = Vec<TuiTaskItem>> + Send + '_>> {
+        Box::pin(async move {
+            self.0
+                .list_process_summaries()
+                .await
+                .into_iter()
+                .map(|(id, command, running, exit_code)| TuiTaskItem {
+                    id,
+                    command,
+                    running,
+                    exit_code,
+                })
+                .collect()
+        })
+    }
+
+    fn kill_task(
+        &self,
+        id: &str,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<bool, String>> + Send + '_>> {
+        let id = id.to_owned();
+        Box::pin(async move { self.0.kill_process(&id).await.map_err(|e| e.to_string()) })
+    }
+
+    fn read_task_tail(
+        &self,
+        id: &str,
+        max_bytes: usize,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send + '_>> {
+        let id = id.to_owned();
+        Box::pin(async move {
+            self.0
+                .read_process_tail(&id, max_bytes)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+}
+
+/// Launches the OpenCode-ditto TUI wired to `VikramOsApp`.
+pub async fn run_tui(app: &VikramOsApp, provider_label: &str, model_label: &str) -> Result<()> {
+    let runtime_info = collect_tui_runtime_info(app).await;
+    let config = TuiConfig {
+        session_id: new_session_id("tui"),
+        workspace_root: app.workspace_root.clone(),
+        model_label: model_label.to_owned(),
+        provider_label: provider_label.to_owned(),
+        theme_name: "default".to_owned(),
+        runtime_info,
+    };
+    let task_provider: Arc<dyn TuiTaskProvider> =
+        Arc::new(ProcMgrTaskProvider(Arc::clone(&app.proc_mgr)));
+    vikram_tui_v2::run_tui_with_services(
+        config,
+        app.sender(),
+        app.bus.clone(),
+        app.belief.clone(),
+        None,
+        Some(task_provider),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Launches the OpenCode-ditto TUI wired to `VikramOsApp` with live `/provider` & `/model` switching.
+pub async fn run_tui_swappable(
+    app: &VikramOsApp,
+    provider_label: &str,
+    model_label: &str,
+    swappable: Arc<vikram_providers::SwappableProvider>,
+) -> Result<()> {
+    let runtime_info = collect_tui_runtime_info(app).await;
+    let config = TuiConfig {
+        session_id: new_session_id("tui"),
+        workspace_root: app.workspace_root.clone(),
+        model_label: model_label.to_owned(),
+        provider_label: provider_label.to_owned(),
+        theme_name: "default".to_owned(),
+        runtime_info,
+    };
+    let switch_cb: vikram_tui_v2::ProviderSwitchFn = Arc::new(move |id, model_opt| {
+        let home = vikram_home_dir();
+        let entry = find_provider(home.as_deref(), id)?
+            .ok_or_else(|| format!("unknown provider `{id}`"))?;
+        let (new_prov, new_id, chosen_model) =
+            crate::runtime::build_provider_from_entry(home.as_deref(), &entry, model_opt)
+                .map_err(|e| e.to_string())?;
+        if let Some(h) = home.as_deref() {
+            let _ = set_active_provider(h, &entry, Some(&chosen_model));
+        }
+        swappable.swap(new_prov);
+        Ok((new_id, chosen_model))
+    });
+    let task_provider: Arc<dyn TuiTaskProvider> =
+        Arc::new(ProcMgrTaskProvider(Arc::clone(&app.proc_mgr)));
+
+    vikram_tui_v2::run_tui_with_services(
+        config,
+        app.sender(),
+        app.bus.clone(),
+        app.belief.clone(),
+        Some(switch_cb),
+        Some(task_provider),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn collect_tui_runtime_info(app: &VikramOsApp) -> TuiRuntimeInfo {
+    let home = vikram_home_dir();
+    let skills = app
+        .skills
+        .iter()
+        .map(|s| (s.name.clone(), s.description.clone()))
+        .collect();
+    let plugins = app
+        .plugin_host
+        .catalog()
+        .manifests()
+        .into_iter()
+        .map(|m| {
+            let hooks = m
+                .hooks
+                .iter()
+                .map(|h| h.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            (m.name, hooks)
+        })
+        .collect();
+    let mcp_servers = app
+        .mcp
+        .statuses
+        .iter()
+        .map(|s| (s.name.clone(), s.tool_count, s.error.clone()))
+        .collect();
+    let cron_jobs = app
+        .cron
+        .list()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|j| (j.name, j.schedule, j.enabled))
+        .collect();
+    let raw_bots = app.bots.list_bots().await.unwrap_or_default();
+    let bots = raw_bots
+        .iter()
+        .map(|b| (b.name.clone(), b.role.clone()))
+        .collect();
+    let bot_details = raw_bots
+        .into_iter()
+        .map(|b| {
+            let mut allowed_tools: Vec<String> = b
+                .allowed_tools
+                .map(|set| set.into_iter().collect())
+                .unwrap_or_default();
+            allowed_tools.sort();
+            TuiBotInfo {
+                name: b.name,
+                role: b.role,
+                soul: b.soul_prompt,
+                preferred_model: b.preferred_model,
+                allowed_tools,
+            }
+        })
+        .collect();
+    let raw_hives = app.hives.list_hives().await.unwrap_or_default();
+    let hives = raw_hives
+        .iter()
+        .map(|h| (h.name.clone(), h.members.len()))
+        .collect();
+    let mut hive_details = Vec::with_capacity(raw_hives.len());
+    for h in raw_hives {
+        let mut msgs: Vec<TuiHiveMessage> = app
+            .hives
+            .read_messages(&h.id, None)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| TuiHiveMessage {
+                from_member: m.from_member,
+                to_member: m.to_member,
+                body: m.body,
+                ts_ms: m.ts_ms,
+            })
+            .collect();
+        msgs.sort_by_key(|m| m.ts_ms);
+        let members = h
+            .members
+            .iter()
+            .map(|m| {
+                let kind_label = match &m.kind {
+                    HiveMemberKind::Bot { .. } => format!("bot · {}", m.role),
+                    HiveMemberKind::Subagent { .. } => format!("agent · {}", m.role),
+                };
+                (m.id.clone(), kind_label)
+            })
+            .collect();
+        hive_details.push(TuiHiveInfo {
+            id: h.id,
+            name: h.name,
+            description: h.description,
+            members,
+            messages: msgs,
+        });
+    }
+    let custom_commands = crate::custom_commands::discover_custom_commands(&app.workspace_root)
+        .into_iter()
+        .map(|c| TuiCustomCommand {
+            name: c.name,
+            description: c.description,
+            template: c.template,
+            mode: c.mode,
+        })
+        .collect();
+    let providers = effective_providers(home.as_deref())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| {
+            let key_status = if !p.requires_key() {
+                "local".to_owned()
+            } else if resolve_secret_for_env(home.as_deref(), &p.api_key_env).is_some() {
+                "set".to_owned()
+            } else {
+                "missing".to_owned()
+            };
+            TuiProviderItem {
+                id: p.id,
+                name: p.name,
+                kind: p.kind,
+                base_url: p.base_url,
+                model: p.model,
+                key_status,
+                custom: p.custom,
+            }
+        })
+        .collect();
+    let recent_sessions = app.store.list_sessions(25).await.unwrap_or_default();
+
+    TuiRuntimeInfo {
+        skills,
+        plugins,
+        mcp_servers,
+        cron_jobs,
+        bots,
+        hives,
+        providers,
+        recent_sessions,
+        custom_commands,
+        bot_details,
+        hive_details,
+    }
+}
+
+/// Loads and base64-encodes `--image` attachments from disk.
+pub fn load_image_attachments(paths: &[PathBuf]) -> Result<Vec<ImageAttachment>> {
+    let mut attachments = Vec::with_capacity(paths.len());
+    for path in paths {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let media_type = match ext.as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            _ => {
+                return Err(OsError::Config(format!(
+                    "unsupported image format for `{}` (supported: png, jpg, jpeg, webp, gif)",
+                    path.display()
+                )));
+            }
+        };
+        let bytes = std::fs::read(path).map_err(|err| {
+            OsError::Config(format!("failed reading image `{}`: {err}", path.display()))
+        })?;
+        if bytes.is_empty() {
+            return Err(OsError::Config(format!(
+                "image file `{}` is empty",
+                path.display()
+            )));
+        }
+        let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let label = path.file_name().and_then(|s| s.to_str()).map(str::to_owned);
+        attachments.push(ImageAttachment {
+            media_type: media_type.to_owned(),
+            data_base64,
+            label,
+        });
+    }
+    Ok(attachments)
+}
+
+/// Runs one autonomous turn using the full 4-plane `VikramOsApp` container.
+pub async fn run_app_prompt(
+    app: &VikramOsApp,
+    prompt: &str,
+    max_steps: u32,
+    with_verify: bool,
+) -> Result<()> {
+    run_app_prompt_with_images(app, prompt, &[], max_steps, with_verify).await
+}
+
+/// Runs one autonomous turn (with optional multimodal images) using `VikramOsApp`.
+pub async fn run_app_prompt_with_images(
+    app: &VikramOsApp,
+    prompt: &str,
+    images: &[ImageAttachment],
+    max_steps: u32,
+    with_verify: bool,
+) -> Result<()> {
+    let policy = TurnPolicyConfig {
+        max_steps,
+        ..TurnPolicyConfig::default()
+    };
+    let verify: Option<std::sync::Arc<dyn VerifyRunner>> = with_verify
+        .then(|| std::sync::Arc::new(CargoCheckRunner::new()) as std::sync::Arc<dyn VerifyRunner>);
+    let coord = app.coordinator_with(policy, verify);
+
+    let session_id = new_session_id("run");
+    let mut rx = app.bus.subscribe();
+    let renderer = EventRenderer::new(false);
+
+    let op = if images.is_empty() {
+        Op::UserPrompt {
+            text: prompt.to_owned(),
+            delivery: DeliveryMode::Queue,
+        }
+    } else {
+        Op::UserPromptMultimodal {
+            text: prompt.to_owned(),
+            images: images.to_vec(),
+            delivery: DeliveryMode::Queue,
+        }
+    };
+
+    coord.submit(submission(&session_id, 0, op)).await?;
+
+    let deadline = tokio::time::Instant::now() + RUN_TIMEOUT;
+    loop {
+        let received = tokio::time::timeout_at(deadline, rx.recv()).await;
+        match received {
+            Err(_) => {
+                eprintln!("error: run timed out after {}s", RUN_TIMEOUT.as_secs());
+                coord
+                    .submit(submission(&session_id, 0, Op::Interrupt))
+                    .await?;
+                break;
+            }
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(missed))) => {
+                eprintln!("warning: event stream lagged, dropped {missed} event(s)");
+            }
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+            Ok(Ok(event)) => {
+                if event.session_id == session_id && renderer.render(&event) {
+                    break;
+                }
+            }
+        }
+    }
+
+    coord.await_idle(&session_id).await;
+    coord.shutdown().await;
+    Ok(())
+}
+
+/// Executes one autonomous turn and streams its events until the turn terminates.
+pub async fn run_prompt(
+    rt: &AppRuntime,
+    prompt: &str,
+    max_steps: u32,
+    with_verify: bool,
+) -> Result<()> {
+    let policy = TurnPolicyConfig {
+        max_steps,
+        ..TurnPolicyConfig::default()
+    };
+    let verify: Option<std::sync::Arc<dyn VerifyRunner>> = with_verify
+        .then(|| std::sync::Arc::new(CargoCheckRunner::new()) as std::sync::Arc<dyn VerifyRunner>);
+    let coord = rt.coordinator(policy, verify)?;
+
+    let session_id = new_session_id("run");
+    let mut rx = rt.bus.subscribe();
+    let renderer = EventRenderer::new(false);
+
+    coord
+        .submit(submission(
+            &session_id,
+            0,
+            Op::UserPrompt {
+                text: prompt.to_owned(),
+                delivery: DeliveryMode::Queue,
+            },
+        ))
+        .await?;
+
+    let deadline = tokio::time::Instant::now() + RUN_TIMEOUT;
+    loop {
+        let received = tokio::time::timeout_at(deadline, rx.recv()).await;
+        match received {
+            Err(_) => {
+                eprintln!("error: run timed out after {}s", RUN_TIMEOUT.as_secs());
+                coord
+                    .submit(submission(&session_id, 0, Op::Interrupt))
+                    .await?;
+                break;
+            }
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(missed))) => {
+                eprintln!("warning: event stream lagged, dropped {missed} event(s)");
+            }
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+            Ok(Ok(event)) => {
+                if event.session_id == session_id && renderer.render(&event) {
+                    break;
+                }
+            }
+        }
+    }
+
+    coord.await_idle(&session_id).await;
+    coord.shutdown().await;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// chat
+// ---------------------------------------------------------------------------
+
+/// Interactive REPL with live event streaming, mid-turn steering, and `/approve`.
+pub async fn chat(app: &VikramOsApp, max_steps: u32) -> Result<()> {
+    let policy = TurnPolicyConfig {
+        max_steps,
+        ..TurnPolicyConfig::default()
+    };
+    let verify: Option<std::sync::Arc<dyn VerifyRunner>> =
+        Some(std::sync::Arc::new(CargoCheckRunner::new()));
+    let coord = std::sync::Arc::new(app.coordinator_with(policy, verify));
+
+    let pump = EventPump::spawn(app.bus.subscribe(), EventRenderer::new(true));
+    let session_id = new_session_id("chat");
+
+    println!(
+        "vikram-os chat — workspace {}\n/steer <text>  /interrupt  /compact  /approve [id] [once|session|always|deny]  /answer <request_id> <text>  /status  /quit",
+        app.workspace_root.display()
+    );
+
+    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    loop {
+        print!("› ");
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+
+        let Some(line) = lines.next_line().await? else {
+            break;
+        };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        match line {
+            "/quit" | "/exit" | "/q" => break,
+            "/status" => print_status(&app.belief),
+            "/compact" => {
+                coord
+                    .submit(submission(&session_id, 0, Op::CompactNow))
+                    .await?;
+            }
+            "/interrupt" | "/stop" => {
+                coord
+                    .submit(submission(&session_id, 0, Op::Interrupt))
+                    .await?;
+            }
+            _ if line == "/approve" || line.starts_with("/approve ") => {
+                let rest = line.strip_prefix("/approve").unwrap_or("").trim();
+                let mut parts = rest.splitn(3, char::is_whitespace);
+                let req_id = parts
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        app.belief
+                            .load()
+                            .pending_awakeables
+                            .first()
+                            .map(|a| a.awakeable_id.clone())
+                    });
+                let Some(request_id) = req_id else {
+                    eprintln!("no pending approval request");
+                    continue;
+                };
+                let mode = parts.next().unwrap_or("once").to_ascii_lowercase();
+                let decision = match mode.as_str() {
+                    "once" => ApprovalDecision::AllowOnce,
+                    "session" => ApprovalDecision::AllowSession,
+                    "always" => ApprovalDecision::AllowAlways,
+                    "deny" => ApprovalDecision::Deny {
+                        reason: parts.next().map(str::to_owned),
+                    },
+                    other => {
+                        eprintln!(
+                            "unknown approval decision `{other}` (expected once|session|always|deny)"
+                        );
+                        continue;
+                    }
+                };
+                coord
+                    .submit(submission(
+                        &session_id,
+                        0,
+                        Op::Approve {
+                            request_id,
+                            decision,
+                        },
+                    ))
+                    .await?;
+            }
+            _ if line == "/answer" || line.starts_with("/answer ") => {
+                let rest = line.strip_prefix("/answer").unwrap_or("").trim();
+                let mut parts = rest.splitn(2, char::is_whitespace);
+                let Some(request_id) = parts.next().filter(|s| !s.is_empty()).map(str::to_owned)
+                else {
+                    eprintln!("usage: /answer <request_id> <text>");
+                    continue;
+                };
+                let answer = parts.next().unwrap_or("").trim().to_owned();
+                if answer.is_empty() {
+                    eprintln!("usage: /answer <request_id> <text>");
+                    continue;
+                }
+                coord
+                    .submit(submission(
+                        &session_id,
+                        0,
+                        Op::AnswerAskUser { request_id, answer },
+                    ))
+                    .await?;
+            }
+            _ if line.starts_with("/steer ") => {
+                let text = line.trim_start_matches("/steer ").to_owned();
+                coord
+                    .submit(submission(
+                        &session_id,
+                        0,
+                        Op::UserPrompt {
+                            text,
+                            delivery: DeliveryMode::Steer,
+                        },
+                    ))
+                    .await?;
+            }
+            other if other.starts_with('/') => {
+                eprintln!("unknown command `{other}`");
+            }
+            prompt => {
+                coord
+                    .submit(submission(
+                        &session_id,
+                        0,
+                        Op::UserPrompt {
+                            text: prompt.to_owned(),
+                            delivery: DeliveryMode::Queue,
+                        },
+                    ))
+                    .await?;
+            }
+        }
+    }
+
+    coord.await_idle(&session_id).await;
+    pump.shutdown().await;
+    coord.shutdown().await;
+    Ok(())
+}
+
+fn print_status(belief: &vikram_kernel::SharedBeliefStore) {
+    let snapshot = belief.load();
+    println!(
+        "belief version {} | active sessions {} | pending awakeables {}",
+        snapshot.version,
+        snapshot.active_sessions.len(),
+        snapshot.pending_awakeables.len()
+    );
+    for (id, session) in &snapshot.active_sessions {
+        println!(
+            "  {id}: {:?} step {} epoch {} tools {:?} {}",
+            session.state,
+            session.active_step,
+            session.epoch,
+            session.active_tools,
+            session.summary.as_deref().unwrap_or("")
+        );
+    }
+    for awakeable in &snapshot.pending_awakeables {
+        println!(
+            "  awakeable {}: {}",
+            awakeable.awakeable_id, awakeable.label
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// subagent
+// ---------------------------------------------------------------------------
+
+/// Runs one ephemeral subagent on the same `vikram-loop` engine.
+pub async fn subagent(
+    rt: &AppRuntime,
+    name: &str,
+    objective: &str,
+    use_worktree: bool,
+    max_steps: u32,
+) -> Result<()> {
+    let spec = SubagentSpec {
+        name: name.to_owned(),
+        objective: objective.to_owned(),
+        model_hint: None,
+        allowed_tools: None,
+        writable_roots: vec![rt.workspace_root.clone()],
+        use_worktree,
+        max_steps,
+    };
+
+    let provider = rt.require_provider()?;
+    let pump = EventPump::spawn(rt.bus.subscribe(), EventRenderer::new(true));
+    let result = SubagentRunner
+        .run(
+            &spec,
+            &rt.lease,
+            &rt.workspace_root,
+            provider.as_ref(),
+            rt.registry.clone(),
+            rt.store.clone(),
+            rt.bus.clone(),
+            rt.belief.clone(),
+            CancellationToken::new(),
+        )
+        .await?;
+
+    print_subagent_result(&result);
+    pump.shutdown().await;
+    Ok(())
+}
+
+fn print_subagent_result(result: &vikram_hive::SubagentResult) {
+    println!("┌─ subagent {}", result.session_id);
+    println!("│ outcome   : {:?}", result.outcome);
+    if let Some(branch) = &result.worktree_branch {
+        println!("│ worktree  : {branch}");
+    }
+    if let Some(diff) = &result.diff_summary {
+        println!("│ diff      : {diff}");
+    }
+    println!("│ artifact  : {}", result.artifact_uri);
+    if matches!(result.outcome, TurnOutcome::Completed) {
+        println!("└─ output");
+        println!("{}", result.assistant_text);
+    } else {
+        println!("└─ failed");
+        println!("{}", result.assistant_text);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// bots
+// ---------------------------------------------------------------------------
+
+pub async fn bot_list(rt: &AppRuntime) -> Result<()> {
+    let bots = BotRegistry::new(rt.store.clone()).list_bots().await?;
+    if bots.is_empty() {
+        println!("no bots defined. create one with: vikram-os bot create <name> ...");
+        return Ok(());
+    }
+    for bot in bots {
+        println!(
+            "{:<20} role={:<16} model={:<16} tools={}",
+            bot.name,
+            bot.role,
+            bot.preferred_model.as_deref().unwrap_or("-"),
+            bot.allowed_tools
+                .as_ref()
+                .map(|set| set.len().to_string())
+                .unwrap_or_else(|| "all".to_owned())
+        );
+    }
+    Ok(())
+}
+
+pub async fn bot_create(
+    rt: &AppRuntime,
+    name: &str,
+    role: &str,
+    soul: &str,
+    model: Option<String>,
+    tools: Option<String>,
+) -> Result<()> {
+    let mut allowed_tools = None;
+    if let Some(raw) = tools {
+        let set: HashSet<String> = raw
+            .split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !set.is_empty() {
+            allowed_tools = Some(set);
+        }
+    }
+
+    let bot = BotDefinition {
+        id: format!("bot:{name}"),
+        name: name.to_owned(),
+        role: role.to_owned(),
+        soul_prompt: soul.to_owned(),
+        preferred_model: model,
+        allowed_tools,
+        writable_roots: vec![rt.workspace_root.clone()],
+        allow_network: false,
+        created_ms: now_ms(),
+    };
+
+    BotRegistry::new(rt.store.clone()).save_bot(&bot).await?;
+    println!("saved bot `{name}`");
+    Ok(())
+}
+
+pub async fn bot_delete(rt: &AppRuntime, name: &str) -> Result<()> {
+    let removed = BotRegistry::new(rt.store.clone()).delete_bot(name).await?;
+    println!(
+        "{}",
+        if removed {
+            format!("deleted bot `{name}`")
+        } else {
+            format!("bot `{name}` not found")
+        }
+    );
+    Ok(())
+}
+
+pub async fn bot_run(
+    rt: &AppRuntime,
+    name: &str,
+    objective: &str,
+    use_worktree: bool,
+    max_steps: u32,
+) -> Result<()> {
+    let provider = rt.require_provider()?;
+    let pump = EventPump::spawn(rt.bus.subscribe(), EventRenderer::new(true));
+    let result = BotRunner
+        .run_bot(
+            name,
+            objective,
+            use_worktree,
+            max_steps,
+            &rt.lease,
+            &rt.workspace_root,
+            provider.as_ref(),
+            rt.registry.clone(),
+            rt.store.clone(),
+            rt.bus.clone(),
+            rt.belief.clone(),
+            CancellationToken::new(),
+        )
+        .await?;
+    print_subagent_result(&result);
+    pump.shutdown().await;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// hives
+// ---------------------------------------------------------------------------
+
+pub async fn hive_list(rt: &AppRuntime) -> Result<()> {
+    let hives = HiveRegistry::new(rt.store.clone()).list_hives().await?;
+    if hives.is_empty() {
+        println!("no hives defined. create one with: vikram-os hive create <name> --member ...");
+        return Ok(());
+    }
+    for hive in hives {
+        let members: Vec<String> = hive
+            .members
+            .iter()
+            .map(|m| format!("{}:{}", m.id, m.role))
+            .collect();
+        println!(
+            "{:<20} {} | members: {}",
+            hive.name,
+            hive.description,
+            members.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// `member` strings use `bot:<bot_name>:<role>` or `subagent:<name>:<role>`.
+pub async fn hive_create(
+    rt: &AppRuntime,
+    name: &str,
+    description: &str,
+    members: &[String],
+) -> Result<()> {
+    let mut parsed = Vec::new();
+    for (idx, raw) in members.iter().enumerate() {
+        let parts: Vec<&str> = raw.splitn(3, ':').collect();
+        if parts.len() != 3 {
+            return Err(OsError::Config(format!(
+                "invalid --member `{raw}`; expected bot:<bot_name>:<role> or subagent:<name>:<role>"
+            )));
+        }
+        let (kind, reference, role) = (parts[0], parts[1], parts[2]);
+        let member_id = format!("m{idx}-{}", reference.replace(['/', ' '], "-"));
+        let member_kind = match kind {
+            "bot" => HiveMemberKind::Bot {
+                bot_name: reference.to_owned(),
+            },
+            "subagent" => HiveMemberKind::Subagent {
+                spec: SubagentSpec {
+                    name: reference.to_owned(),
+                    objective: String::new(),
+                    model_hint: None,
+                    allowed_tools: None,
+                    writable_roots: vec![rt.workspace_root.clone()],
+                    use_worktree: false,
+                    max_steps: 16,
+                },
+            },
+            other => {
+                return Err(OsError::Config(format!(
+                    "invalid member kind `{other}`; expected `bot` or `subagent`"
+                )));
+            }
+        };
+        parsed.push(HiveMember {
+            id: member_id,
+            role: role.to_owned(),
+            kind: member_kind,
+        });
+    }
+
+    if parsed.is_empty() {
+        return Err(OsError::Config(
+            "a hive needs at least one --member".to_owned(),
+        ));
+    }
+
+    let hive = HiveDefinition {
+        id: format!("hive:{name}"),
+        name: name.to_owned(),
+        description: description.to_owned(),
+        members: parsed,
+        created_ms: now_ms(),
+    };
+    HiveRegistry::new(rt.store.clone()).save_hive(&hive).await?;
+    println!("saved hive `{name}` with {} member(s)", hive.members.len());
+    Ok(())
+}
+
+pub async fn hive_show(rt: &AppRuntime, name: &str) -> Result<()> {
+    let hive = find_hive(rt, name).await?;
+    println!("hive {} ({})", hive.name, hive.description);
+    for member in &hive.members {
+        let kind = match &member.kind {
+            HiveMemberKind::Bot { bot_name } => format!("bot:{bot_name}"),
+            HiveMemberKind::Subagent { spec } => format!("subagent:{}", spec.name),
+        };
+        println!("  {} [{}] {}", member.id, member.role, kind);
+    }
+    let messages = HiveRegistry::new(rt.store.clone())
+        .read_messages(&hive.id, None)
+        .await?;
+    if !messages.is_empty() {
+        println!("recent blackboard messages:");
+        for msg in messages {
+            println!(
+                "  {} -> {}: {}",
+                msg.from_member,
+                msg.to_member.as_deref().unwrap_or("all"),
+                msg.body
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn find_hive(rt: &AppRuntime, name: &str) -> Result<HiveDefinition> {
+    let registry = HiveRegistry::new(rt.store.clone());
+    let hives = registry.list_hives().await?;
+    hives
+        .into_iter()
+        .find(|hive| hive.name == name || hive.id == name)
+        .ok_or_else(|| OsError::Config(format!("hive `{name}` not found")))
+}
+
+/// Executes a hive mission. Refuses to run on a dirty repo because the serial merge integrator
+/// mutates the live checkout.
+pub async fn hive_run(
+    rt: &AppRuntime,
+    name: &str,
+    acceptance: &str,
+    tasks: &[String],
+    deps: &[String],
+    target_branch: &str,
+    with_verify: bool,
+) -> Result<()> {
+    let hive = find_hive(rt, name).await?;
+    let provider = rt.require_provider()?;
+
+    ensure_clean_git_worktree(&rt.workspace_root).await?;
+
+    let mut graph = TaskGraph::new();
+    for raw in tasks {
+        let parts: Vec<&str> = raw.splitn(3, ':').collect();
+        if parts.len() != 3 {
+            return Err(OsError::Config(format!(
+                "invalid --task `{raw}`; expected <id>:<member_id>:<prompt>"
+            )));
+        }
+        graph.add_task(HiveTask::new(parts[0], parts[0], parts[1], parts[2]))?;
+    }
+    for raw in deps {
+        let (id, list) = raw.split_once(':').ok_or_else(|| {
+            OsError::Config(format!(
+                "invalid --after `{raw}`; expected <task_id>:<dep1,dep2>"
+            ))
+        })?;
+        let depends: Vec<String> = list
+            .split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let task = graph
+            .get(id)
+            .cloned()
+            .ok_or_else(|| OsError::Config(format!("--after references unknown task `{id}`")))?;
+        graph = rebuild_with_deps(&graph, task.with_depends_on(depends))?;
+    }
+
+    let pump = EventPump::spawn(rt.bus.subscribe(), EventRenderer::new(true));
+    let check: Box<dyn WorkspaceCheck> = if with_verify {
+        Box::new(CargoCheckRunner::new())
+    } else {
+        Box::new(SkipCheck)
+    };
+
+    let report = HiveOrchestrator
+        .execute(
+            &hive,
+            &mut graph,
+            acceptance,
+            &rt.lease,
+            &rt.workspace_root,
+            target_branch,
+            provider.as_ref(),
+            rt.registry.clone(),
+            rt.store.clone(),
+            rt.bus.clone(),
+            rt.belief.clone(),
+            check.as_ref(),
+            CancellationToken::new(),
+        )
+        .await?;
+
+    pump.shutdown().await;
+
+    println!("┌─ hive {} → {}", report.hive_id, report.target_branch);
+    println!(
+        "│ base {} → head {}",
+        short(&report.base_head),
+        short(&report.final_head)
+    );
+    println!("│ completed : {}", report.completed);
+    match &report.verdict {
+        Verdict::Approve { notes } => println!("│ verdict   : APPROVE — {notes}"),
+        Verdict::Reject { reasons } => {
+            println!("│ verdict   : REJECT — {}", reasons.join("; "))
+        }
+    }
+    for task in &report.task_reports {
+        println!(
+            "│ task {} ({}) merged={} outcome={:?}",
+            task.task_id, task.member_id, task.merged, task.result.outcome
+        );
+    }
+    println!("└─ diff ({} chars)", report.final_diff.len());
+    Ok(())
+}
+
+fn rebuild_with_deps(graph: &TaskGraph, updated: HiveTask) -> Result<TaskGraph> {
+    let mut next = TaskGraph::new();
+    for task in graph.tasks() {
+        if task.id == updated.id {
+            next.add_task(updated.clone())?;
+        } else {
+            next.add_task(task.clone())?;
+        }
+    }
+    Ok(next)
+}
+
+fn short(head: &str) -> String {
+    if head.len() > 12 {
+        head[..12].to_owned()
+    } else {
+        head.to_owned()
+    }
+}
+
+struct SkipCheck;
+
+#[async_trait::async_trait]
+impl WorkspaceCheck for SkipCheck {
+    async fn verify(&self, _repo_root: &Path) -> std::result::Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Fails when the repository has uncommitted changes or is not a git work tree.
+///
+/// The hive serial merge integrator checks out and resets branches in the live repository, so
+/// running it over a dirty tree can destroy uncommitted user work.
+async fn ensure_clean_git_worktree(root: &Path) -> Result<()> {
+    let in_tree = Command::new("git")
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .current_dir(root)
+        .output()
+        .await?;
+    if !in_tree.status.success() {
+        return Err(OsError::Config(format!(
+            "{} is not a git repository; hive runs need one",
+            root.display()
+        )));
+    }
+
+    let status = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(root)
+        .output()
+        .await?;
+    let dirty = String::from_utf8_lossy(&status.stdout);
+    if !dirty.trim().is_empty() {
+        return Err(OsError::Config(format!(
+            "refusing to run a hive on a dirty work tree ({} changed path(s)). Commit or stash \
+             first: the serial merge integrator rewrites the live checkout.",
+            dirty.lines().count()
+        )));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// dream
+// ---------------------------------------------------------------------------
+
+/// Runs one 4-phase sleep-time consolidation cycle over Plane 3 memory.
+pub async fn dream(rt: &AppRuntime, session: &str) -> Result<()> {
+    let fabric = MemoryFabric::open(rt.memory_dir()).await?;
+    let report = fabric.dream(&rt.store, session, now_ms()).await?;
+    println!("dream cycle for session `{session}`");
+    println!("  oriented files      : {}", report.oriented_files);
+    println!("  gathered events     : {}", report.gathered_events);
+    println!("  facts consolidated  : {}", report.facts_consolidated);
+    println!("  pruned memory lines : {}", report.pruned_lines);
+    println!(
+        "  memfs commit        : {}",
+        report.git_commit_sha.as_deref().unwrap_or("none")
+    );
+    fabric.shutdown().await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// serve / acp
+// ---------------------------------------------------------------------------
+
+fn gateway_state_with_token(app: &VikramOsApp, token: Option<String>) -> GatewayState {
+    let mut state = app.gateway_state.clone();
+    if let Some(bearer) = token.filter(|t| !t.trim().is_empty()) {
+        state = state.with_auth(GatewayAuth {
+            bearer_token: Some(bearer),
+            allow_unauthenticated_loopback: false,
+        });
+    }
+    state
+}
+
+/// Starts the always-on 4-Plane HTTP/SSE + MCP + A2A daemon backed by `VikramOsApp`.
+pub async fn serve(app: &VikramOsApp, bind: &str, token: Option<String>) -> Result<()> {
+    let addr = bind
+        .parse()
+        .map_err(|err| OsError::Config(format!("invalid --bind address `{bind}`: {err}")))?;
+
+    let state = gateway_state_with_token(app, token);
+
+    let pump = EventPump::spawn(app.bus.subscribe(), EventRenderer::new(true));
+    let handle = GatewayServer::bind(addr, state).await?;
+    println!(
+        "vikram-os gateway listening on http://{}",
+        handle.local_addr()
+    );
+    println!(
+        "  talker      : Plane 1 ready (epoch {})",
+        app.talker.epoch()
+    );
+    println!("  GET  /health  /.well-known/agent-card.json");
+    println!("  POST /v2/submit  /mcp  /a2a     GET /v2/events");
+
+    tokio::signal::ctrl_c().await.ok();
+    println!("shutting down");
+    handle.shutdown().await;
+    pump.shutdown().await;
+    Ok(())
+}
+
+/// Starts the embedded dark Web UI and gateway server backed by `VikramOsApp`.
+pub async fn web(
+    app: &VikramOsApp,
+    bind: SocketAddr,
+    bearer_token: Option<String>,
+    open_browser: bool,
+) -> Result<()> {
+    let state = gateway_state_with_token(app, bearer_token);
+    let handle = GatewayServer::bind(bind, state).await?;
+    let url = format!("http://{}/", handle.local_addr());
+    println!("vikram-os web UI listening on {url}");
+
+    if open_browser {
+        let _ = std::process::Command::new("xdg-open")
+            .arg(&url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+
+    tokio::signal::ctrl_c().await.ok();
+    println!("shutting down");
+    handle.shutdown().await;
+    Ok(())
+}
+
+/// Serves the Agent Client Protocol over stdio with live EventBus streaming.
+pub async fn acp(app: &VikramOsApp) -> Result<()> {
+    let handler = AcpHandler::new(app.sender());
+    let cancel = CancellationToken::new();
+    handler
+        .serve_stdio_with_bus(
+            tokio::io::stdin(),
+            tokio::io::stdout(),
+            cancel,
+            Some(app.bus.clone()),
+        )
+        .await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// presence (Plane 0 / Plane 1)
+// ---------------------------------------------------------------------------
+
+/// Answers one utterance on the Plane 1 `<200ms` talker and prints the resulting pet frame.
+pub async fn presence(
+    rt: &AppRuntime,
+    session: &str,
+    utterance: &str,
+    ambient: Option<&str>,
+) -> Result<()> {
+    let (submit_tx, mut submit_rx) = mpsc::channel::<Submission>(16);
+    let talker = vikram_presence::TalkerEngine::new(rt.belief.clone(), None, submit_tx);
+
+    let gate_decision = if let Some(summary) = ambient {
+        let router = vikram_presence::AmbientEventBus::new(60);
+        let event = vikram_presence::AmbientEvent {
+            id: Uuid::new_v4().to_string(),
+            source: vikram_presence::AmbientSource::CiWebhook,
+            summary: summary.to_owned(),
+            urgency: 90,
+            payload: serde_json::Value::Null,
+            ts_ms: now_ms(),
+            is_routine_heartbeat: false,
+        };
+        match router.ingest(event) {
+            vikram_presence::ReflexAction::PromoteSignal(signal) => {
+                let snapshot = rt.belief.load();
+                let flow = vikram_presence::GumSnapshot {
+                    flow_state: vikram_presence::FlowState::default(),
+                    active_window: None,
+                    active_task: None,
+                    propositions: Vec::new(),
+                };
+                println!(
+                    "plane 0       : promoted `{}` (urgency {})",
+                    signal.summary, signal.urgency
+                );
+                Some(vikram_presence::AttentionGate::decide(
+                    &signal, &flow, &snapshot,
+                ))
+            }
+            other => {
+                println!("plane 0       : suppressed ({other:?})");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let response = talker
+        .handle_utterance(session, utterance)
+        .await
+        .map_err(|err| OsError::Config(format!("talker error: {err}")))?;
+    let snapshot = rt.belief.load();
+    let frame = vikram_presence::PetStateMachine::compute_frame(
+        &snapshot,
+        response.state,
+        gate_decision.as_ref(),
+    );
+
+    println!(
+        "talker        : {:?} in {}µs",
+        response.state, response.elapsed_us
+    );
+    println!("reply         : {}", response.text);
+    if let Some(epoch) = response.delegated_epoch {
+        println!("delegated     : agent requested to start at epoch {epoch}");
+    }
+    println!(
+        "pet           : {:?} anim={} badge={:?} sessions={} approvals={} bubble={:?}",
+        frame.mood,
+        frame.animation,
+        frame.badge,
+        frame.active_sessions,
+        frame.pending_approvals,
+        frame.speech_bubble
+    );
+
+    // Show what Plane 1 handed to Plane 2 without executing it.
+    while let Ok(sub) = submit_rx.try_recv() {
+        println!("→ plane 2     : {:?} (session {})", sub.op, sub.session_id);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// cron / skills / plugins / mcp
+// ---------------------------------------------------------------------------
+
+pub async fn cron_add(
+    rt: &AppRuntime,
+    name: &str,
+    schedule: &str,
+    prompt: &str,
+    bot: Option<String>,
+) -> Result<()> {
+    let reg = CronRegistry::new(rt.store.clone());
+    let job = reg.create(name, schedule, prompt, bot).await?;
+    println!(
+        "created cron job `{}` ({}) · schedule `{}` · next_run_ms={:?}",
+        job.name, job.id, job.schedule, job.next_run_ms
+    );
+    Ok(())
+}
+
+pub async fn cron_list(rt: &AppRuntime) -> Result<()> {
+    let reg = CronRegistry::new(rt.store.clone());
+    let jobs = reg.list().await?;
+    if jobs.is_empty() {
+        println!("no scheduled cron jobs");
+        return Ok(());
+    }
+    for job in jobs {
+        let state = if job.enabled { "enabled" } else { "disabled" };
+        let kind = if job.one_shot {
+            "one-shot"
+        } else {
+            "recurring"
+        };
+        let bot = job.bot_name.as_deref().unwrap_or("-");
+        println!(
+            "{}\t{}\t{}\t{}\truns={}\tbot={}\t{}",
+            job.id, job.name, job.schedule, state, job.run_count, bot, kind
+        );
+    }
+    Ok(())
+}
+
+pub async fn cron_remove(rt: &AppRuntime, id: &str) -> Result<()> {
+    let reg = CronRegistry::new(rt.store.clone());
+    if reg.delete(id).await? {
+        println!("removed cron job `{id}`");
+        Ok(())
+    } else {
+        Err(OsError::Config(format!("cron job `{id}` not found")))
+    }
+}
+
+pub async fn cron_set_enabled(rt: &AppRuntime, id: &str, enabled: bool) -> Result<()> {
+    let reg = CronRegistry::new(rt.store.clone());
+    match reg.set_enabled(id, enabled).await? {
+        Some(job) => {
+            println!(
+                "cron job `{}` ({}) is now {}",
+                job.name,
+                job.id,
+                if job.enabled { "enabled" } else { "disabled" }
+            );
+            Ok(())
+        }
+        None => Err(OsError::Config(format!("cron job `{id}` not found"))),
+    }
+}
+
+pub async fn cron_run_now(app: &VikramOsApp, id: &str) -> Result<()> {
+    let mut job = app
+        .cron
+        .find(id)
+        .await?
+        .ok_or_else(|| OsError::Config(format!("cron job `{id}` not found")))?;
+    let mut rx = app.bus.subscribe();
+    let renderer = EventRenderer::new(false);
+    let record = dispatch_job(&app.cron, &app.sender(), &mut job, now_ms()).await?;
+    app.notify_cron();
+
+    let deadline = tokio::time::Instant::now() + RUN_TIMEOUT;
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Err(_) => {
+                eprintln!("error: cron run timed out");
+                break;
+            }
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Ok(event)) => {
+                if event.session_id == record.session_id && renderer.render(&event) {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn skills_list(rt: &AppRuntime) -> Result<()> {
+    let skills = discover_skills(&rt.workspace_root, vikram_home_dir().as_deref());
+    if skills.is_empty() {
+        println!("no skills discovered under skills/, .vikram/skills/, or ~/.vikram/skills/");
+        return Ok(());
+    }
+    for s in skills {
+        let globs = if s.globs.is_empty() {
+            "-".to_owned()
+        } else {
+            s.globs.join(",")
+        };
+        println!("{}\t[{}]\t{}", s.name, globs, s.description);
+    }
+    Ok(())
+}
+
+fn validate_safe_extension_name(name: &str, kind: &str) -> Result<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return Err(OsError::Config(format!("invalid {kind} name `{name}`")));
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub fn skills_show(rt: &AppRuntime, name: &str) -> Result<()> {
+    let skills = discover_skills(&rt.workspace_root, vikram_home_dir().as_deref());
+    let summary = skills
+        .iter()
+        .find(|s| s.name == name.trim())
+        .ok_or_else(|| OsError::Config(format!("skill `{name}` not found")))?;
+    let doc = SkillLoader::load_body(summary)
+        .map_err(|err| OsError::Config(format!("failed loading skill `{name}`: {err}")))?;
+    println!("name        : {}", summary.name);
+    println!("description : {}", summary.description);
+    println!(
+        "globs       : {}",
+        if summary.globs.is_empty() {
+            "-".to_owned()
+        } else {
+            summary.globs.join(", ")
+        }
+    );
+    println!("path        : {}", summary.path.display());
+    println!("────────────────────────────────────────────────────────────");
+    println!("{}", doc.body);
+    Ok(())
+}
+
+pub fn skills_create(
+    rt: &AppRuntime,
+    name: &str,
+    description: &str,
+    globs: Option<&str>,
+    body: Option<&str>,
+    global: bool,
+) -> Result<()> {
+    let safe_name = validate_safe_extension_name(name, "skill")?;
+    let desc = description.trim();
+    if desc.is_empty() {
+        return Err(OsError::Config(
+            "skill `--description` cannot be empty".to_owned(),
+        ));
+    }
+
+    let base = if global {
+        vikram_home_dir()
+            .ok_or_else(|| OsError::Config("cannot determine VIKRAM_HOME directory".to_owned()))?
+            .join("skills")
+    } else {
+        rt.workspace_root.join(".vikram").join("skills")
+    };
+    let skill_dir = base.join(&safe_name);
+    std::fs::create_dir_all(&skill_dir)?;
+    let skill_path = skill_dir.join("SKILL.md");
+
+    let globs_vec: Vec<String> = globs
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("\"{}\"", s.replace('"', "\\\"")))
+        .collect();
+    let globs_line = if globs_vec.is_empty() {
+        String::new()
+    } else {
+        format!("globs: [{}]\n", globs_vec.join(", "))
+    };
+    let default_body = format!(
+        "# {safe_name}\n\n{desc}\n\n## Instructions\n- Follow workspace conventions and verify changes with tests.\n"
+    );
+    let body_text = body
+        .filter(|b| !b.trim().is_empty())
+        .unwrap_or(&default_body);
+    let content =
+        format!("---\nname: {safe_name}\ndescription: {desc}\n{globs_line}---\n{body_text}\n");
+    std::fs::write(&skill_path, content)?;
+    println!("created skill `{safe_name}` at {}", skill_path.display());
+    Ok(())
+}
+
+pub fn plugins_list(rt: &AppRuntime) -> Result<()> {
+    let host = WasmPluginHost::new();
+    let report = load_verified_plugins(&host, &rt.workspace_root, vikram_home_dir().as_deref());
+    let manifests = host.catalog().manifests();
+    if manifests.is_empty() && report.warnings.is_empty() {
+        println!("no Wasm plugins found under .vikram/plugins/ or ~/.vikram/plugins/");
+        return Ok(());
+    }
+    for m in manifests {
+        let hooks: Vec<&str> = m.hooks.iter().map(|h| h.as_str()).collect();
+        println!(
+            "{}\tv{}\thooks=[{}]\tfuel={}",
+            m.name,
+            m.version,
+            hooks.join(","),
+            m.fuel_limit
+        );
+    }
+    for w in report.warnings {
+        eprintln!("warning: {w}");
+    }
+    Ok(())
+}
+
+fn parse_hook_point(raw: &str) -> Result<HookPoint6> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "prerequest" | "pre_request" => Ok(HookPoint6::PreRequest),
+        "pretooluse" | "pre_tool_use" => Ok(HookPoint6::PreToolUse),
+        "posttooluse" | "post_tool_use" => Ok(HookPoint6::PostToolUse),
+        "precompact" | "pre_compact" => Ok(HookPoint6::PreCompact),
+        "postcompact" | "post_compact" => Ok(HookPoint6::PostCompact),
+        "stop" => Ok(HookPoint6::Stop),
+        other => Err(OsError::Config(format!(
+            "unknown plugin hook `{other}` (expected: PreRequest, PreToolUse, PostToolUse, PreCompact, PostCompact, Stop)"
+        ))),
+    }
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+pub fn plugins_init(rt: &AppRuntime, name: &str, hooks: &str, global: bool) -> Result<()> {
+    let safe_name = validate_safe_extension_name(name, "plugin")?;
+    let mut parsed_hooks = Vec::new();
+    for part in hooks.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        parsed_hooks.push(parse_hook_point(part)?);
+    }
+    if parsed_hooks.is_empty() {
+        return Err(OsError::Config(
+            "plugin `--hooks` must specify at least one hook".to_owned(),
+        ));
+    }
+
+    let base = if global {
+        vikram_home_dir()
+            .ok_or_else(|| OsError::Config("cannot determine VIKRAM_HOME directory".to_owned()))?
+            .join("plugins")
+    } else {
+        rt.workspace_root.join(".vikram").join("plugins")
+    };
+    let dir = base.join(&safe_name);
+    std::fs::create_dir_all(&dir)?;
+
+    let wat = r#"(module
+  (memory (export "memory") 1)
+  (func (export "on_hook") (param i32) (result i32)
+    i32.const 0)
+)
+"#;
+    let wat_bytes = wat.as_bytes();
+    let digest = sha256_hex(wat_bytes);
+
+    let mut seed = [0u8; 32];
+    seed[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    seed[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+    let signing_key = SigningKey::from_bytes(&seed);
+    let pub_hex = to_hex(signing_key.verifying_key().as_bytes());
+
+    let mut manifest = PluginManifest {
+        name: safe_name.clone(),
+        version: "0.1.0".to_owned(),
+        hooks: parsed_hooks,
+        fuel_limit: 50_000,
+        sha256: digest,
+        signature_hex: String::new(),
+    };
+    sign_manifest(&mut manifest, &signing_key, wat_bytes);
+
+    std::fs::write(dir.join("plugin.wat"), wat_bytes)?;
+    std::fs::write(dir.join("public_key.hex"), format!("{pub_hex}\n"))?;
+    let manifest_json = serde_json::to_string_pretty(&manifest)?;
+    std::fs::write(dir.join("manifest.json"), manifest_json)?;
+
+    // Verify immediately before reporting success.
+    let host = WasmPluginHost::new();
+    host.load_and_verify(manifest, wat_bytes, &signing_key.verifying_key())
+        .map_err(|err| {
+            OsError::Config(format!("created plugin failed self-verification: {err}"))
+        })?;
+
+    println!(
+        "initialized and verified Ed25519-signed Wasm plugin `{safe_name}` in {}",
+        dir.display()
+    );
+    Ok(())
+}
+
+pub fn plugins_verify(rt: &AppRuntime, name: &str) -> Result<()> {
+    let target = name.trim();
+    let host = WasmPluginHost::new();
+    let report = load_verified_plugins(&host, &rt.workspace_root, vikram_home_dir().as_deref());
+    for w in &report.warnings {
+        eprintln!("warning: {w}");
+    }
+    for manifest in host.catalog().manifests() {
+        if manifest.name == target {
+            let hook = manifest
+                .hooks
+                .first()
+                .copied()
+                .unwrap_or(HookPoint6::PreToolUse);
+            let plugins = host.catalog().plugins_for_hook(hook);
+            let loaded = plugins
+                .into_iter()
+                .find(|p| p.manifest.name == target)
+                .ok_or_else(|| {
+                    OsError::Config(format!("verified plugin `{target}` not found in catalog"))
+                })?;
+            let res = host
+                .execute_hook(&loaded, hook, r#"{"test":true}"#)
+                .map_err(|err| {
+                    OsError::Config(format!("plugin `{target}` execution failed: {err}"))
+                })?;
+            println!(
+                "verified `{target}` v{} · hook={} · decision={:?} · fuel_used={}",
+                loaded.manifest.version,
+                hook.as_str(),
+                res.decision,
+                res.fuel_consumed
+            );
+            return Ok(());
+        }
+    }
+    Err(OsError::Config(format!(
+        "verified plugin `{target}` not found"
+    )))
+}
+
+fn resolve_mcp_json_path(rt: &AppRuntime, global: bool) -> Result<PathBuf> {
+    if global {
+        let home = vikram_home_dir()
+            .ok_or_else(|| OsError::Config("cannot determine VIKRAM_HOME directory".to_owned()))?;
+        Ok(home.join("mcp.json"))
+    } else {
+        Ok(rt.workspace_root.join(".vikram").join("mcp.json"))
+    }
+}
+
+fn read_mcp_json_root(path: &Path) -> Result<serde_json::Value> {
+    if !path.is_file() {
+        return Ok(serde_json::json!({ "mcpServers": {} }));
+    }
+    let raw = std::fs::read_to_string(path)?;
+    let mut doc: serde_json::Value = serde_json::from_str(&raw)?;
+    if !doc.is_object() {
+        doc = serde_json::json!({ "mcpServers": {} });
+    }
+    if !doc
+        .get("mcpServers")
+        .is_some_and(serde_json::Value::is_object)
+    {
+        doc.as_object_mut()
+            .expect("json object")
+            .insert("mcpServers".to_owned(), serde_json::json!({}));
+    }
+    Ok(doc)
+}
+
+pub fn mcp_add(
+    rt: &AppRuntime,
+    name: &str,
+    command: Option<&str>,
+    args: &[String],
+    url: Option<&str>,
+    global: bool,
+) -> Result<()> {
+    let safe_name = validate_safe_extension_name(name, "MCP server")?;
+    let entry = match (
+        url.filter(|u| !u.trim().is_empty()),
+        command.filter(|c| !c.trim().is_empty()),
+    ) {
+        (Some(u), None) => serde_json::json!({ "url": u.trim() }),
+        (None, Some(cmd)) => serde_json::json!({ "command": cmd.trim(), "args": args }),
+        (Some(_), Some(_)) => {
+            return Err(OsError::Config(
+                "specify either `--command` or `--url`, not both".to_owned(),
+            ));
+        }
+        (None, None) => {
+            return Err(OsError::Config(
+                "specify either `--command` (stdio) or `--url` (http)".to_owned(),
+            ));
+        }
+    };
+
+    let path = resolve_mcp_json_path(rt, global)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut doc = read_mcp_json_root(&path)?;
+    let servers = doc
+        .get_mut("mcpServers")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(|| OsError::Config("invalid mcpServers object in mcp.json".to_owned()))?;
+    servers.insert(safe_name.clone(), entry);
+    std::fs::write(&path, serde_json::to_string_pretty(&doc)? + "\n")?;
+    println!("saved MCP server `{safe_name}` in {}", path.display());
+    Ok(())
+}
+
+pub fn mcp_remove(rt: &AppRuntime, name: &str, global: bool) -> Result<()> {
+    let path = resolve_mcp_json_path(rt, global)?;
+    if !path.is_file() {
+        return Err(OsError::Config(format!(
+            "MCP server `{name}` not found (`{}` does not exist)",
+            path.display()
+        )));
+    }
+    let mut doc = read_mcp_json_root(&path)?;
+    let servers = doc
+        .get_mut("mcpServers")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(|| OsError::Config("invalid mcpServers object in mcp.json".to_owned()))?;
+    if servers.remove(name.trim()).is_none() {
+        return Err(OsError::Config(format!(
+            "MCP server `{name}` not found in {}",
+            path.display()
+        )));
+    }
+    std::fs::write(&path, serde_json::to_string_pretty(&doc)? + "\n")?;
+    println!(
+        "removed MCP server `{}` from {}",
+        name.trim(),
+        path.display()
+    );
+    Ok(())
+}
+
+pub async fn mcp_call(rt: &AppRuntime, server: &str, tool: &str, input: &str) -> Result<()> {
+    let args: serde_json::Value = serde_json::from_str(input)
+        .map_err(|err| OsError::Config(format!("invalid JSON `--input`: {err}")))?;
+    let configs = load_mcp_configs(&rt.workspace_root, vikram_home_dir().as_deref());
+    let target_configs: Vec<_> = configs
+        .into_iter()
+        .filter(|c| c.name == server.trim())
+        .collect();
+    if target_configs.is_empty() {
+        return Err(OsError::Config(format!(
+            "MCP server `{server}` is not configured in .vikram/mcp.json or ~/.vikram/mcp.json"
+        )));
+    }
+    let mgr =
+        crate::mcp_client::McpClientManager::connect_configs(target_configs, &rt.registry).await;
+    if let Some(st) = mgr.statuses.first()
+        && let Some(err) = &st.error
+    {
+        mgr.shutdown().await;
+        return Err(OsError::Config(format!(
+            "failed connecting to MCP server `{server}`: {err}"
+        )));
+    }
+    let res = mgr.call_tool(server.trim(), tool.trim(), args).await;
+    mgr.shutdown().await;
+    let output = res.map_err(OsError::Config)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&output).unwrap_or_else(|_| output.to_string())
+    );
+    Ok(())
+}
+
+pub async fn mcp_list(rt: &AppRuntime) -> Result<()> {
+    let configs = load_mcp_configs(&rt.workspace_root, vikram_home_dir().as_deref());
+    if configs.is_empty() {
+        println!("no external MCP servers configured in .vikram/mcp.json or ~/.vikram/mcp.json");
+        return Ok(());
+    }
+    let mgr = crate::mcp_client::McpClientManager::connect_configs(configs, &rt.registry).await;
+    for st in &mgr.statuses {
+        match &st.error {
+            Some(err) => println!("{}\t{}\ttools=0\terror={}", st.name, st.transport_kind, err),
+            None => println!(
+                "{}\t{}\ttools={}",
+                st.name, st.transport_kind, st.tool_count
+            ),
+        }
+    }
+    mgr.shutdown().await;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// provider management
+// ---------------------------------------------------------------------------
+
+pub fn provider_list() -> Result<()> {
+    let home = vikram_home_dir();
+    let entries = effective_providers(home.as_deref()).map_err(OsError::Config)?;
+    let env = ProviderEnvConfig::from_env_with_home(home.as_deref());
+    let active_id = env
+        .active_home_provider
+        .as_ref()
+        .and_then(|p| p.provider_id.as_deref())
+        .map(str::to_owned)
+        .or_else(|| {
+            env.active_home_provider.as_ref().map(|p| {
+                if p.base_url.contains("nvidia.com") {
+                    "nvidia".to_owned()
+                } else {
+                    p.provider.clone()
+                }
+            })
+        });
+
+    for entry in entries {
+        let is_active = active_id
+            .as_deref()
+            .is_some_and(|aid| aid.eq_ignore_ascii_case(&entry.id));
+        let marker = if is_active { "*" } else { " " };
+        let key_state = if !entry.requires_key() {
+            "local"
+        } else if resolve_secret_for_env(home.as_deref(), &entry.api_key_env).is_some() {
+            "key:set"
+        } else {
+            "key:missing"
+        };
+        let model_disp = if entry.model.is_empty() {
+            "-"
+        } else {
+            entry.model.as_str()
+        };
+        let origin = if entry.custom { "custom" } else { "builtin" };
+        println!(
+            "{marker} {:<16} {:<10} {:<11} {:<7} {:<36} {}",
+            entry.id, entry.kind, key_state, origin, model_disp, entry.base_url
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn provider_add(
+    id: &str,
+    base_url: &str,
+    kind: &str,
+    name: Option<&str>,
+    key_env: Option<&str>,
+    api_key: Option<&str>,
+    model: Option<&str>,
+    headers: &[String],
+) -> Result<()> {
+    let home = vikram_home_dir()
+        .ok_or_else(|| OsError::Config("cannot determine VIKRAM_HOME directory".to_owned()))?;
+    let mut header_map = BTreeMap::new();
+    for raw in headers {
+        let Some((k, v)) = raw.split_once('=') else {
+            return Err(OsError::Config(format!(
+                "invalid `--header` `{raw}` (expected KEY=VALUE)"
+            )));
+        };
+        header_map.insert(k.trim().to_owned(), v.trim().to_owned());
+    }
+
+    let clean_id = id.trim().to_ascii_lowercase();
+    let derived_key_env = match (key_env.map(str::trim), api_key.map(str::trim)) {
+        (Some(ke), _) => ke.to_owned(),
+        (None, Some(k)) if !k.is_empty() => format!(
+            "{}_API_KEY",
+            clean_id
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() {
+                    c.to_ascii_uppercase()
+                } else {
+                    '_'
+                })
+                .collect::<String>()
+        ),
+        (None, _) => {
+            if base_url.trim().starts_with("http://") {
+                String::new()
+            } else {
+                format!(
+                    "{}_API_KEY",
+                    clean_id
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() {
+                            c.to_ascii_uppercase()
+                        } else {
+                            '_'
+                        })
+                        .collect::<String>()
+                )
+            }
+        }
+    };
+
+    let custom = add_custom_provider(
+        &home,
+        CustomProvider {
+            id: clean_id.clone(),
+            name: name.unwrap_or("").to_owned(),
+            kind: kind.to_owned(),
+            base_url: base_url.to_owned(),
+            api_key_env: derived_key_env.clone(),
+            headers: header_map,
+            model: model.unwrap_or("").to_owned(),
+            access: String::new(),
+            notes: String::new(),
+        },
+    )
+    .map_err(OsError::Config)?;
+
+    if let Some(secret) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+        set_home_env_secret(&home, &custom.api_key_env, secret).map_err(OsError::Config)?;
+    }
+
+    println!(
+        "saved custom provider `{}` ({}) -> {} [key_env={}]",
+        custom.id,
+        custom.kind,
+        custom.base_url,
+        if custom.api_key_env.is_empty() {
+            "none(local)"
+        } else {
+            custom.api_key_env.as_str()
+        }
+    );
+    Ok(())
+}
+
+pub fn provider_remove(id: &str) -> Result<()> {
+    let home = vikram_home_dir()
+        .ok_or_else(|| OsError::Config("cannot determine VIKRAM_HOME directory".to_owned()))?;
+    if remove_custom_provider(&home, id).map_err(OsError::Config)? {
+        println!("removed custom provider `{}`", id.trim());
+        Ok(())
+    } else {
+        Err(OsError::Config(format!(
+            "custom provider `{}` not found (built-in presets cannot be removed)",
+            id.trim()
+        )))
+    }
+}
+
+pub fn provider_auth(id: &str, key: &str, key_env_override: Option<&str>) -> Result<()> {
+    let home = vikram_home_dir()
+        .ok_or_else(|| OsError::Config("cannot determine VIKRAM_HOME directory".to_owned()))?;
+    let entry = find_provider(Some(&home), id)
+        .map_err(OsError::Config)?
+        .ok_or_else(|| OsError::Config(format!("unknown provider `{id}`")))?;
+    let target_env = key_env_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!entry.api_key_env.is_empty()).then_some(entry.api_key_env.as_str()))
+        .ok_or_else(|| {
+            OsError::Config(format!(
+                "provider `{}` is keyless/local; pass `--key-env VAR_NAME` to store a key",
+                entry.id
+            ))
+        })?;
+    set_home_env_secret(&home, target_env, key).map_err(OsError::Config)?;
+    println!(
+        "stored credential `{target_env}` for provider `{}` in {}",
+        entry.id,
+        home.join(".env").display()
+    );
+    Ok(())
+}
+
+pub fn provider_use(id: &str, model: Option<&str>) -> Result<()> {
+    let home = vikram_home_dir()
+        .ok_or_else(|| OsError::Config("cannot determine VIKRAM_HOME directory".to_owned()))?;
+    let entry = find_provider(Some(&home), id)
+        .map_err(OsError::Config)?
+        .ok_or_else(|| OsError::Config(format!("unknown provider `{id}`")))?;
+    let chosen_model = set_active_provider(&home, &entry, model).map_err(OsError::Config)?;
+    println!(
+        "active provider set to `{}` ({}) · model `{chosen_model}`",
+        entry.id, entry.base_url
+    );
+    if entry.requires_key() && resolve_secret_for_env(Some(&home), &entry.api_key_env).is_none() {
+        println!(
+            "note: `{}` is not set yet; run: vikram-os provider auth {} --key <YOUR_KEY>",
+            entry.api_key_env, entry.id
+        );
+    }
+    Ok(())
+}
+
+pub async fn provider_models(id: Option<&str>) -> Result<()> {
+    let home = vikram_home_dir();
+    let entry = match id {
+        Some(raw) => find_provider(home.as_deref(), raw)
+            .map_err(OsError::Config)?
+            .ok_or_else(|| OsError::Config(format!("unknown provider `{raw}`")))?,
+        None => {
+            let env = ProviderEnvConfig::from_env_with_home(home.as_deref());
+            if let Some(active) = &env.active_home_provider {
+                let lookup_id = active.provider_id.as_deref().unwrap_or_else(|| {
+                    if active.base_url.contains("nvidia.com") {
+                        "nvidia"
+                    } else {
+                        active.provider.as_str()
+                    }
+                });
+                if let Ok(Some(found)) = find_provider(home.as_deref(), lookup_id) {
+                    found
+                } else {
+                    vikram_providers::catalog::ProviderEntry {
+                        id: lookup_id.to_owned(),
+                        name: lookup_id.to_owned(),
+                        kind: active.provider.clone(),
+                        base_url: active.base_url.clone(),
+                        api_key_env: active.api_key_env.clone(),
+                        headers: active.extra_headers.clone(),
+                        model: active.model.clone(),
+                        access: "active".to_owned(),
+                        notes: String::new(),
+                        custom: true,
+                    }
+                }
+            } else if env.nvidia_api_key.is_some() {
+                find_provider(home.as_deref(), "nvidia")
+                    .map_err(OsError::Config)?
+                    .expect("builtin nvidia")
+            } else if env.anthropic_api_key.is_some() {
+                find_provider(home.as_deref(), "anthropic")
+                    .map_err(OsError::Config)?
+                    .expect("builtin anthropic")
+            } else {
+                find_provider(home.as_deref(), "openai")
+                    .map_err(OsError::Config)?
+                    .expect("builtin openai")
+            }
+        }
+    };
+
+    let api_key = if entry.requires_key() {
+        resolve_secret_for_env(home.as_deref(), &entry.api_key_env).map(|(k, _)| k)
+    } else {
+        None
+    };
+
+    let models = fetch_provider_models(&entry, api_key.as_deref())
+        .await
+        .map_err(OsError::Config)?;
+    if models.is_empty() {
+        println!("no models returned by `{}` ({})", entry.id, entry.base_url);
+        return Ok(());
+    }
+    for m in models {
+        println!("{m}");
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// usage & undo
+// ---------------------------------------------------------------------------
+
+/// Prints aggregated token usage and turn counts across persisted sessions.
+pub async fn usage(runtime: &AppRuntime, limit: usize) -> Result<()> {
+    let report = crate::custom_commands::compute_usage_report(&runtime.store, limit).await?;
+    println!("{}", crate::custom_commands::format_usage_report(&report));
+    Ok(())
+}
+
+/// Lists or restores pre-mutation workspace file checkpoints.
+pub async fn undo(runtime: &AppRuntime, id: Option<&str>, list: bool, limit: usize) -> Result<()> {
+    if list {
+        let checkpoints = vikram_tools::list_checkpoints(&runtime.store, None, limit)
+            .await
+            .map_err(|e| OsError::Config(e.to_string()))?;
+        if checkpoints.is_empty() {
+            println!("no file checkpoints recorded yet.");
+            return Ok(());
+        }
+        for c in checkpoints {
+            println!(
+                "{}  {}  {}  {}  {}",
+                c.id, c.action, c.path, c.byte_len, c.created_ms
+            );
+        }
+        return Ok(());
+    }
+
+    let target_id = match id {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(OsError::Config("`--id` must not be empty".to_owned()));
+            }
+            trimmed.to_owned()
+        }
+        None => {
+            let mut latest = vikram_tools::list_checkpoints(&runtime.store, None, 1)
+                .await
+                .map_err(|e| OsError::Config(e.to_string()))?;
+            latest
+                .pop()
+                .ok_or_else(|| OsError::Config("no file checkpoints recorded yet.".to_owned()))?
+                .id
+        }
+    };
+
+    let msg = vikram_tools::restore_checkpoint(
+        &runtime.store,
+        &runtime.workspace_root,
+        &runtime.lease,
+        &target_id,
+    )
+    .await
+    .map_err(|e| OsError::Config(e.to_string()))?;
+    println!("{msg}");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// init / completions / memory / approvals
+// ---------------------------------------------------------------------------
+
+const INIT_AGENTS_TEMPLATE: &str = "\
+# Project Guide
+
+## Overview
+Describe the architecture, key modules, and entry points of this repository.
+
+## Build & Test
+- Build: `<your build command>`
+- Test: `<your test command>`
+- Lint: `<your lint command>`
+
+## Conventions
+- Inspect existing code before making edits.
+- Keep changes minimal, focused, and verified by project checks.
+- Never commit secrets, credentials, or generated artifacts.
+";
+
+const INIT_REVIEW_COMMAND_TEMPLATE: &str = "\
+---
+description: Review recent workspace changes for correctness, edge cases, and tests
+---
+Review the current uncommitted diff or the files specified in $ARGUMENTS.
+Check for:
+1. Correctness bugs, edge cases, and missing error handling.
+2. Missing or brittle test coverage.
+3. Security issues or unintended side effects.
+Report findings with exact file paths and line numbers.
+";
+
+/// Scaffolds `AGENTS.md` and `.vikram/commands/review.md` without overwriting existing files.
+pub fn init(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let commands_dir = dir.join(".vikram").join("commands");
+    std::fs::create_dir_all(&commands_dir)?;
+
+    let files = [
+        (dir.join("AGENTS.md"), INIT_AGENTS_TEMPLATE),
+        (commands_dir.join("review.md"), INIT_REVIEW_COMMAND_TEMPLATE),
+    ];
+
+    for (path, content) in files {
+        if path.exists() {
+            println!("skipped {} (already exists)", path.display());
+        } else {
+            std::fs::write(&path, content)?;
+            println!("created {}", path.display());
+        }
+    }
+    Ok(())
+}
+
+/// Generates shell completion scripts for `vikram-os` into `writer`, ignoring `BrokenPipe`.
+pub fn write_completions(
+    shell: clap_complete::Shell,
+    cmd: &mut clap::Command,
+    writer: &mut dyn std::io::Write,
+) -> Result<()> {
+    let mut buf = Vec::new();
+    clap_complete::generate(shell, cmd, "vikram-os", &mut buf);
+    match writer.write_all(&buf).and_then(|()| writer.flush()) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Prints shell completion scripts to stdout for `vikram-os`.
+pub fn completions(shell: clap_complete::Shell, cmd: &mut clap::Command) {
+    let mut stdout = std::io::stdout().lock();
+    if let Err(err) = write_completions(shell, cmd, &mut stdout) {
+        eprintln!("error writing completions: {err}");
+    }
+}
+
+/// Lists all Plane 3 MemFS files with byte sizes and line counts.
+pub async fn memory_list(data_dir: &Path) -> Result<()> {
+    let fabric = MemoryFabric::open(data_dir.join("memory")).await?;
+    let files = fabric.memfs.list_files().await?;
+    if files.is_empty() {
+        println!("no MemFS files found");
+        fabric.shutdown().await?;
+        return Ok(());
+    }
+    for file in files {
+        match fabric.memfs.read(&file).await {
+            Ok(content) => {
+                let bytes = content.len();
+                let lines = content.lines().count();
+                println!("{file}\t{bytes} bytes\t{lines} lines");
+            }
+            Err(err) => {
+                println!("{file}\t(unreadable: {err})");
+            }
+        }
+    }
+    fabric.shutdown().await?;
+    Ok(())
+}
+
+/// Searches MemFS files (case-insensitive substring) and the bi-temporal knowledge graph.
+pub async fn memory_search(data_dir: &Path, query: &str) -> Result<()> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err(OsError::Config(
+            "memory search query must not be empty".to_owned(),
+        ));
+    }
+    let fabric = MemoryFabric::open(data_dir.join("memory")).await?;
+    let needle = trimmed.to_ascii_lowercase();
+    let files = fabric.memfs.list_files().await?;
+
+    let mut hits = 0usize;
+    for file in files {
+        let Ok(content) = fabric.memfs.read(&file).await else {
+            continue;
+        };
+        for (idx, line) in content.lines().enumerate() {
+            if line.to_ascii_lowercase().contains(&needle) {
+                println!("memfs:{file}:{}: {}", idx + 1, line.trim());
+                hits += 1;
+            }
+        }
+    }
+
+    let facts = fabric.graph.query_at(trimmed, now_ms(), 20).await?;
+    for fact in &facts {
+        println!(
+            "kg:{} {} {} (confidence={:.2})",
+            fact.subject, fact.predicate, fact.object, fact.confidence
+        );
+        hits += 1;
+    }
+
+    if hits == 0 {
+        println!("no memory matches for `{trimmed}`");
+    }
+
+    fabric.shutdown().await?;
+    Ok(())
+}
+
+fn validate_memory_rel_path(target: &str) -> Result<&str> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() || trimmed.contains('\\') || trimmed.contains('\0') {
+        return Err(OsError::Config(format!(
+            "invalid memory target `{target}`: expected a non-empty relative path"
+        )));
+    }
+    let path = Path::new(trimmed);
+    if path.is_absolute()
+        || path
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return Err(OsError::Config(format!(
+            "invalid memory target `{target}`: absolute paths and `..` traversal are rejected"
+        )));
+    }
+    Ok(trimmed)
+}
+
+/// Removes a MemFS file by relative path after rejecting traversal/absolute paths.
+pub async fn memory_forget(data_dir: &Path, target: &str) -> Result<()> {
+    let clean = validate_memory_rel_path(target)?;
+    let fabric = MemoryFabric::open(data_dir.join("memory")).await?;
+    let files = fabric.memfs.list_files().await?;
+    let abs = fabric.memfs.root().join(clean);
+    if files.iter().any(|f| f == clean) && abs.is_file() {
+        std::fs::remove_file(&abs)?;
+        println!("removed memory file `{clean}`");
+    } else {
+        println!("memory file `{clean}` not found");
+    }
+    fabric.shutdown().await?;
+    Ok(())
+}
+
+async fn open_kernel_store(data_dir: &Path) -> Result<KernelStore> {
+    tokio::fs::create_dir_all(data_dir).await?;
+    Ok(KernelStore::open(data_dir.join("kernel.db")).await?)
+}
+
+/// Lists active persisted `AllowAlways` tool approval rules.
+pub async fn approvals_list(data_dir: &Path) -> Result<()> {
+    let store = open_kernel_store(data_dir).await?;
+    let tuples = store.query_tuples("approval_rules", None, now_ms()).await?;
+    if tuples.is_empty() {
+        println!("no active permanent tool approval rules");
+    } else {
+        for tuple in tuples {
+            let tool = tuple
+                .payload
+                .get("tool")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| tuple.id.strip_prefix("approval_rule:").unwrap_or(&tuple.id));
+            let created_ms = tuple
+                .payload
+                .get("created_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(tuple.created_ms);
+            println!("{tool}\tcreated_ms={created_ms}");
+        }
+    }
+    let _ = store.shutdown().await;
+    Ok(())
+}
+
+/// Revokes a permanent `AllowAlways` approval rule for `tool`.
+pub async fn approvals_revoke(data_dir: &Path, tool: &str) -> Result<()> {
+    let clean = tool.trim();
+    if clean.is_empty() {
+        return Err(OsError::Config("tool name must not be empty".to_owned()));
+    }
+    let store = open_kernel_store(data_dir).await?;
+    store
+        .put_tuple(BlackboardTuple {
+            id: format!("approval_rule:{clean}"),
+            space: "approval_rules".to_owned(),
+            kind: "tool".to_owned(),
+            payload: serde_json::json!({ "tool": clean, "revoked": true }),
+            owner: "cli".to_owned(),
+            expires_ms: 0,
+            created_ms: now_ms(),
+        })
+        .await?;
+    println!("revoked permanent approval rule for `{clean}`");
+    let _ = store.shutdown().await;
+    Ok(())
+}
+
+/// Clears all active permanent `AllowAlways` tool approval rules.
+pub async fn approvals_clear(data_dir: &Path) -> Result<()> {
+    let store = open_kernel_store(data_dir).await?;
+    let tuples = store.query_tuples("approval_rules", None, now_ms()).await?;
+    let count = tuples.len();
+    let now = now_ms();
+    for tuple in tuples {
+        let tool = tuple
+            .payload
+            .get("tool")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| tuple.id.strip_prefix("approval_rule:").unwrap_or(&tuple.id))
+            .to_owned();
+        store
+            .put_tuple(BlackboardTuple {
+                id: tuple.id,
+                space: "approval_rules".to_owned(),
+                kind: "tool".to_owned(),
+                payload: serde_json::json!({ "tool": tool, "revoked": true }),
+                owner: "cli".to_owned(),
+                expires_ms: 0,
+                created_ms: now,
+            })
+            .await?;
+    }
+    println!("cleared {count} permanent approval rule(s)");
+    let _ = store.shutdown().await;
+    Ok(())
+}

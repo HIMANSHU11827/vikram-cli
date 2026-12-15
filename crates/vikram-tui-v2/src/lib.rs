@@ -1,0 +1,6098 @@
+//! OpenCode v2 pixel-faithful terminal UI over `vikram-kernel` (`Op`/`EventMsg` + `SharedBeliefStore`).
+
+pub mod clipboard;
+pub mod keymap;
+pub mod media_stream;
+pub mod plasma;
+pub mod render;
+pub mod spinner;
+pub mod state;
+pub mod theme;
+pub mod viewport_gfx;
+
+pub use clipboard::{copy_to_clipboard, osc52_sequence};
+pub use keymap::KeyAction;
+pub use plasma::PlasmaIndicator;
+pub use render::SidebarHitTarget;
+pub use spinner::{CLAUDE_SPINNER_FRAMES, CLAUDE_SPINNER_INTERVAL_MS, ClaudeSpinner};
+pub use state::{
+    AgentMode, LiveViewportFrame, LiveViewportKind, PendingApprovalsOp, PendingTaskOp, Route,
+    TabSnapshot, TextSelection, TuiCheckpointItem, TuiState, TuiTaskItem, WorkspaceEntity,
+};
+pub use theme::{ThemeName, ThemePalette};
+pub use viewport_gfx::{ViewportGraphics, ViewportSlot};
+
+use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event as CrosstermEvent, EventStream, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
+};
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use futures_util::StreamExt;
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use std::future::Future;
+use std::io::{self, Stdout, stdout};
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+use thiserror::Error;
+use tokio::sync::{broadcast, mpsc};
+use tokio::time::MissedTickBehavior;
+use vikram_kernel::{
+    BlackboardTuple, EventBus, EventMsg, KernelStore, Op, SessionSummary, SharedBeliefStore,
+    Submission, TokenUsage,
+};
+
+const MAX_EVENT_COALESCE_BATCH: usize = 256;
+
+/// Custom slash command loaded from `.vikram/commands/` or `~/.vikram/commands/`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TuiCustomCommand {
+    pub name: String,
+    pub description: String,
+    pub template: String,
+    pub mode: Option<String>,
+}
+
+impl TuiCustomCommand {
+    /// Expand command template against `args`, substituting `$ARGUMENTS` and `$1`..`$9`,
+    /// or appending `\n\n{args}` when no placeholder is present and `args` is non-empty.
+    pub fn expand(&self, args: &str) -> String {
+        let trimmed = args.trim();
+        let has_placeholder = self.template.contains("$ARGUMENTS")
+            || (1..=9).any(|i| self.template.contains(&format!("${i}")));
+        if !has_placeholder {
+            if trimmed.is_empty() {
+                return self.template.clone();
+            }
+            return format!("{}\n\n{trimmed}", self.template);
+        }
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        let mut out = self.template.replace("$ARGUMENTS", trimmed);
+        for i in 1..=9 {
+            let token = format!("${i}");
+            if out.contains(&token) {
+                let val = parts.get(i - 1).copied().unwrap_or("");
+                out = out.replace(&token, val);
+            }
+        }
+        out
+    }
+}
+
+/// Peer message displayed and composed in the TUI Hive group chat modal.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TuiHiveMessage {
+    pub from_member: String,
+    pub to_member: Option<String>,
+    pub body: String,
+    pub ts_ms: u64,
+}
+
+/// Detailed Hive metadata and recent messages exposed to the sidebar and Hive chat modal.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TuiHiveInfo {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub members: Vec<(String, String)>,
+    pub messages: Vec<TuiHiveMessage>,
+}
+
+/// Summary row for a built-in or custom provider exposed to the TUI `/provider` picker.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TuiProviderItem {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub base_url: String,
+    pub model: String,
+    pub key_status: String,
+    pub custom: bool,
+}
+
+/// Detailed persistent specialist bot metadata exposed to the sidebar and Bot workspace tab.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TuiBotInfo {
+    pub name: String,
+    pub role: String,
+    pub soul: String,
+    pub preferred_model: Option<String>,
+    pub allowed_tools: Vec<String>,
+}
+
+/// Optional workspace runtime metadata rendered in TUI slash commands, `@skill`, and sidebar.
+#[derive(Clone, Debug, Default)]
+pub struct TuiRuntimeInfo {
+    pub skills: Vec<(String, String)>,
+    pub plugins: Vec<(String, String)>,
+    pub mcp_servers: Vec<(String, usize, Option<String>)>,
+    pub cron_jobs: Vec<(String, String, bool)>,
+    pub bots: Vec<(String, String)>,
+    pub bot_details: Vec<TuiBotInfo>,
+    pub hives: Vec<(String, usize)>,
+    pub custom_commands: Vec<TuiCustomCommand>,
+    pub hive_details: Vec<TuiHiveInfo>,
+    pub providers: Vec<TuiProviderItem>,
+    pub recent_sessions: Vec<SessionSummary>,
+}
+
+/// Callback invoked when the user switches provider or model inside the TUI (`/provider` or `/model`).
+pub type ProviderSwitchFn =
+    Arc<dyn Fn(&str, Option<&str>) -> std::result::Result<(String, String), String> + Send + Sync>;
+
+/// Async bridge for listing, inspecting, and killing background processes from the TUI.
+pub trait TuiTaskProvider: Send + Sync {
+    fn list_tasks(&self) -> Pin<Box<dyn Future<Output = Vec<TuiTaskItem>> + Send + '_>>;
+    fn kill_task(
+        &self,
+        id: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + '_>>;
+    fn read_task_tail(
+        &self,
+        id: &str,
+        max_bytes: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>>;
+}
+
+#[derive(Debug, Error)]
+pub enum TuiError {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("kernel error: {0}")]
+    Kernel(#[from] vikram_kernel::KernelError),
+    #[error("submission channel closed")]
+    ChannelClosed,
+}
+
+#[derive(Clone, Debug)]
+pub struct TuiConfig {
+    pub session_id: String,
+    pub workspace_root: PathBuf,
+    pub model_label: String,
+    pub provider_label: String,
+    pub theme_name: String,
+    pub runtime_info: TuiRuntimeInfo,
+}
+
+/// RAII terminal mode guard restoring raw mode, alt screen, mouse capture, and kitty flags on drop.
+struct TerminalGuard {
+    keyboard_enhanced: bool,
+}
+
+impl TerminalGuard {
+    fn enter() -> io::Result<Self> {
+        enable_raw_mode()?;
+        let mut out = stdout();
+        if let Err(err) = execute!(
+            out,
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste
+        ) {
+            let _ = disable_raw_mode();
+            return Err(err);
+        }
+
+        // Best-effort Kitty keyboard enhancement for Shift+Enter / disambiguated Esc.
+        let keyboard_enhanced = execute!(
+            out,
+            PushKeyboardEnhancementFlags(
+                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                    | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+            )
+        )
+        .is_ok();
+
+        Ok(Self { keyboard_enhanced })
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let mut out = stdout();
+        if self.keyboard_enhanced {
+            let _ = execute!(out, PopKeyboardEnhancementFlags);
+        }
+        let _ = execute!(
+            out,
+            DisableBracketedPaste,
+            DisableMouseCapture,
+            LeaveAlternateScreen
+        );
+        let _ = disable_raw_mode();
+    }
+}
+
+/// Run the interactive OpenCode v2 TUI event loop until the user exits or the channel closes.
+pub async fn run_tui(
+    config: TuiConfig,
+    submit_tx: mpsc::Sender<Submission>,
+    bus: EventBus,
+    belief: SharedBeliefStore,
+) -> Result<(), TuiError> {
+    run_tui_with_callbacks(config, submit_tx, bus, belief, None).await
+}
+
+/// Run the interactive OpenCode v2 TUI with an optional live provider/model hot-swap callback.
+pub async fn run_tui_with_callbacks(
+    config: TuiConfig,
+    submit_tx: mpsc::Sender<Submission>,
+    bus: EventBus,
+    belief: SharedBeliefStore,
+    on_provider_switch: Option<ProviderSwitchFn>,
+) -> Result<(), TuiError> {
+    run_tui_with_services(config, submit_tx, bus, belief, on_provider_switch, None).await
+}
+
+/// Run the interactive OpenCode v2 TUI with optional provider/model switch callback and task provider.
+pub async fn run_tui_with_services(
+    config: TuiConfig,
+    submit_tx: mpsc::Sender<Submission>,
+    bus: EventBus,
+    belief: SharedBeliefStore,
+    on_provider_switch: Option<ProviderSwitchFn>,
+    task_provider: Option<Arc<dyn TuiTaskProvider>>,
+) -> Result<(), TuiError> {
+    let _guard = TerminalGuard::enter()?;
+    // Probe Sixel/Kitty/iTerm2 capabilities AFTER entering raw mode and BEFORE creating EventStream.
+    let probed_gfx = viewport_gfx::ViewportGraphics::probe_terminal();
+    let backend = CrosstermBackend::new(stdout());
+    let mut terminal = Terminal::new(backend)?;
+    terminal.clear()?;
+
+    run_tui_loop(
+        &mut terminal,
+        config,
+        submit_tx,
+        bus,
+        belief,
+        on_provider_switch,
+        task_provider,
+        probed_gfx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_tui_loop(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    config: TuiConfig,
+    submit_tx: mpsc::Sender<Submission>,
+    bus: EventBus,
+    belief: SharedBeliefStore,
+    on_provider_switch: Option<ProviderSwitchFn>,
+    task_provider: Option<Arc<dyn TuiTaskProvider>>,
+    probed_gfx: viewport_gfx::ViewportGraphics,
+) -> Result<(), TuiError> {
+    let mut state = TuiState::new(config.clone());
+    state.viewport_gfx = probed_gfx;
+    let mut event_rx = bus.subscribe();
+
+    // Hydrate durable history before entering live loop.
+    let history = bus.store().list_events(&config.session_id, 0).await?;
+    let mut last_seq = 0u64;
+    for ev in &history {
+        last_seq = last_seq.max(ev.seq);
+        state.apply_event(ev);
+    }
+    state.apply_belief(&belief.load());
+
+    let mut term_events = EventStream::new();
+    let mut anim_tick = tokio::time::interval(Duration::from_millis(40));
+    anim_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+    let mut bus_closed = false;
+    let mut dirty = true;
+    let mut mouse_enabled = state.mouse_capture_enabled;
+    let (encode_tx, mut encode_rx) = mpsc::unbounded_channel::<viewport_gfx::EncodeResult>();
+    let mut inflight_encode: Option<viewport_gfx::EncodeKey> = None;
+    let mut media_handle: Option<media_stream::MediaStreamHandle> = None;
+
+    loop {
+        if let Some(req) = state.pending_media_stream.take() {
+            match req {
+                media_stream::MediaStreamRequest::Stop => {
+                    media_handle = None;
+                }
+                media_stream::MediaStreamRequest::Video { source, fps } => {
+                    media_handle = Some(media_stream::spawn_video_stream(source, fps));
+                }
+                media_stream::MediaStreamRequest::LiveDesktop { fps } => {
+                    media_handle = Some(media_stream::spawn_desktop_stream(fps));
+                }
+            }
+            dirty = true;
+        }
+        if let Some(handle) = media_handle.as_ref() {
+            handle.set_paused(state.media_stream_paused);
+        }
+        if let Some(text) = state.pending_clipboard_copy.take() {
+            clipboard::copy_to_clipboard(&text);
+        }
+        if let Some(path) = state.pending_external_open.take() {
+            let cmd = if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
+            };
+            let _ = std::process::Command::new(cmd)
+                .arg(&path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
+        if let Some((bg_sid, op)) = state.pending_bg_submission.take() {
+            let sub = state.make_submission_for_session(bg_sid, op);
+            if submit_tx.send(sub).await.is_err() {
+                return Err(TuiError::ChannelClosed);
+            }
+        }
+        if state.mouse_capture_enabled != mouse_enabled {
+            if state.mouse_capture_enabled {
+                execute!(stdout(), EnableMouseCapture)?;
+            } else {
+                execute!(stdout(), DisableMouseCapture)?;
+            }
+            mouse_enabled = state.mouse_capture_enabled;
+        }
+
+        if let Some(vp) = &state.live_viewport {
+            let size = terminal
+                .size()
+                .ok()
+                .map(|s| (s.width, s.height))
+                .unwrap_or((state.last_viewport_width, state.last_viewport_height));
+            let target = if matches!(
+                state.dialog,
+                Some(state::DialogState::LiveViewportModal { .. })
+            ) {
+                render::live_viewport_modal_image_rect(size.0, size.1).map(|r| {
+                    (
+                        ViewportSlot::Modal,
+                        r,
+                        state.viewport_zoom,
+                        state.viewport_pan_x,
+                        state.viewport_pan_y,
+                    )
+                })
+            } else {
+                render::sidebar_viewport_image_rect(&state, size.0, size.1)
+                    .map(|r| (ViewportSlot::Sidebar, r, 1u8, 50u8, 50u8))
+            };
+            if let Some((slot, rect, zoom, pan_x, pan_y)) = target
+                && let Some(job) = state.viewport_gfx.prepare_encode_job_zoomed(
+                    slot,
+                    vp.frame_id,
+                    rect.width,
+                    rect.height,
+                    zoom,
+                    pan_x,
+                    pan_y,
+                )
+                && inflight_encode != Some(job.key)
+            {
+                let key = job.key;
+                inflight_encode = Some(key);
+                let tx = encode_tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Some(res) = job.run() {
+                        let _ = tx.send(res);
+                    }
+                });
+            }
+        }
+
+        if state.needs_terminal_clear {
+            state.needs_terminal_clear = false;
+            terminal.clear()?;
+            dirty = true;
+        }
+
+        if dirty {
+            terminal.draw(|frame| render::render_tui(frame, &state))?;
+            dirty = false;
+        }
+
+        if state.should_quit {
+            break;
+        }
+
+        let (media_rx_opt, media_status_opt) = match media_handle.as_mut() {
+            Some(h) => (Some(&mut h.rx), Some(&mut h.status_rx)),
+            None => (None, None),
+        };
+        let mut clear_media_handle = false;
+
+        tokio::select! {
+            maybe_term = term_events.next() => {
+                let Some(Ok(term_ev)) = maybe_term else {
+                    break;
+                };
+                let size = terminal.size().ok();
+                let width = size.map(|s| s.width).unwrap_or(100);
+                let height = size.map(|s| s.height).unwrap_or(32);
+                state.last_viewport_width = width;
+                state.last_viewport_height = height;
+                let ops = match term_ev {
+                    CrosstermEvent::Key(key) => {
+                        dirty = true;
+                        state.handle_key(key, width)
+                    }
+                    CrosstermEvent::Paste(text) => {
+                        state.prompt.handle_paste(&text);
+                        dirty = true;
+                        Vec::new()
+                    }
+                    CrosstermEvent::Mouse(mouse) => {
+                        if state.handle_mouse_with_size(mouse, width, height) {
+                            dirty = true;
+                        }
+                        Vec::new()
+                    }
+                    CrosstermEvent::Resize(w, h) => {
+                        state.last_viewport_width = w;
+                        state.last_viewport_height = h;
+                        dirty = true;
+                        Vec::new()
+                    }
+                    CrosstermEvent::FocusGained | CrosstermEvent::FocusLost => Vec::new(),
+                };
+
+                if !ops.is_empty() && dispatch_ops(&mut state, &submit_tx, ops).await.is_err() {
+                    return Err(TuiError::ChannelClosed);
+                }
+                let mouse_ops = state.drain_mouse_ops();
+                if !mouse_ops.is_empty()
+                    && dispatch_ops(&mut state, &submit_tx, mouse_ops)
+                        .await
+                        .is_err()
+                {
+                    return Err(TuiError::ChannelClosed);
+                }
+                if let Some(resume_sid) = state.pending_resume_session.take() {
+                    let events = bus.store().list_events(&resume_sid, 0).await?;
+                    state.resume_session_from_events(&resume_sid, &events);
+                    state.apply_belief(&belief.load());
+                    dirty = true;
+                }
+                if let Some((pid, model_opt)) = state.pending_provider_switch.take() {
+                    let outcome = match &on_provider_switch {
+                        Some(cb) => cb(&pid, model_opt.as_deref()),
+                        None => Err("live provider switching not wired in this session".to_owned()),
+                    };
+                    state.apply_provider_switch_result(outcome);
+                    dirty = true;
+                }
+                if process_pending_store_ops(&mut state, bus.store()).await? {
+                    dirty = true;
+                }
+                if process_pending_task_op(&mut state, task_provider.as_deref()).await {
+                    dirty = true;
+                }
+            }
+            bus_res = event_rx.recv(), if !bus_closed => {
+                match bus_res {
+                    Ok(ev) => {
+                        let mut saw_belief = matches!(ev.msg, vikram_kernel::EventMsg::BeliefUpdated { .. });
+                        if ev.seq > last_seq {
+                            last_seq = ev.seq;
+                            state.apply_event(&ev);
+                        }
+                        for _ in 0..MAX_EVENT_COALESCE_BATCH {
+                            match event_rx.try_recv() {
+                                Ok(more) => {
+                                    if matches!(more.msg, vikram_kernel::EventMsg::BeliefUpdated { .. }) {
+                                        saw_belief = true;
+                                    }
+                                    if more.seq > last_seq {
+                                        last_seq = more.seq;
+                                        state.apply_event(&more);
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if saw_belief {
+                            state.apply_belief(&belief.load());
+                        }
+                        let _ = process_pending_store_ops(&mut state, bus.store()).await?;
+                        let _ = process_pending_task_op(&mut state, task_provider.as_deref()).await;
+                        dirty = true;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        state.apply_belief(&belief.load());
+                        dirty = true;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        bus_closed = true;
+                    }
+                }
+            }
+            _ = anim_tick.tick() => {
+                let snap = belief.load();
+                if snap.version != state.belief_version {
+                    state.apply_belief(&snap);
+                    dirty = true;
+                }
+                if state.tick_40ms() {
+                    dirty = true;
+                }
+            }
+            Some(encoded) = encode_rx.recv() => {
+                if inflight_encode == Some(encoded.key) {
+                    inflight_encode = None;
+                }
+                state.viewport_gfx.store_encoded(encoded);
+                dirty = true;
+            }
+            maybe_stream_frame = async {
+                match media_rx_opt {
+                    Some(rx) => {
+                        if rx.changed().await.is_ok() {
+                            rx.borrow_and_update().clone()
+                        } else {
+                            None
+                        }
+                    }
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(frame) = maybe_stream_frame {
+                    state.apply_stream_frame(&frame);
+                    dirty = true;
+                } else {
+                    clear_media_handle = true;
+                }
+            }
+            maybe_stream_status = async {
+                match media_status_opt {
+                    Some(st) => st.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(msg) = maybe_stream_status {
+                    state.toasts.push(state::ToastLevel::Info, msg, std::time::Instant::now());
+                    dirty = true;
+                }
+            }
+        }
+        if clear_media_handle {
+            media_handle = None;
+            state.media_stream_active = false;
+            dirty = true;
+        }
+    }
+
+    Ok(())
+}
+
+async fn process_pending_store_ops(
+    state: &mut TuiState,
+    store: &KernelStore,
+) -> Result<bool, TuiError> {
+    let mut changed = false;
+
+    if state.pending_registry_refresh {
+        state.pending_registry_refresh = false;
+        if refresh_registry_from_store(state, store).await? {
+            changed = true;
+        }
+    }
+
+    if let Some(entity) = state.pending_entity_hydrate.take() {
+        let sid = state
+            .tabs
+            .iter()
+            .find(|t| t.entity == entity)
+            .map(|t| t.session_id.clone())
+            .unwrap_or_else(|| entity.session_id());
+        let events = store.list_events(&sid, 0).await?;
+        state.hydrate_entity_from_events(&entity, &events);
+        changed = true;
+    }
+
+    if state.pending_diff_refresh {
+        state.pending_diff_refresh = false;
+        let ws = state.workspace_root.clone();
+        let (title, lines) = tokio::task::spawn_blocking(move || load_workspace_diff(&ws))
+            .await
+            .unwrap_or_else(|e| {
+                (
+                    "Git Diff".to_owned(),
+                    vec![format!("Failed loading diff: {e}")],
+                )
+            });
+        state.dialog = Some(state::DialogState::DiffViewer {
+            title,
+            lines,
+            scroll: 0,
+        });
+        changed = true;
+    }
+
+    if state.pending_checkpoints_refresh {
+        state.pending_checkpoints_refresh = false;
+        open_checkpoint_picker_from_store(state, store).await?;
+        changed = true;
+    }
+
+    if let Some(ckpt_id) = state.pending_checkpoint_restore.take() {
+        restore_checkpoint_from_store(state, store, &ckpt_id).await?;
+        changed = true;
+    }
+
+    if state.pending_usage_refresh {
+        state.pending_usage_refresh = false;
+        push_usage_summary_from_store(state, store).await?;
+        changed = true;
+    }
+
+    if state.pending_tickets_refresh {
+        state.pending_tickets_refresh = false;
+        push_tickets_summary_from_store(state, store).await?;
+        changed = true;
+    }
+
+    if let Some(op) = state.pending_approvals_op.take() {
+        process_approvals_op_from_store(state, store, op).await?;
+        changed = true;
+    }
+
+    if let Some(query) = state.pending_memory_query.take() {
+        push_memory_summary_from_workspace(state, &query).await;
+        changed = true;
+    }
+
+    if process_pending_hive_ops(state, store).await? {
+        changed = true;
+    }
+
+    Ok(changed)
+}
+
+pub(crate) async fn process_pending_task_op(
+    state: &mut TuiState,
+    task_provider: Option<&dyn TuiTaskProvider>,
+) -> bool {
+    let Some(op) = state.pending_task_op.take() else {
+        return false;
+    };
+
+    let Some(provider) = task_provider else {
+        state.dialog = None;
+        state.push_notice(
+            "Background task manager not wired in this session".to_owned(),
+            false,
+        );
+        return true;
+    };
+
+    let now = std::time::Instant::now();
+    match op {
+        PendingTaskOp::ListAndOpen => {
+            let items = provider.list_tasks().await;
+            state.dialog = Some(state::DialogState::TaskManager { items, selected: 0 });
+        }
+        PendingTaskOp::Refresh => {
+            let prev_selected = match &state.dialog {
+                Some(state::DialogState::TaskManager { selected, .. }) => *selected,
+                _ => 0,
+            };
+            let items = provider.list_tasks().await;
+            let selected = if items.is_empty() {
+                0
+            } else {
+                prev_selected.min(items.len() - 1)
+            };
+            state.dialog = Some(state::DialogState::TaskManager { items, selected });
+        }
+        PendingTaskOp::Kill(id) => {
+            let had_dialog = matches!(state.dialog, Some(state::DialogState::TaskManager { .. }));
+            match provider.kill_task(&id).await {
+                Ok(true) => {
+                    let msg = format!("Killed background task {id}");
+                    state
+                        .toasts
+                        .push(state::ToastLevel::Success, msg.clone(), now);
+                    if !had_dialog {
+                        state.push_notice(msg, false);
+                    }
+                }
+                Ok(false) => {
+                    let msg = format!("Background task `{id}` is not running or not found");
+                    state
+                        .toasts
+                        .push(state::ToastLevel::Warning, msg.clone(), now);
+                    if !had_dialog {
+                        state.push_notice(msg, false);
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("Failed killing `{id}`: {err}");
+                    state
+                        .toasts
+                        .push(state::ToastLevel::Error, msg.clone(), now);
+                    if !had_dialog {
+                        state.push_notice(msg, true);
+                    }
+                }
+            }
+            if let Some(state::DialogState::TaskManager { selected, .. }) = state.dialog {
+                let items = provider.list_tasks().await;
+                let clamped = if items.is_empty() {
+                    0
+                } else {
+                    selected.min(items.len() - 1)
+                };
+                state.dialog = Some(state::DialogState::TaskManager {
+                    items,
+                    selected: clamped,
+                });
+            }
+        }
+        PendingTaskOp::InspectTail(id) => {
+            const TAIL_MAX_BYTES: usize = 8192;
+            match provider.read_task_tail(&id, TAIL_MAX_BYTES).await {
+                Ok(output) => {
+                    let body = if output.trim().is_empty() {
+                        format!("Task {id}: (no output)")
+                    } else {
+                        format!("Task {id} output:\n{output}")
+                    };
+                    state.push_notice(body, false);
+                }
+                Err(err) => {
+                    state.push_notice(format!("Failed reading task `{id}`: {err}"), true);
+                }
+            }
+        }
+    }
+
+    true
+}
+
+const MAX_DIFF_LINES: usize = 2000;
+
+pub(crate) fn load_workspace_diff(workspace_root: &std::path::Path) -> (String, Vec<String>) {
+    let status_out = match std::process::Command::new("git")
+        .args(["status", "--short"])
+        .current_dir(workspace_root)
+        .output()
+    {
+        Ok(out) if out.status.success() => out,
+        _ => {
+            return (
+                "Git Diff".to_owned(),
+                vec!["Not a git repository (or git unavailable).".to_owned()],
+            );
+        }
+    };
+
+    let status_lines: Vec<String> = String::from_utf8_lossy(&status_out.stdout)
+        .lines()
+        .map(str::to_owned)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+
+    let mut diff_text = std::process::Command::new("git")
+        .args(["diff"])
+        .current_dir(workspace_root)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+
+    let mut staged = false;
+    if diff_text.trim().is_empty() {
+        let cached = std::process::Command::new("git")
+            .args(["diff", "--cached"])
+            .current_dir(workspace_root)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        if !cached.trim().is_empty() {
+            diff_text = cached;
+            staged = true;
+        }
+    }
+
+    let mut lines = Vec::new();
+    if !status_lines.is_empty() {
+        lines.extend(status_lines);
+        if !diff_text.trim().is_empty() {
+            lines.push(String::new());
+        }
+    }
+    if !diff_text.trim().is_empty() {
+        lines.extend(diff_text.lines().map(str::to_owned));
+    }
+
+    if lines.len() > MAX_DIFF_LINES {
+        lines.truncate(MAX_DIFF_LINES - 1);
+        lines.push(format!("... (diff truncated at {MAX_DIFF_LINES} lines)"));
+    }
+
+    let title = if staged {
+        "Git Diff (staged)".to_owned()
+    } else {
+        "Git Diff".to_owned()
+    };
+    (title, lines)
+}
+
+pub(crate) async fn open_checkpoint_picker_from_store(
+    state: &mut TuiState,
+    store: &KernelStore,
+) -> Result<(), TuiError> {
+    let tuples = store
+        .query_tuples("checkpoints", Some("file_snapshot"), 0)
+        .await?;
+    let mut items: Vec<TuiCheckpointItem> = tuples
+        .into_iter()
+        .filter_map(|t| {
+            let path = t.payload.get("path")?.as_str()?.to_owned();
+            let id = t
+                .payload
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&t.id)
+                .to_owned();
+            let action = t
+                .payload
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("edit")
+                .to_owned();
+            let byte_len = t
+                .payload
+                .get("byte_len")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let existed_before = t
+                .payload
+                .get("existed_before")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let cas_uri = t
+                .payload
+                .get("cas_uri")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let created_ms = t
+                .payload
+                .get("created_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(t.created_ms);
+            Some(TuiCheckpointItem {
+                id,
+                action,
+                path,
+                byte_len,
+                existed_before,
+                cas_uri,
+                created_ms,
+            })
+        })
+        .collect();
+
+    items.sort_by(|a, b| {
+        b.created_ms
+            .cmp(&a.created_ms)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    items.truncate(30);
+
+    if items.is_empty() {
+        state.push_notice("No file checkpoints recorded yet".to_owned(), false);
+    } else {
+        state.dialog = Some(state::DialogState::CheckpointPicker { items, selected: 0 });
+    }
+    Ok(())
+}
+
+fn resolve_safe_checkpoint_path(
+    workspace_root: &std::path::Path,
+    rel_path: &str,
+) -> Result<PathBuf, String> {
+    use std::path::{Component, Path};
+
+    if rel_path.is_empty() || rel_path.contains('\0') {
+        return Err("invalid checkpoint path".to_owned());
+    }
+    let p = Path::new(rel_path);
+    if p.is_absolute() {
+        return Err(format!("refusing absolute checkpoint path `{rel_path}`"));
+    }
+
+    let mut clean_parts: Vec<String> = Vec::new();
+    for comp in p.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if !s.is_empty() {
+                    clean_parts.push(s.into_owned());
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("refusing unsafe checkpoint path `{rel_path}`"));
+            }
+        }
+    }
+    if clean_parts.is_empty() {
+        return Err("invalid empty checkpoint path".to_owned());
+    }
+    for part in &clean_parts {
+        let lower = part.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            ".git" | ".ssh" | ".aws" | ".gnupg" | ".kube" | ".vikram" | ".env"
+        ) || lower.starts_with(".env.")
+        {
+            return Err(format!("refusing protected checkpoint path `{rel_path}`"));
+        }
+    }
+
+    let ws_canon = std::fs::canonicalize(workspace_root)
+        .map_err(|e| format!("workspace root invalid: {e}"))?;
+    let target = workspace_root.join(p);
+    let mut probe = target.as_path();
+    while !probe.exists() {
+        let Some(parent) = probe.parent() else {
+            break;
+        };
+        probe = parent;
+    }
+    if probe.exists() {
+        let canon_probe = std::fs::canonicalize(probe)
+            .map_err(|e| format!("failed resolving `{rel_path}`: {e}"))?;
+        if !canon_probe.starts_with(&ws_canon) {
+            return Err(format!("checkpoint path `{rel_path}` escapes workspace"));
+        }
+    }
+    Ok(target)
+}
+
+fn atomic_write_sync(target: &std::path::Path, bytes: &[u8], seq: u64) -> Result<(), String> {
+    use std::io::Write;
+
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("path `{}` has no parent directory", target.display()))?;
+    if !parent.exists() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
+    }
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp_path = parent.join(format!(
+        ".{file_name}.vikram-undo-{}-{}-{seq}",
+        std::process::id(),
+        vikram_kernel::now_ms()
+    ));
+
+    let write_res: Result<(), String> = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("open temp file failed: {e}"))?;
+        f.write_all(bytes)
+            .map_err(|e| format!("write temp file failed: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("sync temp file failed: {e}"))?;
+        drop(f);
+        std::fs::rename(&tmp_path, target).map_err(|e| format!("atomic rename failed: {e}"))?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+pub(crate) async fn restore_checkpoint_from_store(
+    state: &mut TuiState,
+    store: &KernelStore,
+    ckpt_id: &str,
+) -> Result<(), TuiError> {
+    let now = std::time::Instant::now();
+    let tuples = store
+        .query_tuples("checkpoints", Some("file_snapshot"), 0)
+        .await?;
+    let Some(tuple) = tuples
+        .into_iter()
+        .find(|t| t.id == ckpt_id || t.payload.get("id").and_then(|v| v.as_str()) == Some(ckpt_id))
+    else {
+        state.toasts.push(
+            state::ToastLevel::Error,
+            format!("Checkpoint `{ckpt_id}` not found"),
+            now,
+        );
+        return Ok(());
+    };
+
+    let Some(rel_path) = tuple.payload.get("path").and_then(|v| v.as_str()) else {
+        state.toasts.push(
+            state::ToastLevel::Error,
+            format!("Checkpoint `{ckpt_id}` missing path"),
+            now,
+        );
+        return Ok(());
+    };
+    let existed_before = tuple
+        .payload
+        .get("existed_before")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let cas_uri = tuple
+        .payload
+        .get("cas_uri")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let target = match resolve_safe_checkpoint_path(&state.workspace_root, rel_path) {
+        Ok(path) => path,
+        Err(err) => {
+            state.toasts.push(state::ToastLevel::Error, err, now);
+            return Ok(());
+        }
+    };
+
+    if existed_before {
+        let Some(uri) = cas_uri else {
+            state.toasts.push(
+                state::ToastLevel::Error,
+                format!("Checkpoint `{ckpt_id}` missing CAS URI"),
+                now,
+            );
+            return Ok(());
+        };
+        let Some(bytes) = store.get_artifact(&uri).await? else {
+            state.toasts.push(
+                state::ToastLevel::Error,
+                format!("Artifact `{uri}` not found"),
+                now,
+            );
+            return Ok(());
+        };
+        let seq = state.next_sub_seq;
+        state.next_sub_seq = state.next_sub_seq.saturating_add(1);
+        let write_target = target.clone();
+        let res =
+            tokio::task::spawn_blocking(move || atomic_write_sync(&write_target, &bytes, seq))
+                .await
+                .map_err(|e| TuiError::Io(std::io::Error::other(e)))?;
+        if let Err(err) = res {
+            state.toasts.push(
+                state::ToastLevel::Error,
+                format!("Restore failed: {err}"),
+                now,
+            );
+            return Ok(());
+        }
+    } else {
+        let remove_target = target.clone();
+        let rel_copy = rel_path.to_owned();
+        let remove_res: Result<(), String> = tokio::task::spawn_blocking(move || {
+            match std::fs::symlink_metadata(&remove_target) {
+                Ok(meta) => {
+                    if meta.is_dir() {
+                        return Err(format!("Cannot remove directory `{rel_copy}`"));
+                    }
+                    std::fs::remove_file(&remove_target)
+                        .map_err(|e| format!("Failed removing `{rel_copy}`: {e}"))?;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!("Failed inspecting `{rel_copy}`: {err}"));
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| TuiError::Io(std::io::Error::other(e)))?;
+        if let Err(err) = remove_res {
+            state.toasts.push(state::ToastLevel::Error, err, now);
+            return Ok(());
+        }
+    }
+
+    state.dialog = None;
+    state.prompt.reload_workspace_files(&state.workspace_root);
+    state.toasts.push(
+        state::ToastLevel::Success,
+        format!("Restored {rel_path}"),
+        now,
+    );
+    Ok(())
+}
+
+pub(crate) async fn push_usage_summary_from_store(
+    state: &mut TuiState,
+    store: &KernelStore,
+) -> Result<(), TuiError> {
+    let sessions = store.list_sessions(25).await?;
+    let mut total_usage = TokenUsage::default();
+    let mut total_turns = 0usize;
+    let mut per_session: Vec<(String, usize, TokenUsage)> = Vec::new();
+
+    for summary in &sessions {
+        let events = store.list_events(&summary.session_id, 0).await?;
+        let mut ses_usage = TokenUsage::default();
+        let mut ses_turns = 0usize;
+        for ev in &events {
+            if let EventMsg::TurnFinished { usage, .. } = &ev.msg {
+                ses_usage = ses_usage.saturating_add(usage);
+                ses_turns += 1;
+            }
+        }
+        if ses_turns > 0 {
+            total_usage = total_usage.saturating_add(&ses_usage);
+            total_turns += ses_turns;
+            per_session.push((summary.session_id.clone(), ses_turns, ses_usage));
+        }
+    }
+
+    let active_cost = render::estimate_cost_usd(
+        state.usage.input_tokens,
+        state.usage.output_tokens,
+        state.usage.cache_read_tokens,
+    );
+    let total_cost = render::estimate_cost_usd(
+        total_usage.input_tokens,
+        total_usage.output_tokens,
+        total_usage.cache_read_tokens,
+    );
+
+    let mut lines = vec![
+        format!(
+            "Token usage summary ({} session(s), {} turn(s)):",
+            sessions.len(),
+            total_turns
+        ),
+        format!(
+            "  {:<18} in={:<8} out={:<8} cache_r={:<8} cache_w={:<8} est=${:.4}",
+            "Active session",
+            state.usage.input_tokens,
+            state.usage.output_tokens,
+            state.usage.cache_read_tokens,
+            state.usage.cache_write_tokens,
+            active_cost,
+        ),
+        format!(
+            "  {:<18} in={:<8} out={:<8} cache_r={:<8} cache_w={:<8} est=${:.4}",
+            "Recent total",
+            total_usage.input_tokens,
+            total_usage.output_tokens,
+            total_usage.cache_read_tokens,
+            total_usage.cache_write_tokens,
+            total_cost,
+        ),
+    ];
+
+    for (sid, turns, u) in per_session.iter().take(8) {
+        let cost = render::estimate_cost_usd(u.input_tokens, u.output_tokens, u.cache_read_tokens);
+        lines.push(format!(
+            "  {:<18} {:>2}t  in={:<8} out={:<8} est=${:.4}",
+            sid, turns, u.input_tokens, u.output_tokens, cost
+        ));
+    }
+
+    state.push_notice(lines.join("\n"), false);
+    Ok(())
+}
+
+pub(crate) async fn process_approvals_op_from_store(
+    state: &mut TuiState,
+    store: &KernelStore,
+    op: PendingApprovalsOp,
+) -> Result<(), TuiError> {
+    let tuples = store
+        .query_tuples("approval_rules", None, vikram_kernel::now_ms())
+        .await?;
+
+    match op {
+        PendingApprovalsOp::List => {
+            if tuples.is_empty() {
+                state.push_notice("No permanent tool approvals recorded.".to_owned(), false);
+                return Ok(());
+            }
+            let mut lines = vec![format!("Permanent tool approvals ({}):", tuples.len())];
+            for t in &tuples {
+                let tool = t
+                    .payload
+                    .get("tool")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_else(|| t.id.strip_prefix("approval_rule:").unwrap_or(&t.id));
+                lines.push(format!("  - {tool} (id: {})", t.id));
+            }
+            state.push_notice(lines.join("\n"), false);
+        }
+        PendingApprovalsOp::Clear => {
+            if tuples.is_empty() {
+                state.push_notice("No permanent tool approvals to clear.".to_owned(), false);
+                return Ok(());
+            }
+            let count = tuples.len();
+            for mut t in tuples {
+                t.expires_ms = 0;
+                store.put_tuple(t).await?;
+            }
+            state.push_notice(
+                format!("Cleared {count} permanent tool approval(s)."),
+                false,
+            );
+        }
+        PendingApprovalsOp::Revoke(tool) => {
+            let expected_id = format!("approval_rule:{tool}");
+            let mut revoked = 0usize;
+            for mut t in tuples {
+                let matches_tool =
+                    t.payload.get("tool").and_then(|v| v.as_str()) == Some(tool.as_str());
+                if matches_tool || t.id == expected_id || t.id == tool {
+                    t.expires_ms = 0;
+                    store.put_tuple(t).await?;
+                    revoked += 1;
+                }
+            }
+            if revoked == 0 {
+                state.push_notice(format!("No permanent approval found for `{tool}`."), false);
+            } else {
+                state.push_notice(
+                    format!("Revoked permanent approval for `{tool}` ({revoked} rule(s))."),
+                    false,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_memory_markdown_files(
+    root: &std::path::Path,
+    dir: &std::path::Path,
+    out: &mut Vec<(String, String)>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        if name.to_str() == Some(".git") {
+            continue;
+        }
+        if path.is_dir() {
+            collect_memory_markdown_files(root, &path, out);
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+            && let Ok(content) = std::fs::read_to_string(&path)
+        {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, content));
+        }
+    }
+}
+
+pub(crate) async fn push_memory_summary_from_workspace(state: &mut TuiState, query: &str) {
+    let mem_dir = state.workspace_root.join(".vikram").join("memory");
+    let query_owned = query.trim().to_owned();
+    let files = tokio::task::spawn_blocking(move || {
+        let mut found = Vec::new();
+        if mem_dir.is_dir() {
+            collect_memory_markdown_files(&mem_dir, &mem_dir, &mut found);
+            found.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        found
+    })
+    .await
+    .unwrap_or_default();
+
+    if files.is_empty() {
+        state.push_notice(
+            "Memory is empty (no .md files in .vikram/memory/).".to_owned(),
+            false,
+        );
+        return;
+    }
+
+    if query_owned.is_empty() {
+        let mut lines = vec![format!("Memory files ({}):", files.len())];
+        for (rel, content) in files.iter().take(20) {
+            let line_count = content.lines().count();
+            let preview = content
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("(empty)");
+            let clipped: String = preview.chars().take(80).collect();
+            lines.push(format!("  - {rel} ({line_count} lines): {clipped}"));
+        }
+        if files.len() > 20 {
+            lines.push(format!("  ... and {} more file(s)", files.len() - 20));
+        }
+        state.push_notice(lines.join("\n"), false);
+        return;
+    }
+
+    let q_lower = query_owned.to_lowercase();
+    let mut matches = Vec::new();
+    for (rel, content) in &files {
+        for (idx, line) in content.lines().enumerate() {
+            if line.to_lowercase().contains(&q_lower) {
+                let clipped: String = line.trim().chars().take(100).collect();
+                matches.push(format!("  {rel}:{}: {clipped}", idx + 1));
+                if matches.len() >= 50 {
+                    break;
+                }
+            }
+        }
+        if matches.len() >= 50 {
+            break;
+        }
+    }
+
+    if matches.is_empty() {
+        state.push_notice(format!("No memory matches for `{query_owned}`."), false);
+    } else {
+        let mut lines = vec![format!(
+            "Memory matches for `{query_owned}` ({}):",
+            matches.len()
+        )];
+        lines.extend(matches);
+        state.push_notice(lines.join("\n"), false);
+    }
+}
+
+pub(crate) async fn push_tickets_summary_from_store(
+    state: &mut TuiState,
+    store: &KernelStore,
+) -> Result<(), TuiError> {
+    let mut tuples = store.query_tuples("tickets", Some("ticket"), 0).await?;
+    tuples.sort_by(|a, b| {
+        b.created_ms
+            .cmp(&a.created_ms)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    if tuples.is_empty() {
+        state.push_notice("No tickets recorded.".to_owned(), false);
+        return Ok(());
+    }
+
+    let mut lines = vec![format!("Tickets ({}):", tuples.len())];
+    for t in tuples {
+        let id = t
+            .payload
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&t.id);
+        let status = t
+            .payload
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("open");
+        let priority = t
+            .payload
+            .get("priority")
+            .and_then(|v| v.as_str())
+            .unwrap_or("normal");
+        let title = t
+            .payload
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("(untitled)");
+        let assignee = t
+            .payload
+            .get("assignee")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match assignee {
+            Some(a) => lines.push(format!("  [{status}] [{priority}] {id} · {title} (@{a})")),
+            None => lines.push(format!("  [{status}] [{priority}] {id} · {title}")),
+        }
+    }
+    state.push_notice(lines.join("\n"), false);
+    Ok(())
+}
+
+pub(crate) async fn refresh_registry_from_store(
+    state: &mut TuiState,
+    store: &KernelStore,
+) -> Result<bool, TuiError> {
+    let now = vikram_kernel::now_ms();
+    let bot_tuples = store
+        .query_tuples("bots", Some("bot_definition"), now)
+        .await?;
+    let mut bots = Vec::with_capacity(bot_tuples.len());
+    let mut bot_details = Vec::with_capacity(bot_tuples.len());
+    for tuple in bot_tuples {
+        let Some(name) = tuple
+            .payload
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let role = tuple
+            .payload
+            .get("role")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        let soul = tuple
+            .payload
+            .get("soul_prompt")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        let preferred_model = tuple
+            .payload
+            .get("preferred_model")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let mut allowed_tools: Vec<String> = tuple
+            .payload
+            .get("allowed_tools")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        allowed_tools.sort();
+        bots.push((name.clone(), role.clone()));
+        bot_details.push(TuiBotInfo {
+            name,
+            role,
+            soul,
+            preferred_model,
+            allowed_tools,
+        });
+    }
+
+    let hive_tuples = store
+        .query_tuples("hives", Some("hive_definition"), now)
+        .await?;
+    let mut hives = Vec::with_capacity(hive_tuples.len());
+    let mut hive_details = Vec::with_capacity(hive_tuples.len());
+    for tuple in hive_tuples {
+        let Some(id) = tuple
+            .payload
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let name = tuple
+            .payload
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&id)
+            .to_owned();
+        let description = tuple
+            .payload
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        let members: Vec<(String, String)> = tuple
+            .payload
+            .get("members")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| {
+                        let mid = m.get("id")?.as_str()?.to_owned();
+                        let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
+                        let kind_raw = m
+                            .get("kind")
+                            .and_then(|k| k.get("kind"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("agent");
+                        let norm_kind = if kind_raw.eq_ignore_ascii_case("bot") {
+                            "bot"
+                        } else {
+                            "agent"
+                        };
+                        let label = if role.trim().is_empty() {
+                            norm_kind.to_owned()
+                        } else {
+                            format!("{norm_kind} · {role}")
+                        };
+                        Some((mid, label))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let active_space = state.hive_msgs_space_for(&id);
+        let messages = load_hive_messages_from_store(store, &active_space, now).await?;
+        let active_sid = state.active_session_id_for_hive(&id);
+        state
+            .hive_session_messages
+            .insert(active_sid, messages.clone());
+        hives.push((name.clone(), members.len()));
+        hive_details.push(TuiHiveInfo {
+            id,
+            name,
+            description,
+            members,
+            messages,
+        });
+    }
+
+    state.runtime_info.bots = bots;
+    state.runtime_info.bot_details = bot_details;
+    state.runtime_info.hives = hives;
+    state.runtime_info.hive_details = hive_details;
+    Ok(true)
+}
+
+async fn load_hive_messages_from_store(
+    store: &KernelStore,
+    space: &str,
+    now_ms: u64,
+) -> Result<Vec<TuiHiveMessage>, TuiError> {
+    let tuples = store
+        .query_tuples(space, Some("hive_message"), now_ms)
+        .await?;
+    let mut messages: Vec<TuiHiveMessage> = tuples
+        .into_iter()
+        .filter_map(|t| {
+            let from_member = t.payload.get("from_member")?.as_str()?.to_owned();
+            let to_member = t
+                .payload
+                .get("to_member")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            let body = t.payload.get("body")?.as_str()?.to_owned();
+            let ts_ms = t
+                .payload
+                .get("ts_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(t.created_ms);
+            Some(TuiHiveMessage {
+                from_member,
+                to_member,
+                body,
+                ts_ms,
+            })
+        })
+        .collect();
+    messages.sort_by_key(|m| m.ts_ms);
+    Ok(messages)
+}
+
+async fn process_pending_hive_ops(
+    state: &mut TuiState,
+    store: &KernelStore,
+) -> Result<bool, TuiError> {
+    let mut changed = false;
+
+    if let Some((hive_id, body)) = state.pending_hive_post.take() {
+        let ts_ms = vikram_kernel::now_ms();
+        let seq = state.next_sub_seq;
+        state.next_sub_seq = state.next_sub_seq.saturating_add(1);
+        let msg_id = format!("hmsg-user-{ts_ms}-{seq}");
+        let space = state.hive_msgs_space_for(&hive_id);
+        let mut tuple = BlackboardTuple {
+            id: msg_id.clone(),
+            space,
+            kind: "hive_message".to_owned(),
+            payload: Default::default(),
+            owner: "user".to_owned(),
+            expires_ms: i64::MAX as u64,
+            created_ms: ts_ms,
+        };
+        tuple.payload["id"] = msg_id.into();
+        tuple.payload["hive_id"] = hive_id.into();
+        tuple.payload["from_member"] = "user".into();
+        tuple.payload["to_member"] = Default::default();
+        tuple.payload["body"] = body.into();
+        tuple.payload["artifact_uri"] = Default::default();
+        tuple.payload["ts_ms"] = ts_ms.into();
+
+        store.put_tuple(tuple).await?;
+        changed = true;
+    }
+
+    if let Some(hive_id) = state.pending_hive_refresh.take() {
+        let space = state.hive_msgs_space_for(&hive_id);
+        let messages =
+            load_hive_messages_from_store(store, &space, vikram_kernel::now_ms()).await?;
+        let active_sid = state.active_session_id_for_hive(&hive_id);
+        state
+            .hive_session_messages
+            .insert(active_sid, messages.clone());
+
+        if let Some(hive) = state
+            .runtime_info
+            .hive_details
+            .iter_mut()
+            .find(|h| h.id == hive_id || h.name.eq_ignore_ascii_case(&hive_id))
+        {
+            hive.messages = messages.clone();
+        }
+        if let Some(state::DialogState::HiveChat {
+            hive_id: active_id,
+            messages: dialog_msgs,
+            ..
+        }) = state.dialog.as_mut()
+            && active_id == &hive_id
+        {
+            *dialog_msgs = messages;
+        }
+        changed = true;
+    }
+
+    Ok(changed)
+}
+
+async fn dispatch_ops(
+    state: &mut TuiState,
+    submit_tx: &mpsc::Sender<Submission>,
+    ops: Vec<Op>,
+) -> Result<(), ()> {
+    for op in ops {
+        let sub = state.make_submission(op);
+        if submit_tx.send(sub).await.is_err() {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{DialogState, TranscriptRow};
+    use crate::theme::{dim_color, rgb_tint};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+    use ratatui::style::Color;
+    use std::time::Instant;
+    use tempfile::TempDir;
+    use vikram_kernel::{
+        ApprovalDecision, Event, EventMsg, OutcomeSummary, PendingAwakeable, SessionBelief,
+        SessionState, TokenUsage, TurnOutcome,
+    };
+
+    fn test_config(workspace: PathBuf) -> TuiConfig {
+        TuiConfig {
+            session_id: "ses-test".into(),
+            workspace_root: workspace,
+            model_label: "claude-sonnet-4".into(),
+            provider_label: "anthropic".into(),
+            theme_name: "opencode-v2-dark".into(),
+            runtime_info: TuiRuntimeInfo::default(),
+        }
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    fn render_to_buffer(state: &TuiState, width: u16, height: u16) -> Buffer {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| render::render_tui(frame, state))
+            .expect("draw frame");
+        terminal.backend().buffer().clone()
+    }
+
+    fn buffer_text(buf: &Buffer) -> String {
+        let area = buf.area;
+        let mut out = String::new();
+        for y in 0..area.height {
+            for x in 0..area.width {
+                out.push_str(buf.cell((x, y)).map(|c| c.symbol()).unwrap_or(" "));
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn mk_event(seq: u64, msg: EventMsg) -> Event {
+        Event {
+            seq,
+            session_id: "ses-test".into(),
+            epoch: 1,
+            ts_ms: 1_700_000_000_000 + seq,
+            msg,
+        }
+    }
+
+    #[test]
+    fn home_screen_renders_half_block_vikram_logo_and_centered_prompt_at_100x32() {
+        let dir = TempDir::new().expect("tempdir");
+        let state = TuiState::new(test_config(dir.path().to_path_buf()));
+        let buf = render_to_buffer(&state, 100, 32);
+        let txt = buffer_text(&buf);
+
+        // Logo uses half-block characters ▀ / ▄ / █
+        assert!(
+            txt.contains('▀') && (txt.contains('▄') || txt.contains('█')),
+            "expected half-block logo characters in:\n{txt}"
+        );
+        // Centered prompt metadata and half-cell bottom lip ╹▀▀▀
+        assert!(txt.contains("Build · claude-sonnet-4 anthropic"));
+        assert!(txt.contains('╹'));
+        assert!(txt.contains("Ask anything..."));
+        assert!(txt.contains("vikram v"));
+
+        // Verify base background color (#080808) at corner.
+        assert_eq!(buf.cell((0, 0)).unwrap().bg, Color::Rgb(0x08, 0x08, 0x08));
+    }
+
+    #[test]
+    fn session_screen_sidebar_auto_opens_at_140x40_and_hides_at_100x32() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+
+        // Submit user prompt via keystrokes + Enter.
+        for ch in "inspect repo".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 140);
+        }
+        let ops = state.handle_key(key(KeyCode::Enter), 140);
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(ops[0], Op::UserPrompt { .. }));
+        assert_eq!(state.route, Route::Session);
+
+        // Stream kernel events: TurnStarted -> ThinkingDelta -> TextDelta -> ToolCallStarted -> Completed.
+        state.apply_event(&mk_event(1, EventMsg::TurnStarted));
+        state.apply_event(&mk_event(
+            2,
+            EventMsg::ThinkingDelta {
+                text: "Checking crate layout".into(),
+            },
+        ));
+        state.apply_event(&mk_event(
+            3,
+            EventMsg::TextDelta {
+                text: "Here is what I found in `src/lib.rs`.".into(),
+            },
+        ));
+        state.apply_event(&mk_event(
+            4,
+            EventMsg::ToolCallStarted {
+                call_id: "call-1".into(),
+                tool: "fs.read".into(),
+                effect_class: "read_only".into(),
+                summary: Some("src/lib.rs".into()),
+                input_preview: None,
+            },
+        ));
+
+        // Populate SharedBeliefStore and apply snapshot.
+        let belief_store = SharedBeliefStore::new();
+        belief_store.update(|snap| {
+            snap.active_sessions.insert(
+                "ses-test".into(),
+                SessionBelief {
+                    session_id: "ses-test".into(),
+                    epoch: 1,
+                    state: SessionState::Running,
+                    active_step: 2,
+                    active_tools: vec!["fs.read".into()],
+                    summary: Some("Inspecting workspace".into()),
+                },
+            );
+            snap.active_sessions.insert(
+                "hive-worker-1".into(),
+                SessionBelief {
+                    session_id: "hive-worker-1".into(),
+                    epoch: 1,
+                    state: SessionState::Running,
+                    active_step: 1,
+                    active_tools: vec![],
+                    summary: Some("Indexing symbols".into()),
+                },
+            );
+            snap.pending_awakeables.push(PendingAwakeable {
+                awakeable_id: "awk-1".into(),
+                session_id: "ses-test".into(),
+                label: "await CI".into(),
+                created_ms: 42,
+            });
+            snap.push_outcome(OutcomeSummary {
+                session_id: "ses-prev".into(),
+                epoch: 1,
+                outcome: TurnOutcome::Completed,
+                ts_ms: 10,
+            });
+        });
+        state.apply_belief(&belief_store.load());
+
+        // Advance tick so Knight Rider scanner moves.
+        let t0 = Instant::now();
+        assert!(state.tick_40ms_at(t0));
+
+        // At 140x40, 42-col sidebar auto-opens and displays live belief data + Knight Rider scanner.
+        let wide_buf = render_to_buffer(&state, 140, 40);
+        let wide_txt = buffer_text(&wide_buf);
+        assert!(wide_txt.contains("inspect repo"));
+        assert!(wide_txt.contains("Thinking:"));
+        assert!(wide_txt.contains("Checking crate layout"));
+        assert!(wide_txt.contains("Here is what I found"));
+        assert!(wide_txt.contains("fs.read"));
+        assert!(wide_txt.contains("AGENTS"));
+        assert!(
+            !render::build_sidebar_content(&state, 38)
+                .iter()
+                .any(|(l, _)| l.to_string().contains("vikram")),
+            "main coordinator `vikram` must not appear under AGENTS:\n{wide_txt}"
+        );
+        assert!(wide_txt.contains("hive-worker-1"));
+        assert!(!wide_txt.contains("BOTS"));
+        assert!(!wide_txt.contains("HIVES"));
+        assert!(wide_txt.contains("Active Tools"));
+        assert!(wide_txt.contains("Awakeables"));
+        assert!(wide_txt.contains("await CI"));
+        assert!(wide_txt.contains('■')); // Knight Rider active scanner cell
+
+        // Complete tool call and verify checkmark + duration render.
+        state.apply_event(&mk_event(
+            5,
+            EventMsg::ToolCallCompleted {
+                call_id: "call-1".into(),
+                tool: "fs.read".into(),
+                ok: true,
+                duration_ms: 37,
+                artifact_uri: Some("artifact://lib".into()),
+                output_preview: None,
+            },
+        ));
+        state.apply_event(&mk_event(
+            6,
+            EventMsg::TurnFinished {
+                outcome: TurnOutcome::Completed,
+                usage: TokenUsage {
+                    input_tokens: 1200,
+                    output_tokens: 350,
+                    cache_read_tokens: 400,
+                    cache_write_tokens: 0,
+                },
+            },
+        ));
+        let done_buf = render_to_buffer(&state, 140, 40);
+        let done_txt = buffer_text(&done_buf);
+        assert!(done_txt.contains("✓"));
+        assert!(done_txt.contains("37ms"));
+        assert!(done_txt.contains("artifact://lib"));
+        assert!(done_txt.contains("1.2k"));
+
+        // At 100x32, sidebar auto-hides.
+        let narrow_buf = render_to_buffer(&state, 100, 32);
+        let narrow_txt = buffer_text(&narrow_buf);
+        assert!(!narrow_txt.contains("AGENTS"));
+    }
+
+    #[test]
+    fn approval_requested_renders_permission_prompt_and_emits_all_three_decisions() {
+        let dir = TempDir::new().expect("tempdir");
+
+        // 1. AllowOnce (default pill 0 + Enter)
+        let mut s1 = TuiState::new(test_config(dir.path().to_path_buf()));
+        s1.apply_event(&mk_event(
+            1,
+            EventMsg::ApprovalRequested {
+                request_id: "req-1".into(),
+                tool: "shell.exec".into(),
+                preview: "cargo test".into(),
+            },
+        ));
+        let buf = render_to_buffer(&s1, 100, 32);
+        let txt = buffer_text(&buf);
+        assert!(txt.contains("Permission required"));
+        assert!(txt.contains("shell.exec"));
+        assert!(txt.contains("[ Allow once ]"));
+        assert!(txt.contains("[ Always allow ]"));
+        assert!(txt.contains("[ Reject ]"));
+
+        let ops = s1.handle_key(key(KeyCode::Enter), 100);
+        assert_eq!(
+            ops,
+            vec![Op::Approve {
+                request_id: "req-1".into(),
+                decision: ApprovalDecision::AllowOnce,
+            }]
+        );
+        assert!(s1.pending_approval.is_none());
+
+        // 2. AllowSession (Right -> Enter)
+        let mut s2 = TuiState::new(test_config(dir.path().to_path_buf()));
+        s2.apply_event(&mk_event(
+            1,
+            EventMsg::ApprovalRequested {
+                request_id: "req-2".into(),
+                tool: "fs.write".into(),
+                preview: "write foo.rs".into(),
+            },
+        ));
+        assert!(s2.handle_key(key(KeyCode::Right), 100).is_empty());
+        let ops2 = s2.handle_key(key(KeyCode::Enter), 100);
+        assert_eq!(
+            ops2,
+            vec![Op::Approve {
+                request_id: "req-2".into(),
+                decision: ApprovalDecision::AllowSession,
+            }]
+        );
+
+        // 3. Deny with rejection reason (Right x2 -> Enter -> type reason -> Enter)
+        let mut s3 = TuiState::new(test_config(dir.path().to_path_buf()));
+        s3.apply_event(&mk_event(
+            1,
+            EventMsg::ApprovalRequested {
+                request_id: "req-3".into(),
+                tool: "shell.exec".into(),
+                preview: "rm -rf /tmp/x".into(),
+            },
+        ));
+        s3.handle_key(key(KeyCode::Right), 100);
+        s3.handle_key(key(KeyCode::Right), 100);
+        assert!(s3.handle_key(key(KeyCode::Enter), 100).is_empty());
+        for ch in "unsafe command".chars() {
+            s3.handle_key(key(KeyCode::Char(ch)), 100);
+        }
+        let reason_buf = render_to_buffer(&s3, 100, 32);
+        assert!(buffer_text(&reason_buf).contains("unsafe command"));
+
+        let ops3 = s3.handle_key(key(KeyCode::Enter), 100);
+        assert_eq!(
+            ops3,
+            vec![Op::Approve {
+                request_id: "req-3".into(),
+                decision: ApprovalDecision::Deny {
+                    reason: Some("unsafe command".into()),
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn command_palette_scrim_theme_picker_and_at_slash_autocomplete_work() {
+        let dir = TempDir::new().expect("tempdir");
+        std::fs::write(dir.path().join("alpha_module.rs"), "fn main() {}").expect("write file");
+        std::fs::write(dir.path().join("beta_notes.md"), "# notes").expect("write file");
+
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        let base_buf = render_to_buffer(&state, 100, 32);
+        let corner_before = base_buf.cell((1, 1)).unwrap().bg;
+
+        // Ctrl+P opens Command Palette with dimmed modal scrim.
+        state.handle_key(ctrl('p'), 100);
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::CommandPalette { .. })
+        ));
+        let modal_buf = render_to_buffer(&state, 100, 32);
+        let modal_txt = buffer_text(&modal_buf);
+        assert!(modal_txt.contains("Command Palette"));
+        assert!(modal_txt.contains("Switch theme"));
+        // Corner cell outside dialog was dimmed toward black (0.59 tint).
+        assert_eq!(
+            modal_buf.cell((1, 1)).unwrap().bg,
+            rgb_tint(corner_before, Color::Rgb(0, 0, 0), 0.59)
+        );
+
+        // Close palette, open ThemePicker via <leader>t, switch to TokyoNight.
+        state.handle_key(key(KeyCode::Esc), 100);
+        assert!(state.dialog.is_none());
+        state.handle_key(ctrl('x'), 100);
+        state.handle_key(key(KeyCode::Char('t')), 100);
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::ThemePicker { .. })
+        ));
+        // Move to TokyoNight (index 4).
+        for _ in 0..4 {
+            state.handle_key(key(KeyCode::Down), 100);
+        }
+        state.handle_key(key(KeyCode::Enter), 100);
+        assert_eq!(state.theme.name, ThemeName::TokyoNight);
+        assert_eq!(state.theme.bg_base, Color::Rgb(0x1a, 0x1b, 0x26));
+
+        // Test `@file` fuzzy autocomplete.
+        for ch in "@alpha".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 100);
+        }
+        let ac_buf = render_to_buffer(&state, 100, 32);
+        assert!(buffer_text(&ac_buf).contains("@alpha_module.rs"));
+        state.handle_key(key(KeyCode::Tab), 100);
+        assert!(state.prompt.lines[0].contains("@alpha_module.rs"));
+
+        // Clear prompt and test `/compact` autocomplete + execution.
+        state.prompt.lines = vec![String::new()];
+        state.prompt.cursor_col = 0;
+        for ch in "/comp".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 100);
+        }
+        let slash_buf = render_to_buffer(&state, 100, 32);
+        assert!(buffer_text(&slash_buf).contains("/compact"));
+        let ops = state.handle_key(key(KeyCode::Enter), 100);
+        assert_eq!(ops, vec![Op::CompactNow]);
+    }
+
+    #[test]
+    fn double_esc_within_5s_sends_interrupt_and_leader_c_sends_compact() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        state.apply_event(&mk_event(1, EventMsg::TurnStarted));
+
+        let t0 = Instant::now();
+        // First Esc arms interrupt without sending Op.
+        let ops1 = state.handle_key_at(key(KeyCode::Esc), 100, t0);
+        assert!(ops1.is_empty());
+        assert!(state.esc_interrupt_armed());
+
+        let armed_buf = render_to_buffer(&state, 100, 32);
+        assert!(buffer_text(&armed_buf).contains("esc again to interrupt"));
+
+        // Second Esc within 5s sends Op::Interrupt.
+        let ops2 = state.handle_key_at(key(KeyCode::Esc), 100, t0 + Duration::from_secs(2));
+        assert_eq!(ops2, vec![Op::Interrupt]);
+        assert!(!state.esc_interrupt_armed());
+
+        // <leader>c sends Op::CompactNow.
+        state.handle_key_at(ctrl('x'), 100, t0 + Duration::from_secs(3));
+        assert!(state.leader_active());
+        let ops3 = state.handle_key_at(key(KeyCode::Char('c')), 100, t0 + Duration::from_secs(3));
+        assert_eq!(ops3, vec![Op::CompactNow]);
+
+        // Compaction event renders divider row.
+        state.apply_event(&mk_event(
+            2,
+            EventMsg::ContextCompacted {
+                node_id: "lcm-1".into(),
+                folded_messages: 14,
+                saved_chars: 8200,
+            },
+        ));
+        assert!(matches!(
+            state.transcript.last(),
+            Some(TranscriptRow::CompactionDivider {
+                folded_messages: 14,
+                saved_chars: 8200,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn theme_color_helpers_and_presets_match_exact_specs() {
+        let dark = ThemeName::OpenCodeV2Dark.palette();
+        assert_eq!(dark.bg_base, Color::Rgb(0x08, 0x08, 0x08));
+        assert_eq!(dark.primary, Color::Rgb(0x76, 0x99, 0xfe));
+        assert_eq!(dark.secondary, Color::Rgb(0xa3, 0x83, 0xe2));
+        assert_eq!(dark.accent, Color::Rgb(0x9e, 0xe7, 0x7a));
+
+        let light = ThemeName::OpenCodeV2Light.palette();
+        assert_eq!(light.bg_base, Color::Rgb(0xff, 0xff, 0xff));
+        assert_eq!(light.text, Color::Rgb(0x10, 0x10, 0x10));
+
+        let classic = ThemeName::OpenCodeClassic.palette();
+        assert_eq!(classic.bg_base, Color::Rgb(0x0a, 0x0a, 0x0a));
+        assert_eq!(classic.brand, Color::Rgb(0xfa, 0xb2, 0x83));
+
+        let cat = ThemeName::Catppuccin.palette();
+        assert_eq!(cat.bg_base, Color::Rgb(0x1e, 0x1e, 0x2e));
+        assert_eq!(cat.primary, Color::Rgb(0x89, 0xb4, 0xfa));
+
+        assert_eq!(
+            rgb_tint(Color::Rgb(0, 0, 0), Color::Rgb(100, 200, 255), 0.5),
+            Color::Rgb(50, 100, 128)
+        );
+        assert_eq!(
+            dim_color(Color::Rgb(200, 100, 50), 0.5),
+            Color::Rgb(100, 50, 25)
+        );
+    }
+
+    #[test]
+    fn pasted_chips_shell_mode_markdown_diffs_scroll_and_toasts_render_cleanly() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+
+        // Shift+Tab cycles Build -> Plan -> Hive -> Build.
+        assert_eq!(state.mode, AgentMode::Build);
+        state.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), 100);
+        assert_eq!(state.mode, AgentMode::Plan);
+        state.handle_key(key(KeyCode::Tab), 100);
+        assert_eq!(state.mode, AgentMode::Hive);
+
+        // `!` at col 0 enters shell mode; multi-line paste creates `[Pasted ~3 lines]` chip.
+        state.handle_key(key(KeyCode::Char('!')), 100);
+        assert!(state.prompt.shell_mode);
+        state.prompt.handle_paste("line1\nline2\nline3");
+        let chip_buf = render_to_buffer(&state, 100, 32);
+        let chip_txt = buffer_text(&chip_buf);
+        assert!(chip_txt.contains("[Pasted ~3 lines]"));
+        assert!(chip_txt.contains("SHELL"));
+
+        // Submit expands paste + switches to Session.
+        for ch in "echo hi".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 100);
+        }
+        let ops = state.handle_key(key(KeyCode::Enter), 100);
+        assert!(matches!(
+            &ops[0],
+            Op::UserPrompt { text, .. } if text.contains("line1") && text.contains("!echo hi")
+        ));
+
+        // Markdown diff + StopVetoed + many lines for scroll + Jump to latest ↓.
+        state.apply_event(&mk_event(
+            1,
+            EventMsg::TextDelta {
+                text: "```diff\n@@ -1,2 +1,2 @@\n-old\n+new\n```\n".into(),
+            },
+        ));
+        state.apply_event(&mk_event(
+            2,
+            EventMsg::StopVetoed {
+                gate: "tests".into(),
+                reason: "run cargo test".into(),
+            },
+        ));
+        for i in 0..40 {
+            state.apply_event(&mk_event(
+                3 + i,
+                EventMsg::TextDelta {
+                    text: format!("line {i}\n"),
+                },
+            ));
+        }
+        state.handle_key(key(KeyCode::PageUp), 100);
+        assert!(state.scroll_from_bottom > 0);
+
+        let t0 = Instant::now();
+        state
+            .toasts
+            .push(crate::state::ToastLevel::Success, "Saved ok", t0);
+        let ses_buf = render_to_buffer(&state, 100, 32);
+        let ses_txt = buffer_text(&ses_buf);
+        assert!(ses_txt.contains("Jump to latest ↓"));
+        assert!(ses_txt.contains("┃ Saved ok ┃"));
+
+        // Toast expires after 5000ms.
+        assert!(state.tick_40ms_at(t0 + Duration::from_millis(5001)));
+        assert!(state.toasts.items.is_empty());
+
+        // Ctrl+D quits cleanly.
+        let quit_ops = state.handle_key(ctrl('d'), 100);
+        assert_eq!(quit_ops, vec![Op::Shutdown]);
+        assert!(state.should_quit);
+    }
+
+    #[test]
+    fn system_theme_uses_transparent_terminal_background() {
+        assert_eq!(ThemeName::from_name("default"), ThemeName::System);
+        assert_eq!(ThemeName::from_name("system"), ThemeName::System);
+
+        let dir = TempDir::new().expect("tempdir");
+        let mut cfg = test_config(dir.path().to_path_buf());
+        cfg.theme_name = "default".into();
+        let mut state = TuiState::new(cfg);
+        assert_eq!(state.theme.name, ThemeName::System);
+        assert_eq!(state.theme.bg_base, Color::Reset);
+
+        // Home screen leaves viewport background inherited (`Color::Reset`).
+        let home_buf = render_to_buffer(&state, 100, 32);
+        assert_eq!(home_buf.cell((0, 0)).unwrap().bg, Color::Reset);
+        assert_eq!(home_buf.cell((5, 5)).unwrap().bg, Color::Reset);
+
+        // Session screen + modal scrim render cleanly over Color::Reset.
+        state.apply_event(&mk_event(
+            1,
+            EventMsg::TextDelta {
+                text: "Hello!".into(),
+            },
+        ));
+        state.handle_key(ctrl('p'), 120);
+        let modal_buf = render_to_buffer(&state, 120, 32);
+        assert!(buffer_text(&modal_buf).contains("Command Palette"));
+    }
+
+    #[test]
+    fn session_tabs_create_switch_background_stream_close_and_mouse_click() {
+        use crate::state::{TabUnread, compute_tab_bar_layout};
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        assert_eq!(state.tabs.len(), 1);
+        let tab1_id = state.session_id.clone();
+
+        // Create tab 2 via Ctrl+T.
+        state.handle_key(ctrl('t'), 120);
+        assert_eq!(state.tabs.len(), 2);
+        assert_eq!(state.active_tab, 1);
+        let tab2_id = state.session_id.clone();
+        assert_ne!(tab1_id, tab2_id);
+
+        // Submit a prompt on tab 2 -> auto-titles tab 2 and transitions to Session.
+        for ch in "fix parser bug".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        let ops = state.handle_key(key(KeyCode::Enter), 120);
+        assert!(matches!(&ops[0], Op::UserPrompt { .. }));
+        assert_eq!(state.tabs[1].title, "fix parser bug");
+
+        let tab_buf = render_to_buffer(&state, 120, 32);
+        let tab_line: String = (0..120)
+            .map(|x| tab_buf.cell((x, 0)).unwrap().symbol())
+            .collect();
+        assert!(tab_line.contains("New session"), "line: {tab_line}");
+        assert!(tab_line.contains("fix parser bug"), "line: {tab_line}");
+        assert!(tab_line.contains(" + "), "line: {tab_line}");
+
+        // Switch back to tab 1 via Alt+1.
+        state.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT), 120);
+        assert_eq!(state.active_tab, 0);
+        assert_eq!(state.session_id, tab1_id);
+
+        // Background event for tab 2 updates tab 2 transcript and sets unread=Done.
+        let mut bg_delta = mk_event(
+            10,
+            EventMsg::TextDelta {
+                text: "Fixed parser".into(),
+            },
+        );
+        bg_delta.session_id = tab2_id.clone();
+        state.apply_event(&bg_delta);
+
+        let mut bg_done = mk_event(
+            11,
+            EventMsg::TurnFinished {
+                outcome: TurnOutcome::Completed,
+                usage: TokenUsage::default(),
+            },
+        );
+        bg_done.session_id = tab2_id.clone();
+        state.apply_event(&bg_done);
+
+        assert_eq!(state.tabs[1].unread, Some(TabUnread::Done));
+
+        // Left-clicking tab 2 pill switches back and clears unread.
+        let layout = compute_tab_bar_layout(&state, 120);
+        let pill2_x = layout.pills[1].x_start + 1;
+        assert!(state.handle_mouse_with_width(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: pill2_x,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+            120,
+        ));
+        assert_eq!(state.active_tab, 1);
+        assert_eq!(state.tabs[1].unread, None);
+        assert!(state.transcript.iter().any(|r| {
+            matches!(r, TranscriptRow::AssistantText { text, .. } if text.contains("Fixed parser"))
+        }));
+
+        // Close tab 2 via Ctrl+W -> returns cleanly to tab 1.
+        state.handle_key(ctrl('w'), 120);
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.active_tab, 0);
+        assert_eq!(state.session_id, tab1_id);
+    }
+
+    #[test]
+    fn sidebar_is_borderless_and_modes_attach_runtime_directives() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+
+        // Plan mode prepends read-only directive while UserCard keeps clean prompt text.
+        state.handle_key(key(KeyCode::Tab), 140);
+        assert_eq!(state.mode, AgentMode::Plan);
+        for ch in "audit auth".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 140);
+        }
+        let ops = state.handle_key(key(KeyCode::Enter), 140);
+        assert!(matches!(
+            &ops[0],
+            Op::UserPrompt { text, .. } if text.contains("[Mode: Plan") && text.ends_with("audit auth")
+        ));
+        assert!(matches!(
+            state.transcript.first(),
+            Some(TranscriptRow::UserCard { text, agent_mode: AgentMode::Plan, .. }) if text == "audit auth"
+        ));
+
+        // Wide sidebar starts at width - 42 and has NO harsh vertical `│` border cell.
+        let wide_buf = render_to_buffer(&state, 140, 40);
+        let sidebar_x = 140 - 42;
+        for y in 1..39 {
+            let sym = wide_buf.cell((sidebar_x, y)).unwrap().symbol();
+            assert_ne!(sym, "│", "unexpected harsh │ divider at ({sidebar_x}, {y})");
+            assert_eq!(
+                wide_buf.cell((sidebar_x, y)).unwrap().bg,
+                state.theme.bg_panel
+            );
+        }
+    }
+
+    #[test]
+    fn thinking_and_tools_collapse_expand_via_click_and_ctrl_o_with_human_labels() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+
+        state.apply_event(&mk_event(
+            1,
+            EventMsg::ThinkingDelta {
+                text: "First thought line\nSecond thought line".into(),
+            },
+        ));
+        state.apply_event(&mk_event(
+            2,
+            EventMsg::ToolCallStarted {
+                call_id: "c-read".into(),
+                tool: "fs.read".into(),
+                effect_class: "pure_read".into(),
+                summary: Some("dino-game.html".into()),
+                input_preview: None,
+            },
+        ));
+        state.apply_event(&mk_event(
+            3,
+            EventMsg::ToolCallStarted {
+                call_id: "c-edit".into(),
+                tool: "fs.edit".into(),
+                effect_class: "mutating".into(),
+                summary: Some("src/main.rs".into()),
+                input_preview: Some("@@ -1,1 +1,1 @@\n-old\n+new".into()),
+            },
+        ));
+        state.apply_event(&mk_event(
+            4,
+            EventMsg::ToolCallCompleted {
+                call_id: "c-edit".into(),
+                tool: "fs.edit".into(),
+                ok: true,
+                duration_ms: 14,
+                artifact_uri: None,
+                output_preview: Some("updated src/main.rs".into()),
+            },
+        ));
+        state.apply_event(&mk_event(
+            5,
+            EventMsg::ToolCallStarted {
+                call_id: "c-shell".into(),
+                tool: "shell.run".into(),
+                effect_class: "process".into(),
+                summary: Some("ls -la".into()),
+                input_preview: Some("ls -la".into()),
+            },
+        ));
+        state.apply_event(&mk_event(
+            6,
+            EventMsg::ToolCallCompleted {
+                call_id: "c-shell".into(),
+                tool: "shell.run".into(),
+                ok: true,
+                duration_ms: 9,
+                artifact_uri: None,
+                output_preview: Some("Cargo.toml".into()),
+            },
+        ));
+
+        let buf = render_to_buffer(&state, 100, 32);
+        let txt = buffer_text(&buf);
+        assert!(txt.contains("Reading dino-game.html"), "txt:\n{txt}");
+        assert!(txt.contains("Edited src/main.rs"), "txt:\n{txt}");
+        assert!(txt.contains("Ran ls -la"), "txt:\n{txt}");
+        assert!(
+            !txt.contains("[pure_read]"),
+            "raw effect class should be hidden when collapsed:\n{txt}"
+        );
+        assert!(txt.contains("- Thinking:"), "txt:\n{txt}");
+        assert!(txt.contains("First thought line"), "txt:\n{txt}");
+
+        // Find exact row of `- Thinking:` and click it to collapse.
+        let find_row = |b: &Buffer, needle: &str| -> u16 {
+            (0..b.area.height)
+                .find(|&y| {
+                    let line: String = (0..b.area.width)
+                        .map(|x| b.cell((x, y)).unwrap().symbol())
+                        .collect();
+                    line.contains(needle)
+                })
+                .expect("expected needle in rendered buffer")
+        };
+
+        let click_at = |s: &mut TuiState, col: u16, row: u16| {
+            let down = MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: col,
+                row,
+                modifiers: KeyModifiers::NONE,
+            };
+            let up = MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: col,
+                row,
+                modifiers: KeyModifiers::NONE,
+            };
+            assert!(s.handle_mouse_with_size(down, 100, 32));
+            assert!(s.handle_mouse_with_size(up, 100, 32));
+        };
+
+        let think_y = find_row(&buf, "- Thinking:");
+        click_at(&mut state, 6, think_y);
+
+        let collapsed_buf = render_to_buffer(&state, 100, 32);
+        let collapsed_txt = buffer_text(&collapsed_buf);
+        assert!(collapsed_txt.contains("+ Thought"), "txt:\n{collapsed_txt}");
+        assert!(!collapsed_txt.contains("Second thought line"));
+
+        // Click `+ Thought` to expand again.
+        let thought_y = find_row(&collapsed_buf, "+ Thought");
+        click_at(&mut state, 6, thought_y);
+        assert!(buffer_text(&render_to_buffer(&state, 100, 32)).contains("Second thought line"));
+
+        // Ctrl+O collapses all thinking blocks and sets default for subsequent blocks.
+        state.handle_key(ctrl('o'), 100);
+        assert!(state.thinking_collapsed_default);
+        assert!(buffer_text(&render_to_buffer(&state, 100, 32)).contains("+ Thought"));
+
+        // Next thinking block respects `thinking_collapsed_default == true`.
+        state.apply_event(&mk_event(
+            7,
+            EventMsg::ThinkingDelta {
+                text: "New hidden thought".into(),
+            },
+        ));
+        let next_txt = buffer_text(&render_to_buffer(&state, 100, 32));
+        assert!(next_txt.contains("+ Thought: New hidden thought"));
+
+        // `fs.edit` auto-expands, while `fs.read` and `shell.run` start collapsed.
+        assert!(txt.contains("┃ -old"), "txt:\n{txt}");
+        assert!(txt.contains("┃ +new"), "txt:\n{txt}");
+        assert!(txt.contains("── output ──"), "txt:\n{txt}");
+        assert!(txt.contains("┃ updated src/main.rs"), "txt:\n{txt}");
+        assert!(!txt.contains("[mutating]"), "txt:\n{txt}");
+        assert!(!txt.contains("[process]"), "txt:\n{txt}");
+        assert!(
+            !txt.contains("Cargo.toml"),
+            "shell.run should start collapsed:\n{txt}"
+        );
+
+        // Clicking `Ran ls -la` expands its clean tool detail drawer without raw `[process]`.
+        let latest_buf = render_to_buffer(&state, 100, 32);
+        let shell_y = find_row(&latest_buf, "Ran ls -la");
+        click_at(&mut state, 6, shell_y);
+        let expanded_tool_txt = buffer_text(&render_to_buffer(&state, 100, 32));
+        assert!(
+            !expanded_tool_txt.contains("[process]"),
+            "txt:\n{expanded_tool_txt}"
+        );
+        assert!(
+            expanded_tool_txt.contains("┃ ls -la"),
+            "txt:\n{expanded_tool_txt}"
+        );
+        assert!(
+            expanded_tool_txt.contains("Cargo.toml"),
+            "txt:\n{expanded_tool_txt}"
+        );
+
+        // Clicking `Edited src/main.rs` collapses its auto-expanded preview drawer.
+        let before_collapse_buf = render_to_buffer(&state, 100, 32);
+        let edit_y = find_row(&before_collapse_buf, "Edited src/main.rs");
+        click_at(&mut state, 6, edit_y);
+        let collapsed_edit_txt = buffer_text(&render_to_buffer(&state, 100, 32));
+        assert!(
+            !collapsed_edit_txt.contains("updated src/main.rs"),
+            "fs.edit should collapse on click:\n{collapsed_edit_txt}"
+        );
+    }
+
+    #[test]
+    fn opencode_borderless_autocomplete_scrolls_and_shows_empty_state() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut cfg = test_config(dir.path().to_path_buf());
+        cfg.runtime_info.skills = vec![("rust-audit".into(), "Audit safety".into())];
+        let mut state = TuiState::new(cfg);
+
+        // Typing `/` opens borderless full-width rail popup with >10 slash commands.
+        state.handle_key(key(KeyCode::Char('/')), 100);
+        let ac = state.prompt.autocomplete.as_ref().expect("popup open");
+        assert!(ac.items.len() > 12);
+
+        let buf = render_to_buffer(&state, 100, 32);
+        let txt = buffer_text(&buf);
+        assert!(txt.contains("┃"));
+        assert!(!txt.contains('┌'), "unexpected box border in popup:\n{txt}");
+        assert!(!txt.contains('┐'), "unexpected box border in popup:\n{txt}");
+
+        // Scroll past row 10 and confirm selection viewport scrolls smoothly.
+        for _ in 0..12 {
+            state.handle_key(key(KeyCode::Down), 100);
+        }
+        let scrolled_sel = state.prompt.autocomplete.as_ref().unwrap().selected;
+        assert_eq!(scrolled_sel, 12);
+        let expected_label = state.prompt.autocomplete.as_ref().unwrap().items[scrolled_sel]
+            .label
+            .clone();
+        let scrolled_txt = buffer_text(&render_to_buffer(&state, 100, 32));
+        assert!(
+            scrolled_txt.contains(&expected_label),
+            "scrolled item `{expected_label}` missing:\n{scrolled_txt}"
+        );
+        assert!(!scrolled_txt.contains('┌'));
+
+        // Wrap-around on Up from 0 -> last.
+        state.prompt.autocomplete.as_mut().unwrap().selected = 0;
+        let len = state.prompt.autocomplete.as_ref().unwrap().items.len();
+        state.handle_key(key(KeyCode::Up), 100);
+        assert_eq!(
+            state.prompt.autocomplete.as_ref().unwrap().selected,
+            len - 1
+        );
+
+        // Typing unmatched `/zzz` keeps popup open and shows empty-state row.
+        for ch in "zzz".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 100);
+        }
+        let empty_txt = buffer_text(&render_to_buffer(&state, 100, 32));
+        assert!(
+            empty_txt.contains("No matching commands"),
+            "empty message missing:\n{empty_txt}"
+        );
+
+        // Clear and check `@skill:` appears in `@` completion.
+        state.prompt.lines = vec![String::new()];
+        state.prompt.cursor_col = 0;
+        for ch in "@rust".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 100);
+        }
+        let skill_txt = buffer_text(&render_to_buffer(&state, 100, 32));
+        assert!(skill_txt.contains("@skill:rust-audit"), "txt:\n{skill_txt}");
+    }
+
+    #[test]
+    fn prompt_history_slash_commands_sessions_providers_export_and_live_viewport_work() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut cfg = test_config(dir.path().to_path_buf());
+        cfg.runtime_info.skills = vec![("deploy".into(), "Deploy checks".into())];
+        cfg.runtime_info.providers = vec![TuiProviderItem {
+            id: "nvidia".into(),
+            name: "NVIDIA NIM".into(),
+            kind: "openai".into(),
+            base_url: "https://integrate.api.nvidia.com/v1".into(),
+            model: "nvidia/nemotron-3.5-super-vl-120b-a12b".into(),
+            key_status: "set".into(),
+            custom: false,
+        }];
+        cfg.runtime_info.recent_sessions = vec![vikram_kernel::SessionSummary {
+            session_id: "ses-past-1".into(),
+            event_count: 4,
+            last_ts_ms: 1_700_000_000_000,
+            preview: "Previous debugging session".into(),
+        }];
+
+        let mut state = TuiState::new(cfg);
+
+        // Submit two prompts to populate history.
+        for prompt_text in ["first prompt", "second prompt"] {
+            for ch in prompt_text.chars() {
+                state.handle_key(key(KeyCode::Char(ch)), 120);
+            }
+            state.handle_key(key(KeyCode::Enter), 120);
+        }
+        state.handle_key(key(KeyCode::Up), 120);
+        assert_eq!(state.prompt.lines[0], "second prompt");
+        state.handle_key(key(KeyCode::Up), 120);
+        assert_eq!(state.prompt.lines[0], "first prompt");
+        state.handle_key(key(KeyCode::Down), 120);
+        assert_eq!(state.prompt.lines[0], "second prompt");
+        state.handle_key(key(KeyCode::Down), 120);
+        assert_eq!(state.prompt.lines[0], "");
+
+        // Test `/skills` & `/help` & `/export`.
+        for cmd in ["/skills", "/help", "/export"] {
+            for ch in cmd.chars() {
+                state.handle_key(key(KeyCode::Char(ch)), 120);
+            }
+            state.handle_key(key(KeyCode::Enter), 120);
+        }
+        let exported = dir
+            .path()
+            .join(".vikram")
+            .join("exports")
+            .join("ses-test.md");
+        assert!(
+            exported.is_file(),
+            "expected exported markdown at {exported:?}"
+        );
+        let export_md = std::fs::read_to_string(&exported).unwrap();
+        assert!(export_md.contains("first prompt"));
+
+        // `/provider` opens ProviderPicker -> Enter queues `pending_provider_switch`.
+        for ch in "/provider".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::ProviderPicker { .. })
+        ));
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert_eq!(state.pending_provider_switch, Some(("nvidia".into(), None)));
+
+        // `/sessions` opens SessionPicker -> Enter queues `pending_resume_session`.
+        for ch in "/sessions".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::SessionPicker { .. })
+        ));
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert_eq!(state.pending_resume_session.as_deref(), Some("ses-past-1"));
+
+        // LiveViewportFrame renders half-block pixels + cursor crosshair inside sidebar at width 140.
+        state.live_viewport = Some(LiveViewportFrame {
+            kind: LiveViewportKind::Browser,
+            title: "example.com".into(),
+            action: "click Login".into(),
+            width: 8,
+            height: 4,
+            pixels: vec![[32, 128, 224]; 32],
+            cursor: Some((3, 1)),
+            frame_id: 1,
+            image_path: None,
+            source_dims: Some((8, 4)),
+        });
+        let vp_buf = render_to_buffer(&state, 140, 44);
+        let vp_txt = buffer_text(&vp_buf);
+        assert!(vp_txt.contains("Live Browser"), "vp_txt:\n{vp_txt}");
+        assert!(vp_txt.contains('▀'), "half-block frame missing:\n{vp_txt}");
+        assert!(vp_txt.contains('┼'), "cursor crosshair missing:\n{vp_txt}");
+    }
+
+    #[test]
+    fn custom_command_expand_autocomplete_mode_switch_and_help() {
+        let dir = TempDir::new().expect("tempdir");
+        let cmd_positional = TuiCustomCommand {
+            name: "review".into(),
+            description: "Review target file".into(),
+            template: "Review $1 focus=$2 all=($ARGUMENTS)".into(),
+            mode: Some("plan".into()),
+        };
+        assert_eq!(
+            cmd_positional.expand("src/lib.rs safety"),
+            "Review src/lib.rs focus=safety all=(src/lib.rs safety)"
+        );
+
+        let cmd_append = TuiCustomCommand {
+            name: "summarize".into(),
+            description: "Summarize changes".into(),
+            template: "Summarize cleanly".into(),
+            mode: Some("hive".into()),
+        };
+        assert_eq!(cmd_append.expand(""), "Summarize cleanly");
+        assert_eq!(
+            cmd_append.expand("crates/vikram-tui-v2"),
+            "Summarize cleanly\n\ncrates/vikram-tui-v2"
+        );
+
+        let mut cfg = test_config(dir.path().to_path_buf());
+        cfg.runtime_info.custom_commands = vec![cmd_positional, cmd_append];
+        let mut state = TuiState::new(cfg);
+
+        // `/` autocomplete includes custom commands.
+        for ch in "/rev".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 100);
+        }
+        let ac = state.prompt.autocomplete.as_ref().expect("autocomplete");
+        assert!(
+            ac.items
+                .iter()
+                .any(|i| i.label == "/review" && i.detail == "Review target file")
+        );
+        state.handle_key(key(KeyCode::Esc), 100);
+
+        // Execute `/review src/lib.rs perf` -> switches to Plan mode & submits expanded prompt.
+        state.prompt.lines = vec!["/review src/lib.rs perf".into()];
+        state.prompt.cursor_col = state.prompt.lines[0].len();
+        let ops = state.handle_key(key(KeyCode::Enter), 100);
+        assert_eq!(state.mode, AgentMode::Plan);
+        assert!(matches!(
+            &ops[0],
+            Op::UserPrompt { text, .. }
+                if text.contains("[Mode: Plan")
+                    && text.contains("Review src/lib.rs focus=perf all=(src/lib.rs perf)")
+        ));
+
+        // `/help` lists custom commands.
+        for ch in "/help".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 100);
+        }
+        state.handle_key(key(KeyCode::Enter), 100);
+        assert!(state.transcript.iter().any(|r| {
+            matches!(r, TranscriptRow::SystemNotice { text, .. }
+                if text.contains("Custom commands:") && text.contains("/review") && text.contains("Review target file"))
+        }));
+    }
+
+    #[test]
+    fn rich_tool_previews_diff_colors_and_new_tool_labels() {
+        use crate::render::format_tool_label;
+        use crate::state::ToolRowStatus;
+
+        assert_eq!(
+            format_tool_label("checkpoint.list", ToolRowStatus::Running),
+            "Listing checkpoints"
+        );
+        assert_eq!(
+            format_tool_label("checkpoint.restore", ToolRowStatus::Completed),
+            "Restored checkpoint"
+        );
+        assert_eq!(
+            format_tool_label("process.spawn", ToolRowStatus::Running),
+            "Starting process"
+        );
+        assert_eq!(
+            format_tool_label("process.read", ToolRowStatus::Completed),
+            "Read process"
+        );
+        assert_eq!(
+            format_tool_label("process.write", ToolRowStatus::Completed),
+            "Wrote to process"
+        );
+        assert_eq!(
+            format_tool_label("process.list", ToolRowStatus::Completed),
+            "Listed processes"
+        );
+        assert_eq!(
+            format_tool_label("process.kill", ToolRowStatus::Completed),
+            "Stopped process"
+        );
+        assert_eq!(
+            format_tool_label("session.search", ToolRowStatus::Running),
+            "Searching sessions"
+        );
+        for st in [
+            ToolRowStatus::Running,
+            ToolRowStatus::Completed,
+            ToolRowStatus::Failed,
+            ToolRowStatus::Aborted,
+        ] {
+            let lbl = format_tool_label("subagent.spawn", st);
+            assert!(
+                !lbl.to_ascii_lowercase().contains("subagent"),
+                "label must use Agent terminology, got: {lbl}"
+            );
+        }
+        assert_eq!(
+            format_tool_label("subagent.spawn", ToolRowStatus::Running),
+            "Spawning agent"
+        );
+        assert_eq!(
+            format_tool_label("subagent.spawn", ToolRowStatus::Completed),
+            "Spawned agent"
+        );
+
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        state.apply_event(&mk_event(
+            1,
+            EventMsg::ToolCallStarted {
+                call_id: "edit-1".into(),
+                tool: "fs.write".into(),
+                effect_class: "mutating".into(),
+                summary: Some("src/foo.rs".into()),
+                input_preview: Some("@@ -1,1 +1,1 @@\n-old_fn();\n+new_fn();".into()),
+            },
+        ));
+        state.apply_event(&mk_event(
+            2,
+            EventMsg::ToolCallCompleted {
+                call_id: "edit-1".into(),
+                tool: "fs.write".into(),
+                ok: true,
+                duration_ms: 5,
+                artifact_uri: None,
+                output_preview: Some("wrote 24 bytes".into()),
+            },
+        ));
+
+        let buf = render_to_buffer(&state, 100, 32);
+        let txt = buffer_text(&buf);
+        assert!(txt.contains("┃ @@ -1,1 +1,1 @@"), "txt:\n{txt}");
+        assert!(txt.contains("┃ -old_fn();"), "txt:\n{txt}");
+        assert!(txt.contains("┃ +new_fn();"), "txt:\n{txt}");
+        assert!(txt.contains("┃ ── output ──"), "txt:\n{txt}");
+        assert!(txt.contains("┃ wrote 24 bytes"), "txt:\n{txt}");
+
+        // Verify diff colors inside preview rail.
+        let find_cell_fg = |needle: &str| -> Color {
+            for y in 0..buf.area.height {
+                let row_str: String = (0..buf.area.width)
+                    .map(|x| buf.cell((x, y)).unwrap().symbol())
+                    .collect();
+                if let Some(col) = row_str.find(needle) {
+                    return buf.cell((col as u16, y)).unwrap().fg;
+                }
+            }
+            panic!("missing `{needle}` in buffer");
+        };
+        assert_eq!(find_cell_fg("+new_fn();"), state.theme.accent);
+        assert_eq!(find_cell_fg("-old_fn();"), state.theme.error);
+        assert_eq!(find_cell_fg("@@ -1,1"), state.theme.info);
+    }
+
+    #[test]
+    fn tab_close_button_recently_closed_stack_and_reopen() {
+        use crate::state::compute_tab_bar_layout;
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        state.handle_key(ctrl('t'), 120);
+        for ch in "work tab two".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert_eq!(state.tabs.len(), 2);
+
+        let buf = render_to_buffer(&state, 120, 32);
+        let tab_line: String = (0..120)
+            .map(|x| buf.cell((x, 0)).unwrap().symbol())
+            .collect();
+        assert!(tab_line.contains('×'), "missing close glyph: {tab_line}");
+        assert!(
+            tab_line.contains("ctrl+t new · ctrl+w close · alt+1-9"),
+            "missing updated hint: {tab_line}"
+        );
+
+        // Click `×` on tab 2 -> closes tab 2 and pushes snapshot onto `closed_tabs`.
+        let layout = compute_tab_bar_layout(&state, 120);
+        let close_x = layout.pills[1].close_x_start;
+        assert!(state.handle_mouse_with_width(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: close_x,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+            120,
+        ));
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.closed_tabs.len(), 1);
+        assert_eq!(state.closed_tabs[0].title, "work tab two");
+
+        // Reopen via `<leader>u` (`Ctrl+X` then `u`).
+        state.handle_key(ctrl('x'), 120);
+        state.handle_key(key(KeyCode::Char('u')), 120);
+        assert_eq!(state.tabs.len(), 2);
+        assert_eq!(state.active_tab, 1);
+        assert_eq!(state.tabs[1].title, "work tab two");
+        assert!(state.closed_tabs.is_empty());
+
+        // `/reopen` when stack is empty toasts `"No recently closed tabs"`.
+        for ch in "/reopen".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert!(
+            state
+                .toasts
+                .items
+                .iter()
+                .any(|t| t.message == "No recently closed tabs")
+        );
+
+        // Verify `closed_tabs` cap at 25.
+        for i in 0..30 {
+            state.handle_key(ctrl('t'), 120);
+            state.tabs[state.active_tab].title = format!("tab-{i}");
+            state.close_active_tab(Instant::now());
+        }
+        assert_eq!(state.closed_tabs.len(), 25);
+        assert_eq!(state.closed_tabs.last().unwrap().title, "tab-29");
+    }
+
+    #[tokio::test]
+    async fn claude_spinner_plasma_sidebar_and_unified_hive_tab_work() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        let dir = TempDir::new().expect("tempdir");
+        let mut cfg = test_config(dir.path().to_path_buf());
+        cfg.runtime_info.bots = vec![
+            ("sentinel".into(), "Security audit".into()),
+            ("scribe".into(), "Docs".into()),
+        ];
+        cfg.runtime_info.hive_details = vec![TuiHiveInfo {
+            id: "hive-alpha".into(),
+            name: "alpha".into(),
+            description: "Parallel refactor".into(),
+            members: vec![
+                ("sentinel".into(), "bot".into()),
+                ("researcher".into(), "agent".into()),
+            ],
+            messages: vec![TuiHiveMessage {
+                from_member: "sentinel".into(),
+                to_member: Some("researcher".into()),
+                body: "Check auth module".into(),
+                ts_ms: 100,
+            }],
+        }];
+
+        let mut state = TuiState::new(cfg);
+        state.route = Route::Session;
+
+        let belief_store = SharedBeliefStore::new();
+        belief_store.update(|snap| {
+            snap.active_sessions.insert(
+                "ses-test".into(),
+                SessionBelief {
+                    session_id: "ses-test".into(),
+                    epoch: 1,
+                    state: SessionState::Running,
+                    active_step: 1,
+                    active_tools: vec!["fs.edit".into()],
+                    summary: None,
+                },
+            );
+            snap.active_sessions.insert(
+                "subagent-coder-11223344".into(),
+                SessionBelief {
+                    session_id: "subagent-coder-11223344".into(),
+                    epoch: 1,
+                    state: SessionState::Running,
+                    active_step: 1,
+                    active_tools: vec!["fs.edit".into()],
+                    summary: None,
+                },
+            );
+            snap.active_sessions.insert(
+                "subagent-researcher-deadbeef".into(),
+                SessionBelief {
+                    session_id: "subagent-researcher-deadbeef".into(),
+                    epoch: 1,
+                    state: SessionState::Running,
+                    active_step: 2,
+                    active_tools: vec![],
+                    summary: None,
+                },
+            );
+            snap.active_sessions.insert(
+                "bot-sentinel-12345678".into(),
+                SessionBelief {
+                    session_id: "bot-sentinel-12345678".into(),
+                    epoch: 1,
+                    state: SessionState::Running,
+                    active_step: 1,
+                    active_tools: vec!["search.grep".into()],
+                    summary: None,
+                },
+            );
+        });
+        state.apply_belief(&belief_store.load());
+
+        // Claude 6-frame spinner advances on 120ms cadence (every 3 x 40ms ticks).
+        let t0 = Instant::now();
+        assert_eq!(
+            state.current_claude_spinner(true),
+            Some(CLAUDE_SPINNER_FRAMES[0])
+        );
+        state.tick_40ms_at(t0);
+        state.tick_40ms_at(t0 + Duration::from_millis(40));
+        assert_eq!(
+            state.current_claude_spinner(true),
+            Some(CLAUDE_SPINNER_FRAMES[0])
+        );
+        state.tick_40ms_at(t0 + Duration::from_millis(80));
+        assert_eq!(
+            state.current_claude_spinner(true),
+            Some(CLAUDE_SPINNER_FRAMES[1])
+        );
+        assert_eq!(state.current_claude_spinner(false), None);
+
+        let buf = render_to_buffer(&state, 140, 44);
+        let txt = buffer_text(&buf);
+        assert!(txt.contains("AGENTS"), "txt:\n{txt}");
+        assert!(
+            !render::build_sidebar_content(&state, 38)
+                .iter()
+                .any(|(l, _)| l.to_string().contains("vikram")),
+            "main vikram session must NOT show under AGENTS:\n{txt}"
+        );
+        assert!(txt.contains("coder"), "txt:\n{txt}");
+        assert!(txt.contains("-> coding"), "txt:\n{txt}");
+        assert!(txt.contains("researcher"), "txt:\n{txt}");
+        assert!(txt.contains("-> analyzing"), "txt:\n{txt}");
+        assert!(txt.contains("BOTS"), "txt:\n{txt}");
+        assert!(txt.contains("sentinel"), "txt:\n{txt}");
+        assert!(txt.contains("-> searching"), "txt:\n{txt}");
+        assert!(txt.contains("scribe"), "txt:\n{txt}");
+        assert!(txt.contains("-> standby"), "txt:\n{txt}");
+        assert!(txt.contains("HIVES"), "txt:\n{txt}");
+        assert!(txt.contains("alpha"), "txt:\n{txt}");
+        assert!(
+            txt.contains("▪▪▪▪▪▪"),
+            "active hive must render plasma:\n{txt}"
+        );
+        assert!(
+            !txt.contains("2 members"),
+            "Hives must NEVER show member counts:\n{txt}"
+        );
+        assert!(
+            !txt.to_ascii_lowercase().contains("subagent"),
+            "UI must not show `subagent`:\n{txt}"
+        );
+
+        // Click Hive row in sidebar -> opens unified Hive Workspace Tab (no modal!).
+        let hive_row = (0..44u16)
+            .find(|&y| {
+                let line: String = (98..140)
+                    .map(|x| buf.cell((x, y)).unwrap().symbol())
+                    .collect();
+                line.contains("alpha") && line.contains('▪')
+            })
+            .expect("hive row in sidebar");
+        assert!(state.handle_mouse_with_size(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 105,
+                row: hive_row,
+                modifiers: KeyModifiers::NONE,
+            },
+            140,
+            44,
+        ));
+        assert!(state.dialog.is_none());
+        assert_eq!(
+            state.active_entity,
+            WorkspaceEntity::Hive {
+                id: "hive-alpha".into()
+            }
+        );
+        assert_eq!(state.session_id, "hive-chat-hive-alpha");
+        assert_eq!(state.pending_hive_refresh.as_deref(), Some("hive-alpha"));
+
+        // Render Hive workspace tab & verify header, member chips, and persisted message.
+        let tab_txt = buffer_text(&render_to_buffer(&state, 140, 44));
+        assert!(tab_txt.contains("Hive · alpha"), "tab:\n{tab_txt}");
+        assert!(tab_txt.contains("@sentinel · bot"), "tab:\n{tab_txt}");
+        assert!(tab_txt.contains("@researcher · agent"), "tab:\n{tab_txt}");
+        assert!(
+            tab_txt.contains("sentinel -> @researcher"),
+            "tab:\n{tab_txt}"
+        );
+        assert!(tab_txt.contains("Check auth module"), "tab:\n{tab_txt}");
+
+        // Type message + Enter in composer -> sets pending_hive_post AND emits Op::UserPrompt on hive-chat-hive-alpha.
+        for ch in "Focus on token expiry".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 140);
+        }
+        let ops = state.handle_key(key(KeyCode::Enter), 140);
+        assert!(matches!(&ops[0], Op::UserPrompt { .. }));
+        let sub = state.make_submission(ops[0].clone());
+        assert_eq!(sub.session_id, "hive-chat-hive-alpha");
+        assert_eq!(
+            state.pending_hive_post,
+            Some(("hive-alpha".into(), "Focus on token expiry".into()))
+        );
+
+        // Persist via `process_pending_hive_ops` and verify blackboard tuple + refresh.
+        let store = KernelStore::open_in_memory()
+            .await
+            .expect("in-memory store");
+        assert!(process_pending_hive_ops(&mut state, &store).await.unwrap());
+        assert!(state.pending_hive_post.is_none());
+        assert!(state.pending_hive_refresh.is_none());
+
+        let tuples = store
+            .query_tuples(
+                "hive_msgs:hive-alpha",
+                Some("hive_message"),
+                vikram_kernel::now_ms(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tuples.len(), 1);
+        assert_eq!(
+            tuples[0].payload.get("body").and_then(|v| v.as_str()),
+            Some("Focus on token expiry")
+        );
+
+        // Insert a second message with earlier ts_ms and verify `pending_hive_refresh` sorts ascending.
+        let mut earlier_tuple = BlackboardTuple {
+            id: "hmsg-earlier".into(),
+            space: "hive_msgs:hive-alpha".into(),
+            kind: "hive_message".into(),
+            payload: Default::default(),
+            owner: "sentinel".into(),
+            expires_ms: i64::MAX as u64,
+            created_ms: 50,
+        };
+        earlier_tuple.payload["id"] = "hmsg-earlier".into();
+        earlier_tuple.payload["hive_id"] = "hive-alpha".into();
+        earlier_tuple.payload["from_member"] = "sentinel".into();
+        earlier_tuple.payload["to_member"] = "user".into();
+        earlier_tuple.payload["body"] = "Earlier message".into();
+        earlier_tuple.payload["ts_ms"] = 50u64.into();
+        store.put_tuple(earlier_tuple).await.unwrap();
+
+        state.pending_hive_refresh = Some("hive-alpha".into());
+        assert!(process_pending_hive_ops(&mut state, &store).await.unwrap());
+        assert_eq!(state.runtime_info.hive_details[0].messages.len(), 2);
+        assert_eq!(
+            state.runtime_info.hive_details[0].messages[0].body,
+            "Earlier message"
+        );
+        assert_eq!(
+            state.runtime_info.hive_details[0].messages[1].body,
+            "Focus on token expiry"
+        );
+
+        // Secondary `/hives alpha` modal still works as an alias.
+        for ch in "/hives alpha".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 140);
+        }
+        state.handle_key(key(KeyCode::Enter), 140);
+        assert!(matches!(state.dialog, Some(DialogState::HiveChat { .. })));
+    }
+
+    #[test]
+    fn sidebar_idle_has_no_fake_activity_and_hive_plasma_hides_when_idle() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut cfg = test_config(dir.path().to_path_buf());
+        cfg.runtime_info.bot_details = vec![TuiBotInfo {
+            name: "devops".into(),
+            role: "Deployments".into(),
+            soul: "Deploy safely".into(),
+            preferred_model: Some("claude-sonnet-4".into()),
+            allowed_tools: vec!["shell.run".into()],
+        }];
+        cfg.runtime_info.hive_details = vec![
+            TuiHiveInfo {
+                id: "berry".into(),
+                name: "berry".into(),
+                description: "Core feature hive".into(),
+                members: vec![("devops".into(), "bot".into())],
+                messages: Vec::new(),
+            },
+            TuiHiveInfo {
+                id: "potatoarmy".into(),
+                name: "potatoarmy".into(),
+                description: "QA hive".into(),
+                members: Vec::new(),
+                messages: Vec::new(),
+            },
+        ];
+
+        let mut state = TuiState::new(cfg);
+        state.route = Route::Session;
+
+        // Idle empty placeholder session in belief_snapshot must be ignored (no fake activity!).
+        let belief_store = SharedBeliefStore::new();
+        belief_store.update(|snap| {
+            snap.active_sessions.insert(
+                "ses-test".into(),
+                SessionBelief {
+                    session_id: "ses-test".into(),
+                    epoch: 1,
+                    state: SessionState::Idle,
+                    active_step: 0,
+                    active_tools: Vec::new(),
+                    summary: None,
+                },
+            );
+        });
+        state.apply_belief(&belief_store.load());
+
+        let buf = render_to_buffer(&state, 140, 44);
+        let txt = buffer_text(&buf);
+        assert!(
+            !txt.contains("AGENTS"),
+            "empty AGENTS section must stay hidden:\n{txt}"
+        );
+        assert!(
+            !txt.contains("No active agents"),
+            "idle placeholder must not render:\n{txt}"
+        );
+        assert!(
+            !txt.contains("Awakeables"),
+            "empty Awakeables section must stay hidden:\n{txt}"
+        );
+        assert!(
+            !txt.contains("Active Tools"),
+            "empty Active Tools section must stay hidden:\n{txt}"
+        );
+        assert!(
+            !txt.contains("-> working"),
+            "must not show fake working when idle:\n{txt}"
+        );
+        assert!(txt.contains("BOTS"));
+        assert!(txt.contains("  devops"));
+        assert!(txt.contains("    -> standby"));
+        // Registered idle bot has NO spinner glyph before its name.
+        for g in CLAUDE_SPINNER_FRAMES {
+            assert!(
+                !txt.contains(&format!("{g} devops")),
+                "idle bot must have no spinner:\n{txt}"
+            );
+        }
+        assert!(txt.contains("HIVES"));
+        assert!(txt.contains("  berry"));
+        assert!(txt.contains("  potatoarmy"));
+        // Dormant Hives must hide Plasma completely and never show status or counts.
+        assert!(!txt.contains('▪'), "idle hive must hide plasma:\n{txt}");
+        assert!(
+            !txt.contains("running"),
+            "hive must never show status:\n{txt}"
+        );
+        assert!(
+            !txt.contains("(1)"),
+            "hive must never show member count:\n{txt}"
+        );
+        assert!(!txt.to_ascii_lowercase().contains("subagent"));
+
+        // Now activate devops bot via EntityActivity -> spinner activates AND berry's Plasma activates!
+        state.apply_event(&mk_event(
+            1,
+            EventMsg::EntityActivity(vikram_kernel::EntityActivityEvent {
+                entity_id: "devops".into(),
+                display_name: "devops".into(),
+                entity_type: vikram_kernel::EntityType::Bot,
+                activity: vikram_kernel::ActivityState::Deploying,
+                task: Some("prod release".into()),
+                timestamp_ms: 1000,
+            }),
+        ));
+
+        let active_buf = render_to_buffer(&state, 140, 44);
+        let active_txt = buffer_text(&active_buf);
+        assert!(
+            active_txt.contains("· devops"),
+            "active bot shows spinner:\n{active_txt}"
+        );
+        assert!(
+            active_txt.contains("-> deploying"),
+            "active bot shows deploying:\n{active_txt}"
+        );
+        // Berry row has Plasma because its member devops is active; potatoarmy row has NO Plasma.
+        let berry_row = (0..44u16)
+            .find(|&y| {
+                let row: String = (98..140)
+                    .map(|x| active_buf.cell((x, y)).unwrap().symbol())
+                    .collect();
+                row.contains("berry")
+            })
+            .expect("berry row");
+        let potato_row = (0..44u16)
+            .find(|&y| {
+                let row: String = (98..140)
+                    .map(|x| active_buf.cell((x, y)).unwrap().symbol())
+                    .collect();
+                row.contains("potatoarmy")
+            })
+            .expect("potatoarmy row");
+        let berry_line: String = (98..140)
+            .map(|x| active_buf.cell((x, berry_row)).unwrap().symbol())
+            .collect();
+        let potato_line: String = (98..140)
+            .map(|x| active_buf.cell((x, potato_row)).unwrap().symbol())
+            .collect();
+        assert!(
+            berry_line.contains("▪▪▪▪▪▪"),
+            "active berry must show plasma: {berry_line}"
+        );
+        assert!(
+            !potato_line.contains('▪'),
+            "idle potatoarmy must hide plasma: {potato_line}"
+        );
+
+        // Monotonicity: stale timestamp < 1000 must NOT overwrite Deploying; newer timestamp == Completed deactivates both spinner and Plasma!
+        state.apply_event(&mk_event(
+            2,
+            EventMsg::EntityActivity(vikram_kernel::EntityActivityEvent {
+                entity_id: "devops".into(),
+                display_name: "devops".into(),
+                entity_type: vikram_kernel::EntityType::Bot,
+                activity: vikram_kernel::ActivityState::Standby,
+                task: None,
+                timestamp_ms: 500,
+            }),
+        ));
+        assert_eq!(
+            state.entity_activities.get("devops").unwrap().activity,
+            vikram_kernel::ActivityState::Deploying
+        );
+
+        state.apply_event(&mk_event(
+            3,
+            EventMsg::EntityActivity(vikram_kernel::EntityActivityEvent {
+                entity_id: "devops".into(),
+                display_name: "devops".into(),
+                entity_type: vikram_kernel::EntityType::Bot,
+                activity: vikram_kernel::ActivityState::Completed,
+                task: None,
+                timestamp_ms: 2000,
+            }),
+        ));
+        let done_txt = buffer_text(&render_to_buffer(&state, 140, 44));
+        assert!(
+            done_txt.contains("  devops"),
+            "completed bot must have no spinner:\n{done_txt}"
+        );
+        assert!(done_txt.contains("-> completed"));
+        assert!(
+            !done_txt.contains('▪'),
+            "completed hive must hide plasma:\n{done_txt}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unified_workspace_tabs_dedup_hover_close_reopen_background_and_registry_events() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        let dir = TempDir::new().expect("tempdir");
+        let mut cfg = test_config(dir.path().to_path_buf());
+        cfg.runtime_info.bot_details = vec![TuiBotInfo {
+            name: "coder".into(),
+            role: "Rust engineer".into(),
+            soul: "Write clean Rust".into(),
+            preferred_model: Some("claude-sonnet-4".into()),
+            allowed_tools: vec!["fs.read".into(), "fs.edit".into()],
+        }];
+        let mut state = TuiState::new(cfg);
+        state.route = Route::Session;
+
+        // Add active Agent via EntityActivity.
+        state.apply_event(&mk_event(
+            1,
+            EventMsg::EntityActivity(vikram_kernel::EntityActivityEvent {
+                entity_id: "agent-arch-1".into(),
+                display_name: "architect".into(),
+                entity_type: vikram_kernel::EntityType::Agent,
+                activity: vikram_kernel::ActivityState::Planning,
+                task: Some("Design tabs".into()),
+                timestamp_ms: 100,
+            }),
+        ));
+
+        let buf = render_to_buffer(&state, 140, 44);
+        let find_sidebar_row = |needle: &str| -> u16 {
+            (0..44u16)
+                .find(|&y| {
+                    let row: String = (98..140)
+                        .map(|x| buf.cell((x, y)).unwrap().symbol())
+                        .collect();
+                    row.contains(needle)
+                })
+                .unwrap_or_else(|| panic!("missing `{needle}` in sidebar"))
+        };
+        let agent_row = find_sidebar_row("architect");
+        let bot_row = find_sidebar_row("coder");
+
+        // Hover sets hovered_sidebar without opening a tab.
+        assert!(state.handle_mouse_with_size(
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 105,
+                row: bot_row,
+                modifiers: KeyModifiers::NONE,
+            },
+            140,
+            44,
+        ));
+        assert_eq!(
+            state.hovered_sidebar,
+            Some(SidebarHitTarget::Bot {
+                id: "coder".into(),
+                name: "coder".into(),
+            })
+        );
+        assert_eq!(state.tabs.len(), 1);
+
+        // Click Agent -> opens WorkspaceEntity::Agent tab.
+        assert!(state.handle_mouse_with_size(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 105,
+                row: agent_row,
+                modifiers: KeyModifiers::NONE,
+            },
+            140,
+            44,
+        ));
+        assert_eq!(state.tabs.len(), 2);
+        assert_eq!(
+            state.active_entity,
+            WorkspaceEntity::Agent {
+                id: "agent-arch-1".into()
+            }
+        );
+        assert_eq!(state.session_id, "agent-arch-1");
+        let agent_txt = buffer_text(&render_to_buffer(&state, 140, 44));
+        assert!(
+            agent_txt.contains("Agent · architect"),
+            "agent tab:\n{agent_txt}"
+        );
+        assert!(
+            agent_txt.contains("Task: Design tabs"),
+            "agent tab:\n{agent_txt}"
+        );
+
+        // Click Bot -> opens WorkspaceEntity::Bot tab (`bot-chat-coder`).
+        assert!(state.handle_mouse_with_size(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 105,
+                row: bot_row,
+                modifiers: KeyModifiers::NONE,
+            },
+            140,
+            44,
+        ));
+        assert_eq!(state.tabs.len(), 3);
+        assert_eq!(
+            state.active_entity,
+            WorkspaceEntity::Bot { id: "coder".into() }
+        );
+        assert_eq!(state.session_id, "bot-chat-coder");
+        let bot_txt = buffer_text(&render_to_buffer(&state, 140, 44));
+        assert!(bot_txt.contains("Bot · coder"), "bot tab:\n{bot_txt}");
+        assert!(bot_txt.contains("Rust engineer"), "bot tab:\n{bot_txt}");
+
+        // Submit prompt in Bot tab -> emits Op::UserPrompt on `bot-chat-coder`.
+        for ch in "Review lib.rs".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 140);
+        }
+        let bot_ops = state.handle_key(key(KeyCode::Enter), 140);
+        assert!(matches!(&bot_ops[0], Op::UserPrompt { .. }));
+        assert_eq!(
+            state.make_submission(bot_ops[0].clone()).session_id,
+            "bot-chat-coder"
+        );
+
+        // Clicking Agent again switches to existing Agent tab (ZERO duplicate tabs!).
+        assert!(state.handle_mouse_with_size(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 105,
+                row: agent_row,
+                modifiers: KeyModifiers::NONE,
+            },
+            140,
+            44,
+        ));
+        assert_eq!(state.tabs.len(), 3);
+        assert_eq!(
+            state.active_entity,
+            WorkspaceEntity::Agent {
+                id: "agent-arch-1".into()
+            }
+        );
+
+        // Background EventMsg for `bot-chat-coder` updates Bot tab transcript & unread!
+        let mut bg_ev = mk_event(
+            20,
+            EventMsg::TextDelta {
+                text: "Reviewed lib.rs cleanly.".into(),
+            },
+        );
+        bg_ev.session_id = "bot-chat-coder".into();
+        state.apply_event(&bg_ev);
+        let mut bg_done = mk_event(
+            21,
+            EventMsg::TurnFinished {
+                outcome: TurnOutcome::Completed,
+                usage: TokenUsage::default(),
+            },
+        );
+        bg_done.session_id = "bot-chat-coder".into();
+        state.apply_event(&bg_done);
+        assert!(state.tabs[2].transcript.iter().any(|r| {
+            matches!(r, TranscriptRow::AssistantText { text, .. } if text.contains("Reviewed lib.rs cleanly."))
+        }));
+        assert_eq!(state.tabs[2].unread, Some(crate::state::TabUnread::Done));
+
+        // Close Bot tab and reopen via sidebar click -> preserves conversation & sets pending_entity_hydrate!
+        state.close_tab(2, Instant::now());
+        assert_eq!(state.tabs.len(), 2);
+        assert!(state.handle_mouse_with_size(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 105,
+                row: bot_row,
+                modifiers: KeyModifiers::NONE,
+            },
+            140,
+            44,
+        ));
+        assert_eq!(state.tabs.len(), 3);
+        assert_eq!(
+            state.pending_entity_hydrate,
+            Some(WorkspaceEntity::Bot { id: "coder".into() })
+        );
+        assert!(state.transcript.iter().any(|r| {
+            matches!(r, TranscriptRow::AssistantText { text, .. } if text.contains("Reviewed lib.rs cleanly."))
+        }));
+
+        // RegistryChanged::Created triggers pending_registry_refresh and reloads from KernelStore.
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let mut bot_tuple = BlackboardTuple {
+            id: "bot:qa".into(),
+            space: "bots".into(),
+            kind: "bot_definition".into(),
+            payload: Default::default(),
+            owner: "qa".into(),
+            expires_ms: i64::MAX as u64,
+            created_ms: 10,
+        };
+        bot_tuple.payload["id"] = "qa".into();
+        bot_tuple.payload["name"] = "qa".into();
+        bot_tuple.payload["role"] = "Quality checks".into();
+        bot_tuple.payload["soul_prompt"] = "Check tests".into();
+        store.put_tuple(bot_tuple).await.unwrap();
+
+        state.apply_event(&mk_event(
+            30,
+            EventMsg::RegistryChanged {
+                entity_type: vikram_kernel::EntityType::Bot,
+                entity_id: "qa".into(),
+                name: "qa".into(),
+                change: vikram_kernel::RegistryChangeKind::Created,
+            },
+        ));
+        assert!(state.pending_registry_refresh);
+        assert!(
+            refresh_registry_from_store(&mut state, &store)
+                .await
+                .unwrap()
+        );
+        assert!(
+            state
+                .runtime_info
+                .bot_details
+                .iter()
+                .any(|b| b.name == "qa")
+        );
+
+        // Safe entity deletion: RegistryChanged::Removed removes from runtime_info and marks open tab cleanly.
+        state.apply_event(&mk_event(
+            31,
+            EventMsg::RegistryChanged {
+                entity_type: vikram_kernel::EntityType::Bot,
+                entity_id: "coder".into(),
+                name: "coder".into(),
+                change: vikram_kernel::RegistryChangeKind::Removed,
+            },
+        ));
+        assert!(!state.runtime_info.bots.iter().any(|(n, _)| n == "coder"));
+        assert!(state.active_entity_removed);
+        let removed_txt = buffer_text(&render_to_buffer(&state, 140, 44));
+        assert!(
+            removed_txt.contains("[removed]"),
+            "removed badge:\n{removed_txt}"
+        );
+    }
+
+    #[test]
+    fn per_bot_and_per_hive_multi_session_switching_works() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut cfg = test_config(dir.path().to_path_buf());
+        cfg.runtime_info.bot_details = vec![TuiBotInfo {
+            name: "devops".into(),
+            role: "Deploy".into(),
+            soul: "Deploy safely".into(),
+            preferred_model: None,
+            allowed_tools: vec![],
+        }];
+        cfg.runtime_info.hive_details = vec![TuiHiveInfo {
+            id: "berry".into(),
+            name: "berry".into(),
+            description: "Berry team".into(),
+            members: vec![("devops".into(), "bot".into())],
+            messages: vec![TuiHiveMessage {
+                from_member: "devops".into(),
+                to_member: None,
+                body: "Initial berry status".into(),
+                ts_ms: 100,
+            }],
+        }];
+
+        let mut state = TuiState::new(cfg);
+        state.route = Route::Session;
+
+        // 1. Open `berry` Hive tab -> starts on `hive-chat-berry`.
+        assert!(state.open_entity_tab(
+            WorkspaceEntity::Hive { id: "berry".into() },
+            "berry",
+            Instant::now(),
+        ));
+        assert_eq!(state.session_id, "hive-chat-berry");
+        assert_eq!(state.hive_msgs_space_for("berry"), "hive_msgs:berry");
+
+        // Post in primary session.
+        for ch in "Session 1 berry msg".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 140);
+        }
+        state.handle_key(key(KeyCode::Enter), 140);
+        assert!(buffer_text(&render_to_buffer(&state, 140, 44)).contains("Session 1 berry msg"));
+
+        // Run `/new` inside `berry` -> creates `hive-chat-berry--2` on the SAME tab!
+        for ch in "/new".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 140);
+        }
+        state.handle_key(key(KeyCode::Enter), 140);
+        assert_eq!(state.tabs.len(), 2);
+        assert_eq!(
+            state.active_entity,
+            WorkspaceEntity::Hive { id: "berry".into() }
+        );
+        assert_eq!(state.session_id, "hive-chat-berry--2");
+        assert_eq!(state.hive_msgs_space_for("berry"), "hive_msgs:berry--2");
+        let s2_txt = buffer_text(&render_to_buffer(&state, 140, 44));
+        assert!(s2_txt.contains("hive-chat-berry--2"), "header:\n{s2_txt}");
+        assert!(!s2_txt.contains("Session 1 berry msg"));
+
+        // Run `/sessions` -> scoped to `berry` (`hive-chat-berry`, `hive-chat-berry--2`, `+ New session`).
+        for ch in "/sessions".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 140);
+        }
+        state.handle_key(key(KeyCode::Enter), 140);
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::SessionPicker { .. })
+        ));
+        let scoped = state.filtered_sessions();
+        assert!(scoped.iter().any(|s| s.session_id == "hive-chat-berry"));
+        assert!(scoped.iter().any(|s| s.session_id == "hive-chat-berry--2"));
+        assert!(!scoped.iter().any(|s| s.session_id == "ses-test"));
+        assert!(state.session_picker_has_new_option());
+
+        // Select `hive-chat-berry` (index 0) -> switches back and restores its earlier messages!
+        state.handle_key(key(KeyCode::Enter), 140);
+        assert_eq!(state.session_id, "hive-chat-berry");
+        let restored_txt = buffer_text(&render_to_buffer(&state, 140, 44));
+        assert!(
+            restored_txt.contains("Session 1 berry msg"),
+            "restored:\n{restored_txt}"
+        );
+
+        // 2. Equivalent Bot multi-session test (`bot-chat-devops` <-> `bot-chat-devops--2`).
+        assert!(state.open_entity_tab(
+            WorkspaceEntity::Bot {
+                id: "devops".into()
+            },
+            "devops",
+            Instant::now(),
+        ));
+        assert_eq!(state.session_id, "bot-chat-devops");
+        for ch in "First devops prompt".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 140);
+        }
+        state.handle_key(key(KeyCode::Enter), 140);
+
+        for ch in "/new".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 140);
+        }
+        state.handle_key(key(KeyCode::Enter), 140);
+        assert_eq!(state.session_id, "bot-chat-devops--2");
+        assert!(state.transcript.is_empty());
+
+        for ch in "/sessions".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 140);
+        }
+        state.handle_key(key(KeyCode::Enter), 140);
+        let bot_sessions = state.filtered_sessions();
+        assert!(
+            bot_sessions
+                .iter()
+                .any(|s| s.session_id == "bot-chat-devops")
+        );
+        assert!(
+            bot_sessions
+                .iter()
+                .any(|s| s.session_id == "bot-chat-devops--2")
+        );
+        assert!(
+            !bot_sessions
+                .iter()
+                .any(|s| s.session_id == "hive-chat-berry")
+        );
+
+        // Switch back to `bot-chat-devops`.
+        state.handle_key(key(KeyCode::Enter), 140);
+        assert_eq!(state.session_id, "bot-chat-devops");
+        assert!(state.transcript.iter().any(|r| {
+            matches!(r, TranscriptRow::UserCard { text, .. } if text == "First devops prompt")
+        }));
+    }
+
+    #[tokio::test]
+    async fn entity_hydration_from_kernel_store_and_reduced_motion_render_work() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut cfg = test_config(dir.path().to_path_buf());
+        cfg.runtime_info.bot_details = vec![TuiBotInfo {
+            name: "qa".into(),
+            role: "QA".into(),
+            soul: "Check".into(),
+            preferred_model: None,
+            allowed_tools: vec![],
+        }];
+        let mut state = TuiState::new(cfg);
+        state.route = Route::Session;
+        state.reduced_motion = true;
+
+        // Active bot with reduced_motion shows static `✳` across ticks.
+        state.apply_event(&mk_event(
+            1,
+            EventMsg::EntityActivity(vikram_kernel::EntityActivityEvent {
+                entity_id: "qa".into(),
+                display_name: "qa".into(),
+                entity_type: vikram_kernel::EntityType::Bot,
+                activity: vikram_kernel::ActivityState::Working,
+                task: None,
+                timestamp_ms: 100,
+            }),
+        ));
+        let buf1 = buffer_text(&render_to_buffer(&state, 140, 44));
+        state.tick_40ms();
+        state.tick_40ms();
+        state.tick_40ms();
+        let buf2 = buffer_text(&render_to_buffer(&state, 140, 44));
+        assert!(buf1.contains("✳ qa"), "buf1:\n{buf1}");
+        assert_eq!(buf1, buf2, "reduced_motion must remain static across ticks");
+
+        // Store events for `bot-chat-qa`, open tab, hydrate via `process_pending_store_ops`.
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let bus = EventBus::new(store.clone());
+        bus.publish(
+            "bot-chat-qa",
+            1,
+            EventMsg::TextDelta {
+                text: "Hydrated QA summary".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(state.open_entity_tab(
+            WorkspaceEntity::Bot { id: "qa".into() },
+            "qa",
+            Instant::now()
+        ));
+        assert!(state.pending_entity_hydrate.is_some());
+        assert!(process_pending_store_ops(&mut state, &store).await.unwrap());
+        assert!(state.pending_entity_hydrate.is_none());
+        assert!(state.transcript.iter().any(|r| {
+            matches!(r, TranscriptRow::AssistantText { text, .. } if text.contains("Hydrated QA summary"))
+        }));
+    }
+
+    #[test]
+    fn expanded_tool_hides_effect_class_and_empty_sidebar_sections_stay_hidden() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        state.route = Route::Session;
+
+        // With empty agents/bots/hives/active_tools/awakeables, none of those headers or placeholders render.
+        let empty_txt = buffer_text(&render_to_buffer(&state, 140, 40));
+        assert!(!empty_txt.contains("AGENTS"), "empty_txt:\n{empty_txt}");
+        assert!(!empty_txt.contains("BOTS"), "empty_txt:\n{empty_txt}");
+        assert!(!empty_txt.contains("HIVES"), "empty_txt:\n{empty_txt}");
+        assert!(
+            !empty_txt.contains("Active Tools"),
+            "empty_txt:\n{empty_txt}"
+        );
+        assert!(!empty_txt.contains("Awakeables"), "empty_txt:\n{empty_txt}");
+        assert!(!empty_txt.contains("No active agents"));
+        assert!(!empty_txt.contains("No bots configured"));
+        assert!(!empty_txt.contains("No hives configured"));
+
+        // Add an agent, bot, and hive -> sections appear immediately; remove bot -> BOTS disappears.
+        state.runtime_info.bots = vec![("ops".into(), "Deploy".into())];
+        state.runtime_info.hives = vec![("alpha".into(), 1)];
+        state.apply_event(&mk_event(
+            1,
+            EventMsg::EntityActivity(vikram_kernel::EntityActivityEvent {
+                entity_id: "agent-1".into(),
+                display_name: "planner".into(),
+                entity_type: vikram_kernel::EntityType::Agent,
+                activity: vikram_kernel::ActivityState::Planning,
+                task: Some("Outline".into()),
+                timestamp_ms: 100,
+            }),
+        ));
+        let pop_txt = buffer_text(&render_to_buffer(&state, 140, 40));
+        assert!(pop_txt.contains("AGENTS"), "pop_txt:\n{pop_txt}");
+        assert!(pop_txt.contains("BOTS"), "pop_txt:\n{pop_txt}");
+        assert!(pop_txt.contains("HIVES"), "pop_txt:\n{pop_txt}");
+
+        state.apply_event(&mk_event(
+            2,
+            EventMsg::RegistryChanged {
+                entity_type: vikram_kernel::EntityType::Bot,
+                entity_id: "ops".into(),
+                name: "ops".into(),
+                change: vikram_kernel::RegistryChangeKind::Removed,
+            },
+        ));
+        let removed_txt = buffer_text(&render_to_buffer(&state, 140, 40));
+        assert!(!removed_txt.contains("BOTS"), "removed_txt:\n{removed_txt}");
+
+        // Expanded tool with no input/output/artifact/error renders `┃ (no output)` without `[pure_read]`.
+        state.apply_event(&mk_event(
+            3,
+            EventMsg::ToolCallStarted {
+                call_id: "empty-tool".into(),
+                tool: "fs.read".into(),
+                effect_class: "pure_read".into(),
+                summary: Some("README.md".into()),
+                input_preview: None,
+            },
+        ));
+        state.apply_event(&mk_event(
+            4,
+            EventMsg::ToolCallCompleted {
+                call_id: "empty-tool".into(),
+                tool: "fs.read".into(),
+                ok: true,
+                duration_ms: 3,
+                artifact_uri: None,
+                output_preview: None,
+            },
+        ));
+        let pre_buf = render_to_buffer(&state, 100, 32);
+        let tool_y = (0..pre_buf.area.height)
+            .find(|&y| {
+                let row: String = (0..pre_buf.area.width)
+                    .map(|x| pre_buf.cell((x, y)).unwrap().symbol())
+                    .collect();
+                row.contains("Read README.md")
+            })
+            .expect("tool row");
+        assert!(state.handle_mouse_with_size(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 6,
+                row: tool_y,
+                modifiers: KeyModifiers::NONE,
+            },
+            100,
+            32,
+        ));
+        assert!(state.handle_mouse_with_size(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 6,
+                row: tool_y,
+                modifiers: KeyModifiers::NONE,
+            },
+            100,
+            32,
+        ));
+        let exp_txt = buffer_text(&render_to_buffer(&state, 100, 32));
+        assert!(exp_txt.contains("┃ (no output)"), "exp_txt:\n{exp_txt}");
+        assert!(!exp_txt.contains("[pure_read]"), "exp_txt:\n{exp_txt}");
+        assert!(!exp_txt.contains("└ fs.read"), "exp_txt:\n{exp_txt}");
+    }
+
+    #[test]
+    fn drag_selection_highlights_and_copies_exact_screen_text_while_click_toggles_tool() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        state.apply_event(&mk_event(
+            1,
+            EventMsg::TextDelta {
+                text: "Select this exact phrase cleanly.".into(),
+            },
+        ));
+        state.apply_event(&mk_event(
+            2,
+            EventMsg::ToolCallStarted {
+                call_id: "c1".into(),
+                tool: "fs.edit".into(),
+                effect_class: "mutating".into(),
+                summary: Some("lib.rs".into()),
+                input_preview: Some("+let x = 42;".into()),
+            },
+        ));
+        state.apply_event(&mk_event(
+            3,
+            EventMsg::ToolCallCompleted {
+                call_id: "c1".into(),
+                tool: "fs.edit".into(),
+                ok: true,
+                duration_ms: 4,
+                artifact_uri: None,
+                output_preview: Some("saved".into()),
+            },
+        ));
+
+        let buf = render_to_buffer(&state, 100, 32);
+        let find_pos = |needle: &str| -> (u16, u16) {
+            for y in 0..buf.area.height {
+                let row: String = (0..buf.area.width)
+                    .map(|x| buf.cell((x, y)).unwrap().symbol())
+                    .collect();
+                if let Some(col) = row.find(needle) {
+                    return (col as u16, y);
+                }
+            }
+            panic!("missing `{needle}`");
+        };
+
+        let (x0, y0) = find_pos("exact phrase");
+        let x1 = x0 + "exact phrase".len() as u16 - 1;
+
+        // Drag across "exact phrase" -> sets selection, highlights cells, and copies on Up.
+        assert!(state.handle_mouse_with_size(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: x0,
+                row: y0,
+                modifiers: KeyModifiers::NONE,
+            },
+            100,
+            32,
+        ));
+        assert!(state.handle_mouse_with_size(
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: x1,
+                row: y0,
+                modifiers: KeyModifiers::NONE,
+            },
+            100,
+            32,
+        ));
+        let drag_buf = render_to_buffer(&state, 100, 32);
+        assert_eq!(
+            drag_buf.cell((x0, y0)).unwrap().bg,
+            state.theme.action_focused_bg
+        );
+
+        assert!(state.handle_mouse_with_size(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: x1,
+                row: y0,
+                modifiers: KeyModifiers::NONE,
+            },
+            100,
+            32,
+        ));
+        assert_eq!(
+            state.pending_clipboard_copy.as_deref(),
+            Some("exact phrase")
+        );
+        assert!(
+            state
+                .toasts
+                .items
+                .iter()
+                .any(|t| t.message == "Copied 12 chars to clipboard")
+        );
+
+        // Dragging inside a tool row does NOT toggle/collapse it; simple click (Down+Up at same cell) DOES toggle it.
+        let (tx, ty) = find_pos("Edited lib.rs");
+        assert!(state.handle_mouse_with_size(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: tx,
+                row: ty,
+                modifiers: KeyModifiers::NONE,
+            },
+            100,
+            32,
+        ));
+        assert!(state.handle_mouse_with_size(
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: tx + 5,
+                row: ty,
+                modifiers: KeyModifiers::NONE,
+            },
+            100,
+            32,
+        ));
+        assert!(state.handle_mouse_with_size(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: tx + 5,
+                row: ty,
+                modifiers: KeyModifiers::NONE,
+            },
+            100,
+            32,
+        ));
+        assert!(buffer_text(&render_to_buffer(&state, 100, 32)).contains("+let x = 42;"));
+
+        // Now simple click (Down+Up at same coordinate) collapses the tool.
+        assert!(state.handle_mouse_with_size(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: tx,
+                row: ty,
+                modifiers: KeyModifiers::NONE,
+            },
+            100,
+            32,
+        ));
+        assert!(state.handle_mouse_with_size(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: tx,
+                row: ty,
+                modifiers: KeyModifiers::NONE,
+            },
+            100,
+            32,
+        ));
+        assert!(!buffer_text(&render_to_buffer(&state, 100, 32)).contains("+let x = 42;"));
+
+        // Typing clears selection highlight.
+        state.selection = Some(TextSelection {
+            anchor: (x0, y0),
+            cursor: (x1, y0),
+            dragging: false,
+        });
+        state.handle_key(key(KeyCode::Char('a')), 100);
+        assert!(state.selection.is_none());
+    }
+
+    #[test]
+    fn copy_slash_command_and_mouse_capture_toggle_work() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        state.apply_event(&mk_event(
+            1,
+            EventMsg::TextDelta {
+                text: "Final answer payload".into(),
+            },
+        ));
+
+        for ch in "/copy".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 100);
+        }
+        state.handle_key(key(KeyCode::Enter), 100);
+        assert_eq!(
+            state.pending_clipboard_copy.as_deref(),
+            Some("Final answer payload")
+        );
+
+        // `/copy all` includes user prompt + assistant answer.
+        state.pending_clipboard_copy = None;
+        state.transcript.insert(
+            0,
+            TranscriptRow::UserCard {
+                text: "Initial question".into(),
+                agent_mode: AgentMode::Build,
+                chips: Vec::new(),
+            },
+        );
+        for ch in "/copy all".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 100);
+        }
+        state.handle_key(key(KeyCode::Enter), 100);
+        let all_copied = state.pending_clipboard_copy.take().expect("copied all");
+        assert!(all_copied.contains("Initial question"));
+        assert!(all_copied.contains("Final answer payload"));
+
+        // `Ctrl+X y` copies last response.
+        state.handle_key(ctrl('x'), 100);
+        state.handle_key(key(KeyCode::Char('y')), 100);
+        assert_eq!(
+            state.pending_clipboard_copy.as_deref(),
+            Some("Final answer payload")
+        );
+
+        // `/mouse` toggles mouse capture off, and Esc (or `/mouse`) restores it.
+        assert!(state.mouse_capture_enabled);
+        for ch in "/mouse".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 100);
+        }
+        state.handle_key(key(KeyCode::Enter), 100);
+        assert!(!state.mouse_capture_enabled);
+
+        state.handle_key(key(KeyCode::Esc), 100);
+        assert!(state.mouse_capture_enabled);
+    }
+
+    #[test]
+    fn ctrl_b_moves_running_task_to_background_and_notifies_on_completion() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+
+        // When idle, Ctrl+B informs user nothing is running.
+        state.handle_key(ctrl('b'), 120);
+        assert!(
+            state
+                .toasts
+                .items
+                .iter()
+                .any(|t| t.message == "Nothing is currently running in this tab")
+        );
+
+        // Start a running prompt in tab 1.
+        for ch in "build index".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        state.apply_event(&mk_event(1, EventMsg::TurnStarted));
+        assert!(state.is_running);
+
+        // Footer shows `ctrl+b bg` while running.
+        let running_txt = buffer_text(&render_to_buffer(&state, 120, 32));
+        assert!(running_txt.contains("ctrl+b bg"), "footer:\n{running_txt}");
+
+        // Ctrl+B moves tab 1 to background and opens/activates an idle foreground tab.
+        let bg_sid = state.session_id.clone();
+        state.handle_key(ctrl('b'), 120);
+        assert_eq!(state.tabs.len(), 2);
+        assert_eq!(state.active_tab, 1);
+        assert!(!state.is_running);
+        assert!(state.tabs[0].is_running);
+        assert!(state.tabs[0].backgrounded);
+        assert!(
+            state
+                .toasts
+                .items
+                .iter()
+                .any(|t| t.message.contains("to background — still running"))
+        );
+
+        // `/tasks` lists the backgrounded running task.
+        for ch in "/tasks".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        let tasks_txt = buffer_text(&render_to_buffer(&state, 120, 32));
+        assert!(tasks_txt.contains("background"), "tasks:\n{tasks_txt}");
+        assert!(tasks_txt.contains("build index"), "tasks:\n{tasks_txt}");
+
+        // Completing the backgrounded tab clears `backgrounded` and pushes completion toast.
+        let mut done_ev = mk_event(
+            2,
+            EventMsg::TurnFinished {
+                outcome: TurnOutcome::Completed,
+                usage: TokenUsage::default(),
+            },
+        );
+        done_ev.session_id = bg_sid;
+        state.apply_event(&done_ev);
+        assert!(!state.tabs[0].is_running);
+        assert!(!state.tabs[0].backgrounded);
+        assert_eq!(state.tabs[0].unread, Some(crate::state::TabUnread::Done));
+        assert!(
+            state
+                .toasts
+                .items
+                .iter()
+                .any(|t| t.message == "Background task 'build index' completed")
+        );
+
+        // `/bg <task>` launches a new background tab and queues `pending_bg_submission` while staying on active tab.
+        let prev_active = state.active_tab;
+        for ch in "/bg run clippy".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert_eq!(state.active_tab, prev_active);
+        assert_eq!(state.tabs.len(), 3);
+        assert!(state.tabs[2].backgrounded);
+        assert!(state.tabs[2].is_running);
+        let (submitted_sid, submitted_op) = state
+            .pending_bg_submission
+            .take()
+            .expect("pending bg submission");
+        assert_eq!(submitted_sid, state.tabs[2].session_id);
+        assert!(matches!(
+            submitted_op,
+            Op::UserPrompt { ref text, .. } if text == "run clippy"
+        ));
+    }
+
+    #[test]
+    fn live_viewport_updated_renders_rgb_half_blocks_and_closed_clears_it() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        state.apply_event(&mk_event(1, EventMsg::TurnStarted));
+
+        // 4x2 frame: top row red (255,0,0), bottom row blue (0,0,255).
+        let mut rgb = Vec::with_capacity(4 * 2 * 3);
+        for _ in 0..4 {
+            rgb.extend_from_slice(&[255, 0, 0]);
+        }
+        for _ in 0..4 {
+            rgb.extend_from_slice(&[0, 0, 255]);
+        }
+
+        state.apply_event(&mk_event(
+            2,
+            EventMsg::LiveViewportUpdated {
+                kind: "browser".into(),
+                title: "Docs Home".into(),
+                action: "Navigate https://example.com".into(),
+                width: 4,
+                height: 2,
+                rgb,
+                image_path: None,
+            },
+        ));
+
+        let vp = state.live_viewport.as_ref().expect("live viewport set");
+        assert_eq!(vp.kind, LiveViewportKind::Browser);
+        assert_eq!(vp.title, "Docs Home");
+        assert_eq!(vp.action, "Navigate https://example.com");
+        assert_eq!(vp.width, 4);
+        assert_eq!(vp.height, 2);
+        assert_eq!(vp.pixels.len(), 8);
+
+        let buf = render_to_buffer(&state, 140, 32);
+        let txt = buffer_text(&buf);
+        assert!(txt.contains("Live Browser"), "sidebar:\n{txt}");
+        assert!(txt.contains("Docs Home"), "sidebar:\n{txt}");
+        assert!(
+            txt.contains("Navigate https://example.com"),
+            "sidebar:\n{txt}"
+        );
+
+        let mut found_rgb_half_block = false;
+        for y in 0..buf.area.height {
+            for x in 98..buf.area.width {
+                if let Some(cell) = buf.cell((x, y))
+                    && cell.symbol() == "▀"
+                    && cell.fg == Color::Rgb(255, 0, 0)
+                    && cell.bg == Color::Rgb(0, 0, 255)
+                {
+                    found_rgb_half_block = true;
+                }
+            }
+        }
+        assert!(
+            found_rgb_half_block,
+            "expected RGB half-block cell in sidebar:\n{txt}"
+        );
+
+        // Non-"browser" kinds map to LiveViewportKind::Desktop.
+        state.apply_event(&mk_event(
+            3,
+            EventMsg::LiveViewportUpdated {
+                kind: "desktop".into(),
+                title: "Desktop".into(),
+                action: "Click (120, 80)".into(),
+                width: 2,
+                height: 2,
+                rgb: vec![0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0],
+                image_path: None,
+            },
+        ));
+        assert_eq!(
+            state.live_viewport.as_ref().map(|v| v.kind),
+            Some(LiveViewportKind::Desktop)
+        );
+        let desktop_txt = buffer_text(&render_to_buffer(&state, 140, 32));
+        assert!(
+            desktop_txt.contains("Live Desktop"),
+            "sidebar:\n{desktop_txt}"
+        );
+
+        // LiveViewportClosed clears the viewport preview.
+        state.apply_event(&mk_event(4, EventMsg::LiveViewportClosed));
+        assert!(state.live_viewport.is_none());
+        let cleared_txt = buffer_text(&render_to_buffer(&state, 140, 32));
+        assert!(!cleared_txt.contains("Live Desktop"));
+        assert!(!cleared_txt.contains("Live Browser"));
+    }
+
+    #[test]
+    fn lsp_db_ticket_tool_labels_and_activity_mapping() {
+        use crate::render::format_tool_label;
+        use crate::state::ToolRowStatus;
+        use vikram_kernel::{ActivityState, activity_for_tool};
+
+        assert_eq!(
+            activity_for_tool("lsp.diagnostics", "vikram"),
+            ActivityState::Analyzing
+        );
+        assert_eq!(
+            activity_for_tool("lsp.definition", "vikram"),
+            ActivityState::Analyzing
+        );
+        assert_eq!(
+            activity_for_tool("lsp.hover", "vikram"),
+            ActivityState::Analyzing
+        );
+        assert_eq!(
+            activity_for_tool("lsp.references", "vikram"),
+            ActivityState::Analyzing
+        );
+        assert_eq!(
+            activity_for_tool("db.tables", "vikram"),
+            ActivityState::Reading
+        );
+        assert_eq!(
+            activity_for_tool("db.query", "vikram"),
+            ActivityState::Reading
+        );
+        assert_eq!(
+            activity_for_tool("ticket.create", "vikram"),
+            ActivityState::Planning
+        );
+        assert_eq!(
+            activity_for_tool("ticket.list", "vikram"),
+            ActivityState::Planning
+        );
+        assert_eq!(
+            activity_for_tool("ticket.update", "vikram"),
+            ActivityState::Planning
+        );
+        assert_eq!(
+            activity_for_tool("ticket.comment", "vikram"),
+            ActivityState::Planning
+        );
+
+        let expected = [
+            (
+                "lsp.diagnostics",
+                "Checking diagnostics",
+                "Checked diagnostics",
+            ),
+            ("lsp.definition", "Finding definition", "Found definition"),
+            ("lsp.hover", "Inspecting type", "Inspected type"),
+            ("lsp.references", "Finding references", "Found references"),
+            ("db.tables", "Listing SQLite tables", "Listed SQLite tables"),
+            ("db.query", "Querying SQLite", "Queried SQLite"),
+            ("ticket.create", "Creating ticket", "Created ticket"),
+            ("ticket.list", "Listing tickets", "Listed tickets"),
+            ("ticket.update", "Updating ticket", "Updated ticket"),
+            (
+                "ticket.comment",
+                "Commenting on ticket",
+                "Commented on ticket",
+            ),
+            ("doc.read", "Reading doc", "Read doc"),
+            ("media.play", "Playing media", "Played media"),
+            ("media.stop", "Stopping media", "Stopped media"),
+            ("media.status", "Checking media", "Checked media"),
+            ("verify.run", "Verifying", "Verified"),
+        ];
+        for (tool, running, completed) in expected {
+            assert_eq!(format_tool_label(tool, ToolRowStatus::Running), running);
+            assert_eq!(format_tool_label(tool, ToolRowStatus::Completed), completed);
+        }
+    }
+
+    #[tokio::test]
+    async fn diff_slash_command_opens_scrolls_renders_colors_and_clean_fallback() {
+        let dir = TempDir::new().expect("tempdir");
+        // Initialize git repo with one committed file, then modify it.
+        let run_git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .expect("git command")
+        };
+        assert!(run_git(&["init"]).status.success());
+        assert!(
+            run_git(&["config", "user.email", "test@example.com"])
+                .status
+                .success()
+        );
+        assert!(
+            run_git(&["config", "user.name", "Test User"])
+                .status
+                .success()
+        );
+        std::fs::write(dir.path().join("hello.txt"), "line 1\nline 2\n").unwrap();
+        assert!(run_git(&["add", "hello.txt"]).status.success());
+        assert!(run_git(&["commit", "-m", "init"]).status.success());
+
+        // Clean working tree renders "Working tree clean".
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        for ch in "/diff".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert!(state.pending_diff_refresh);
+        assert!(process_pending_store_ops(&mut state, &store).await.unwrap());
+        assert!(!state.pending_diff_refresh);
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::DiffViewer { ref lines, .. }) if lines.is_empty()
+        ));
+        let clean_txt = buffer_text(&render_to_buffer(&state, 100, 30));
+        assert!(clean_txt.contains("Git Diff"), "modal:\n{clean_txt}");
+        assert!(clean_txt.contains("esc"), "modal:\n{clean_txt}");
+        assert!(
+            clean_txt.contains("Working tree clean"),
+            "clean diff modal:\n{clean_txt}"
+        );
+        state.handle_key(key(KeyCode::Esc), 120);
+        assert!(state.dialog.is_none());
+
+        // Modify file and open `/diff` again; verify color styling + scrolling.
+        std::fs::write(dir.path().join("hello.txt"), "line 1\nline 2 updated\n").unwrap();
+        for ch in "/diff".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert!(process_pending_store_ops(&mut state, &store).await.unwrap());
+
+        let buf = render_to_buffer(&state, 100, 30);
+        let diff_txt = buffer_text(&buf);
+        assert!(diff_txt.contains("diff --git"), "diff:\n{diff_txt}");
+        assert!(diff_txt.contains("@@"), "diff:\n{diff_txt}");
+        assert!(diff_txt.contains("-line 2"), "diff:\n{diff_txt}");
+        assert!(diff_txt.contains("+line 2 updated"), "diff:\n{diff_txt}");
+
+        // Verify semantic diff line colors (`theme.accent`, `theme.error`, `theme.info`, BOLD `diff --git`).
+        let mut saw_added = false;
+        let mut saw_removed = false;
+        let mut saw_hunk = false;
+        let mut saw_header_bold = false;
+        for y in 0..buf.area.height {
+            let mut row_str = String::new();
+            for x in 0..buf.area.width {
+                if let Some(c) = buf.cell((x, y)) {
+                    row_str.push_str(c.symbol());
+                }
+            }
+            if let Some(pos) = row_str.find("+line 2 updated")
+                && buf.cell((pos as u16, y)).unwrap().fg == state.theme.accent
+            {
+                saw_added = true;
+            }
+            if !row_str.contains("updated")
+                && let Some(pos) = row_str.find("-line 2")
+                && buf.cell((pos as u16, y)).unwrap().fg == state.theme.error
+            {
+                saw_removed = true;
+            }
+            if let Some(pos) = row_str.find("@@")
+                && buf.cell((pos as u16, y)).unwrap().fg == state.theme.info
+            {
+                saw_hunk = true;
+            }
+            if let Some(pos) = row_str.find("diff --git")
+                && buf
+                    .cell((pos as u16, y))
+                    .unwrap()
+                    .modifier
+                    .contains(ratatui::style::Modifier::BOLD)
+            {
+                saw_header_bold = true;
+            }
+        }
+        assert!(saw_added, "expected + line styled with theme.accent");
+        assert!(saw_removed, "expected - line styled with theme.error");
+        assert!(saw_hunk, "expected @@ line styled with theme.info");
+        assert!(saw_header_bold, "expected diff --git styled BOLD");
+
+        // Scroll Down / Up / PgDn / PgUp / j / k.
+        state.handle_key(key(KeyCode::Down), 100);
+        if let Some(DialogState::DiffViewer { scroll, .. }) = state.dialog {
+            assert_eq!(scroll, 1);
+        } else {
+            panic!("expected DiffViewer");
+        }
+        state.handle_key(key(KeyCode::Char('j')), 100);
+        if let Some(DialogState::DiffViewer { scroll, .. }) = state.dialog {
+            assert_eq!(scroll, 2);
+        }
+        state.handle_key(key(KeyCode::Char('k')), 100);
+        if let Some(DialogState::DiffViewer { scroll, .. }) = state.dialog {
+            assert_eq!(scroll, 1);
+        }
+        state.handle_key(key(KeyCode::Up), 100);
+        if let Some(DialogState::DiffViewer { scroll, .. }) = state.dialog {
+            assert_eq!(scroll, 0);
+        }
+        state.handle_key(key(KeyCode::Esc), 100);
+        assert!(state.dialog.is_none());
+    }
+
+    #[tokio::test]
+    async fn undo_checkpoint_picker_restores_overwritten_and_deletes_new_files() {
+        let dir = TempDir::new().expect("tempdir");
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+
+        // Empty checkpoints -> friendly notice.
+        for ch in "/undo".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert!(process_pending_store_ops(&mut state, &store).await.unwrap());
+        assert!(state.dialog.is_none());
+        assert!(state.transcript.iter().any(|r| {
+            matches!(r, TranscriptRow::SystemNotice { text, .. } if text.contains("No file checkpoints recorded yet"))
+        }));
+
+        // 1) Checkpoint for an overwritten existing file (`src/app.rs`).
+        let app_file = dir.path().join("src/app.rs");
+        std::fs::create_dir_all(app_file.parent().unwrap()).unwrap();
+        std::fs::write(&app_file, "fn current() {}\n").unwrap();
+        let cas_uri = store.put_artifact(b"fn original() {}\n").await.unwrap();
+
+        let mut ckpt_edit = BlackboardTuple {
+            id: "ckpt-edit-1".into(),
+            space: "checkpoints".into(),
+            kind: "file_snapshot".into(),
+            payload: Default::default(),
+            owner: "ses-test".into(),
+            expires_ms: i64::MAX as u64,
+            created_ms: 1000,
+        };
+        ckpt_edit.payload["id"] = "ckpt-edit-1".into();
+        ckpt_edit.payload["action"] = "edit".into();
+        ckpt_edit.payload["path"] = "src/app.rs".into();
+        ckpt_edit.payload["existed_before"] = true.into();
+        ckpt_edit.payload["cas_uri"] = cas_uri.into();
+        ckpt_edit.payload["byte_len"] = 17u64.into();
+        ckpt_edit.payload["created_ms"] = 1000u64.into();
+        store.put_tuple(ckpt_edit).await.unwrap();
+
+        // 2) Newer checkpoint for a newly created file (`new_file.txt`, existed_before = false).
+        let new_file = dir.path().join("new_file.txt");
+        std::fs::write(&new_file, "brand new\n").unwrap();
+        let mut ckpt_new = BlackboardTuple {
+            id: "ckpt-new-2".into(),
+            space: "checkpoints".into(),
+            kind: "file_snapshot".into(),
+            payload: Default::default(),
+            owner: "ses-test".into(),
+            expires_ms: i64::MAX as u64,
+            created_ms: 2000,
+        };
+        ckpt_new.payload["id"] = "ckpt-new-2".into();
+        ckpt_new.payload["action"] = "write".into();
+        ckpt_new.payload["path"] = "new_file.txt".into();
+        ckpt_new.payload["existed_before"] = false.into();
+        ckpt_new.payload["byte_len"] = 0u64.into();
+        ckpt_new.payload["created_ms"] = 2000u64.into();
+        store.put_tuple(ckpt_new).await.unwrap();
+
+        // Open `/undo` picker -> sorted newest first (`new_file.txt`, then `src/app.rs`).
+        for ch in "/undo".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert!(process_pending_store_ops(&mut state, &store).await.unwrap());
+        let modal_txt = buffer_text(&render_to_buffer(&state, 100, 30));
+        assert!(modal_txt.contains("Restore Checkpoint"), "{modal_txt}");
+        assert!(modal_txt.contains("new_file.txt"), "{modal_txt}");
+        assert!(modal_txt.contains("src/app.rs"), "{modal_txt}");
+
+        // Confirm first item (`new_file.txt` -> removed cleanly).
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert_eq!(
+            state.pending_checkpoint_restore.as_deref(),
+            Some("ckpt-new-2")
+        );
+        assert!(process_pending_store_ops(&mut state, &store).await.unwrap());
+        assert!(!new_file.exists(), "newly created file should be removed");
+        assert!(
+            state
+                .toasts
+                .items
+                .iter()
+                .any(|t| t.message == "Restored new_file.txt")
+        );
+
+        // Re-open `/undo`, move down to `src/app.rs`, confirm -> restored original bytes.
+        for ch in "/undo".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert!(process_pending_store_ops(&mut state, &store).await.unwrap());
+        state.handle_key(key(KeyCode::Down), 120);
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert_eq!(
+            state.pending_checkpoint_restore.as_deref(),
+            Some("ckpt-edit-1")
+        );
+        assert!(process_pending_store_ops(&mut state, &store).await.unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&app_file).unwrap(),
+            "fn original() {}\n"
+        );
+        assert!(
+            state
+                .toasts
+                .items
+                .iter()
+                .any(|t| t.message == "Restored src/app.rs")
+        );
+
+        // Safety check: reject `..` escape and `.git/config` protected subpath.
+        assert!(resolve_safe_checkpoint_path(dir.path(), "../escape.txt").is_err());
+        assert!(resolve_safe_checkpoint_path(dir.path(), ".git/config").is_err());
+        assert!(resolve_safe_checkpoint_path(dir.path(), ".env.local").is_err());
+    }
+
+    #[tokio::test]
+    async fn usage_and_tickets_slash_commands_query_kernel_store() {
+        let dir = TempDir::new().expect("tempdir");
+        let store = KernelStore::open_in_memory().await.unwrap();
+
+        // Record TurnFinished events across two sessions.
+        store
+            .append_event(
+                "ses-alpha",
+                1,
+                1000,
+                &EventMsg::TurnFinished {
+                    outcome: TurnOutcome::Completed,
+                    usage: TokenUsage {
+                        input_tokens: 1200,
+                        output_tokens: 300,
+                        cache_read_tokens: 100,
+                        cache_write_tokens: 50,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .append_event(
+                "ses-beta",
+                1,
+                2000,
+                &EventMsg::TurnFinished {
+                    outcome: TurnOutcome::Completed,
+                    usage: TokenUsage {
+                        input_tokens: 800,
+                        output_tokens: 200,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+
+        // Record a ticket tuple.
+        let mut ticket = BlackboardTuple {
+            id: "tkt-42".into(),
+            space: "tickets".into(),
+            kind: "ticket".into(),
+            payload: Default::default(),
+            owner: "planner".into(),
+            expires_ms: i64::MAX as u64,
+            created_ms: 5000,
+        };
+        ticket.payload["id"] = "tkt-42".into();
+        ticket.payload["status"] = "in_progress".into();
+        ticket.payload["priority"] = "high".into();
+        ticket.payload["title"] = "Wire TUI v2 modals".into();
+        ticket.payload["assignee"] = "coder".into();
+        store.put_tuple(ticket).await.unwrap();
+
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+
+        // Run `/usage`.
+        for ch in "/usage".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert!(state.pending_usage_refresh);
+        assert!(process_pending_store_ops(&mut state, &store).await.unwrap());
+        assert!(!state.pending_usage_refresh);
+        assert!(state.transcript.iter().any(|r| {
+            matches!(
+                r,
+                TranscriptRow::SystemNotice { text, is_error: false }
+                if text.contains("Token usage summary")
+                    && text.contains("in=2000")
+                    && text.contains("out=500")
+                    && text.contains("ses-alpha")
+            )
+        }));
+
+        // Run `/tickets`.
+        for ch in "/tickets".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert!(state.pending_tickets_refresh);
+        assert!(process_pending_store_ops(&mut state, &store).await.unwrap());
+        assert!(!state.pending_tickets_refresh);
+        assert!(state.transcript.iter().any(|r| {
+            matches!(
+                r,
+                TranscriptRow::SystemNotice { text, is_error: false }
+                if text.contains("[in_progress] [high] tkt-42 · Wire TUI v2 modals (@coder)")
+            )
+        }));
+    }
+
+    #[test]
+    fn cd_slash_command_switches_workspace_and_warns_on_invalid_dir() {
+        let dir = TempDir::new().expect("tempdir");
+        let sub = dir.path().join("subdir");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("inside.rs"), "fn main() {}\n").unwrap();
+
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+
+        // Empty `/cd` prints current workspace root.
+        for ch in "/cd".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert!(state.transcript.iter().any(|r| {
+            matches!(
+                r,
+                TranscriptRow::SystemNotice { text, is_error: false }
+                if text.contains(&dir.path().display().to_string())
+            )
+        }));
+
+        // Valid relative `/cd subdir` updates workspace_root, prompt files, and pushes toast.
+        for ch in "/cd subdir".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        let canon_sub = std::fs::canonicalize(&sub).unwrap();
+        assert_eq!(state.workspace_root, canon_sub);
+        assert!(
+            state
+                .prompt
+                .workspace_files
+                .contains(&"inside.rs".to_owned())
+        );
+        assert!(state.toasts.items.iter().any(|t| {
+            t.level == state::ToastLevel::Success
+                && t.message == format!("Workspace -> {}", canon_sub.display())
+        }));
+
+        // Invalid directory emits Warning toast and keeps workspace_root unchanged.
+        for ch in "/cd nonexistent-xyz".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert_eq!(state.workspace_root, canon_sub);
+        assert!(state.toasts.items.iter().any(|t| {
+            t.level == state::ToastLevel::Warning && t.message.contains("Not a directory")
+        }));
+    }
+
+    #[test]
+    fn agents_sidebar_excludes_main_vikram_and_hides_when_only_main_exists() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut cfg = test_config(dir.path().to_path_buf());
+        cfg.session_id = "tui-main1234".into();
+        let mut state = TuiState::new(cfg);
+
+        // Normal main session turn starts & completes -> emits EntityActivity and Belief update.
+        state.apply_event(&Event {
+            seq: 1,
+            session_id: "tui-main1234".into(),
+            epoch: 1,
+            ts_ms: 100,
+            msg: EventMsg::TurnStarted,
+        });
+        state.apply_event(&Event {
+            seq: 2,
+            session_id: "tui-main1234".into(),
+            epoch: 1,
+            ts_ms: 101,
+            msg: EventMsg::TextDelta {
+                text: "AI explanation".into(),
+            },
+        });
+        state.apply_event(&Event {
+            seq: 3,
+            session_id: "tui-main1234".into(),
+            epoch: 1,
+            ts_ms: 102,
+            msg: EventMsg::EntityActivity(vikram_kernel::EntityActivityEvent {
+                entity_id: "tui-main1234".into(),
+                entity_type: vikram_kernel::EntityType::Agent,
+                display_name: "vikram".into(),
+                activity: vikram_kernel::ActivityState::Completed,
+                task: None,
+                timestamp_ms: 102,
+            }),
+        });
+        let belief_store = SharedBeliefStore::new();
+        belief_store.update(|snap| {
+            snap.active_sessions.insert(
+                "tui-main1234".into(),
+                SessionBelief {
+                    session_id: "tui-main1234".into(),
+                    epoch: 1,
+                    state: SessionState::Completed,
+                    active_step: 1,
+                    active_tools: vec![],
+                    summary: None,
+                },
+            );
+        });
+        state.apply_belief(&belief_store.load());
+
+        let only_main_buf = render_to_buffer(&state, 140, 40);
+        let only_main_txt = buffer_text(&only_main_buf);
+        assert!(
+            !only_main_txt.contains("AGENTS"),
+            "AGENTS must stay hidden when only main coordinator exists:\n{only_main_txt}"
+        );
+        assert!(
+            !render::build_sidebar_content(&state, 38)
+                .iter()
+                .any(|(l, _)| l.to_string().contains("vikram")),
+            "`vikram` must NOT appear under AGENTS:\n{only_main_txt}"
+        );
+
+        // Now spawn a real worker agent `subagent-planner-abcd1234`, click it to focus its tab,
+        // and confirm `planner` stays visible while `vikram` stays absent.
+        belief_store.update(|snap| {
+            snap.active_sessions.insert(
+                "subagent-planner-abcd1234".into(),
+                SessionBelief {
+                    session_id: "subagent-planner-abcd1234".into(),
+                    epoch: 1,
+                    state: SessionState::Running,
+                    active_step: 1,
+                    active_tools: vec![],
+                    summary: Some("Designing migration".into()),
+                },
+            );
+        });
+        state.apply_belief(&belief_store.load());
+
+        let planner_buf = render_to_buffer(&state, 140, 40);
+        let planner_row = (0..40u16)
+            .find(|&y| {
+                let line: String = (98..140)
+                    .map(|x| planner_buf.cell((x, y)).unwrap().symbol())
+                    .collect();
+                line.contains("planner")
+            })
+            .expect("planner row in sidebar");
+        assert!(state.handle_mouse_with_size(
+            crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: 102,
+                row: planner_row,
+                modifiers: KeyModifiers::NONE,
+            },
+            140,
+            40,
+        ));
+        assert_eq!(state.session_id, "subagent-planner-abcd1234");
+        let focused_txt = buffer_text(&render_to_buffer(&state, 140, 40));
+        assert!(focused_txt.contains("AGENTS"), "txt:\n{focused_txt}");
+        assert!(focused_txt.contains("planner"), "txt:\n{focused_txt}");
+        assert!(
+            !render::build_sidebar_content(&state, 38)
+                .iter()
+                .any(|(l, _)| l.to_string().contains("vikram")),
+            "txt:\n{focused_txt}"
+        );
+    }
+
+    #[test]
+    fn markdown_pipe_tables_render_box_drawn_wrapped_and_aligned() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        state.apply_event(&mk_event(1, EventMsg::TurnStarted));
+        let md = "\
+Here is a comparative table:
+
+| Attribute | Human | God (Theistic Concept) | AI |
+| :--- | :--- | :---: | ---: |
+| **Origin** | Biological birth; product of evolution | Eternal or divine origin | Built with `code` and data |
+| **Nature** | Embodied biological organism | Spiritual / transcendent | Digital software on hardware |
+
+And a compact summary:
+
+| Key | Value |
+| --- | --- |
+| OK | 1 |
+";
+        state.apply_event(&mk_event(
+            2,
+            EventMsg::TextDelta {
+                text: md.to_owned(),
+            },
+        ));
+        state.apply_event(&mk_event(
+            3,
+            EventMsg::TurnFinished {
+                outcome: TurnOutcome::Completed,
+                usage: TokenUsage::default(),
+            },
+        ));
+
+        let buf = render_to_buffer(&state, 120, 44);
+        let txt = buffer_text(&buf);
+        assert!(txt.contains("┌"), "missing top-left border:\n{txt}");
+        assert!(txt.contains("┬"), "missing header join:\n{txt}");
+        assert!(txt.contains("┐"), "missing top-right border:\n{txt}");
+        assert!(txt.contains("├"), "missing header divider:\n{txt}");
+        assert!(txt.contains("┼"), "missing grid cross:\n{txt}");
+        assert!(txt.contains("┤"), "missing right divider:\n{txt}");
+        assert!(txt.contains("└"), "missing bottom-left border:\n{txt}");
+        assert!(txt.contains("┴"), "missing bottom join:\n{txt}");
+        assert!(txt.contains("┘"), "missing bottom-right border:\n{txt}");
+        assert!(txt.contains("Attribute"), "txt:\n{txt}");
+        assert!(txt.contains("Origin"), "txt:\n{txt}");
+        assert!(txt.contains("Built with code and data"), "txt:\n{txt}");
+        assert!(
+            !txt.contains("| :--- |"),
+            "raw markdown separator must not appear verbatim:\n{txt}"
+        );
+    }
+
+    #[test]
+    fn live_viewport_high_res_png_image_command_and_zoom_modal_work() {
+        let dir = TempDir::new().expect("tempdir");
+        let img_path = dir.path().join("sample.png");
+        let img_buf: image::RgbImage = image::ImageBuffer::from_fn(24, 12, |x, _| {
+            if x < 12 {
+                image::Rgb([220, 40, 40])
+            } else {
+                image::Rgb([40, 180, 240])
+            }
+        });
+        image::DynamicImage::ImageRgb8(img_buf)
+            .save(&img_path)
+            .expect("save sample png");
+
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        state.apply_event(&mk_event(1, EventMsg::TurnStarted));
+
+        // 1. LiveViewportUpdated with high-res PNG path records source_dims & encodes cleanly.
+        state.apply_event(&mk_event(
+            2,
+            EventMsg::LiveViewportUpdated {
+                kind: "desktop".into(),
+                title: "Desktop Screen".into(),
+                action: "screenshot".into(),
+                width: 2,
+                height: 2,
+                rgb: vec![10, 20, 30, 10, 20, 30, 10, 20, 30, 10, 20, 30],
+                image_path: Some(img_path.to_string_lossy().into_owned()),
+            },
+        ));
+        let vp = state.live_viewport.as_ref().expect("viewport");
+        assert_eq!(vp.source_dims, Some((24, 12)));
+        assert_eq!(vp.kind, LiveViewportKind::Desktop);
+        assert!(state.viewport_gfx.has_source(vp.frame_id));
+
+        // Pre-encode sidebar halfblocks protocol via `ratatui-image` and render sidebar.
+        let sb_rect = render::sidebar_viewport_image_rect(&state, 140, 44).expect("sb rect");
+        assert!(
+            state
+                .viewport_gfx
+                .encode_protocol_sync(
+                    ViewportSlot::Sidebar,
+                    vp.frame_id,
+                    sb_rect.width,
+                    sb_rect.height
+                )
+                .is_some()
+        );
+        let sb_txt = buffer_text(&render_to_buffer(&state, 140, 44));
+        assert!(sb_txt.contains("24x12"), "sb_txt:\n{sb_txt}");
+        assert!(sb_txt.contains("Ctrl+L zoom"), "sb_txt:\n{sb_txt}");
+
+        // 2. Ctrl+L opens zoom modal; Esc closes it and marks terminal clear needed.
+        state.handle_key(ctrl('l'), 140);
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::LiveViewportModal { .. })
+        ));
+        let modal_rect = render::live_viewport_modal_image_rect(140, 44).expect("modal rect");
+        let fid = state.live_viewport.as_ref().unwrap().frame_id;
+        assert!(
+            state
+                .viewport_gfx
+                .encode_protocol_sync(
+                    ViewportSlot::Modal,
+                    fid,
+                    modal_rect.width,
+                    modal_rect.height
+                )
+                .is_some()
+        );
+        let modal_txt = buffer_text(&render_to_buffer(&state, 140, 44));
+        assert!(
+            modal_txt.contains("Live Desktop — Desktop Screen"),
+            "modal:\n{modal_txt}"
+        );
+        assert!(
+            modal_txt.contains("p protocol"),
+            "modal:\n{modal_txt}"
+        );
+        assert!(
+            modal_txt.contains("+/- zoom"),
+            "modal:\n{modal_txt}"
+        );
+
+        // `p` cycles graphics protocol inside modal.
+        state.handle_key(key(KeyCode::Char('p')), 140);
+        assert_eq!(state.viewport_gfx.protocol_label(), "sixel");
+        assert!(state.needs_terminal_clear);
+
+        state.handle_key(key(KeyCode::Esc), 140);
+        assert!(state.dialog.is_none());
+        assert!(state.needs_terminal_clear);
+
+        // 3. `/image sample.png` loads relative image path into LiveViewportModal.
+        for ch in "/image sample.png".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 140);
+        }
+        state.handle_key(key(KeyCode::Enter), 140);
+        let img_vp = state.live_viewport.as_ref().expect("image viewport");
+        assert_eq!(img_vp.kind, LiveViewportKind::Image);
+        assert_eq!(img_vp.source_dims, Some((24, 12)));
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::LiveViewportModal { ref title, .. }) if title.contains("sample.png")
+        ));
+    }
+
+    #[test]
+    fn live_video_and_continuous_desktop_streaming_controls_work() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+
+        // 1. `/video demo.mp4 15` queues Video stream relative to workspace_root and opens modal.
+        for ch in "/video demo.mp4 15".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 140);
+        }
+        state.handle_key(key(KeyCode::Enter), 140);
+        assert!(state.media_stream_active);
+        assert!(!state.media_stream_paused);
+        assert_eq!(
+            state.pending_media_stream,
+            Some(media_stream::MediaStreamRequest::Video {
+                source: dir.path().join("demo.mp4").to_string_lossy().into_owned(),
+                fps: 15,
+            })
+        );
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::LiveViewportModal { ref title, .. }) if title.contains("demo.mp4")
+        ));
+
+        // 2. apply_stream_frame updates image dimensions cleanly WITHOUT forcing terminal.clear() flicker.
+        state.needs_terminal_clear = false;
+        let frame_img = image::DynamicImage::ImageRgb8(image::RgbImage::new(32, 18));
+        state.apply_stream_frame(&media_stream::StreamFrame {
+            title: "demo.mp4".into(),
+            subtitle: "demo.mp4 · frame #1 · 15fps".into(),
+            is_video: true,
+            image: std::sync::Arc::new(frame_img),
+            fps: 15,
+            frame_num: 1,
+        });
+        assert!(!state.needs_terminal_clear);
+        let vp = state.live_viewport.as_ref().expect("stream viewport");
+        assert_eq!(vp.kind, LiveViewportKind::Video);
+        assert_eq!(vp.source_dims, Some((32, 18)));
+
+        // 3. Space toggles pause/resume and `PAUSED` badge renders inside modal header.
+        state.handle_key(key(KeyCode::Char(' ')), 140);
+        assert!(state.media_stream_paused);
+        let paused_txt = buffer_text(&render_to_buffer(&state, 140, 44));
+        assert!(paused_txt.contains("PAUSED"), "paused:\n{paused_txt}");
+        assert!(
+            paused_txt.contains("Space pause/resume"),
+            "paused:\n{paused_txt}"
+        );
+
+        state.handle_key(key(KeyCode::Char(' ')), 140);
+        assert!(!state.media_stream_paused);
+
+        // 4. `s` stops the active stream and `/live screen 4` starts continuous desktop capture.
+        state.handle_key(key(KeyCode::Char('s')), 140);
+        assert!(!state.media_stream_active);
+        assert_eq!(
+            state.pending_media_stream,
+            Some(media_stream::MediaStreamRequest::Stop)
+        );
+        state.handle_key(key(KeyCode::Esc), 140);
+
+        for ch in "/live screen 4".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 140);
+        }
+        state.handle_key(key(KeyCode::Enter), 140);
+        assert!(state.media_stream_active);
+        assert_eq!(
+            state.pending_media_stream,
+            Some(media_stream::MediaStreamRequest::LiveDesktop { fps: 4 })
+        );
+    }
+
+    #[test]
+    fn sidebar_hides_session_title_step_and_companion_lines() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        let _ = state.submit_user_prompt("hello".into(), vec![]);
+        state.apply_event(&mk_event(1, EventMsg::TurnStarted));
+        state.apply_event(&mk_event(
+            2,
+            EventMsg::TurnFinished {
+                outcome: TurnOutcome::Completed,
+                usage: TokenUsage {
+                    input_tokens: 1200,
+                    output_tokens: 350,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                },
+            },
+        ));
+        let sidebar_txt = render::build_sidebar_content(&state, 38)
+            .into_iter()
+            .map(|(line, _)| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !sidebar_txt.contains("Completed · step"),
+            "sidebar must hide status/step line:\n{sidebar_txt}"
+        );
+        assert!(
+            !sidebar_txt.contains("Companion"),
+            "sidebar must hide Companion line:\n{sidebar_txt}"
+        );
+        assert!(
+            !sidebar_txt.contains("hello"),
+            "sidebar must hide session card title:\n{sidebar_txt}"
+        );
+        assert!(
+            sidebar_txt.contains("In ") && sidebar_txt.contains("Out "),
+            "sidebar must keep token stats:\n{sidebar_txt}"
+        );
+    }
+
+    #[test]
+    fn autocompact_and_background_shell_commands_emit_expected_ops() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        let submit = |state: &mut TuiState, line: &str| -> Vec<Op> {
+            for ch in line.chars() {
+                state.handle_key(key(KeyCode::Char(ch)), 140);
+            }
+            state.handle_key(key(KeyCode::Enter), 140)
+        };
+
+        assert_eq!(
+            submit(&mut state, "/autocompact off"),
+            vec![Op::SetAutoCompact {
+                enabled: false,
+                threshold_tokens: None,
+            }]
+        );
+        assert_eq!(
+            submit(&mut state, "/autocompact on"),
+            vec![Op::SetAutoCompact {
+                enabled: true,
+                threshold_tokens: None,
+            }]
+        );
+        assert_eq!(
+            submit(&mut state, "/autocompact 48k"),
+            vec![Op::SetAutoCompact {
+                enabled: true,
+                threshold_tokens: Some(48_000),
+            }]
+        );
+        assert_eq!(
+            submit(&mut state, "/bg cmd"),
+            vec![Op::BackgroundActiveTool]
+        );
+
+        // Ctrl+B with an active `shell.run` tool detaches the running shell command.
+        state.apply_event(&mk_event(1, EventMsg::TurnStarted));
+        state.apply_event(&mk_event(
+            2,
+            EventMsg::ToolCallStarted {
+                call_id: "c1".into(),
+                tool: "shell.run".into(),
+                effect_class: "process".into(),
+                summary: Some("sleep 10".into()),
+                input_preview: Some("sleep 10".into()),
+            },
+        ));
+        assert_eq!(
+            state.handle_key(ctrl('b'), 140),
+            vec![Op::BackgroundActiveTool]
+        );
+
+        // Ctrl+B without a running `shell.run` moves the active turn tab to background instead.
+        state.apply_event(&mk_event(
+            3,
+            EventMsg::ToolCallCompleted {
+                call_id: "c1".into(),
+                tool: "shell.run".into(),
+                ok: true,
+                duration_ms: 5,
+                artifact_uri: None,
+                output_preview: None,
+            },
+        ));
+        let ops = state.handle_key(ctrl('b'), 140);
+        assert!(ops.is_empty(), "expected no Op when backgrounding tab");
+        assert_eq!(state.tabs.len(), 2);
+        assert!(state.tabs[0].backgrounded);
+    }
+
+    #[test]
+    fn four_pill_permission_prompt_cycles_mod_4_and_emits_allow_always() {
+        let dir = TempDir::new().expect("tempdir");
+
+        // Quick-pick '4' and 'w' emit ApprovalDecision::AllowAlways, and all 4 pills render.
+        for trigger in ['4', 'w'] {
+            let mut s = TuiState::new(test_config(dir.path().to_path_buf()));
+            s.apply_event(&mk_event(
+                1,
+                EventMsg::ApprovalRequested {
+                    request_id: "req-always".into(),
+                    tool: "shell.run".into(),
+                    preview: "cargo check".into(),
+                },
+            ));
+            let txt = buffer_text(&render_to_buffer(&s, 100, 32));
+            assert!(txt.contains("[ Allow once ]"));
+            assert!(txt.contains("[ Allow session ]"));
+            assert!(txt.contains("[ Reject ]"));
+            assert!(txt.contains("[ Always allow ]"));
+
+            let ops = s.handle_key(key(KeyCode::Char(trigger)), 100);
+            assert_eq!(
+                ops,
+                vec![Op::Approve {
+                    request_id: "req-always".into(),
+                    decision: ApprovalDecision::AllowAlways,
+                }]
+            );
+            assert!(s.pending_approval.is_none());
+        }
+
+        // Left/Right/Tab wrap around modulo 4, and selecting pill 3 + Enter emits AllowAlways.
+        let mut s = TuiState::new(test_config(dir.path().to_path_buf()));
+        s.apply_event(&mk_event(
+            1,
+            EventMsg::ApprovalRequested {
+                request_id: "req-cycle".into(),
+                tool: "fs.write".into(),
+                preview: "write a.txt".into(),
+            },
+        ));
+        assert_eq!(s.pending_approval.as_ref().unwrap().selected_pill, 0);
+        s.handle_key(key(KeyCode::Left), 100);
+        assert_eq!(s.pending_approval.as_ref().unwrap().selected_pill, 3);
+        s.handle_key(key(KeyCode::Tab), 100);
+        assert_eq!(s.pending_approval.as_ref().unwrap().selected_pill, 0);
+        s.handle_key(key(KeyCode::Right), 100);
+        s.handle_key(key(KeyCode::Right), 100);
+        s.handle_key(key(KeyCode::Right), 100);
+        assert_eq!(s.pending_approval.as_ref().unwrap().selected_pill, 3);
+        let ops = s.handle_key(key(KeyCode::Enter), 100);
+        assert_eq!(
+            ops,
+            vec![Op::Approve {
+                request_id: "req-cycle".into(),
+                decision: ApprovalDecision::AllowAlways,
+            }]
+        );
+    }
+
+    #[test]
+    fn ask_user_requested_dialog_supports_choices_custom_input_and_esc() {
+        let dir = TempDir::new().expect("tempdir");
+
+        // 1. Renders question + choices and quick-picks choice '2' when input is empty.
+        let mut s1 = TuiState::new(test_config(dir.path().to_path_buf()));
+        s1.apply_event(&mk_event(
+            1,
+            EventMsg::AskUserRequested {
+                request_id: "ask-1".into(),
+                question: "Which database backend should we use?".into(),
+                choices: vec!["SQLite".into(), "Postgres".into()],
+            },
+        ));
+        assert!(matches!(s1.dialog, Some(DialogState::AskUser { .. })));
+        let txt = buffer_text(&render_to_buffer(&s1, 100, 32));
+        assert!(txt.contains("Which database backend should we use?"));
+        assert!(txt.contains("1. SQLite"));
+        assert!(txt.contains("2. Postgres"));
+
+        let ops = s1.handle_key(key(KeyCode::Char('2')), 100);
+        assert_eq!(
+            ops,
+            vec![Op::AnswerAskUser {
+                request_id: "ask-1".into(),
+                answer: "Postgres".into(),
+            }]
+        );
+        assert!(s1.dialog.is_none());
+
+        // 2. Navigating choices with Down/Up and submitting with Enter.
+        let mut s2 = TuiState::new(test_config(dir.path().to_path_buf()));
+        s2.apply_event(&mk_event(
+            1,
+            EventMsg::AskUserRequested {
+                request_id: "ask-2".into(),
+                question: "Pick target".into(),
+                choices: vec!["Alpha".into(), "Beta".into()],
+            },
+        ));
+        s2.handle_key(key(KeyCode::Down), 100);
+        let ops2 = s2.handle_key(key(KeyCode::Enter), 100);
+        assert_eq!(
+            ops2,
+            vec![Op::AnswerAskUser {
+                request_id: "ask-2".into(),
+                answer: "Beta".into(),
+            }]
+        );
+
+        // 3. Typing custom text (including digits when input is non-empty + Backspace) + Enter.
+        let mut s3 = TuiState::new(test_config(dir.path().to_path_buf()));
+        s3.apply_event(&mk_event(
+            1,
+            EventMsg::AskUserRequested {
+                request_id: "ask-3".into(),
+                question: "Enter port".into(),
+                choices: vec!["8080".into()],
+            },
+        ));
+        for ch in "p91x".chars() {
+            s3.handle_key(key(KeyCode::Char(ch)), 100);
+        }
+        s3.handle_key(key(KeyCode::Backspace), 100);
+        let ops3 = s3.handle_key(key(KeyCode::Enter), 100);
+        assert_eq!(
+            ops3,
+            vec![Op::AnswerAskUser {
+                request_id: "ask-3".into(),
+                answer: "p91".into(),
+            }]
+        );
+
+        // 4. Esc emits "cancelled" and closes dialog.
+        let mut s4 = TuiState::new(test_config(dir.path().to_path_buf()));
+        s4.apply_event(&mk_event(
+            1,
+            EventMsg::AskUserRequested {
+                request_id: "ask-4".into(),
+                question: "Proceed?".into(),
+                choices: vec![],
+            },
+        ));
+        let ops4 = s4.handle_key(key(KeyCode::Esc), 100);
+        assert_eq!(
+            ops4,
+            vec![Op::AnswerAskUser {
+                request_id: "ask-4".into(),
+                answer: "cancelled".into(),
+            }]
+        );
+        assert!(s4.dialog.is_none());
+    }
+
+    #[test]
+    fn attach_command_stages_renders_chip_and_emits_multimodal_prompt() {
+        let dir = TempDir::new().expect("tempdir");
+        let img_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload";
+        std::fs::write(dir.path().join("shot.png"), img_bytes).expect("write png");
+
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        for ch in "/attach shot.png".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 100);
+        }
+        let ops = state.handle_key(key(KeyCode::Enter), 100);
+        assert!(ops.is_empty());
+        assert_eq!(state.pending_images.len(), 1);
+        assert_eq!(state.pending_images[0].0, "shot.png");
+        assert_eq!(state.pending_images[0].1.media_type, "image/png");
+        assert_eq!(
+            state.pending_images[0].1.data_base64,
+            crate::clipboard::base64_encode(img_bytes)
+        );
+        assert_eq!(state.pending_images[0].1.label.as_deref(), Some("shot.png"));
+
+        let txt = buffer_text(&render_to_buffer(&state, 100, 32));
+        assert!(
+            txt.contains("[img: shot.png]"),
+            "composer missing chip:\n{txt}"
+        );
+
+        for ch in "describe this".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 100);
+        }
+        let submit_ops = state.handle_key(key(KeyCode::Enter), 100);
+        assert_eq!(
+            submit_ops,
+            vec![Op::UserPromptMultimodal {
+                text: "describe this".into(),
+                images: vec![vikram_kernel::ImageAttachment {
+                    media_type: "image/png".into(),
+                    data_base64: crate::clipboard::base64_encode(img_bytes),
+                    label: Some("shot.png".into()),
+                }],
+                delivery: vikram_kernel::DeliveryMode::Queue,
+            }]
+        );
+        assert!(state.pending_images.is_empty());
+
+        // `/attach clear` clears staged attachments.
+        for ch in "/attach shot.png".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 100);
+        }
+        state.handle_key(key(KeyCode::Enter), 100);
+        assert_eq!(state.pending_images.len(), 1);
+        for ch in "/attach clear".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 100);
+        }
+        state.handle_key(key(KeyCode::Enter), 100);
+        assert!(state.pending_images.is_empty());
+    }
+
+    #[tokio::test]
+    async fn approvals_and_memory_slash_commands_dispatch_and_render_notices() {
+        let dir = TempDir::new().expect("tempdir");
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let now = vikram_kernel::now_ms();
+        let mut rule1 = BlackboardTuple {
+            id: "approval_rule:shell.run".into(),
+            space: "approval_rules".into(),
+            kind: "tool".into(),
+            payload: Default::default(),
+            owner: "ses-test".into(),
+            expires_ms: i64::MAX as u64,
+            created_ms: now,
+        };
+        rule1.payload["tool"] = "shell.run".into();
+        rule1.payload["created_ms"] = now.into();
+        store.put_tuple(rule1).await.unwrap();
+
+        let mut rule2 = BlackboardTuple {
+            id: "approval_rule:fs.write".into(),
+            space: "approval_rules".into(),
+            kind: "tool".into(),
+            payload: Default::default(),
+            owner: "ses-test".into(),
+            expires_ms: i64::MAX as u64,
+            created_ms: now,
+        };
+        rule2.payload["tool"] = "fs.write".into();
+        rule2.payload["created_ms"] = now.into();
+        store.put_tuple(rule2).await.unwrap();
+
+        let mem_dir = dir.path().join(".vikram").join("memory");
+        std::fs::create_dir_all(mem_dir.join("projects")).unwrap();
+        std::fs::write(
+            mem_dir.join("MEMORY.md"),
+            "# Workspace Memory\nAlways run clippy with -D warnings.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mem_dir.join("projects/notes.md"),
+            "Database uses WAL mode.\n",
+        )
+        .unwrap();
+
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        let run_cmd = |state: &mut TuiState, cmd: &str| {
+            for ch in cmd.chars() {
+                state.handle_key(key(KeyCode::Char(ch)), 120);
+            }
+            state.handle_key(key(KeyCode::Enter), 120);
+        };
+
+        // /approvals lists active rules
+        run_cmd(&mut state, "/approvals");
+        assert_eq!(state.pending_approvals_op, Some(PendingApprovalsOp::List));
+        assert!(process_pending_store_ops(&mut state, &store).await.unwrap());
+        assert!(state.pending_approvals_op.is_none());
+        let last = match state.transcript.last() {
+            Some(TranscriptRow::SystemNotice { text, .. }) => text.clone(),
+            other => panic!("expected SystemNotice, got {other:?}"),
+        };
+        assert!(last.contains("shell.run") && last.contains("fs.write"));
+
+        // /approvals revoke shell.run expires only shell.run
+        run_cmd(&mut state, "/approvals revoke shell.run");
+        assert!(process_pending_store_ops(&mut state, &store).await.unwrap());
+        let remaining = store
+            .query_tuples("approval_rules", None, vikram_kernel::now_ms())
+            .await
+            .unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "approval_rule:fs.write");
+
+        // /approvals clear expires remaining rules
+        run_cmd(&mut state, "/approvals clear");
+        assert!(process_pending_store_ops(&mut state, &store).await.unwrap());
+        let after_clear = store
+            .query_tuples("approval_rules", None, vikram_kernel::now_ms())
+            .await
+            .unwrap();
+        assert!(after_clear.is_empty());
+
+        // /memory lists .md files and /memory <query> searches them
+        run_cmd(&mut state, "/memory");
+        assert_eq!(state.pending_memory_query.as_deref(), Some(""));
+        assert!(process_pending_store_ops(&mut state, &store).await.unwrap());
+        let mem_summary = match state.transcript.last() {
+            Some(TranscriptRow::SystemNotice { text, .. }) => text.clone(),
+            other => panic!("expected SystemNotice, got {other:?}"),
+        };
+        assert!(mem_summary.contains("MEMORY.md") && mem_summary.contains("projects/notes.md"));
+
+        run_cmd(&mut state, "/memory clippy");
+        assert_eq!(state.pending_memory_query.as_deref(), Some("clippy"));
+        assert!(process_pending_store_ops(&mut state, &store).await.unwrap());
+        let mem_search = match state.transcript.last() {
+            Some(TranscriptRow::SystemNotice { text, .. }) => text.clone(),
+            other => panic!("expected SystemNotice, got {other:?}"),
+        };
+        assert!(mem_search.contains("MEMORY.md:2:") && mem_search.contains("clippy"));
+    }
+
+    #[test]
+    fn wave2_format_tool_labels_cover_all_new_tools() {
+        use crate::render::format_tool_label;
+        use crate::state::ToolRowStatus;
+
+        let expected = [
+            ("ask.user", "Asked user"),
+            ("skill.create", "Created skill"),
+            ("fs.copy", "Copied"),
+            ("fs.stat", "Inspected file"),
+            ("git.checkout", "Checked out"),
+            ("media.probe", "Probed media"),
+            ("browser.scroll", "Scrolled page"),
+            ("browser.text", "Read page text"),
+            ("browser.links", "Listed links"),
+            ("browser.dom", "Inspected DOM"),
+            ("browser.tabs", "Listed tabs"),
+            ("browser.console", "Read console"),
+        ];
+        for (tool, completed_label) in expected {
+            assert_eq!(
+                format_tool_label(tool, ToolRowStatus::Completed),
+                completed_label,
+                "mismatch for {tool}"
+            );
+        }
+    }
+
+    struct MockTaskProvider {
+        tasks: std::sync::Mutex<Vec<TuiTaskItem>>,
+        tails: std::collections::HashMap<String, String>,
+    }
+
+    impl TuiTaskProvider for MockTaskProvider {
+        fn list_tasks(&self) -> Pin<Box<dyn Future<Output = Vec<TuiTaskItem>> + Send + '_>> {
+            let snapshot = self.tasks.lock().unwrap().clone();
+            Box::pin(async move { snapshot })
+        }
+
+        fn kill_task(
+            &self,
+            id: &str,
+        ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + '_>> {
+            let mut guard = self.tasks.lock().unwrap();
+            let killed = if let Some(item) = guard.iter_mut().find(|t| t.id == id && t.running) {
+                item.running = false;
+                item.exit_code = Some(-9);
+                true
+            } else {
+                false
+            };
+            Box::pin(async move { Ok(killed) })
+        }
+
+        fn read_task_tail(
+            &self,
+            id: &str,
+            max_bytes: usize,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>> {
+            let res = match self.tails.get(id) {
+                Some(text) => {
+                    let tail = if text.len() > max_bytes {
+                        text[text.len() - max_bytes..].to_owned()
+                    } else {
+                        text.clone()
+                    };
+                    Ok(tail)
+                }
+                None => Err(format!("unknown process `{id}`")),
+            };
+            Box::pin(async move { res })
+        }
+    }
+
+    #[tokio::test]
+    async fn wave3_task_manager_dialog_navigation_kill_inspect_and_close() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        let run_cmd = |state: &mut TuiState, cmd: &str| {
+            for ch in cmd.chars() {
+                state.handle_key(key(KeyCode::Char(ch)), 120);
+            }
+            state.handle_key(key(KeyCode::Enter), 120);
+        };
+
+        // 1. `/tasks` when `task_provider` is `None` shows clean notice without panicking.
+        run_cmd(&mut state, "/tasks");
+        assert_eq!(state.pending_task_op, Some(PendingTaskOp::ListAndOpen));
+        assert!(process_pending_task_op(&mut state, None).await);
+        assert!(state.dialog.is_none());
+        let unwired_txt = buffer_text(&render_to_buffer(&state, 120, 32));
+        assert!(
+            unwired_txt.contains("Background task manager not wired in this session"),
+            "unexpected unwired notice:\n{unwired_txt}"
+        );
+
+        // 2. Empty provider state renders "No background processes" and footer hints.
+        let empty_provider = MockTaskProvider {
+            tasks: std::sync::Mutex::new(Vec::new()),
+            tails: std::collections::HashMap::new(),
+        };
+        run_cmd(&mut state, "/tasks");
+        assert!(process_pending_task_op(&mut state, Some(&empty_provider)).await);
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::TaskManager { ref items, selected: 0 }) if items.is_empty()
+        ));
+        let empty_modal = buffer_text(&render_to_buffer(&state, 100, 32));
+        assert!(
+            empty_modal.contains("No background processes"),
+            "{empty_modal}"
+        );
+        assert!(
+            empty_modal.contains("↑/↓ select · Enter output · k kill · r refresh · Esc close"),
+            "{empty_modal}"
+        );
+
+        // `Esc` closes the dialog cleanly.
+        state.handle_key(key(KeyCode::Esc), 100);
+        assert!(state.dialog.is_none());
+
+        // 3. Populated provider: navigate Up/Down, refresh with 'r', kill with 'k', inspect with Enter.
+        let provider = MockTaskProvider {
+            tasks: std::sync::Mutex::new(vec![
+                TuiTaskItem {
+                    id: "proc-1".into(),
+                    command: "npm run dev -- --port 3000 --verbose-logging-extra-long-flag".into(),
+                    running: true,
+                    exit_code: None,
+                },
+                TuiTaskItem {
+                    id: "proc-2".into(),
+                    command: "cargo test --workspace".into(),
+                    running: false,
+                    exit_code: Some(0),
+                },
+            ]),
+            tails: std::collections::HashMap::from([
+                ("proc-1".into(), "listening on :3000\nready".into()),
+                ("proc-2".into(), "test result: ok. 42 passed".into()),
+            ]),
+        };
+
+        run_cmd(&mut state, "/tasks");
+        assert!(process_pending_task_op(&mut state, Some(&provider)).await);
+        let modal_txt = buffer_text(&render_to_buffer(&state, 100, 32));
+        assert!(modal_txt.contains("proc-1"), "{modal_txt}");
+        assert!(modal_txt.contains("[running]"), "{modal_txt}");
+        assert!(modal_txt.contains("proc-2"), "{modal_txt}");
+        assert!(modal_txt.contains("[exit 0]"), "{modal_txt}");
+
+        // Move Down -> selected = 1, Up -> selected = 0.
+        state.handle_key(key(KeyCode::Down), 100);
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::TaskManager { selected: 1, .. })
+        ));
+        state.handle_key(key(KeyCode::Up), 100);
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::TaskManager { selected: 0, .. })
+        ));
+
+        // 'r' queues Refresh and preserves dialog.
+        state.handle_key(key(KeyCode::Char('r')), 100);
+        assert_eq!(state.pending_task_op, Some(PendingTaskOp::Refresh));
+        assert!(process_pending_task_op(&mut state, Some(&provider)).await);
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::TaskManager { selected: 0, .. })
+        ));
+
+        // 'k' kills selected task (proc-1) and keeps/refreshes dialog.
+        state.handle_key(key(KeyCode::Char('k')), 100);
+        assert_eq!(
+            state.pending_task_op,
+            Some(PendingTaskOp::Kill("proc-1".into()))
+        );
+        assert!(process_pending_task_op(&mut state, Some(&provider)).await);
+        match &state.dialog {
+            Some(DialogState::TaskManager { items, selected }) => {
+                assert_eq!(*selected, 0);
+                assert!(!items[0].running);
+                assert_eq!(items[0].exit_code, Some(-9));
+            }
+            other => panic!("expected refreshed TaskManager, got {other:?}"),
+        }
+        let after_kill_txt = buffer_text(&render_to_buffer(&state, 100, 32));
+        assert!(after_kill_txt.contains("[exit -9]"), "{after_kill_txt}");
+
+        // Move to proc-2 and press Enter -> closes dialog, queues InspectTail, renders tail in transcript.
+        state.handle_key(key(KeyCode::Down), 100);
+        state.handle_key(key(KeyCode::Enter), 100);
+        assert!(state.dialog.is_none());
+        assert_eq!(
+            state.pending_task_op,
+            Some(PendingTaskOp::InspectTail("proc-2".into()))
+        );
+        assert!(process_pending_task_op(&mut state, Some(&provider)).await);
+        let transcript_txt = buffer_text(&render_to_buffer(&state, 100, 32));
+        assert!(
+            transcript_txt.contains("test result: ok. 42 passed"),
+            "{transcript_txt}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave3_kill_slash_command_and_palette_task_manager() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        let run_cmd = |state: &mut TuiState, cmd: &str| {
+            for ch in cmd.chars() {
+                state.handle_key(key(KeyCode::Char(ch)), 120);
+            }
+            state.handle_key(key(KeyCode::Enter), 120);
+        };
+
+        // `/kill` without id warns cleanly.
+        run_cmd(&mut state, "/kill");
+        assert!(state.pending_task_op.is_none());
+        assert!(
+            state
+                .toasts
+                .items
+                .iter()
+                .any(|t| t.message.contains("Usage: /kill <proc-id>"))
+        );
+
+        // `/kill proc-9` queues Kill and invokes provider.
+        let provider = MockTaskProvider {
+            tasks: std::sync::Mutex::new(vec![TuiTaskItem {
+                id: "proc-9".into(),
+                command: "sleep 60".into(),
+                running: true,
+                exit_code: None,
+            }]),
+            tails: std::collections::HashMap::new(),
+        };
+        run_cmd(&mut state, "/kill proc-9");
+        assert_eq!(
+            state.pending_task_op,
+            Some(PendingTaskOp::Kill("proc-9".into()))
+        );
+        assert!(process_pending_task_op(&mut state, Some(&provider)).await);
+        assert!(!provider.tasks.lock().unwrap()[0].running);
+        let notice_txt = buffer_text(&render_to_buffer(&state, 120, 32));
+        assert!(
+            notice_txt.contains("Killed background task proc-9"),
+            "{notice_txt}"
+        );
+
+        // Command palette exposes `Manage background tasks` -> queues ListAndOpen.
+        state.handle_key(ctrl('p'), 120);
+        for ch in "Manage background tasks".chars() {
+            state.handle_key(key(KeyCode::Char(ch)), 120);
+        }
+        state.handle_key(key(KeyCode::Enter), 120);
+        assert!(state.dialog.is_none());
+        assert_eq!(state.pending_task_op, Some(PendingTaskOp::ListAndOpen));
+    }
+
+    #[test]
+    fn wave3_format_tool_labels_computer_focus_and_browser_stream() {
+        use crate::render::format_tool_label;
+        use crate::state::ToolRowStatus;
+
+        assert_eq!(
+            format_tool_label("computer.focus", ToolRowStatus::Completed),
+            "Focused window"
+        );
+        assert_eq!(
+            format_tool_label("computer.focus", ToolRowStatus::Running),
+            "Focusing window"
+        );
+        assert_eq!(
+            format_tool_label("browser.stream", ToolRowStatus::Completed),
+            "Streamed browser"
+        );
+        assert_eq!(
+            format_tool_label("browser.stream", ToolRowStatus::Running),
+            "Streaming browser"
+        );
+    }
+
+    #[test]
+    fn viewport_crop_for_zoom_and_encode_key_zoom_pan_work() {
+        let mut rgb = image::RgbImage::new(200, 100);
+        for (x, y, px) in rgb.enumerate_pixels_mut() {
+            *px = image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8]);
+        }
+        let img = image::DynamicImage::ImageRgb8(rgb);
+
+        // zoom <= 1 returns full dimensions.
+        let z1 = viewport_gfx::crop_for_zoom(&img, 1, 0, 100);
+        assert_eq!((z1.width(), z1.height()), (200, 100));
+
+        // zoom = 2 crops to 100x50; pan=(0,0) samples top-left, pan=(100,100) samples bottom-right.
+        let z2_tl = viewport_gfx::crop_for_zoom(&img, 2, 0, 0);
+        assert_eq!((z2_tl.width(), z2_tl.height()), (100, 50));
+        assert_eq!(z2_tl.to_rgb8().get_pixel(0, 0).0, [0, 0, 0]);
+
+        let z2_br = viewport_gfx::crop_for_zoom(&img, 2, 100, 100);
+        assert_eq!((z2_br.width(), z2_br.height()), (100, 50));
+        assert_eq!(z2_br.to_rgb8().get_pixel(0, 0).0, [100, 50, 150]);
+
+        // zoom > 4 clamps to 4 (50x25), and small images respect min(16) clamp.
+        let z9 = viewport_gfx::crop_for_zoom(&img, 9, 50, 50);
+        assert_eq!((z9.width(), z9.height()), (50, 25));
+
+        let tiny = image::DynamicImage::ImageRgb8(image::RgbImage::new(20, 12));
+        let z_tiny = viewport_gfx::crop_for_zoom(&tiny, 4, 50, 50);
+        assert_eq!((z_tiny.width(), z_tiny.height()), (16, 12));
+
+        // ViewportGraphics invalidates cache and produces new EncodeJob when zoom/pan changes.
+        let mut gfx = ViewportGraphics::halfblocks();
+        gfx.set_source(7, img);
+        assert!(
+            gfx.encode_protocol_sync_zoomed(ViewportSlot::Modal, 7, 60, 30, 1, 50, 50)
+                .is_some()
+        );
+        assert!(
+            gfx.prepare_encode_job_zoomed(ViewportSlot::Modal, 7, 60, 30, 1, 50, 50)
+                .is_none()
+        );
+        let job_z2 = gfx
+            .prepare_encode_job_zoomed(ViewportSlot::Modal, 7, 60, 30, 2, 50, 50)
+            .expect("zoom=2 job");
+        assert_eq!(job_z2.key.zoom, 2);
+        assert_eq!(job_z2.key.pan_x, 50);
+        assert_eq!(job_z2.key.pan_y, 50);
+        gfx.store_encoded(job_z2.run().expect("run z2"));
+        assert!(
+            gfx.cached_protocol_zoomed(ViewportSlot::Modal, 7, 60, 30, 2, 50, 50)
+                .is_some()
+        );
+        let job_pan = gfx
+            .prepare_encode_job_zoomed(ViewportSlot::Modal, 7, 60, 30, 2, 65, 35)
+            .expect("pan job");
+        assert_eq!(job_pan.key.pan_x, 65);
+        assert_eq!(job_pan.key.pan_y, 35);
+    }
+
+    #[test]
+    fn sidebar_viewport_sits_directly_below_text_and_hit_test_opens_modal() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        state.apply_event(&mk_event(1, EventMsg::TurnStarted));
+        state.apply_event(&mk_event(
+            2,
+            EventMsg::LiveViewportUpdated {
+                kind: "desktop".into(),
+                title: "Screen".into(),
+                action: "inspect".into(),
+                width: 4,
+                height: 2,
+                rgb: [255u8, 0, 0].repeat(8),
+                image_path: None,
+            },
+        ));
+
+        let sb_rect = render::sidebar_viewport_image_rect(&state, 140, 44).expect("sb rect");
+        let buf = render_to_buffer(&state, 140, 44);
+        // The row immediately above `sb_rect.y` must contain the sidebar LiveViewport text (no blank gap).
+        let row_above: String = (sb_rect.x..sb_rect.x + sb_rect.width)
+            .filter_map(|x| buf.cell((x, sb_rect.y - 1)).map(|c| c.symbol().to_string()))
+            .collect();
+        assert!(
+            !row_above.trim().is_empty(),
+            "expected text immediately above vp_rect (y={}), got blank:\n{}",
+            sb_rect.y,
+            buffer_text(&buf)
+        );
+        assert!(
+            sb_rect.height <= 16 && sb_rect.height >= 12,
+            "unexpected sb_rect height: {}",
+            sb_rect.height
+        );
+
+        // Clicking inside sb_rect hits SidebarHitTarget::LiveViewport and opens LiveViewportModal.
+        let hit = render::sidebar_click_target(&state, sb_rect.x + 1, sb_rect.y + 1, 140, 44);
+        assert_eq!(hit, Some(SidebarHitTarget::LiveViewport));
+        let click = crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: sb_rect.x + 1,
+            row: sb_rect.y + 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(state.handle_mouse_with_size(click, 140, 44));
+        assert!(matches!(
+            state.dialog,
+            Some(DialogState::LiveViewportModal { .. })
+        ));
+    }
+
+    #[test]
+    fn modal_zoom_and_pan_keys_update_state_and_reset_on_close_or_new_image() {
+        let dir = TempDir::new().expect("tempdir");
+        let img_path = dir.path().join("photo.png");
+        let img_buf = image::RgbImage::from_fn(80, 40, |x, y| {
+            image::Rgb([(x * 2) as u8, (y * 4) as u8, 128])
+        });
+        image::DynamicImage::ImageRgb8(img_buf)
+            .save(&img_path)
+            .expect("save png");
+
+        let mut state = TuiState::new(test_config(dir.path().to_path_buf()));
+        state.open_image_file(&img_path.to_string_lossy(), std::time::Instant::now());
+        assert_eq!(state.viewport_zoom, 1);
+        assert_eq!((state.viewport_pan_x, state.viewport_pan_y), (50, 50));
+
+        // Panning at 1x zoom is a no-op.
+        state.handle_key(key(KeyCode::Left), 140);
+        state.handle_key(key(KeyCode::Char('l')), 140);
+        assert_eq!((state.viewport_pan_x, state.viewport_pan_y), (50, 50));
+
+        // `+` and `=` zoom up to 4x.
+        state.handle_key(key(KeyCode::Char('+')), 140);
+        assert_eq!(state.viewport_zoom, 2);
+        let fid = state.live_viewport.as_ref().unwrap().frame_id;
+        let modal_rect = render::live_viewport_modal_image_rect(140, 44).expect("modal rect");
+        assert!(
+            state
+                .viewport_gfx
+                .encode_protocol_sync_zoomed(
+                    ViewportSlot::Modal,
+                    fid,
+                    modal_rect.width,
+                    modal_rect.height,
+                    state.viewport_zoom,
+                    state.viewport_pan_x,
+                    state.viewport_pan_y,
+                )
+                .is_some()
+        );
+        let zoomed_txt = buffer_text(&render_to_buffer(&state, 140, 44));
+        assert!(
+            zoomed_txt.contains("80x40 · 2x · halfblocks"),
+            "zoomed modal header:\n{zoomed_txt}"
+        );
+
+        state.handle_key(key(KeyCode::Char('=')), 140);
+        state.handle_key(key(KeyCode::Char('+')), 140);
+        state.handle_key(key(KeyCode::Char('+')), 140);
+        assert_eq!(state.viewport_zoom, 4);
+
+        // Arrow keys and hjkl pan by 15 clamped to 0..=100.
+        state.handle_key(key(KeyCode::Left), 140);
+        assert_eq!(state.viewport_pan_x, 35);
+        state.handle_key(key(KeyCode::Char('h')), 140);
+        state.handle_key(key(KeyCode::Char('h')), 140);
+        state.handle_key(key(KeyCode::Char('h')), 140);
+        assert_eq!(state.viewport_pan_x, 0);
+        state.handle_key(key(KeyCode::Right), 140);
+        state.handle_key(key(KeyCode::Char('l')), 140);
+        assert_eq!(state.viewport_pan_x, 30);
+
+        state.handle_key(key(KeyCode::Up), 140);
+        assert_eq!(state.viewport_pan_y, 35);
+        state.handle_key(key(KeyCode::Char('k')), 140);
+        assert_eq!(state.viewport_pan_y, 20);
+        state.handle_key(key(KeyCode::Down), 140);
+        state.handle_key(key(KeyCode::Char('j')), 140);
+        assert_eq!(state.viewport_pan_y, 50);
+
+        // `-` steps down and resets pan at 1x.
+        state.handle_key(key(KeyCode::Right), 140);
+        assert_eq!(state.viewport_pan_x, 45);
+        state.handle_key(key(KeyCode::Char('-')), 140);
+        assert_eq!(state.viewport_zoom, 3);
+        state.handle_key(key(KeyCode::Char('-')), 140);
+        state.handle_key(key(KeyCode::Char('-')), 140);
+        assert_eq!(state.viewport_zoom, 1);
+        assert_eq!((state.viewport_pan_x, state.viewport_pan_y), (50, 50));
+
+        // `0` resets zoom and pan from zoomed/panned state.
+        state.handle_key(key(KeyCode::Char('+')), 140);
+        state.handle_key(key(KeyCode::Right), 140);
+        state.handle_key(key(KeyCode::Down), 140);
+        assert_eq!(state.viewport_zoom, 2);
+        assert_eq!((state.viewport_pan_x, state.viewport_pan_y), (65, 65));
+        state.handle_key(key(KeyCode::Char('0')), 140);
+        assert_eq!(state.viewport_zoom, 1);
+        assert_eq!((state.viewport_pan_x, state.viewport_pan_y), (50, 50));
+
+        // Esc resets zoom/pan on close, and /image resets zoom/pan too.
+        state.handle_key(key(KeyCode::Char('+')), 140);
+        state.handle_key(key(KeyCode::Left), 140);
+        state.handle_key(key(KeyCode::Esc), 140);
+        assert!(state.dialog.is_none());
+        assert_eq!(state.viewport_zoom, 1);
+        assert_eq!((state.viewport_pan_x, state.viewport_pan_y), (50, 50));
+
+        state.open_image_file(&img_path.to_string_lossy(), std::time::Instant::now());
+        state.handle_key(key(KeyCode::Char('+')), 140);
+        state.handle_key(key(KeyCode::Right), 140);
+        assert_eq!(state.viewport_zoom, 2);
+        assert_eq!(state.viewport_pan_x, 65);
+        state.open_image_file(&img_path.to_string_lossy(), std::time::Instant::now());
+        assert_eq!(state.viewport_zoom, 1);
+        assert_eq!((state.viewport_pan_x, state.viewport_pan_y), (50, 50));
+    }
+}

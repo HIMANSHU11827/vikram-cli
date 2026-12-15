@@ -1,0 +1,990 @@
+//! `vikram-os` entry point: unified CLI and 4-Plane daemon for VIKRAM-OS v2.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use clap::{CommandFactory, Parser, Subcommand};
+
+use vikram_loop::TurnPolicyConfig;
+use vikram_os::app::VikramOsApp;
+use vikram_os::commands;
+use vikram_os::runtime::{AppRuntime, RuntimeOptions, parse_sandbox_profile, resolve_provider};
+use vikram_os::verify::CargoCheckRunner;
+use vikram_providers::vikram_home_dir;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "vikram-os",
+    version,
+    about = "VIKRAM-OS v2 — durable Rust coding agent, bots, hives, memory, and gateway",
+    long_about = None
+)]
+struct Cli {
+    /// Workspace root the agent may read and write.
+    #[arg(long, global = true, default_value = ".")]
+    workspace: PathBuf,
+
+    /// Durable state directory (SQLite WAL, memory, artifacts). Defaults to <workspace>/.vikram.
+    #[arg(long, global = true)]
+    data_dir: Option<PathBuf>,
+
+    /// OS sandbox profile for shell tools: off | build | strict.
+    #[arg(long, global = true, default_value = "strict")]
+    sandbox: String,
+
+    /// Enable the `code.execute` Code Mode tool (runs model-written scripts).
+    #[arg(long, global = true)]
+    allow_code_mode: bool,
+
+    /// Provider backend override: openai | anthropic | nvidia.
+    #[arg(long, global = true)]
+    provider: Option<String>,
+
+    /// Route requests to a specific model (e.g. claude-sonnet-4-20250514, gpt-4o).
+    #[arg(long, global = true)]
+    model: Option<String>,
+
+    /// Override the provider API base URL (e.g. http://127.0.0.1:8080/v1).
+    #[arg(long, global = true)]
+    base_url: Option<String>,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Launch the interactive OpenCode-ditto terminal UI (default when no subcommand is given).
+    Tui,
+
+    /// Check workspace, SQLite WAL, MemFS, provider config, sandbox, and tool registry.
+    Doctor {
+        /// Create missing state directories and tighten $VIKRAM_HOME/.env permissions.
+        #[arg(long)]
+        fix: bool,
+    },
+
+    /// Run one autonomous turn and stream its output.
+    Run {
+        /// The task for the agent.
+        prompt: String,
+
+        /// Repeatable image file attachment (png, jpg, jpeg, webp, gif).
+        #[arg(long = "image")]
+        images: Vec<PathBuf>,
+
+        /// Maximum LLM steps before the turn is stopped.
+        #[arg(long, default_value_t = 24)]
+        max_steps: u32,
+
+        /// Skip the `cargo check` verification gate.
+        #[arg(long)]
+        no_verify: bool,
+    },
+
+    /// Interactive REPL with live streaming, /steer, /interrupt, /compact, /approve, /status.
+    Chat {
+        /// Maximum LLM steps per turn.
+        #[arg(long, default_value_t = 24)]
+        max_steps: u32,
+    },
+
+    /// Run one ephemeral subagent on an isolated objective.
+    Subagent {
+        /// What the subagent must accomplish.
+        objective: String,
+
+        /// Subagent name used in logs and sessions.
+        #[arg(long, default_value = "subagent")]
+        name: String,
+
+        /// Run inside an isolated git worktree.
+        #[arg(long)]
+        worktree: bool,
+
+        /// Maximum LLM steps.
+        #[arg(long, default_value_t = 16)]
+        max_steps: u32,
+    },
+
+    /// Manage permanent, reusable specialist bots.
+    Bot {
+        #[command(subcommand)]
+        cmd: BotCommand,
+    },
+
+    /// Manage collaborative hives (multi-bot / multi-agent groups).
+    Hive {
+        #[command(subcommand)]
+        cmd: HiveCommand,
+    },
+
+    /// Answer one utterance on the Plane 1 talker and print the Plane 0 decision + pet frame.
+    Presence {
+        /// What the user says.
+        utterance: String,
+
+        /// Session id the talker should address.
+        #[arg(long, default_value = "presence")]
+        session: String,
+
+        /// Optional ambient event summary to run through the Plane 0 reflex router.
+        #[arg(long)]
+        ambient: Option<String>,
+    },
+
+    /// Run a 4-phase sleep-time memory consolidation cycle.
+    Dream {
+        /// Session id whose journal should be consolidated.
+        #[arg(long, default_value = "default")]
+        session: String,
+    },
+
+    /// Start the always-on 4-Plane HTTP/SSE + MCP + A2A daemon.
+    Serve {
+        /// Listen address.
+        #[arg(long, default_value = "127.0.0.1:7720")]
+        bind: String,
+
+        /// Optional bearer token required for authenticated gateway routes.
+        #[arg(long)]
+        token: Option<String>,
+    },
+
+    /// Start the embedded dark Web UI and gateway server.
+    Web {
+        /// Listen address.
+        #[arg(long, default_value = "127.0.0.1:7890")]
+        bind: SocketAddr,
+
+        /// Optional bearer token required for authenticated gateway routes.
+        #[arg(long)]
+        token: Option<String>,
+
+        /// Open the Web UI URL in the default browser on startup.
+        #[arg(long)]
+        open: bool,
+    },
+
+    /// Serve the Agent Client Protocol over stdio (for IDEs).
+    Acp,
+
+    /// Manage durable cron, interval, and one-shot scheduled jobs.
+    Cron {
+        #[command(subcommand)]
+        cmd: CronCommand,
+    },
+
+    /// Inspect discovered SKILL.md skills.
+    Skills {
+        #[command(subcommand)]
+        cmd: SkillsCommand,
+    },
+
+    /// Inspect signed Wasm LoopHook plugins.
+    Plugins {
+        #[command(subcommand)]
+        cmd: PluginsCommand,
+    },
+
+    /// Inspect configured external MCP servers (mcp.json).
+    Mcp {
+        #[command(subcommand)]
+        cmd: McpCommand,
+    },
+
+    /// Manage built-in & custom/local LLM providers, API keys, active model, and /models discovery.
+    Provider {
+        #[command(subcommand)]
+        cmd: ProviderCommand,
+    },
+
+    /// Show aggregated token usage and turn counts across persisted sessions.
+    Usage {
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+
+    /// List or restore pre-mutation workspace file checkpoints.
+    Undo {
+        /// Specific checkpoint ID to restore (defaults to latest checkpoint).
+        #[arg(long)]
+        id: Option<String>,
+        /// List recorded checkpoints instead of restoring.
+        #[arg(long)]
+        list: bool,
+        /// Maximum checkpoints to show when using `--list`.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+
+    /// Scaffold AGENTS.md and .vikram/commands/review.md in a project directory.
+    Init {
+        /// Target directory (defaults to `--workspace`).
+        dir: Option<PathBuf>,
+    },
+
+    /// Generate shell completion scripts for vikram-os.
+    Completions {
+        /// Target shell (bash, zsh, fish, elvish, powershell).
+        shell: clap_complete::Shell,
+    },
+
+    /// Inspect and manage Plane 3 memory (MemFS & knowledge graph).
+    Memory {
+        #[command(subcommand)]
+        cmd: MemoryCommand,
+    },
+
+    /// Inspect or revoke persisted AllowAlways tool approval rules.
+    Approvals {
+        #[command(subcommand)]
+        cmd: ApprovalsCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MemoryCommand {
+    /// List MemFS files with sizes and line counts.
+    List,
+    /// Search MemFS files and the knowledge graph.
+    Search { query: String },
+    /// Remove a MemFS file by relative path.
+    Forget { target: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum ApprovalsCommand {
+    /// List active permanent tool approval rules.
+    List,
+    /// Clear all active permanent tool approval rules.
+    Clear,
+    /// Revoke the permanent approval rule for a specific tool.
+    Revoke { tool: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum CronCommand {
+    /// Add a recurring cron/interval (`*/15 * * * *`, `@every 5m`) or one-shot (`in 10m`) job.
+    Add {
+        name: String,
+        schedule: String,
+        prompt: String,
+        #[arg(long)]
+        bot: Option<String>,
+    },
+    /// List scheduled jobs.
+    List,
+    /// Remove a scheduled job by id or name.
+    Remove { id: String },
+    /// Enable a scheduled job.
+    Enable { id: String },
+    /// Disable a scheduled job.
+    Disable { id: String },
+    /// Trigger a scheduled job immediately and stream its run.
+    Run { id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum SkillsCommand {
+    /// List discovered skills.
+    List,
+    /// Show full instructions for a discovered skill.
+    Show { name: String },
+    /// Create a SKILL.md skill under .vikram/skills/ or ~/.vikram/skills/.
+    Create {
+        name: String,
+        #[arg(long)]
+        description: String,
+        #[arg(long)]
+        globs: Option<String>,
+        #[arg(long)]
+        body: Option<String>,
+        #[arg(long)]
+        global: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PluginsCommand {
+    /// List verified signed Wasm plugins and any verification warnings.
+    List,
+    /// Scaffold and Ed25519-sign a sandboxed Wasm LoopHook plugin.
+    Init {
+        name: String,
+        #[arg(long, default_value = "PreToolUse,PostToolUse")]
+        hooks: String,
+        #[arg(long)]
+        global: bool,
+    },
+    /// Verify and execute a signed Wasm plugin's first declared hook.
+    Verify { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum McpCommand {
+    /// List configured MCP servers and discovered deferred tool counts.
+    List,
+    /// Add or update a stdio or HTTP MCP server entry in mcp.json.
+    Add {
+        name: String,
+        #[arg(long)]
+        command: Option<String>,
+        #[arg(long = "arg")]
+        args: Vec<String>,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        global: bool,
+    },
+    /// Remove an MCP server entry from mcp.json.
+    Remove {
+        name: String,
+        #[arg(long)]
+        global: bool,
+    },
+    /// Invoke a tool on a configured external MCP server (`tools/call`).
+    Call {
+        server: String,
+        tool: String,
+        #[arg(long, default_value = "{}")]
+        input: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ProviderCommand {
+    /// List built-in presets and custom/local providers with key & active status.
+    List,
+    /// Add or update a custom/local OpenAI-compatible or Anthropic provider.
+    Add {
+        id: String,
+        #[arg(long)]
+        base_url: String,
+        #[arg(long, default_value = "openai")]
+        kind: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        key_env: Option<String>,
+        #[arg(long)]
+        api_key: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long = "header")]
+        headers: Vec<String>,
+    },
+    /// Remove a custom provider from providers.json.
+    Remove { id: String },
+    /// Store an API key securely in $VIKRAM_HOME/.env (0600 permissions).
+    Auth {
+        id: String,
+        #[arg(long)]
+        key: String,
+        #[arg(long)]
+        key_env: Option<String>,
+    },
+    /// Set the active provider (and optional default model) in $VIKRAM_HOME/config.json.
+    Use {
+        id: String,
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Fetch live available models from the active or specified provider's /models endpoint.
+    Models { id: Option<String> },
+}
+
+#[derive(Debug, Subcommand)]
+enum BotCommand {
+    /// List saved bots.
+    List,
+
+    /// Create or update a bot.
+    Create {
+        name: String,
+
+        /// Short role label, e.g. reviewer or devops.
+        #[arg(long, default_value = "specialist")]
+        role: String,
+
+        /// Standing instructions bound into the bot's immutable prefix.
+        #[arg(long)]
+        soul: String,
+
+        /// Preferred model for this bot.
+        #[arg(long)]
+        model: Option<String>,
+
+        /// Comma-separated allowlist of tool names (default: all core tools).
+        #[arg(long)]
+        tools: Option<String>,
+    },
+
+    /// Run a bot against an objective.
+    Run {
+        name: String,
+        objective: String,
+
+        /// Run inside an isolated git worktree.
+        #[arg(long)]
+        worktree: bool,
+
+        /// Maximum LLM steps.
+        #[arg(long, default_value_t = 16)]
+        max_steps: u32,
+    },
+
+    /// Delete a bot.
+    Delete { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum HiveCommand {
+    /// List saved hives.
+    List,
+
+    /// Create or update a hive.
+    Create {
+        name: String,
+
+        #[arg(long, default_value = "")]
+        description: String,
+
+        /// Repeatable member: `bot:<bot_name>:<role>` or `subagent:<name>:<role>`.
+        #[arg(long = "member", required = true)]
+        members: Vec<String>,
+    },
+
+    /// Show a hive definition and recent blackboard messages.
+    #[command(alias = "show")]
+    Status { name: String },
+
+    /// Execute a hive mission.
+    Run {
+        name: String,
+
+        /// Acceptance criteria handed to the adversarial verifier.
+        #[arg(long, default_value = "")]
+        acceptance: String,
+
+        /// Repeatable task: `<id>:<member_id>:<prompt>`.
+        #[arg(long = "task", required = true)]
+        tasks: Vec<String>,
+
+        /// Repeatable dependency: `<task_id>:<dep1,dep2>`.
+        #[arg(long = "after")]
+        deps: Vec<String>,
+
+        /// Branch the integrator merges verified work into.
+        #[arg(long, default_value = "vikram-hive")]
+        target_branch: String,
+
+        /// Skip the `cargo check` workspace gate before merging.
+        #[arg(long)]
+        no_verify: bool,
+    },
+}
+
+#[tokio::main]
+async fn main() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let cli = Cli::parse();
+
+    let data_dir = cli
+        .data_dir
+        .clone()
+        .unwrap_or_else(|| cli.workspace.join(".vikram"));
+
+    let sandbox = match parse_sandbox_profile(&cli.sandbox) {
+        Ok(profile) => profile,
+        Err(err) => exit_with(err),
+    };
+
+    let command = cli.command.unwrap_or(Command::Tui);
+
+    match command {
+        Command::Tui => {
+            let (provider, provider_label, model_label) = match resolve_provider(
+                cli.provider.as_deref(),
+                cli.model.as_deref(),
+                cli.base_url.as_deref(),
+            ) {
+                Ok(v) => v,
+                Err(err) => exit_with(err),
+            };
+            let swappable = std::sync::Arc::new(vikram_providers::SwappableProvider::new(provider));
+            let app = match VikramOsApp::open_with_options(
+                &cli.workspace,
+                &data_dir,
+                std::sync::Arc::clone(&swappable) as std::sync::Arc<dyn vikram_loop::Provider>,
+                sandbox,
+                cli.allow_code_mode,
+                TurnPolicyConfig::default(),
+                Some(std::sync::Arc::new(CargoCheckRunner::new())),
+            )
+            .await
+            {
+                Ok(app) => app,
+                Err(err) => exit_with(err),
+            };
+            let res =
+                commands::run_tui_swappable(&app, &provider_label, &model_label, swappable).await;
+            app.shutdown().await;
+            if let Err(err) = res {
+                exit_with(err);
+            }
+        }
+        Command::Run {
+            prompt,
+            images,
+            max_steps,
+            no_verify,
+        } => {
+            let attachments = match commands::load_image_attachments(&images) {
+                Ok(v) => v,
+                Err(err) => exit_with(err),
+            };
+            let (provider, _, _) = match resolve_provider(
+                cli.provider.as_deref(),
+                cli.model.as_deref(),
+                cli.base_url.as_deref(),
+            ) {
+                Ok(v) => v,
+                Err(err) => exit_with(err),
+            };
+            let app = match VikramOsApp::open_with_options(
+                &cli.workspace,
+                &data_dir,
+                provider,
+                sandbox,
+                cli.allow_code_mode,
+                TurnPolicyConfig::default(),
+                (!no_verify).then(|| {
+                    std::sync::Arc::new(CargoCheckRunner::new())
+                        as std::sync::Arc<dyn vikram_loop::VerifyRunner>
+                }),
+            )
+            .await
+            {
+                Ok(app) => app,
+                Err(err) => exit_with(err),
+            };
+            let res = commands::run_app_prompt_with_images(
+                &app,
+                &prompt,
+                &attachments,
+                max_steps,
+                !no_verify,
+            )
+            .await;
+            app.shutdown().await;
+            if let Err(err) = res {
+                exit_with(err);
+            }
+        }
+        Command::Chat { max_steps } => {
+            let (provider, _, _) = match resolve_provider(
+                cli.provider.as_deref(),
+                cli.model.as_deref(),
+                cli.base_url.as_deref(),
+            ) {
+                Ok(v) => v,
+                Err(err) => exit_with(err),
+            };
+            let app = match VikramOsApp::open_with_options(
+                &cli.workspace,
+                &data_dir,
+                provider,
+                sandbox,
+                cli.allow_code_mode,
+                TurnPolicyConfig::default(),
+                Some(std::sync::Arc::new(CargoCheckRunner::new())),
+            )
+            .await
+            {
+                Ok(app) => app,
+                Err(err) => exit_with(err),
+            };
+            let res = commands::chat(&app, max_steps).await;
+            app.shutdown().await;
+            if let Err(err) = res {
+                exit_with(err);
+            }
+        }
+        Command::Serve { bind, token } => {
+            let (provider, _, _) = match resolve_provider(
+                cli.provider.as_deref(),
+                cli.model.as_deref(),
+                cli.base_url.as_deref(),
+            ) {
+                Ok(v) => v,
+                Err(err) => exit_with(err),
+            };
+            let app = match VikramOsApp::open_with_options(
+                &cli.workspace,
+                &data_dir,
+                provider,
+                sandbox,
+                cli.allow_code_mode,
+                TurnPolicyConfig::default(),
+                Some(std::sync::Arc::new(CargoCheckRunner::new())),
+            )
+            .await
+            {
+                Ok(app) => app,
+                Err(err) => exit_with(err),
+            };
+            let res = commands::serve(&app, &bind, token).await;
+            app.shutdown().await;
+            if let Err(err) = res {
+                exit_with(err);
+            }
+        }
+        Command::Web { bind, token, open } => {
+            let (provider, _, _) = match resolve_provider(
+                cli.provider.as_deref(),
+                cli.model.as_deref(),
+                cli.base_url.as_deref(),
+            ) {
+                Ok(v) => v,
+                Err(err) => exit_with(err),
+            };
+            let app = match VikramOsApp::open_with_options(
+                &cli.workspace,
+                &data_dir,
+                provider,
+                sandbox,
+                cli.allow_code_mode,
+                TurnPolicyConfig::default(),
+                Some(std::sync::Arc::new(CargoCheckRunner::new())),
+            )
+            .await
+            {
+                Ok(app) => app,
+                Err(err) => exit_with(err),
+            };
+            let res = commands::web(&app, bind, token, open).await;
+            app.shutdown().await;
+            if let Err(err) = res {
+                exit_with(err);
+            }
+        }
+        Command::Acp => {
+            let (provider, _, _) = match resolve_provider(
+                cli.provider.as_deref(),
+                cli.model.as_deref(),
+                cli.base_url.as_deref(),
+            ) {
+                Ok(v) => v,
+                Err(err) => exit_with(err),
+            };
+            let app = match VikramOsApp::open_with_options(
+                &cli.workspace,
+                &data_dir,
+                provider,
+                sandbox,
+                cli.allow_code_mode,
+                TurnPolicyConfig::default(),
+                Some(std::sync::Arc::new(CargoCheckRunner::new())),
+            )
+            .await
+            {
+                Ok(app) => app,
+                Err(err) => exit_with(err),
+            };
+            let res = commands::acp(&app).await;
+            app.shutdown().await;
+            if let Err(err) = res {
+                exit_with(err);
+            }
+        }
+        Command::Cron {
+            cmd: CronCommand::Run { id },
+        } => {
+            let (provider, _, _) = match resolve_provider(
+                cli.provider.as_deref(),
+                cli.model.as_deref(),
+                cli.base_url.as_deref(),
+            ) {
+                Ok(v) => v,
+                Err(err) => exit_with(err),
+            };
+            let app = match VikramOsApp::open_with_options(
+                &cli.workspace,
+                &data_dir,
+                provider,
+                sandbox,
+                cli.allow_code_mode,
+                TurnPolicyConfig::default(),
+                Some(std::sync::Arc::new(CargoCheckRunner::new())),
+            )
+            .await
+            {
+                Ok(app) => app,
+                Err(err) => exit_with(err),
+            };
+            let res = commands::cron_run_now(&app, &id).await;
+            app.shutdown().await;
+            if let Err(err) = res {
+                exit_with(err);
+            }
+        }
+        Command::Provider { cmd } => {
+            let res = match cmd {
+                ProviderCommand::List => commands::provider_list(),
+                ProviderCommand::Add {
+                    id,
+                    base_url,
+                    kind,
+                    name,
+                    key_env,
+                    api_key,
+                    model,
+                    headers,
+                } => commands::provider_add(
+                    &id,
+                    &base_url,
+                    &kind,
+                    name.as_deref(),
+                    key_env.as_deref(),
+                    api_key.as_deref(),
+                    model.as_deref(),
+                    &headers,
+                ),
+                ProviderCommand::Remove { id } => commands::provider_remove(&id),
+                ProviderCommand::Auth { id, key, key_env } => {
+                    commands::provider_auth(&id, &key, key_env.as_deref())
+                }
+                ProviderCommand::Use { id, model } => commands::provider_use(&id, model.as_deref()),
+                ProviderCommand::Models { id } => commands::provider_models(id.as_deref()).await,
+            };
+            if let Err(err) = res {
+                exit_with(err);
+            }
+        }
+        Command::Init { dir } => {
+            let target = dir.unwrap_or(cli.workspace);
+            if let Err(err) = commands::init(&target) {
+                exit_with(err);
+            }
+        }
+        Command::Completions { shell } => {
+            commands::completions(shell, &mut Cli::command());
+        }
+        Command::Memory { cmd } => {
+            let res = match cmd {
+                MemoryCommand::List => commands::memory_list(&data_dir).await,
+                MemoryCommand::Search { query } => commands::memory_search(&data_dir, &query).await,
+                MemoryCommand::Forget { target } => {
+                    commands::memory_forget(&data_dir, &target).await
+                }
+            };
+            if let Err(err) = res {
+                exit_with(err);
+            }
+        }
+        Command::Approvals { cmd } => {
+            let res = match cmd {
+                ApprovalsCommand::List => commands::approvals_list(&data_dir).await,
+                ApprovalsCommand::Clear => commands::approvals_clear(&data_dir).await,
+                ApprovalsCommand::Revoke { tool } => {
+                    commands::approvals_revoke(&data_dir, &tool).await
+                }
+            };
+            if let Err(err) = res {
+                exit_with(err);
+            }
+        }
+        other_cmd => {
+            let pre_fixes = if matches!(&other_cmd, Command::Doctor { fix: true }) {
+                match commands::apply_doctor_fixes(&data_dir, vikram_home_dir().as_deref()) {
+                    Ok(actions) => actions,
+                    Err(err) => exit_with(err),
+                }
+            } else {
+                Vec::new()
+            };
+
+            let mut opts = RuntimeOptions::new(cli.workspace.clone(), data_dir);
+            let needs_model_override = matches!(
+                &other_cmd,
+                Command::Subagent { .. }
+                    | Command::Presence { .. }
+                    | Command::Dream { .. }
+                    | Command::Bot {
+                        cmd: BotCommand::Run { .. }
+                    }
+                    | Command::Hive {
+                        cmd: HiveCommand::Run { .. }
+                    }
+            );
+            opts.model = if needs_model_override {
+                cli.model.clone()
+            } else {
+                None
+            };
+            opts.sandbox = sandbox;
+            opts.allow_code_mode = cli.allow_code_mode;
+
+            let runtime = match AppRuntime::open(opts).await {
+                Ok(runtime) => runtime,
+                Err(err) => exit_with(err),
+            };
+
+            let result = match other_cmd {
+                Command::Doctor { .. } => commands::doctor_with_fixes(&runtime, &pre_fixes).await,
+                Command::Subagent {
+                    objective,
+                    name,
+                    worktree,
+                    max_steps,
+                } => commands::subagent(&runtime, &name, &objective, worktree, max_steps).await,
+                Command::Bot { cmd } => match cmd {
+                    BotCommand::List => commands::bot_list(&runtime).await,
+                    BotCommand::Create {
+                        name,
+                        role,
+                        soul,
+                        model,
+                        tools,
+                    } => commands::bot_create(&runtime, &name, &role, &soul, model, tools).await,
+                    BotCommand::Run {
+                        name,
+                        objective,
+                        worktree,
+                        max_steps,
+                    } => commands::bot_run(&runtime, &name, &objective, worktree, max_steps).await,
+                    BotCommand::Delete { name } => commands::bot_delete(&runtime, &name).await,
+                },
+                Command::Hive { cmd } => match cmd {
+                    HiveCommand::List => commands::hive_list(&runtime).await,
+                    HiveCommand::Create {
+                        name,
+                        description,
+                        members,
+                    } => commands::hive_create(&runtime, &name, &description, &members).await,
+                    HiveCommand::Status { name } => commands::hive_show(&runtime, &name).await,
+                    HiveCommand::Run {
+                        name,
+                        acceptance,
+                        tasks,
+                        deps,
+                        target_branch,
+                        no_verify,
+                    } => {
+                        commands::hive_run(
+                            &runtime,
+                            &name,
+                            &acceptance,
+                            &tasks,
+                            &deps,
+                            &target_branch,
+                            !no_verify,
+                        )
+                        .await
+                    }
+                },
+                Command::Presence {
+                    utterance,
+                    session,
+                    ambient,
+                } => commands::presence(&runtime, &session, &utterance, ambient.as_deref()).await,
+                Command::Dream { session } => commands::dream(&runtime, &session).await,
+                Command::Cron { cmd } => match cmd {
+                    CronCommand::Add {
+                        name,
+                        schedule,
+                        prompt,
+                        bot,
+                    } => commands::cron_add(&runtime, &name, &schedule, &prompt, bot).await,
+                    CronCommand::List => commands::cron_list(&runtime).await,
+                    CronCommand::Remove { id } => commands::cron_remove(&runtime, &id).await,
+                    CronCommand::Enable { id } => {
+                        commands::cron_set_enabled(&runtime, &id, true).await
+                    }
+                    CronCommand::Disable { id } => {
+                        commands::cron_set_enabled(&runtime, &id, false).await
+                    }
+                    CronCommand::Run { .. } => unreachable!(),
+                },
+                Command::Skills { cmd } => match cmd {
+                    SkillsCommand::List => commands::skills_list(&runtime),
+                    SkillsCommand::Show { name } => commands::skills_show(&runtime, &name),
+                    SkillsCommand::Create {
+                        name,
+                        description,
+                        globs,
+                        body,
+                        global,
+                    } => commands::skills_create(
+                        &runtime,
+                        &name,
+                        &description,
+                        globs.as_deref(),
+                        body.as_deref(),
+                        global,
+                    ),
+                },
+                Command::Plugins { cmd } => match cmd {
+                    PluginsCommand::List => commands::plugins_list(&runtime),
+                    PluginsCommand::Init {
+                        name,
+                        hooks,
+                        global,
+                    } => commands::plugins_init(&runtime, &name, &hooks, global),
+                    PluginsCommand::Verify { name } => commands::plugins_verify(&runtime, &name),
+                },
+                Command::Mcp { cmd } => match cmd {
+                    McpCommand::List => commands::mcp_list(&runtime).await,
+                    McpCommand::Add {
+                        name,
+                        command,
+                        args,
+                        url,
+                        global,
+                    } => commands::mcp_add(
+                        &runtime,
+                        &name,
+                        command.as_deref(),
+                        &args,
+                        url.as_deref(),
+                        global,
+                    ),
+                    McpCommand::Remove { name, global } => {
+                        commands::mcp_remove(&runtime, &name, global)
+                    }
+                    McpCommand::Call {
+                        server,
+                        tool,
+                        input,
+                    } => commands::mcp_call(&runtime, &server, &tool, &input).await,
+                },
+                Command::Usage { limit } => commands::usage(&runtime, limit).await,
+                Command::Undo { id, list, limit } => {
+                    commands::undo(&runtime, id.as_deref(), list, limit).await
+                }
+                Command::Provider { .. }
+                | Command::Init { .. }
+                | Command::Completions { .. }
+                | Command::Memory { .. }
+                | Command::Approvals { .. }
+                | Command::Tui
+                | Command::Run { .. }
+                | Command::Chat { .. }
+                | Command::Serve { .. }
+                | Command::Web { .. }
+                | Command::Acp => unreachable!(),
+            };
+
+            if let Err(err) = result {
+                exit_with(err);
+            }
+        }
+    }
+}
+
+fn exit_with(err: vikram_os::OsError) -> ! {
+    eprintln!("error: {err}");
+    std::process::exit(1)
+}

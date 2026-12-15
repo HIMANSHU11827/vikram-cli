@@ -1,0 +1,19 @@
+//! `vikram-os`: unified runnable CLI and 4-Plane daemon binary for VIKRAM-OS v2.
+//!
+//! The crate exposes its building blocks (`app`, `memory_tools`, `runtime`, `render`, `verify`,
+//! `commands`) so integration tests can drive the same wiring the binary uses.
+
+pub mod app;
+pub mod commands;
+pub mod cron;
+pub mod custom_commands;
+pub mod extensions;
+pub mod mcp_client;
+pub mod memory_tools;
+pub mod render;
+pub mod runtime;
+pub mod verify;
+
+pub use app::VikramOsApp;
+pub use memory_tools::{MemoryAssertTool, MemorySearchTool};
+pub use runtime::{AppRuntime, OsError, Result, RuntimeOptions};

@@ -1,0 +1,884 @@
+//! Bi-Temporal Knowledge Graph backed by a dedicated OS SQLite WAL writer thread.
+//!
+//! Tokio worker threads never perform blocking SQLite operations; all reads and
+//! writes flow through a bounded `mpsc::Sender<GraphCmd>` channel (capacity 256).
+
+use crate::skill_compiler::MIN_RUNS_FOR_QUARANTINE;
+use crate::{MemoryError, Result};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
+
+pub const GRAPH_CHANNEL_CAPACITY: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KgFact {
+    pub id: String,
+    pub subject: String,
+    pub predicate: String,
+    pub object: String,
+    pub confidence: f64,
+    pub valid_from_ms: u64,
+    pub valid_to_ms: Option<u64>,
+    pub tx_from_ms: u64,
+    pub tx_to_ms: Option<u64>,
+    pub source_uri: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillTelemetryRow {
+    pub skill_name: String,
+    pub successes: u64,
+    pub failures: u64,
+    pub quarantined: bool,
+    pub updated_ms: u64,
+}
+
+enum DbTarget {
+    File(PathBuf),
+    Memory,
+}
+
+enum GraphCmd {
+    AssertFact {
+        subject: String,
+        predicate: String,
+        object: String,
+        confidence: f64,
+        valid_from_ms: u64,
+        tx_from_ms: u64,
+        source_uri: String,
+        reply: oneshot::Sender<Result<KgFact>>,
+    },
+    QueryAt {
+        query: String,
+        as_of_valid_ms: u64,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<KgFact>>>,
+    },
+    AllHistory {
+        subject: String,
+        reply: oneshot::Sender<Result<Vec<KgFact>>>,
+    },
+    GetDreamWatermark {
+        session_id: String,
+        reply: oneshot::Sender<Result<u64>>,
+    },
+    SetDreamWatermark {
+        session_id: String,
+        last_seq: u64,
+        updated_ms: u64,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    RecordSkillTelemetry {
+        skill_name: String,
+        ok: bool,
+        updated_ms: u64,
+        reply: oneshot::Sender<Result<SkillTelemetryRow>>,
+    },
+    GetSkillTelemetry {
+        skill_name: String,
+        reply: oneshot::Sender<Result<Option<SkillTelemetryRow>>>,
+    },
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
+}
+
+/// Async handle to the Bi-Temporal Knowledge Graph actor.
+#[derive(Clone, Debug)]
+pub struct BiTemporalStore {
+    tx: mpsc::Sender<GraphCmd>,
+}
+
+impl BiTemporalStore {
+    /// Open (or create) a persistent WAL-backed Bi-Temporal Knowledge Graph at `path`.
+    pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::spawn_actor(DbTarget::File(path.as_ref().to_path_buf())).await
+    }
+
+    /// Open an ephemeral in-memory Bi-Temporal Knowledge Graph.
+    pub async fn open_in_memory() -> Result<Self> {
+        Self::spawn_actor(DbTarget::Memory).await
+    }
+
+    async fn spawn_actor(target: DbTarget) -> Result<Self> {
+        let (tx, mut rx) = mpsc::channel::<GraphCmd>(GRAPH_CHANNEL_CAPACITY);
+        let (init_tx, init_rx) = oneshot::channel::<Result<()>>();
+
+        std::thread::Builder::new()
+            .name("vikram-memory-graph".into())
+            .spawn(move || {
+                let mut conn = match open_and_migrate(target) {
+                    Ok(conn) => {
+                        let _ = init_tx.send(Ok(()));
+                        conn
+                    }
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err));
+                        return;
+                    }
+                };
+
+                while let Some(cmd) = rx.blocking_recv() {
+                    if let GraphCmd::Shutdown { reply } = cmd {
+                        let _ = reply.send(());
+                        break;
+                    }
+                    handle_command(&mut conn, cmd);
+                }
+            })?;
+
+        init_rx.await.map_err(|_| MemoryError::StoreClosed)??;
+        Ok(Self { tx })
+    }
+
+    async fn call<T>(
+        &self,
+        build: impl FnOnce(oneshot::Sender<Result<T>>) -> GraphCmd,
+    ) -> Result<T> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(build(reply_tx))
+            .await
+            .map_err(|_| MemoryError::StoreClosed)?;
+        reply_rx.await.map_err(|_| MemoryError::StoreClosed)?
+    }
+
+    /// Assert a fact into the knowledge graph, automatically invalidating any
+    /// prior active edge (`valid_to_ms IS NULL AND tx_to_ms IS NULL`) matching
+    /// `(subject, predicate)`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn assert_fact(
+        &self,
+        subject: &str,
+        predicate: &str,
+        object: &str,
+        confidence: f64,
+        valid_from_ms: u64,
+        tx_from_ms: u64,
+        source_uri: &str,
+    ) -> Result<KgFact> {
+        if subject.trim().is_empty() {
+            return Err(MemoryError::InvalidInput(
+                "fact subject must not be empty".to_owned(),
+            ));
+        }
+        if predicate.trim().is_empty() {
+            return Err(MemoryError::InvalidInput(
+                "fact predicate must not be empty".to_owned(),
+            ));
+        }
+        if !confidence.is_finite() || !(0.0..=1.0).contains(&confidence) {
+            return Err(MemoryError::InvalidInput(format!(
+                "fact confidence `{confidence}` must be finite and within [0.0, 1.0]"
+            )));
+        }
+
+        let subject = subject.to_owned();
+        let predicate = predicate.to_owned();
+        let object = object.to_owned();
+        let source_uri = source_uri.to_owned();
+
+        self.call(|reply| GraphCmd::AssertFact {
+            subject,
+            predicate,
+            object,
+            confidence,
+            valid_from_ms,
+            tx_from_ms,
+            source_uri,
+            reply,
+        })
+        .await
+    }
+
+    /// Query facts valid at `as_of_valid_ms` using hybrid FTS5 + `LIKE` fallback.
+    pub async fn query_at(
+        &self,
+        query: &str,
+        as_of_valid_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<KgFact>> {
+        let query = query.to_owned();
+        self.call(|reply| GraphCmd::QueryAt {
+            query,
+            as_of_valid_ms,
+            limit,
+            reply,
+        })
+        .await
+    }
+
+    /// Return full bi-temporal history for `subject`, including superseded edges.
+    pub async fn all_history(&self, subject: &str) -> Result<Vec<KgFact>> {
+        let subject = subject.to_owned();
+        self.call(|reply| GraphCmd::AllHistory { subject, reply })
+            .await
+    }
+
+    /// Return the last consolidated event sequence number for `session_id` (0 if none).
+    pub async fn get_dream_watermark(&self, session_id: &str) -> Result<u64> {
+        let session_id = session_id.to_owned();
+        self.call(|reply| GraphCmd::GetDreamWatermark { session_id, reply })
+            .await
+    }
+
+    /// Persist the last consolidated event sequence number for `session_id`.
+    pub async fn set_dream_watermark(
+        &self,
+        session_id: &str,
+        last_seq: u64,
+        updated_ms: u64,
+    ) -> Result<()> {
+        if session_id.trim().is_empty() {
+            return Err(MemoryError::InvalidInput(
+                "session_id must not be empty".to_owned(),
+            ));
+        }
+        let session_id = session_id.to_owned();
+        self.call(|reply| GraphCmd::SetDreamWatermark {
+            session_id,
+            last_seq,
+            updated_ms,
+            reply,
+        })
+        .await
+    }
+
+    /// Record a skill invocation outcome durably and auto-quarantine when
+    /// `failures > successes` after at least `MIN_RUNS_FOR_QUARANTINE` runs.
+    pub async fn record_skill_telemetry(
+        &self,
+        skill_name: &str,
+        ok: bool,
+        updated_ms: u64,
+    ) -> Result<SkillTelemetryRow> {
+        if skill_name.trim().is_empty() {
+            return Err(MemoryError::InvalidInput(
+                "skill_name must not be empty".to_owned(),
+            ));
+        }
+        let skill_name = skill_name.to_owned();
+        self.call(|reply| GraphCmd::RecordSkillTelemetry {
+            skill_name,
+            ok,
+            updated_ms,
+            reply,
+        })
+        .await
+    }
+
+    /// Fetch durable telemetry for `skill_name`, if recorded.
+    pub async fn get_skill_telemetry(&self, skill_name: &str) -> Result<Option<SkillTelemetryRow>> {
+        let skill_name = skill_name.to_owned();
+        self.call(|reply| GraphCmd::GetSkillTelemetry { skill_name, reply })
+            .await
+    }
+
+    /// Gracefully shut down the dedicated SQLite writer thread.
+    pub async fn shutdown(&self) -> Result<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .tx
+            .send(GraphCmd::Shutdown { reply: reply_tx })
+            .await
+            .is_err()
+        {
+            return Ok(());
+        }
+        let _ = reply_rx.await;
+        Ok(())
+    }
+}
+
+fn open_and_migrate(target: DbTarget) -> Result<Connection> {
+    let conn = match target {
+        DbTarget::File(path) => {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            Connection::open(path)?
+        }
+        DbTarget::Memory => Connection::open_in_memory()?,
+    };
+
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "busy_timeout", 5000)?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS kg_facts (
+            id TEXT PRIMARY KEY,
+            subject TEXT NOT NULL,
+            predicate TEXT NOT NULL,
+            object TEXT NOT NULL,
+            confidence REAL NOT NULL,
+            valid_from_ms INTEGER NOT NULL,
+            valid_to_ms INTEGER,
+            tx_from_ms INTEGER NOT NULL,
+            tx_to_ms INTEGER,
+            source_uri TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_kg_facts_subject_pred
+            ON kg_facts(subject, predicate, valid_to_ms, tx_to_ms);
+        CREATE INDEX IF NOT EXISTS idx_kg_facts_valid_window
+            ON kg_facts(valid_from_ms, valid_to_ms);
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS kg_facts_fts USING fts5(
+            id UNINDEXED,
+            subject,
+            predicate,
+            object
+        );
+
+        CREATE TABLE IF NOT EXISTS dream_watermarks (
+            session_id TEXT PRIMARY KEY,
+            last_seq INTEGER NOT NULL,
+            updated_ms INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS skill_telemetry (
+            skill_name TEXT PRIMARY KEY,
+            successes INTEGER NOT NULL,
+            failures INTEGER NOT NULL,
+            quarantined INTEGER NOT NULL,
+            updated_ms INTEGER NOT NULL
+        );
+        "#,
+    )?;
+
+    Ok(conn)
+}
+
+fn handle_command(conn: &mut Connection, cmd: GraphCmd) {
+    match cmd {
+        GraphCmd::AssertFact {
+            subject,
+            predicate,
+            object,
+            confidence,
+            valid_from_ms,
+            tx_from_ms,
+            source_uri,
+            reply,
+        } => {
+            let res = assert_fact_tx(
+                conn,
+                subject,
+                predicate,
+                object,
+                confidence,
+                valid_from_ms,
+                tx_from_ms,
+                source_uri,
+            );
+            let _ = reply.send(res);
+        }
+        GraphCmd::QueryAt {
+            query,
+            as_of_valid_ms,
+            limit,
+            reply,
+        } => {
+            let res = query_at_sync(conn, &query, as_of_valid_ms, limit);
+            let _ = reply.send(res);
+        }
+        GraphCmd::AllHistory { subject, reply } => {
+            let res = all_history_sync(conn, &subject);
+            let _ = reply.send(res);
+        }
+        GraphCmd::GetDreamWatermark { session_id, reply } => {
+            let res = get_dream_watermark_sync(conn, &session_id);
+            let _ = reply.send(res);
+        }
+        GraphCmd::SetDreamWatermark {
+            session_id,
+            last_seq,
+            updated_ms,
+            reply,
+        } => {
+            let res = set_dream_watermark_sync(conn, &session_id, last_seq, updated_ms);
+            let _ = reply.send(res);
+        }
+        GraphCmd::RecordSkillTelemetry {
+            skill_name,
+            ok,
+            updated_ms,
+            reply,
+        } => {
+            let res = record_skill_telemetry_tx(conn, &skill_name, ok, updated_ms);
+            let _ = reply.send(res);
+        }
+        GraphCmd::GetSkillTelemetry { skill_name, reply } => {
+            let res = get_skill_telemetry_sync(conn, &skill_name);
+            let _ = reply.send(res);
+        }
+        GraphCmd::Shutdown { .. } => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assert_fact_tx(
+    conn: &mut Connection,
+    subject: String,
+    predicate: String,
+    object: String,
+    confidence: f64,
+    valid_from_ms: u64,
+    tx_from_ms: u64,
+    source_uri: String,
+) -> Result<KgFact> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    let superseded = tx.execute(
+        "UPDATE kg_facts
+         SET valid_to_ms = ?1, tx_to_ms = ?2
+         WHERE subject = ?3 AND predicate = ?4
+           AND valid_to_ms IS NULL AND tx_to_ms IS NULL",
+        params![valid_from_ms as i64, tx_from_ms as i64, subject, predicate],
+    )?;
+
+    if superseded > 0 {
+        tracing::debug!(
+            subject = %subject,
+            predicate = %predicate,
+            superseded,
+            valid_to_ms = valid_from_ms,
+            "invalidated prior active knowledge graph edge(s)"
+        );
+    }
+
+    let id = format!("fact-{}", Uuid::new_v4());
+    tx.execute(
+        "INSERT INTO kg_facts (
+            id, subject, predicate, object, confidence,
+            valid_from_ms, valid_to_ms, tx_from_ms, tx_to_ms, source_uri
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, NULL, ?8)",
+        params![
+            id,
+            subject,
+            predicate,
+            object,
+            confidence,
+            valid_from_ms as i64,
+            tx_from_ms as i64,
+            source_uri,
+        ],
+    )?;
+
+    tx.execute(
+        "INSERT INTO kg_facts_fts (id, subject, predicate, object) VALUES (?1, ?2, ?3, ?4)",
+        params![id, subject, predicate, object],
+    )?;
+
+    tx.commit()?;
+
+    Ok(KgFact {
+        id,
+        subject,
+        predicate,
+        object,
+        confidence,
+        valid_from_ms,
+        valid_to_ms: None,
+        tx_from_ms,
+        tx_to_ms: None,
+        source_uri,
+    })
+}
+
+fn row_to_fact(row: &rusqlite::Row<'_>) -> rusqlite::Result<KgFact> {
+    let valid_from = row.get::<_, i64>(5)?;
+    let valid_to = row.get::<_, Option<i64>>(6)?;
+    let tx_from = row.get::<_, i64>(7)?;
+    let tx_to = row.get::<_, Option<i64>>(8)?;
+
+    Ok(KgFact {
+        id: row.get(0)?,
+        subject: row.get(1)?,
+        predicate: row.get(2)?,
+        object: row.get(3)?,
+        confidence: row.get(4)?,
+        valid_from_ms: valid_from.max(0) as u64,
+        valid_to_ms: valid_to.map(|v| v.max(0) as u64),
+        tx_from_ms: tx_from.max(0) as u64,
+        tx_to_ms: tx_to.map(|v| v.max(0) as u64),
+        source_uri: row.get(9)?,
+    })
+}
+
+fn escape_fts5_query(raw: &str) -> Option<String> {
+    let tokens: Vec<String> = raw
+        .split_whitespace()
+        .map(|tok| tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '_'))
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| format!("\"{}\"", tok.replace('"', "\"\"")))
+        .collect();
+
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" OR "))
+    }
+}
+
+fn escape_like_pattern(raw: &str) -> String {
+    let mut escaped = String::with_capacity(raw.len() + 4);
+    escaped.push('%');
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    escaped.push('%');
+    escaped
+}
+
+fn query_at_sync(
+    conn: &Connection,
+    query: &str,
+    as_of_valid_ms: u64,
+    limit: usize,
+) -> Result<Vec<KgFact>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+
+    let trimmed = query.trim();
+    let as_of = as_of_valid_ms as i64;
+    let limit_i64 = limit as i64;
+
+    if trimmed.is_empty() {
+        let mut stmt = conn.prepare(
+            "SELECT id, subject, predicate, object, confidence,
+                    valid_from_ms, valid_to_ms, tx_from_ms, tx_to_ms, source_uri
+             FROM kg_facts
+             WHERE valid_from_ms <= ?1
+               AND (valid_to_ms IS NULL OR valid_to_ms > ?1)
+             ORDER BY confidence DESC, valid_from_ms DESC, rowid DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![as_of, limit_i64], row_to_fact)?;
+        return rows
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(MemoryError::from);
+    }
+
+    let mut results = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    if let Some(fts_query) = escape_fts5_query(trimmed) {
+        let mut stmt = conn.prepare(
+            "SELECT f.id, f.subject, f.predicate, f.object, f.confidence,
+                    f.valid_from_ms, f.valid_to_ms, f.tx_from_ms, f.tx_to_ms, f.source_uri
+             FROM kg_facts_fts fts
+             JOIN kg_facts f ON f.id = fts.id
+             WHERE kg_facts_fts MATCH ?1
+               AND f.valid_from_ms <= ?2
+               AND (f.valid_to_ms IS NULL OR f.valid_to_ms > ?2)
+             ORDER BY bm25(kg_facts_fts) ASC, f.confidence DESC, f.valid_from_ms DESC
+             LIMIT ?3",
+        )?;
+
+        match stmt.query_map(params![fts_query, as_of, limit_i64], row_to_fact) {
+            Ok(rows) => {
+                for row in rows {
+                    let fact = row?;
+                    if seen_ids.insert(fact.id.clone()) {
+                        results.push(fact);
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "FTS5 match failed; falling back to LIKE query");
+            }
+        }
+    }
+
+    if results.len() < limit {
+        let like_pattern = escape_like_pattern(trimmed);
+        let mut stmt = conn.prepare(
+            "SELECT id, subject, predicate, object, confidence,
+                    valid_from_ms, valid_to_ms, tx_from_ms, tx_to_ms, source_uri
+             FROM kg_facts
+             WHERE valid_from_ms <= ?2
+               AND (valid_to_ms IS NULL OR valid_to_ms > ?2)
+               AND (
+                   subject LIKE ?1 ESCAPE '\\'
+                   OR predicate LIKE ?1 ESCAPE '\\'
+                   OR object LIKE ?1 ESCAPE '\\'
+               )
+             ORDER BY confidence DESC, valid_from_ms DESC, rowid DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![like_pattern, as_of, limit_i64], row_to_fact)?;
+        for row in rows {
+            let fact = row?;
+            if seen_ids.insert(fact.id.clone()) {
+                results.push(fact);
+                if results.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(results)
+}
+
+fn all_history_sync(conn: &Connection, subject: &str) -> Result<Vec<KgFact>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, subject, predicate, object, confidence,
+                valid_from_ms, valid_to_ms, tx_from_ms, tx_to_ms, source_uri
+         FROM kg_facts
+         WHERE subject = ?1
+         ORDER BY valid_from_ms ASC, tx_from_ms ASC, rowid ASC",
+    )?;
+    let rows = stmt.query_map(params![subject], row_to_fact)?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(MemoryError::from)
+}
+
+fn get_dream_watermark_sync(conn: &Connection, session_id: &str) -> Result<u64> {
+    let seq = conn
+        .query_row(
+            "SELECT last_seq FROM dream_watermarks WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    Ok(seq.map(|v| v.max(0) as u64).unwrap_or(0))
+}
+
+fn set_dream_watermark_sync(
+    conn: &Connection,
+    session_id: &str,
+    last_seq: u64,
+    updated_ms: u64,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO dream_watermarks (session_id, last_seq, updated_ms)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(session_id) DO UPDATE SET
+             last_seq = excluded.last_seq,
+             updated_ms = excluded.updated_ms",
+        params![session_id, last_seq as i64, updated_ms as i64],
+    )?;
+    Ok(())
+}
+
+fn record_skill_telemetry_tx(
+    conn: &mut Connection,
+    skill_name: &str,
+    ok: bool,
+    updated_ms: u64,
+) -> Result<SkillTelemetryRow> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let existing = tx
+        .query_row(
+            "SELECT successes, failures, quarantined
+             FROM skill_telemetry
+             WHERE skill_name = ?1",
+            params![skill_name],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let (prev_succ, prev_fail, prev_quarantined) = match existing {
+        Some((s, f, q)) => (s.max(0) as u64, f.max(0) as u64, q != 0),
+        None => (0, 0, false),
+    };
+
+    let successes = prev_succ.saturating_add(u64::from(ok));
+    let failures = prev_fail.saturating_add(u64::from(!ok));
+    let total = successes.saturating_add(failures);
+    let quarantined =
+        prev_quarantined || (total >= MIN_RUNS_FOR_QUARANTINE as u64 && failures > successes);
+
+    tx.execute(
+        "INSERT INTO skill_telemetry (skill_name, successes, failures, quarantined, updated_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(skill_name) DO UPDATE SET
+             successes = excluded.successes,
+             failures = excluded.failures,
+             quarantined = excluded.quarantined,
+             updated_ms = excluded.updated_ms",
+        params![
+            skill_name,
+            successes as i64,
+            failures as i64,
+            i64::from(quarantined),
+            updated_ms as i64,
+        ],
+    )?;
+
+    tx.commit()?;
+
+    Ok(SkillTelemetryRow {
+        skill_name: skill_name.to_owned(),
+        successes,
+        failures,
+        quarantined,
+        updated_ms,
+    })
+}
+
+fn get_skill_telemetry_sync(
+    conn: &Connection,
+    skill_name: &str,
+) -> Result<Option<SkillTelemetryRow>> {
+    conn.query_row(
+        "SELECT skill_name, successes, failures, quarantined, updated_ms
+         FROM skill_telemetry
+         WHERE skill_name = ?1",
+        params![skill_name],
+        |row| {
+            let successes = row.get::<_, i64>(1)?.max(0) as u64;
+            let failures = row.get::<_, i64>(2)?.max(0) as u64;
+            let quarantined = row.get::<_, i64>(3)? != 0;
+            let updated_ms = row.get::<_, i64>(4)?.max(0) as u64;
+            Ok(SkillTelemetryRow {
+                skill_name: row.get(0)?,
+                successes,
+                failures,
+                quarantined,
+                updated_ms,
+            })
+        },
+    )
+    .optional()
+    .map_err(MemoryError::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bi_temporal_point_in_time_query_and_history() {
+        let store = BiTemporalStore::open_in_memory().await.unwrap();
+
+        let fact_a = store
+            .assert_fact(
+                "user:himanshu",
+                "preferred_editor",
+                "neovim",
+                0.95,
+                100,
+                100,
+                "kernel://session/s1/seq/1",
+            )
+            .await
+            .unwrap();
+        assert_eq!(fact_a.valid_to_ms, None);
+        assert_eq!(fact_a.tx_to_ms, None);
+
+        let fact_b = store
+            .assert_fact(
+                "user:himanshu",
+                "preferred_editor",
+                "helix",
+                0.99,
+                200,
+                200,
+                "kernel://session/s1/seq/2",
+            )
+            .await
+            .unwrap();
+        assert_eq!(fact_b.valid_to_ms, None);
+
+        let at_150 = store.query_at("preferred_editor", 150, 10).await.unwrap();
+        assert_eq!(at_150.len(), 1);
+        assert_eq!(at_150[0].id, fact_a.id);
+        assert_eq!(at_150[0].object, "neovim");
+        assert_eq!(at_150[0].valid_to_ms, Some(200));
+
+        let at_250 = store.query_at("preferred_editor", 250, 10).await.unwrap();
+        assert_eq!(at_250.len(), 1);
+        assert_eq!(at_250[0].id, fact_b.id);
+        assert_eq!(at_250[0].object, "helix");
+        assert_eq!(at_250[0].valid_to_ms, None);
+
+        // Before valid_from returns nothing
+        let at_50 = store.query_at("preferred_editor", 50, 10).await.unwrap();
+        assert!(at_50.is_empty());
+
+        // Special characters and LIKE fallback work cleanly without FTS5 syntax errors
+        let like_fallback = store.query_at("eovi", 150, 10).await.unwrap();
+        assert_eq!(like_fallback.len(), 1);
+        assert_eq!(like_fallback[0].id, fact_a.id);
+
+        let special_query = store
+            .query_at("\"user:himanshu\" (OR)", 250, 10)
+            .await
+            .unwrap();
+        assert_eq!(special_query.len(), 1);
+        assert_eq!(special_query[0].id, fact_b.id);
+
+        let history = store.all_history("user:himanshu").await.unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].id, fact_a.id);
+        assert_eq!(history[0].valid_to_ms, Some(200));
+        assert_eq!(history[0].tx_to_ms, Some(200));
+        assert_eq!(history[1].id, fact_b.id);
+        assert_eq!(history[1].valid_to_ms, None);
+        assert_eq!(history[1].tx_to_ms, None);
+
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dream_watermarks_and_skill_telemetry_persist_across_reopen() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("kg.db");
+
+        {
+            let store = BiTemporalStore::open(&db_path).await.unwrap();
+            assert_eq!(store.get_dream_watermark("ses-1").await.unwrap(), 0);
+            store.set_dream_watermark("ses-1", 42, 1_000).await.unwrap();
+            assert_eq!(store.get_dream_watermark("ses-1").await.unwrap(), 42);
+            store.set_dream_watermark("ses-1", 84, 2_000).await.unwrap();
+            assert_eq!(store.get_dream_watermark("ses-1").await.unwrap(), 84);
+
+            assert_eq!(store.get_skill_telemetry("s1").await.unwrap(), None);
+            let r1 = store.record_skill_telemetry("s1", false, 10).await.unwrap();
+            assert_eq!(r1.failures, 1);
+            assert!(!r1.quarantined);
+            let _ = store.record_skill_telemetry("s1", false, 20).await.unwrap();
+            let _ = store.record_skill_telemetry("s1", false, 30).await.unwrap();
+            let r4 = store.record_skill_telemetry("s1", false, 40).await.unwrap();
+            assert_eq!(r4.successes, 0);
+            assert_eq!(r4.failures, 4);
+            assert!(r4.quarantined);
+
+            store.shutdown().await.unwrap();
+        }
+
+        let reopened = BiTemporalStore::open(&db_path).await.unwrap();
+        assert_eq!(reopened.get_dream_watermark("ses-1").await.unwrap(), 84);
+        let row = reopened.get_skill_telemetry("s1").await.unwrap().unwrap();
+        assert_eq!(row.successes, 0);
+        assert_eq!(row.failures, 4);
+        assert!(row.quarantined);
+        assert_eq!(row.updated_ms, 40);
+        reopened.shutdown().await.unwrap();
+    }
+}

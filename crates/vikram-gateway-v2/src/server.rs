@@ -1,0 +1,1492 @@
+//! Async Hyper 1.12 HTTP/SSE, A2A JSON-RPC 2.0, and MCP Streamable HTTP server.
+
+use crate::adapters::{
+    InboundWebhookOutcome, WebhookSecrets, constant_time_eq, verify_discord_webhook,
+    verify_generic_webhook, verify_slack_webhook, verify_telegram_webhook,
+};
+use crate::channels::{ChannelRouter, InboundMessage, NodeRegistry};
+use crate::web_ui;
+use crate::{GatewayError, Result};
+use bytes::Bytes;
+use http::{Method, Request, Response, StatusCode, header};
+use http_body::{Body, Frame};
+use http_body_util::combinators::UnsyncBoxBody;
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use tokio::net::TcpListener;
+use tokio::sync::{Mutex, Semaphore, broadcast, mpsc};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+use vikram_kernel::{
+    CapabilityLease, DeliveryMode, Event, EventBus, EventMsg, KernelError, KernelStore, Op,
+    SharedBeliefStore, Submission, TurnOutcome, now_ms,
+};
+use vikram_loop::{
+    FileStampTracker, PathLockTable, ToolContext, ToolEffectClass, ToolError, ToolRegistry,
+};
+
+const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 256;
+
+/// Authentication settings for `GatewayServer`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayAuth {
+    pub bearer_token: Option<String>,
+    pub allow_unauthenticated_loopback: bool,
+}
+
+impl Default for GatewayAuth {
+    fn default() -> Self {
+        Self {
+            bearer_token: None,
+            allow_unauthenticated_loopback: true,
+        }
+    }
+}
+
+/// Server configuration for authentication, request limits, and connection capping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayConfig {
+    pub auth: GatewayAuth,
+    pub max_body_bytes: usize,
+    pub max_concurrent_connections: usize,
+}
+
+impl Default for GatewayConfig {
+    fn default() -> Self {
+        Self {
+            auth: GatewayAuth::default(),
+            max_body_bytes: MAX_REQUEST_BODY_BYTES,
+            max_concurrent_connections: DEFAULT_MAX_CONCURRENT_CONNECTIONS,
+        }
+    }
+}
+
+type GatewayBody = UnsyncBoxBody<Bytes, GatewayError>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum A2aTaskState {
+    Submitted,
+    Working,
+    Completed,
+    Canceled,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct A2aTaskStatus {
+    pub task_id: String,
+    pub session_id: String,
+    pub state: A2aTaskState,
+    pub message: Option<String>,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+}
+
+/// Shared state passed to `GatewayServer::bind`.
+#[derive(Clone)]
+pub struct GatewayState {
+    pub bus: EventBus,
+    pub belief: SharedBeliefStore,
+    pub store: KernelStore,
+    pub registry: Arc<ToolRegistry>,
+    pub submit_tx: mpsc::Sender<Submission>,
+    pub root_lease: CapabilityLease,
+    pub workspace_root: PathBuf,
+    pub a2a_tasks: Arc<Mutex<HashMap<String, A2aTaskStatus>>>,
+    pub config: GatewayConfig,
+    pub channel_router: Arc<ChannelRouter>,
+    pub node_registry: Arc<NodeRegistry>,
+    pub mcp_lease: Option<CapabilityLease>,
+    pub webhook_secrets: WebhookSecrets,
+}
+
+impl GatewayState {
+    pub fn new(
+        bus: EventBus,
+        belief: SharedBeliefStore,
+        store: KernelStore,
+        registry: Arc<ToolRegistry>,
+        submit_tx: mpsc::Sender<Submission>,
+        root_lease: CapabilityLease,
+        workspace_root: PathBuf,
+    ) -> Self {
+        Self {
+            bus,
+            belief,
+            store,
+            registry,
+            submit_tx,
+            root_lease,
+            workspace_root,
+            a2a_tasks: Arc::new(Mutex::new(HashMap::new())),
+            config: GatewayConfig::default(),
+            channel_router: Arc::new(ChannelRouter::default()),
+            node_registry: Arc::new(NodeRegistry::new()),
+            mcp_lease: None,
+            webhook_secrets: WebhookSecrets::from_env(),
+        }
+    }
+
+    pub fn with_config(mut self, config: GatewayConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    pub fn with_auth(mut self, auth: GatewayAuth) -> Self {
+        self.config.auth = auth;
+        self
+    }
+
+    pub fn with_max_body_bytes(mut self, max_body_bytes: usize) -> Self {
+        self.config.max_body_bytes = max_body_bytes;
+        self
+    }
+
+    pub fn with_max_concurrent_connections(mut self, max_concurrent_connections: usize) -> Self {
+        self.config.max_concurrent_connections = max_concurrent_connections;
+        self
+    }
+
+    pub fn with_channel_router(mut self, channel_router: Arc<ChannelRouter>) -> Self {
+        self.channel_router = channel_router;
+        self
+    }
+
+    pub fn with_node_registry(mut self, node_registry: Arc<NodeRegistry>) -> Self {
+        self.node_registry = node_registry;
+        self
+    }
+
+    pub fn with_mcp_lease(mut self, lease: CapabilityLease) -> Self {
+        self.mcp_lease = Some(lease);
+        self
+    }
+
+    pub fn with_webhook_secrets(mut self, secrets: WebhookSecrets) -> Self {
+        self.webhook_secrets = secrets;
+        self
+    }
+}
+
+#[derive(Clone)]
+struct ServerContext {
+    state: GatewayState,
+    locks: Arc<PathLockTable>,
+    stamps: Arc<FileStampTracker>,
+    cancel: CancellationToken,
+}
+
+/// Handle to a running `GatewayServer` instance.
+pub struct GatewayHandle {
+    local_addr: SocketAddr,
+    cancel: CancellationToken,
+    join: Option<JoinHandle<()>>,
+    tracker_join: Option<JoinHandle<()>>,
+}
+
+impl GatewayHandle {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
+    pub async fn shutdown(mut self) {
+        self.cancel.cancel();
+        if let Some(join) = self.join.take() {
+            let _ = join.await;
+        }
+        if let Some(tracker_join) = self.tracker_join.take() {
+            let _ = tracker_join.await;
+        }
+    }
+}
+
+impl Drop for GatewayHandle {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+/// Protocol-first async HTTP/SSE, A2A, and MCP server powered by Tokio + Hyper 1.12.
+pub struct GatewayServer;
+
+impl GatewayServer {
+    pub async fn bind(addr: SocketAddr, state: GatewayState) -> Result<GatewayHandle> {
+        let has_token = state
+            .config
+            .auth
+            .bearer_token
+            .as_deref()
+            .is_some_and(|t| !t.is_empty());
+
+        if !has_token {
+            if !addr.ip().is_loopback() {
+                return Err(GatewayError::AuthRequired(format!(
+                    "refusing to bind non-loopback address {addr} without bearer_token"
+                )));
+            }
+            if !state.config.auth.allow_unauthenticated_loopback {
+                return Err(GatewayError::AuthRequired(format!(
+                    "refusing to bind {addr} without bearer_token when allow_unauthenticated_loopback is false"
+                )));
+            }
+        }
+
+        let listener = TcpListener::bind(addr).await?;
+        let local_addr = listener.local_addr()?;
+        let cancel = CancellationToken::new();
+
+        let bus_rx = state.bus.subscribe();
+        let tracker_join = tokio::spawn(run_a2a_event_tracker(
+            bus_rx,
+            state.a2a_tasks.clone(),
+            cancel.clone(),
+        ));
+
+        let conn_semaphore = Arc::new(Semaphore::new(
+            state.config.max_concurrent_connections.max(1),
+        ));
+        let ctx = ServerContext {
+            state,
+            locks: Arc::new(PathLockTable::new()),
+            stamps: Arc::new(FileStampTracker::new()),
+            cancel: cancel.clone(),
+        };
+
+        info!(%local_addr, "vikram-gateway-v2 listening");
+        let join = tokio::spawn(run_accept_loop(listener, ctx, conn_semaphore));
+
+        Ok(GatewayHandle {
+            local_addr,
+            cancel,
+            join: Some(join),
+            tracker_join: Some(tracker_join),
+        })
+    }
+
+    pub async fn bind_with_config(
+        addr: SocketAddr,
+        mut state: GatewayState,
+        config: GatewayConfig,
+    ) -> Result<GatewayHandle> {
+        state.config = config;
+        Self::bind(addr, state).await
+    }
+}
+
+async fn run_accept_loop(
+    listener: TcpListener,
+    ctx: ServerContext,
+    conn_semaphore: Arc<Semaphore>,
+) {
+    loop {
+        let permit = tokio::select! {
+            _ = ctx.cancel.cancelled() => {
+                debug!("gateway accept loop shutting down");
+                break;
+            }
+            res = conn_semaphore.clone().acquire_owned() => match res {
+                Ok(permit) => permit,
+                Err(_) => break,
+            },
+        };
+
+        let accepted = tokio::select! {
+            _ = ctx.cancel.cancelled() => {
+                drop(permit);
+                debug!("gateway accept loop shutting down");
+                break;
+            }
+            res = listener.accept() => res,
+        };
+
+        let (stream, peer_addr) = match accepted {
+            Ok(pair) => pair,
+            Err(err) => {
+                warn!(error = %err, "gateway tcp accept failed");
+                continue;
+            }
+        };
+
+        let conn_ctx = ctx.clone();
+        let conn_cancel = ctx.cancel.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let io = TokioIo::new(stream);
+            let service = service_fn(move |req| {
+                let req_ctx = conn_ctx.clone();
+                async move { handle_http_request(req, req_ctx).await }
+            });
+
+            let mut conn = std::pin::pin!(http1::Builder::new().serve_connection(io, service));
+            tokio::select! {
+                res = conn.as_mut() => {
+                    if let Err(err) = res {
+                        debug!(%peer_addr, error = %err, "http connection closed with error");
+                    }
+                }
+                _ = conn_cancel.cancelled() => {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = conn.await;
+                }
+            }
+        });
+    }
+}
+
+async fn handle_http_request(
+    req: Request<Incoming>,
+    ctx: ServerContext,
+) -> std::result::Result<Response<GatewayBody>, GatewayError> {
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+    let query = req.uri().query().map(str::to_owned);
+
+    let is_public = matches!(
+        (&method, path.as_str()),
+        (&Method::GET, "/")
+            | (&Method::GET, "/web")
+            | (&Method::GET, "/health")
+            | (&Method::GET, "/.well-known/agent-card.json")
+    );
+    let is_webhook = matches!(
+        (&method, path.as_str()),
+        (&Method::POST, "/webhooks/telegram")
+            | (&Method::POST, "/webhooks/slack")
+            | (&Method::POST, "/webhooks/discord")
+            | (&Method::POST, "/webhooks/generic")
+    );
+    if !is_public && !is_webhook && !is_request_authorized(&req, &ctx.state.config.auth) {
+        return Ok(json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "unauthorized" }),
+        ));
+    }
+
+    let resp = match (method, path.as_str()) {
+        (Method::GET, "/") | (Method::GET, "/web") => handle_web_ui(),
+        (Method::GET, "/health") => handle_health(&ctx),
+        (Method::GET, "/.well-known/agent-card.json") => handle_agent_card(),
+        (Method::GET, "/v2/sessions") => handle_sessions(&ctx).await,
+        (Method::POST, "/v2/submit") => handle_submit(req, &ctx).await,
+        (Method::GET, "/v2/events") => handle_events(query.as_deref(), &ctx),
+        (Method::POST, "/a2a") => handle_a2a(req, &ctx).await,
+        (Method::POST, "/mcp") => handle_mcp(req, &ctx).await,
+        (Method::POST, "/v2/nodes/register") => handle_nodes_register(req, &ctx).await,
+        (Method::POST, "/v2/nodes/challenge") => handle_nodes_challenge(req, &ctx).await,
+        (Method::POST, "/v2/nodes/verify") => handle_nodes_verify(req, &ctx).await,
+        (Method::POST, "/v2/channels/inbound") => handle_channels_inbound(req, &ctx).await,
+        (Method::POST, "/webhooks/telegram") => {
+            handle_webhook(WebhookPlatform::Telegram, req, &ctx).await
+        }
+        (Method::POST, "/webhooks/slack") => {
+            handle_webhook(WebhookPlatform::Slack, req, &ctx).await
+        }
+        (Method::POST, "/webhooks/discord") => {
+            handle_webhook(WebhookPlatform::Discord, req, &ctx).await
+        }
+        (Method::POST, "/webhooks/generic") => {
+            handle_webhook(WebhookPlatform::Generic, req, &ctx).await
+        }
+        _ => json_response(
+            StatusCode::NOT_FOUND,
+            &json!({ "error": format!("route `{path}` not found") }),
+        ),
+    };
+
+    Ok(resp)
+}
+
+fn is_request_authorized<B>(req: &Request<B>, auth: &GatewayAuth) -> bool {
+    match auth.bearer_token.as_deref() {
+        Some(expected) if !expected.is_empty() => {
+            let Some(raw) = req
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return false;
+            };
+            if raw.len() < 7 || !raw[..7].eq_ignore_ascii_case("bearer ") {
+                return false;
+            }
+            let provided = &raw[7..];
+            constant_time_eq(provided.as_bytes(), expected.as_bytes())
+        }
+        Some(_) => false,
+        None => auth.allow_unauthenticated_loopback,
+    }
+}
+
+fn handle_web_ui() -> Response<GatewayBody> {
+    html_response(StatusCode::OK, web_ui::INDEX_HTML)
+}
+
+async fn handle_sessions(ctx: &ServerContext) -> Response<GatewayBody> {
+    match ctx.state.store.list_sessions(50).await {
+        Ok(sessions) => json_response(StatusCode::OK, &json!({ "sessions": sessions })),
+        Err(err) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "error": err.to_string() }),
+        ),
+    }
+}
+
+fn handle_health(ctx: &ServerContext) -> Response<GatewayBody> {
+    let belief_version = ctx.state.belief.load().version;
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "belief_version": belief_version,
+        }),
+    )
+}
+
+async fn handle_submit(req: Request<Incoming>, ctx: &ServerContext) -> Response<GatewayBody> {
+    let body = match read_json_body::<Submission>(req, ctx.state.config.max_body_bytes).await {
+        Ok(sub) => sub,
+        Err((status, msg)) => return json_response(status, &json!({ "error": msg })),
+    };
+
+    let id = body.id.clone();
+    let session_id = body.session_id.clone();
+    let epoch = body.epoch;
+
+    if ctx.state.submit_tx.send(body).await.is_err() {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "error": "submission channel closed" }),
+        );
+    }
+
+    json_response(
+        StatusCode::ACCEPTED,
+        &json!({
+            "accepted": true,
+            "id": id,
+            "session_id": session_id,
+            "epoch": epoch,
+        }),
+    )
+}
+
+fn handle_events(query: Option<&str>, ctx: &ServerContext) -> Response<GatewayBody> {
+    let session_filter = query.and_then(|q| {
+        q.split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            if percent_decode_query(k) != "session_id" {
+                return None;
+            }
+            let decoded = percent_decode_query(v);
+            (!decoded.is_empty()).then_some(decoded)
+        })
+    });
+
+    let rx = ctx.state.bus.subscribe();
+    let body = SseEventBody::new(rx, ctx.cancel.clone(), session_filter).boxed_unsync();
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::CONNECTION, "keep-alive")
+        .body(body)
+        .unwrap_or_else(|_| {
+            json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({ "error": "failed to build sse response" }),
+            )
+        })
+}
+
+fn handle_agent_card() -> Response<GatewayBody> {
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "name": "vikram",
+            "description": "Vikram durable System 1/System 2 agent runtime",
+            "version": env!("CARGO_PKG_VERSION"),
+            "capabilities": {
+                "streaming": true,
+                "pushNotifications": false,
+                "stateTransitionHistory": true,
+            },
+            "endpoints": {
+                "a2a": "/a2a",
+                "mcp": "/mcp",
+                "events": "/v2/events",
+                "submit": "/v2/submit",
+                "health": "/health",
+            }
+        }),
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct JsonRpcRequest {
+    jsonrpc: Option<String>,
+    #[serde(default)]
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+async fn handle_a2a(req: Request<Incoming>, ctx: &ServerContext) -> Response<GatewayBody> {
+    let rpc = match read_jsonrpc_request(req, ctx.state.config.max_body_bytes).await {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+
+    let id = rpc.id.unwrap_or(Value::Null);
+    if rpc.jsonrpc.as_deref() != Some("2.0") {
+        return jsonrpc_error(id, -32600, "invalid request: jsonrpc must be \"2.0\"");
+    }
+
+    match rpc.method.as_str() {
+        "message/send" | "tasks/send" => handle_a2a_send(id, &rpc.params, ctx).await,
+        "tasks/get" => handle_a2a_get(id, &rpc.params, ctx).await,
+        "tasks/list" => handle_a2a_list(id, &rpc.params, ctx).await,
+        "tasks/cancel" => handle_a2a_cancel(id, &rpc.params, ctx).await,
+        other => jsonrpc_error(id, -32601, &format!("method not found: {other}")),
+    }
+}
+
+fn is_terminal_a2a_state(state: A2aTaskState) -> bool {
+    matches!(
+        state,
+        A2aTaskState::Completed | A2aTaskState::Canceled | A2aTaskState::Failed
+    )
+}
+
+async fn run_a2a_event_tracker(
+    mut rx: broadcast::Receiver<Event>,
+    a2a_tasks: Arc<Mutex<HashMap<String, A2aTaskStatus>>>,
+    cancel: CancellationToken,
+) {
+    loop {
+        let recv_res = tokio::select! {
+            _ = cancel.cancelled() => break,
+            res = rx.recv() => res,
+        };
+
+        let event = match recv_res {
+            Ok(event) => event,
+            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                warn!(skipped, "A2A event tracker lagged behind EventBus");
+                continue;
+            }
+            Err(broadcast::error::RecvError::Closed) => break,
+        };
+
+        let mut tasks = a2a_tasks.lock().await;
+        let ts = now_ms();
+        for task in tasks.values_mut() {
+            if task.session_id != event.session_id || is_terminal_a2a_state(task.state) {
+                continue;
+            }
+            match &event.msg {
+                EventMsg::TurnStarted | EventMsg::StepStarted { .. } => {
+                    if task.state == A2aTaskState::Submitted {
+                        task.state = A2aTaskState::Working;
+                        task.message = Some("task working".to_owned());
+                        task.updated_ms = ts;
+                    }
+                }
+                EventMsg::TurnFinished { outcome, .. } => {
+                    let (next_state, msg) = match outcome {
+                        TurnOutcome::Completed => {
+                            (A2aTaskState::Completed, "task completed".to_owned())
+                        }
+                        TurnOutcome::Cancelled => {
+                            (A2aTaskState::Canceled, "task canceled".to_owned())
+                        }
+                        TurnOutcome::BudgetExhausted { reason } => {
+                            (A2aTaskState::Failed, format!("budget exhausted: {reason}"))
+                        }
+                        TurnOutcome::Refused => (A2aTaskState::Failed, "task refused".to_owned()),
+                        TurnOutcome::Failed { error } => (A2aTaskState::Failed, error.clone()),
+                    };
+                    task.state = next_state;
+                    task.message = Some(msg);
+                    task.updated_ms = ts;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+async fn handle_a2a_send(id: Value, params: &Value, ctx: &ServerContext) -> Response<GatewayBody> {
+    let task_id = params
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("a2a-{}", Uuid::new_v4()));
+    let session_id = params
+        .get("sessionId")
+        .or_else(|| params.get("session_id"))
+        .or_else(|| params.get("contextId"))
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| task_id.clone());
+
+    let Some(text) = extract_a2a_text(params) else {
+        return jsonrpc_error(
+            id,
+            -32602,
+            "missing text in params.message.parts or params.text",
+        );
+    };
+
+    let sub = Submission {
+        id: format!("sub-{}", Uuid::new_v4()),
+        session_id: session_id.clone(),
+        epoch: 0,
+        op: Op::UserPrompt {
+            text,
+            delivery: DeliveryMode::Queue,
+        },
+    };
+
+    if ctx.state.submit_tx.send(sub).await.is_err() {
+        return jsonrpc_error(id, -32000, "submission channel closed");
+    }
+
+    let ts = now_ms();
+    let status = A2aTaskStatus {
+        task_id: task_id.clone(),
+        session_id: session_id.clone(),
+        state: A2aTaskState::Submitted,
+        message: Some("task submitted".to_owned()),
+        created_ms: ts,
+        updated_ms: ts,
+    };
+
+    {
+        let mut tasks = ctx.state.a2a_tasks.lock().await;
+        tasks.insert(task_id.clone(), status.clone());
+    }
+
+    jsonrpc_result(id, a2a_task_payload(&status))
+}
+
+async fn handle_a2a_get(id: Value, params: &Value, ctx: &ServerContext) -> Response<GatewayBody> {
+    let Some(task_id) = params
+        .get("id")
+        .or_else(|| params.get("task_id"))
+        .and_then(|v| v.as_str())
+    else {
+        return jsonrpc_error(id, -32602, "missing string field `id`");
+    };
+
+    let tasks = ctx.state.a2a_tasks.lock().await;
+    let Some(status) = tasks.get(task_id) else {
+        return jsonrpc_error(id, -32004, &format!("task `{task_id}` not found"));
+    };
+
+    jsonrpc_result(id, a2a_task_payload(status))
+}
+
+async fn handle_a2a_list(id: Value, params: &Value, ctx: &ServerContext) -> Response<GatewayBody> {
+    let session_filter = params
+        .get("sessionId")
+        .or_else(|| params.get("session_id"))
+        .and_then(|v| v.as_str());
+
+    let tasks = ctx.state.a2a_tasks.lock().await;
+    let mut matching: Vec<&A2aTaskStatus> = tasks
+        .values()
+        .filter(|t| session_filter.is_none_or(|s| t.session_id == s))
+        .collect();
+    matching.sort_by(|a, b| {
+        a.created_ms
+            .cmp(&b.created_ms)
+            .then_with(|| a.task_id.cmp(&b.task_id))
+    });
+
+    let payload: Vec<Value> = matching.into_iter().map(a2a_task_payload).collect();
+    jsonrpc_result(id, json!({ "tasks": payload }))
+}
+
+async fn handle_a2a_cancel(
+    id: Value,
+    params: &Value,
+    ctx: &ServerContext,
+) -> Response<GatewayBody> {
+    let Some(task_id) = params
+        .get("id")
+        .or_else(|| params.get("task_id"))
+        .and_then(|v| v.as_str())
+    else {
+        return jsonrpc_error(id, -32602, "missing string field `id`");
+    };
+
+    let session_id = {
+        let tasks = ctx.state.a2a_tasks.lock().await;
+        let Some(existing) = tasks.get(task_id) else {
+            return jsonrpc_error(id, -32004, &format!("task `{task_id}` not found"));
+        };
+        if is_terminal_a2a_state(existing.state) {
+            return jsonrpc_error(
+                id,
+                -32002,
+                &format!("task `{task_id}` is already in terminal state"),
+            );
+        }
+        existing.session_id.clone()
+    };
+
+    let sub = Submission {
+        id: format!("sub-{}", Uuid::new_v4()),
+        session_id,
+        epoch: 0,
+        op: Op::Interrupt,
+    };
+    if ctx.state.submit_tx.send(sub).await.is_err() {
+        return jsonrpc_error(id, -32000, "submission channel closed");
+    }
+
+    let updated = {
+        let mut tasks = ctx.state.a2a_tasks.lock().await;
+        let Some(task) = tasks.get_mut(task_id) else {
+            return jsonrpc_error(id, -32004, &format!("task `{task_id}` not found"));
+        };
+        if is_terminal_a2a_state(task.state) {
+            return jsonrpc_error(
+                id,
+                -32002,
+                &format!("task `{task_id}` is already in terminal state"),
+            );
+        }
+        task.state = A2aTaskState::Canceled;
+        task.message = Some("task canceled".to_owned());
+        task.updated_ms = now_ms();
+        task.clone()
+    };
+
+    jsonrpc_result(id, a2a_task_payload(&updated))
+}
+
+fn a2a_task_payload(task: &A2aTaskStatus) -> Value {
+    json!({
+        "id": task.task_id,
+        "sessionId": task.session_id,
+        "status": {
+            "state": task.state,
+            "message": task.message,
+        },
+        "task": task,
+    })
+}
+
+fn extract_a2a_text(params: &Value) -> Option<String> {
+    if let Some(msg) = params.get("message") {
+        if let Some(parts) = msg.get("parts").and_then(|p| p.as_array()) {
+            let texts: Vec<&str> = parts
+                .iter()
+                .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
+                .collect();
+            if !texts.is_empty() {
+                return Some(texts.join("\n"));
+            }
+        }
+        if let Some(text) = msg.get("text").and_then(|t| t.as_str()) {
+            return Some(text.to_owned());
+        }
+    }
+    params
+        .get("text")
+        .and_then(|t| t.as_str())
+        .map(str::to_owned)
+}
+
+async fn handle_mcp(req: Request<Incoming>, ctx: &ServerContext) -> Response<GatewayBody> {
+    let rpc = match read_jsonrpc_request(req, ctx.state.config.max_body_bytes).await {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+
+    let is_notification = rpc.id.is_none();
+    let id = rpc.id.unwrap_or(Value::Null);
+    if rpc.jsonrpc.as_deref() != Some("2.0") {
+        return jsonrpc_error(id, -32600, "invalid request: jsonrpc must be \"2.0\"");
+    }
+
+    let base_lease = ctx
+        .state
+        .mcp_lease
+        .as_ref()
+        .unwrap_or(&ctx.state.root_lease);
+
+    match rpc.method.as_str() {
+        "initialize" => jsonrpc_result(
+            id,
+            json!({
+                "protocolVersion": "2025-03-26",
+                "capabilities": {
+                    "tools": { "listChanged": false },
+                },
+                "serverInfo": {
+                    "name": "vikram-gateway-v2",
+                    "version": env!("CARGO_PKG_VERSION"),
+                }
+            }),
+        ),
+        "notifications/initialized" => {
+            if is_notification {
+                empty_response(StatusCode::ACCEPTED)
+            } else {
+                jsonrpc_result(id, Value::Null)
+            }
+        }
+        "tools/list" => {
+            let tools: Vec<Value> = ctx
+                .state
+                .registry
+                .active_tool_specs()
+                .into_iter()
+                .filter(|spec| base_lease.allows_tool(&spec.name))
+                .map(|spec| {
+                    json!({
+                        "name": spec.name,
+                        "description": spec.description,
+                        "inputSchema": spec.input_schema,
+                    })
+                })
+                .collect();
+            jsonrpc_result(id, json!({ "tools": tools }))
+        }
+        "tools/call" => handle_mcp_tool_call(id, &rpc.params, ctx).await,
+        other => jsonrpc_error(id, -32601, &format!("method not found: {other}")),
+    }
+}
+
+async fn handle_mcp_tool_call(
+    id: Value,
+    params: &Value,
+    ctx: &ServerContext,
+) -> Response<GatewayBody> {
+    let Some(tool_name) = params.get("name").and_then(|v| v.as_str()) else {
+        return jsonrpc_error(id, -32602, "missing string field `name`");
+    };
+
+    let base_lease = ctx
+        .state
+        .mcp_lease
+        .as_ref()
+        .unwrap_or(&ctx.state.root_lease);
+
+    if base_lease.is_expired(now_ms()) {
+        return jsonrpc_error(id, -32003, "capability lease expired");
+    }
+    if !base_lease.allows_tool(tool_name) {
+        return jsonrpc_error(
+            id,
+            -32003,
+            &format!("tool `{tool_name}` denied by capability lease"),
+        );
+    }
+
+    let Some(tool) = ctx.state.registry.get(tool_name) else {
+        return jsonrpc_error(id, -32602, &format!("unknown tool `{tool_name}`"));
+    };
+
+    let arguments = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    let is_default_read_only = ctx.state.mcp_lease.is_none();
+    if is_default_read_only && tool.effect_class(&arguments) == ToolEffectClass::Mutating {
+        return jsonrpc_error(
+            id,
+            -32003,
+            &format!("mutating tool `{tool_name}` denied under read-only MCP lease"),
+        );
+    }
+
+    let scoped_tools = HashSet::from([tool_name.to_owned()]);
+    let req_roots: Option<&[PathBuf]> = if is_default_read_only {
+        Some(&[])
+    } else {
+        None
+    };
+    let req_network = if is_default_read_only {
+        false
+    } else {
+        base_lease.allow_network
+    };
+    let attenuated_lease = match base_lease.narrow(
+        Some(&scoped_tools),
+        req_roots,
+        req_network,
+        base_lease.expires_at_ms,
+        0,
+    ) {
+        Ok(lease) => lease,
+        Err(err) => return jsonrpc_error(id, -32003, &err.to_string()),
+    };
+
+    let session_id = params
+        .get("_meta")
+        .and_then(|m| m.get("session_id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("mcp-default")
+        .to_owned();
+
+    let tool_ctx = ToolContext {
+        session_id,
+        step_seq: 0,
+        workspace_root: ctx.state.workspace_root.clone(),
+        cancel: ctx.cancel.child_token(),
+        store: ctx.state.store.clone(),
+        locks: ctx.locks.clone(),
+        stamps: ctx.stamps.clone(),
+        lease: attenuated_lease,
+        pre_approved: false,
+    };
+
+    match tool.execute(arguments, tool_ctx).await {
+        Ok(output) => jsonrpc_result(
+            id,
+            json!({
+                "content": [
+                    { "type": "text", "text": output.text }
+                ],
+                "isError": output.is_error,
+            }),
+        ),
+        Err(ToolError::CapabilityDenied(msg)) => jsonrpc_error(id, -32003, &msg),
+        Err(ToolError::InvalidArguments(msg)) => jsonrpc_error(id, -32602, &msg),
+        Err(err) => jsonrpc_result(
+            id,
+            json!({
+                "content": [
+                    { "type": "text", "text": err.to_string() }
+                ],
+                "isError": true,
+            }),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct NodeRegisterRequest {
+    node_id: String,
+    pubkey_b64: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct NodeChallengeRequest {
+    node_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct NodeVerifyRequest {
+    node_id: String,
+    nonce: String,
+    sig_b64: String,
+}
+
+async fn handle_nodes_register(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+) -> Response<GatewayBody> {
+    let body =
+        match read_json_body::<NodeRegisterRequest>(req, ctx.state.config.max_body_bytes).await {
+            Ok(v) => v,
+            Err((status, msg)) => return json_response(status, &json!({ "error": msg })),
+        };
+
+    match ctx
+        .state
+        .node_registry
+        .register_node(&body.node_id, &body.pubkey_b64)
+    {
+        Ok(()) => {
+            let record = ctx.state.node_registry.get_node(&body.node_id);
+            json_response(
+                StatusCode::OK,
+                &json!({
+                    "registered": true,
+                    "node": record,
+                }),
+            )
+        }
+        Err(GatewayError::NodeAuth(msg)) if msg.contains("already paired") => {
+            json_response(StatusCode::CONFLICT, &json!({ "error": msg }))
+        }
+        Err(err) => json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": err.to_string() }),
+        ),
+    }
+}
+
+async fn handle_nodes_challenge(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+) -> Response<GatewayBody> {
+    let body =
+        match read_json_body::<NodeChallengeRequest>(req, ctx.state.config.max_body_bytes).await {
+            Ok(v) => v,
+            Err((status, msg)) => return json_response(status, &json!({ "error": msg })),
+        };
+
+    match ctx.state.node_registry.issue_challenge(&body.node_id) {
+        Ok(nonce) => json_response(
+            StatusCode::OK,
+            &json!({
+                "node_id": body.node_id,
+                "nonce": nonce,
+            }),
+        ),
+        Err(GatewayError::NotFound(msg)) => {
+            json_response(StatusCode::NOT_FOUND, &json!({ "error": msg }))
+        }
+        Err(err) => json_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            &json!({ "error": err.to_string() }),
+        ),
+    }
+}
+
+async fn handle_nodes_verify(req: Request<Incoming>, ctx: &ServerContext) -> Response<GatewayBody> {
+    let body = match read_json_body::<NodeVerifyRequest>(req, ctx.state.config.max_body_bytes).await
+    {
+        Ok(v) => v,
+        Err((status, msg)) => return json_response(status, &json!({ "error": msg })),
+    };
+
+    if ctx
+        .state
+        .node_registry
+        .verify_challenge(&body.node_id, &body.nonce, &body.sig_b64)
+    {
+        json_response(
+            StatusCode::OK,
+            &json!({
+                "verified": true,
+                "paired": true,
+                "node_id": body.node_id,
+            }),
+        )
+    } else {
+        json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({
+                "verified": false,
+                "paired": false,
+                "error": "challenge verification failed",
+            }),
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum WebhookPlatform {
+    Telegram,
+    Slack,
+    Discord,
+    Generic,
+}
+
+async fn handle_webhook(
+    platform: WebhookPlatform,
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+) -> Response<GatewayBody> {
+    let headers = req.headers().clone();
+    let body = match read_body_bytes(req, ctx.state.config.max_body_bytes).await {
+        Ok(b) => b,
+        Err((status, msg)) => return json_response(status, &json!({ "error": msg })),
+    };
+
+    let outcome = match platform {
+        WebhookPlatform::Telegram => {
+            verify_telegram_webhook(&headers, &body, &ctx.state.webhook_secrets)
+        }
+        WebhookPlatform::Slack => {
+            verify_slack_webhook(&headers, &body, &ctx.state.webhook_secrets, now_ms() / 1000)
+        }
+        WebhookPlatform::Discord => {
+            verify_discord_webhook(&headers, &body, &ctx.state.webhook_secrets)
+        }
+        WebhookPlatform::Generic => {
+            verify_generic_webhook(&headers, &body, &ctx.state.webhook_secrets)
+        }
+    };
+
+    match outcome {
+        InboundWebhookOutcome::Challenge(payload) => json_response(StatusCode::OK, &payload),
+        InboundWebhookOutcome::Ignored => {
+            json_response(StatusCode::OK, &json!({ "ignored": true }))
+        }
+        InboundWebhookOutcome::Unauthorized(msg) => {
+            json_response(StatusCode::UNAUTHORIZED, &json!({ "error": msg }))
+        }
+        InboundWebhookOutcome::BadRequest(msg) => {
+            json_response(StatusCode::BAD_REQUEST, &json!({ "error": msg }))
+        }
+        InboundWebhookOutcome::Route(msg) => {
+            route_and_submit_inbound(msg, ctx, StatusCode::OK).await
+        }
+    }
+}
+
+async fn handle_channels_inbound(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+) -> Response<GatewayBody> {
+    let msg = match read_json_body::<InboundMessage>(req, ctx.state.config.max_body_bytes).await {
+        Ok(v) => v,
+        Err((status, msg)) => return json_response(status, &json!({ "error": msg })),
+    };
+    route_and_submit_inbound(msg, ctx, StatusCode::ACCEPTED).await
+}
+
+async fn route_and_submit_inbound(
+    msg: InboundMessage,
+    ctx: &ServerContext,
+    success_status: StatusCode,
+) -> Response<GatewayBody> {
+    let role = ctx
+        .state
+        .channel_router
+        .policy()
+        .role_for(&msg.channel, &msg.sender_id);
+    let (submission, lease) = match ctx
+        .state
+        .channel_router
+        .route_inbound(msg, &ctx.state.root_lease)
+    {
+        Ok(pair) => pair,
+        Err(GatewayError::InvalidRequest(err)) => {
+            return json_response(StatusCode::BAD_REQUEST, &json!({ "error": err }));
+        }
+        Err(
+            GatewayError::CapabilityDenied(err)
+            | GatewayError::Kernel(KernelError::InvalidCapability(err)),
+        ) => {
+            return json_response(StatusCode::FORBIDDEN, &json!({ "error": err }));
+        }
+        Err(err) => {
+            return json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({ "error": err.to_string() }),
+            );
+        }
+    };
+
+    let id = submission.id.clone();
+    let session_id = submission.session_id.clone();
+    let epoch = submission.epoch;
+    if ctx.state.submit_tx.send(submission).await.is_err() {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "error": "submission channel closed" }),
+        );
+    }
+
+    json_response(
+        success_status,
+        &json!({
+            "accepted": true,
+            "id": id,
+            "session_id": session_id,
+            "epoch": epoch,
+            "role": role,
+            "lease_id": lease.lease_id,
+            "allow_network": lease.allow_network,
+            "writable_roots": lease.writable_roots,
+            "allowed_tools": lease.allowed_tools,
+        }),
+    )
+}
+
+async fn read_body_bytes(
+    req: Request<Incoming>,
+    max_body_bytes: usize,
+) -> std::result::Result<Bytes, (StatusCode, String)> {
+    if let Some(content_len) = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+        && content_len > max_body_bytes
+    {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request body exceeds maximum size".to_owned(),
+        ));
+    }
+
+    let collected = Limited::new(req.into_body(), max_body_bytes)
+        .collect()
+        .await
+        .map_err(|err| {
+            if err.is::<LengthLimitError>() {
+                (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body exceeds maximum size".to_owned(),
+                )
+            } else {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("failed to read body: {err}"),
+                )
+            }
+        })?
+        .to_bytes();
+
+    Ok(collected)
+}
+
+async fn read_json_body<T: serde::de::DeserializeOwned>(
+    req: Request<Incoming>,
+    max_body_bytes: usize,
+) -> std::result::Result<T, (StatusCode, String)> {
+    let collected = read_body_bytes(req, max_body_bytes).await?;
+    serde_json::from_slice::<T>(&collected)
+        .map_err(|err| (StatusCode::BAD_REQUEST, format!("invalid json body: {err}")))
+}
+
+async fn read_jsonrpc_request(
+    req: Request<Incoming>,
+    max_body_bytes: usize,
+) -> std::result::Result<JsonRpcRequest, Box<Response<GatewayBody>>> {
+    let collected = read_body_bytes(req, max_body_bytes)
+        .await
+        .map_err(|(status, msg)| Box::new(json_response(status, &json!({ "error": msg }))))?;
+
+    let val: Value = serde_json::from_slice(&collected).map_err(|err| {
+        Box::new(jsonrpc_error(
+            Value::Null,
+            -32700,
+            &format!("parse error: {err}"),
+        ))
+    })?;
+
+    let req_id = val.get("id").cloned().unwrap_or(Value::Null);
+    serde_json::from_value::<JsonRpcRequest>(val).map_err(|err| {
+        Box::new(jsonrpc_error(
+            req_id,
+            -32600,
+            &format!("invalid request: {err}"),
+        ))
+    })
+}
+
+fn percent_decode_query(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn html_response(status: StatusCode, html: &'static str) -> Response<GatewayBody> {
+    let body = Full::new(Bytes::from_static(html.as_bytes()))
+        .map_err(|never| match never {})
+        .boxed_unsync();
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .body(body)
+        .expect("valid static response headers")
+}
+
+fn json_response<T: Serialize>(status: StatusCode, payload: &T) -> Response<GatewayBody> {
+    let bytes = serde_json::to_vec(payload)
+        .unwrap_or_else(|_| br#"{"error":"serialization failed"}"#.to_vec());
+    let body = Full::new(Bytes::from(bytes))
+        .map_err(|never| match never {})
+        .boxed_unsync();
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .expect("valid static response headers")
+}
+
+fn empty_response(status: StatusCode) -> Response<GatewayBody> {
+    let body = Full::new(Bytes::new())
+        .map_err(|never| match never {})
+        .boxed_unsync();
+    Response::builder()
+        .status(status)
+        .body(body)
+        .expect("valid static response status")
+}
+
+fn jsonrpc_result(id: Value, result: Value) -> Response<GatewayBody> {
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result,
+        }),
+    )
+}
+
+fn jsonrpc_error(id: Value, code: i64, message: &str) -> Response<GatewayBody> {
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": code,
+                "message": message,
+            }
+        }),
+    )
+}
+
+type SseRecvFuture = Pin<
+    Box<
+        dyn Future<
+                Output = Option<(
+                    broadcast::Receiver<Event>,
+                    std::result::Result<Event, broadcast::error::RecvError>,
+                )>,
+            > + Send,
+    >,
+>;
+
+struct SseEventBody {
+    rx: Option<broadcast::Receiver<Event>>,
+    cancel: CancellationToken,
+    session_filter: Option<String>,
+    fut: Option<SseRecvFuture>,
+}
+
+impl SseEventBody {
+    fn new(
+        rx: broadcast::Receiver<Event>,
+        cancel: CancellationToken,
+        session_filter: Option<String>,
+    ) -> Self {
+        Self {
+            rx: Some(rx),
+            cancel,
+            session_filter,
+            fut: None,
+        }
+    }
+}
+
+impl Body for SseEventBody {
+    type Data = Bytes;
+    type Error = GatewayError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+        loop {
+            if self.cancel.is_cancelled() {
+                self.fut = None;
+                self.rx = None;
+                return Poll::Ready(None);
+            }
+
+            if self.fut.is_none() {
+                let Some(mut rx) = self.rx.take() else {
+                    return Poll::Ready(None);
+                };
+                let cancel = self.cancel.clone();
+                self.fut = Some(Box::pin(async move {
+                    tokio::select! {
+                        _ = cancel.cancelled() => None,
+                        res = rx.recv() => Some((rx, res)),
+                    }
+                }));
+            }
+
+            let fut = self.fut.as_mut().expect("future initialized above");
+            match fut.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    self.fut = None;
+                    return Poll::Ready(None);
+                }
+                Poll::Ready(Some((rx, recv_res))) => {
+                    self.fut = None;
+                    match recv_res {
+                        Ok(event) => {
+                            self.rx = Some(rx);
+                            if let Some(filter) = &self.session_filter
+                                && &event.session_id != filter
+                            {
+                                continue;
+                            }
+                            let json = serde_json::to_string(&event)?;
+                            let frame = Bytes::from(format!("data: {json}\n\n"));
+                            return Poll::Ready(Some(Ok(Frame::data(frame))));
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            self.rx = Some(rx);
+                            warn!(skipped, "SSE subscriber lagged behind EventBus");
+                            continue;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            return Poll::Ready(None);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

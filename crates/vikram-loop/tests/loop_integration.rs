@@ -1,0 +1,2931 @@
+use async_trait::async_trait;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+use tokio::sync::Notify;
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+use vikram_kernel::{
+    ApprovalDecision, BlackboardTuple, CapabilityLease, EventBus, EventMsg, KernelStore,
+    LcmNodeRecord, Op, SessionState, SharedBeliefStore, Submission, TokenUsage, TurnOutcome,
+    now_ms,
+};
+use vikram_loop::{
+    ChatMessage, CompletionRequest, ContextAssembler, CoordinatorConfig, HookDecision, LcmManager,
+    LoopError, LoopHook, PromptCacheGuard, ProviderEvent, Role, ScriptedItem, ScriptedProvider,
+    ScriptedResponse, SessionCoordinator, StopReason, StreamingToolExecutor, Tool, ToolCall,
+    ToolContext, ToolEffectClass, ToolError, ToolOutput, ToolRegistry, TurnContext,
+    TurnPolicyConfig, TurnPolicyState, load_instruction_ladder, run_step, run_turn,
+};
+
+fn permissive_lease(workspace: PathBuf) -> CapabilityLease {
+    let now = now_ms();
+    CapabilityLease::new_root(now, now + 3_600_000, None, vec![workspace], true, 3)
+}
+
+struct ReadWithTimestampsTool {
+    name: String,
+    started_at: Arc<std::sync::Mutex<Option<Instant>>>,
+    finished_at: Arc<std::sync::Mutex<Option<Instant>>>,
+}
+
+#[async_trait]
+impl Tool for ReadWithTimestampsTool {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn description(&self) -> &str {
+        "PureRead test tool recording start/finish instants"
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object" })
+    }
+
+    fn effect_class(&self, _input: &serde_json::Value) -> ToolEffectClass {
+        ToolEffectClass::PureRead
+    }
+
+    fn conflict_key(&self, input: &serde_json::Value) -> Option<String> {
+        input
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+    }
+
+    async fn execute(
+        &self,
+        _input: serde_json::Value,
+        _ctx: ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        *self.started_at.lock().unwrap() = Some(Instant::now());
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        *self.finished_at.lock().unwrap() = Some(Instant::now());
+        Ok(ToolOutput::ok("read ok"))
+    }
+}
+
+struct SerializedMutateTool {
+    name: String,
+    active: Arc<AtomicUsize>,
+    max_concurrent_observed: Arc<AtomicUsize>,
+    exec_count: Arc<AtomicUsize>,
+    order_log: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl Tool for SerializedMutateTool {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn description(&self) -> &str {
+        "Mutating test tool verifying serialized execution"
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object" })
+    }
+
+    fn effect_class(&self, _input: &serde_json::Value) -> ToolEffectClass {
+        ToolEffectClass::Mutating
+    }
+
+    fn conflict_key(&self, input: &serde_json::Value) -> Option<String> {
+        input
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+    }
+
+    async fn execute(
+        &self,
+        input: serde_json::Value,
+        _ctx: ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        let now_active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_concurrent_observed
+            .fetch_max(now_active, Ordering::SeqCst);
+        let tag = input
+            .get("tag")
+            .and_then(|v| v.as_str())
+            .unwrap_or("mut")
+            .to_owned();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        self.exec_count.fetch_add(1, Ordering::SeqCst);
+        self.order_log.lock().unwrap().push(tag.clone());
+        self.active.fetch_sub(1, Ordering::SeqCst);
+
+        let edited_paths = input
+            .get("edit_path")
+            .and_then(|v| v.as_str())
+            .map(|p| vec![PathBuf::from(p)])
+            .unwrap_or_default();
+
+        Ok(ToolOutput::ok(format!("mutated:{tag}")).with_edited_paths(edited_paths))
+    }
+}
+
+struct ShellTestTool {
+    name: String,
+    delay: Duration,
+    should_fail: bool,
+    started_notify: Option<Arc<Notify>>,
+}
+
+#[async_trait]
+impl Tool for ShellTestTool {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn description(&self) -> &str {
+        "Shell test tool"
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object" })
+    }
+
+    fn effect_class(&self, _input: &serde_json::Value) -> ToolEffectClass {
+        ToolEffectClass::IdempotentDryRun
+    }
+
+    fn conflict_key(&self, _input: &serde_json::Value) -> Option<String> {
+        None
+    }
+
+    fn is_shell(&self) -> bool {
+        true
+    }
+
+    async fn execute(
+        &self,
+        _input: serde_json::Value,
+        ctx: ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        if let Some(n) = &self.started_notify {
+            n.notify_one();
+        }
+        tokio::select! {
+            _ = ctx.cancel.cancelled() => Err(ToolError::Cancelled),
+            _ = tokio::time::sleep(self.delay) => {
+                if self.should_fail {
+                    Ok(ToolOutput::error("command failed with exit 1"))
+                } else {
+                    Ok(ToolOutput::ok("command succeeded"))
+                }
+            }
+        }
+    }
+}
+
+struct VerifyTool;
+
+#[async_trait]
+impl Tool for VerifyTool {
+    fn name(&self) -> &str {
+        "verify.tests"
+    }
+
+    fn description(&self) -> &str {
+        "Runs test suite and marks verification passing"
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object" })
+    }
+
+    fn effect_class(&self, _input: &serde_json::Value) -> ToolEffectClass {
+        ToolEffectClass::PureRead
+    }
+
+    fn conflict_key(&self, _input: &serde_json::Value) -> Option<String> {
+        None
+    }
+
+    async fn execute(
+        &self,
+        _input: serde_json::Value,
+        _ctx: ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput::ok("all tests verified").with_verified_pass(true))
+    }
+}
+
+struct AlwaysFailTool;
+
+#[async_trait]
+impl Tool for AlwaysFailTool {
+    fn name(&self) -> &str {
+        "flaky.op"
+    }
+
+    fn description(&self) -> &str {
+        "Always returns a tool error"
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object" })
+    }
+
+    fn effect_class(&self, _input: &serde_json::Value) -> ToolEffectClass {
+        ToolEffectClass::PureRead
+    }
+
+    fn conflict_key(&self, _input: &serde_json::Value) -> Option<String> {
+        None
+    }
+
+    async fn execute(
+        &self,
+        _input: serde_json::Value,
+        _ctx: ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput::error("ECONNREFUSED: backend unreachable"))
+    }
+}
+
+struct DeferredWeatherTool;
+
+#[async_trait]
+impl Tool for DeferredWeatherTool {
+    fn name(&self) -> &str {
+        "weather.lookup"
+    }
+
+    fn description(&self) -> &str {
+        "Deferred tool to look up local weather forecast"
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object" })
+    }
+
+    fn effect_class(&self, _input: &serde_json::Value) -> ToolEffectClass {
+        ToolEffectClass::PureRead
+    }
+
+    fn conflict_key(&self, _input: &serde_json::Value) -> Option<String> {
+        None
+    }
+
+    async fn execute(
+        &self,
+        _input: serde_json::Value,
+        _ctx: ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput::ok("sunny"))
+    }
+}
+
+#[tokio::test]
+async fn test_1_streaming_tool_execution_overlap_and_mutating_serialization() {
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+
+    let read_started = Arc::new(std::sync::Mutex::new(None));
+    let read_finished = Arc::new(std::sync::Mutex::new(None));
+    let mut_active = Arc::new(AtomicUsize::new(0));
+    let mut_max = Arc::new(AtomicUsize::new(0));
+    let mut_count = Arc::new(AtomicUsize::new(0));
+    let mut_order = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let registry = Arc::new(ToolRegistry::new());
+    registry.register_core(Arc::new(ReadWithTimestampsTool {
+        name: "fs.read".into(),
+        started_at: read_started.clone(),
+        finished_at: read_finished.clone(),
+    }));
+    registry.register_core(Arc::new(SerializedMutateTool {
+        name: "fs.write".into(),
+        active: mut_active.clone(),
+        max_concurrent_observed: mut_max.clone(),
+        exec_count: mut_count.clone(),
+        order_log: mut_order.clone(),
+    }));
+
+    // Stream emits PureRead immediately, then waits 140ms before emitting two Mutating calls
+    // on the same conflict lane and finishing.
+    let provider = ScriptedProvider::new(vec![ScriptedResponse::items(vec![
+        ScriptedItem::event(ProviderEvent::ToolCallComplete(ToolCall {
+            id: "c1".into(),
+            name: "fs.read".into(),
+            arguments: serde_json::json!({"path": "a.rs"}),
+        })),
+        ScriptedItem::delayed(
+            Duration::from_millis(140),
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "c2".into(),
+                name: "fs.write".into(),
+                arguments: serde_json::json!({"path": "a.rs", "tag": "first"}),
+            }),
+        ),
+        ScriptedItem::event(ProviderEvent::ToolCallComplete(ToolCall {
+            id: "c3".into(),
+            name: "fs.write".into(),
+            arguments: serde_json::json!({"path": "a.rs", "tag": "second"}),
+        })),
+        ScriptedItem::event(ProviderEvent::Finished {
+            stop_reason: StopReason::ToolUse,
+            usage: TokenUsage {
+                input_tokens: 10,
+                output_tokens: 5,
+                ..Default::default()
+            },
+        }),
+    ])]);
+
+    let assembler = ContextAssembler::new(vec![ChatMessage::system("sys")]);
+    let mut cache_guard = PromptCacheGuard::new();
+    let mut transcript = vec![ChatMessage::user("read and write")];
+    let locks = Arc::new(vikram_loop::PathLockTable::new());
+    let stamps = Arc::new(vikram_loop::FileStampTracker::new());
+    let lease = permissive_lease(dir.path().to_path_buf());
+    let cancel = CancellationToken::new();
+
+    let step_start = Instant::now();
+    let outcome = run_step(vikram_loop::StepParams {
+        session_id: "ses-overlap",
+        epoch: 1,
+        step_num: 1,
+        step_seq: 1,
+        workspace_root: dir.path().to_path_buf(),
+        provider: &provider,
+        registry: &registry,
+        assembler: &assembler,
+        cache_guard: &mut cache_guard,
+        volatile: &Default::default(),
+        transcript: &mut transcript,
+        store: &store,
+        bus: &bus,
+        belief: None,
+        locks: &locks,
+        stamps: &stamps,
+        lease: &lease,
+        approvals: None,
+        hooks: &[],
+        cancel: &cancel,
+        max_output_tokens: 512,
+        max_concurrency: 8,
+    })
+    .await
+    .unwrap();
+    let step_elapsed = step_start.elapsed();
+
+    let read_done_at = read_finished.lock().unwrap().expect("PureRead must finish");
+    // PureRead took ~15ms and completed well before the 140ms stream delay + Finished.
+    assert!(
+        read_done_at.duration_since(step_start) < Duration::from_millis(100),
+        "PureRead should complete before delayed stream finishes; elapsed={:?}",
+        read_done_at.duration_since(step_start)
+    );
+    assert!(step_elapsed >= Duration::from_millis(140));
+
+    // Mutating tools serialized strictly: max concurrency == 1 and deterministic order.
+    assert_eq!(mut_max.load(Ordering::SeqCst), 1);
+    assert_eq!(mut_count.load(Ordering::SeqCst), 2);
+    assert_eq!(*mut_order.lock().unwrap(), vec!["first", "second"]);
+    assert_eq!(outcome.tool_results.len(), 3);
+    assert_eq!(outcome.tool_results[0].call_id, "c1");
+    assert_eq!(outcome.tool_results[1].call_id, "c2");
+    assert_eq!(outcome.tool_results[2].call_id, "c3");
+
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_2_shell_sibling_abort_cancels_slow_sibling_immediately() {
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+
+    let slow_started = Arc::new(Notify::new());
+    let registry = Arc::new(ToolRegistry::new());
+    registry.register_core(Arc::new(ShellTestTool {
+        name: "shell.fail".into(),
+        delay: Duration::from_millis(25),
+        should_fail: true,
+        started_notify: None,
+    }));
+    registry.register_core(Arc::new(ShellTestTool {
+        name: "shell.slow".into(),
+        delay: Duration::from_secs(5),
+        should_fail: false,
+        started_notify: Some(slow_started),
+    }));
+
+    let locks = Arc::new(vikram_loop::PathLockTable::new());
+    let stamps = Arc::new(vikram_loop::FileStampTracker::new());
+    let lease = permissive_lease(dir.path().to_path_buf());
+    let parent_cancel = CancellationToken::new();
+
+    let mut executor = StreamingToolExecutor::new(
+        "ses-shell-abort",
+        1,
+        1,
+        dir.path().to_path_buf(),
+        registry,
+        store.clone(),
+        bus,
+        locks,
+        stamps,
+        lease,
+        parent_cancel.clone(),
+        8,
+    );
+
+    let start = Instant::now();
+    executor
+        .enqueue(ToolCall {
+            id: "s1".into(),
+            name: "shell.slow".into(),
+            arguments: serde_json::json!({}),
+        })
+        .await;
+    executor
+        .enqueue(ToolCall {
+            id: "s2".into(),
+            name: "shell.fail".into(),
+            arguments: serde_json::json!({}),
+        })
+        .await;
+
+    let results = timeout(Duration::from_secs(1), executor.finish_all())
+        .await
+        .expect("sibling shell must abort far faster than 5s sleep");
+
+    assert!(start.elapsed() < Duration::from_millis(500));
+    assert!(!parent_cancel.is_cancelled());
+    assert_eq!(results.len(), 2);
+    assert!(results[0].aborted, "slow sibling should be marked aborted");
+    assert!(
+        results[1].output.is_error,
+        "failing shell should report error"
+    );
+
+    let events = store.list_events("ses-shell-abort", 0).await.unwrap();
+    assert!(
+        events.iter().any(
+            |e| matches!(&e.msg, EventMsg::ToolCallAborted { call_id, .. } if call_id == "s1")
+        )
+    );
+
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_3_prompt_cache_prefix_invariance_under_volatile_suffix_and_tool_search() {
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let belief = SharedBeliefStore::new();
+
+    let registry = Arc::new(ToolRegistry::with_builtins());
+    registry.register_core(Arc::new(SerializedMutateTool {
+        name: "fs.write".into(),
+        active: Arc::new(AtomicUsize::new(0)),
+        max_concurrent_observed: Arc::new(AtomicUsize::new(0)),
+        exec_count: Arc::new(AtomicUsize::new(0)),
+        order_log: Arc::new(std::sync::Mutex::new(Vec::new())),
+    }));
+    registry.register_core(Arc::new(VerifyTool));
+    registry.register_deferred(Arc::new(DeferredWeatherTool));
+
+    let stable_prefix = vec![ChatMessage::system("Immutable L0 system instructions.")];
+    let assembler = ContextAssembler::new(stable_prefix.clone());
+    let mut cache_guard = PromptCacheGuard::new();
+    let lcm = LcmManager::default();
+    let locks = Arc::new(vikram_loop::PathLockTable::new());
+    let stamps = Arc::new(vikram_loop::FileStampTracker::new());
+    let lease = permissive_lease(dir.path().to_path_buf());
+
+    // Step 1: mutate file (creates unverified edit) + tools.search (appends deferred schema)
+    // Step 2: premature completion -> StopChain vetoes (UnverifiedEdits -> volatile_suffix)
+    // Step 3: run verify.tests (clears unverified_edits)
+    // Step 4: final EndTurn completion
+    let provider = ScriptedProvider::new(vec![
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "t1".into(),
+                name: "fs.write".into(),
+                arguments: serde_json::json!({"path": "lib.rs", "edit_path": "lib.rs", "tag": "e1"}),
+            }),
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "t2".into(),
+                name: "tools.search".into(),
+                arguments: serde_json::json!({"query": "weather"}),
+            }),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("All done!".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "t3".into(),
+                name: "verify.tests".into(),
+                arguments: serde_json::json!({}),
+            }),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("Verified and complete.".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]),
+    ]);
+
+    let mut transcript = vec![ChatMessage::user("edit lib.rs and verify")];
+    let res = run_turn(
+        TurnContext {
+            session_id: "ses-cache".into(),
+            epoch: 1,
+            starting_step_seq: 0,
+            workspace_root: dir.path().to_path_buf(),
+            provider: &provider,
+            registry: registry.clone(),
+            assembler: &assembler,
+            cache_guard: &mut cache_guard,
+            lcm: &lcm,
+            store: store.clone(),
+            bus: bus.clone(),
+            belief: belief.clone(),
+            locks,
+            stamps,
+            lease,
+            cancel: CancellationToken::new(),
+            config: TurnPolicyConfig::default(),
+            verify_runner: None,
+            initial_plan: Some("1. Edit lib.rs\n2. Run verify.tests".into()),
+            plan_incomplete: false,
+            auto_compact_override: None,
+        },
+        &mut transcript,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res.outcome, TurnOutcome::Completed);
+
+    let events = store.list_events("ses-cache", 0).await.unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.msg, EventMsg::CacheBreakDetected { .. })),
+        "PromptCacheGuard must emit zero CacheBreakDetected events"
+    );
+
+    let reqs = provider.recorded_requests();
+    assert_eq!(reqs.len(), 4);
+    for req in &reqs {
+        assert_eq!(req.prefix, stable_prefix);
+    }
+
+    // Step 2 saw unverified edit reminder + active plan in volatile_suffix, never in prefix.
+    let step2_suffix: String = reqs[1]
+        .volatile_suffix
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(step2_suffix.contains("lib.rs"));
+    assert!(step2_suffix.contains("[Active Plan]"));
+
+    // Step 3 saw StopChain veto nudge in volatile_suffix, never in prefix.
+    let step3_suffix: String = reqs[2]
+        .volatile_suffix
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(step3_suffix.contains("[Completion Veto]"));
+
+    // Deferred tool appended at the end of tools list in Step 2..4 without reshuffling core tools.
+    assert!(!reqs[0].tools.iter().any(|t| t.name == "weather.lookup"));
+    assert_eq!(reqs[1].tools.last().unwrap().name, "weather.lookup");
+    assert_eq!(
+        reqs[0].tools.iter().map(|t| &t.name).collect::<Vec<_>>(),
+        reqs[1].tools[..reqs[0].tools.len()]
+            .iter()
+            .map(|t| &t.name)
+            .collect::<Vec<_>>()
+    );
+
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_4_lossless_lcm_fold_and_expand_round_trip() {
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+
+    let original_messages = vec![
+        ChatMessage::user("ALPHA_UNIQUE_PAYLOAD: configure database pool size to 32"),
+        ChatMessage::assistant("BRAVO_UNIQUE_PAYLOAD: updated config.toml pool_size=32"),
+        ChatMessage::user("CHARLIE_UNIQUE_PAYLOAD: run migration 0042"),
+        ChatMessage::assistant("DELTA_UNIQUE_PAYLOAD: migration 0042 applied cleanly"),
+        ChatMessage::user("latest question kept uncompacted"),
+    ];
+    let mut transcript = original_messages.clone();
+
+    let lcm = LcmManager::default();
+    let node = lcm
+        .fold_oldest("ses-lcm", 1, &mut transcript, 1, &store, &bus)
+        .await
+        .unwrap()
+        .expect("should fold oldest 4 messages");
+
+    assert_eq!(transcript.len(), 2);
+    assert_eq!(transcript[0].role, Role::System);
+    assert!(transcript[0].content.contains(&node.node_id));
+    assert!(transcript[0].content.contains("lcm.expand"));
+    assert_eq!(transcript[1], original_messages[4]);
+
+    let events = store.list_events("ses-lcm", 0).await.unwrap();
+    assert!(events.iter().any(|e| matches!(
+        &e.msg,
+        EventMsg::ContextCompacted { node_id, folded_messages: 4, .. } if node_id == &node.node_id
+    )));
+
+    // Expand via lcm.expand tool and verify exact lossless recovery of all 4 folded messages.
+    let registry = ToolRegistry::with_builtins();
+    let expand_tool = registry.get("lcm.expand").expect("lcm.expand registered");
+    let output = expand_tool
+        .execute(
+            serde_json::json!({ "node_id": node.node_id }),
+            ToolContext {
+                session_id: "ses-lcm".into(),
+                step_seq: 1,
+                workspace_root: dir.path().to_path_buf(),
+                cancel: CancellationToken::new(),
+                store: store.clone(),
+                locks: Arc::new(vikram_loop::PathLockTable::new()),
+                stamps: Arc::new(vikram_loop::FileStampTracker::new()),
+                lease: permissive_lease(dir.path().to_path_buf()),
+                pre_approved: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(!output.is_error);
+    let recovered: Vec<ChatMessage> = serde_json::from_str(&output.text).unwrap();
+    assert_eq!(recovered, original_messages[..4]);
+
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_5_durable_effect_log_crash_replay_and_awakeable_across_reopen() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("durable.db");
+    let exec_count = Arc::new(AtomicUsize::new(0));
+
+    let registry = Arc::new(ToolRegistry::new());
+    registry.register_core(Arc::new(SerializedMutateTool {
+        name: "fs.write".into(),
+        active: Arc::new(AtomicUsize::new(0)),
+        max_concurrent_observed: Arc::new(AtomicUsize::new(0)),
+        exec_count: exec_count.clone(),
+        order_log: Arc::new(std::sync::Mutex::new(Vec::new())),
+    }));
+
+    let locks = Arc::new(vikram_loop::PathLockTable::new());
+    let stamps = Arc::new(vikram_loop::FileStampTracker::new());
+    let lease = permissive_lease(dir.path().to_path_buf());
+    let call = ToolCall {
+        id: "call-mutate-1".into(),
+        name: "fs.write".into(),
+        arguments: serde_json::json!({"path": "main.rs", "tag": "once"}),
+    };
+
+    // Initial execution on step_seq = 1
+    {
+        let store = KernelStore::open(&db_path).await.unwrap();
+        let bus = EventBus::new(store.clone());
+        let mut ex = StreamingToolExecutor::new(
+            "ses-replay",
+            1,
+            1,
+            dir.path().to_path_buf(),
+            registry.clone(),
+            store.clone(),
+            bus,
+            locks.clone(),
+            stamps.clone(),
+            lease.clone(),
+            CancellationToken::new(),
+            4,
+        );
+        ex.enqueue(call.clone()).await;
+        let res = ex.finish_all().await;
+        assert_eq!(res.len(), 1);
+        assert!(!res[0].from_effect_log);
+        assert_eq!(res[0].output.text, "mutated:once");
+        assert_eq!(exec_count.load(Ordering::SeqCst), 1);
+        store.shutdown().await.unwrap();
+    }
+
+    // Reopen SQLite WAL store (crash recovery) and replay step_seq = 1
+    let awakeable_id = {
+        let store = KernelStore::open(&db_path).await.unwrap();
+        let bus = EventBus::new(store.clone());
+        let mut ex = StreamingToolExecutor::new(
+            "ses-replay",
+            1,
+            1,
+            dir.path().to_path_buf(),
+            registry.clone(),
+            store.clone(),
+            bus.clone(),
+            locks.clone(),
+            stamps.clone(),
+            lease.clone(),
+            CancellationToken::new(),
+            4,
+        );
+        ex.enqueue(call).await;
+        let res = ex.finish_all().await;
+        assert_eq!(res.len(), 1);
+        assert!(
+            res[0].from_effect_log,
+            "must replay from durable effect_log"
+        );
+        assert_eq!(res[0].output.text, "mutated:once");
+        assert_eq!(
+            exec_count.load(Ordering::SeqCst),
+            1,
+            "mutating tool must NEVER re-execute on crash replay"
+        );
+
+        let coord = SessionCoordinator::new(
+            store.clone(),
+            bus,
+            SharedBeliefStore::new(),
+            Arc::new(ScriptedProvider::default()),
+            registry.clone(),
+            locks.clone(),
+            stamps.clone(),
+            LcmManager::default(),
+            lease.clone(),
+            None,
+            CoordinatorConfig::new(dir.path().to_path_buf(), vec![]),
+        );
+        let awk_id = coord
+            .suspend_awakeable("ses-replay", "human-signoff")
+            .await
+            .unwrap();
+        coord.shutdown().await;
+        store.shutdown().await.unwrap();
+        awk_id
+    };
+
+    // Reopen again, resolve awakeable via SessionCoordinator, and verify payload delivery.
+    let reopened = KernelStore::open(&db_path).await.unwrap();
+    let reopened_bus = EventBus::new(reopened.clone());
+    let coord = SessionCoordinator::new(
+        reopened.clone(),
+        reopened_bus,
+        SharedBeliefStore::new(),
+        Arc::new(ScriptedProvider::default()),
+        registry,
+        locks,
+        stamps,
+        LcmManager::default(),
+        lease,
+        None,
+        CoordinatorConfig::new(dir.path().to_path_buf(), vec![]),
+    );
+
+    coord
+        .submit(Submission {
+            id: "sub-resolve".into(),
+            session_id: "ses-replay".into(),
+            epoch: 0,
+            op: Op::ResolveAwakeable {
+                awakeable_id: awakeable_id.clone(),
+                payload: serde_json::json!({"approved": true, "reviewer": "alice"}),
+            },
+        })
+        .await
+        .unwrap();
+
+    let payload = coord.await_awakeable(&awakeable_id).await.unwrap();
+    assert_eq!(
+        payload,
+        serde_json::json!({"approved": true, "reviewer": "alice"})
+    );
+
+    let events = reopened.list_events("ses-replay", 0).await.unwrap();
+    assert!(events.iter().any(|e| matches!(
+        &e.msg,
+        EventMsg::AwakeableResolved { awakeable_id: id } if id == &awakeable_id
+    )));
+
+    coord.shutdown().await;
+    reopened.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_6_stop_chain_vetoes_unverified_edits_and_stuck_detector_guides() {
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let belief = SharedBeliefStore::new();
+
+    let registry = Arc::new(ToolRegistry::new());
+    registry.register_core(Arc::new(SerializedMutateTool {
+        name: "fs.write".into(),
+        active: Arc::new(AtomicUsize::new(0)),
+        max_concurrent_observed: Arc::new(AtomicUsize::new(0)),
+        exec_count: Arc::new(AtomicUsize::new(0)),
+        order_log: Arc::new(std::sync::Mutex::new(Vec::new())),
+    }));
+    registry.register_core(Arc::new(AlwaysFailTool));
+    registry.register_core(Arc::new(VerifyTool));
+
+    let provider = ScriptedProvider::new(vec![
+        // Step 1: edit a file
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "c1".into(),
+                name: "fs.write".into(),
+                arguments: serde_json::json!({"path": "app.rs", "edit_path": "app.rs", "tag": "edit"}),
+            }),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        // Step 2: attempt premature completion -> StopVetoed (unverified_edits)
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("Finished editing app.rs.".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        // Steps 3, 4, 5: repeat identical failing tool call 3 times -> triggers StuckDetector
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "f1".into(),
+                name: "flaky.op".into(),
+                arguments: serde_json::json!({"target": "db"}),
+            }),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "f2".into(),
+                name: "flaky.op".into(),
+                arguments: serde_json::json!({"target": "db"}),
+            }),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "f3".into(),
+                name: "flaky.op".into(),
+                arguments: serde_json::json!({"target": "db"}),
+            }),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        // Step 6: observe stuck guidance, run verify.tests
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "v1".into(),
+                name: "verify.tests".into(),
+                arguments: serde_json::json!({}),
+            }),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        // Step 7: complete cleanly
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("Tests verified and passing.".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]),
+    ]);
+
+    let assembler = ContextAssembler::new(vec![ChatMessage::system("sys")]);
+    let mut cache_guard = PromptCacheGuard::new();
+    let lcm = LcmManager::default();
+    let mut transcript = vec![ChatMessage::user("update app.rs")];
+    let res = run_turn(
+        TurnContext {
+            session_id: "ses-stop-stuck".into(),
+            epoch: 1,
+            starting_step_seq: 0,
+            workspace_root: dir.path().to_path_buf(),
+            provider: &provider,
+            registry,
+            assembler: &assembler,
+            cache_guard: &mut cache_guard,
+            lcm: &lcm,
+            store: store.clone(),
+            bus,
+            belief,
+            locks: Arc::new(vikram_loop::PathLockTable::new()),
+            stamps: Arc::new(vikram_loop::FileStampTracker::new()),
+            lease: permissive_lease(dir.path().to_path_buf()),
+            cancel: CancellationToken::new(),
+            config: TurnPolicyConfig::default(),
+            verify_runner: None,
+            initial_plan: None,
+            plan_incomplete: false,
+            auto_compact_override: None,
+        },
+        &mut transcript,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res.outcome, TurnOutcome::Completed);
+    assert_eq!(res.steps_taken, 7);
+
+    let events = store.list_events("ses-stop-stuck", 0).await.unwrap();
+    assert!(events.iter().any(|e| matches!(
+        &e.msg,
+        EventMsg::StopVetoed { gate, .. } if gate == "unverified_edits"
+    )));
+
+    // Step 6 (index 5) must have received StuckDetector guidance in volatile_suffix.
+    let reqs = provider.recorded_requests();
+    let step6_suffix: String = reqs[5]
+        .volatile_suffix
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        step6_suffix.contains("[Loop Guidance]"),
+        "expected StuckDetector guidance in step 6 volatile_suffix, got: {step6_suffix}"
+    );
+
+    store.shutdown().await.unwrap();
+}
+
+struct BarrierTool {
+    name: String,
+    started: Arc<Notify>,
+    wait_cancel: bool,
+    delay: Duration,
+    completed_normally: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl Tool for BarrierTool {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn description(&self) -> &str {
+        "Tool used to coordinate mid-turn steer and interrupt tests"
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object" })
+    }
+
+    fn effect_class(&self, _input: &serde_json::Value) -> ToolEffectClass {
+        ToolEffectClass::PureRead
+    }
+
+    fn conflict_key(&self, _input: &serde_json::Value) -> Option<String> {
+        None
+    }
+
+    async fn execute(
+        &self,
+        _input: serde_json::Value,
+        ctx: ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        self.started.notify_one();
+        if self.wait_cancel {
+            tokio::select! {
+                _ = ctx.cancel.cancelled() => Err(ToolError::Cancelled),
+                _ = tokio::time::sleep(self.delay) => {
+                    self.completed_normally.store(true, Ordering::SeqCst);
+                    Ok(ToolOutput::ok("finished slow"))
+                }
+            }
+        } else {
+            tokio::time::sleep(self.delay).await;
+            self.completed_normally.store(true, Ordering::SeqCst);
+            Ok(ToolOutput::ok("step1 ok"))
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_7_session_coordinator_mid_turn_steer_and_interrupt() {
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let belief = SharedBeliefStore::new();
+
+    let step1_started = Arc::new(Notify::new());
+    let completed_normally = Arc::new(AtomicBool::new(false));
+    let slow_started = Arc::new(Notify::new());
+
+    let registry = Arc::new(ToolRegistry::new());
+    registry.register_core(Arc::new(BarrierTool {
+        name: "work.step1".into(),
+        started: step1_started.clone(),
+        wait_cancel: false,
+        delay: Duration::from_millis(60),
+        completed_normally: Arc::new(AtomicBool::new(false)),
+    }));
+    registry.register_core(Arc::new(BarrierTool {
+        name: "work.slow".into(),
+        started: slow_started.clone(),
+        wait_cancel: true,
+        delay: Duration::from_secs(10),
+        completed_normally: completed_normally.clone(),
+    }));
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        // Turn 1, Step 1: invoke work.step1 (takes 60ms)
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "m1".into(),
+                name: "work.step1".into(),
+                arguments: serde_json::json!({}),
+            }),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        // Turn 1, Step 2: completes after seeing [Steer]
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("Steered response complete.".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        // Turn 2, Step 1: invoke work.slow (10s unless interrupted)
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "m2".into(),
+                name: "work.slow".into(),
+                arguments: serde_json::json!({}),
+            }),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ]),
+    ]));
+
+    let coord = SessionCoordinator::new(
+        store.clone(),
+        bus,
+        belief,
+        provider.clone(),
+        registry,
+        Arc::new(vikram_loop::PathLockTable::new()),
+        Arc::new(vikram_loop::FileStampTracker::new()),
+        LcmManager::default(),
+        permissive_lease(dir.path().to_path_buf()),
+        None,
+        CoordinatorConfig::new(dir.path().to_path_buf(), vec![ChatMessage::system("sys")]),
+    );
+
+    // Part A: Mid-turn Op::Steer
+    coord
+        .submit(Submission {
+            id: "sub-turn1".into(),
+            session_id: "ses-coord".into(),
+            epoch: 0,
+            op: Op::UserPrompt {
+                text: "start task".into(),
+                delivery: vikram_kernel::DeliveryMode::Queue,
+            },
+        })
+        .await
+        .unwrap();
+
+    step1_started.notified().await;
+    coord
+        .submit(Submission {
+            id: "sub-steer-1".into(),
+            session_id: "ses-coord".into(),
+            epoch: 0,
+            op: Op::Steer {
+                text: "Focus on error handling".into(),
+            },
+        })
+        .await
+        .unwrap();
+
+    timeout(Duration::from_secs(2), coord.await_idle("ses-coord"))
+        .await
+        .expect("turn 1 should finish promptly");
+
+    let reqs = provider.recorded_requests();
+    assert_eq!(reqs.len(), 2);
+    assert!(
+        reqs[1]
+            .transcript
+            .iter()
+            .any(|m| m.content.contains("[Steer]: Focus on error handling")),
+        "Step 2 transcript must include mid-turn steered instruction"
+    );
+
+    // Part B: Mid-turn Op::Interrupt bumps epoch and cancels immediately
+    let epoch_before = coord.session_epoch("ses-coord");
+    coord
+        .submit(Submission {
+            id: "sub-turn2".into(),
+            session_id: "ses-coord".into(),
+            epoch: epoch_before,
+            op: Op::UserPrompt {
+                text: "run slow job".into(),
+                delivery: vikram_kernel::DeliveryMode::Queue,
+            },
+        })
+        .await
+        .unwrap();
+
+    slow_started.notified().await;
+    let interrupt_start = Instant::now();
+    coord
+        .submit(Submission {
+            id: "sub-interrupt".into(),
+            session_id: "ses-coord".into(),
+            epoch: epoch_before,
+            op: Op::Interrupt,
+        })
+        .await
+        .unwrap();
+
+    timeout(Duration::from_secs(1), coord.await_idle("ses-coord"))
+        .await
+        .expect("interrupt must cancel turn immediately without waiting 10s");
+
+    assert!(interrupt_start.elapsed() < Duration::from_millis(500));
+    assert!(!completed_normally.load(Ordering::SeqCst));
+    assert_eq!(coord.session_epoch("ses-coord"), epoch_before + 1);
+
+    let events = store.list_events("ses-coord", 0).await.unwrap();
+    assert!(events.iter().any(|e| matches!(
+        &e.msg,
+        EventMsg::ToolCallAborted { tool, .. } if tool == "work.slow"
+    )));
+    assert!(events.iter().any(|e| matches!(
+        &e.msg,
+        EventMsg::TurnFinished {
+            outcome: TurnOutcome::Cancelled,
+            ..
+        }
+    )));
+
+    coord.shutdown().await;
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_8_persistent_transcript_monotonic_step_seq_and_tool_receipts_across_restart() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("restart.db");
+    let exec_count = Arc::new(AtomicUsize::new(0));
+
+    let registry = Arc::new(ToolRegistry::new());
+    registry.register_core(Arc::new(SerializedMutateTool {
+        name: "fs.write".into(),
+        active: Arc::new(AtomicUsize::new(0)),
+        max_concurrent_observed: Arc::new(AtomicUsize::new(0)),
+        exec_count: exec_count.clone(),
+        order_log: Arc::new(std::sync::Mutex::new(Vec::new())),
+    }));
+
+    // Run 1: execute mutating tool call with identical args.
+    let (saved_step_seq, saved_transcript) = {
+        let store = KernelStore::open(&db_path).await.unwrap();
+        let bus = EventBus::new(store.clone());
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            ScriptedResponse::events(vec![
+                ProviderEvent::ToolCallComplete(ToolCall {
+                    id: "c-r1".into(),
+                    name: "fs.write".into(),
+                    arguments: serde_json::json!({"path": "main.rs", "tag": "same"}),
+                }),
+                ProviderEvent::Finished {
+                    stop_reason: StopReason::ToolUse,
+                    usage: TokenUsage::default(),
+                },
+            ]),
+            ScriptedResponse::events(vec![
+                ProviderEvent::TextDelta("run1 complete".into()),
+                ProviderEvent::Finished {
+                    stop_reason: StopReason::EndTurn,
+                    usage: TokenUsage::default(),
+                },
+            ]),
+        ]));
+
+        let coord = SessionCoordinator::new(
+            store.clone(),
+            bus,
+            SharedBeliefStore::new(),
+            provider,
+            registry.clone(),
+            Arc::new(vikram_loop::PathLockTable::new()),
+            Arc::new(vikram_loop::FileStampTracker::new()),
+            LcmManager::default(),
+            permissive_lease(dir.path().to_path_buf()),
+            None,
+            CoordinatorConfig::new(dir.path().to_path_buf(), vec![ChatMessage::system("sys")]),
+        );
+
+        coord
+            .submit(Submission {
+                id: "sub-1".into(),
+                session_id: "ses-persist".into(),
+                epoch: 0,
+                op: Op::UserPrompt {
+                    text: "first prompt".into(),
+                    delivery: vikram_kernel::DeliveryMode::Queue,
+                },
+            })
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(2), coord.await_idle("ses-persist"))
+            .await
+            .unwrap();
+
+        let seq = coord.session_step_seq("ses-persist");
+        let transcript = coord.transcript("ses-persist");
+        assert_eq!(seq, 2);
+        assert_eq!(exec_count.load(Ordering::SeqCst), 1);
+
+        let receipts = store.list_tool_receipts("ses-persist").await.unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].tool, "fs.write");
+        assert!(receipts[0].ok);
+
+        coord.shutdown().await;
+        store.shutdown().await.unwrap();
+        (seq, transcript)
+    };
+
+    // Run 2: reopen store & new SessionCoordinator; verify transcript + step_seq reload and
+    // identical mutating tool call executes fresh (no effect_log step_seq collision!).
+    let reopened = KernelStore::open(&db_path).await.unwrap();
+    let reopened_bus = EventBus::new(reopened.clone());
+    let provider2 = Arc::new(ScriptedProvider::new(vec![
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "c-r2".into(),
+                name: "fs.write".into(),
+                arguments: serde_json::json!({"path": "main.rs", "tag": "same"}),
+            }),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("run2 complete".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]),
+    ]));
+
+    let coord2 = SessionCoordinator::new(
+        reopened.clone(),
+        reopened_bus,
+        SharedBeliefStore::new(),
+        provider2.clone(),
+        registry,
+        Arc::new(vikram_loop::PathLockTable::new()),
+        Arc::new(vikram_loop::FileStampTracker::new()),
+        LcmManager::default(),
+        permissive_lease(dir.path().to_path_buf()),
+        None,
+        CoordinatorConfig::new(dir.path().to_path_buf(), vec![ChatMessage::system("sys")]),
+    );
+
+    coord2.attach_session("ses-persist").await.unwrap();
+    assert_eq!(coord2.session_step_seq("ses-persist"), saved_step_seq);
+    assert_eq!(coord2.transcript("ses-persist"), saved_transcript);
+
+    coord2
+        .submit(Submission {
+            id: "sub-2".into(),
+            session_id: "ses-persist".into(),
+            epoch: 0,
+            op: Op::UserPrompt {
+                text: "second prompt".into(),
+                delivery: vikram_kernel::DeliveryMode::Queue,
+            },
+        })
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(2), coord2.await_idle("ses-persist"))
+        .await
+        .unwrap();
+
+    assert_eq!(coord2.session_step_seq("ses-persist"), 4);
+    assert_eq!(
+        exec_count.load(Ordering::SeqCst),
+        2,
+        "restarted session must advance step_seq and not collide in effect_log"
+    );
+    let reqs = provider2.recorded_requests();
+    assert!(
+        reqs[0]
+            .transcript
+            .iter()
+            .any(|m| m.content == "first prompt")
+    );
+    assert!(
+        reqs[0]
+            .transcript
+            .iter()
+            .any(|m| m.content == "run1 complete")
+    );
+
+    let receipts = reopened.list_tool_receipts("ses-persist").await.unwrap();
+    assert_eq!(receipts.len(), 2);
+
+    coord2.shutdown().await;
+    reopened.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_9_lcm_fold_oldest_preserves_assistant_tool_pairs() {
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let lcm = LcmManager::default();
+
+    let call = ToolCall {
+        id: "call-42".into(),
+        name: "fs.read".into(),
+        arguments: serde_json::json!({"path": "lib.rs"}),
+    };
+    let mut transcript = vec![
+        ChatMessage::user("initial question"),
+        ChatMessage::assistant_tool_calls("reading file", vec![call.clone()]),
+        ChatMessage::tool_result("call-42", "fn main() {}"),
+        ChatMessage::user("follow up"),
+    ];
+
+    // keep_recent = 2 would land raw split at index 2 (Role::Tool), splitting the pair.
+    let node = lcm
+        .fold_oldest("ses-pair", 1, &mut transcript, 2, &store, &bus)
+        .await
+        .unwrap()
+        .expect("should fold initial question without splitting tool pair");
+
+    assert_eq!(transcript.len(), 4);
+    assert_eq!(transcript[0].role, Role::System);
+    assert!(transcript[0].content.contains(&node.node_id));
+    assert_eq!(transcript[1].role, Role::Assistant);
+    assert_eq!(transcript[1].tool_calls, vec![call]);
+    assert_eq!(transcript[2].role, Role::Tool);
+    assert_eq!(transcript[2].tool_call_id.as_deref(), Some("call-42"));
+    assert_eq!(transcript[3].role, Role::User);
+
+    store.shutdown().await.unwrap();
+}
+
+struct ApprovalGatedTool {
+    executions: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Tool for ApprovalGatedTool {
+    fn name(&self) -> &str {
+        "shell.gated"
+    }
+
+    fn description(&self) -> &str {
+        "Tool requiring interactive approval unless pre_approved"
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object" })
+    }
+
+    fn effect_class(&self, _input: &serde_json::Value) -> ToolEffectClass {
+        ToolEffectClass::Mutating
+    }
+
+    fn conflict_key(&self, _input: &serde_json::Value) -> Option<String> {
+        None
+    }
+
+    async fn execute(
+        &self,
+        input: serde_json::Value,
+        ctx: ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        if !ctx.pre_approved {
+            let cmd = input
+                .get("cmd")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            return Err(ToolError::ApprovalRequired {
+                preview: format!("execute `{cmd}`"),
+            });
+        }
+        self.executions.fetch_add(1, Ordering::SeqCst);
+        Ok(ToolOutput::ok("gated ok"))
+    }
+}
+
+async fn next_approval_request_id(
+    rx: &mut tokio::sync::broadcast::Receiver<vikram_kernel::Event>,
+) -> (String, String, String) {
+    loop {
+        let ev = rx.recv().await.expect("event bus open");
+        if let EventMsg::ApprovalRequested {
+            request_id,
+            tool,
+            preview,
+        } = ev.msg
+        {
+            return (request_id, tool, preview);
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_10_interactive_approval_flow_allow_once_deny_and_allow_session() {
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let belief = SharedBeliefStore::new();
+    let mut rx = bus.subscribe();
+
+    let executions = Arc::new(AtomicUsize::new(0));
+    let registry = Arc::new(ToolRegistry::new());
+    registry.register_core(Arc::new(ApprovalGatedTool {
+        executions: executions.clone(),
+    }));
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        // Turn 1, Step 1: AllowOnce
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "a1".into(),
+                name: "shell.gated".into(),
+                arguments: serde_json::json!({"cmd": "step1"}),
+            }),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        // Turn 1, Step 2: Deny
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "a2".into(),
+                name: "shell.gated".into(),
+                arguments: serde_json::json!({"cmd": "step2"}),
+            }),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        // Turn 1, Step 3: AllowSession
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "a3".into(),
+                name: "shell.gated".into(),
+                arguments: serde_json::json!({"cmd": "step3"}),
+            }),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        // Turn 1, Step 4: Should execute without prompting again
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "a4".into(),
+                name: "shell.gated".into(),
+                arguments: serde_json::json!({"cmd": "step4"}),
+            }),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("all approval paths verified".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]),
+    ]));
+
+    let coord = SessionCoordinator::new(
+        store.clone(),
+        bus,
+        belief.clone(),
+        provider.clone(),
+        registry,
+        Arc::new(vikram_loop::PathLockTable::new()),
+        Arc::new(vikram_loop::FileStampTracker::new()),
+        LcmManager::default(),
+        permissive_lease(dir.path().to_path_buf()),
+        None,
+        CoordinatorConfig::new(dir.path().to_path_buf(), vec![ChatMessage::system("sys")]),
+    );
+
+    coord
+        .submit(Submission {
+            id: "sub-approve-flow".into(),
+            session_id: "ses-approve".into(),
+            epoch: 0,
+            op: Op::UserPrompt {
+                text: "run gated tool".into(),
+                delivery: vikram_kernel::DeliveryMode::Queue,
+            },
+        })
+        .await
+        .unwrap();
+
+    // 1. AllowOnce
+    let (req1, tool1, preview1) =
+        timeout(Duration::from_secs(2), next_approval_request_id(&mut rx))
+            .await
+            .unwrap();
+    assert_eq!(tool1, "shell.gated");
+    assert!(preview1.contains("step1"));
+    assert_eq!(
+        belief.load().active_sessions["ses-approve"].state,
+        SessionState::WaitingApproval
+    );
+    coord
+        .submit(Submission {
+            id: "app-1".into(),
+            session_id: "ses-approve".into(),
+            epoch: 0,
+            op: Op::Approve {
+                request_id: req1,
+                decision: ApprovalDecision::AllowOnce,
+            },
+        })
+        .await
+        .unwrap();
+
+    // 2. Deny
+    let (req2, _, preview2) = timeout(Duration::from_secs(2), next_approval_request_id(&mut rx))
+        .await
+        .unwrap();
+    assert!(preview2.contains("step2"));
+    coord
+        .submit(Submission {
+            id: "app-2".into(),
+            session_id: "ses-approve".into(),
+            epoch: 0,
+            op: Op::Approve {
+                request_id: req2,
+                decision: ApprovalDecision::Deny {
+                    reason: Some("unsafe command".into()),
+                },
+            },
+        })
+        .await
+        .unwrap();
+
+    // 3. AllowSession
+    let (req3, _, preview3) = timeout(Duration::from_secs(2), next_approval_request_id(&mut rx))
+        .await
+        .unwrap();
+    assert!(preview3.contains("step3"));
+    coord
+        .submit(Submission {
+            id: "app-3".into(),
+            session_id: "ses-approve".into(),
+            epoch: 0,
+            op: Op::Approve {
+                request_id: req3,
+                decision: ApprovalDecision::AllowSession,
+            },
+        })
+        .await
+        .unwrap();
+
+    timeout(Duration::from_secs(2), coord.await_idle("ses-approve"))
+        .await
+        .unwrap();
+
+    // Executed for AllowOnce, AllowSession, and automatic 4th step (3 times total; Deny skipped).
+    assert_eq!(executions.load(Ordering::SeqCst), 3);
+
+    let events = store.list_events("ses-approve", 0).await.unwrap();
+    let approval_count = events
+        .iter()
+        .filter(|e| matches!(e.msg, EventMsg::ApprovalRequested { .. }))
+        .count();
+    assert_eq!(
+        approval_count, 3,
+        "4th call must skip approval after AllowSession"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e.msg, EventMsg::AwakeableResolved { .. }))
+            .count(),
+        3
+    );
+
+    let reqs = provider.recorded_requests();
+    assert!(
+        reqs[2]
+            .transcript
+            .iter()
+            .any(|m| m.content.contains("[approval denied: unsafe command]"))
+    );
+
+    coord.shutdown().await;
+    store.shutdown().await.unwrap();
+}
+
+struct RecordingHook {
+    log: Arc<std::sync::Mutex<Vec<String>>>,
+    stop_vetoes_remaining: AtomicUsize,
+}
+
+#[async_trait]
+impl LoopHook for RecordingHook {
+    async fn on_pre_request(
+        &self,
+        _session_id: &str,
+        step_num: u32,
+        _request: &mut CompletionRequest,
+    ) -> Result<HookDecision, LoopError> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("pre_request:{step_num}"));
+        Ok(HookDecision::Continue)
+    }
+
+    async fn on_pre_tool_use(
+        &self,
+        _session_id: &str,
+        call: &mut ToolCall,
+    ) -> Result<HookDecision, LoopError> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("pre_tool:{}", call.name));
+        Ok(HookDecision::Continue)
+    }
+
+    async fn on_post_tool_use(
+        &self,
+        _session_id: &str,
+        call: &ToolCall,
+        output: &mut ToolOutput,
+    ) -> Result<HookDecision, LoopError> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("post_tool:{}", call.name));
+        Ok(HookDecision::ModifyText(format!(
+            "{} [hooked]",
+            output.text
+        )))
+    }
+
+    async fn on_pre_compact(
+        &self,
+        _session_id: &str,
+        _transcript: &[ChatMessage],
+    ) -> Result<HookDecision, LoopError> {
+        self.log.lock().unwrap().push("pre_compact".into());
+        Ok(HookDecision::Continue)
+    }
+
+    async fn on_post_compact(
+        &self,
+        _session_id: &str,
+        node: &LcmNodeRecord,
+    ) -> Result<HookDecision, LoopError> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("post_compact:{}", node.node_id));
+        Ok(HookDecision::Continue)
+    }
+
+    async fn on_stop(
+        &self,
+        _session_id: &str,
+        _assistant_text: &str,
+        _state: &TurnPolicyState,
+    ) -> Result<HookDecision, LoopError> {
+        self.log.lock().unwrap().push("on_stop".into());
+        let remaining = self.stop_vetoes_remaining.load(Ordering::SeqCst);
+        if remaining > 0 {
+            self.stop_vetoes_remaining
+                .store(remaining - 1, Ordering::SeqCst);
+            Ok(HookDecision::ForceContinue("double check".into()))
+        } else {
+            Ok(HookDecision::Continue)
+        }
+    }
+}
+
+struct MockPlanUpdateTool;
+
+#[async_trait]
+impl Tool for MockPlanUpdateTool {
+    fn name(&self) -> &str {
+        "plan.update"
+    }
+
+    fn description(&self) -> &str {
+        "Updates plan tuple in KernelStore"
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object" })
+    }
+
+    fn effect_class(&self, _input: &serde_json::Value) -> ToolEffectClass {
+        ToolEffectClass::IdempotentDryRun
+    }
+
+    fn conflict_key(&self, _input: &serde_json::Value) -> Option<String> {
+        None
+    }
+
+    async fn execute(
+        &self,
+        input: serde_json::Value,
+        ctx: ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        let status = input
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("done");
+        ctx.store
+            .put_tuple(BlackboardTuple {
+                id: format!("plan-{}", ctx.session_id),
+                space: "plans".to_owned(),
+                kind: "plan".to_owned(),
+                payload: serde_json::json!({
+                    "session_id": ctx.session_id,
+                    "step_seq": ctx.step_seq,
+                    "steps": [{ "id": "p1", "title": "Implement feature", "status": status }]
+                }),
+                owner: ctx.session_id,
+                expires_ms: i64::MAX as u64,
+                created_ms: now_ms(),
+            })
+            .await?;
+        Ok(ToolOutput::ok(format!("plan {status}")))
+    }
+}
+
+#[tokio::test]
+async fn test_11_six_hooks_and_plan_update_tuple_drive_stop_gate() {
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let belief = SharedBeliefStore::new();
+
+    let hook_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hook = Arc::new(RecordingHook {
+        log: hook_log.clone(),
+        stop_vetoes_remaining: AtomicUsize::new(10),
+    });
+
+    let registry = Arc::new(ToolRegistry::new());
+    registry.register_core(Arc::new(MockPlanUpdateTool));
+
+    // Seed an in_progress plan tuple before the turn.
+    store
+        .put_tuple(BlackboardTuple {
+            id: "plan-ses-hooks".to_owned(),
+            space: "plans".to_owned(),
+            kind: "plan".to_owned(),
+            payload: serde_json::json!({
+                "session_id": "ses-hooks",
+                "step_seq": 0,
+                "steps": [{ "id": "p1", "title": "Implement feature", "status": "in_progress" }]
+            }),
+            owner: "ses-hooks".to_owned(),
+            expires_ms: i64::MAX as u64,
+            created_ms: now_ms(),
+        })
+        .await
+        .unwrap();
+
+    let provider = ScriptedProvider::new(vec![
+        // Step 1: premature stop -> StopGate::IncompletePlan vetoes (veto 1)
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("done early".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        // Step 2: update plan to done
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "p-done".into(),
+                name: "plan.update".into(),
+                arguments: serde_json::json!({"status": "done"}),
+            }),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        // Step 3: stop -> on_stop hook ForceContinue vetoes (veto 2 == max_vetoes)
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("done after plan".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        // Step 4: stop -> bounded by max_vetoes=2, terminates cleanly without infinite loop
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("final answer".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]),
+    ]);
+
+    let config = TurnPolicyConfig {
+        max_vetoes: 2,
+        proactive_compact_tokens: Some(45),
+        keep_recent_messages: 2,
+        hooks: vec![hook],
+        ..Default::default()
+    };
+
+    let ladder = load_instruction_ladder(dir.path());
+    let assembler = ContextAssembler::new(ladder);
+    let mut cache_guard = PromptCacheGuard::new();
+    let lcm = LcmManager::default();
+    let mut transcript = vec![
+        ChatMessage::user("old msg 1 ".repeat(10)),
+        ChatMessage::assistant("old msg 2 ".repeat(10)),
+        ChatMessage::user("current task"),
+    ];
+
+    let res = run_turn(
+        TurnContext {
+            session_id: "ses-hooks".into(),
+            epoch: 1,
+            starting_step_seq: 0,
+            workspace_root: dir.path().to_path_buf(),
+            provider: &provider,
+            registry,
+            assembler: &assembler,
+            cache_guard: &mut cache_guard,
+            lcm: &lcm,
+            store: store.clone(),
+            bus,
+            belief,
+            locks: Arc::new(vikram_loop::PathLockTable::new()),
+            stamps: Arc::new(vikram_loop::FileStampTracker::new()),
+            lease: permissive_lease(dir.path().to_path_buf()),
+            cancel: CancellationToken::new(),
+            config,
+            verify_runner: None,
+            initial_plan: None,
+            plan_incomplete: false,
+            auto_compact_override: None,
+        },
+        &mut transcript,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res.outcome, TurnOutcome::Completed);
+
+    let reqs = provider.recorded_requests();
+    let step1_suffix: String = reqs[0]
+        .volatile_suffix
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(step1_suffix.contains("[Active Plan]"));
+    assert!(step1_suffix.contains("in_progress"));
+
+    let events = store.list_events("ses-hooks", 0).await.unwrap();
+    assert!(events.iter().any(|e| matches!(
+        &e.msg,
+        EventMsg::StopVetoed { gate, .. } if gate == "incomplete_plan"
+    )));
+    assert!(events.iter().any(|e| matches!(
+        &e.msg,
+        EventMsg::StopVetoed { gate, .. } if gate == "hook_on_stop"
+    )));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.msg, EventMsg::ContextCompacted { .. })),
+        "proactive compaction should have fired before overflow"
+    );
+
+    let log = hook_log.lock().unwrap().clone();
+    assert!(log.iter().any(|entry| entry.starts_with("pre_request:")));
+    assert!(log.iter().any(|entry| entry == "pre_tool:plan.update"));
+    assert!(log.iter().any(|entry| entry == "post_tool:plan.update"));
+    assert!(log.iter().any(|entry| entry == "pre_compact"));
+    assert!(log.iter().any(|entry| entry.starts_with("post_compact:")));
+    assert!(log.iter().any(|entry| entry == "on_stop"));
+
+    assert!(
+        res.transcript
+            .iter()
+            .any(|m| m.role == Role::Tool && m.content.contains("[hooked]"))
+    );
+
+    store.shutdown().await.unwrap();
+}
+
+struct ObserveBeliefTool {
+    belief: SharedBeliefStore,
+    observed_active_tools: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl Tool for ObserveBeliefTool {
+    fn name(&self) -> &str {
+        "fs.edit_probe"
+    }
+
+    fn description(&self) -> &str {
+        "Observes live active_tools belief during execution and reports an edited path"
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object" })
+    }
+
+    fn effect_class(&self, _input: &serde_json::Value) -> ToolEffectClass {
+        ToolEffectClass::Mutating
+    }
+
+    fn conflict_key(&self, _input: &serde_json::Value) -> Option<String> {
+        None
+    }
+
+    async fn execute(
+        &self,
+        _input: serde_json::Value,
+        ctx: ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        let snap = self.belief.load();
+        if let Some(sess) = snap.active_sessions.get(&ctx.session_id) {
+            *self.observed_active_tools.lock().unwrap() = sess.active_tools.clone();
+        }
+        Ok(ToolOutput::ok("edited".repeat(40))
+            .with_edited_paths(vec![PathBuf::from("src/widget.rs")])
+            .with_verified_pass(true))
+    }
+}
+
+#[tokio::test]
+async fn test_12_proactive_compaction_renders_recently_edited_files_and_tracks_active_tools() {
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let belief = SharedBeliefStore::new();
+    let observed_active = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let registry = Arc::new(ToolRegistry::new());
+    registry.register_core(Arc::new(ObserveBeliefTool {
+        belief: belief.clone(),
+        observed_active_tools: observed_active.clone(),
+    }));
+
+    let provider = ScriptedProvider::new(vec![
+        // Step 1: run tool that edits src/widget.rs and emits >50 tokens of output
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "e1".into(),
+                name: "fs.edit_probe".into(),
+                arguments: serde_json::json!({}),
+            }),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        // Step 2: should receive [recently_edited_files] in volatile_suffix after proactive fold
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("finished".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]),
+    ]);
+
+    let config = TurnPolicyConfig {
+        proactive_compact_tokens: Some(40),
+        keep_recent_messages: 1,
+        ..Default::default()
+    };
+
+    let assembler = ContextAssembler::new(vec![ChatMessage::system("sys")]);
+    let mut cache_guard = PromptCacheGuard::new();
+    let lcm = LcmManager::default();
+    let mut transcript = vec![ChatMessage::user("edit widget")];
+
+    let res = run_turn(
+        TurnContext {
+            session_id: "ses-proactive".into(),
+            epoch: 1,
+            starting_step_seq: 0,
+            workspace_root: dir.path().to_path_buf(),
+            provider: &provider,
+            registry,
+            assembler: &assembler,
+            cache_guard: &mut cache_guard,
+            lcm: &lcm,
+            store: store.clone(),
+            bus,
+            belief: belief.clone(),
+            locks: Arc::new(vikram_loop::PathLockTable::new()),
+            stamps: Arc::new(vikram_loop::FileStampTracker::new()),
+            lease: permissive_lease(dir.path().to_path_buf()),
+            cancel: CancellationToken::new(),
+            config,
+            verify_runner: None,
+            initial_plan: None,
+            plan_incomplete: false,
+            auto_compact_override: None,
+        },
+        &mut transcript,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res.outcome, TurnOutcome::Completed);
+    assert_eq!(
+        *observed_active.lock().unwrap(),
+        vec!["fs.edit_probe".to_owned()]
+    );
+    assert!(
+        belief.load().active_sessions["ses-proactive"]
+            .active_tools
+            .is_empty()
+    );
+
+    let reqs = provider.recorded_requests();
+    let step2_suffix: String = reqs[1]
+        .volatile_suffix
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        step2_suffix.contains("[recently_edited_files] src/widget.rs"),
+        "expected recently_edited_files reminder in volatile_suffix after compaction, got: {step2_suffix}"
+    );
+
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn tier1_micro_compact_prunes_old_tool_outputs_to_cas_while_keeping_recent() {
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let lcm = LcmManager::default();
+
+    let big_old_1 = "old-tool-output-1-".repeat(200); // > 2000 chars
+    let big_old_2 = "old-tool-output-2-".repeat(200); // > 2000 chars
+    let big_recent = "recent-tool-output-".repeat(200); // > 2000 chars, inside keep_recent
+    let small_old = "short-ok".to_owned();
+
+    let tc_old = ToolCall {
+        id: "call_old_1".into(),
+        name: "fs.read".into(),
+        arguments: serde_json::json!({"path": "old.rs"}),
+    };
+    let tc_recent = ToolCall {
+        id: "call_recent".into(),
+        name: "fs.read".into(),
+        arguments: serde_json::json!({"path": "recent.rs"}),
+    };
+
+    let mut transcript = vec![
+        ChatMessage::user("start"),
+        ChatMessage::assistant_tool_calls("", vec![tc_old]),
+        ChatMessage::tool_result("call_old_1", &big_old_1),
+        ChatMessage::tool_result("call_old_2", &big_old_2),
+        ChatMessage::tool_result("call_small", &small_old),
+        ChatMessage::assistant_tool_calls("", vec![tc_recent]),
+        ChatMessage::tool_result("call_recent", &big_recent),
+        ChatMessage::user("latest follow-up"),
+    ];
+
+    // keep_recent = 2 -> raw split = 6 (Tool call_recent), backs up to 5 (Assistant(tc_recent)).
+    // So indices 0..5 are pruned, preserving indices 5..8 intact.
+    let (pruned, saved) = lcm
+        .prune_stale_tool_outputs(&mut transcript, 2, 2_000, &store)
+        .await
+        .unwrap();
+
+    assert_eq!(pruned, 2);
+    assert_eq!(saved, big_old_1.len() + big_old_2.len());
+    assert!(transcript[2].content.starts_with(&format!(
+        "[auto-pruned tool output ({} chars) -> cas://",
+        big_old_1.len()
+    )));
+    assert!(transcript[3].content.starts_with(&format!(
+        "[auto-pruned tool output ({} chars) -> cas://",
+        big_old_2.len()
+    )));
+    // Small old output and recent big output must remain untouched.
+    assert_eq!(transcript[4].content, small_old);
+    assert_eq!(transcript[6].content, big_recent);
+
+    // Verify original payload is stored in CAS and recoverable.
+    let uri = transcript[2]
+        .content
+        .split("-> ")
+        .nth(1)
+        .unwrap()
+        .trim_end_matches(']');
+    let raw = store.get_artifact(uri).await.unwrap().unwrap();
+    assert_eq!(String::from_utf8(raw).unwrap(), big_old_1);
+
+    // Idempotent second pass does not re-prune already pruned outputs.
+    let (pruned_again, saved_again) = lcm
+        .prune_stale_tool_outputs(&mut transcript, 2, 2_000, &store)
+        .await
+        .unwrap();
+    assert_eq!(pruned_again, 0);
+    assert_eq!(saved_again, 0);
+
+    store.shutdown().await.unwrap();
+}
+
+struct NoopReadTool;
+
+#[async_trait]
+impl Tool for NoopReadTool {
+    fn name(&self) -> &str {
+        "fs.noop"
+    }
+
+    fn description(&self) -> &str {
+        "Fast PureRead tool"
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object" })
+    }
+
+    fn effect_class(&self, _input: &serde_json::Value) -> ToolEffectClass {
+        ToolEffectClass::PureRead
+    }
+
+    fn conflict_key(&self, _input: &serde_json::Value) -> Option<String> {
+        None
+    }
+
+    async fn execute(
+        &self,
+        _input: serde_json::Value,
+        _ctx: ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput::ok("ok"))
+    }
+}
+
+#[tokio::test]
+async fn tier2_auto_compact_triggers_on_real_usage_and_falls_back_keep_recent() {
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let belief = SharedBeliefStore::new();
+
+    let registry = Arc::new(ToolRegistry::new());
+    registry.register_core(Arc::new(NoopReadTool));
+
+    // Step 1 emits tiny transcript (~40 est tokens) but reports real prompt usage of
+    // 9_000 input + 2_000 cache_read = 11_000 > threshold (10_000).
+    // Transcript length after step 1 is 3 ([User, Assistant(tc), Tool]), which is <= keep_recent=6,
+    // forcing Tier 2 to fall back through keep_recent=3 to keep_recent=1.
+    let provider = ScriptedProvider::new(vec![
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "c1".into(),
+                name: "fs.noop".into(),
+                arguments: serde_json::json!({}),
+            }),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage {
+                    input_tokens: 9_000,
+                    output_tokens: 50,
+                    cache_read_tokens: 2_000,
+                    cache_write_tokens: 0,
+                },
+            },
+        ]),
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("done after real-usage compaction".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage {
+                    input_tokens: 500,
+                    output_tokens: 20,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                },
+            },
+        ]),
+    ]);
+
+    let config = TurnPolicyConfig {
+        proactive_compact_tokens: Some(10_000),
+        keep_recent_messages: 6,
+        strict_completion: false,
+        ..Default::default()
+    };
+
+    let assembler = ContextAssembler::new(vec![ChatMessage::system("sys")]);
+    let mut cache_guard = PromptCacheGuard::new();
+    let lcm = LcmManager::default();
+    let mut transcript = vec![ChatMessage::user("run noop")];
+
+    let res = run_turn(
+        TurnContext {
+            session_id: "ses-real-usage".into(),
+            epoch: 1,
+            starting_step_seq: 0,
+            workspace_root: dir.path().to_path_buf(),
+            provider: &provider,
+            registry,
+            assembler: &assembler,
+            cache_guard: &mut cache_guard,
+            lcm: &lcm,
+            store: store.clone(),
+            bus,
+            belief,
+            locks: Arc::new(vikram_loop::PathLockTable::new()),
+            stamps: Arc::new(vikram_loop::FileStampTracker::new()),
+            lease: permissive_lease(dir.path().to_path_buf()),
+            cancel: CancellationToken::new(),
+            config,
+            verify_runner: None,
+            initial_plan: None,
+            plan_incomplete: false,
+            auto_compact_override: None,
+        },
+        &mut transcript,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res.outcome, TurnOutcome::Completed);
+
+    let events = store.list_events("ses-real-usage", 0).await.unwrap();
+    assert!(
+        events.iter().any(|e| matches!(
+            e.msg,
+            EventMsg::ContextCompacted {
+                folded_messages: 1,
+                ..
+            }
+        )),
+        "expected Tier 2 compaction triggered by real usage with keep_recent fallback, events={events:?}"
+    );
+    assert!(
+        res.transcript
+            .iter()
+            .any(|m| m.role == Role::System && m.content.starts_with("[LCM node ")),
+        "expected LCM summary node in transcript"
+    );
+
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn set_auto_compact_toggles_threshold_dynamically() {
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let belief = SharedBeliefStore::new();
+    let registry = Arc::new(ToolRegistry::new());
+    registry.register_core(Arc::new(NoopReadTool));
+
+    // Turn 1 (auto-compact disabled): step 1 runs tool + huge prompt usage, step 2 finishes without compacting.
+    // Turn 2 (auto-compact enabled @ 50 tokens): step 1 compacts old messages before calling provider.
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "c1".into(),
+                name: "fs.noop".into(),
+                arguments: serde_json::json!({}),
+            }),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage {
+                    input_tokens: 100_000,
+                    output_tokens: 20,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                },
+            },
+        ]),
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("turn1 done".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("turn2 done".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]),
+    ]));
+
+    let mut cfg = CoordinatorConfig::new(
+        dir.path().to_path_buf(),
+        vec![ChatMessage::system("sys ".repeat(30))],
+    );
+    cfg.policy.proactive_compact_tokens = Some(10_000);
+    cfg.policy.keep_recent_messages = 2;
+    cfg.policy.strict_completion = false;
+
+    let coordinator = SessionCoordinator::new(
+        store.clone(),
+        bus,
+        belief,
+        provider,
+        registry,
+        Arc::new(vikram_loop::PathLockTable::new()),
+        Arc::new(vikram_loop::FileStampTracker::new()),
+        LcmManager::default(),
+        permissive_lease(dir.path().to_path_buf()),
+        None,
+        cfg,
+    );
+    assert_eq!(coordinator.auto_compact_threshold(), Some(10_000));
+
+    // Disable auto-compaction dynamically.
+    coordinator
+        .submit(Submission {
+            id: "sub-off".into(),
+            session_id: "ses-toggle".into(),
+            epoch: 0,
+            op: Op::SetAutoCompact {
+                enabled: false,
+                threshold_tokens: None,
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(coordinator.auto_compact_threshold(), None);
+
+    coordinator
+        .submit(Submission {
+            id: "sub-t1".into(),
+            session_id: "ses-toggle".into(),
+            epoch: 0,
+            op: Op::UserPrompt {
+                text: "first prompt ".repeat(20),
+                delivery: vikram_kernel::DeliveryMode::Queue,
+            },
+        })
+        .await
+        .unwrap();
+    coordinator.await_idle("ses-toggle").await;
+
+    let events_after_t1 = store.list_events("ses-toggle", 0).await.unwrap();
+    assert!(
+        !events_after_t1
+            .iter()
+            .any(|e| matches!(e.msg, EventMsg::ContextCompacted { .. })),
+        "compaction must not run while disabled"
+    );
+
+    // Enable with default fallback first (None -> max(default, 8000) == 10000), then explicit 50.
+    coordinator
+        .submit(Submission {
+            id: "sub-on-default".into(),
+            session_id: "ses-toggle".into(),
+            epoch: 0,
+            op: Op::SetAutoCompact {
+                enabled: true,
+                threshold_tokens: None,
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(coordinator.auto_compact_threshold(), Some(10_000));
+
+    coordinator
+        .submit(Submission {
+            id: "sub-on-50".into(),
+            session_id: "ses-toggle".into(),
+            epoch: 0,
+            op: Op::SetAutoCompact {
+                enabled: true,
+                threshold_tokens: Some(50),
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(coordinator.auto_compact_threshold(), Some(50));
+
+    coordinator
+        .submit(Submission {
+            id: "sub-t2".into(),
+            session_id: "ses-toggle".into(),
+            epoch: 0,
+            op: Op::UserPrompt {
+                text: "second prompt".into(),
+                delivery: vikram_kernel::DeliveryMode::Queue,
+            },
+        })
+        .await
+        .unwrap();
+    coordinator.await_idle("ses-toggle").await;
+
+    let events_after_t2 = store.list_events("ses-toggle", 0).await.unwrap();
+    assert!(
+        events_after_t2
+            .iter()
+            .any(|e| matches!(e.msg, EventMsg::ContextCompacted { .. })),
+        "compaction must trigger once re-enabled with threshold 50"
+    );
+
+    coordinator.shutdown().await;
+    store.shutdown().await.unwrap();
+}
+
+struct SlowReadTool {
+    delay: Duration,
+}
+
+#[async_trait]
+impl Tool for SlowReadTool {
+    fn name(&self) -> &str {
+        "fs.slow_read"
+    }
+
+    fn description(&self) -> &str {
+        "PureRead tool that sleeps for a fixed delay"
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object" })
+    }
+
+    fn effect_class(&self, _input: &serde_json::Value) -> ToolEffectClass {
+        ToolEffectClass::PureRead
+    }
+
+    fn conflict_key(&self, input: &serde_json::Value) -> Option<String> {
+        input
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+    }
+
+    async fn execute(
+        &self,
+        input: serde_json::Value,
+        _ctx: ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        tokio::time::sleep(self.delay).await;
+        let path = input
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        Ok(ToolOutput::ok(format!("read:{path}")))
+    }
+}
+
+#[tokio::test]
+async fn streaming_executor_runs_multiple_read_tools_concurrently_in_parallel() {
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+
+    let registry = Arc::new(ToolRegistry::new());
+    registry.register_core(Arc::new(SlowReadTool {
+        delay: Duration::from_millis(80),
+    }));
+
+    let mut executor = StreamingToolExecutor::new(
+        "ses-parallel-reads",
+        1,
+        1,
+        dir.path().to_path_buf(),
+        registry,
+        store.clone(),
+        bus,
+        Arc::new(vikram_loop::PathLockTable::new()),
+        Arc::new(vikram_loop::FileStampTracker::new()),
+        permissive_lease(dir.path().to_path_buf()),
+        CancellationToken::new(),
+        4,
+    );
+
+    let start = Instant::now();
+    executor
+        .enqueue(ToolCall {
+            id: "r1".into(),
+            name: "fs.slow_read".into(),
+            arguments: serde_json::json!({ "path": "same_or_diff.rs" }),
+        })
+        .await;
+    executor
+        .enqueue(ToolCall {
+            id: "r2".into(),
+            name: "fs.slow_read".into(),
+            arguments: serde_json::json!({ "path": "same_or_diff.rs" }),
+        })
+        .await;
+    let results = executor.finish_all().await;
+    let elapsed = start.elapsed();
+
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|r| !r.output.is_error));
+    assert!(
+        elapsed < Duration::from_millis(140),
+        "expected two 80ms PureRead tools to overlap concurrently (<140ms), took {elapsed:?}"
+    );
+
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn allow_always_persists_across_coordinator_and_store_reopen() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("allow-always.db");
+
+    // Phase 1: Approve tool with ApprovalDecision::AllowAlways
+    {
+        let store = KernelStore::open(&db_path).await.unwrap();
+        let bus = EventBus::new(store.clone());
+        let belief = SharedBeliefStore::new();
+        let mut rx = bus.subscribe();
+
+        let executions = Arc::new(AtomicUsize::new(0));
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register_core(Arc::new(ApprovalGatedTool {
+            executions: executions.clone(),
+        }));
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            ScriptedResponse::events(vec![
+                ProviderEvent::ToolCallComplete(ToolCall {
+                    id: "aa1".into(),
+                    name: "shell.gated".into(),
+                    arguments: serde_json::json!({"cmd": "first"}),
+                }),
+                ProviderEvent::Finished {
+                    stop_reason: StopReason::ToolUse,
+                    usage: TokenUsage::default(),
+                },
+            ]),
+            ScriptedResponse::events(vec![
+                ProviderEvent::TextDelta("done phase 1".into()),
+                ProviderEvent::Finished {
+                    stop_reason: StopReason::EndTurn,
+                    usage: TokenUsage::default(),
+                },
+            ]),
+        ]));
+
+        let coord = SessionCoordinator::new(
+            store.clone(),
+            bus,
+            belief,
+            provider,
+            registry,
+            Arc::new(vikram_loop::PathLockTable::new()),
+            Arc::new(vikram_loop::FileStampTracker::new()),
+            LcmManager::default(),
+            permissive_lease(dir.path().to_path_buf()),
+            None,
+            CoordinatorConfig::new(dir.path().to_path_buf(), vec![ChatMessage::system("sys")]),
+        );
+
+        coord
+            .submit(Submission {
+                id: "sub-aa-1".into(),
+                session_id: "ses-aa-1".into(),
+                epoch: 0,
+                op: Op::UserPrompt {
+                    text: "run gated".into(),
+                    delivery: vikram_kernel::DeliveryMode::Queue,
+                },
+            })
+            .await
+            .unwrap();
+
+        let (req_id, tool, _) = timeout(Duration::from_secs(2), next_approval_request_id(&mut rx))
+            .await
+            .unwrap();
+        assert_eq!(tool, "shell.gated");
+
+        coord
+            .submit(Submission {
+                id: "app-aa-1".into(),
+                session_id: "ses-aa-1".into(),
+                epoch: 0,
+                op: Op::Approve {
+                    request_id: req_id,
+                    decision: ApprovalDecision::AllowAlways,
+                },
+            })
+            .await
+            .unwrap();
+
+        timeout(Duration::from_secs(2), coord.await_idle("ses-aa-1"))
+            .await
+            .unwrap();
+        assert_eq!(executions.load(Ordering::SeqCst), 1);
+
+        coord.shutdown().await;
+        store.shutdown().await.unwrap();
+    }
+
+    // Phase 2: Reopen KernelStore and start a brand-new SessionCoordinator & new session.
+    {
+        let store = KernelStore::open(&db_path).await.unwrap();
+        let bus = EventBus::new(store.clone());
+        let belief = SharedBeliefStore::new();
+
+        let executions = Arc::new(AtomicUsize::new(0));
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register_core(Arc::new(ApprovalGatedTool {
+            executions: executions.clone(),
+        }));
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            ScriptedResponse::events(vec![
+                ProviderEvent::ToolCallComplete(ToolCall {
+                    id: "aa2".into(),
+                    name: "shell.gated".into(),
+                    arguments: serde_json::json!({"cmd": "second"}),
+                }),
+                ProviderEvent::Finished {
+                    stop_reason: StopReason::ToolUse,
+                    usage: TokenUsage::default(),
+                },
+            ]),
+            ScriptedResponse::events(vec![
+                ProviderEvent::TextDelta("done phase 2".into()),
+                ProviderEvent::Finished {
+                    stop_reason: StopReason::EndTurn,
+                    usage: TokenUsage::default(),
+                },
+            ]),
+        ]));
+
+        let coord = SessionCoordinator::new(
+            store.clone(),
+            bus,
+            belief,
+            provider,
+            registry,
+            Arc::new(vikram_loop::PathLockTable::new()),
+            Arc::new(vikram_loop::FileStampTracker::new()),
+            LcmManager::default(),
+            permissive_lease(dir.path().to_path_buf()),
+            None,
+            CoordinatorConfig::new(dir.path().to_path_buf(), vec![ChatMessage::system("sys")]),
+        );
+
+        coord
+            .submit(Submission {
+                id: "sub-aa-2".into(),
+                session_id: "ses-aa-2".into(),
+                epoch: 0,
+                op: Op::UserPrompt {
+                    text: "run gated again".into(),
+                    delivery: vikram_kernel::DeliveryMode::Queue,
+                },
+            })
+            .await
+            .unwrap();
+
+        timeout(Duration::from_secs(2), coord.await_idle("ses-aa-2"))
+            .await
+            .unwrap();
+        assert_eq!(executions.load(Ordering::SeqCst), 1);
+
+        let events = store.list_events("ses-aa-2", 0).await.unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e.msg, EventMsg::ApprovalRequested { .. })),
+            "AllowAlways must hydrate across reopen and skip approval prompt"
+        );
+
+        coord.shutdown().await;
+        store.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn ask_user_tool_unblocks_via_answer_ask_user_and_falls_back_headless() {
+    use vikram_loop::{AskUserTool, PendingQuestionRegistry, Tool, ToolContext};
+
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+    let belief = SharedBeliefStore::new();
+    let question_registry = Arc::new(PendingQuestionRegistry::new());
+
+    let ask_tool = Arc::new(AskUserTool::new(question_registry.clone(), bus.clone()));
+
+    // 1. Headless fallback when no subscribers are attached
+    assert_eq!(bus.subscriber_count(), 0);
+    let headless_out = ask_tool
+        .execute(
+            serde_json::json!({
+                "question": "Pick a color",
+                "choices": ["red", "blue"]
+            }),
+            ToolContext {
+                session_id: "ses-headless".into(),
+                step_seq: 1,
+                workspace_root: dir.path().to_path_buf(),
+                cancel: CancellationToken::new(),
+                store: store.clone(),
+                locks: Arc::new(vikram_loop::PathLockTable::new()),
+                stamps: Arc::new(vikram_loop::FileStampTracker::new()),
+                lease: permissive_lease(dir.path().to_path_buf()),
+                pre_approved: false,
+            },
+        )
+        .await
+        .unwrap();
+    let headless_json: serde_json::Value = serde_json::from_str(&headless_out.text).unwrap();
+    assert_eq!(headless_json["answered"], serde_json::json!(false));
+    assert_eq!(
+        headless_json["reason"],
+        serde_json::json!("no_interactive_listener")
+    );
+    assert!(headless_json["hint"].as_str().is_some());
+
+    // 2. Interactive flow with subscriber + Op::AnswerAskUser via SessionCoordinator
+    let mut rx = bus.subscribe();
+    let registry = Arc::new(ToolRegistry::new());
+    registry.register_core(ask_tool);
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "ask-call-1".into(),
+                name: "ask.user".into(),
+                arguments: serde_json::json!({
+                    "question": "Deploy target?",
+                    "choices": ["staging", "prod"]
+                }),
+            }),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ]),
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("deploying to staging".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]),
+    ]));
+
+    let coord = SessionCoordinator::new(
+        store.clone(),
+        bus,
+        belief,
+        provider.clone(),
+        registry,
+        Arc::new(vikram_loop::PathLockTable::new()),
+        Arc::new(vikram_loop::FileStampTracker::new()),
+        LcmManager::default(),
+        permissive_lease(dir.path().to_path_buf()),
+        None,
+        CoordinatorConfig::new(dir.path().to_path_buf(), vec![ChatMessage::system("sys")]),
+    )
+    .with_question_registry(question_registry);
+
+    coord
+        .submit(Submission {
+            id: "sub-ask".into(),
+            session_id: "ses-ask".into(),
+            epoch: 0,
+            op: Op::UserPromptMultimodal {
+                text: "deploy app".into(),
+                images: vec![vikram_kernel::ImageAttachment {
+                    media_type: "image/png".into(),
+                    data_base64: "AQID".into(),
+                    label: Some("arch.png".into()),
+                }],
+                delivery: vikram_kernel::DeliveryMode::Queue,
+            },
+        })
+        .await
+        .unwrap();
+
+    let (ask_req_id, question, choices) = timeout(Duration::from_secs(2), async {
+        loop {
+            let ev = rx.recv().await.unwrap();
+            if let EventMsg::AskUserRequested {
+                request_id,
+                question,
+                choices,
+            } = ev.msg
+            {
+                break (request_id, question, choices);
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(question, "Deploy target?");
+    assert_eq!(choices, vec!["staging".to_owned(), "prod".to_owned()]);
+
+    coord
+        .submit(Submission {
+            id: "sub-ans".into(),
+            session_id: "ses-ask".into(),
+            epoch: 0,
+            op: Op::AnswerAskUser {
+                request_id: ask_req_id,
+                answer: "staging".into(),
+            },
+        })
+        .await
+        .unwrap();
+
+    timeout(Duration::from_secs(2), coord.await_idle("ses-ask"))
+        .await
+        .unwrap();
+
+    let reqs = provider.recorded_requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].transcript[0].images.len(), 1);
+    assert_eq!(reqs[0].transcript[0].images[0].media_type, "image/png");
+    assert!(
+        reqs[1]
+            .transcript
+            .iter()
+            .any(|m| m.content.contains("\"answered\":true") && m.content.contains("staging"))
+    );
+
+    coord.shutdown().await;
+    store.shutdown().await.unwrap();
+}

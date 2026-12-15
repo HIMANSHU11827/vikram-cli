@@ -1,0 +1,789 @@
+//! Per-session Tokio actor coordinator handling submissions, `Op::Steer`, `Op::Interrupt`,
+//! `Op::CompactNow`, `Op::ResolveAwakeable`, and `Op::Shutdown`.
+
+use crate::LoopError;
+use crate::ask_user::PendingQuestionRegistry;
+use crate::context::{ContextAssembler, LcmManager, PromptCacheGuard};
+use crate::locks::{FileStampTracker, PathLockTable};
+use crate::policy::{HookDecision, LoopHook, TurnPolicyConfig, VerifyRunner};
+use crate::provider::{ChatMessage, Provider};
+use crate::tool::{SessionApprovals, ToolRegistry};
+use crate::turn::{TurnContext, run_turn_with_approvals};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tracing::warn;
+use vikram_kernel::{
+    CapabilityLease, DeliveryMode, EventBus, EventMsg, KernelStore, Op, PendingAwakeable,
+    SessionBelief, SessionState, SharedBeliefStore, Submission, now_ms,
+};
+
+#[derive(Debug, Clone)]
+pub struct CoordinatorConfig {
+    pub workspace_root: PathBuf,
+    pub stable_prefix: Vec<ChatMessage>,
+    pub policy: TurnPolicyConfig,
+    pub channel_capacity: usize,
+}
+
+impl CoordinatorConfig {
+    pub fn new(workspace_root: PathBuf, stable_prefix: Vec<ChatMessage>) -> Self {
+        Self {
+            workspace_root,
+            stable_prefix,
+            policy: TurnPolicyConfig::default(),
+            channel_capacity: 64,
+        }
+    }
+}
+
+struct SessionControl {
+    epoch: u64,
+    step_seq: u64,
+    pending_ops: usize,
+    idle_tx: watch::Sender<bool>,
+    active_cancel: Option<CancellationToken>,
+    transcript: Vec<ChatMessage>,
+    cache_guard: PromptCacheGuard,
+    approvals: SessionApprovals,
+}
+
+fn mark_op_enqueued(control: &StdMutex<SessionControl>) {
+    let mut ctrl = control.lock().unwrap_or_else(|e| e.into_inner());
+    ctrl.pending_ops = ctrl.pending_ops.saturating_add(1);
+    let _ = ctrl.idle_tx.send(false);
+}
+
+fn mark_op_finished(control: &StdMutex<SessionControl>) {
+    let mut ctrl = control.lock().unwrap_or_else(|e| e.into_inner());
+    ctrl.pending_ops = ctrl.pending_ops.saturating_sub(1);
+    if ctrl.pending_ops == 0 {
+        let _ = ctrl.idle_tx.send(true);
+    }
+}
+
+struct SessionHandle {
+    tx: mpsc::Sender<Submission>,
+    idle_rx: watch::Receiver<bool>,
+    loaded_rx: watch::Receiver<bool>,
+    control: Arc<StdMutex<SessionControl>>,
+    join: Option<JoinHandle<()>>,
+}
+
+/// Manages per-session Tokio actor tasks with zero-polling cancellation and
+/// monotonic epoch tracking.
+pub struct SessionCoordinator {
+    store: KernelStore,
+    bus: EventBus,
+    belief: SharedBeliefStore,
+    provider: Arc<dyn Provider>,
+    registry: Arc<ToolRegistry>,
+    locks: Arc<PathLockTable>,
+    stamps: Arc<FileStampTracker>,
+    lcm: LcmManager,
+    default_lease: CapabilityLease,
+    verify_runner: Option<Arc<dyn VerifyRunner>>,
+    config: CoordinatorConfig,
+    auto_compact_tokens: Arc<AtomicUsize>,
+    default_auto_compact_tokens: usize,
+    pending_questions: Option<Arc<PendingQuestionRegistry>>,
+    sessions: Arc<StdMutex<HashMap<String, SessionHandle>>>,
+}
+
+impl SessionCoordinator {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        store: KernelStore,
+        bus: EventBus,
+        belief: SharedBeliefStore,
+        provider: Arc<dyn Provider>,
+        registry: Arc<ToolRegistry>,
+        locks: Arc<PathLockTable>,
+        stamps: Arc<FileStampTracker>,
+        lcm: LcmManager,
+        default_lease: CapabilityLease,
+        verify_runner: Option<Arc<dyn VerifyRunner>>,
+        config: CoordinatorConfig,
+    ) -> Self {
+        let default_auto_compact_tokens = config.policy.proactive_compact_tokens.unwrap_or(0);
+        let auto_compact_tokens = Arc::new(AtomicUsize::new(default_auto_compact_tokens));
+        Self {
+            store,
+            bus,
+            belief,
+            provider,
+            registry,
+            locks,
+            stamps,
+            lcm,
+            default_lease,
+            verify_runner,
+            config,
+            auto_compact_tokens,
+            default_auto_compact_tokens,
+            pending_questions: None,
+            sessions: Arc::new(StdMutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn with_question_registry(mut self, q: Arc<PendingQuestionRegistry>) -> Self {
+        self.pending_questions = Some(q);
+        self
+    }
+
+    pub fn store(&self) -> &KernelStore {
+        &self.store
+    }
+
+    pub fn bus(&self) -> &EventBus {
+        &self.bus
+    }
+
+    pub fn belief(&self) -> &SharedBeliefStore {
+        &self.belief
+    }
+
+    pub fn auto_compact_threshold(&self) -> Option<usize> {
+        match self.auto_compact_tokens.load(Ordering::Relaxed) {
+            0 => None,
+            n => Some(n),
+        }
+    }
+
+    pub fn with_hooks(mut self, hooks: Vec<Arc<dyn LoopHook>>) -> Self {
+        self.config.policy.hooks = hooks;
+        self
+    }
+
+    /// Ensures the session actor is started and has finished loading persisted
+    /// state (`transcript` and `step_seq`) from `KernelStore`.
+    pub async fn attach_session(&self, session_id: &str) -> Result<(), LoopError> {
+        let (_, _, mut loaded_rx, _) = self.ensure_session(session_id);
+        if *loaded_rx.borrow() {
+            return Ok(());
+        }
+        while loaded_rx.changed().await.is_ok() {
+            if *loaded_rx.borrow() {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn session_epoch(&self, session_id: &str) -> u64 {
+        let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(session_id)
+            .map(|h| h.control.lock().unwrap_or_else(|e| e.into_inner()).epoch)
+            .unwrap_or(0)
+    }
+
+    pub fn session_step_seq(&self, session_id: &str) -> u64 {
+        let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(session_id)
+            .map(|h| h.control.lock().unwrap_or_else(|e| e.into_inner()).step_seq)
+            .unwrap_or(0)
+    }
+
+    pub fn transcript(&self, session_id: &str) -> Vec<ChatMessage> {
+        let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(session_id)
+            .map(|h| {
+                h.control
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .transcript
+                    .clone()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Submits an operation to a session. Control operations (`Op::Interrupt`,
+    /// `Op::Steer`, `Op::ResolveAwakeable`) take effect immediately without waiting
+    /// behind an in-flight turn.
+    pub async fn submit(&self, sub: Submission) -> Result<(), LoopError> {
+        if let Op::AnswerAskUser { request_id, answer } = &sub.op {
+            if let Some(q) = &self.pending_questions {
+                q.answer(request_id, answer.clone());
+            }
+            return Ok(());
+        }
+
+        let (tx, idle_rx, _loaded_rx, control) = self.ensure_session(&sub.session_id);
+
+        match &sub.op {
+            Op::Interrupt => {
+                let (new_epoch, active_cancel) = {
+                    let mut ctrl = control.lock().unwrap_or_else(|e| e.into_inner());
+                    ctrl.epoch = ctrl.epoch.saturating_add(1);
+                    (ctrl.epoch, ctrl.active_cancel.take())
+                };
+                if let Some(cancel) = active_cancel {
+                    cancel.cancel();
+                }
+                self.belief.update(|snap| {
+                    let entry = snap
+                        .active_sessions
+                        .entry(sub.session_id.clone())
+                        .or_insert_with(|| SessionBelief {
+                            session_id: sub.session_id.clone(),
+                            epoch: new_epoch,
+                            state: SessionState::Idle,
+                            active_step: 0,
+                            active_tools: Vec::new(),
+                            summary: None,
+                        });
+                    entry.epoch = new_epoch;
+                });
+                Ok(())
+            }
+            Op::Steer { text } => {
+                self.store
+                    .enqueue_inbox(
+                        &sub.id,
+                        &sub.session_id,
+                        DeliveryMode::Steer,
+                        text,
+                        now_ms(),
+                    )
+                    .await?;
+                Ok(())
+            }
+            Op::ResolveAwakeable {
+                awakeable_id,
+                payload,
+            } => {
+                let resolved = self
+                    .store
+                    .resolve_awakeable(awakeable_id, payload.clone(), now_ms())
+                    .await?;
+                if resolved {
+                    let epoch = self.session_epoch(&sub.session_id);
+                    self.belief.update(|snap| {
+                        snap.pending_awakeables
+                            .retain(|a| a.awakeable_id != *awakeable_id);
+                    });
+                    self.bus
+                        .publish(
+                            &sub.session_id,
+                            epoch,
+                            EventMsg::AwakeableResolved {
+                                awakeable_id: awakeable_id.clone(),
+                            },
+                        )
+                        .await?;
+                }
+                Ok(())
+            }
+            Op::Approve {
+                request_id,
+                decision,
+            } => {
+                let payload = serde_json::to_value(decision)?;
+                let resolved = self
+                    .store
+                    .resolve_awakeable(request_id, payload, now_ms())
+                    .await?;
+                if resolved {
+                    let epoch = self.session_epoch(&sub.session_id);
+                    self.belief.update(|snap| {
+                        snap.pending_awakeables
+                            .retain(|a| a.awakeable_id != *request_id);
+                        if let Some(sess) = snap.active_sessions.get_mut(&sub.session_id)
+                            && sess.state == SessionState::WaitingApproval
+                            && !snap
+                                .pending_awakeables
+                                .iter()
+                                .any(|a| a.session_id == sub.session_id)
+                        {
+                            sess.state = SessionState::Running;
+                        }
+                    });
+                    self.bus
+                        .publish(
+                            &sub.session_id,
+                            epoch,
+                            EventMsg::AwakeableResolved {
+                                awakeable_id: request_id.clone(),
+                            },
+                        )
+                        .await?;
+                }
+                Ok(())
+            }
+            Op::UserPrompt { text, delivery } | Op::UserPromptMultimodal { text, delivery, .. } => {
+                if *delivery == DeliveryMode::Steer && !*idle_rx.borrow() {
+                    self.store
+                        .enqueue_inbox(
+                            &sub.id,
+                            &sub.session_id,
+                            DeliveryMode::Steer,
+                            text,
+                            now_ms(),
+                        )
+                        .await?;
+                    return Ok(());
+                }
+                mark_op_enqueued(&control);
+                if tx.send(sub).await.is_err() {
+                    mark_op_finished(&control);
+                    return Err(LoopError::CoordinatorClosed);
+                }
+                Ok(())
+            }
+            Op::AnswerAskUser { request_id, answer } => {
+                if let Some(q) = &self.pending_questions {
+                    q.answer(request_id, answer.clone());
+                }
+                Ok(())
+            }
+            Op::CompactNow => {
+                mark_op_enqueued(&control);
+                if tx.send(sub).await.is_err() {
+                    mark_op_finished(&control);
+                    return Err(LoopError::CoordinatorClosed);
+                }
+                Ok(())
+            }
+            Op::SetAutoCompact {
+                enabled,
+                threshold_tokens,
+            } => {
+                let new_val = if *enabled {
+                    threshold_tokens.unwrap_or(self.default_auto_compact_tokens.max(8_000))
+                } else {
+                    0
+                };
+                self.auto_compact_tokens.store(new_val, Ordering::Relaxed);
+                Ok(())
+            }
+            Op::BackgroundActiveTool => Ok(()),
+            Op::Shutdown => {
+                let active_cancel = {
+                    let mut ctrl = control.lock().unwrap_or_else(|e| e.into_inner());
+                    ctrl.active_cancel.take()
+                };
+                if let Some(cancel) = active_cancel {
+                    cancel.cancel();
+                }
+                let _ = tx.send(sub).await;
+                Ok(())
+            }
+        }
+    }
+
+    /// Creates a durable awakeable in `KernelStore`, updates belief state, and emits
+    /// `EventMsg::AwakeableSuspended`.
+    pub async fn suspend_awakeable(
+        &self,
+        session_id: &str,
+        label: &str,
+    ) -> Result<String, LoopError> {
+        let created_ms = now_ms();
+        let awakeable_id = self
+            .store
+            .create_awakeable(session_id, label, created_ms)
+            .await?;
+        let epoch = self.session_epoch(session_id);
+
+        self.belief.update(|snap| {
+            snap.pending_awakeables.push(PendingAwakeable {
+                awakeable_id: awakeable_id.clone(),
+                session_id: session_id.to_owned(),
+                label: label.to_owned(),
+                created_ms,
+            });
+            if let Some(sess) = snap.active_sessions.get_mut(session_id) {
+                sess.state = SessionState::Suspended;
+            }
+        });
+
+        self.bus
+            .publish(
+                session_id,
+                epoch,
+                EventMsg::AwakeableSuspended {
+                    awakeable_id: awakeable_id.clone(),
+                    label: label.to_owned(),
+                },
+            )
+            .await?;
+
+        Ok(awakeable_id)
+    }
+
+    /// Awaits an awakeable resolution directly from `KernelStore` without polling.
+    pub async fn await_awakeable(
+        &self,
+        awakeable_id: &str,
+    ) -> Result<serde_json::Value, LoopError> {
+        Ok(self.store.await_awakeable(awakeable_id).await?)
+    }
+
+    /// Zero-polling wait until the session actor becomes idle.
+    pub async fn await_idle(&self, session_id: &str) {
+        let mut rx = {
+            let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(handle) = guard.get(session_id) else {
+                return;
+            };
+            handle.idle_rx.clone()
+        };
+
+        if *rx.borrow() {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if *rx.borrow() {
+                return;
+            }
+        }
+    }
+
+    /// Cancels active turns and gracefully terminates all session actor tasks.
+    pub async fn shutdown(&self) {
+        let handles: Vec<SessionHandle> = {
+            let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            guard.drain().map(|(_, h)| h).collect()
+        };
+
+        for mut handle in handles {
+            let active_cancel = {
+                let mut ctrl = handle.control.lock().unwrap_or_else(|e| e.into_inner());
+                ctrl.active_cancel.take()
+            };
+            if let Some(cancel) = active_cancel {
+                cancel.cancel();
+            }
+            let _ = handle
+                .tx
+                .send(Submission {
+                    id: format!("shutdown-{}", uuid::Uuid::new_v4()),
+                    session_id: String::new(),
+                    epoch: 0,
+                    op: Op::Shutdown,
+                })
+                .await;
+            if let Some(join) = handle.join.take() {
+                let _ = join.await;
+            }
+        }
+    }
+
+    fn ensure_session(
+        &self,
+        session_id: &str,
+    ) -> (
+        mpsc::Sender<Submission>,
+        watch::Receiver<bool>,
+        watch::Receiver<bool>,
+        Arc<StdMutex<SessionControl>>,
+    ) {
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(handle) = guard.get(session_id) {
+            return (
+                handle.tx.clone(),
+                handle.idle_rx.clone(),
+                handle.loaded_rx.clone(),
+                handle.control.clone(),
+            );
+        }
+
+        let (tx, rx) = mpsc::channel(self.config.channel_capacity.max(4));
+        let (idle_tx, idle_rx) = watch::channel(true);
+        let (loaded_tx, loaded_rx) = watch::channel(false);
+        let control = Arc::new(StdMutex::new(SessionControl {
+            epoch: 0,
+            step_seq: 0,
+            pending_ops: 0,
+            idle_tx,
+            active_cancel: None,
+            transcript: Vec::new(),
+            cache_guard: PromptCacheGuard::new(),
+            approvals: SessionApprovals::new(),
+        }));
+
+        let actor_ctx = SessionActorCtx {
+            session_id: session_id.to_owned(),
+            rx,
+            loaded_tx,
+            control: control.clone(),
+            store: self.store.clone(),
+            bus: self.bus.clone(),
+            belief: self.belief.clone(),
+            provider: self.provider.clone(),
+            registry: self.registry.clone(),
+            locks: self.locks.clone(),
+            stamps: self.stamps.clone(),
+            lcm: self.lcm.clone(),
+            lease: self.default_lease.clone(),
+            verify_runner: self.verify_runner.clone(),
+            config: self.config.clone(),
+            auto_compact_tokens: Arc::clone(&self.auto_compact_tokens),
+        };
+
+        let join = tokio::spawn(run_session_actor(actor_ctx));
+        guard.insert(
+            session_id.to_owned(),
+            SessionHandle {
+                tx: tx.clone(),
+                idle_rx: idle_rx.clone(),
+                loaded_rx: loaded_rx.clone(),
+                control: control.clone(),
+                join: Some(join),
+            },
+        );
+
+        (tx, idle_rx, loaded_rx, control)
+    }
+}
+
+struct SessionActorCtx {
+    session_id: String,
+    rx: mpsc::Receiver<Submission>,
+    loaded_tx: watch::Sender<bool>,
+    control: Arc<StdMutex<SessionControl>>,
+    store: KernelStore,
+    bus: EventBus,
+    belief: SharedBeliefStore,
+    provider: Arc<dyn Provider>,
+    registry: Arc<ToolRegistry>,
+    locks: Arc<PathLockTable>,
+    stamps: Arc<FileStampTracker>,
+    lcm: LcmManager,
+    lease: CapabilityLease,
+    verify_runner: Option<Arc<dyn VerifyRunner>>,
+    config: CoordinatorConfig,
+    auto_compact_tokens: Arc<AtomicUsize>,
+}
+
+async fn run_session_actor(mut ctx: SessionActorCtx) {
+    let assembler = ContextAssembler::new(ctx.config.stable_prefix.clone());
+
+    match ctx.store.load_session_state(&ctx.session_id).await {
+        Ok(Some((saved_step_seq, transcript_json))) => {
+            match serde_json::from_str::<Vec<ChatMessage>>(&transcript_json) {
+                Ok(saved_transcript) => {
+                    let mut ctrl = ctx.control.lock().unwrap_or_else(|e| e.into_inner());
+                    ctrl.step_seq = saved_step_seq;
+                    ctrl.transcript = saved_transcript;
+                }
+                Err(err) => {
+                    warn!(session = %ctx.session_id, error = %err, "failed to deserialize saved transcript");
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            warn!(session = %ctx.session_id, error = %err, "failed to load session state");
+        }
+    }
+    match ctx
+        .store
+        .query_tuples("approval_rules", None, now_ms())
+        .await
+    {
+        Ok(tuples) => {
+            let approvals = {
+                let ctrl = ctx.control.lock().unwrap_or_else(|e| e.into_inner());
+                ctrl.approvals.clone()
+            };
+            for tuple in tuples {
+                if let Some(tool) = tuple.payload.get("tool").and_then(|v| v.as_str()) {
+                    approvals.approve_session(tool).await;
+                }
+            }
+        }
+        Err(err) => {
+            warn!(session = %ctx.session_id, error = %err, "failed to hydrate approval rules");
+        }
+    }
+    let _ = ctx.loaded_tx.send(true);
+
+    while let Some(sub) = ctx.rx.recv().await {
+        match sub.op {
+            Op::Shutdown => break,
+            Op::CompactNow => {
+                let (epoch, step_seq, mut transcript) = {
+                    let ctrl = ctx.control.lock().unwrap_or_else(|e| e.into_inner());
+                    (ctrl.epoch, ctrl.step_seq, ctrl.transcript.clone())
+                };
+                let mut denied = false;
+                for hook in &ctx.config.policy.hooks {
+                    match hook.on_pre_compact(&ctx.session_id, &transcript).await {
+                        Ok(HookDecision::Deny(_)) => {
+                            denied = true;
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!(session = %ctx.session_id, error = %err, "pre_compact hook error");
+                        }
+                    }
+                }
+                if !denied {
+                    match ctx
+                        .lcm
+                        .fold_oldest(
+                            &ctx.session_id,
+                            epoch,
+                            &mut transcript,
+                            ctx.config.policy.keep_recent_messages,
+                            &ctx.store,
+                            &ctx.bus,
+                        )
+                        .await
+                    {
+                        Err(err) => {
+                            warn!(session = %ctx.session_id, error = %err, "compact_now failed");
+                        }
+                        Ok(maybe_node) => {
+                            if let Some(ref node) = maybe_node {
+                                for hook in &ctx.config.policy.hooks {
+                                    let _ = hook.on_post_compact(&ctx.session_id, node).await;
+                                }
+                            }
+                            {
+                                let mut ctrl =
+                                    ctx.control.lock().unwrap_or_else(|e| e.into_inner());
+                                ctrl.transcript = transcript.clone();
+                            }
+                            if let Ok(json) = serde_json::to_string(&transcript)
+                                && let Err(err) = ctx
+                                    .store
+                                    .save_session_state(&ctx.session_id, step_seq, &json, now_ms())
+                                    .await
+                            {
+                                warn!(session = %ctx.session_id, error = %err, "failed to save session state after compact_now");
+                            }
+                        }
+                    }
+                }
+                mark_op_finished(&ctx.control);
+            }
+            Op::UserPrompt { text, .. } => {
+                run_user_prompt(&ctx, &assembler, ChatMessage::user(text)).await;
+            }
+            Op::UserPromptMultimodal { text, images, .. } => {
+                run_user_prompt(
+                    &ctx,
+                    &assembler,
+                    ChatMessage::user_with_images(text, images),
+                )
+                .await;
+            }
+            Op::Interrupt
+            | Op::Steer { .. }
+            | Op::ResolveAwakeable { .. }
+            | Op::Approve { .. }
+            | Op::AnswerAskUser { .. }
+            | Op::SetAutoCompact { .. }
+            | Op::BackgroundActiveTool => {}
+        }
+    }
+}
+
+async fn run_user_prompt(
+    ctx: &SessionActorCtx,
+    assembler: &ContextAssembler,
+    user_msg: ChatMessage,
+) {
+    let cancel = CancellationToken::new();
+    let (turn_epoch, starting_step_seq, mut transcript, mut cache_guard, approvals) = {
+        let mut ctrl = ctx.control.lock().unwrap_or_else(|e| e.into_inner());
+        ctrl.active_cancel = Some(cancel.clone());
+        ctrl.transcript.push(user_msg);
+        (
+            ctrl.epoch,
+            ctrl.step_seq,
+            ctrl.transcript.clone(),
+            ctrl.cache_guard.clone(),
+            ctrl.approvals.clone(),
+        )
+    };
+
+    let turn_res = run_turn_with_approvals(
+        TurnContext {
+            session_id: ctx.session_id.clone(),
+            epoch: turn_epoch,
+            starting_step_seq,
+            workspace_root: ctx.config.workspace_root.clone(),
+            provider: ctx.provider.as_ref(),
+            registry: ctx.registry.clone(),
+            assembler,
+            cache_guard: &mut cache_guard,
+            lcm: &ctx.lcm,
+            store: ctx.store.clone(),
+            bus: ctx.bus.clone(),
+            belief: ctx.belief.clone(),
+            locks: ctx.locks.clone(),
+            stamps: ctx.stamps.clone(),
+            lease: ctx.lease.clone(),
+            cancel,
+            config: ctx.config.policy.clone(),
+            verify_runner: ctx.verify_runner.as_deref(),
+            initial_plan: None,
+            plan_incomplete: false,
+            auto_compact_override: Some(Arc::clone(&ctx.auto_compact_tokens)),
+        },
+        &mut transcript,
+        approvals,
+    )
+    .await;
+
+    let persisted_seq_from_store = if turn_res.is_err() {
+        ctx.store
+            .load_session_state(&ctx.session_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|(seq, _)| seq)
+    } else {
+        None
+    };
+
+    let (latest_epoch, final_seq, final_transcript) = {
+        let mut ctrl = ctx.control.lock().unwrap_or_else(|e| e.into_inner());
+        ctrl.active_cancel = None;
+        ctrl.cache_guard = cache_guard;
+        match turn_res {
+            Ok(res) => {
+                ctrl.step_seq = res.next_step_seq;
+                ctrl.transcript = res.transcript;
+            }
+            Err(err) => {
+                warn!(session = %ctx.session_id, error = %err, "turn execution failed");
+                if let Some(seq) = persisted_seq_from_store {
+                    ctrl.step_seq = ctrl.step_seq.max(seq);
+                }
+                ctrl.transcript = transcript;
+            }
+        }
+        (ctrl.epoch, ctrl.step_seq, ctrl.transcript.clone())
+    };
+
+    if let Ok(json) = serde_json::to_string(&final_transcript)
+        && let Err(err) = ctx
+            .store
+            .save_session_state(&ctx.session_id, final_seq, &json, now_ms())
+            .await
+    {
+        warn!(session = %ctx.session_id, error = %err, "failed to persist session state");
+    }
+
+    if latest_epoch != turn_epoch {
+        ctx.belief.update(|snap| {
+            if let Some(sess) = snap.active_sessions.get_mut(&ctx.session_id) {
+                sess.epoch = latest_epoch;
+            }
+        });
+    }
+
+    mark_op_finished(&ctx.control);
+}

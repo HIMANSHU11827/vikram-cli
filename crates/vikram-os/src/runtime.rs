@@ -1,0 +1,479 @@
+//! Shared runtime wiring for the `vikram-os` binary: durable store, event bus, belief state,
+//! tool registry, provider, capability lease, and session coordinator construction.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use vikram_kernel::{CapabilityLease, EventBus, KernelStore, SharedBeliefStore, now_ms};
+use vikram_loop::{
+    ChatMessage, CoordinatorConfig, FileStampTracker, LcmManager, PathLockTable, Provider,
+    SessionCoordinator, ToolRegistry, TurnPolicyConfig, VerifyRunner,
+};
+use vikram_providers::catalog::{ProviderEntry, find_provider, resolve_secret_for_env};
+use vikram_providers::{
+    AnthropicConfig, AnthropicProvider, DEFAULT_ANTHROPIC_MODEL, DEFAULT_NVIDIA_MODEL,
+    DEFAULT_OPENAI_MODEL, ModelRouter, OpenAiConfig, OpenAiProvider, ProviderEnvConfig,
+    vikram_home_dir,
+};
+use vikram_sandbox::SandboxProfile;
+use vikram_tools::register_core_tools_with_bus;
+
+/// Lifetime of the root capability lease issued for a CLI invocation (12 hours).
+pub const LEASE_TTL_MS: u64 = 12 * 60 * 60 * 1000;
+
+/// Errors surfaced by the `vikram-os` CLI.
+#[derive(Debug, thiserror::Error)]
+pub enum OsError {
+    #[error("kernel error: {0}")]
+    Kernel(#[from] vikram_kernel::KernelError),
+
+    #[error("loop error: {0}")]
+    Loop(#[from] vikram_loop::LoopError),
+
+    #[error("hive error: {0}")]
+    Hive(#[from] vikram_hive::HiveError),
+
+    #[error("memory error: {0}")]
+    Memory(#[from] vikram_memory::MemoryError),
+
+    #[error("gateway error: {0}")]
+    Gateway(#[from] vikram_gateway_v2::GatewayError),
+
+    #[error("tui error: {0}")]
+    Tui(#[from] vikram_tui_v2::TuiError),
+
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("{0}")]
+    Config(String),
+}
+
+pub type Result<T> = std::result::Result<T, OsError>;
+
+/// Message shown when an LLM-backed command runs without provider credentials.
+pub const NO_PROVIDER_HINT: &str = "no LLM provider configured. Set OPENAI_API_KEY, \
+     ANTHROPIC_API_KEY, or NVIDIA_API_KEY (or configure $VIKRAM_HOME/config.json + \
+     $VIKRAM_HOME/.env, defaulting to ~/.vikram/), then retry.";
+
+/// Options controlling how [`AppRuntime::open`] wires the runtime.
+#[derive(Debug, Clone)]
+pub struct RuntimeOptions {
+    pub workspace_root: PathBuf,
+    pub data_dir: PathBuf,
+    pub model: Option<String>,
+    pub sandbox: SandboxProfile,
+    pub allow_code_mode: bool,
+    /// Optional explicit `$VIKRAM_HOME` override (`None` = resolve from env / `~/.vikram`).
+    pub vikram_home: Option<PathBuf>,
+}
+
+impl RuntimeOptions {
+    pub fn new(workspace_root: impl Into<PathBuf>, data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            workspace_root: workspace_root.into(),
+            data_dir: data_dir.into(),
+            model: None,
+            sandbox: SandboxProfile::default(),
+            allow_code_mode: false,
+            vikram_home: None,
+        }
+    }
+}
+
+/// Fully wired Plane 2 runtime shared by every subcommand.
+///
+/// `provider` is optional so that `doctor` and `presence` still work on a machine without LLM
+/// credentials; LLM-backed commands call [`AppRuntime::require_provider`].
+#[derive(Clone)]
+pub struct AppRuntime {
+    pub workspace_root: PathBuf,
+    pub data_dir: PathBuf,
+    pub store: KernelStore,
+    pub bus: EventBus,
+    pub belief: SharedBeliefStore,
+    pub registry: Arc<ToolRegistry>,
+    pub provider: Option<Arc<dyn Provider>>,
+    pub lease: CapabilityLease,
+    pub sandbox: SandboxProfile,
+    pub allow_code_mode: bool,
+}
+
+impl AppRuntime {
+    /// Opens the durable kernel store under `opts.data_dir` and wires the whole engine.
+    pub async fn open(opts: RuntimeOptions) -> Result<Self> {
+        let workspace_root = canonicalize_dir(&opts.workspace_root)?;
+        tokio::fs::create_dir_all(&opts.data_dir).await?;
+        let data_dir = std::fs::canonicalize(&opts.data_dir).unwrap_or(opts.data_dir.clone());
+
+        let store = KernelStore::open(data_dir.join("kernel.db")).await?;
+        let bus = EventBus::new(store.clone());
+        let belief = SharedBeliefStore::new();
+
+        let registry = Arc::new(ToolRegistry::with_builtins());
+        register_core_tools_with_bus(
+            &registry,
+            opts.allow_code_mode,
+            opts.sandbox,
+            Some(bus.clone()),
+        );
+
+        let provider = match &opts.vikram_home {
+            Some(home) => build_provider_with_env(
+                opts.model.as_deref(),
+                &ProviderEnvConfig::from_env_with_home(Some(home.as_path())),
+            )?,
+            None => build_provider(opts.model.as_deref())?,
+        };
+
+        let issued_at_ms = now_ms();
+        let lease = CapabilityLease::new_root(
+            issued_at_ms,
+            issued_at_ms + LEASE_TTL_MS,
+            None,
+            vec![workspace_root.clone()],
+            opts.sandbox.wants_network() || matches!(opts.sandbox, SandboxProfile::Off),
+            4,
+        );
+
+        Ok(Self {
+            workspace_root,
+            data_dir,
+            store,
+            bus,
+            belief,
+            registry,
+            provider,
+            lease,
+            sandbox: opts.sandbox,
+            allow_code_mode: opts.allow_code_mode,
+        })
+    }
+
+    /// Returns the provider or a clear configuration error.
+    pub fn require_provider(&self) -> Result<Arc<dyn Provider>> {
+        self.provider
+            .clone()
+            .ok_or_else(|| OsError::Config(NO_PROVIDER_HINT.to_owned()))
+    }
+
+    /// Immutable `L0` system prefix for a session. Never mutated after the first turn.
+    pub fn stable_prefix(&self) -> Vec<ChatMessage> {
+        stable_prefix_for(&self.workspace_root)
+    }
+
+    /// Builds a per-session coordinator actor with the given turn policy and optional verifier.
+    pub fn coordinator(
+        &self,
+        policy: TurnPolicyConfig,
+        verify_runner: Option<Arc<dyn VerifyRunner>>,
+    ) -> Result<SessionCoordinator> {
+        let provider = self.require_provider()?;
+        let config = CoordinatorConfig {
+            workspace_root: self.workspace_root.clone(),
+            stable_prefix: self.stable_prefix(),
+            policy,
+            channel_capacity: 64,
+        };
+
+        Ok(SessionCoordinator::new(
+            self.store.clone(),
+            self.bus.clone(),
+            self.belief.clone(),
+            provider,
+            self.registry.clone(),
+            Arc::new(PathLockTable::new()),
+            Arc::new(FileStampTracker::new()),
+            LcmManager::default(),
+            self.lease.clone(),
+            verify_runner,
+            config,
+        ))
+    }
+
+    /// Directory holding Plane 3 cognitive memory (knowledge graph + Git MemFS).
+    pub fn memory_dir(&self) -> PathBuf {
+        self.data_dir.join("memory")
+    }
+}
+
+/// Builds the immutable `L0` prefix. Everything here must stay byte-identical for a session,
+/// otherwise the provider prompt cache is invalidated mid-turn.
+pub fn stable_prefix_for(workspace_root: &Path) -> Vec<ChatMessage> {
+    let today = vikram_tools::time::current_utc_date();
+    let os = std::env::consts::OS;
+    vec![
+        ChatMessage::system(
+            "You are Vikram, a rigorous autonomous coding agent running on the user's machine.\n\
+             Rules:\n\
+             - Inspect the workspace before changing it; never invent file contents.\n\
+             - Prefer the smallest change that fixes the actual problem.\n\
+             - Verify your work by running the project's own checks before claiming success.\n\
+             - Never claim a task is done, fixed, or passing without reading the tool output.\n\
+             - Explain failures plainly. Do not hide them.\n\
+             Tool guidance:\n\
+             - Use `web.search` and `web.fetch` for live web info and current news (do not claim no internet without trying them).\n\
+             - Use `time.now` when exact current time or weekday is needed.\n\
+             - Use `fs.*`, `search.*`, and `git.*` for codebase exploration, edits, and version control.\n\
+             - Batch independent read-only or disjoint-file tool calls and `subagent.spawn`/`bot.run` calls in parallel in a single turn; use `shell.run` with `run_in_background` or `process.*` for long-running commands (long foreground commands also auto-background via `process.*`).\n\
+             - Use `ask.user` for interactive user clarification when requirements or choices are ambiguous.\n\
+             - Use `browser.*` (`navigate`, `click`, `type`, `screenshot`, `eval`, `close`, `scroll`, `text`, `links`, `dom`, `tabs`, `console`, `browser.stream` for live viewport streaming) for browser inspection and automation.\n\
+             - Use `computer.*` (`screenshot`, `windows`, `computer.focus` for focusing windows or switching workspaces, `click`, `type`, `key`, `scroll`) for desktop GUI control.\n\
+             - Use `cron.*` for recurring or one-shot schedules, `skills.*` and `skill.create` for reading or authoring reusable `SKILL.md` skills, and `tools.search` to load deferred or external MCP tools.",
+        ),
+        ChatMessage::system(format!(
+            "Workspace root: {}\n\
+             Current UTC date: {today}\n\
+             Host OS: {os}\n\
+             All relative paths resolve against this root. Edits outside it are denied.",
+            workspace_root.display()
+        )),
+    ]
+}
+
+/// Builds an `Arc<dyn Provider>` from `OPENAI_*` / `ANTHROPIC_*` environment configuration.
+///
+/// Returns `Ok(None)` when no credentials are present. When `model` is provided the provider is
+/// bound to that route target so model-prefix routing (e.g. `claude-*` → Anthropic) picks the
+/// right backend.
+pub fn build_provider(model: Option<&str>) -> Result<Option<Arc<dyn Provider>>> {
+    let env = ProviderEnvConfig::from_env();
+    build_provider_with_env(model, &env)
+}
+
+pub fn build_provider_with_env(
+    model: Option<&str>,
+    env: &ProviderEnvConfig,
+) -> Result<Option<Arc<dyn Provider>>> {
+    let router = env.build_router();
+
+    if router.resolve("").is_none() {
+        if model.is_some() {
+            return Err(OsError::Config(format!(
+                "--model was given but {NO_PROVIDER_HINT}"
+            )));
+        }
+        return Ok(None);
+    }
+
+    let router: Arc<ModelRouter> = Arc::new(router);
+    match model {
+        Some(target) => {
+            router.provider_for(target).map_err(|err| {
+                OsError::Config(format!("cannot resolve model `{target}`: {err}"))
+            })?;
+            Ok(Some(Arc::new(router.target(target))))
+        }
+        None => Ok(Some(router)),
+    }
+}
+
+/// Builds a concrete [`Provider`] from a catalog [`ProviderEntry`] and `$VIKRAM_HOME` secrets.
+pub fn build_provider_from_entry(
+    home: Option<&Path>,
+    entry: &ProviderEntry,
+    model_override: Option<&str>,
+) -> Result<(Arc<dyn Provider>, String, String)> {
+    let chosen_model = model_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!entry.model.trim().is_empty()).then_some(entry.model.trim()))
+        .ok_or_else(|| {
+            OsError::Config(format!(
+                "provider `{}` has no default model; specify `--model <model>`",
+                entry.id
+            ))
+        })?
+        .to_owned();
+
+    let api_key = if !entry.requires_key() {
+        String::new()
+    } else if let Some((secret, _)) = resolve_secret_for_env(home, &entry.api_key_env) {
+        secret
+    } else if entry.is_local() {
+        String::new()
+    } else {
+        return Err(OsError::Config(format!(
+            "missing credential `{}` for provider `{}`. Run: vikram-os provider auth {} --key <YOUR_KEY>",
+            entry.api_key_env, entry.id, entry.id
+        )));
+    };
+
+    let provider: Arc<dyn Provider> = if entry.kind.eq_ignore_ascii_case("anthropic") {
+        let mut cfg = AnthropicConfig::new(api_key, &entry.base_url, &chosen_model);
+        cfg.extra_headers = entry.headers.clone();
+        Arc::new(AnthropicProvider::new(cfg))
+    } else {
+        let mut cfg = OpenAiConfig::new(api_key, &entry.base_url, &chosen_model);
+        cfg.extra_headers = entry.headers.clone();
+        Arc::new(OpenAiProvider::new(cfg))
+    };
+
+    Ok((provider, entry.id.clone(), chosen_model))
+}
+
+/// Resolves a provider with optional explicit `--provider`, `--model`, and `--base-url` overrides,
+/// returning `(provider, provider_label, model_label)`.
+pub fn resolve_provider(
+    provider_kind: Option<&str>,
+    model: Option<&str>,
+    base_url: Option<&str>,
+) -> Result<(Arc<dyn Provider>, String, String)> {
+    let home = vikram_home_dir();
+    let env = ProviderEnvConfig::from_env_with_home(home.as_deref());
+    let kind = provider_kind.map(|s| s.trim().to_ascii_lowercase());
+
+    match kind.as_deref() {
+        Some(raw_id) => {
+            if let Ok(Some(mut entry)) = find_provider(home.as_deref(), raw_id) {
+                if let Some(url) = base_url {
+                    entry.base_url = url.trim().trim_end_matches('/').to_owned();
+                }
+                if base_url.is_some()
+                    && entry.requires_key()
+                    && resolve_secret_for_env(home.as_deref(), &entry.api_key_env).is_none()
+                {
+                    entry.api_key_env.clear();
+                }
+                return build_provider_from_entry(home.as_deref(), &entry, model);
+            }
+            Err(OsError::Config(format!(
+                "unknown provider `{raw_id}` — run `vikram-os provider list` to see built-in & custom providers"
+            )))
+        }
+        None => {
+            if let Some(url) = base_url {
+                let api_key = env
+                    .active_home_provider
+                    .as_ref()
+                    .map(|p| p.api_key.clone())
+                    .or(env.openai_api_key)
+                    .or(env.nvidia_api_key)
+                    .unwrap_or_default();
+                let chosen_model = model
+                    .map(str::to_owned)
+                    .or_else(|| env.active_home_provider.as_ref().map(|p| p.model.clone()))
+                    .unwrap_or(env.openai_model);
+                let label = if url.contains("nvidia.com") {
+                    "nvidia"
+                } else {
+                    "openai"
+                };
+                let mut cfg = OpenAiConfig::new(api_key, url, chosen_model.clone());
+                if let Some(active) = &env.active_home_provider {
+                    cfg.extra_headers = active.extra_headers.clone();
+                }
+                let provider: Arc<dyn Provider> = Arc::new(OpenAiProvider::new(cfg));
+                return Ok((provider, label.to_owned(), chosen_model));
+            }
+            if let Some(active) = &env.active_home_provider {
+                let chosen_model = model
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&active.model)
+                    .to_owned();
+                let label = if let Some(pid) = &active.provider_id {
+                    pid.clone()
+                } else if active.base_url.contains("nvidia.com")
+                    || active.api_key_env == "NVIDIA_API_KEY"
+                {
+                    "nvidia".to_owned()
+                } else {
+                    active.provider.clone()
+                };
+                let provider: Arc<dyn Provider> =
+                    if active.provider.eq_ignore_ascii_case("anthropic") {
+                        let mut cfg =
+                            AnthropicConfig::new(&active.api_key, &active.base_url, &chosen_model);
+                        cfg.extra_headers = active.extra_headers.clone();
+                        Arc::new(AnthropicProvider::new(cfg))
+                    } else {
+                        let mut cfg =
+                            OpenAiConfig::new(&active.api_key, &active.base_url, &chosen_model);
+                        cfg.extra_headers = active.extra_headers.clone();
+                        Arc::new(OpenAiProvider::new(cfg))
+                    };
+                return Ok((provider, label, chosen_model));
+            }
+            let provider = build_provider_with_env(model, &env)?
+                .ok_or_else(|| OsError::Config(NO_PROVIDER_HINT.to_owned()))?;
+            let (provider_label, default_model) = if env.openai_api_key.is_some() {
+                ("openai", env.openai_model)
+            } else if env.nvidia_api_key.is_some() {
+                ("nvidia", env.nvidia_model)
+            } else if env.anthropic_api_key.is_some() {
+                ("anthropic", env.anthropic_model)
+            } else if model.is_some_and(|m| m.starts_with("claude-")) {
+                ("anthropic", DEFAULT_ANTHROPIC_MODEL.to_owned())
+            } else if model.is_some_and(|m| m.starts_with("nvidia/")) {
+                ("nvidia", DEFAULT_NVIDIA_MODEL.to_owned())
+            } else {
+                ("openai", DEFAULT_OPENAI_MODEL.to_owned())
+            };
+            let model_label = model.map(str::to_owned).unwrap_or(default_model);
+            Ok((provider, provider_label.to_owned(), model_label))
+        }
+    }
+}
+
+fn canonicalize_dir(path: &Path) -> Result<PathBuf> {
+    let canonical = std::fs::canonicalize(path).map_err(|err| {
+        OsError::Config(format!(
+            "workspace root `{}` is not an accessible directory: {err}",
+            path.display()
+        ))
+    })?;
+    if !canonical.is_dir() {
+        return Err(OsError::Config(format!(
+            "workspace root `{}` is not a directory",
+            canonical.display()
+        )));
+    }
+    Ok(canonical)
+}
+
+/// Parses `off` / `build` / `strict` into a [`SandboxProfile`].
+pub fn parse_sandbox_profile(raw: &str) -> Result<SandboxProfile> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => Ok(SandboxProfile::Off),
+        "build" => Ok(SandboxProfile::Build),
+        "strict" => Ok(SandboxProfile::Strict),
+        other => Err(OsError::Config(format!(
+            "unknown sandbox profile `{other}` (expected: off | build | strict)"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_profile_parsing_is_strict() {
+        assert_eq!(
+            parse_sandbox_profile("strict").unwrap(),
+            SandboxProfile::Strict
+        );
+        assert_eq!(parse_sandbox_profile("OFF").unwrap(), SandboxProfile::Off);
+        assert_eq!(
+            parse_sandbox_profile("build").unwrap(),
+            SandboxProfile::Build
+        );
+        assert!(parse_sandbox_profile("yolo").is_err());
+    }
+
+    #[test]
+    fn stable_prefix_is_byte_identical_across_calls() {
+        let root = Path::new("/tmp/workspace");
+        let first = stable_prefix_for(root);
+        let second = stable_prefix_for(root);
+        assert_eq!(first.len(), 2);
+        assert_eq!(
+            serde_json::to_string(&first).unwrap(),
+            serde_json::to_string(&second).unwrap()
+        );
+    }
+}

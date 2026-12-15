@@ -1,0 +1,33 @@
+[package]
+name = "vikram-gateway-v2"
+description = "Protocol-first async HTTP/SSE, MCP, ACP, A2A, Channel Adapter ABI, and Ed25519 Device Node Pairing edge."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+vikram-kernel.workspace = true
+vikram-loop.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+ed25519-dalek.workspace = true
+base64.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+rustls.workspace = true
+tempfile.workspace = true

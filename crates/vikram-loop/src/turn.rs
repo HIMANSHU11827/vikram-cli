@@ -1,0 +1,730 @@
+//! Explicit turn-level state machine coordinating steps, overflow compaction,
+//! truncation continuation, `Steer` injection, `StuckDetector`, and `StopChain`.
+
+use crate::LoopError;
+use crate::context::{ContextAssembler, LcmManager, PromptCacheGuard};
+use crate::locks::{FileStampTracker, PathLockTable};
+use crate::policy::{
+    HookDecision, LoopHook, StopChain, StopDecision, TurnPolicyConfig, TurnPolicyState,
+    VerifyRunner,
+};
+use crate::provider::{ChatMessage, Provider, ProviderError, StopReason};
+use crate::step::{StepOutcome, StepParams, run_step};
+use crate::tool::{SessionApprovals, ToolRegistry};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use vikram_kernel::{
+    ActivityState, CapabilityLease, DeliveryMode, EntityActivityEvent, EventBus, EventMsg,
+    KernelStore, LcmNodeRecord, OutcomeSummary, SessionBelief, SessionState, SharedBeliefStore,
+    TokenUsage, TurnOutcome, classify_session_entity, now_ms,
+};
+
+#[derive(Debug, Clone)]
+pub enum StepTransition {
+    NextStep,
+    RecoverOverflow,
+    ContinueTruncated,
+    VetoAndContinue(String),
+    Terminate(TurnOutcome),
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnState {
+    pub session_id: String,
+    pub epoch: u64,
+    pub step_num: u32,
+    pub step_seq: u64,
+    pub overflow_retries: u32,
+    pub truncation_continues: u32,
+    pub cumulative_usage: TokenUsage,
+    pub last_prompt_tokens: u64,
+    pub policy: TurnPolicyState,
+    pub last_assistant_text: String,
+    pub edited_paths: Vec<PathBuf>,
+    pub has_compacted: bool,
+}
+
+impl TurnState {
+    pub fn new(
+        session_id: impl Into<String>,
+        epoch: u64,
+        starting_step_seq: u64,
+        config: &TurnPolicyConfig,
+    ) -> Self {
+        Self {
+            session_id: session_id.into(),
+            epoch,
+            step_num: 0,
+            step_seq: starting_step_seq,
+            overflow_retries: 0,
+            truncation_continues: 0,
+            cumulative_usage: TokenUsage::default(),
+            last_prompt_tokens: 0,
+            policy: TurnPolicyState::from_config(config),
+            last_assistant_text: String::new(),
+            edited_paths: Vec::new(),
+            has_compacted: false,
+        }
+    }
+
+    pub fn record_edited_paths(&mut self, paths: &[PathBuf]) {
+        for path in paths {
+            if !self.edited_paths.contains(path) {
+                self.edited_paths.push(path.clone());
+            }
+        }
+        if self.has_compacted {
+            self.policy.recently_edited_files = self.edited_paths.clone();
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnResult {
+    pub outcome: TurnOutcome,
+    pub usage: TokenUsage,
+    pub steps_taken: u32,
+    pub next_step_seq: u64,
+    pub final_text: String,
+    pub transcript: Vec<ChatMessage>,
+}
+
+pub struct TurnContext<'a> {
+    pub session_id: String,
+    pub epoch: u64,
+    pub starting_step_seq: u64,
+    pub workspace_root: PathBuf,
+    pub provider: &'a dyn Provider,
+    pub registry: Arc<ToolRegistry>,
+    pub assembler: &'a ContextAssembler,
+    pub cache_guard: &'a mut PromptCacheGuard,
+    pub lcm: &'a LcmManager,
+    pub store: KernelStore,
+    pub bus: EventBus,
+    pub belief: SharedBeliefStore,
+    pub locks: Arc<PathLockTable>,
+    pub stamps: Arc<FileStampTracker>,
+    pub lease: CapabilityLease,
+    pub cancel: CancellationToken,
+    pub config: TurnPolicyConfig,
+    pub verify_runner: Option<&'a dyn VerifyRunner>,
+    pub initial_plan: Option<String>,
+    pub plan_incomplete: bool,
+    pub auto_compact_override: Option<Arc<AtomicUsize>>,
+}
+
+/// Executes one complete agent turn as an explicit state machine until completion,
+/// budget exhaustion, refusal, failure, or cancellation.
+pub async fn run_turn(
+    ctx: TurnContext<'_>,
+    transcript: &mut Vec<ChatMessage>,
+) -> Result<TurnResult, LoopError> {
+    run_turn_with_approvals(ctx, transcript, SessionApprovals::new()).await
+}
+
+/// Executes one complete agent turn using a shared per-session [`SessionApprovals`] cache.
+pub async fn run_turn_with_approvals(
+    ctx: TurnContext<'_>,
+    transcript: &mut Vec<ChatMessage>,
+    approvals: SessionApprovals,
+) -> Result<TurnResult, LoopError> {
+    let deadline = Instant::now() + ctx.config.turn_timeout;
+    let mut state = TurnState::new(
+        ctx.session_id.clone(),
+        ctx.epoch,
+        ctx.starting_step_seq,
+        &ctx.config,
+    );
+    state.policy.active_plan = ctx.initial_plan.clone();
+    state.policy.plan_incomplete = ctx.plan_incomplete;
+
+    let stop_chain = StopChain::new(ctx.config.max_vetoes, ctx.config.strict_completion);
+
+    ctx.bus
+        .publish(&ctx.session_id, ctx.epoch, EventMsg::TurnStarted)
+        .await?;
+
+    let (entity_type, entity_id, display_name) = classify_session_entity(&ctx.session_id);
+    ctx.bus
+        .publish(
+            &ctx.session_id,
+            ctx.epoch,
+            EventMsg::EntityActivity(EntityActivityEvent {
+                entity_id: entity_id.clone(),
+                display_name: display_name.clone(),
+                entity_type,
+                activity: ActivityState::Thinking,
+                task: None,
+                timestamp_ms: now_ms(),
+            }),
+        )
+        .await?;
+
+    update_session_belief(
+        &ctx.belief,
+        &ctx.session_id,
+        ctx.epoch,
+        SessionState::Running,
+        0,
+        None,
+    );
+
+    let outcome = loop {
+        if ctx.cancel.is_cancelled() {
+            break TurnOutcome::Cancelled;
+        }
+        if Instant::now() >= deadline {
+            break TurnOutcome::BudgetExhausted {
+                reason: "turn deadline exceeded".to_owned(),
+            };
+        }
+        if state.step_num >= ctx.config.max_steps {
+            break TurnOutcome::BudgetExhausted {
+                reason: format!("max_steps ({}) reached", ctx.config.max_steps),
+            };
+        }
+
+        drain_steers_into_transcript(&ctx.store, &ctx.session_id, transcript).await?;
+
+        let threshold = match &ctx.auto_compact_override {
+            Some(atom) => match atom.load(Ordering::Relaxed) {
+                0 => None,
+                n => Some(n),
+            },
+            None => ctx.config.proactive_compact_tokens,
+        };
+
+        if let Some(limit) = threshold {
+            let mut est_tokens = LcmManager::estimate_tokens(ctx.assembler.stable_prefix())
+                + LcmManager::estimate_tokens(transcript);
+
+            // Tier 1: Micro-compaction @ 70% est / 75% real prompt
+            if est_tokens > (limit * 70 / 100) as u64
+                || state.last_prompt_tokens > (limit * 75 / 100) as u64
+            {
+                let (pruned, _saved) = ctx
+                    .lcm
+                    .prune_stale_tool_outputs(
+                        transcript,
+                        ctx.config.keep_recent_messages,
+                        2_000,
+                        &ctx.store,
+                    )
+                    .await?;
+                if pruned > 0 {
+                    persist_session_state(&ctx.store, &ctx.session_id, state.step_seq, transcript)
+                        .await?;
+                    est_tokens = LcmManager::estimate_tokens(ctx.assembler.stable_prefix())
+                        + LcmManager::estimate_tokens(transcript);
+                }
+            }
+
+            // Tier 2: Full LCM Auto-Compaction @ 100% est or real prompt
+            if est_tokens > limit as u64 || state.last_prompt_tokens > limit as u64 {
+                let mut folded = compact_with_hooks(
+                    &ctx.session_id,
+                    ctx.epoch,
+                    ctx.lcm,
+                    transcript,
+                    ctx.config.keep_recent_messages,
+                    &ctx.store,
+                    &ctx.bus,
+                    &ctx.config.hooks,
+                    &mut state,
+                )
+                .await?;
+                if folded.is_none() && transcript.len() > 2 {
+                    let fallback_keep = (ctx.config.keep_recent_messages / 2).max(2);
+                    folded = compact_with_hooks(
+                        &ctx.session_id,
+                        ctx.epoch,
+                        ctx.lcm,
+                        transcript,
+                        fallback_keep,
+                        &ctx.store,
+                        &ctx.bus,
+                        &ctx.config.hooks,
+                        &mut state,
+                    )
+                    .await?;
+                }
+                if folded.is_none() && transcript.len() > 1 {
+                    folded = compact_with_hooks(
+                        &ctx.session_id,
+                        ctx.epoch,
+                        ctx.lcm,
+                        transcript,
+                        1,
+                        &ctx.store,
+                        &ctx.bus,
+                        &ctx.config.hooks,
+                        &mut state,
+                    )
+                    .await?;
+                }
+                if folded.is_some() {
+                    state.last_prompt_tokens = 0;
+                    persist_session_state(&ctx.store, &ctx.session_id, state.step_seq, transcript)
+                        .await?;
+                }
+            }
+        }
+
+        state.step_num += 1;
+        state.step_seq += 1;
+
+        ctx.bus
+            .publish(
+                &ctx.session_id,
+                ctx.epoch,
+                EventMsg::StepStarted {
+                    step: state.step_num,
+                },
+            )
+            .await?;
+
+        update_session_belief(
+            &ctx.belief,
+            &ctx.session_id,
+            ctx.epoch,
+            SessionState::Running,
+            state.step_num,
+            None,
+        );
+
+        sync_plan_from_store(&ctx.store, &ctx.session_id, &mut state.policy).await?;
+
+        let volatile = state.policy.to_volatile_context();
+        let step_res = run_step(StepParams {
+            session_id: &ctx.session_id,
+            epoch: ctx.epoch,
+            step_num: state.step_num,
+            step_seq: state.step_seq,
+            workspace_root: ctx.workspace_root.clone(),
+            provider: ctx.provider,
+            registry: &ctx.registry,
+            assembler: ctx.assembler,
+            cache_guard: ctx.cache_guard,
+            volatile: &volatile,
+            transcript,
+            store: &ctx.store,
+            bus: &ctx.bus,
+            belief: Some(&ctx.belief),
+            locks: &ctx.locks,
+            stamps: &ctx.stamps,
+            lease: &ctx.lease,
+            approvals: Some(&approvals),
+            hooks: &ctx.config.hooks,
+            cancel: &ctx.cancel,
+            max_output_tokens: ctx.config.max_output_tokens,
+            max_concurrency: ctx.config.max_concurrency,
+        })
+        .await;
+
+        persist_session_state(&ctx.store, &ctx.session_id, state.step_seq, transcript).await?;
+
+        let transition = match step_res {
+            Err(LoopError::Cancelled) => StepTransition::Terminate(TurnOutcome::Cancelled),
+            Err(LoopError::Provider(ProviderError::ContextOverflow(_))) => {
+                StepTransition::RecoverOverflow
+            }
+            Err(LoopError::Provider(ProviderError::Refused(_))) => {
+                StepTransition::Terminate(TurnOutcome::Refused)
+            }
+            Err(err) => StepTransition::Terminate(TurnOutcome::Failed {
+                error: err.to_string(),
+            }),
+            Ok(step_out) => {
+                state.cumulative_usage = state.cumulative_usage.saturating_add(&step_out.usage);
+                state.last_prompt_tokens = step_out
+                    .usage
+                    .input_tokens
+                    .saturating_add(step_out.usage.cache_read_tokens);
+                state.policy.clear_step_nudges();
+                state
+                    .policy
+                    .observe_tool_results(&step_out.tool_calls, &step_out.tool_results);
+                for res in &step_out.tool_results {
+                    state.record_edited_paths(&res.output.edited_paths);
+                }
+                if !step_out.assistant_text.is_empty() {
+                    state.last_assistant_text = step_out.assistant_text.clone();
+                }
+
+                sync_plan_from_store(&ctx.store, &ctx.session_id, &mut state.policy).await?;
+
+                evaluate_step_transition(&step_out, &mut state, &ctx, &stop_chain, transcript)
+                    .await?
+            }
+        };
+
+        match transition {
+            StepTransition::NextStep => continue,
+            StepTransition::VetoAndContinue(_reason) => continue,
+            StepTransition::ContinueTruncated => {
+                state.truncation_continues += 1;
+                state.policy.extra_notes.push(
+                    "Your previous response reached max_output_tokens. Continue directly from where you left off."
+                        .to_owned(),
+                );
+                continue;
+            }
+            StepTransition::RecoverOverflow => {
+                if state.overflow_retries < ctx.config.max_overflow_retries {
+                    state.overflow_retries += 1;
+                    let mut folded = compact_with_hooks(
+                        &ctx.session_id,
+                        ctx.epoch,
+                        ctx.lcm,
+                        transcript,
+                        ctx.config.keep_recent_messages,
+                        &ctx.store,
+                        &ctx.bus,
+                        &ctx.config.hooks,
+                        &mut state,
+                    )
+                    .await?;
+                    if folded.is_none() && transcript.len() > 1 {
+                        folded = compact_with_hooks(
+                            &ctx.session_id,
+                            ctx.epoch,
+                            ctx.lcm,
+                            transcript,
+                            1,
+                            &ctx.store,
+                            &ctx.bus,
+                            &ctx.config.hooks,
+                            &mut state,
+                        )
+                        .await?;
+                    }
+                    if folded.is_some() {
+                        state.last_prompt_tokens = 0;
+                    }
+                    persist_session_state(&ctx.store, &ctx.session_id, state.step_seq, transcript)
+                        .await?;
+                    continue;
+                }
+                break TurnOutcome::BudgetExhausted {
+                    reason: "context overflow persisted after compaction retries".to_owned(),
+                };
+            }
+            StepTransition::Terminate(outcome) => break outcome,
+        }
+    };
+
+    persist_session_state(&ctx.store, &ctx.session_id, state.step_seq, transcript).await?;
+
+    let final_session_state = match &outcome {
+        TurnOutcome::Completed => SessionState::Completed,
+        TurnOutcome::Cancelled => SessionState::Idle,
+        TurnOutcome::BudgetExhausted { .. } | TurnOutcome::Refused | TurnOutcome::Failed { .. } => {
+            SessionState::Failed
+        }
+    };
+
+    let version = ctx.belief.update(|snap| {
+        snap.active_sessions.insert(
+            ctx.session_id.clone(),
+            SessionBelief {
+                session_id: ctx.session_id.clone(),
+                epoch: ctx.epoch,
+                state: final_session_state,
+                active_step: state.step_num,
+                active_tools: Vec::new(),
+                summary: (!state.last_assistant_text.is_empty())
+                    .then(|| state.last_assistant_text.chars().take(160).collect()),
+            },
+        );
+        snap.push_outcome(OutcomeSummary {
+            session_id: ctx.session_id.clone(),
+            epoch: ctx.epoch,
+            outcome: outcome.clone(),
+            ts_ms: now_ms(),
+        });
+    });
+
+    ctx.bus
+        .publish(
+            &ctx.session_id,
+            ctx.epoch,
+            EventMsg::TurnFinished {
+                outcome: outcome.clone(),
+                usage: state.cumulative_usage,
+            },
+        )
+        .await?;
+
+    let terminal_activity = match &outcome {
+        TurnOutcome::Completed => ActivityState::Completed,
+        TurnOutcome::Cancelled => ActivityState::Cancelled,
+        TurnOutcome::BudgetExhausted { .. } | TurnOutcome::Refused | TurnOutcome::Failed { .. } => {
+            ActivityState::Failed
+        }
+    };
+    ctx.bus
+        .publish(
+            &ctx.session_id,
+            ctx.epoch,
+            EventMsg::EntityActivity(EntityActivityEvent {
+                entity_id,
+                display_name,
+                entity_type,
+                activity: terminal_activity,
+                task: None,
+                timestamp_ms: now_ms(),
+            }),
+        )
+        .await?;
+
+    ctx.bus
+        .publish(
+            &ctx.session_id,
+            ctx.epoch,
+            EventMsg::BeliefUpdated { version },
+        )
+        .await?;
+
+    Ok(TurnResult {
+        outcome,
+        usage: state.cumulative_usage,
+        steps_taken: state.step_num,
+        next_step_seq: state.step_seq,
+        final_text: state.last_assistant_text,
+        transcript: transcript.clone(),
+    })
+}
+
+async fn evaluate_step_transition(
+    step_out: &StepOutcome,
+    state: &mut TurnState,
+    ctx: &TurnContext<'_>,
+    stop_chain: &StopChain,
+    transcript: &mut Vec<ChatMessage>,
+) -> Result<StepTransition, LoopError> {
+    match step_out.stop_reason {
+        StopReason::ContextOverflow => return Ok(StepTransition::RecoverOverflow),
+        StopReason::Refused => return Ok(StepTransition::Terminate(TurnOutcome::Refused)),
+        StopReason::MaxTokens => {
+            if state.truncation_continues < ctx.config.max_truncation_continues {
+                return Ok(StepTransition::ContinueTruncated);
+            }
+            return Ok(StepTransition::Terminate(TurnOutcome::BudgetExhausted {
+                reason: "max_truncation_continues exceeded".to_owned(),
+            }));
+        }
+        StopReason::ToolUse => return Ok(StepTransition::NextStep),
+        StopReason::EndTurn => {}
+    }
+
+    if !step_out.tool_calls.is_empty() {
+        return Ok(StepTransition::NextStep);
+    }
+
+    if drain_steers_into_transcript(&ctx.store, &ctx.session_id, transcript).await? > 0 {
+        return Ok(StepTransition::NextStep);
+    }
+
+    match stop_chain
+        .evaluate(
+            &step_out.assistant_text,
+            &mut state.policy,
+            ctx.verify_runner,
+            &ctx.workspace_root,
+        )
+        .await?
+    {
+        StopDecision::Veto { gate, reason } => {
+            ctx.bus
+                .publish(
+                    &ctx.session_id,
+                    ctx.epoch,
+                    EventMsg::StopVetoed {
+                        gate: gate.as_str().to_owned(),
+                        reason: reason.clone(),
+                    },
+                )
+                .await?;
+            Ok(StepTransition::VetoAndContinue(reason))
+        }
+        StopDecision::Allow => {
+            if state.policy.veto_count < stop_chain.max_vetoes {
+                for hook in &ctx.config.hooks {
+                    match hook
+                        .on_stop(&ctx.session_id, &step_out.assistant_text, &state.policy)
+                        .await?
+                    {
+                        HookDecision::Continue => {}
+                        HookDecision::ModifyText(text) => {
+                            state.last_assistant_text = text;
+                        }
+                        HookDecision::ForceContinue(reason) | HookDecision::Deny(reason) => {
+                            state.policy.record_veto(reason.clone());
+                            ctx.bus
+                                .publish(
+                                    &ctx.session_id,
+                                    ctx.epoch,
+                                    EventMsg::StopVetoed {
+                                        gate: "hook_on_stop".to_owned(),
+                                        reason: reason.clone(),
+                                    },
+                                )
+                                .await?;
+                            return Ok(StepTransition::VetoAndContinue(reason));
+                        }
+                    }
+                }
+            }
+            Ok(StepTransition::Terminate(TurnOutcome::Completed))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn compact_with_hooks(
+    session_id: &str,
+    epoch: u64,
+    lcm: &LcmManager,
+    transcript: &mut Vec<ChatMessage>,
+    keep_recent: usize,
+    store: &KernelStore,
+    bus: &EventBus,
+    hooks: &[Arc<dyn LoopHook>],
+    state: &mut TurnState,
+) -> Result<Option<LcmNodeRecord>, LoopError> {
+    for hook in hooks {
+        if let HookDecision::Deny(_) = hook.on_pre_compact(session_id, transcript).await? {
+            return Ok(None);
+        }
+    }
+
+    let maybe_node = lcm
+        .fold_oldest(session_id, epoch, transcript, keep_recent, store, bus)
+        .await?;
+
+    if let Some(ref node) = maybe_node {
+        state.has_compacted = true;
+        if !state.edited_paths.is_empty() {
+            state.policy.recently_edited_files = state.edited_paths.clone();
+        }
+        for hook in hooks {
+            if let HookDecision::ModifyText(note) = hook.on_post_compact(session_id, node).await? {
+                state.policy.extra_notes.push(note);
+            }
+        }
+    }
+
+    Ok(maybe_node)
+}
+
+async fn persist_session_state(
+    store: &KernelStore,
+    session_id: &str,
+    next_step_seq: u64,
+    transcript: &[ChatMessage],
+) -> Result<(), LoopError> {
+    let transcript_json = serde_json::to_string(transcript)?;
+    store
+        .save_session_state(session_id, next_step_seq, &transcript_json, now_ms())
+        .await?;
+    Ok(())
+}
+
+async fn sync_plan_from_store(
+    store: &KernelStore,
+    session_id: &str,
+    policy: &mut TurnPolicyState,
+) -> Result<(), LoopError> {
+    let tuples = store.query_tuples("plans", Some("plan"), now_ms()).await?;
+    let expected_id = format!("plan-{session_id}");
+    let latest = tuples
+        .into_iter()
+        .filter(|t| {
+            t.owner == session_id
+                || t.id == expected_id
+                || t.payload.get("session_id").and_then(|v| v.as_str()) == Some(session_id)
+        })
+        .max_by_key(|t| {
+            let seq = t
+                .payload
+                .get("step_seq")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            (t.created_ms, seq)
+        });
+
+    let Some(tuple) = latest else {
+        return Ok(());
+    };
+    let Some(steps) = tuple.payload.get("steps").and_then(|v| v.as_array()) else {
+        return Ok(());
+    };
+
+    if steps.is_empty() {
+        policy.active_plan = None;
+        policy.plan_incomplete = false;
+        return Ok(());
+    }
+
+    let mut lines = Vec::with_capacity(steps.len());
+    let mut incomplete = false;
+    for step in steps {
+        let id = step.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+        let title = step.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        let status = step
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("pending");
+        let is_incomplete = matches!(status, "pending" | "in_progress");
+        if is_incomplete {
+            incomplete = true;
+        }
+        let box_mark = if is_incomplete { "[ ]" } else { "[x]" };
+        lines.push(format!("- {box_mark} ({status}) {id}: {title}"));
+    }
+
+    policy.active_plan = Some(lines.join("\n"));
+    policy.plan_incomplete = incomplete;
+    Ok(())
+}
+
+async fn drain_steers_into_transcript(
+    store: &KernelStore,
+    session_id: &str,
+    transcript: &mut Vec<ChatMessage>,
+) -> Result<usize, LoopError> {
+    let items = store
+        .drain_inbox(session_id, Some(DeliveryMode::Steer))
+        .await?;
+    let count = items.len();
+    for item in items {
+        transcript.push(ChatMessage::user(format!("[Steer]: {}", item.text)));
+    }
+    Ok(count)
+}
+
+fn update_session_belief(
+    belief: &SharedBeliefStore,
+    session_id: &str,
+    epoch: u64,
+    state: SessionState,
+    active_step: u32,
+    summary: Option<String>,
+) {
+    belief.update(|snap| {
+        snap.active_sessions.insert(
+            session_id.to_owned(),
+            SessionBelief {
+                session_id: session_id.to_owned(),
+                epoch,
+                state,
+                active_step,
+                active_tools: Vec::new(),
+                summary,
+            },
+        );
+    });
+}

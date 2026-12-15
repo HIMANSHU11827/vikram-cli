@@ -1,0 +1,278 @@
+//! Keyboard mapping and leader-key dispatch for OpenCode v2 TUI.
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::time::Duration;
+
+/// Timeout window for `<leader>` (`Ctrl+X`) chord completion.
+pub const LEADER_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Timeout window for double-`Esc` interrupt confirmation.
+pub const ESC_INTERRUPT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Minimal context needed to resolve a terminal `KeyEvent` into an action.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeyContext {
+    pub leader_active: bool,
+    pub dialog_open: bool,
+    pub autocomplete_open: bool,
+    pub permission_open: bool,
+    pub permission_reject_input: bool,
+    pub prompt_empty: bool,
+    pub prompt_at_col0: bool,
+    pub prompt_single_line: bool,
+    pub shell_mode: bool,
+}
+
+/// Logical key action produced by [`map_key_event`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAction {
+    None,
+    Quit,
+    EnterLeader,
+    CancelLeader,
+    OpenCommandPalette,
+    OpenThemePicker,
+    OpenAgentPicker,
+    OpenSessionPicker,
+    OpenProviderPicker,
+    ToggleSidebar,
+    CompactNow,
+    ShowModelInfo,
+    ToggleThinking,
+    CopyLastResponse,
+    MoveToBackground,
+    OpenLiveViewport,
+    NewSessionView,
+    NewTab,
+    CloseTab,
+    ReopenTab,
+    NextTab,
+    PrevTab,
+    SelectTab(usize),
+    CycleMode,
+    EscPressed,
+    ScrollUp(usize),
+    ScrollDown(usize),
+    SubmitPrompt,
+    InsertNewline,
+    EnterShellMode,
+    ExitShellMode,
+    InsertChar(char),
+    Backspace,
+    Delete,
+    MoveLeft,
+    MoveRight,
+    MoveUp,
+    MoveDown,
+    MoveHome,
+    MoveEnd,
+    AcceptAutocomplete,
+    CloseOverlay,
+    PermissionPrevPill,
+    PermissionNextPill,
+    PermissionQuickPick(usize),
+    PermissionConfirm,
+    PermissionRejectChar(char),
+    PermissionRejectBackspace,
+}
+
+/// Translate a crossterm `KeyEvent` into a [`KeyAction`] given the active UI context.
+pub fn map_key_event(key: KeyEvent, ctx: &KeyContext) -> KeyAction {
+    if key.kind == KeyEventKind::Release {
+        return KeyAction::None;
+    }
+
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+    // Global quit bindings.
+    if ctrl
+        && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'c') || c.eq_ignore_ascii_case(&'d'))
+    {
+        return KeyAction::Quit;
+    }
+
+    // Leader chord resolution (`Ctrl+X` followed by b/c/t/m/n/w/q/[ / ]).
+    if ctx.leader_active {
+        return match key.code {
+            KeyCode::Char(c) if !ctrl && !alt => match c.to_ascii_lowercase() {
+                'b' => KeyAction::ToggleSidebar,
+                'c' => KeyAction::CompactNow,
+                't' => KeyAction::OpenThemePicker,
+                'm' => KeyAction::ShowModelInfo,
+                'h' => KeyAction::ToggleThinking,
+                'y' => KeyAction::CopyLastResponse,
+                'z' => KeyAction::MoveToBackground,
+                'l' => KeyAction::OpenLiveViewport,
+                'n' => KeyAction::NewTab,
+                'w' => KeyAction::CloseTab,
+                'u' => KeyAction::ReopenTab,
+                's' => KeyAction::OpenSessionPicker,
+                'p' => KeyAction::OpenProviderPicker,
+                ']' => KeyAction::NextTab,
+                '[' => KeyAction::PrevTab,
+                'q' => KeyAction::Quit,
+                _ => KeyAction::CancelLeader,
+            },
+            _ => KeyAction::CancelLeader,
+        };
+    }
+
+    if ctrl && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'x')) {
+        return KeyAction::EnterLeader;
+    }
+
+    if ctrl && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'p')) {
+        return KeyAction::OpenCommandPalette;
+    }
+
+    if ctrl && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'t')) {
+        return KeyAction::NewTab;
+    }
+
+    if ctrl && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'l')) {
+        return KeyAction::OpenLiveViewport;
+    }
+
+    if !ctx.dialog_open && !ctx.permission_open && !ctx.autocomplete_open {
+        if ctrl && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'o')) {
+            return KeyAction::ToggleThinking;
+        }
+        if ctrl && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'b')) {
+            return KeyAction::MoveToBackground;
+        }
+        if ctrl && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'w')) {
+            return KeyAction::CloseTab;
+        }
+        if alt
+            && !ctrl
+            && let KeyCode::Char(c) = key.code
+        {
+            if let Some(d) = c.to_digit(10)
+                && (1..=9).contains(&d)
+            {
+                return KeyAction::SelectTab((d - 1) as usize);
+            }
+            if c == ']' {
+                return KeyAction::NextTab;
+            }
+            if c == '[' {
+                return KeyAction::PrevTab;
+            }
+        }
+        if ctrl && !alt && ctx.prompt_empty {
+            match key.code {
+                KeyCode::Right => return KeyAction::NextTab,
+                KeyCode::Left => return KeyAction::PrevTab,
+                _ => {}
+            }
+        }
+    }
+
+    // Modal dialog captures input when open.
+    if ctx.dialog_open {
+        return match key.code {
+            KeyCode::Esc => KeyAction::CloseOverlay,
+            KeyCode::Up => KeyAction::MoveUp,
+            KeyCode::Down => KeyAction::MoveDown,
+            KeyCode::Left => KeyAction::MoveLeft,
+            KeyCode::Right => KeyAction::MoveRight,
+            KeyCode::PageUp => KeyAction::ScrollUp(5),
+            KeyCode::PageDown => KeyAction::ScrollDown(5),
+            KeyCode::Enter => KeyAction::SubmitPrompt,
+            KeyCode::Backspace => KeyAction::Backspace,
+            KeyCode::Char(c) if !ctrl && !alt => KeyAction::InsertChar(c),
+            _ => KeyAction::None,
+        };
+    }
+
+    // Inline permission prompt replaces composer when awaiting approval.
+    if ctx.permission_open {
+        if ctx.permission_reject_input {
+            return match key.code {
+                KeyCode::Esc => KeyAction::CloseOverlay,
+                KeyCode::Enter => KeyAction::PermissionConfirm,
+                KeyCode::Backspace => KeyAction::PermissionRejectBackspace,
+                KeyCode::Char(c) if !ctrl && !alt => KeyAction::PermissionRejectChar(c),
+                _ => KeyAction::None,
+            };
+        }
+        return match key.code {
+            KeyCode::Left | KeyCode::BackTab => KeyAction::PermissionPrevPill,
+            KeyCode::Right | KeyCode::Tab => KeyAction::PermissionNextPill,
+            KeyCode::Char('h') if !ctrl && !alt => KeyAction::PermissionPrevPill,
+            KeyCode::Char('l') if !ctrl && !alt => KeyAction::PermissionNextPill,
+            KeyCode::Char('1') | KeyCode::Char('y') if !ctrl && !alt => {
+                KeyAction::PermissionQuickPick(0)
+            }
+            KeyCode::Char('2') | KeyCode::Char('a') if !ctrl && !alt => {
+                KeyAction::PermissionQuickPick(1)
+            }
+            KeyCode::Char('3') | KeyCode::Char('n') if !ctrl && !alt => {
+                KeyAction::PermissionQuickPick(2)
+            }
+            KeyCode::Char('4') | KeyCode::Char('w') if !ctrl && !alt => {
+                KeyAction::PermissionQuickPick(3)
+            }
+            KeyCode::Enter => KeyAction::PermissionConfirm,
+            KeyCode::Esc => KeyAction::EscPressed,
+            _ => KeyAction::None,
+        };
+    }
+
+    // Autocomplete popup intercepts navigation/accept/close keys.
+    if ctx.autocomplete_open {
+        match key.code {
+            KeyCode::Esc => return KeyAction::CloseOverlay,
+            KeyCode::Up => return KeyAction::MoveUp,
+            KeyCode::Down => return KeyAction::MoveDown,
+            KeyCode::Tab | KeyCode::Enter if !shift && !alt && !ctrl => {
+                return KeyAction::AcceptAutocomplete;
+            }
+            _ => {}
+        }
+    }
+
+    // Mode cycling (`Shift+Tab` or `Tab` when autocomplete isn't open).
+    if matches!(key.code, KeyCode::BackTab) || matches!(key.code, KeyCode::Tab if !ctrl && !alt) {
+        return KeyAction::CycleMode;
+    }
+
+    match key.code {
+        KeyCode::Esc => KeyAction::EscPressed,
+        KeyCode::PageUp => KeyAction::ScrollUp(10),
+        KeyCode::PageDown => KeyAction::ScrollDown(10),
+        KeyCode::Enter if shift || alt => KeyAction::InsertNewline,
+        KeyCode::Char(c) if ctrl && c.eq_ignore_ascii_case(&'j') => KeyAction::InsertNewline,
+        KeyCode::Enter => KeyAction::SubmitPrompt,
+        KeyCode::Char('!')
+            if !ctrl && !alt && !ctx.shell_mode && ctx.prompt_at_col0 && ctx.prompt_empty =>
+        {
+            KeyAction::EnterShellMode
+        }
+        KeyCode::Backspace if ctx.shell_mode && ctx.prompt_empty => KeyAction::ExitShellMode,
+        KeyCode::Backspace => KeyAction::Backspace,
+        KeyCode::Delete => KeyAction::Delete,
+        KeyCode::Left => KeyAction::MoveLeft,
+        KeyCode::Right => KeyAction::MoveRight,
+        KeyCode::Home => KeyAction::MoveHome,
+        KeyCode::End => KeyAction::MoveEnd,
+        KeyCode::Up => {
+            if ctx.prompt_single_line {
+                KeyAction::ScrollUp(1)
+            } else {
+                KeyAction::MoveUp
+            }
+        }
+        KeyCode::Down => {
+            if ctx.prompt_single_line {
+                KeyAction::ScrollDown(1)
+            } else {
+                KeyAction::MoveDown
+            }
+        }
+        KeyCode::Char(c) if !ctrl && !alt => KeyAction::InsertChar(c),
+        _ => KeyAction::None,
+    }
+}

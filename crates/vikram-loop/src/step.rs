@@ -1,0 +1,228 @@
+//! Single reasoning + streaming tool execution step.
+
+use crate::LoopError;
+use crate::context::{ContextAssembler, PromptCacheGuard, VolatileContext};
+use crate::locks::{FileStampTracker, PathLockTable};
+use crate::policy::{HookDecision, LoopHook};
+use crate::provider::{ChatMessage, Provider, ProviderEvent, StopReason, ToolCall};
+use crate::streaming_executor::{ExecutedToolResult, StreamingToolExecutor};
+use crate::tool::{SessionApprovals, ToolRegistry};
+use futures_util::StreamExt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
+use vikram_kernel::{
+    CapabilityLease, EventBus, EventMsg, KernelStore, SharedBeliefStore, TokenUsage,
+};
+
+#[derive(Debug, Clone)]
+pub struct StepOutcome {
+    pub assistant_text: String,
+    pub thinking_text: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub tool_results: Vec<ExecutedToolResult>,
+    pub usage: TokenUsage,
+    pub stop_reason: StopReason,
+}
+
+pub struct StepParams<'a> {
+    pub session_id: &'a str,
+    pub epoch: u64,
+    pub step_num: u32,
+    pub step_seq: u64,
+    pub workspace_root: PathBuf,
+    pub provider: &'a dyn Provider,
+    pub registry: &'a Arc<ToolRegistry>,
+    pub assembler: &'a ContextAssembler,
+    pub cache_guard: &'a mut PromptCacheGuard,
+    pub volatile: &'a VolatileContext,
+    pub transcript: &'a mut Vec<ChatMessage>,
+    pub store: &'a KernelStore,
+    pub bus: &'a EventBus,
+    pub belief: Option<&'a SharedBeliefStore>,
+    pub locks: &'a Arc<PathLockTable>,
+    pub stamps: &'a Arc<FileStampTracker>,
+    pub lease: &'a CapabilityLease,
+    pub approvals: Option<&'a SessionApprovals>,
+    pub hooks: &'a [Arc<dyn LoopHook>],
+    pub cancel: &'a CancellationToken,
+    pub max_output_tokens: u32,
+    pub max_concurrency: usize,
+}
+
+/// Runs a single provider completion stream and executes emitted tools mid-stream.
+pub async fn run_step(params: StepParams<'_>) -> Result<StepOutcome, LoopError> {
+    let active_tools = params.registry.active_tool_specs();
+    let core_tools = params.registry.core_tool_specs();
+    let mut req = params.assembler.assemble(
+        params.session_id,
+        params.transcript,
+        params.volatile,
+        active_tools,
+        params.max_output_tokens,
+    );
+
+    for hook in params.hooks {
+        match hook
+            .on_pre_request(params.session_id, params.step_num, &mut req)
+            .await?
+        {
+            HookDecision::Continue | HookDecision::ForceContinue(_) => {}
+            HookDecision::ModifyText(note) => {
+                req.volatile_suffix.push(ChatMessage::user(note));
+            }
+            HookDecision::Deny(reason) => {
+                return Err(LoopError::InvalidState(format!(
+                    "pre_request hook denied: {reason}"
+                )));
+            }
+        }
+    }
+
+    let _cache_break = params
+        .cache_guard
+        .check_and_emit(
+            params.step_num,
+            &req.prefix,
+            &core_tools,
+            params.session_id,
+            params.epoch,
+            params.bus,
+        )
+        .await?;
+
+    let mut stream = params.provider.stream(req, params.cancel.clone()).await?;
+
+    let mut executor = StreamingToolExecutor::new(
+        params.session_id,
+        params.epoch,
+        params.step_seq,
+        params.workspace_root,
+        params.registry.clone(),
+        params.store.clone(),
+        params.bus.clone(),
+        params.locks.clone(),
+        params.stamps.clone(),
+        params.lease.clone(),
+        params.cancel.clone(),
+        params.max_concurrency,
+    );
+    if let Some(approvals) = params.approvals {
+        executor = executor.with_approvals(approvals.clone());
+    }
+    if let Some(belief) = params.belief {
+        executor = executor.with_belief(belief.clone());
+    }
+    if !params.hooks.is_empty() {
+        executor = executor.with_hooks(params.hooks.to_vec());
+    }
+
+    let mut assistant_text = String::new();
+    let mut thinking_text = String::new();
+    let mut tool_calls = Vec::new();
+    let mut usage = TokenUsage::default();
+    let mut stop_reason: Option<StopReason> = None;
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = params.cancel.cancelled() => {
+                executor.abort_all().await;
+                clear_active_tools(params.belief, params.session_id);
+                return Err(LoopError::Cancelled);
+            }
+            maybe_item = stream.next() => {
+                match maybe_item {
+                    Some(Ok(ProviderEvent::TextDelta(delta))) => {
+                        assistant_text.push_str(&delta);
+                        params.bus.publish(
+                            params.session_id,
+                            params.epoch,
+                            EventMsg::TextDelta { text: delta },
+                        ).await?;
+                        let _ = executor.drain_completed();
+                    }
+                    Some(Ok(ProviderEvent::ThinkingDelta(delta))) => {
+                        thinking_text.push_str(&delta);
+                        params.bus.publish(
+                            params.session_id,
+                            params.epoch,
+                            EventMsg::ThinkingDelta { text: delta },
+                        ).await?;
+                        let _ = executor.drain_completed();
+                    }
+                    Some(Ok(ProviderEvent::ToolCallComplete(call))) => {
+                        tool_calls.push(call.clone());
+                        executor.enqueue(call).await;
+                        let _ = executor.drain_completed();
+                    }
+                    Some(Ok(ProviderEvent::Finished { stop_reason: sr, usage: u })) => {
+                        stop_reason = Some(sr);
+                        usage = u;
+                        break;
+                    }
+                    Some(Err(err)) => {
+                        executor.abort_all().await;
+                        clear_active_tools(params.belief, params.session_id);
+                        return Err(LoopError::Provider(err));
+                    }
+                    None => {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if params.cancel.is_cancelled() {
+        executor.abort_all().await;
+        clear_active_tools(params.belief, params.session_id);
+        return Err(LoopError::Cancelled);
+    }
+
+    let tool_results = executor.finish_all().await;
+    clear_active_tools(params.belief, params.session_id);
+    let resolved_stop = stop_reason.unwrap_or({
+        if tool_calls.is_empty() {
+            StopReason::EndTurn
+        } else {
+            StopReason::ToolUse
+        }
+    });
+
+    if !matches!(
+        resolved_stop,
+        StopReason::ContextOverflow | StopReason::Refused
+    ) {
+        if !assistant_text.is_empty() || !tool_calls.is_empty() {
+            params.transcript.push(ChatMessage::assistant_tool_calls(
+                assistant_text.clone(),
+                tool_calls.clone(),
+            ));
+        }
+        for res in &tool_results {
+            params
+                .transcript
+                .push(ChatMessage::tool_result(&res.call_id, &res.output.text));
+        }
+    }
+
+    Ok(StepOutcome {
+        assistant_text,
+        thinking_text,
+        tool_calls,
+        tool_results,
+        usage,
+        stop_reason: resolved_stop,
+    })
+}
+
+fn clear_active_tools(belief: Option<&SharedBeliefStore>, session_id: &str) {
+    if let Some(store) = belief {
+        store.update(|snap| {
+            if let Some(sess) = snap.active_sessions.get_mut(session_id) {
+                sess.active_tools.clear();
+            }
+        });
+    }
+}
