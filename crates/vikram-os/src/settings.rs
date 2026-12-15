@@ -1,0 +1,730 @@
+//! Durable home settings stored in `$VIKRAM_HOME/config.json`.
+//!
+//! The confinement mode decides what every shell command, git call, test run, language
+//! server, and MCP server is allowed to touch, so it is treated as a setting the operator
+//! must consciously make:
+//!
+//! 1. **asked once** — `vikram-os init`, or the first run that would execute commands;
+//! 2. **persisted** — so the answer survives restarts instead of resetting to a default;
+//! 3. **switchable** — `vikram-os config set confinement <none|sandbox|docker>` any time;
+//! 4. **never silently defaulted when asking was possible** — a non-interactive run states
+//!    which default it used and how to change it.
+//!
+//! Writers here preserve keys they do not own. The provider catalog stores `provider`,
+//! `provider_id`, `base_url`, `api_key_env`, and `model` in the same object, so a blind
+//! overwrite would reset the provider every time the confinement mode changed.
+
+use crate::runtime::{parse_confinement, parse_sandbox_profile};
+use serde_json::{Map, Value, json};
+use std::io::{BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use vikram_sandbox::ConfinementMode;
+
+/// Key holding the confinement mode in `config.json`.
+pub const CONFINEMENT_KEY: &str = "confinement";
+
+/// Key holding the sandbox profile (`off` | `build` | `strict`) in `config.json`.
+pub const SANDBOX_KEY: &str = "sandbox";
+
+/// Environment override, consulted after `--confinement` and before `config.json`.
+pub const CONFINEMENT_ENV: &str = "VIKRAM_CONFINEMENT";
+
+/// The keys `vikram config set` will write. Anything else is a typo, not an extension point.
+pub const KNOWN_KEYS: &[&str] = &[CONFINEMENT_KEY, SANDBOX_KEY];
+
+/// Whether the Docker backend exists in this build.
+///
+/// Offering a mode that cannot run would be a lie, and selecting it would fail closed in a
+/// way the operator cannot fix. Flip this to `true` in the same commit that lands the
+/// container backend.
+pub const DOCKER_IMPLEMENTED: bool = false;
+
+/// Where the effective confinement mode came from.
+///
+/// Surfaced so a user can tell "I chose this" from "this is the built-in default".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// `--confinement <mode>` on the command line.
+    Flag,
+    /// `VIKRAM_CONFINEMENT` in the environment.
+    Env,
+    /// `confinement` in `$VIKRAM_HOME/config.json`.
+    Config,
+    /// Answered at the one-time prompt and saved.
+    Prompt,
+    /// Nothing was configured, so the safe built-in default applies.
+    Default,
+}
+
+impl Source {
+    pub fn label(self) -> &'static str {
+        match self {
+            Source::Flag => "--confinement",
+            Source::Env => CONFINEMENT_ENV,
+            Source::Config => "config.json",
+            Source::Prompt => "your answer (saved to config.json)",
+            Source::Default => "built-in default",
+        }
+    }
+}
+
+/// The mode this process will use, and the reason it is that mode.
+#[derive(Clone, Copy, Debug)]
+pub struct Resolution {
+    pub mode: ConfinementMode,
+    pub source: Source,
+}
+
+pub fn config_path(home: &Path) -> PathBuf {
+    home.join("config.json")
+}
+
+/// Reads `config.json` as a flat object. A missing or empty file is an empty object.
+///
+/// A corrupt file is an error rather than an empty object: silently discarding it would
+/// also silently reset the confinement mode and the provider.
+pub fn read_document(home: &Path) -> Result<Map<String, Value>, String> {
+    let path = config_path(home);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(err) => return Err(format!("failed reading {}: {err}", path.display())),
+    };
+    if raw.trim().is_empty() {
+        return Ok(Map::new());
+    }
+    match serde_json::from_str::<Value>(&raw) {
+        Ok(Value::Object(map)) => Ok(map),
+        Ok(other) => Err(format!(
+            "{} must contain a JSON object, found {other}",
+            path.display()
+        )),
+        Err(err) => Err(format!("failed parsing {}: {err}", path.display())),
+    }
+}
+
+/// Writes `config.json` atomically: temp file, `0600`, then rename.
+fn write_document(home: &Path, doc: &Map<String, Value>) -> Result<(), String> {
+    std::fs::create_dir_all(home)
+        .map_err(|err| format!("failed creating {}: {err}", home.display()))?;
+    let path = config_path(home);
+    let tmp = home.join(".config.json.tmp");
+    let mut text = serde_json::to_string_pretty(&Value::Object(doc.clone()))
+        .map_err(|err| format!("failed serializing config.json: {err}"))?;
+    text.push('\n');
+    std::fs::write(&tmp, text).map_err(|err| format!("failed writing {}: {err}", tmp.display()))?;
+    restrict_permissions(&tmp)?;
+    std::fs::rename(&tmp, &path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("failed replacing {}: {err}", path.display())
+    })
+}
+
+fn restrict_permissions(path: &Path) -> Result<(), String> {
+    #[cfg(not(unix))]
+    let _ = path;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|err| format!("failed setting permissions on {}: {err}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// The persisted confinement mode, if one was chosen.
+///
+/// An invalid persisted value is a hard error, not a fallback: silently running with a
+/// different mode than the one written would be exactly the kind of quiet downgrade this
+/// setting exists to prevent.
+pub fn configured_confinement(home: &Path) -> Result<Option<ConfinementMode>, String> {
+    let doc = read_document(home)?;
+    match doc.get(CONFINEMENT_KEY) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) if raw.trim().is_empty() => Ok(None),
+        Some(Value::String(raw)) => {
+            let mode = parse_confinement(raw.trim()).map_err(|err| {
+                format!(
+                    "invalid `{CONFINEMENT_KEY}` in {}: {err}. Fix it with \
+                     `vikram-os config set confinement <none|sandbox|docker>`.",
+                    config_path(home).display()
+                )
+            })?;
+            ensure_supported(mode)?;
+            Ok(Some(mode))
+        }
+        Some(other) => Err(format!(
+            "`{CONFINEMENT_KEY}` in {} must be a string, found {other}",
+            config_path(home).display()
+        )),
+    }
+}
+
+/// Rejects a mode this build cannot honour instead of accepting it and failing later.
+fn ensure_supported(mode: ConfinementMode) -> Result<(), String> {
+    if mode == ConfinementMode::Docker && !DOCKER_IMPLEMENTED {
+        return Err(
+            "confinement `docker` is designed but not implemented in this build: it refuses to \
+             run rather than degrade to an unconfined host process. Use `sandbox` until the \
+             container backend ships."
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// Persists one known setting, preserving every key this module does not own.
+pub fn set(home: &Path, key: &str, raw_value: &str) -> Result<Value, String> {
+    let key = key.trim();
+    let value = match key {
+        CONFINEMENT_KEY => {
+            let mode = parse_confinement(raw_value.trim()).map_err(|err| err.to_string())?;
+            ensure_supported(mode)?;
+            json!(mode.as_str())
+        }
+        SANDBOX_KEY => {
+            let profile = parse_sandbox_profile(raw_value.trim()).map_err(|err| err.to_string())?;
+            json!(profile.as_str())
+        }
+        other => {
+            return Err(format!(
+                "unknown setting `{other}` (known settings: {})",
+                KNOWN_KEYS.join(", ")
+            ));
+        }
+    };
+    let mut doc = read_document(home)?;
+    doc.insert(key.to_owned(), value.clone());
+    write_document(home, &doc)?;
+    Ok(value)
+}
+
+/// Reads one setting. Absent keys are `None`, not an error.
+pub fn get(home: &Path, key: &str) -> Result<Option<Value>, String> {
+    let doc = read_document(home)?;
+    Ok(doc.get(key.trim()).filter(|v| !v.is_null()).cloned())
+}
+
+/// Every setting currently in `config.json`, sorted by key.
+pub fn entries(home: &Path) -> Result<Vec<(String, Value)>, String> {
+    let doc = read_document(home)?;
+    let mut pairs: Vec<(String, Value)> = doc.into_iter().collect();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(pairs)
+}
+
+/// Resolves the confinement mode for this process.
+///
+/// Order: `--confinement`, `VIKRAM_CONFINEMENT`, `config.json`, the one-time prompt (only
+/// when `allow_prompt` and both stdin and stdout are terminals), then the safe default.
+pub fn resolve(
+    flag: Option<&str>,
+    home: Option<&Path>,
+    allow_prompt: bool,
+) -> Result<Resolution, String> {
+    resolve_with(
+        flag,
+        non_empty_env(CONFINEMENT_ENV).as_deref(),
+        home,
+        allow_prompt,
+    )
+}
+
+/// [`resolve`] with the environment value injected, so precedence is testable without
+/// mutating the test process's environment.
+pub fn resolve_with(
+    flag: Option<&str>,
+    env: Option<&str>,
+    home: Option<&Path>,
+    allow_prompt: bool,
+) -> Result<Resolution, String> {
+    if let Some(raw) = flag.map(str::trim).filter(|raw| !raw.is_empty()) {
+        let mode = parse_confinement(raw).map_err(|err| err.to_string())?;
+        ensure_supported(mode)?;
+        return Ok(Resolution {
+            mode,
+            source: Source::Flag,
+        });
+    }
+    if let Some(raw) = env.map(str::trim).filter(|raw| !raw.is_empty()) {
+        let mode = parse_confinement(raw)
+            .map_err(|err| format!("invalid {CONFINEMENT_ENV} value `{raw}`: {err}"))?;
+        ensure_supported(mode)?;
+        return Ok(Resolution {
+            mode,
+            source: Source::Env,
+        });
+    }
+    if let Some(home) = home {
+        if let Some(mode) = configured_confinement(home)? {
+            return Ok(Resolution {
+                mode,
+                source: Source::Config,
+            });
+        }
+    }
+    if allow_prompt && interactive() {
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        let mut input = stdin.lock();
+        let mut out = stdout.lock();
+        if let Some(mode) = prompt(&mut input, &mut out).map_err(|err| err.to_string())? {
+            if let Some(home) = home {
+                if let Err(err) = persist(home, mode) {
+                    let _ = writeln!(out, "warning: could not save the choice: {err}");
+                }
+            }
+            return Ok(Resolution {
+                mode,
+                source: Source::Prompt,
+            });
+        }
+    }
+    Ok(default_resolution())
+}
+
+fn default_resolution() -> Resolution {
+    Resolution {
+        mode: ConfinementMode::Sandbox,
+        source: Source::Default,
+    }
+}
+
+/// Saves a mode the user just chose, preserving unrelated keys.
+pub fn persist(home: &Path, mode: ConfinementMode) -> Result<(), String> {
+    let mut doc = read_document(home)?;
+    doc.insert(CONFINEMENT_KEY.to_owned(), json!(mode.as_str()));
+    write_document(home, &doc)
+}
+
+/// One-line note so `Source::Default` is never silently applied.
+pub fn announce_default(resolution: &Resolution) {
+    if resolution.source != Source::Default {
+        return;
+    }
+    eprintln!(
+        "note: no confinement mode is configured — using `{}` (built-in default). \
+         Choose with `vikram-os config set confinement <none|sandbox|docker>`.",
+        resolution.mode.as_str()
+    );
+}
+
+fn interactive() -> bool {
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+fn non_empty_env(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// The one-time question: three modes, a plain-language warning, and the manual entry point.
+///
+/// Returns `Ok(None)` on end of input, so a pipe that closes early falls back to the default
+/// instead of hanging or looping forever.
+pub fn prompt(
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> std::io::Result<Option<ConfinementMode>> {
+    writeln!(
+        out,
+        "Vikram runs shell commands, git, tests, language servers, and MCP servers on this\n\
+         machine. Choose how those processes are confined:\n"
+    )?;
+    writeln!(
+        out,
+        "  1) sandbox  (recommended)\n\
+         \x20    Kernel-enforced: writes stay in the workspace, most of the rest of the\n\
+         \x20    filesystem is read-only or hidden, and network access is off unless a\n\
+         \x20    build profile needs it. Requires bubblewrap (`bwrap`) on Linux.\n"
+    )?;
+    writeln!(
+        out,
+        "  2) docker\n\
+         \x20    Every command runs in a container with its own root filesystem, dropped\n\
+         \x20    capabilities, no host docker socket, and no network.{}\n",
+        if DOCKER_IMPLEMENTED {
+            ""
+        } else {
+            " (not available in this build yet)"
+        }
+    )?;
+    writeln!(
+        out,
+        "  3) none\n\
+         \x20    No confinement. Commands run with your full user privileges: they can\n\
+         \x20    read ~/.ssh, your cloud credentials, and anything else you can read.\n"
+    )?;
+    writeln!(
+        out,
+        "Warning: with `none`, a mistaken or prompt-injected command can copy secrets out\n\
+         or delete files outside the project. Pick it only if you accept that risk.\n"
+    )?;
+    writeln!(
+        out,
+        "You can change this later with `vikram-os config set confinement <none|sandbox|docker>`.\n"
+    )?;
+
+    loop {
+        write!(
+            out,
+            "Confinement mode [1=sandbox, 2=docker, 3=none] (default 1): "
+        )?;
+        out.flush()?;
+        let Some(answer) = read_line(input)? else {
+            return Ok(None);
+        };
+        let choice = answer.trim().to_ascii_lowercase();
+        let mode = match choice.as_str() {
+            "" | "1" | "s" | "sandbox" => Some(ConfinementMode::Sandbox),
+            "2" | "d" | "docker" => Some(ConfinementMode::Docker),
+            "3" | "n" | "none" => Some(ConfinementMode::None),
+            _ => None,
+        };
+        match mode {
+            None => {
+                writeln!(
+                    out,
+                    "`{}` is not one of the three modes; enter 1, 2, 3, sandbox, docker, or none.",
+                    answer.trim()
+                )?;
+            }
+            Some(ConfinementMode::Docker) if !DOCKER_IMPLEMENTED => {
+                writeln!(
+                    out,
+                    "docker confinement is not implemented in this build yet; it would refuse \
+                     to run rather than fall back to the host. Choose sandbox for now."
+                )?;
+            }
+            Some(mode) if mode == ConfinementMode::None => {
+                writeln!(
+                    out,
+                    "\nThis disables the only technical boundary between the agent and your\n\
+                     files. Type `none` to confirm, or press Enter to go back:"
+                )?;
+                let Some(confirm) = read_line(input)? else {
+                    return Ok(None);
+                };
+                if confirm.trim().eq_ignore_ascii_case("none") {
+                    return Ok(Some(mode));
+                }
+                writeln!(out, "not confirmed — nothing changed.\n")?;
+            }
+            Some(mode) => return Ok(Some(mode)),
+        }
+    }
+}
+
+fn read_line(input: &mut dyn BufRead) -> std::io::Result<Option<String>> {
+    let mut line = String::new();
+    match input.read_line(&mut line) {
+        Ok(0) => Ok(None),
+        Ok(_) => Ok(Some(line)),
+        Err(err) => Err(err),
+    }
+}
+
+/// Entry point for `vikram-os init`.
+///
+/// Reports an existing choice instead of asking again, persists an explicit
+/// `--confinement`/`VIKRAM_CONFINEMENT` answer, and only asks when nothing is configured
+/// and a human is present.
+pub fn onboard(
+    flag: Option<&str>,
+    home: Option<&Path>,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<Resolution, String> {
+    if let Some(home) = home {
+        if let Some(mode) = configured_confinement(home)? {
+            writeln!(
+                out,
+                "\nconfinement: `{}` (from {}). Change it with \
+                 `vikram-os config set confinement <none|sandbox|docker>`.",
+                mode.as_str(),
+                Source::Config.label()
+            )
+            .map_err(|err| err.to_string())?;
+            return Ok(Resolution {
+                mode,
+                source: Source::Config,
+            });
+        }
+    }
+
+    // An explicit flag or environment value is an answer: save it so the next run inherits it.
+    let explicit = flag
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map(str::to_owned)
+        .or_else(|| non_empty_env(CONFINEMENT_ENV));
+    if let Some(raw) = explicit {
+        let mode = parse_confinement(&raw).map_err(|err| err.to_string())?;
+        ensure_supported(mode)?;
+        if let Some(home) = home {
+            persist(home, mode).map_err(|err| format!("failed saving confinement: {err}"))?;
+        }
+        writeln!(
+            out,
+            "\nconfinement: `{}` (saved to config.json). Change it with \
+             `vikram-os config set confinement <none|sandbox|docker>`.",
+            mode.as_str()
+        )
+        .map_err(|err| err.to_string())?;
+        return Ok(Resolution {
+            mode,
+            source: Source::Flag,
+        });
+    }
+
+    if interactive() {
+        if let Some(mode) = prompt(input, out).map_err(|err| err.to_string())? {
+            if let Some(home) = home {
+                persist(home, mode).map_err(|err| format!("failed saving confinement: {err}"))?;
+            }
+            writeln!(
+                out,
+                "\nconfinement: `{}` (saved to config.json). Change it with \
+                 `vikram-os config set confinement <none|sandbox|docker>`.",
+                mode.as_str()
+            )
+            .map_err(|err| err.to_string())?;
+            return Ok(Resolution {
+                mode,
+                source: Source::Prompt,
+            });
+        }
+    }
+
+    let resolution = default_resolution();
+    writeln!(
+        out,
+        "\nconfinement: `{}` (built-in default; nothing was saved because no terminal was \
+         available to ask). Set it with `vikram-os config set confinement <none|sandbox|docker>`.",
+        resolution.mode.as_str()
+    )
+    .map_err(|err| err.to_string())?;
+    Ok(resolution)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use tempfile::TempDir;
+
+    fn home_with(contents: &str) -> TempDir {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("config.json"), contents).unwrap();
+        dir
+    }
+
+    #[test]
+    fn missing_config_is_an_empty_document() {
+        let dir = TempDir::new().unwrap();
+        assert!(read_document(dir.path()).unwrap().is_empty());
+        assert_eq!(configured_confinement(dir.path()).unwrap(), None);
+    }
+
+    #[test]
+    fn setting_confinement_preserves_provider_keys() {
+        let dir = home_with(
+            r#"{
+                "provider": "anthropic",
+                "model": "claude-sonnet-4-20250514",
+                "unknown_future_key": {"nested": true}
+            }"#,
+        );
+        set(dir.path(), CONFINEMENT_KEY, "sandbox").unwrap();
+
+        let doc = read_document(dir.path()).unwrap();
+        assert_eq!(doc["confinement"], json!("sandbox"));
+        assert_eq!(doc["provider"], json!("anthropic"));
+        assert_eq!(doc["model"], json!("claude-sonnet-4-20250514"));
+        assert_eq!(doc["unknown_future_key"], json!({"nested": true}));
+    }
+
+    #[test]
+    fn setting_a_second_key_preserves_the_first() {
+        let dir = TempDir::new().unwrap();
+        set(dir.path(), CONFINEMENT_KEY, "none").unwrap();
+        set(dir.path(), SANDBOX_KEY, "off").unwrap();
+
+        let doc = read_document(dir.path()).unwrap();
+        assert_eq!(doc["confinement"], json!("none"));
+        assert_eq!(doc["sandbox"], json!("off"));
+    }
+
+    #[test]
+    fn unknown_settings_are_rejected_with_the_known_list() {
+        let dir = TempDir::new().unwrap();
+        let err = set(dir.path(), "confinment", "sandbox").unwrap_err();
+        assert!(err.contains("unknown setting `confinment`"), "{err}");
+        assert!(err.contains("confinement"), "{err}");
+    }
+
+    #[test]
+    fn config_file_is_private() {
+        let dir = TempDir::new().unwrap();
+        set(dir.path(), CONFINEMENT_KEY, "sandbox").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(config_path(dir.path()))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn a_typo_in_the_config_is_an_error_not_a_silent_default() {
+        let dir = home_with(r#"{"confinement": "sanbox"}"#);
+        let err = configured_confinement(dir.path()).unwrap_err();
+        assert!(err.contains("invalid `confinement`"), "{err}");
+        assert!(err.contains("config set confinement"), "{err}");
+
+        let err = resolve(None, Some(dir.path()), false).unwrap_err();
+        assert!(err.contains("invalid `confinement`"), "{err}");
+    }
+
+    #[test]
+    fn resolve_prefers_flag_then_env_then_config() {
+        let dir = home_with(r#"{"confinement": "none"}"#);
+        let from_env = resolve_with(None, Some("sandbox"), Some(dir.path()), false).unwrap();
+        assert_eq!(from_env.mode, ConfinementMode::Sandbox);
+        assert_eq!(from_env.source, Source::Env);
+
+        let from_flag =
+            resolve_with(Some("none"), Some("sandbox"), Some(dir.path()), false).unwrap();
+        assert_eq!(from_flag.mode, ConfinementMode::None);
+        assert_eq!(from_flag.source, Source::Flag);
+
+        let from_config = resolve_with(None, None, Some(dir.path()), false).unwrap();
+        assert_eq!(from_config.mode, ConfinementMode::None);
+        assert_eq!(from_config.source, Source::Config);
+    }
+
+    #[test]
+    fn an_invalid_environment_value_is_an_error_not_a_fallback() {
+        let dir = TempDir::new().unwrap();
+        let err = resolve_with(None, Some("yolo"), Some(dir.path()), false).unwrap_err();
+        assert!(err.contains("VIKRAM_CONFINEMENT"), "{err}");
+    }
+
+    #[test]
+    fn an_unconfigured_non_interactive_run_uses_the_safe_default() {
+        let dir = TempDir::new().unwrap();
+        let resolution = resolve(None, Some(dir.path()), false).unwrap();
+        assert_eq!(resolution.mode, ConfinementMode::Sandbox);
+        assert_eq!(resolution.source, Source::Default);
+        // Nothing was written: the next interactive run must still get the chance to ask.
+        assert!(!config_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn docker_is_refused_while_the_backend_is_missing() {
+        let dir = TempDir::new().unwrap();
+        let err = resolve(Some("docker"), Some(dir.path()), false).unwrap_err();
+        assert!(err.contains("not implemented"), "{err}");
+        let err = set(dir.path(), CONFINEMENT_KEY, "docker").unwrap_err();
+        assert!(err.contains("not implemented"), "{err}");
+    }
+
+    #[test]
+    fn prompt_accepts_numbers_words_and_the_default() {
+        for (input, expected) in [
+            ("\n", ConfinementMode::Sandbox),
+            ("1\n", ConfinementMode::Sandbox),
+            ("sandbox\n", ConfinementMode::Sandbox),
+            ("3\nnone\n", ConfinementMode::None),
+            ("none\nnone\n", ConfinementMode::None),
+        ] {
+            let mut input = Cursor::new(input.as_bytes().to_vec());
+            let mut out = Vec::new();
+            let mode = prompt(&mut input, &mut out).unwrap();
+            assert_eq!(mode, Some(expected), "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn prompt_says_none_is_unconfirmed_until_typed() {
+        let mut input = Cursor::new(b"3\nno\n1\n".to_vec());
+        let mut out = Vec::new();
+        let mode = prompt(&mut input, &mut out).unwrap();
+        assert_eq!(mode, Some(ConfinementMode::Sandbox));
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Type `none` to confirm"), "{text}");
+        assert!(text.contains("not confirmed"), "{text}");
+    }
+
+    #[test]
+    fn prompt_refuses_an_unavailable_docker_and_asks_again() {
+        let mut input = Cursor::new(b"2\n1\n".to_vec());
+        let mut out = Vec::new();
+        let mode = prompt(&mut input, &mut out).unwrap();
+        assert_eq!(mode, Some(ConfinementMode::Sandbox));
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("not implemented in this build"), "{text}");
+    }
+
+    #[test]
+    fn prompt_rejects_an_unknown_answer_without_leaving_the_question() {
+        let mut input = Cursor::new(b"maybe\n1\n".to_vec());
+        let mut out = Vec::new();
+        let mode = prompt(&mut input, &mut out).unwrap();
+        assert_eq!(mode, Some(ConfinementMode::Sandbox));
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("`maybe` is not one of the three modes"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn closed_input_returns_none_instead_of_hanging() {
+        let mut input = Cursor::new(Vec::new());
+        let mut out = Vec::new();
+        assert_eq!(prompt(&mut input, &mut out).unwrap(), None);
+    }
+
+    #[test]
+    fn onboard_reports_an_existing_choice_without_asking() {
+        let dir = home_with(r#"{"confinement": "sandbox"}"#);
+        let mut input = Cursor::new(Vec::new());
+        let mut out = Vec::new();
+        let resolution = onboard(None, Some(dir.path()), &mut input, &mut out).unwrap();
+        assert_eq!(resolution.source, Source::Config);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("confinement: `sandbox`"), "{text}");
+    }
+
+    #[test]
+    fn onboard_saves_an_explicit_flag() {
+        let dir = TempDir::new().unwrap();
+        let mut input = Cursor::new(Vec::new());
+        let mut out = Vec::new();
+        onboard(Some("none"), Some(dir.path()), &mut input, &mut out).unwrap();
+        assert_eq!(
+            configured_confinement(dir.path()).unwrap(),
+            Some(ConfinementMode::None)
+        );
+    }
+
+    #[test]
+    fn onboard_does_not_persist_a_default_when_no_terminal_exists() {
+        let dir = TempDir::new().unwrap();
+        let mut input = Cursor::new(Vec::new());
+        let mut out = Vec::new();
+        // Tests run without a TTY, so `onboard` must take the non-blocking branch.
+        let resolution = onboard(None, Some(dir.path()), &mut input, &mut out).unwrap();
+        assert_eq!(resolution.source, Source::Default);
+        assert!(!config_path(dir.path()).exists());
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("built-in default"), "{text}");
+    }
+}

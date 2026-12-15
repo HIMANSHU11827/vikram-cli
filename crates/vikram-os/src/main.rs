@@ -9,8 +9,7 @@ use vikram_loop::TurnPolicyConfig;
 use vikram_os::app::VikramOsApp;
 use vikram_os::commands;
 use vikram_os::runtime::{
-    AppRuntime, RuntimeOptions, effective_profile, parse_confinement, parse_sandbox_profile,
-    resolve_provider,
+    AppRuntime, RuntimeOptions, effective_profile, parse_sandbox_profile, resolve_provider,
 };
 use vikram_os::verify::CargoCheckRunner;
 use vikram_providers::vikram_home_dir;
@@ -36,9 +35,12 @@ struct Cli {
     #[arg(long, global = true, default_value = "strict")]
     sandbox: String,
 
-    /// Execution confinement: none | sandbox | docker.
-    #[arg(long, global = true, default_value = "sandbox")]
-    confinement: String,
+    /// Execution confinement: none | sandbox | docker. Overrides `$VIKRAM_HOME/config.json`.
+    ///
+    /// Omitted means "use the saved choice". If nothing is saved yet, the first run that
+    /// executes commands asks once and remembers the answer.
+    #[arg(long, global = true)]
+    confinement: Option<String>,
 
     /// Enable the `code.execute` Code Mode tool (runs model-written scripts).
     #[arg(long, global = true)]
@@ -249,6 +251,12 @@ enum Command {
         #[command(subcommand)]
         cmd: ApprovalsCommand,
     },
+
+    /// Read or change `$VIKRAM_HOME/config.json` (confinement mode, sandbox profile).
+    Config {
+        #[command(subcommand)]
+        cmd: ConfigCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -259,6 +267,24 @@ enum MemoryCommand {
     Search { query: String },
     /// Remove a MemFS file by relative path.
     Forget { target: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigCommand {
+    /// Print one setting.
+    Get {
+        /// `confinement` or `sandbox`.
+        key: String,
+    },
+    /// Change one setting, e.g. `config set confinement sandbox`.
+    Set {
+        /// `confinement` or `sandbox`.
+        key: String,
+        /// `none|sandbox|docker` for confinement, `off|build|strict` for sandbox.
+        value: String,
+    },
+    /// List every setting stored in `config.json`.
+    List,
 }
 
 #[derive(Debug, Subcommand)]
@@ -504,10 +530,22 @@ async fn main() {
         .clone()
         .unwrap_or_else(|| cli.workspace.join(".vikram"));
 
-    let confinement = match parse_confinement(&cli.confinement) {
-        Ok(mode) => mode,
-        Err(err) => exit_with(err),
-    };
+    let command = cli.command.unwrap_or(Command::Tui);
+
+    // Confinement is a setting, not a flag default: a user who never chose a mode gets
+    // asked once (when a terminal is present) and the answer is remembered.
+    let home = vikram_home_dir();
+    let runs_agent = runs_agent_commands(&command);
+    let resolution =
+        match vikram_os::settings::resolve(cli.confinement.as_deref(), home.as_deref(), runs_agent)
+        {
+            Ok(resolution) => resolution,
+            Err(err) => exit_with(vikram_os::OsError::Config(err)),
+        };
+    let confinement = resolution.mode;
+    if runs_agent {
+        vikram_os::settings::announce_default(&resolution);
+    }
     let requested_profile = match parse_sandbox_profile(&cli.sandbox) {
         Ok(profile) => profile,
         Err(err) => exit_with(err),
@@ -522,7 +560,6 @@ async fn main() {
              reach the network and the rest of $HOME"
         );
     }
-    let command = cli.command.unwrap_or(Command::Tui);
 
     match command {
         Command::Tui => {
@@ -789,6 +826,31 @@ async fn main() {
             if let Err(err) = commands::init(&target) {
                 exit_with(err);
             }
+            let mut stdin = std::io::stdin().lock();
+            let mut stdout = std::io::stdout().lock();
+            if let Err(err) = vikram_os::settings::onboard(
+                cli.confinement.as_deref(),
+                home.as_deref(),
+                &mut stdin,
+                &mut stdout,
+            ) {
+                exit_with(vikram_os::OsError::Config(err));
+            }
+        }
+        Command::Config { cmd } => {
+            let Some(home) = home.as_deref() else {
+                exit_with(vikram_os::OsError::Config(
+                    "cannot determine VIKRAM_HOME directory; set VIKRAM_HOME".to_owned(),
+                ));
+            };
+            let result = match cmd {
+                ConfigCommand::Get { key } => commands::config_get(home, &key),
+                ConfigCommand::Set { key, value } => commands::config_set(home, &key, &value),
+                ConfigCommand::List => commands::config_list(home),
+            };
+            if let Err(err) = result {
+                exit_with(err);
+            }
         }
         Command::Completions { shell } => {
             commands::completions(shell, &mut Cli::command());
@@ -1046,6 +1108,7 @@ async fn main() {
                 }
                 Command::Provider { .. }
                 | Command::Init { .. }
+                | Command::Config { .. }
                 | Command::Completions { .. }
                 | Command::Memory { .. }
                 | Command::Approvals { .. }
@@ -1062,6 +1125,27 @@ async fn main() {
             }
         }
     }
+}
+
+/// Commands that execute model-chosen commands on this machine.
+///
+/// Only these may ask the one-time confinement question: only they depend on the answer, and
+/// prompting during `config`/`doctor` would be noise.
+fn runs_agent_commands(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Tui
+            | Command::Run { .. }
+            | Command::Chat { .. }
+            | Command::Subagent { .. }
+            | Command::Bot { .. }
+            | Command::Hive { .. }
+            | Command::Presence { .. }
+            | Command::Dream { .. }
+            | Command::Serve { .. }
+            | Command::Web { .. }
+            | Command::Acp
+    )
 }
 
 fn exit_with(err: vikram_os::OsError) -> ! {

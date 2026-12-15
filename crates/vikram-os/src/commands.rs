@@ -50,6 +50,7 @@ use crate::extensions::{discover_skills, load_verified_plugins};
 use crate::mcp_client::load_mcp_configs;
 use crate::render::{EventPump, EventRenderer};
 use crate::runtime::{AppRuntime, OsError, Result};
+use crate::settings;
 use crate::verify::CargoCheckRunner;
 
 /// Upper bound for a single one-shot `run` invocation, including all tool round-trips.
@@ -920,6 +921,7 @@ pub async fn subagent(
             app.store.clone(),
             app.bus.clone(),
             app.belief.clone(),
+            app.sandbox_profile,
             CancellationToken::new(),
         )
         .await?;
@@ -1045,6 +1047,7 @@ pub async fn bot_run(
             app.store.clone(),
             app.bus.clone(),
             app.belief.clone(),
+            app.sandbox_profile,
             CancellationToken::new(),
         )
         .await?;
@@ -1243,6 +1246,7 @@ pub async fn hive_run(
             app.bus.clone(),
             app.belief.clone(),
             check.as_ref(),
+            app.sandbox_profile,
             CancellationToken::new(),
         )
         .await?;
@@ -2260,6 +2264,71 @@ pub fn provider_use(id: &str, model: Option<&str>) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Prints one setting from `$VIKRAM_HOME/config.json`.
+pub fn config_get(home: &Path, key: &str) -> Result<()> {
+    let key = key.trim();
+    match settings::get(home, key).map_err(OsError::Config)? {
+        Some(value) => {
+            println!("{key} = {}", render_setting(&value));
+            Ok(())
+        }
+        None => Err(OsError::Config(format!(
+            "`{key}` is not set in {} (known settings: {})",
+            settings::config_path(home).display(),
+            settings::KNOWN_KEYS.join(", ")
+        ))),
+    }
+}
+
+/// Writes one setting, preserving every key this command does not own.
+pub fn config_set(home: &Path, key: &str, value: &str) -> Result<()> {
+    let key = key.trim();
+    let written = settings::set(home, key, value).map_err(OsError::Config)?;
+    println!(
+        "{key} = {}\n  saved to {}",
+        render_setting(&written),
+        settings::config_path(home).display()
+    );
+    if key == settings::CONFINEMENT_KEY {
+        if written.as_str() == Some("none") {
+            println!(
+                "  warning: confinement disabled — every command will run with your full \
+                 user privileges and can reach the network and the rest of $HOME"
+            );
+        }
+        println!("  takes effect on the next run");
+    }
+    Ok(())
+}
+
+/// Lists every setting stored in `config.json`, sorted by key.
+pub fn config_list(home: &Path) -> Result<()> {
+    let entries = settings::entries(home).map_err(OsError::Config)?;
+    if entries.is_empty() {
+        println!("no settings in {}", settings::config_path(home).display());
+    }
+    for (key, value) in &entries {
+        println!("{key} = {}", render_setting(value));
+    }
+    if !entries
+        .iter()
+        .any(|(key, _)| key == settings::CONFINEMENT_KEY)
+    {
+        println!(
+            "note: `confinement` is unset — the first interactive run asks once, and \
+             non-interactive runs use the built-in `sandbox` default"
+        );
+    }
+    Ok(())
+}
+
+fn render_setting(value: &serde_json::Value) -> String {
+    value
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| value.to_string())
 }
 
 pub async fn provider_models(id: Option<&str>) -> Result<()> {

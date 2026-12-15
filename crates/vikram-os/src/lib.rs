@@ -12,6 +12,7 @@ pub mod mcp_client;
 pub mod memory_tools;
 pub mod render;
 pub mod runtime;
+pub mod settings;
 pub mod verify;
 
 pub use app::VikramOsApp;
