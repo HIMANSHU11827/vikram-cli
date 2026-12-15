@@ -122,3 +122,45 @@ cargo test -p vikram-kernel -p vikram-loop -p vikram-providers -p vikram-tools -
 cargo fmt -p vikram-tools -p vikram-tui-v2 -- --check
 cargo clippy -p vikram-os --all-targets -- -D warnings
 ```
+
+## Command Map & Run Environments (inventory — check before inventing commands)
+
+### Binaries and commands
+
+- **New binary `vikram-os`** (`crates/vikram-os/src/main.rs`): `tui`, `doctor` (must work
+  without provider credentials), `run`, `chat`, `subagent`, `bot`, `hive`, `presence`,
+  `dream`, `serve`, `web`, `acp`, `cron`, `init`, `completions`, plus subcommand groups
+  `provider` (add/use/remove/auth/models/list), `memory` (list/search/forget),
+  `approvals` (list/clear/revoke), `skills`, `plugins`, `mcp`, `usage`, `undo`.
+- **Legacy binary `vikram`** (`crates/vikram-cli`): still built by `Dockerfile`,
+  `install.sh`/`install.ps1`, and `.github/workflows/release.yml`. Update all three only in
+  the Phase 3 wave that removes `vikram-cli` (`-p vikram-cli` → `-p vikram-os`).
+- **Repo/CI commands** (`.github/workflows/ci.yml` is the contract): `cargo fmt --all --
+  --check`, `cargo clippy --workspace --all-targets --all-features`,
+  `cargo test --workspace --all-targets --exclude wavo`, `cargo doc --workspace --no-deps`,
+  `cargo check --workspace`, `cargo build --workspace --locked`. Scripts: `scripts/mock-openai.py`
+  (fake provider for `vikram-os run` smoke tests), `scripts/gateway-fidelity.sh`,
+  `scripts/voice-smoke.sh` (legacy surfaces).
+- **OpenCode harness (this project):** local-only full-access `opencode.jsonc` (gitignored,
+  never commit); ECC specialized sub-agents for parallel lanes (`planner`, `rust-reviewer`,
+  `security-reviewer`, `tdd-guide`, `code-reviewer`, etc. — read-only unless given disjoint
+  files); this `AGENTS.md` is the persistent memory — update it in the same commit whenever a
+  standing rule or verified state changes.
+
+### Run environments — pick the right one, never improvise paid cloud
+
+1. **Host native (default):** `cargo run -p vikram-os -- <command>` in this repo; state in
+   `VIKRAM_HOME` (default `~/.vikram`). Use a temp `VIKRAM_HOME` for smoke tests.
+2. **Vikram's own sandbox** (`crates/vikram-sandbox`, used by v2 tools at runtime — it does
+   not sandbox the OpenCode agent itself): profiles `Off` / `Build` (toolchain + target
+   writable) / `Strict` (default; workspace writable, network unshared, `$HOME` hidden).
+   Policy decides *whether* a command may run; the sandbox shrinks what it can reach.
+3. **Docker (local, verified available):** `Dockerfile` is multi-stage (rust 1.89 → debian
+   slim, non-root `vikram` user, `VIKRAM_HOME=/data/vikram` volume, healthcheck via
+   `--version`); `docker compose` mounts `./:/workspace` with a tty — headless use:
+   `docker compose run --rm vikram chat "..."`. Note: the image still builds the **legacy**
+   `vikram` binary until the Phase 3 wave switches it to `vikram-os`.
+4. **Cloud = GitHub Actions only** (`ci.yml`, `release.yml` on branch pushes). There is **no**
+   standing authorization to provision paid cloud servers, buy services, or spend money —
+   never do that without the user's explicit instruction. Free CI on the v2 branch is the
+   cloud path.
