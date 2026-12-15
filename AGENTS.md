@@ -231,6 +231,73 @@ every time, before redesigning — never invent from imagination:
 4. Record every comparison's conclusion in this file (or `docs/v2/`) with sources, in the same
    commit as the implementation. External comparisons must cite real docs/code, never memory.
 
+## Comparison Findings — Hermes, Sandbox, Features (verified sub-agent reports)
+
+- **Hermes = NousResearch/hermes-agent** (verified from official repo/docs fetched by the
+  research sub-agent; live-main docs, not version-pinned — treat as directional). Hermes:
+  huge command surface (profiles, session lifecycle browse/export/prune/branch/rewind/handoff,
+  skills hub+audit+curator, kanban boards, 25+ messaging platforms, `config`/`secrets`,
+  `doctor`/`usage`/`backup`/`update`), `delegate_task` subagents, gateway-owned sessions.
+  **Sandbox contrast is the key lesson:** Hermes' own SECURITY.md says only the OS is a real
+  boundary vs an adversarial LLM — default local runs as host user with approval heuristics
+  (smart/manual/off) + a hardline blocklist even under YOLO; containers skip command checks;
+  whole-process Docker/OpenShell is the recommended posture. Copy-worthy Hermes ideas:
+  deny-glob floor, per-context deny defaults for unattended runs, env name-filtering, SSRF
+  guard with redirect re-validation, pairing/allowlists, session lifecycle + skills hub.
+  Vikram-stronger-by-design (not yet by proof — Gates #1/#6/#7/#8 stay open): default Strict
+  OS sandbox, per-caller capability leases, signed Wasm plugins, hive verified-merge integrator.
+- **Sandbox comparison (ours vs OpenCode, from fetched opencode.ai/docs/permissions+config):**
+  OpenCode has **no OS sandbox** — shell runs with full host authority, protection is
+  permission rules/approvals only (last-match-wins, pattern-scoped approvals — copy that UX).
+  Ours regressed vs the old code: old = policy fail-closed + sandbox fail-open-but-loud
+  (notice in tool output, doctor warns, git env-scrubbed); new v2 = bash_ast fail-closed +
+  sandbox fail-open-*and-quiet* + more unsandboxed spawners (most git tools,
+  `CargoCheckRunner` incl. workspace `.vikram/verify.json`, MCP stdio spawn). Redesign order:
+  P0 enforce-or-refuse + env scrub at tool layer + route every spawner through the gate;
+  P1 pattern-scoped approvals + ordered rule engine (floor stays ours) + decouple lease
+  network from sandbox profile + per-command `escalate`; P2 workspace-trust gate, doctor/
+  `sandbox rules|env` parity, cache detection once. Keep our sandbox as backstop; adopt
+  OpenCode's approval UX, not its host-authority shell.
+- **Commands comparison (old 58 verbs vs new 23 vs OpenCode — from fetched opencode.ai/docs):**
+  New-better: runnable `bot`, `subagent`, hive task-graph `run`, `presence`, `dream`, `serve`,
+  one `provider` group, `undo` name, `mcp call`, signed-Wasm `plugins init/verify`,
+  `--sandbox/--data-dir/--allow-code-mode` globals. Biggest gaps: **no `sessions` CLI at all**,
+  no CLI `steer`, `run`/`chat` missing script parity (`--json/--session/--continue/--file/
+  --verify-command`/stdin), `doctor` exits 1 without a provider and has no `--dry-run`,
+  `run` timeout returns `Ok` (false pass), custom commands not expanded in the `chat` REPL,
+  no `sandbox rules|env` inspect verb, no `config` group. OpenCode model worth borrowing:
+  `session list/delete/export/import`, ` auth`, `stats`, `debug paths`, action-ID palette,
+  file commands with `agent/model/subagent` fields. Order: finish collapsing split-brain
+  (doctor/info commands via optional-provider `VikramOsApp`) → fix doctor/run exit semantics →
+  `sessions` CLI → run flags → chat slash/help + custom-command expansion. Do **NOT** copy
+  OpenCode's always-on shared service/`pair --remote`, `!shell` blocks in custom commands,
+  custom-overrides-builtin, allow-`*` defaults, raw `api` verb, or npm plugin installs —
+  each breaks our deny-first/lease/kernel-submission security model.
+- **Loop comparison (old `vikram-runtime` vs new `vikram-loop`):** old = single-owner
+  sequential ReAct in a monolithic `run_turn` god-struct, tools after stream ends in conflict
+  lanes, poll-based cancel (250 ms stream pass / 50 ms watcher), 5 stop gates with per-gate
+  budgets, journal-replay persistence. New = session-actor explicit `StepTransition` state
+  machine, **mid-stream** tool execution with lane gates + sibling shell abort, token-based
+  out-of-band interrupt (zero polling), `PromptCacheGuard`, tiered LCM compaction, 4 stop
+  gates with one shared budget, whole-transcript snapshot persistence. **Keep the new loop**
+  (user decision). Proven bugs to fix test-first, small commits (loop caution applies):
+  **B1** skipped verification counts as a verified pass (same as H1 — fix first);
+  **B2** `turn_timeout` is only checked at loop top, so a stalled provider stream hangs a turn
+  forever (add a stream-silence timeout like the old watchdog);
+  **B3** one unparseable tool call fails the whole turn and loses the round (add a
+  `ToolCallRejected` event like the old loop: answer that one call with an error, keep siblings).
+  Uncertain — characterize with tests before any change: approval waits have no timeout,
+  epoch fencing unenforced, queue backpressures at 64 and is non-durable, thinking text is
+  ephemeral (no Anthropic signatures). Intentional keeps: mid-stream execution, sibling abort,
+  actor interrupt, `max_steps` as hard wall, deterministic summarizer, effect-log replay.
+- **Features have vs missing (evidence-based inventory):** have/partial core is real (74 tools,
+  kernel/loop, hive integrator, cron, MCP client+server, inbound webhooks, codeindex reuse).
+  Missing/partial priorities: voice (missing), desktop/companion (missing), outbound gateway
+  platforms (23 of 28 lost, inbound only), evolution/learning (partial — Dreamer only),
+  sessions CLI + users/profiles/entities (missing), skills install/trust (partial), packaging
+  still ships legacy `vikram` not `vikram-os`. Top-10 implement list lives in the feature
+  inventory report; security items #1–#3 there are the same Gates above — do those first.
+
 ## Quality Gate (from rust review of `706ec23` — verdict was BLOCK)
 
 Fix before merge-readiness, in order: **H1** skipped verification must not count as a verified
@@ -251,3 +318,8 @@ do **not** revert, simplify, or restructure loop semantics casually while compar
 old loop. Treat old-vs-new loop differences as *intended until proven broken*: any loop change
 needs a failing-test-first reproduction, all `vikram-loop` integration tests green after, and
 a small single-purpose commit. When in doubt, leave the loop alone and report the concern.
+**User decision:** use the NEW redesign loop (`vikram-loop`) in hive and bots — not the old
+runtime loop. Bot/hive/subagent tools already execute via `execute_agent_turn` → `run_turn`;
+the CLI `subagent` / `bot run` / `hive run` paths now use full `VikramOsApp` wiring (full
+registry incl. bot/hive/memory/cron/MCP/ask-user tools, coordinator, hooks, verify runner)
+instead of the lean `AppRuntime` registry. Loop *shape* changes still need the caution above.
