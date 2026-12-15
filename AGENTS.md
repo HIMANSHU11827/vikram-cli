@@ -243,3 +243,11 @@ merged/completed for zero integrated changes and `hive run` CLI must exit non-ze
 **H5** collapse dual runtime wiring (same issue as Phase 2 unify). Scoped `cargo fmt` is done;
 browser TLS `.expect` fallback (like `web.rs`) and `wait_until_loaded` timeout errors are the
 next quick wins — do them with H2.
+
+**Loop-change caution (standing user instruction):** the agent loop was intentionally
+redesigned in v2 (6-stage `TurnLoop`, `SessionCoordinator` actor, `StreamingToolExecutor`
+sibling-abort, `PromptCacheGuard`, evidence-gated `StopChain`). That design is deliberate —
+do **not** revert, simplify, or restructure loop semantics casually while comparing with the
+old loop. Treat old-vs-new loop differences as *intended until proven broken*: any loop change
+needs a failing-test-first reproduction, all `vikram-loop` integration tests green after, and
+a small single-purpose commit. When in doubt, leave the loop alone and report the concern.
