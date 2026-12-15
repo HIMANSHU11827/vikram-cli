@@ -542,7 +542,7 @@ async fn main() {
                 sandbox,
                 cli.allow_code_mode,
                 TurnPolicyConfig::default(),
-                Some(std::sync::Arc::new(CargoCheckRunner::new())),
+                Some(std::sync::Arc::new(CargoCheckRunner::new(sandbox))),
             )
             .await
             {
@@ -582,7 +582,7 @@ async fn main() {
                 cli.allow_code_mode,
                 TurnPolicyConfig::default(),
                 (!no_verify).then(|| {
-                    std::sync::Arc::new(CargoCheckRunner::new())
+                    std::sync::Arc::new(CargoCheckRunner::new(sandbox))
                         as std::sync::Arc<dyn vikram_loop::VerifyRunner>
                 }),
             )
@@ -620,7 +620,7 @@ async fn main() {
                 sandbox,
                 cli.allow_code_mode,
                 TurnPolicyConfig::default(),
-                Some(std::sync::Arc::new(CargoCheckRunner::new())),
+                Some(std::sync::Arc::new(CargoCheckRunner::new(sandbox))),
             )
             .await
             {
@@ -649,7 +649,7 @@ async fn main() {
                 sandbox,
                 cli.allow_code_mode,
                 TurnPolicyConfig::default(),
-                Some(std::sync::Arc::new(CargoCheckRunner::new())),
+                Some(std::sync::Arc::new(CargoCheckRunner::new(sandbox))),
             )
             .await
             {
@@ -678,7 +678,7 @@ async fn main() {
                 sandbox,
                 cli.allow_code_mode,
                 TurnPolicyConfig::default(),
-                Some(std::sync::Arc::new(CargoCheckRunner::new())),
+                Some(std::sync::Arc::new(CargoCheckRunner::new(sandbox))),
             )
             .await
             {
@@ -707,7 +707,7 @@ async fn main() {
                 sandbox,
                 cli.allow_code_mode,
                 TurnPolicyConfig::default(),
-                Some(std::sync::Arc::new(CargoCheckRunner::new())),
+                Some(std::sync::Arc::new(CargoCheckRunner::new(sandbox))),
             )
             .await
             {
@@ -738,7 +738,7 @@ async fn main() {
                 sandbox,
                 cli.allow_code_mode,
                 TurnPolicyConfig::default(),
-                Some(std::sync::Arc::new(CargoCheckRunner::new())),
+                Some(std::sync::Arc::new(CargoCheckRunner::new(sandbox))),
             )
             .await
             {
@@ -857,7 +857,7 @@ async fn main() {
                     sandbox,
                     cli.allow_code_mode,
                     TurnPolicyConfig::default(),
-                    Some(std::sync::Arc::new(CargoCheckRunner::new())),
+                    Some(std::sync::Arc::new(CargoCheckRunner::new(sandbox))),
                 )
                 .await
                 {

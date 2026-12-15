@@ -91,7 +91,7 @@ impl VikramOsApp {
             sandbox_profile,
             false,
             TurnPolicyConfig::default(),
-            Some(Arc::new(CargoCheckRunner::new())),
+            Some(Arc::new(CargoCheckRunner::new(sandbox_profile))),
         )
         .await
     }

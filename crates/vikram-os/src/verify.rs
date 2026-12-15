@@ -9,6 +9,7 @@ use serde::Deserialize;
 use tokio::process::Command;
 use vikram_hive::WorkspaceCheck;
 use vikram_loop::{LoopError, VerifyResult, VerifyRunner};
+use vikram_sandbox::{Sandbox, SandboxProfile};
 
 /// Default wall-clock budget for one verification invocation.
 pub const VERIFY_TIMEOUT: Duration = Duration::from_secs(600);
@@ -24,12 +25,17 @@ struct CustomVerifyConfig {
 /// TypeScript `tsc --noEmit`, Python `py_compile`, and Go `go vet`).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CargoCheckRunner {
+    sandbox_profile: SandboxProfile,
     pub timeout: Option<Duration>,
 }
 
 impl CargoCheckRunner {
-    pub fn new() -> Self {
-        Self { timeout: None }
+    /// Creates a verifier whose commands run under `sandbox_profile`.
+    pub fn new(sandbox_profile: SandboxProfile) -> Self {
+        Self {
+            sandbox_profile,
+            timeout: None,
+        }
     }
 
     fn budget(&self) -> Duration {
@@ -58,6 +64,7 @@ impl VerifyRunner for CargoCheckRunner {
                 workspace_root,
                 &custom.command,
                 &arg_refs,
+                self.sandbox_profile,
                 self.budget(),
                 &custom.command,
             )
@@ -73,7 +80,7 @@ impl VerifyRunner for CargoCheckRunner {
         };
 
         if has_ext(&["rs", "toml"]) && workspace_root.join("Cargo.toml").exists() {
-            return Ok(run_cargo_check(workspace_root, self.budget()).await);
+            return Ok(run_cargo_check(workspace_root, self.sandbox_profile, self.budget()).await);
         }
 
         if has_ext(&["ts", "tsx"])
@@ -84,6 +91,7 @@ impl VerifyRunner for CargoCheckRunner {
                 workspace_root,
                 "npx",
                 &["--no-install", "tsc", "--noEmit"],
+                self.sandbox_profile,
                 self.budget(),
                 "tsc --noEmit",
             )
@@ -107,6 +115,7 @@ impl VerifyRunner for CargoCheckRunner {
                 workspace_root,
                 "python3",
                 &args,
+                self.sandbox_profile,
                 self.budget(),
                 "python3 py_compile",
             )
@@ -118,6 +127,7 @@ impl VerifyRunner for CargoCheckRunner {
                 workspace_root,
                 "go",
                 &["vet", "./..."],
+                self.sandbox_profile,
                 self.budget(),
                 "go vet",
             )
@@ -144,33 +154,85 @@ impl WorkspaceCheck for CargoCheckRunner {
                 repo_root,
                 &custom.command,
                 &arg_refs,
+                self.sandbox_profile,
                 self.budget(),
                 &custom.command,
             )
             .await
         } else if repo_root.join("Cargo.toml").exists() {
-            run_cargo_check(repo_root, self.budget()).await
+            run_cargo_check(repo_root, self.sandbox_profile, self.budget()).await
         } else if repo_root.join("tsconfig.json").exists() && which_exists("npx") {
             run_verify_cmd(
                 repo_root,
                 "npx",
                 &["--no-install", "tsc", "--noEmit"],
+                self.sandbox_profile,
                 self.budget(),
                 "tsc --noEmit",
             )
             .await
         } else if repo_root.join("go.mod").exists() && which_exists("go") {
-            run_verify_cmd(repo_root, "go", &["vet", "./..."], self.budget(), "go vet").await
+            run_verify_cmd(
+                repo_root,
+                "go",
+                &["vet", "./..."],
+                self.sandbox_profile,
+                self.budget(),
+                "go vet",
+            )
+            .await
         } else {
             return Ok(());
         };
 
-        if result.passed {
+        if result.passed && !result.skipped {
             Ok(())
+        } else if result.passed {
+            // A skipped check means no checker produced a verdict. Reporting the merge as
+            // verified in that case is exactly the false pass this gate exists to prevent.
+            Err(format!("workspace check skipped: {}", result.summary))
         } else {
             Err(result.summary)
         }
     }
+}
+
+/// Why `program` cannot produce a real verdict under `sandbox`, if it cannot.
+///
+/// Refusing before the spawn matters: a hidden toolchain fails inside bwrap with
+/// `execvp: No such file or directory`, which the loop reports as a verification failure and
+/// tries to "fix" by editing code that was never the problem.
+fn refusal(
+    sandbox: &Sandbox,
+    profile: SandboxProfile,
+    workspace_root: &Path,
+    program: &str,
+) -> Option<String> {
+    if profile == SandboxProfile::Off {
+        return None;
+    }
+    const HINT: &str = "rerun with `--sandbox build` (or `--sandbox off`) to verify builds";
+    // Rustup and the Go toolchain keep the compiler, the registry cache and the build cache
+    // under `$HOME`; `Strict` replaces `$HOME` with an empty tmpfs and unshares the network.
+    if profile == SandboxProfile::Strict && matches!(program, "cargo" | "rustc" | "go") {
+        return Some(format!(
+            "refused: the `{program}` toolchain and its caches live under $HOME, which the \
+             `{}` sandbox hides and cannot reach the network; {HINT}",
+            profile.as_str()
+        ));
+    }
+    let resolved = std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join(program))
+            .find(|candidate| candidate.is_file())
+    })?;
+    (!sandbox.rules_for(workspace_root).allows_read(&resolved)).then(|| {
+        format!(
+            "refused: `{program}` resolves to {}, which the `{}` sandbox hides; {HINT}",
+            resolved.display(),
+            profile.as_str()
+        )
+    })
 }
 
 fn load_custom_verify(workspace_root: &Path) -> Option<CustomVerifyConfig> {
@@ -184,11 +246,16 @@ fn which_exists(bin: &str) -> bool {
         .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file()))
 }
 
-async fn run_cargo_check(workspace_root: &Path, timeout: Duration) -> VerifyResult {
+async fn run_cargo_check(
+    workspace_root: &Path,
+    sandbox_profile: SandboxProfile,
+    timeout: Duration,
+) -> VerifyResult {
     run_verify_cmd(
         workspace_root,
         "cargo",
         &["check", "--quiet"],
+        sandbox_profile,
         timeout,
         "cargo check",
     )
@@ -199,14 +266,31 @@ async fn run_verify_cmd(
     workspace_root: &Path,
     program: &str,
     args: &[&str],
+    sandbox_profile: SandboxProfile,
     timeout: Duration,
     label: &str,
 ) -> VerifyResult {
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .current_dir(workspace_root)
-        .kill_on_drop(true);
+    let sandbox =
+        Sandbox::detect_with_profile(sandbox_profile, sandbox_profile.wants_network(), Vec::new());
+    if let Some(reason) = refusal(&sandbox, sandbox_profile, workspace_root, program) {
+        return VerifyResult {
+            passed: true,
+            skipped: true,
+            summary: format!("{label} {reason}"),
+        };
+    }
+    let mut std_command = std::process::Command::new(program);
+    std_command.args(args).current_dir(workspace_root);
+    if let Err(err) = sandbox.wrap_command_enforced(&mut std_command, workspace_root) {
+        return VerifyResult {
+            passed: false,
+            skipped: false,
+            summary: format!("{label} refused: confinement unavailable ({err})"),
+        };
+    }
+    sandbox.apply_scrubbed_env(&mut std_command, workspace_root);
+    let mut command = Command::from(std_command);
+    command.kill_on_drop(true);
 
     let outcome = tokio::time::timeout(timeout, command.output()).await;
 
@@ -275,7 +359,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_edits_pass_without_spawning_cargo() {
-        let runner = CargoCheckRunner::new();
+        let runner = CargoCheckRunner::new(SandboxProfile::Off);
         let result = VerifyRunner::verify(&runner, Path::new("/nonexistent-workspace"), &[])
             .await
             .unwrap();
@@ -286,7 +370,7 @@ mod tests {
 
     #[tokio::test]
     async fn non_rust_edits_skip_cargo() {
-        let runner = CargoCheckRunner::new();
+        let runner = CargoCheckRunner::new(SandboxProfile::Off);
         let dir = tempfile::TempDir::new().unwrap();
         let result = VerifyRunner::verify(&runner, dir.path(), &[dir.path().join("README.md")])
             .await
@@ -298,7 +382,7 @@ mod tests {
 
     #[tokio::test]
     async fn python_edits_verify_syntax_pass_and_fail() {
-        let runner = CargoCheckRunner::new();
+        let runner = CargoCheckRunner::new(SandboxProfile::Off);
         let dir = tempfile::TempDir::new().unwrap();
         let py_file = dir.path().join("ok.py");
         std::fs::write(&py_file, "def add(a, b):\n    return a + b\n").unwrap();
@@ -322,7 +406,7 @@ mod tests {
 
     #[tokio::test]
     async fn custom_verify_json_runs_configured_command() {
-        let runner = CargoCheckRunner::new();
+        let runner = CargoCheckRunner::new(SandboxProfile::Off);
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::create_dir_all(dir.path().join(".vikram")).unwrap();
         std::fs::write(
@@ -336,5 +420,58 @@ mod tests {
             .unwrap();
         assert!(res.passed, "unexpected failure: {}", res.summary);
         assert!(res.summary.contains("passed"));
+    }
+
+    #[test]
+    fn strict_refuses_the_rust_toolchain_and_names_the_way_out() {
+        let sandbox = Sandbox::detect_with_profile(SandboxProfile::Strict, false, Vec::new());
+        let reason = refusal(&sandbox, SandboxProfile::Strict, Path::new("/ws"), "cargo")
+            .expect("strict must refuse");
+        assert!(reason.contains("--sandbox build"), "got: {reason}");
+    }
+
+    #[test]
+    fn build_and_off_profiles_allow_the_rust_toolchain() {
+        for profile in [SandboxProfile::Build, SandboxProfile::Off] {
+            let sandbox =
+                Sandbox::detect_with_profile(profile, profile.wants_network(), Vec::new());
+            let reason = refusal(&sandbox, profile, Path::new("/ws"), "cargo");
+            assert!(
+                reason.is_none(),
+                "{profile:?} must allow cargo verification: {reason:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_rust_verification_skips_instead_of_failing_the_edit() {
+        let runner = CargoCheckRunner::new(SandboxProfile::Strict);
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        let file = dir.path().join("lib.rs");
+        std::fs::write(&file, "pub fn ok() {}\n").unwrap();
+
+        let result = VerifyRunner::verify(&runner, dir.path(), std::slice::from_ref(&file))
+            .await
+            .unwrap();
+        assert!(result.skipped, "a refused check must not claim to have run");
+        assert!(
+            result.summary.contains("--sandbox build"),
+            "got: {}",
+            result.summary
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_check_fails_closed_when_the_profile_cannot_verify() {
+        let check = CargoCheckRunner::new(SandboxProfile::Strict);
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+
+        let err = WorkspaceCheck::verify(&check, dir.path())
+            .await
+            .expect_err("a merge must never pass on a check that did not run");
+        assert!(err.contains("skipped"), "got: {err}");
+        assert!(err.contains("--sandbox build"), "got: {err}");
     }
 }

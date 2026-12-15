@@ -64,10 +64,6 @@ const PENDING_GATE: &[(&str, &str)] = &[
         "stdio spawn happens before the tool layer's sandbox",
     ),
     (
-        "crates/vikram-os/src/verify.rs::run_verify_cmd",
-        "CargoCheckRunner is constructed without a sandbox profile",
-    ),
-    (
         "crates/vikram-tools/src/browser.rs::spawn_browser_session",
         "Chromium needs the host display/DBus session; SandboxRules cannot bind those sockets yet",
     ),

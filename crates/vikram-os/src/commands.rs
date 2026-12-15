@@ -596,8 +596,10 @@ pub async fn run_app_prompt_with_images(
         max_steps,
         ..TurnPolicyConfig::default()
     };
-    let verify: Option<std::sync::Arc<dyn VerifyRunner>> = with_verify
-        .then(|| std::sync::Arc::new(CargoCheckRunner::new()) as std::sync::Arc<dyn VerifyRunner>);
+    let verify: Option<std::sync::Arc<dyn VerifyRunner>> = with_verify.then(|| {
+        std::sync::Arc::new(CargoCheckRunner::new(app.sandbox_profile))
+            as std::sync::Arc<dyn VerifyRunner>
+    });
     let coord = app.coordinator_with(policy, verify);
 
     let session_id = new_session_id("run");
@@ -658,8 +660,9 @@ pub async fn run_prompt(
         max_steps,
         ..TurnPolicyConfig::default()
     };
-    let verify: Option<std::sync::Arc<dyn VerifyRunner>> = with_verify
-        .then(|| std::sync::Arc::new(CargoCheckRunner::new()) as std::sync::Arc<dyn VerifyRunner>);
+    let verify: Option<std::sync::Arc<dyn VerifyRunner>> = with_verify.then(|| {
+        std::sync::Arc::new(CargoCheckRunner::new(rt.sandbox)) as std::sync::Arc<dyn VerifyRunner>
+    });
     let coord = rt.coordinator(policy, verify)?;
 
     let session_id = new_session_id("run");
@@ -715,8 +718,9 @@ pub async fn chat(app: &VikramOsApp, max_steps: u32) -> Result<()> {
         max_steps,
         ..TurnPolicyConfig::default()
     };
-    let verify: Option<std::sync::Arc<dyn VerifyRunner>> =
-        Some(std::sync::Arc::new(CargoCheckRunner::new()));
+    let verify: Option<std::sync::Arc<dyn VerifyRunner>> = Some(std::sync::Arc::new(
+        CargoCheckRunner::new(app.sandbox_profile),
+    ));
     let coord = std::sync::Arc::new(app.coordinator_with(policy, verify));
 
     let pump = EventPump::spawn(app.bus.subscribe(), EventRenderer::new(true));
@@ -1220,7 +1224,7 @@ pub async fn hive_run(
 
     let pump = EventPump::spawn(app.bus.subscribe(), EventRenderer::new(true));
     let check: Box<dyn WorkspaceCheck> = if with_verify {
-        Box::new(CargoCheckRunner::new())
+        Box::new(CargoCheckRunner::new(app.sandbox_profile))
     } else {
         Box::new(SkipCheck)
     };
