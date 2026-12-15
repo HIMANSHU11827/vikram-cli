@@ -139,11 +139,11 @@ pub fn register_core_tools_with_handles(
     )));
     registry.register_core(Arc::new(OutputReadTool));
     registry.register_core(Arc::new(PlanUpdateTool));
-    registry.register_core(Arc::new(GitStatusTool));
-    registry.register_core(Arc::new(GitDiffTool));
-    registry.register_core(Arc::new(GitLogTool));
-    registry.register_core(Arc::new(GitBranchTool));
-    registry.register_core(Arc::new(GitCommitTool));
+    registry.register_core(Arc::new(GitStatusTool::new(sandbox_profile)));
+    registry.register_core(Arc::new(GitDiffTool::new(sandbox_profile)));
+    registry.register_core(Arc::new(GitLogTool::new(sandbox_profile)));
+    registry.register_core(Arc::new(GitBranchTool::new(sandbox_profile)));
+    registry.register_core(Arc::new(GitCommitTool::new(sandbox_profile)));
     registry.register_core(Arc::new(GitCheckoutTool::new(sandbox_profile)));
     registry.register_core(Arc::new(TimeNowTool));
     registry.register_core(Arc::new(WebFetchTool::default()));

@@ -227,7 +227,7 @@ impl Tool for VerifyRunTool {
         .await?;
 
         let expected_changes_ok =
-            check_expected_changes(&ws_root, &resolved_expected, &ctx.cancel).await?;
+            check_expected_changes(&ws_root, &resolved_expected, &sandbox, &ctx.cancel).await?;
 
         let missing_expectations =
             check_expect_substrings(&ws_root, &resolved_expected, &expect_patterns, &ctx.cancel)
@@ -415,13 +415,14 @@ fn parse_string_array(input: &Value, field: &str) -> Result<Vec<String>, ToolErr
 async fn check_expected_changes(
     ws_root: &Path,
     expected: &[(String, PathBuf)],
+    sandbox: &Sandbox,
     cancel: &CancellationToken,
 ) -> Result<bool, ToolError> {
     if expected.is_empty() {
         return Ok(true);
     }
 
-    if let Some(changed_paths) = git_status_porcelain_paths(ws_root, cancel).await? {
+    if let Some(changed_paths) = git_status_porcelain_paths(ws_root, sandbox, cancel).await? {
         for (rel, _) in expected {
             let matched = changed_paths.iter().any(|changed| {
                 changed == rel
@@ -440,20 +441,27 @@ async fn check_expected_changes(
 
 async fn git_status_porcelain_paths(
     ws_root: &Path,
+    sandbox: &Sandbox,
     cancel: &CancellationToken,
 ) -> Result<Option<HashSet<String>>, ToolError> {
     if cancel.is_cancelled() {
         return Err(ToolError::Cancelled);
     }
 
-    let mut top_cmd = Command::new("git");
-    top_cmd
+    let mut top_std = std::process::Command::new("git");
+    top_std
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(ws_root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
+    sandbox
+        .wrap_command_enforced(&mut top_std, ws_root)
+        .map_err(|e| ToolError::CapabilityDenied(e.to_string()))?;
+    sandbox.apply_scrubbed_env(&mut top_std, ws_root);
+    let mut top_cmd = Command::from(top_std);
+    top_cmd.kill_on_drop(true);
+    top_cmd.kill_on_drop(true);
 
     let top_out = tokio::select! {
         biased;
@@ -475,14 +483,20 @@ async fn git_status_porcelain_paths(
         String::new()
     } else if let Ok(rel) = ws_canon.strip_prefix(&top_canon) {
         // If `ws_root` is inside a gitignored directory (e.g. `target/tmp`), treat it as non-git.
-        let mut ign_cmd = Command::new("git");
-        ign_cmd
+        let mut ign_std = std::process::Command::new("git");
+        ign_std
             .args(["check-ignore", "-q", "."])
             .current_dir(ws_root)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
+            .stderr(Stdio::null());
+        sandbox
+            .wrap_command_enforced(&mut ign_std, ws_root)
+            .map_err(|e| ToolError::CapabilityDenied(e.to_string()))?;
+        sandbox.apply_scrubbed_env(&mut ign_std, ws_root);
+        let mut ign_cmd = Command::from(ign_std);
+        ign_cmd.kill_on_drop(true);
+        ign_cmd.kill_on_drop(true);
         let is_ignored = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(ToolError::Cancelled),
@@ -503,13 +517,19 @@ async fn git_status_porcelain_paths(
         return Ok(None);
     };
 
-    let mut cmd = Command::new("git");
-    cmd.args(["status", "--porcelain", "--", "."])
+    let mut status_std = std::process::Command::new("git");
+    status_std
+        .args(["status", "--porcelain", "--", "."])
         .current_dir(ws_root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
+    sandbox
+        .wrap_command_enforced(&mut status_std, ws_root)
+        .map_err(|e| ToolError::CapabilityDenied(e.to_string()))?;
+    sandbox.apply_scrubbed_env(&mut status_std, ws_root);
+    let mut cmd = Command::from(status_std);
+    cmd.kill_on_drop(true);
 
     let output = tokio::select! {
         biased;

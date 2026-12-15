@@ -51,17 +51,10 @@ async fn run_git_cmd(mut cmd: Command, ctx: &ToolContext) -> Result<String, Tool
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// Spawns git through the confinement gate. This is the only way a git tool may run git:
+/// `wrap_command_enforced` fails closed, so a gated call can never silently degrade to a
+/// host-run process (and git hooks/checkouts write files).
 async fn run_git(
-    workspace_root: &Path,
-    args: &[&str],
-    ctx: &ToolContext,
-) -> Result<String, ToolError> {
-    let mut cmd = Command::new("git");
-    cmd.args(args).current_dir(workspace_root);
-    run_git_cmd(cmd, ctx).await
-}
-
-async fn run_git_sandboxed(
     workspace_root: &Path,
     args: &[&str],
     sandbox_profile: SandboxProfile,
@@ -72,7 +65,10 @@ async fn run_git_sandboxed(
     let sandbox = Sandbox::detect_with_profile(sandbox_profile, false, Vec::new());
     let mut std_cmd = std::process::Command::new("git");
     std_cmd.args(args).current_dir(&ws_canon);
-    sandbox.wrap_command(&mut std_cmd, &ws_canon);
+    sandbox
+        .wrap_command_enforced(&mut std_cmd, &ws_canon)
+        .map_err(|e| ToolError::CapabilityDenied(e.to_string()))?;
+    sandbox.apply_scrubbed_env(&mut std_cmd, &ws_canon);
     run_git_cmd(Command::from(std_cmd), ctx).await
 }
 
@@ -173,8 +169,23 @@ pub fn parse_git_status_v2(raw: &str) -> Value {
 }
 
 /// Reports branch, ahead/behind counts, staged, unstaged, and untracked files (`git.status`).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct GitStatusTool;
+#[derive(Debug, Clone, Copy)]
+pub struct GitStatusTool {
+    sandbox_profile: SandboxProfile,
+}
+
+impl Default for GitStatusTool {
+    fn default() -> Self {
+        Self::new(SandboxProfile::Strict)
+    }
+}
+
+impl GitStatusTool {
+    /// Creates a `git.status` tool executing under `sandbox_profile`.
+    pub fn new(sandbox_profile: SandboxProfile) -> Self {
+        Self { sandbox_profile }
+    }
+}
 
 #[async_trait]
 impl Tool for GitStatusTool {
@@ -202,6 +213,7 @@ impl Tool for GitStatusTool {
         let out = run_git(
             &ctx.workspace_root,
             &["status", "--porcelain=v2", "--branch"],
+            self.sandbox_profile,
             &ctx,
         )
         .await?;
@@ -213,8 +225,23 @@ impl Tool for GitStatusTool {
 }
 
 /// Inspects staged or working-tree git diffs inside the workspace (`git.diff`).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct GitDiffTool;
+#[derive(Debug, Clone, Copy)]
+pub struct GitDiffTool {
+    sandbox_profile: SandboxProfile,
+}
+
+impl Default for GitDiffTool {
+    fn default() -> Self {
+        Self::new(SandboxProfile::Strict)
+    }
+}
+
+impl GitDiffTool {
+    /// Creates a `git.diff` tool executing under `sandbox_profile`.
+    pub fn new(sandbox_profile: SandboxProfile) -> Self {
+        Self { sandbox_profile }
+    }
+}
 
 #[async_trait]
 impl Tool for GitDiffTool {
@@ -281,7 +308,7 @@ impl Tool for GitDiffTool {
             args.push(rel.as_str());
         }
 
-        let raw = run_git(&ctx.workspace_root, &args, &ctx).await?;
+        let raw = run_git(&ctx.workspace_root, &args, self.sandbox_profile, &ctx).await?;
         let (clipped, truncated) = clip_utf8(&raw, MAX_DIFF_BYTES);
         let mut out = if clipped.is_empty() {
             "(no diff)".to_owned()
@@ -296,8 +323,23 @@ impl Tool for GitDiffTool {
 }
 
 /// Reads recent commit history inside the workspace (`git.log`).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct GitLogTool;
+#[derive(Debug, Clone, Copy)]
+pub struct GitLogTool {
+    sandbox_profile: SandboxProfile,
+}
+
+impl Default for GitLogTool {
+    fn default() -> Self {
+        Self::new(SandboxProfile::Strict)
+    }
+}
+
+impl GitLogTool {
+    /// Creates a `git.log` tool executing under `sandbox_profile`.
+    pub fn new(sandbox_profile: SandboxProfile) -> Self {
+        Self { sandbox_profile }
+    }
+}
 
 #[async_trait]
 impl Tool for GitLogTool {
@@ -353,7 +395,7 @@ impl Tool for GitLogTool {
             args.push(rel.as_str());
         }
 
-        let raw = run_git(&ctx.workspace_root, &args, &ctx).await?;
+        let raw = run_git(&ctx.workspace_root, &args, self.sandbox_profile, &ctx).await?;
         let commits: Vec<Value> = raw
             .lines()
             .filter(|line| !line.trim().is_empty())
@@ -421,8 +463,23 @@ fn parse_git_branches(raw: &str) -> Value {
 }
 
 /// Lists, creates, or checks out git branches inside the workspace (`git.branch`).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct GitBranchTool;
+#[derive(Debug, Clone, Copy)]
+pub struct GitBranchTool {
+    sandbox_profile: SandboxProfile,
+}
+
+impl Default for GitBranchTool {
+    fn default() -> Self {
+        Self::new(SandboxProfile::Strict)
+    }
+}
+
+impl GitBranchTool {
+    /// Creates a `git.branch` tool executing under `sandbox_profile`.
+    pub fn new(sandbox_profile: SandboxProfile) -> Self {
+        Self { sandbox_profile }
+    }
+}
 
 #[async_trait]
 impl Tool for GitBranchTool {
@@ -480,7 +537,13 @@ impl Tool for GitBranchTool {
 
         match action {
             "list" => {
-                let raw = run_git(&ctx.workspace_root, &["branch", "--no-color"], &ctx).await?;
+                let raw = run_git(
+                    &ctx.workspace_root,
+                    &["branch", "--no-color"],
+                    self.sandbox_profile,
+                    &ctx,
+                )
+                .await?;
                 let parsed = parse_git_branches(&raw);
                 Ok(ToolOutput::ok(
                     serde_json::to_string_pretty(&parsed).unwrap_or_else(|_| parsed.to_string()),
@@ -505,7 +568,7 @@ impl Tool for GitBranchTool {
                 } else {
                     vec!["checkout", name.as_str()]
                 };
-                run_git(&ctx.workspace_root, &args, &ctx).await?;
+                run_git(&ctx.workspace_root, &args, self.sandbox_profile, &ctx).await?;
                 let out = json!({
                     "action": action,
                     "branch": name,
@@ -523,8 +586,23 @@ impl Tool for GitBranchTool {
 }
 
 /// Stages workspace-contained files (optional) and creates a git commit (`git.commit`).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct GitCommitTool;
+#[derive(Debug, Clone, Copy)]
+pub struct GitCommitTool {
+    sandbox_profile: SandboxProfile,
+}
+
+impl Default for GitCommitTool {
+    fn default() -> Self {
+        Self::new(SandboxProfile::Strict)
+    }
+}
+
+impl GitCommitTool {
+    /// Creates a `git.commit` tool executing under `sandbox_profile`.
+    pub fn new(sandbox_profile: SandboxProfile) -> Self {
+        Self { sandbox_profile }
+    }
+}
 
 #[async_trait]
 impl Tool for GitCommitTool {
@@ -617,11 +695,12 @@ impl Tool for GitCommitTool {
             for f in &files_to_stage {
                 add_args.push(f.as_str());
             }
-            run_git(&ctx.workspace_root, &add_args, &ctx).await?;
+            run_git(&ctx.workspace_root, &add_args, self.sandbox_profile, &ctx).await?;
         } else {
             let staged = run_git(
                 &ctx.workspace_root,
                 &["diff", "--cached", "--name-only"],
+                self.sandbox_profile,
                 &ctx,
             )
             .await?;
@@ -633,11 +712,22 @@ impl Tool for GitCommitTool {
             }
         }
 
-        let commit_out = run_git(&ctx.workspace_root, &["commit", "-m", message], &ctx).await?;
-        let head = run_git(&ctx.workspace_root, &["rev-parse", "HEAD"], &ctx)
-            .await
-            .ok()
-            .map(|s| s.trim().to_owned());
+        let commit_out = run_git(
+            &ctx.workspace_root,
+            &["commit", "-m", message],
+            self.sandbox_profile,
+            &ctx,
+        )
+        .await?;
+        let head = run_git(
+            &ctx.workspace_root,
+            &["rev-parse", "HEAD"],
+            self.sandbox_profile,
+            &ctx,
+        )
+        .await
+        .ok()
+        .map(|s| s.trim().to_owned());
 
         let out = json!({
             "committed": true,
@@ -733,7 +823,7 @@ impl Tool for GitCheckoutTool {
         } else {
             vec!["checkout", target.as_str()]
         };
-        run_git_sandboxed(&ctx.workspace_root, &args, self.sandbox_profile, &ctx).await?;
+        run_git(&ctx.workspace_root, &args, self.sandbox_profile, &ctx).await?;
 
         let out = json!({
             "checked_out": target,
@@ -819,7 +909,7 @@ mod tests {
         let (repo, store_dir) = init_repo();
 
         let ro_ctx = make_ctx(repo.path(), store_dir.path(), false, false).await;
-        let list_out = GitBranchTool
+        let list_out = GitBranchTool::new(SandboxProfile::Off)
             .execute(json!({}), ro_ctx.clone())
             .await
             .unwrap();
@@ -829,7 +919,7 @@ mod tests {
 
         // Reject option injection starting with `-` and empty names.
         for bad in ["-D", "--help", "  ", "bad branch"] {
-            let err = GitBranchTool
+            let err = GitBranchTool::new(SandboxProfile::Off)
                 .execute(json!({ "action": "create", "name": bad }), ro_ctx.clone())
                 .await
                 .unwrap_err();
@@ -837,14 +927,14 @@ mod tests {
         }
 
         // Write lease required before approval gate, and approval required when pre_approved=false.
-        let denied = GitBranchTool
+        let denied = GitBranchTool::new(SandboxProfile::Off)
             .execute(json!({ "action": "create", "name": "feat/test" }), ro_ctx)
             .await
             .unwrap_err();
         assert!(matches!(denied, ToolError::CapabilityDenied(_)));
 
         let unapproved_ctx = make_ctx(repo.path(), store_dir.path(), true, false).await;
-        let approval_create = GitBranchTool
+        let approval_create = GitBranchTool::new(SandboxProfile::Off)
             .execute(
                 json!({ "action": "create", "name": "feat/test" }),
                 unapproved_ctx.clone(),
@@ -856,7 +946,7 @@ mod tests {
             ToolError::ApprovalRequired { .. }
         ));
 
-        let approval_checkout = GitBranchTool
+        let approval_checkout = GitBranchTool::new(SandboxProfile::Off)
             .execute(
                 json!({ "action": "checkout", "name": "feat/test" }),
                 unapproved_ctx,
@@ -869,14 +959,14 @@ mod tests {
         ));
 
         let approved_ctx = make_ctx(repo.path(), store_dir.path(), true, true).await;
-        GitBranchTool
+        GitBranchTool::new(SandboxProfile::Off)
             .execute(
                 json!({ "action": "create", "name": "feat/test" }),
                 approved_ctx.clone(),
             )
             .await
             .unwrap();
-        let after_create = GitBranchTool
+        let after_create = GitBranchTool::new(SandboxProfile::Off)
             .execute(json!({ "action": "list" }), approved_ctx)
             .await
             .unwrap();
@@ -894,7 +984,7 @@ mod tests {
         std::fs::write(repo.path().join("hello.txt"), "hello\n").unwrap();
 
         let unapproved_ctx = make_ctx(repo.path(), store_dir.path(), true, false).await;
-        let approval_err = GitCommitTool
+        let approval_err = GitCommitTool::new(SandboxProfile::Off)
             .execute(
                 json!({ "message": "add hello", "files": ["hello.txt"] }),
                 unapproved_ctx,
@@ -904,7 +994,7 @@ mod tests {
         assert!(matches!(approval_err, ToolError::ApprovalRequired { .. }));
 
         let approved_ctx = make_ctx(repo.path(), store_dir.path(), true, true).await;
-        let env_err = GitCommitTool
+        let env_err = GitCommitTool::new(SandboxProfile::Off)
             .execute(
                 json!({ "message": "leak env", "files": [".env"] }),
                 approved_ctx.clone(),
@@ -913,7 +1003,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(env_err, ToolError::CapabilityDenied(_)));
 
-        let commit_out = GitCommitTool
+        let commit_out = GitCommitTool::new(SandboxProfile::Off)
             .execute(
                 json!({ "message": "add hello", "files": ["hello.txt"] }),
                 approved_ctx,
@@ -979,7 +1069,7 @@ mod tests {
         assert_eq!(created_json["checked_out"], "feat/checkout");
         assert_eq!(created_json["create"], true);
 
-        let list_out = GitBranchTool
+        let list_out = GitBranchTool::new(SandboxProfile::Off)
             .execute(json!({ "action": "list" }), approved)
             .await
             .unwrap();

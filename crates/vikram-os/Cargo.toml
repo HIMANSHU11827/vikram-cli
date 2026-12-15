@@ -38,3 +38,6 @@ webpki-roots.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 futures-util.workspace = true
+# Function-level spawn-gate audit (tests/spawn_gate_coverage.rs).
+syn = { version = "2", features = ["full", "parsing"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
