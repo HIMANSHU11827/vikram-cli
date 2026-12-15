@@ -8,9 +8,13 @@ use clap::{CommandFactory, Parser, Subcommand};
 use vikram_loop::TurnPolicyConfig;
 use vikram_os::app::VikramOsApp;
 use vikram_os::commands;
-use vikram_os::runtime::{AppRuntime, RuntimeOptions, parse_sandbox_profile, resolve_provider};
+use vikram_os::runtime::{
+    AppRuntime, RuntimeOptions, effective_profile, parse_confinement, parse_sandbox_profile,
+    resolve_provider,
+};
 use vikram_os::verify::CargoCheckRunner;
 use vikram_providers::vikram_home_dir;
+use vikram_sandbox::ConfinementMode;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -31,6 +35,10 @@ struct Cli {
     /// OS sandbox profile for shell tools: off | build | strict.
     #[arg(long, global = true, default_value = "strict")]
     sandbox: String,
+
+    /// Execution confinement: none | sandbox | docker.
+    #[arg(long, global = true, default_value = "sandbox")]
+    confinement: String,
 
     /// Enable the `code.execute` Code Mode tool (runs model-written scripts).
     #[arg(long, global = true)]
@@ -496,11 +504,24 @@ async fn main() {
         .clone()
         .unwrap_or_else(|| cli.workspace.join(".vikram"));
 
-    let sandbox = match parse_sandbox_profile(&cli.sandbox) {
+    let confinement = match parse_confinement(&cli.confinement) {
+        Ok(mode) => mode,
+        Err(err) => exit_with(err),
+    };
+    let requested_profile = match parse_sandbox_profile(&cli.sandbox) {
         Ok(profile) => profile,
         Err(err) => exit_with(err),
     };
-
+    let sandbox = match effective_profile(confinement, requested_profile) {
+        Ok(profile) => profile,
+        Err(err) => exit_with(err),
+    };
+    if confinement == ConfinementMode::None {
+        eprintln!(
+            "warning: confinement disabled — commands run with full host authority and can \
+             reach the network and the rest of $HOME"
+        );
+    }
     let command = cli.command.unwrap_or(Command::Tui);
 
     match command {
@@ -942,7 +963,7 @@ async fn main() {
                     } => commands::hive_create(&runtime, &name, &description, &members).await,
                     HiveCommand::Status { name } => commands::hive_show(&runtime, &name).await,
                     // handled by the full-run VikramOsApp path above; unreachable here
-                    HiveCommand::Run { .. } => Ok(())
+                    HiveCommand::Run { .. } => Ok(()),
                 },
                 Command::Presence {
                     utterance,

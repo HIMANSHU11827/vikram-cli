@@ -15,7 +15,7 @@ use vikram_providers::{
     DEFAULT_OPENAI_MODEL, ModelRouter, OpenAiConfig, OpenAiProvider, ProviderEnvConfig,
     vikram_home_dir,
 };
-use vikram_sandbox::SandboxProfile;
+use vikram_sandbox::{ConfinementMode, SandboxProfile};
 use vikram_tools::register_core_tools_with_bus;
 
 /// Lifetime of the root capability lease issued for a CLI invocation (12 hours).
@@ -447,6 +447,32 @@ pub fn parse_sandbox_profile(raw: &str) -> Result<SandboxProfile> {
     }
 }
 
+/// Parses the `--confinement` value: `none` / `sandbox` / `docker`.
+pub fn parse_confinement(raw: &str) -> Result<ConfinementMode> {
+    ConfinementMode::parse(raw).ok_or_else(|| {
+        OsError::Config(format!(
+            "unknown confinement mode `{raw}` (expected: none | sandbox | docker)"
+        ))
+    })
+}
+
+/// Resolves a confinement mode to the sandbox profile the tool layer will use.
+///
+/// `None` forces [`SandboxProfile::Off`] — disabling confinement is only ever explicit.
+/// `Sandbox` keeps the operator's profile. `Docker` fails closed until the container
+/// backend lands: it must never silently degrade to an unsandboxed host run.
+pub fn effective_profile(mode: ConfinementMode, profile: SandboxProfile) -> Result<SandboxProfile> {
+    match mode {
+        ConfinementMode::None => Ok(SandboxProfile::Off),
+        ConfinementMode::Sandbox => Ok(profile),
+        ConfinementMode::Docker => Err(OsError::Config(
+            "confinement `docker` is designed but not implemented in this build; \
+             use `--confinement sandbox` or `--confinement none`"
+                .to_owned(),
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,6 +489,33 @@ mod tests {
             SandboxProfile::Build
         );
         assert!(parse_sandbox_profile("yolo").is_err());
+    }
+
+    #[test]
+    fn confinement_parsing_accepts_documented_aliases() {
+        assert_eq!(parse_confinement("none").unwrap(), ConfinementMode::None);
+        assert_eq!(
+            parse_confinement(" HOST ").unwrap(),
+            ConfinementMode::Sandbox
+        );
+        assert_eq!(
+            parse_confinement("container").unwrap(),
+            ConfinementMode::Docker
+        );
+        assert!(parse_confinement("vm").is_err());
+    }
+
+    #[test]
+    fn confinement_none_forces_the_profile_off_and_docker_fails_closed() {
+        assert_eq!(
+            effective_profile(ConfinementMode::None, SandboxProfile::Strict).unwrap(),
+            SandboxProfile::Off
+        );
+        assert_eq!(
+            effective_profile(ConfinementMode::Sandbox, SandboxProfile::Strict).unwrap(),
+            SandboxProfile::Strict
+        );
+        assert!(effective_profile(ConfinementMode::Docker, SandboxProfile::Strict).is_err());
     }
 
     #[test]

@@ -54,6 +54,41 @@ impl SandboxProfile {
     }
 }
 
+/// Execution confinement chosen by the operator. Orthogonal to [`SandboxProfile`]: the mode
+/// picks *where* commands run, the profile picks *what they may reach*.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfinementMode {
+    /// No OS wrapping: commands inherit full host authority. Only ever an explicit opt-out.
+    None,
+    /// Host-native OS sandbox (bubblewrap on Linux, Seatbelt on macOS).
+    #[default]
+    Sandbox,
+    /// Per-session container: separate root filesystem plus cgroup limits.
+    Docker,
+}
+
+impl ConfinementMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Sandbox => "sandbox",
+            Self::Docker => "docker",
+        }
+    }
+
+    /// Parses the operator-facing name. `off` / `host` / `container` are accepted aliases so
+    /// scripts written against the earlier vocabulary keep working.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" => Some(Self::None),
+            "sandbox" | "host" => Some(Self::Sandbox),
+            "docker" | "container" => Some(Self::Docker),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxMechanism {
@@ -2040,6 +2075,23 @@ mod tests {
     #[test]
     fn strict_is_the_default_profile() {
         assert_eq!(SandboxProfile::default(), SandboxProfile::Strict);
+    }
+
+    #[test]
+    fn confinement_mode_round_trips_and_rejects_unknown() {
+        for mode in [
+            ConfinementMode::None,
+            ConfinementMode::Sandbox,
+            ConfinementMode::Docker,
+        ] {
+            assert_eq!(ConfinementMode::parse(mode.as_str()), Some(mode));
+        }
+        assert_eq!(
+            ConfinementMode::parse(" host "),
+            Some(ConfinementMode::Sandbox)
+        );
+        assert_eq!(ConfinementMode::parse("vm"), None);
+        assert_eq!(ConfinementMode::default(), ConfinementMode::Sandbox);
     }
 
     #[test]
