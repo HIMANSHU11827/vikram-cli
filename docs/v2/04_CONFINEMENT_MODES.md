@@ -1,0 +1,146 @@
+# VIKRAM-OS v2: Confinement Modes Design
+
+> **Status:** Proposed — approved by user 2026-12-15 (`none | sandbox | docker`), awaiting implementation
+> **Branch:** `v2/agent-loop-redesign`
+> **Supersedes:** the single `--sandbox strict|build|off` flag as the *only* isolation control (it is retained as the policy profile inside `sandbox` mode)
+
+---
+
+## 1. Problem
+
+The current model exposes one axis — `--sandbox strict|build|off` — which conflates two different questions:
+
+1. **Where does the command run, and what can it reach?** (execution isolation)
+2. **Who approves the command before it runs?** (approval policy)
+
+Conflating them produces the familiar bad trade-offs: "turn the sandbox off so I can run this" also silently disables approval discipline, and "auto-approve in CI" is impossible without also weakening execution isolation. The v2 audit also found the enforcement gap is real: of 25 `Command::new` spawn sites in the v2 tool/hive/MCP layers, only 5 files route through the sandbox gate.
+
+## 2. Research findings (verified 2026-12-15)
+
+### 2.1 The four kernel primitives
+
+Every Linux isolation mechanism answers one of four questions:
+
+| Question | Primitive | Enforces | Cannot enforce |
+|---|---|---|---|
+| *What may you ask for?* | seccomp-BPF | syscall number + scalar args | pointer contents (TOCTOU) — not paths |
+| *What can you see?* | namespaces (mount, PID, net, user, IPC, UTS, cgroup, time) | a smaller world | permission on objects reached another way (e.g. leaked fds) |
+| *What may you touch?* | Landlock (unprivileged, stackable), AppArmor/SELinux (system policy) | per-object access at LSM hooks | syscalls with no object, resource exhaustion |
+| *How much may you use?* | cgroups v2 (`cpu.max`, `memory.max`, `pids.max`) | CPU/memory/pids/IO caps | filesystem or network reach |
+
+No single primitive is "the sandbox"; a real sandbox stacks them. All of them live inside **one shared host kernel**, which is the ceiling of every tier below except a VM.
+
+Sources: kernel Landlock docs (merged Linux 5.13; TCP port rules from 6.7), seccomp(2), cgroups v2; Chromium's Linux sandbox README (uses namespaces + seccomp-BPF + Landlock/AppArmor/SELinux based on availability); [Linux sandboxing primitives — layering](https://security-notes.slawomirbabicz.com/linux/sandboxing-primitives-layering-and-workload-identity).
+
+### 2.2 The tier hierarchy
+
+| Tier | Boundary | Stops | Does not stop | Cost |
+|---|---|---|---|---|
+| `none` | — | nothing | everything | zero |
+| approval rules only | policy | accidental commands | deliberate misuse | zero |
+| **host sandbox** (bwrap/namespaces+seccomp+Landlock) | kernel primitives | filesystem damage, secret reads, network leaks, fork bombs | kernel exploits; needs kernel feature support | low |
+| **container** (Docker) | same kernel + separate rootfs + cgroups | the above + host filesystem reach + resource exhaustion | kernel exploits, `--privileged`/`docker.sock` misconfig | medium |
+| microVM (gVisor/Firecracker/Kata) | **second kernel** | kernel exploits too | — | high |
+
+**Key finding:** Docker is *not* a categorical jump over a well-configured `bwrap` sandbox. Both rely on the same kernel; a namespace-escape CVE affects both equally. Docker's real gains are a **separate root filesystem** (host paths do not exist unless mounted), **enforced cgroup limits**, and **reproducibility**. The only categorical jump is a second kernel (VM/microVM), which is out of scope for these three modes.
+
+Sources: [jai comparison — Docker vs bubblewrap vs VM](https://jai.scs.stanford.edu/comparison.html); [containers/bubblewrap](https://github.com/containers/bubblewrap); [container escape risk analysis](https://blaxel.ai/blog/container-escape).
+
+### 2.3 Operational facts that shape the design
+
+- **Docker defaults are decent but not sufficient alone:** classic Docker drops to ~14 capabilities, installs a seccomp filter denying ~44 syscalls, loads the `docker-default` AppArmor profile, and uses PID/mount/net/IPC/UTS namespaces — but **not a user namespace by default**, so container-root is host-root for privilege purposes unless rootless/user-ns is configured. A hardened invocation must add `--cap-drop ALL`, `no-new-privileges`, non-root user, read-only root + tmpfs, and `--network none`.
+- **Most container escapes are kernel bugs reached through open syscalls, or config mistakes** (`--privileged`, mounting `docker.sock`, host PID namespace), not clever namespace breaks.
+- **Ubuntu 24.04 restricts unprivileged user namespaces by default** (`kernel.apparmor_restrict_unprivileged_userns=1`). Our `sandbox` mode depends on userns; this is exactly why the fail-closed path must exist and must explain itself.
+- **bwrap applies no CPU/memory limits** — resource caps require cgroups, which we get for free in `docker` mode and must add explicitly (if at all) in `sandbox` mode.
+- **`chroot` is not a security mechanism** (documented as such); it is not a tier.
+
+## 3. Design
+
+### 3.1 One flag, three values
+
+```
+--confinement none|sandbox|docker     (default: sandbox)
+```
+
+The existing `--sandbox strict|build|off` is retained unchanged as the **policy profile** inside `sandbox` mode. The two flags compose; the new flag is additive and no existing invocation changes behaviour.
+
+### 3.2 Two independent axes
+
+| Axis | Values | Question |
+|---|---|---|
+| **Execution** | `none`, `sandbox`, `docker` | Where does it run, and what can it reach? |
+| **Approval** | `auto`, `ask`, `deny` | Who signs off before it runs? |
+
+They compose deliberately: `none + ask` (OpenCode-like interactive), `sandbox + auto` (today's default), `docker + auto` (unattended CI). Approval is a **floor-raiser, never a floor-lowerer**: no allow-rule can override the deny floor.
+
+### 3.3 Mode specifications
+
+#### `none`
+- No OS wrapping. `SandboxMechanism::PassThrough`, profile `Off`.
+- Prints a one-line warning naming what is unprotected; `doctor` marks the session red.
+- Approval axis still enforced. Policy deny floor still applies (tool policy, not OS).
+- Intended for: trusted tasks, and debugging why isolation broke.
+
+#### `sandbox` (default)
+- Host-native confinement through `vikram-sandbox` (bubblewrap on Linux, seatbelt on macOS).
+- Policy profiles: `strict` (workspace rw, no network, rest of `$HOME` hidden), `build` (toolchain + caches rw, network shared), `off`.
+- Env scrubbed before spawn; git env-scrubbed.
+- **Fails closed** when the mechanism is unavailable or missing required features (`require_enforced`), with an error that names the missing capability and the explicit escape (`--confinement none`).
+- Every spawner routes through the gate.
+
+#### `docker`
+- New `SandboxMechanism::Docker`. Per-session container; workspace bind-mounted at the same absolute path; `--workdir` set to it.
+- Hardening baseline: `--cap-drop ALL`, `no-new-privileges`, non-root user inside, `--read-only` root with tmpfs `/tmp` + `/var/tmp`, `--network none` by default (per-tool network lease may widen inside the session), memory/CPU/pids caps.
+- Never mounts `docker.sock`; never `--privileged`; never host PID namespace.
+- Image: a shipped default, overridable with `--confinement-image`.
+- **Fails closed** if Docker is unavailable or the daemon is unreachable — never silently degrades to `none`.
+
+### 3.4 Single-gate invariant
+
+All process spawns go through one gate function (`require_enforced` + `wrap_command_enforced` + `apply_scrubbed_env`). A test enumerates every `Command::new` site under `crates/vikram-tools`, `crates/vikram-mcp`, `crates/vikram-hive`, `crates/vikram-os` and fails if any is not gated.
+
+Current inventory to close: 25 spawn sites; gated today = `shell.rs`, `process.rs`, `git.rs`, `verify.rs`, `os/commands.rs`. Ungated: `browser.rs`, `computer.rs`, `lsp.rs`, `doc.rs`, `media.rs`, `vikram-mcp/client.rs` (stdio spawn), `vikram-hive/worktree.rs`, `vikram-hive/integrator.rs`.
+
+### 3.5 Doctor reporting
+
+`doctor` reports: active confinement mode; kernel capabilities (userns availability, Landlock ABI, cgroups v2); bubblewrap presence and required-flag support; Docker presence, daemon reachability, and group membership; and every spawner currently outside the gate.
+
+## 4. Decisions (user-approved 2026-12-15)
+
+| # | Decision | Value |
+|---|---|---|
+| D1 | Default mode | `sandbox` |
+| D2 | Mechanism unavailable / features missing | Refuse and explain; never silent fallback |
+| D3 | Network default | Off; widened per-tool by lease |
+| D4 | Docker image | Ship a default; override with `--confinement-image` |
+| D5 | Docker resource caps | 2 GB memory, 2 CPUs, 256 pids |
+| D6 | Approval axis naming | `auto \| ask \| deny` |
+
+## 5. What v1 keeps (no regressions)
+
+- Fail-closed policy layer.
+- Loud warnings when isolation is off — v2's silent regression is reverted by design.
+- Git env scrubbing.
+- `strict` default posture and `strict|build|off` semantics unchanged.
+
+## 6. Implementation plan (test-first, small commits)
+
+1. **Flag + resolution:** `--confinement` parsed in `vikram-os`, mapped to `SandboxMechanism` + profile; unit tests for the mapping and for invalid combinations.
+2. **Doctor reporting:** capability probe report + test.
+3. **Spawner coverage test:** enumerate `Command::new` sites; RED (currently 20 ungated), then gate the remaining call sites one crate at a time.
+4. **Docker mechanism:** `wrap_command` for `SandboxMechanism::Docker`; tests with a fake `docker` binary on `PATH` (no daemon needed); integration test behind `--ignored` for a real daemon.
+5. **Approval axis:** `auto|ask|deny` wired to the existing approval store; deny-floor tests.
+6. **Docs + `AGENTS.md`** updated in the same commits as each behaviour change.
+
+## 7. Blockers
+
+- **Docker mode cannot be integration-tested on this machine:** user `himanshu` is not in the `docker` group; `/var/run/docker.sock` is `root:docker 660`; `docker info` returns permission-denied. Unit tests with a fake `docker` shim proceed; real-daemon verification requires group membership (sudo).
+
+## 8. Sources
+
+- Kernel: Landlock documentation, `seccomp(2)`, cgroups v2 documentation.
+- [Chromium Linux sandbox README](https://chromium.googlesource.com/chromium/src/%2B/HEAD/sandbox/linux/README.md)
+- [containers/bubblewrap](https://github.com/containers/bubblewrap)
+- [jai: comparison of host-native sandboxing vs Docker, bwrap, chroot, VM](https://jai.scs.stanford.edu/comparison.html)
+- [Linux sandboxing primitives: layering and workload identity](https://security-notes.slawomirbabicz.com/linux/sandboxing-primitives-layering-and-workload-identity)
+- [Container escape: risks, vulnerabilities, prevention](https://blaxel.ai/blog/container-escape)

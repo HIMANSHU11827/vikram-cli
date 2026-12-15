@@ -298,6 +298,31 @@ every time, before redesigning — never invent from imagination:
   still ships legacy `vikram` not `vikram-os`. Top-10 implement list lives in the feature
   inventory report; security items #1–#3 there are the same Gates above — do those first.
 
+## Confinement Modes — approved design (2026-12-15, user decision)
+
+Full design: `docs/v2/04_CONFINEMENT_MODES.md`. Summary the agent must not re-litigate:
+
+- **User chose exactly three modes: `none`, `sandbox`, `docker`.** Flag `--confinement none|sandbox|docker`,
+  default `sandbox`. `--sandbox strict|build|off` stays unchanged as the policy profile *inside*
+  `sandbox` mode (additive, no existing invocation changes).
+- **Two orthogonal axes:** execution (`none|sandbox|docker`) and approval (`auto|ask|deny`).
+  Approval can only raise the floor, never lower it. Do not collapse them back into one flag.
+- **Research basis (verified):** Docker and bubblewrap share the host kernel — a kernel escape
+  affects both, so `docker` is not a categorical jump; its real gains are a separate rootfs,
+  cgroup limits, and reproducibility. The only true jump is a second kernel (microVM/gVisor),
+  which is out of scope. `chroot` is not a tier. Ubuntu 24.04 restricts unprivileged userns by
+  default, so fail-closed must fire and explain itself.
+- **Approved defaults:** refuse-and-explain when the mechanism is unavailable (never silent
+  fallback); network off with per-tool lease; ship a default Docker image overridable via
+  `--confinement-image`; Docker caps 2 GB / 2 CPUs / 256 pids.
+- **Hardening baseline for `docker` mode:** `--cap-drop ALL`, `no-new-privileges`, non-root user,
+  read-only root + tmpfs, `--network none`, never `--privileged`, never mount `docker.sock`,
+  never host PID namespace.
+- **Single-gate invariant:** every `Command::new` goes through the sandbox gate; a test must
+  enumerate spawn sites and fail on any bypass. Known ungated: `browser.rs`, `computer.rs`,
+  `lsp.rs`, `doc.rs`, `media.rs`, `vikram-mcp/client.rs`, `vikram-hive/{worktree,integrator}.rs`.
+- **Blocker:** real Docker integration testing needs `himanshu` in the `docker` group (sudo).
+
 ## Quality Gate (from rust review of `706ec23` — verdict was BLOCK)
 
 Fix before merge-readiness, in order: **H1** skipped verification must not count as a verified
