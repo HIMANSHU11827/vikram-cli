@@ -87,6 +87,7 @@ They compose deliberately: `none + ask` (OpenCode-like interactive), `sandbox + 
 - Env scrubbed before spawn; git env-scrubbed.
 - **Fails closed** when the mechanism is unavailable or missing required features (`require_enforced`), with an error that names the missing capability and the explicit escape (`--confinement none`).
 - Every spawner routes through the gate.
+- **Builds need `build`.** `strict` replaces `$HOME` with an empty tmpfs and unshares the network, so the rustup toolchain (`cargo`, `rustc`, registry cache) and the Go build cache are unreachable. Verified on this host: `cargo` under `strict` dies with `bwrap: execvp cargo: No such file or directory`, while `python3` and `npx` still run. The verifier therefore refuses a build it cannot run *before* spawning and names `--sandbox build`; a doomed spawn would read as a code failure and send the loop off to "fix" working code. Use `--sandbox build` for coding sessions and `strict` for running untrusted commands.
 
 #### `docker`
 - New `SandboxMechanism::Docker`. Per-session container; workspace bind-mounted at the same absolute path; `--workdir` set to it.
@@ -99,7 +100,11 @@ They compose deliberately: `none + ask` (OpenCode-like interactive), `sandbox + 
 
 All process spawns go through one gate function (`require_enforced` + `wrap_command_enforced` + `apply_scrubbed_env`). A test enumerates every `Command::new` site under `crates/vikram-tools`, `crates/vikram-mcp`, `crates/vikram-hive`, `crates/vikram-os` and fails if any is not gated.
 
-Current inventory to close: 25 spawn sites; gated today = `shell.rs`, `process.rs`, `git.rs`, `verify.rs`, `os/commands.rs`. Ungated: `browser.rs`, `computer.rs`, `lsp.rs`, `doc.rs`, `media.rs`, `vikram-mcp/client.rs` (stdio spawn), `vikram-hive/worktree.rs`, `vikram-hive/integrator.rs`.
+The scan is **function-level**, not file-level: `crates/vikram-os/tests/spawn_gate_coverage.rs` parses each file with `syn` and checks every function body. A file with one gated spawner and one ungated spawner fails, which is what the file-level draft missed — `tools/git.rs` passed the file scan while eight of its nine git tools ran `git` on the host. Remaining debt is recorded in `PENDING_GATE` by `path::fn` with a reason; an entry whose function becomes gated, renamed, or deleted fails the test as stale.
+
+Gated today: `tools/shell.rs`, `tools/process.rs`, `tools/git.rs` (all six git tools through one `run_git`), `tools/verify.rs` (three git probes), `os/verify.rs` (`CargoCheckRunner`), `os/commands.rs`. Ungated: `tools/browser.rs`, `tools/computer.rs`, `tools/lsp.rs`, `tools/doc.rs`, `tools/media.rs`, `vikram-mcp/client.rs` (stdio spawn), `vikram-hive/worktree.rs`, `vikram-hive/integrator.rs`.
+
+Skipped verification is never a pass: `VerifyRunner` returning `passed && skipped` vetoes the stop, and `WorkspaceCheck` (the hive merge gate) returns an error, so a merge cannot be reported verified when no checker ran.
 
 ### 3.5 Doctor reporting
 
@@ -115,6 +120,7 @@ Current inventory to close: 25 spawn sites; gated today = `shell.rs`, `process.r
 | D4 | Docker image | Ship a default; override with `--confinement-image` |
 | D5 | Docker resource caps | 2 GB memory, 2 CPUs, 256 pids |
 | D6 | Approval axis naming | `auto \| ask \| deny` |
+| D7 | Verification under `strict` | Refuse before the spawn and name `--sandbox build`; never escalate the profile silently |
 
 ## 5. What v1 keeps (no regressions)
 
@@ -122,6 +128,7 @@ Current inventory to close: 25 spawn sites; gated today = `shell.rs`, `process.r
 - Loud warnings when isolation is off — v2's silent regression is reverted by design.
 - Git env scrubbing.
 - `strict` default posture and `strict|build|off` semantics unchanged.
+- Verification ran on the host in v2; it is now behind the same gate as every other spawner, and a skipped check can no longer pass the merge gate.
 
 ## 6. Implementation plan (test-first, small commits)
 

@@ -318,9 +318,22 @@ Full design: `docs/v2/04_CONFINEMENT_MODES.md`. Summary the agent must not re-li
 - **Hardening baseline for `docker` mode:** `--cap-drop ALL`, `no-new-privileges`, non-root user,
   read-only root + tmpfs, `--network none`, never `--privileged`, never mount `docker.sock`,
   never host PID namespace.
-- **Single-gate invariant:** every `Command::new` goes through the sandbox gate; a test must
-  enumerate spawn sites and fail on any bypass. Known ungated: `browser.rs`, `computer.rs`,
-  `lsp.rs`, `doc.rs`, `media.rs`, `vikram-mcp/client.rs`, `vikram-hive/{worktree,integrator}.rs`.
+- **Single-gate invariant:** every `Command::new` goes through the sandbox gate. The coverage
+  test is **function-level** (`crates/vikram-os/tests/spawn_gate_coverage.rs`, `syn`-parsed);
+  `PENDING_GATE` lists remaining debt by `path::fn` and fails when an entry goes stale. Gated:
+  `shell`, `process`, all six git tools (one `run_git`), `tools/verify` git probes,
+  `os/verify` (`CargoCheckRunner`), `os/commands`. Still ungated: `browser`, `computer`, `lsp`,
+  `doc`, `media`, `vikram-mcp/client.rs`, `vikram-hive/{worktree,integrator}.rs`.
+- **A skipped verification is never a pass:** `VerifyRunner` `passed && skipped` vetoes the stop,
+  and the hive `WorkspaceCheck` returns an error — a merge cannot be reported verified when no
+  checker ran (it used to: `passed` alone was checked).
+- **`strict` cannot build (D7):** it tmpfs-es `$HOME` and unshares the network, so rustup's
+  `cargo`/`rustc`/registry and Go's cache are unreachable — empirically `bwrap: execvp cargo:
+  No such file or directory`, while `python3`/`npx` still run. The verifier refuses before
+  spawning and names `--sandbox build`; it never widens the profile silently. **Use
+  `--sandbox build` for coding sessions, `strict` for untrusted commands.** Consequence to fix
+  next: under default `strict` + verification the stop chain burns its 4 vetoes on a refusal
+  that the agent cannot fix; decide whether a configuration refusal should stop vetoing.
 - **Blocker:** real Docker integration testing needs `himanshu` in the `docker` group (sudo).
 
 ## Quality Gate (from rust review of `706ec23` — verdict was BLOCK)
