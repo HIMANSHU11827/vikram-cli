@@ -123,6 +123,46 @@ cargo fmt -p vikram-tools -p vikram-tui-v2 -- --check
 cargo clippy -p vikram-os --all-targets -- -D warnings
 ```
 
+## Security Gate (from security review of `706ec23` — DO NOT VIOLATE)
+
+Overall risk was rated HIGH. **Do not wire the v2 gateway/hive to untrusted senders
+(Telegram/Slack/Discord/webhooks, remote MCP) until Criticals 1–4 below are fixed and
+re-tested.** Findings are in the implementation backlog; fix in this order:
+
+1. **Lease attenuation discarded:** gateway computes an attenuated lease for untrusted
+   channel senders but `Submission` carries no lease and every coordinator session runs
+   with the root lease (all tools). Thread the server-side lease through `Submission` →
+   per-session coordinator lease; regression-test that an untrusted prompt cannot write/execute.
+2. **Gateway unauthenticated by default:** loopback-no-token mode has no Host/Origin/
+   Content-Type checks (browser CSRF/DNS-rebinding to `127.0.0.1:7720` → agent RCE).
+   Require a bearer token by default; validate Host/Origin/Content-Type; check peer IP.
+3. **Forgeable approvals:** `/v2/submit` accepts `Approve`/`ResolveAwakeable` ops and SSE
+   broadcasts awakeable IDs to any subscriber. Remove approvals from the generic submit
+   surface; authorize SSE per session; never broadcast awakeable IDs to non-owners.
+4. **Workspace auto-exec:** opening a workspace auto-spawns stdio MCP servers from
+   `<workspace>/.vikram/mcp.json` and auto-loads workspace Wasm plugins whose Ed25519 key
+   is trusted from the plugin's own directory. Add a workspace-trust gate; pin plugin keys
+   under `$VIKRAM_HOME`; default MCP config to home only.
+5. **`db.query` bypass:** user SQL can call SQLite `readfile()`/`writefile()`/
+   `load_extension()` to escape fs containment. Install a SQLite authorizer denying those
+   (`READFILE`, `WRITEFILE`, `LOAD_EXTENSION`, `ATTACH`, pragma table functions) in both
+   read and write modes.
+6. **`bash_ast` bypasses:** parameter expansion/globs in redirection targets unchecked
+   (`cat < $HOME/secret`, `cat .env*`); read-only allowlist ignores mutating flags
+   (`fd -x`, `rg --pre`, `sort -o`); test runners (`cargo test` etc.) classified
+   `PureRead` though they execute workspace code. Deny expansions/globs in redirects,
+   protected-check glob matches, per-command flag denylists, reclassify runners Mutating.
+7. **Sandbox fails open:** when bwrap/Seatbelt is unavailable, `Strict` runs unsandboxed
+   with full parent env. Fail closed (`CapabilityDenied`) when profile ≠ Off and not
+   enforced; `env_clear` + allowlist at the tool layer.
+8. **Network lease ignored:** `web.fetch`/`web.search`/bridged MCP HTTP never check
+   `lease.allow_network`. Check it, like `browser.rs` already does.
+
+Positive notes from the same review (keep): `fs.rs` containment/protected paths,
+`CapabilityLease::narrow()` monotonicity, webhook verification failing closed, gateway
+non-loopback bind refusal without token, pattern redaction in bus/store, no real
+hard-coded secrets (all `sk-…` hits are redaction-test fixtures).
+
 ## Command Map & Run Environments (inventory — check before inventing commands)
 
 ### Binaries and commands
@@ -142,10 +182,14 @@ cargo clippy -p vikram-os --all-targets -- -D warnings
   (fake provider for `vikram-os run` smoke tests), `scripts/gateway-fidelity.sh`,
   `scripts/voice-smoke.sh` (legacy surfaces).
 - **OpenCode harness (this project):** local-only full-access `opencode.jsonc` (gitignored,
-  never commit); ECC specialized sub-agents for parallel lanes (`planner`, `rust-reviewer`,
-  `security-reviewer`, `tdd-guide`, `code-reviewer`, etc. — read-only unless given disjoint
-  files); this `AGENTS.md` is the persistent memory — update it in the same commit whenever a
-  standing rule or verified state changes.
+  never commit); this `AGENTS.md` is the persistent memory — update it in the same commit
+  whenever a standing rule or verified state changes.
+- **Always use specialized sub-agents to work (standing user rule — ALWAYS, no exceptions):**
+  for every work unit, launch the right ECC sub-agent lanes in parallel first (`planner`,
+  `rust-reviewer`, `security-reviewer`, `tdd-guide`, `code-reviewer`, `explore`, `architect`,
+  `general`, etc. by task type; read-only unless a lane gets disjoint file ownership), then
+  the main agent implements, verifies with tests, commits and pushes the **v2 branch only**.
+  Never skip sub-agents because a task looks small — at minimum one specialist lane per task.
 
 ### Run environments — pick the right one, never improvise paid cloud
 
@@ -164,3 +208,38 @@ cargo clippy -p vikram-os --all-targets -- -D warnings
    standing authorization to provision paid cloud servers, buy services, or spend money —
    never do that without the user's explicit instruction. Free CI on the v2 branch is the
    cloud path.
+
+## Comparative Redesign Mandate — Commands & Sandbox (standing user instruction)
+
+The user cannot specify technical details, so the agent must do the comparison itself,
+every time, before redesigning — never invent from imagination:
+
+1. **Commands:** understand how the *old* `vikram-cli` commands work and how the *new*
+   `vikram-os` commands work; compare both against **OpenCode** commands (CLI verbs, slash
+   commands, sub-agents, permissions model — use the OpenCode docs/source of truth, e.g.
+   opencode.ai/docs) and **Hermes** (verify what Hermes' command surface actually is from
+   official sources first — do not fabricate). Then redesign/improve the v2 command surface
+   (including the split-brain `VikramOsApp` vs `AppRuntime` wiring) and implement in v2.
+2. **Sandbox:** compare *our* sandbox — old `vikram-sandbox` usage and the v2 tool layer
+   (`shell.rs`, `process.rs`, `verify.rs`, `bash_ast`/capability policy) — against OpenCode's
+   permission/sandbox model and Hermes', plus the legacy source. Fix/redesign gaps (start with
+   Security Gate #7 fail-open and #8 network lease) and implement in the new v2 code.
+3. **Features have vs missing:** maintain an evidence-based have/missing feature map (old
+   Vikram vs v2 vs OpenCode vs Hermes) and implement the missing high-value features on the
+   v2 branch in small tested commits. The user cannot enumerate features — derive the list
+   from code, docs, and comparisons yourself; ask only for user-owned decisions.
+4. Record every comparison's conclusion in this file (or `docs/v2/`) with sources, in the same
+   commit as the implementation. External comparisons must cite real docs/code, never memory.
+
+## Quality Gate (from rust review of `706ec23` — verdict was BLOCK)
+
+Fix before merge-readiness, in order: **H1** skipped verification must not count as a verified
+pass (`skipped` flag on `VerifyResult`; `os/verify.rs` + `loop/policy.rs`); **H2** bound every
+subprocess capture (`.take(cap+1)`) and add timeouts (`tools/verify.rs`, standalone
+`shell.rs`, hive `integrator.rs`/`worktree.rs` — a hanging check must not wedge `merge_lock`);
+**H3** `bot.run`/`subagent.spawn` must return tool *errors* on non-`Completed` outcomes
+(done for bot/hive tools — keep covered by tests); **H4** hive must not report
+merged/completed for zero integrated changes and `hive run` CLI must exit non-zero on Reject;
+**H5** collapse dual runtime wiring (same issue as Phase 2 unify). Scoped `cargo fmt` is done;
+browser TLS `.expect` fallback (like `web.rs`) and `wait_until_loaded` timeout errors are the
+next quick wins — do them with H2.
