@@ -1231,7 +1231,10 @@ mod tests {
             )
             .await
             .expect_err("fetch must be denied when lease denies network");
-        assert!(matches!(err, super::ToolError::CapabilityDenied(_)), "{err:?}");
+        assert!(
+            matches!(err, super::ToolError::CapabilityDenied(_)),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]
@@ -1244,7 +1247,10 @@ mod tests {
             )
             .await
             .expect_err("search must be denied when lease denies network");
-        assert!(matches!(err, super::ToolError::CapabilityDenied(_)), "{err:?}");
+        assert!(
+            matches!(err, super::ToolError::CapabilityDenied(_)),
+            "{err:?}"
+        );
     }
 
     #[test]
