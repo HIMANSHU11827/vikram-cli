@@ -898,6 +898,61 @@ pub struct LandlockStatus {
     pub enforcing_wrapper: bool,
 }
 
+/// Why a non-Off profile could not be enforced. Returned instead of running unsandboxed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxUnavailable {
+    pub profile: SandboxProfile,
+    pub mechanism: SandboxMechanism,
+    pub reason: String,
+}
+
+impl std::fmt::Display for SandboxUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "sandbox profile {} is not enforced ({:?}): {} — refusing to run \
+             unsandboxed; install bubblewrap/sandbox-exec or select the off profile",
+            self.profile.as_str(),
+            self.mechanism,
+            self.reason
+        )
+    }
+}
+
+impl std::error::Error for SandboxUnavailable {}
+
+fn is_secret_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    [
+        "KEY",
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "PRIVATE",
+        "CREDENTIAL",
+        "_AUTH",
+        "APIKEY",
+    ]
+    .iter()
+    .any(|marker| upper.contains(marker))
+}
+
+fn strip_proxy_userinfo(value: &str) -> String {
+    let Some(scheme_end) = value.find("://") else {
+        return value.to_owned();
+    };
+    let (scheme, rest) = value.split_at(scheme_end + 3);
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    match authority.rfind('@') {
+        Some(at) => format!("{scheme}{}{path}", &authority[at + 1..]),
+        None => value.to_owned(),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Sandbox {
     pub profile: SandboxProfile,
@@ -1163,6 +1218,79 @@ impl Sandbox {
             self.mechanism,
             SandboxMechanism::Bubblewrap | SandboxMechanism::Seatbelt
         )
+    }
+
+    /// Fail-closed gate: `Ok` iff the profile is Off (explicit operator opt-out) or an
+    /// OS mechanism is actually armed. Callers must refuse to spawn on `Err`.
+    pub fn require_enforced(&self) -> Result<(), SandboxUnavailable> {
+        if self.profile == SandboxProfile::Off || self.is_enforced() {
+            return Ok(());
+        }
+        Err(SandboxUnavailable {
+            profile: self.profile,
+            mechanism: self.mechanism,
+            reason: self
+                .degraded_reason()
+                .or_else(|| self.passthrough_reason.clone())
+                .unwrap_or_else(|| "no enforcing mechanism on this platform".to_owned()),
+        })
+    }
+
+    /// Wrap, then require enforcement. Order matters: a Seatbelt profile-write failure
+    /// only marks the sandbox degraded *during* wrap, so checking before wrap would
+    /// pass a (Seatbelt, not-yet-degraded) sandbox that then runs on the host.
+    /// On `Err` the caller must not spawn the command.
+    pub fn wrap_command_enforced(
+        &self,
+        cmd: &mut Command,
+        workspace_root: &Path,
+    ) -> Result<(), SandboxUnavailable> {
+        self.wrap_command(cmd, workspace_root);
+        self.require_enforced()
+    }
+
+    /// Clear the child environment and copy only allowlisted, non-secret variables
+    /// from the parent. MUST be called after wrapping: under Seatbelt the wrapper
+    /// execs in place (its env becomes the child's), and `rewrap` does not preserve
+    /// `env_clear` state, so scrubbing before wrap would leak the parent env.
+    pub fn apply_scrubbed_env(&self, cmd: &mut Command, workspace_root: &Path) {
+        cmd.env_clear();
+        for name in self.rules_for(workspace_root).env_passthrough() {
+            if is_secret_env_name(&name) {
+                continue;
+            }
+            if let Ok(value) = std::env::var(&name) {
+                let value = if name.to_ascii_uppercase().contains("PROXY") {
+                    strip_proxy_userinfo(&value)
+                } else {
+                    value
+                };
+                cmd.env(&name, value);
+            }
+        }
+    }
+
+    /// Test-only constructor with a forced mechanism, so fail-closed refusal is
+    /// testable on hosts without bubblewrap. The setter that uses it in dependent
+    /// crates is `#[cfg(test)]`; production code cannot forge a sandbox.
+    #[cfg(feature = "test-seam")]
+    #[doc(hidden)]
+    pub fn forced_for_test(
+        profile: SandboxProfile,
+        mechanism: SandboxMechanism,
+        reason: Option<String>,
+    ) -> Self {
+        Self {
+            profile,
+            mechanism,
+            paths: SandboxPaths::from_env("."),
+            network_requested: false,
+            extra_read_only: Vec::new(),
+            grants: Vec::new(),
+            passthrough_reason: reason,
+            degraded: Arc::new(std::sync::Mutex::new(None)),
+            profile_dir: None,
+        }
     }
 
     /// Human-readable degradation notice, or None when enforced / no reason given.
@@ -2819,5 +2947,99 @@ mod tests {
         assert_ne!(written, decoy);
         assert_eq!(std::fs::read_to_string(&decoy).unwrap(), "untouched");
         assert_eq!(std::fs::read_to_string(&written).unwrap(), "(version 1)\n");
+    }
+
+    fn literal_sandbox(
+        profile: SandboxProfile,
+        mechanism: SandboxMechanism,
+        reason: Option<String>,
+    ) -> Sandbox {
+        Sandbox {
+            profile,
+            mechanism,
+            paths: SandboxPaths::from_env("."),
+            network_requested: false,
+            extra_read_only: Vec::new(),
+            grants: Vec::new(),
+            passthrough_reason: reason,
+            degraded: Arc::new(std::sync::Mutex::new(None)),
+            profile_dir: None,
+        }
+    }
+
+    #[test]
+    fn strict_passthrough_is_refused_by_require_enforced() {
+        let sandbox = literal_sandbox(
+            SandboxProfile::Strict,
+            SandboxMechanism::PassThrough,
+            Some("bubblewrap not installed".to_owned()),
+        );
+        let err = sandbox
+            .require_enforced()
+            .expect_err("Strict+PassThrough must refuse");
+        assert!(err.to_string().contains("not enforced"), "{err}");
+        assert!(err.reason.contains("bubblewrap not installed"), "{err}");
+
+        let mut cmd = Command::new("sh");
+        assert!(
+            sandbox
+                .wrap_command_enforced(&mut cmd, Path::new("/work/project"))
+                .is_err(),
+            "wrap-enforced must refuse PassThrough Strict"
+        );
+        assert_eq!(cmd.get_program(), "sh");
+    }
+
+    #[test]
+    fn off_profile_and_enforced_mechanisms_pass_require_enforced() {
+        let off = literal_sandbox(
+            SandboxProfile::Off,
+            SandboxMechanism::PassThrough,
+            Some("sandbox disabled by profile (off)".to_owned()),
+        );
+        assert!(off.require_enforced().is_ok(), "Off is an explicit opt-out");
+
+        let build = literal_sandbox(SandboxProfile::Build, SandboxMechanism::Bubblewrap, None);
+        assert!(
+            build.require_enforced().is_ok(),
+            "armed Bubblewrap must pass"
+        );
+    }
+
+    #[test]
+    fn seatbelt_degraded_during_wrap_is_refused() {
+        let sandbox = literal_sandbox(SandboxProfile::Strict, SandboxMechanism::Seatbelt, None);
+        let mut cmd = Command::new("sh");
+        let result = sandbox.wrap_command_enforced(&mut cmd, Path::new("/work/project"));
+        assert!(
+            result.is_err(),
+            "degraded Seatbelt must refuse, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn scrubbed_env_drops_secret_parent_vars() {
+        unsafe { std::env::set_var("VIKRAM_TEST_SECRET_XYZ", "shh") };
+        let sandbox = literal_sandbox(SandboxProfile::Off, SandboxMechanism::PassThrough, None);
+        let mut cmd = Command::new("sh");
+        sandbox.apply_scrubbed_env(&mut cmd, Path::new("/work/project"));
+        let leaked = cmd
+            .get_envs()
+            .any(|(key, _)| key == "VIKRAM_TEST_SECRET_XYZ");
+        unsafe { std::env::remove_var("VIKRAM_TEST_SECRET_XYZ") };
+        assert!(!leaked, "secret parent vars must never reach the child env");
+    }
+
+    #[test]
+    fn strip_proxy_userinfo_removes_embedded_credentials() {
+        assert_eq!(
+            strip_proxy_userinfo("http://user:pass@proxy.example:8080/path?q=1"),
+            "http://proxy.example:8080/path?q=1"
+        );
+        assert_eq!(
+            strip_proxy_userinfo("http://proxy.example:8080"),
+            "http://proxy.example:8080"
+        );
+        assert_eq!(strip_proxy_userinfo("socks5://a:b@h:1"), "socks5://h:1");
     }
 }
