@@ -685,6 +685,8 @@ async fn run_command_capture(
     max_stdout: usize,
     cancel: &CancellationToken,
 ) -> Result<(Vec<u8>, Vec<u8>, ExitStatus), ToolError> {
+    // ffmpeg/ffprobe read the host display and audio devices.
+    vikram_sandbox::session_sockets_needed("ffmpeg needs host display and audio devices");
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -785,6 +787,8 @@ async fn resolve_video(
 }
 
 fn spawn_mpv(mpv: &Path, url: &str) -> Result<(Child, Option<PathBuf>), ToolError> {
+    // mpv is a player: it needs the operator's display and audio session.
+    vikram_sandbox::session_sockets_needed("mpv needs the host display and audio session");
     let log_path = std::env::temp_dir().join(format!("vikram-mpv-{}.log", Uuid::new_v4()));
     let log_file = std::fs::OpenOptions::new()
         .create(true)

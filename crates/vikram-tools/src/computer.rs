@@ -221,6 +221,8 @@ async fn run_helper_with_limit(
         return Err(ToolError::Cancelled);
     }
 
+    // Input automation drives the operator's own X11/Wayland session by definition.
+    vikram_sandbox::session_sockets_needed("input automation needs the host X11/Wayland session");
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())

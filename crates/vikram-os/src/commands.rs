@@ -1415,6 +1415,9 @@ pub async fn web(
     bearer_token: Option<String>,
     open_browser: bool,
 ) -> Result<()> {
+    // Host UI, not agent code execution: this opens the URL in whatever browser the operator
+    // is already looking at, so there is nothing to confine.
+    vikram_sandbox::host_ui("opens the web UI in the operator's desktop browser");
     let state = gateway_state_with_token(app, bearer_token);
     let handle = GatewayServer::bind(bind, state).await?;
     let url = format!("http://{}/", handle.local_addr());

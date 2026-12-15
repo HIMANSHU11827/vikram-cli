@@ -998,6 +998,8 @@ async fn spawn_browser_session(
     http: &reqwest::Client,
     cancel: &CancellationToken,
 ) -> Result<BrowserSession, ToolError> {
+    // Chromium needs the display/DBus session, which `SandboxRules` cannot bind yet.
+    vikram_sandbox::session_sockets_needed("Chromium needs the host display and DBus session");
     let bin = discover_browser_binary().ok_or_else(|| {
         ToolError::ExecutionFailed(format!(
             "no Chromium/Chrome binary found (checked {BROWSER_ENV_VAR} and {}); install chromium or set {BROWSER_ENV_VAR}",

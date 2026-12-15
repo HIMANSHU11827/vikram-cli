@@ -89,6 +89,23 @@ impl ConfinementMode {
     }
 }
 
+/// Declares that a spawn site acts in the operator's own desktop session *by design*, so OS
+/// confinement does not apply — opening a URL in the browser the operator is looking at is a UI
+/// action, not agent code execution.
+///
+/// This is a declaration, not a bypass. The spawn-gate coverage test requires every spawning
+/// function to either wrap through the sandbox or state, in code, why it cannot; a site that does
+/// neither fails the build. No effect at runtime.
+pub fn host_ui(_reason: &'static str) {}
+
+/// Declares a spawn site that cannot be confined *yet* because [`SandboxRules`] cannot bind the
+/// display, DBus or audio sockets it needs.
+///
+/// Unlike [`host_ui`], this is real debt rather than a design boundary: `doctor` reports every
+/// site that carries it, and the list should shrink to zero as socket binding lands. No effect at
+/// runtime.
+pub fn session_sockets_needed(_reason: &'static str) {}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxMechanism {
@@ -3236,7 +3253,8 @@ mod tests {
             .rposition(|window| window[0] == "--setenv" && window[1] == "PATH")
             .expect("PATH is forwarded to the child");
         assert_eq!(
-            args[index + 2], "/declared/bin",
+            args[index + 2],
+            "/declared/bin",
             "the declared value must be the final --setenv for that name: {args:?}"
         );
     }

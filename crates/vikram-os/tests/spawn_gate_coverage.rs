@@ -1,5 +1,8 @@
-//! Invariant: every function that creates a process in the agent-facing crates routes that spawn
-//! through the confinement gate (`Sandbox::wrap_command_enforced` / `require_enforced`).
+//! Invariant: every function that creates a process in the agent-facing crates either routes that
+//! spawn through the confinement gate (`Sandbox::wrap_command_enforced` / `require_enforced`) or
+//! declares, in code, why it cannot be confined — `host_ui` for an action that belongs to the
+//! operator's desktop, `session_sockets_needed` for debt blocked on binding display/DBus/audio
+//! sockets. A bare spawn does neither and fails.
 //!
 //! The scan is **function-level**, not file-level: a file with one gated and one ungated spawner
 //! fails. Gating through a helper is allowed, because the helper's own body is scanned too, so an
@@ -30,6 +33,10 @@ const SCANNED_CRATES: &[&str] = &["vikram-tools", "vikram-mcp", "vikram-hive", "
 /// Markers proving a body passed the gate. Keep in sync with `vikram-sandbox`.
 const GATE_MARKERS: &[&str] = &["wrap_command_enforced(", "require_enforced("];
 
+/// Markers declaring *why* a spawn site runs unconfined. `host_ui` is a design boundary (the
+/// action belongs to the operator's desktop); `session_sockets_needed` is debt that must shrink.
+const DECLARATION_MARKERS: &[&str] = &["host_ui(", "session_sockets_needed("];
+
 /// Every `Command::new(...)` form (`std::process::`, `tokio::process::`, aliased `StdCommand::new`)
 /// contains this substring.
 const SPAWN_MARKER: &str = "Command::new(";
@@ -55,31 +62,14 @@ const PENDING_GATE: &[(&str, &str)] = &[
     ),
     (
         "crates/vikram-mcp/src/client.rs::establish",
-        "stdio servers spawn from config before a session sandbox exists",
-    ),
-    (
-        "crates/vikram-os/src/commands.rs::web",
-        "xdg-open opens the host browser; sandbox rules cannot bind the display/DBus session",
-    ),
-    (
-        "crates/vikram-tools/src/browser.rs::spawn_browser_session",
-        "Chromium needs the host display/DBus session; SandboxRules cannot bind those sockets yet",
-    ),
-    (
-        "crates/vikram-tools/src/computer.rs::run_helper_with_limit",
-        "input automation needs X11/Wayland session sockets",
+        "v1-only crate: built for vikram-cli/vikram-runtime, not linked by v2. Its v2 \
+         replacement is gated in os/mcp_client.rs::spawn_stdio_server. Kept in SCANNED_CRATES \
+         so a future v2 dependency on vikram-mcp fails this test instead of inheriting an \
+         ungated spawner.",
     ),
     (
         "crates/vikram-tools/src/lsp.rs::LspClient::spawn_and_initialize",
         "sandbox profile not threaded into LspManager yet",
-    ),
-    (
-        "crates/vikram-tools/src/media.rs::run_command_capture",
-        "ffmpeg needs display and audio session access",
-    ),
-    (
-        "crates/vikram-tools/src/media.rs::spawn_mpv",
-        "mpv needs display and audio session access",
     ),
 ];
 
@@ -158,7 +148,8 @@ fn self_ty_name(ty: &syn::Type) -> String {
 
 struct FnInfo {
     label: String,
-    gated: bool,
+    /// Wrapped through the sandbox gate, or explicitly declared unconfined.
+    covered: bool,
     /// The stdio method configured before the wrap, if any.
     stdio_before_wrap: Option<&'static str>,
 }
@@ -176,7 +167,10 @@ fn collect_block(
     if !body.contains(SPAWN_MARKER) {
         return;
     }
-    let gated = GATE_MARKERS.iter().any(|marker| body.contains(marker));
+    let gated = GATE_MARKERS
+        .iter()
+        .chain(DECLARATION_MARKERS.iter())
+        .any(|marker| body.contains(marker));
     let stdio_before_wrap = body.find("wrap_command").and_then(|wrap| {
         let head = body.get(..wrap).unwrap_or_default();
         STDIO_MARKERS
@@ -187,7 +181,7 @@ fn collect_block(
     });
     out.push(FnInfo {
         label,
-        gated,
+        covered: gated,
         stdio_before_wrap,
     });
 }
@@ -292,7 +286,7 @@ fn scanned_functions() -> Vec<(String, FnInfo)> {
 fn every_spawn_site_passes_through_the_confinement_gate() {
     let spawners: Vec<String> = scanned_functions()
         .into_iter()
-        .filter(|(_, function)| !function.gated)
+        .filter(|(_, function)| !function.covered)
         .map(|(key, _)| key)
         .collect();
     let pending: BTreeSet<&str> = PENDING_GATE.iter().map(|(key, _)| *key).collect();
@@ -348,5 +342,56 @@ fn every_wrapped_command_configures_stdio_after_the_wrap() {
         "stdio is configured before `wrap_command*`, so the wrapping will drop it — move the \
          `stdin`/`stdout`/`stderr` calls after the gate:\n{}",
         offenders.join("\n")
+    );
+}
+
+/// A declaration without a reason is a rubber stamp. Every `host_ui` / `session_sockets_needed`
+/// call must carry a string literal explaining itself, so `grep` and `doctor` produce a readable
+/// inventory of what runs outside the sandbox.
+#[test]
+fn every_unconfined_spawn_declares_a_reason() {
+    let root = repo_root();
+    let mut files = Vec::new();
+    for krate in SCANNED_CRATES {
+        rust_files(&root.join("crates").join(krate).join("src"), &mut files);
+    }
+    files.sort();
+
+    let mut offences = Vec::new();
+    for path in &files {
+        let source = fs::read_to_string(path).unwrap_or_default();
+        if !DECLARATION_MARKERS
+            .iter()
+            .any(|marker| source.contains(marker))
+        {
+            continue;
+        }
+        for marker in DECLARATION_MARKERS {
+            let mut rest = source.as_str();
+            while let Some(at) = rest.find(marker) {
+                let after = &rest[at + marker.len()..];
+                let reason = after.trim_start();
+                let quoted = reason
+                    .starts_with('"')
+                    .then(|| reason[1..].split('"').next().unwrap_or_default().to_owned());
+                match quoted {
+                    Some(text) if text.trim().len() >= 15 => {}
+                    Some(text) => offences.push(format!(
+                        "  {} — `{marker}` reason is too short to be useful: \"{text}\"",
+                        relative(path, &root)
+                    )),
+                    None => offences.push(format!(
+                        "  {} — `{marker}` needs a string literal reason",
+                        relative(path, &root)
+                    )),
+                }
+                rest = &rest[at + marker.len()..];
+            }
+        }
+    }
+    assert!(
+        offences.is_empty(),
+        "unconfined spawn declarations need a real reason:\n{}",
+        offences.join("\n")
     );
 }
