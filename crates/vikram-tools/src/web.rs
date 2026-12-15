@@ -611,6 +611,15 @@ fn format_rss_feed_text(items: &[SearchHit]) -> String {
     out.join("\n")
 }
 
+fn require_web_network(ctx: &ToolContext) -> Result<(), ToolError> {
+    if !ctx.lease.allow_network {
+        return Err(ToolError::CapabilityDenied(
+            "capability lease denies network access for web tools".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Fetches a public HTTP(S) URL with SSRF protection, RSS/HTML extraction, and safe clipping.
 #[derive(Debug, Clone)]
 pub struct WebFetchTool {
@@ -659,6 +668,7 @@ impl Tool for WebFetchTool {
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
+        require_web_network(&ctx)?;
         let raw_url = input
             .get("url")
             .and_then(Value::as_str)
@@ -1056,6 +1066,7 @@ impl Tool for WebSearchTool {
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
+        require_web_network(&ctx)?;
         let query = input
             .get("query")
             .and_then(Value::as_str)
@@ -1164,7 +1175,7 @@ fn format_search_output(query: &str, backend: &str, results: &[SearchHit]) -> St
 #[cfg(test)]
 mod tests {
     use super::{
-        SearchHit, html_to_plain_text, is_ddg_bot_challenge, parse_duckduckgo_lite,
+        SearchHit, Tool, html_to_plain_text, is_ddg_bot_challenge, parse_duckduckgo_lite,
         parse_rss_items, parse_wikipedia_opensearch, validate_public_url,
     };
 
@@ -1190,6 +1201,50 @@ mod tests {
         }
 
         assert!(validate_public_url("https://example.com/docs?q=rust").is_ok());
+    }
+
+    async fn make_ctx(allow_network: bool) -> super::ToolContext {
+        use super::ToolContext;
+        use vikram_kernel::{CapabilityLease, KernelStore};
+        use vikram_loop::{FileStampTracker, PathLockTable};
+        let ws = std::env::temp_dir();
+        ToolContext {
+            session_id: "test-web".to_owned(),
+            step_seq: 1,
+            workspace_root: ws.clone(),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            store: KernelStore::open_in_memory().await.unwrap(),
+            locks: std::sync::Arc::new(PathLockTable::new()),
+            stamps: std::sync::Arc::new(FileStampTracker::new()),
+            lease: CapabilityLease::new_root(0, u64::MAX, None, vec![ws], allow_network, 2),
+            pre_approved: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn web_fetch_denied_when_lease_denies_network() {
+        let tool = super::WebFetchTool::default();
+        let err = tool
+            .execute(
+                serde_json::json!({"url": "https://example.com/"}),
+                make_ctx(false).await,
+            )
+            .await
+            .expect_err("fetch must be denied when lease denies network");
+        assert!(matches!(err, super::ToolError::CapabilityDenied(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn web_search_denied_when_lease_denies_network() {
+        let tool = super::WebSearchTool::default();
+        let err = tool
+            .execute(
+                serde_json::json!({"query": "rust tokio"}),
+                make_ctx(false).await,
+            )
+            .await
+            .expect_err("search must be denied when lease denies network");
+        assert!(matches!(err, super::ToolError::CapabilityDenied(_)), "{err:?}");
     }
 
     #[test]
