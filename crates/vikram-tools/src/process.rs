@@ -20,7 +20,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::{Mutex, Notify, oneshot, watch};
 use tokio::task::JoinHandle;
-use tracing::{debug, warn};
+use tracing::debug;
 use vikram_kernel::now_ms;
 use vikram_loop::{Tool, ToolContext, ToolEffectClass, ToolError, ToolOutput};
 use vikram_sandbox::{Sandbox, SandboxProfile};
@@ -224,6 +224,7 @@ impl Drop for ManagedProcess {
 #[derive(Debug)]
 pub struct ProcessManager {
     sandbox_profile: SandboxProfile,
+    forced_sandbox: Option<Sandbox>,
     next_id: AtomicU64,
     processes: Mutex<HashMap<String, Arc<ManagedProcess>>>,
     bg_notify: Arc<Notify>,
@@ -250,6 +251,7 @@ impl ProcessManager {
     pub fn new(sandbox_profile: SandboxProfile) -> Self {
         Self {
             sandbox_profile,
+            forced_sandbox: None,
             next_id: AtomicU64::new(0),
             processes: Mutex::new(HashMap::new()),
             bg_notify: Arc::new(Notify::new()),
@@ -259,6 +261,12 @@ impl ProcessManager {
     /// Returns the configured [`SandboxProfile`].
     pub fn sandbox_profile(&self) -> SandboxProfile {
         self.sandbox_profile
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_forced_sandbox_for_test(mut self, sandbox: Sandbox) -> Self {
+        self.forced_sandbox = Some(sandbox);
+        self
     }
 
     /// Signals any active `shell.run` wait to detach and move to background.
@@ -631,23 +639,26 @@ impl Tool for ProcessSpawnTool {
             }
         };
 
-        let sandbox = Sandbox::detect_with_profile(
-            self.manager.sandbox_profile(),
-            ctx.lease.allow_network,
-            Vec::new(),
-        );
+        let sandbox = self.manager.forced_sandbox.clone().unwrap_or_else(|| {
+            Sandbox::detect_with_profile(
+                self.manager.sandbox_profile(),
+                ctx.lease.allow_network,
+                Vec::new(),
+            )
+        });
 
         let mut std_cmd = std::process::Command::new("sh");
         std_cmd.arg("-c").arg(command);
         std_cmd.current_dir(&cwd);
-        sandbox.wrap_command(&mut std_cmd, &ws_root);
+        sandbox
+            .wrap_command_enforced(&mut std_cmd, &ws_root)
+            .map_err(|e| ToolError::CapabilityDenied(e.to_string()))?;
+        sandbox.apply_scrubbed_env(&mut std_cmd, &ws_root);
 
-        if let Some(notice) = sandbox.enforcement_notice() {
-            if self.manager.sandbox_profile() == SandboxProfile::Off {
-                debug!(notice = %notice, "process.spawn running with sandbox off");
-            } else {
-                warn!(notice = %notice, "process.spawn sandbox fallback");
-            }
+        if self.manager.sandbox_profile() == SandboxProfile::Off
+            && let Some(notice) = sandbox.enforcement_notice()
+        {
+            debug!(notice = %notice, "process.spawn running with sandbox off");
         }
 
         let mut cmd = Command::from(std_cmd);
@@ -1072,6 +1083,36 @@ mod tests {
     fn parse_output(out: &ToolOutput) -> Value {
         assert!(!out.is_error, "unexpected error output: {}", out.text);
         serde_json::from_str(&out.text).expect("tool output should be valid JSON")
+    }
+
+    #[tokio::test]
+    async fn spawn_refuses_unenforced_strict_sandbox() {
+        use vikram_sandbox::SandboxMechanism;
+        let ws = TempDir::new().unwrap();
+        let ctx = make_ctx(&ws).await;
+        let manager = Arc::new(
+            ProcessManager::new(SandboxProfile::Strict).with_forced_sandbox_for_test(
+                Sandbox::forced_for_test(
+                    SandboxProfile::Strict,
+                    SandboxMechanism::PassThrough,
+                    Some("no bwrap".to_owned()),
+                ),
+            ),
+        );
+        let tool = ProcessSpawnTool::new(manager);
+        let marker = ws.path().join("ran.txt");
+        let err = tool
+            .execute(
+                json!({ "command": format!("touch {}", marker.display()) }),
+                ctx,
+            )
+            .await
+            .expect_err("unenforced Strict must refuse");
+        assert!(
+            matches!(err, ToolError::CapabilityDenied(ref r) if r.contains("not enforced")),
+            "{err:?}"
+        );
+        assert!(!marker.exists(), "refused command must not have run");
     }
 
     #[test]

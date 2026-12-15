@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::debug;
 use vikram_loop::{Tool, ToolContext, ToolEffectClass, ToolError, ToolOutput};
 use vikram_sandbox::{Sandbox, SandboxProfile};
 
@@ -25,6 +25,7 @@ pub struct ShellRunTool {
     sandbox_profile: SandboxProfile,
     proc_mgr: Option<Arc<ProcessManager>>,
     default_auto_bg_ms: u64,
+    forced_sandbox: Option<Sandbox>,
 }
 
 impl Default for ShellRunTool {
@@ -40,7 +41,14 @@ impl ShellRunTool {
             sandbox_profile,
             proc_mgr: None,
             default_auto_bg_ms: 0,
+            forced_sandbox: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_forced_sandbox_for_test(mut self, sandbox: Sandbox) -> Self {
+        self.forced_sandbox = Some(sandbox);
+        self
     }
 
     /// Creates a [`ShellRunTool`] backed by `proc_mgr` with [`DEFAULT_AUTO_BACKGROUND_MS`].
@@ -52,6 +60,7 @@ impl ShellRunTool {
             sandbox_profile,
             proc_mgr: Some(proc_mgr),
             default_auto_bg_ms: DEFAULT_AUTO_BACKGROUND_MS,
+            forced_sandbox: None,
         }
     }
 
@@ -153,20 +162,22 @@ impl Tool for ShellRunTool {
             }
         };
 
-        let sandbox =
-            Sandbox::detect_with_profile(self.sandbox_profile, ctx.lease.allow_network, Vec::new());
+        let sandbox = self.forced_sandbox.clone().unwrap_or_else(|| {
+            Sandbox::detect_with_profile(self.sandbox_profile, ctx.lease.allow_network, Vec::new())
+        });
 
         let mut std_cmd = std::process::Command::new("sh");
         std_cmd.arg("-c").arg(command);
         std_cmd.current_dir(&cwd);
-        sandbox.wrap_command(&mut std_cmd, &ws_root);
+        sandbox
+            .wrap_command_enforced(&mut std_cmd, &ws_root)
+            .map_err(|e| ToolError::CapabilityDenied(e.to_string()))?;
+        sandbox.apply_scrubbed_env(&mut std_cmd, &ws_root);
 
-        if let Some(notice) = sandbox.enforcement_notice() {
-            if self.sandbox_profile == SandboxProfile::Off {
-                debug!(notice = %notice, "shell.run running with sandbox off");
-            } else {
-                warn!(notice = %notice, "shell.run sandbox fallback");
-            }
+        if self.sandbox_profile == SandboxProfile::Off
+            && let Some(notice) = sandbox.enforcement_notice()
+        {
+            debug!(notice = %notice, "shell.run running with sandbox off");
         }
 
         let mut cmd = tokio::process::Command::from(std_cmd);
@@ -411,6 +422,33 @@ mod tests {
     fn parse_json(out: &ToolOutput) -> Value {
         assert!(!out.is_error, "unexpected error output: {}", out.text);
         serde_json::from_str(&out.text).expect("expected valid JSON output")
+    }
+
+    #[tokio::test]
+    async fn strict_forced_passthrough_refuses_and_does_not_run() {
+        use vikram_sandbox::SandboxMechanism;
+        let ws = TempDir::new().unwrap();
+        let ctx = make_ctx(&ws).await;
+        let marker = ws.path().join("ran.txt");
+        let shell = ShellRunTool::new(SandboxProfile::Strict).with_forced_sandbox_for_test(
+            Sandbox::forced_for_test(
+                SandboxProfile::Strict,
+                SandboxMechanism::PassThrough,
+                Some("no bwrap".to_owned()),
+            ),
+        );
+        let err = shell
+            .execute(
+                json!({ "command": format!("touch {}", marker.display()) }),
+                ctx,
+            )
+            .await
+            .expect_err("unenforced Strict must refuse");
+        assert!(
+            matches!(err, ToolError::CapabilityDenied(ref r) if r.contains("not enforced")),
+            "{err:?}"
+        );
+        assert!(!marker.exists(), "refused command must not have run");
     }
 
     #[tokio::test]

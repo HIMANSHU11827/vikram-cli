@@ -35,3 +35,4 @@ webpki-roots.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+vikram-sandbox = { workspace = true, features = ["test-seam"] }

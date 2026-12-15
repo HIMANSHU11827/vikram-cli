@@ -215,11 +215,12 @@ impl Tool for VerifyRunTool {
             }
         };
 
+        let sandbox =
+            Sandbox::detect_with_profile(self.sandbox_profile, ctx.lease.allow_network, Vec::new());
         let run_res = run_sandboxed_command(
             &command,
             &ws_root,
-            self.sandbox_profile,
-            ctx.lease.allow_network,
+            &sandbox,
             Duration::from_millis(timeout_ms),
             &ctx.cancel,
         )
@@ -270,17 +271,17 @@ struct CommandOutcome {
 async fn run_sandboxed_command(
     command: &str,
     ws_root: &Path,
-    profile: SandboxProfile,
-    allow_network: bool,
+    sandbox: &Sandbox,
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<CommandOutcome, ToolError> {
-    let sandbox = Sandbox::detect_with_profile(profile, allow_network, Vec::new());
-
     let mut std_cmd = std::process::Command::new("sh");
     std_cmd.arg("-c").arg(command);
     std_cmd.current_dir(ws_root);
-    sandbox.wrap_command(&mut std_cmd, ws_root);
+    sandbox
+        .wrap_command_enforced(&mut std_cmd, ws_root)
+        .map_err(|e| ToolError::CapabilityDenied(e.to_string()))?;
+    sandbox.apply_scrubbed_env(&mut std_cmd, ws_root);
 
     let mut cmd = Command::from(std_cmd);
     cmd.stdin(Stdio::null())
@@ -692,6 +693,35 @@ mod tests {
             lease,
             pre_approved: false,
         }
+    }
+
+    #[tokio::test]
+    async fn run_sandboxed_command_refuses_unenforced_strict_sandbox() {
+        use vikram_sandbox::{SandboxMechanism, SandboxProfile};
+        let ws = TempDir::new().unwrap();
+        let sandbox = Sandbox::forced_for_test(
+            SandboxProfile::Strict,
+            SandboxMechanism::PassThrough,
+            Some("no bwrap".to_owned()),
+        );
+        let marker = ws.path().join("ran.txt");
+        let result = run_sandboxed_command(
+            &format!("touch {}", marker.display()),
+            ws.path(),
+            &sandbox,
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+        )
+        .await;
+        let err = match result {
+            Ok(_) => panic!("unenforced Strict must refuse"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, ToolError::CapabilityDenied(ref r) if r.contains("not enforced")),
+            "{err:?}"
+        );
+        assert!(!marker.exists(), "refused command must not have run");
     }
 
     #[test]

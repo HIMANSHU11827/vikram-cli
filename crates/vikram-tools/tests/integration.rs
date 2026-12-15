@@ -582,23 +582,34 @@ fn wasmi_plugin_ed25519_verification_execution_and_fuel_exhaustion() {
 }
 
 #[tokio::test]
-async fn shell_run_with_strict_sandbox_runs_echo_and_rejects_denied_command() {
+async fn shell_run_with_strict_sandbox_never_runs_unsandboxed() {
     let ws = TempDir::new().unwrap();
     let registry = ToolRegistry::with_builtins();
     register_core_tools(&registry, false, SandboxProfile::Strict);
     let shell_tool = registry.get("shell.run").unwrap();
     let ctx = make_ctx(&ws, default_lease(&ws)).await;
 
-    let ok_out = shell_tool
+    let enforced =
+        vikram_sandbox::Sandbox::detect_with_profile(SandboxProfile::Strict, false, vec![])
+            .is_enforced();
+    let result = shell_tool
         .execute(
             serde_json::json!({ "command": "echo sandboxed-ok" }),
             ctx.clone(),
         )
-        .await
-        .unwrap();
-    assert!(!ok_out.is_error);
-    assert!(ok_out.text.contains("sandboxed-ok"));
-    assert!(!ok_out.verified_pass);
+        .await;
+    if enforced {
+        let ok_out = result.expect("enforced Strict host must run");
+        assert!(!ok_out.is_error);
+        assert!(ok_out.text.contains("sandboxed-ok"));
+        assert!(!ok_out.verified_pass);
+    } else {
+        let err = result.expect_err("unenforced Strict host must refuse");
+        assert!(
+            matches!(err, ToolError::CapabilityDenied(ref r) if r.contains("not enforced")),
+            "got {err:?}"
+        );
+    }
 
     let denied = shell_tool
         .execute(serde_json::json!({ "command": "cat .env" }), ctx)
