@@ -6,6 +6,25 @@ Status: 23 workspace crates, ~330k lines of Rust under `crates/`, 4,707 test ann
 files. `cargo test`/`cargo clippy` were **not** run for this revision of the doc — the counts come
 from the source tree, not from a test run, so treat pass/fail as unverified.
 
+## v2 branch snapshot — current work (read this first)
+
+> Updated on branch `v2/agent-loop-redesign` @ `706ec23`. The master-plan content below this
+> section describes the legacy (pre-v2) crates and is kept as reference only.
+
+- **Branch rule:** all work on `v2/agent-loop-redesign`; **never merge to `master`** without
+  the user's explicit go-ahead. Standing rules live in `AGENTS.md` (§ "Standing Instructions
+  & Session Memory") — read them every session; the user should never have to repeat them.
+- **v2 state (verified):** 10 new crates (`vikram-kernel`, `vikram-loop`, `vikram-providers`,
+  `vikram-tools`, `vikram-memory`, `vikram-hive`, `vikram-presence`, `vikram-gateway-v2`,
+  `vikram-tui-v2`, `vikram-os`) + `docs/v2/`; `cargo test` on them: 325 passed, 0 failed;
+  clippy scoped clean; `cargo fmt --check` still fails only in `vikram-tools/src/browser.rs`
+  and three `vikram-tui-v2` files. `master` untouched at `54023a3`.
+- **Next work (Phases 1–4 in `AGENTS.md`):** polish (fmt/docs/floor audit) → unify `vikram-os`
+  wiring on `VikramOsApp` → delete old crates in waves (never `vikram-sandbox` /
+  `vikram-codeindex`; `vikram-policy` only after the floor-equivalence test) → merge-readiness
+  gate, then stop and report. User decisions still needed before the final wave: binary rename
+  `vikram` → `vikram-os` and fresh-start `kernel.db`.
+
 ## Shipped (verified in code)
 
 - **Modularity**: stage points and pass-decline, a 14-point hook registry

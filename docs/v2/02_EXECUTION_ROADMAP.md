@@ -10,7 +10,7 @@
 * **Already Landed on Branch (`v2/agent-loop-redesign`):**
   * Root `Cargo.toml` updated with all 10 clean-slate v2 crates (`vikram-kernel`, `vikram-loop`, `vikram-providers`, `vikram-tools`, `vikram-memory`, `vikram-hive`, `vikram-presence`, `vikram-gateway-v2`, `vikram-tui-v2`, `vikram-os`) and locked workspace dependencies.
   * Complete A-to-Z specs in `docs/v2/`: `00_ARCHITECTURE_A_TO_Z.md`, `01_AGENT_LOOP_SPEC.md`, `02_EXECUTION_ROADMAP.md`, and `03_TOOLS_MCP_SKILLS_GATEWAY_SPEC.md` (covering Tools, MCP, Skills, Gateway, and Plugins).
-* **Phases 1–4 Core Architecture & Runnable Binary (`vikram-os`) COMPLETE & VERIFIED:** All 10 v2 crates pass strict `clippy -D warnings` (`-W unused-crate-dependencies`) and 131 automated tests (including OpenCode-ditto `vikram-tui-v2` `TestBackend` tests and full 4-Plane E2E tests). Legacy `vikram-runtime` / `vikram-store` / `vikram-gateway` remain isolated and untouched pending explicit cutover deletion.
+* **Phases 1–4 Core Architecture & Runnable Binary (`vikram-os`) COMPLETE & VERIFIED:** All 10 v2 crates pass `cargo clippy` scoped to the 10 packages (`--all-targets`, no warnings) and **325 automated tests** — verified by `cargo test -p vikram-kernel -p vikram-loop -p vikram-providers -p vikram-tools -p vikram-memory -p vikram-hive -p vikram-presence -p vikram-gateway-v2 -p vikram-tui-v2 -p vikram-os` (325 passed, 0 failed; including OpenCode-ditto `vikram-tui-v2` `TestBackend` tests and full 4-Plane E2E tests). `cargo fmt --check` still fails in `vikram-tools/src/browser.rs` and three `vikram-tui-v2` files pending a scoped `cargo fmt`. Legacy `vikram-runtime` / `vikram-store` / `vikram-gateway` remain isolated and untouched pending explicit cutover deletion.
 
 ---
 
