@@ -37,6 +37,8 @@ struct Redirection {
     is_write: bool,
     target: String,
     is_fd_dup: bool,
+    has_param_expansion: bool,
+    has_glob_in_cmd: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -99,8 +101,7 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "ls", "dir", "cat", "head", "tail", "wc", "nl", "tac", "rev", "sort", "uniq", "cut", "tr",
     "grep", "egrep", "fgrep", "rg", "ag", "ack", "fd", "fdfind", "tree", "file", "stat",
     "readlink", "realpath", "basename", "dirname", "pwd", "which", "whereis", "type", "echo",
-    "printf", "true", "false", "test", "[", "sleep", "diff", "cmp", "comm", "rustc", "pytest",
-    "py.test", "vitest", "jest", "mocha", "ctest",
+    "printf", "true", "false", "test", "[", "sleep", "diff", "cmp", "comm",
 ];
 
 /// Analyzes a shell command fail-closed against `workspace_root` and `lease`.
@@ -153,6 +154,14 @@ pub fn analyze_command(cmd: &str, workspace_root: &Path, lease: &CapabilityLease
             }
             if is_dev_null(&redir.target) {
                 continue;
+            }
+            if redir.has_param_expansion || redir.has_glob_in_cmd {
+                return BashVerdict::Deny {
+                    reason: format!(
+                        "parameter expansion or globbing in redirection target `{}` is forbidden",
+                        redir.target
+                    ),
+                };
             }
             if let Some(reason) =
                 check_token_path_safety(&redir.target, workspace_root, redir.is_write, lease)
@@ -316,6 +325,13 @@ pub(crate) fn is_read_only_syntax(cmd: &str) -> bool {
         if sc
             .redirections
             .iter()
+            .any(|r| r.has_param_expansion || r.has_glob_in_cmd)
+        {
+            return false;
+        }
+        if sc
+            .redirections
+            .iter()
             .any(|r| r.is_write && !r.is_fd_dup && !is_dev_null(&r.target))
         {
             return false;
@@ -381,7 +397,32 @@ enum SyntaxClass {
     Other,
 }
 
+fn dangerous_readonly_flag(cmd_name: &str, args: &[&str]) -> Option<String> {
+    let flag = match cmd_name {
+        "fd" | "fdfind" => args.iter().find(|a| {
+            **a == "--exec"
+                || **a == "--exec-batch"
+                || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains(['x', 'X']))
+        }),
+        "rg" => args
+            .iter()
+            .find(|a| **a == "--pre" || a.starts_with("--pre=")),
+        "sort" => args.iter().find(|a| {
+            **a == "--output"
+                || a.starts_with("--output=")
+                || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('o'))
+        }),
+        _ => return None,
+    }?;
+    Some(format!(
+        "`{cmd_name} {flag}` can execute commands or write files and requires approval"
+    ))
+}
+
 fn classify_command_syntax_only(cmd_name: &str, args: &[&str]) -> SyntaxClass {
+    if dangerous_readonly_flag(cmd_name, args).is_some() {
+        return SyntaxClass::Other;
+    }
     if READ_ONLY_COMMANDS.contains(&cmd_name) {
         return SyntaxClass::ReadOnly;
     }
@@ -437,18 +478,17 @@ fn classify_command_syntax_only(cmd_name: &str, args: &[&str]) -> SyntaxClass {
             _ => SyntaxClass::Other,
         },
         "cargo" => match first_non_flag(args) {
-            Some(
-                "test" | "nextest" | "check" | "clippy" | "doc" | "metadata" | "tree" | "version"
-                | "help",
-            ) => SyntaxClass::ReadOnly,
+            Some("metadata" | "tree" | "verify-project" | "version" | "help") => {
+                SyntaxClass::ReadOnly
+            }
             _ => SyntaxClass::Other,
         },
         "go" => match first_non_flag(args) {
-            Some("test" | "vet" | "list" | "version" | "doc" | "env") => SyntaxClass::ReadOnly,
+            Some("vet" | "list" | "version" | "doc" | "env") => SyntaxClass::ReadOnly,
             _ => SyntaxClass::Other,
         },
         "npm" | "pnpm" | "yarn" | "bun" => match first_non_flag(args) {
-            Some("test" | "list" | "ls" | "view" | "info" | "outdated") => SyntaxClass::ReadOnly,
+            Some("list" | "ls" | "view" | "info" | "outdated") => SyntaxClass::ReadOnly,
             _ => SyntaxClass::Other,
         },
         _ => SyntaxClass::Other,
@@ -461,6 +501,9 @@ fn classify_command(
     workspace_root: &Path,
     lease: &CapabilityLease,
 ) -> SegmentClass {
+    if let Some(reason) = dangerous_readonly_flag(cmd_name, args) {
+        return SegmentClass::RequireApproval(reason);
+    }
     if READ_ONLY_COMMANDS.contains(&cmd_name) {
         return SegmentClass::ReadOnly;
     }
@@ -505,20 +548,23 @@ fn classify_command(
         "git" => classify_git(args, workspace_root),
         "cargo" => classify_cargo(args, workspace_root),
         "go" => match first_non_flag(args) {
-            Some("test" | "vet" | "list" | "version" | "doc" | "env") => SegmentClass::ReadOnly,
-            Some("build" | "fmt" | "generate" | "mod") => {
-                SegmentClass::Mutation(vec![workspace_root.to_path_buf()])
+            Some("test" | "build" | "fmt" | "generate" | "mod") => {
+                SegmentClass::Mutation(vec![canonical_or_lexical(workspace_root)])
             }
+            Some("vet" | "list" | "version" | "doc" | "env") => SegmentClass::ReadOnly,
             Some(sub) => SegmentClass::RequireApproval(format!("`go {sub}` requires approval")),
             None => SegmentClass::ReadOnly,
         },
         "npm" | "pnpm" | "yarn" | "bun" => classify_node_pm(cmd_name, args, workspace_root),
+        "rustc" | "pytest" | "py.test" | "vitest" | "jest" | "mocha" | "ctest" => {
+            SegmentClass::Mutation(vec![canonical_or_lexical(workspace_root)])
+        }
         "python" | "python3" => {
             if args
                 .windows(2)
                 .any(|w| w[0] == "-m" && matches!(w[1], "pytest" | "unittest"))
             {
-                SegmentClass::ReadOnly
+                SegmentClass::Mutation(vec![canonical_or_lexical(workspace_root)])
             } else if args.contains(&"-c") {
                 SegmentClass::RequireApproval(format!("`{cmd_name} -c` executes inline code"))
             } else {
@@ -656,27 +702,27 @@ fn classify_git(args: &[&str], workspace_root: &Path) -> SegmentClass {
 fn classify_cargo(args: &[&str], workspace_root: &Path) -> SegmentClass {
     match first_non_flag(args) {
         Some(
-            "test" | "nextest" | "check" | "clippy" | "doc" | "metadata" | "tree"
-            | "verify-project" | "version" | "help",
-        )
-        | None => SegmentClass::ReadOnly,
-        Some("build" | "fmt" | "fix" | "bench" | "clean" | "generate-lockfile" | "update") => {
-            SegmentClass::Mutation(vec![workspace_root.to_path_buf()])
+            "test" | "nextest" | "check" | "clippy" | "doc" | "build" | "fmt" | "fix" | "bench"
+            | "clean" | "generate-lockfile" | "update",
+        ) => SegmentClass::Mutation(vec![canonical_or_lexical(workspace_root)]),
+        Some("metadata" | "tree" | "verify-project" | "version" | "help") | None => {
+            SegmentClass::ReadOnly
         }
         Some(sub) => SegmentClass::RequireApproval(format!("`cargo {sub}` requires approval")),
     }
 }
 
 fn classify_node_pm(pm: &str, args: &[&str], workspace_root: &Path) -> SegmentClass {
+    let ws_canon = canonical_or_lexical(workspace_root);
     match first_non_flag(args) {
-        Some("test" | "list" | "ls" | "view" | "info" | "outdated") => SegmentClass::ReadOnly,
+        Some("list" | "ls" | "view" | "info" | "outdated") => SegmentClass::ReadOnly,
+        Some("test") => SegmentClass::Mutation(vec![ws_canon]),
         Some("run") => {
             let mut non_flags = args.iter().copied().filter(|a| !a.starts_with('-'));
             let _ = non_flags.next(); // "run"
             match non_flags.next() {
-                Some("test" | "lint" | "check" | "typecheck") => SegmentClass::ReadOnly,
-                Some("build" | "fmt" | "format") => {
-                    SegmentClass::Mutation(vec![workspace_root.to_path_buf()])
+                Some("test" | "lint" | "check" | "typecheck" | "build" | "fmt" | "format") => {
+                    SegmentClass::Mutation(vec![ws_canon])
                 }
                 Some(script) => {
                     SegmentClass::RequireApproval(format!("`{pm} run {script}` requires approval"))
@@ -684,7 +730,7 @@ fn classify_node_pm(pm: &str, args: &[&str], workspace_root: &Path) -> SegmentCl
                 None => SegmentClass::ReadOnly,
             }
         }
-        Some("build" | "fmt") => SegmentClass::Mutation(vec![workspace_root.to_path_buf()]),
+        Some("build" | "fmt") => SegmentClass::Mutation(vec![ws_canon]),
         Some(sub) => SegmentClass::RequireApproval(format!("`{pm} {sub}` requires approval")),
         None => SegmentClass::ReadOnly,
     }
@@ -795,6 +841,90 @@ fn lease_allows_write(lease: &CapabilityLease, path: &Path) -> bool {
         .any(|root| resolved.starts_with(canonical_or_lexical(root)))
 }
 
+const PROTECTED_DIR_NAMES: &[&str] = &[".git", ".ssh", ".aws", ".gnupg", ".kube", ".vikram"];
+
+fn has_glob_meta(s: &str) -> bool {
+    s.contains('*') || s.contains('?') || s.contains('[')
+}
+
+fn shell_glob_matches(pattern: &str, text: &str) -> bool {
+    let pat: Vec<char> = pattern.chars().collect();
+    let txt: Vec<char> = text.chars().collect();
+    glob_match_from(&pat, 0, &txt, 0)
+}
+
+fn glob_match_from(pat: &[char], pi: usize, txt: &[char], ti: usize) -> bool {
+    if pi == pat.len() {
+        return ti == txt.len();
+    }
+    match pat[pi] {
+        '*' => {
+            let mut next = pi + 1;
+            while next < pat.len() && pat[next] == '*' {
+                next += 1;
+            }
+            if next == pat.len() {
+                return true;
+            }
+            (ti..=txt.len()).any(|k| glob_match_from(pat, next, txt, k))
+        }
+        '?' => ti < txt.len() && glob_match_from(pat, pi + 1, txt, ti + 1),
+        '[' => match parse_glob_class(pat, pi) {
+            Some((end, matched)) => {
+                ti < txt.len() && matched(txt[ti]) && glob_match_from(pat, end, txt, ti + 1)
+            }
+            None => ti < txt.len() && txt[ti] == '[' && glob_match_from(pat, pi + 1, txt, ti + 1),
+        },
+        c => ti < txt.len() && txt[ti] == c && glob_match_from(pat, pi + 1, txt, ti + 1),
+    }
+}
+
+type GlobClassMatcher = Box<dyn Fn(char) -> bool>;
+
+fn parse_glob_class(pat: &[char], start: usize) -> Option<(usize, GlobClassMatcher)> {
+    let mut i = start + 1;
+    let mut negate = false;
+    if i < pat.len() && (pat[i] == '!' || pat[i] == '^') {
+        negate = true;
+        i += 1;
+    }
+    let class_start = i;
+    let mut ranges: Vec<(char, char)> = Vec::new();
+    let mut literals: Vec<char> = Vec::new();
+    if i < pat.len() && pat[i] == ']' {
+        literals.push(']');
+        i += 1;
+    }
+    while i < pat.len() && pat[i] != ']' {
+        if i + 2 < pat.len() && pat[i + 1] == '-' && pat[i + 2] != ']' {
+            ranges.push((pat[i], pat[i + 2]));
+            i += 3;
+        } else {
+            literals.push(pat[i]);
+            i += 1;
+        }
+    }
+    if i >= pat.len() || i == class_start {
+        return None;
+    }
+    let end = i + 1;
+    Some((
+        end,
+        Box::new(move |c: char| {
+            let hit = literals.contains(&c) || ranges.iter().any(|(a, b)| c >= *a && c <= *b);
+            hit != negate
+        }),
+    ))
+}
+
+fn component_matches_pattern(pattern: &str, candidate: &str) -> bool {
+    if has_glob_meta(pattern) {
+        shell_glob_matches(pattern, candidate)
+    } else {
+        pattern == candidate
+    }
+}
+
 fn has_protected_subpath(token: &str) -> bool {
     let normalized = token.replace('\\', "/");
     let parts: Vec<&str> = normalized
@@ -806,14 +936,25 @@ fn has_protected_subpath(token: &str) -> bool {
         if *part == ".env" || part.starts_with(".env.") {
             return true;
         }
+        if part.starts_with('.')
+            && has_glob_meta(part)
+            && (shell_glob_matches(part, ".env")
+                || PROTECTED_DIR_NAMES
+                    .iter()
+                    .any(|name| shell_glob_matches(part, name)))
+        {
+            return true;
+        }
     }
 
     for protected in PROTECTED_SUBPATHS {
         let prot_parts: Vec<&str> = protected.split('/').collect();
         if parts.len() >= prot_parts.len()
-            && parts
-                .windows(prot_parts.len())
-                .any(|w| w == prot_parts.as_slice())
+            && parts.windows(prot_parts.len()).any(|w| {
+                w.iter()
+                    .zip(prot_parts.iter())
+                    .all(|(part, prot)| component_matches_pattern(part, prot))
+            })
         {
             return true;
         }
@@ -1104,6 +1245,8 @@ fn lex_commands(input: &str) -> LexOutcome {
             let is_fd_dup = can_be_fd_dup && is_fd_spec(&word.text);
             current.redirections.push(Redirection {
                 is_write,
+                has_param_expansion: word.has_param_expansion,
+                has_glob_in_cmd: word.has_glob_in_cmd,
                 target: word.text,
                 is_fd_dup,
             });

@@ -303,18 +303,106 @@ fn bash_ast_fail_closed_corpus() {
         }
     );
 
+    let ws_canon = std::fs::canonicalize(ws.path()).unwrap();
     assert_eq!(
         analyze_command("cargo test", ws.path(), &lease),
-        BashVerdict::ReadOnly
+        BashVerdict::WorkspaceMutation {
+            paths: vec![ws_canon.clone()]
+        }
     );
     assert_eq!(
         analyze_command("cargo test 2>&1", ws.path(), &lease),
-        BashVerdict::ReadOnly
+        BashVerdict::WorkspaceMutation {
+            paths: vec![ws_canon]
+        }
     );
     assert!(looks_like_passing_test_command("cargo test", 0));
     assert!(!looks_like_passing_test_command("cargo test", 1));
     assert!(!looks_like_passing_test_command("cargo test || true", 0));
     assert!(!looks_like_passing_test_command("cargo test; true", 0));
+}
+
+#[test]
+fn bash_ast_gate6_redirects_globs_flags_and_runner_reclassification() {
+    let ws = TempDir::new().unwrap();
+    let lease = default_lease(&ws);
+    let ws_canon = std::fs::canonicalize(ws.path()).unwrap();
+
+    for cmd in [
+        "cat < $HOME/secret",
+        "echo pwn > $TARGET",
+        "cat > .env*",
+        "cat < .e?v",
+        "cat .env*",
+        "cat .env.local",
+        "cat .e?v",
+        "cat .git/hook*",
+        "cat .git/con*",
+        "cat .ssh/id_*",
+        "cat .*",
+    ] {
+        assert!(
+            matches!(
+                analyze_command(cmd, ws.path(), &lease),
+                BashVerdict::Deny { .. }
+            ),
+            "expected Deny for `{cmd}`, got {:?}",
+            analyze_command(cmd, ws.path(), &lease)
+        );
+    }
+
+    for cmd in [
+        "fd -x rm {}",
+        "fd -X echo",
+        "fd --exec-batch echo",
+        "rg --pre ./script needle",
+        "sort -o out.txt input.txt",
+        "sort --output=out.txt input.txt",
+    ] {
+        assert!(
+            matches!(
+                analyze_command(cmd, ws.path(), &lease),
+                BashVerdict::RequireApproval { .. }
+            ),
+            "expected RequireApproval for `{cmd}`, got {:?}",
+            analyze_command(cmd, ws.path(), &lease)
+        );
+    }
+
+    for cmd in [
+        "cargo test",
+        "cargo check",
+        "cargo clippy",
+        "cargo doc",
+        "go test ./...",
+        "npm test",
+        "pytest",
+        "jest",
+        "rustc main.rs",
+    ] {
+        assert_eq!(
+            analyze_command(cmd, ws.path(), &lease),
+            BashVerdict::WorkspaceMutation {
+                paths: vec![ws_canon.clone()]
+            },
+            "expected WorkspaceMutation for `{cmd}`"
+        );
+    }
+
+    for cmd in [
+        "cargo metadata",
+        "ls *.rs",
+        "ls src",
+        "git status",
+        "rg needle src",
+    ] {
+        assert_eq!(
+            analyze_command(cmd, ws.path(), &lease),
+            BashVerdict::ReadOnly,
+            "expected ReadOnly for `{cmd}`, got {:?}",
+            analyze_command(cmd, ws.path(), &lease)
+        );
+    }
 }
 
 #[tokio::test]
