@@ -407,9 +407,10 @@ fn dangerous_readonly_flag(cmd_name: &str, args: &[&str]) -> Option<String> {
         "rg" => args
             .iter()
             .find(|a| **a == "--pre" || a.starts_with("--pre=")),
-        "sort" => args.iter().find(|a| {
+        "sort" | "tree" => args.iter().find(|a| {
             **a == "--output"
                 || a.starts_with("--output=")
+                || a.starts_with("-o")
                 || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('o'))
         }),
         _ => return None,
@@ -461,7 +462,16 @@ fn classify_command_syntax_only(cmd_name: &str, args: &[&str]) -> SyntaxClass {
             Some(
                 "status" | "log" | "diff" | "show" | "fetch" | "rev-parse" | "ls-files" | "ls-tree"
                 | "blame" | "grep" | "shortlog" | "describe",
-            ) => SyntaxClass::ReadOnly,
+            ) => {
+                if args
+                    .iter()
+                    .any(|a| *a == "--output" || a.starts_with("--output="))
+                {
+                    SyntaxClass::Other
+                } else {
+                    SyntaxClass::ReadOnly
+                }
+            }
             Some("branch") => {
                 let mutating = args.iter().any(|a| {
                     matches!(
@@ -556,7 +566,7 @@ fn classify_command(
             None => SegmentClass::ReadOnly,
         },
         "npm" | "pnpm" | "yarn" | "bun" => classify_node_pm(cmd_name, args, workspace_root),
-        "rustc" | "pytest" | "py.test" | "vitest" | "jest" | "mocha" | "ctest" => {
+        "rustc" | "pytest" | "py.test" | "vitest" | "jest" | "mocha" | "ctest" | "make" => {
             SegmentClass::Mutation(vec![canonical_or_lexical(workspace_root)])
         }
         "python" | "python3" => {
@@ -636,13 +646,26 @@ fn has_recursive_rm_flag(args: &[&str]) -> bool {
     false
 }
 
+fn git_has_output_flag(args: &[&str]) -> bool {
+    args.iter()
+        .any(|a| *a == "--output" || a.starts_with("--output="))
+}
+
 fn classify_git(args: &[&str], workspace_root: &Path) -> SegmentClass {
     let ws_canon = canonical_or_lexical(workspace_root);
     match first_non_flag(args) {
         Some(
             "status" | "log" | "diff" | "show" | "fetch" | "rev-parse" | "ls-files" | "ls-tree"
             | "blame" | "grep" | "shortlog" | "describe",
-        ) => SegmentClass::ReadOnly,
+        ) => {
+            if git_has_output_flag(args) {
+                SegmentClass::RequireApproval(
+                    "`git ... --output` can write files and requires approval".to_owned(),
+                )
+            } else {
+                SegmentClass::ReadOnly
+            }
+        }
         Some("branch") => {
             let mutating = args.iter().any(|a| {
                 matches!(
@@ -936,8 +959,15 @@ fn has_protected_subpath(token: &str) -> bool {
         if *part == ".env" || part.starts_with(".env.") {
             return true;
         }
-        if part.starts_with('.')
-            && has_glob_meta(part)
+        // Glob components that can match protected names are treated as protected.
+        // We only apply this to dot-prefixed or dot-hiding glob forms to avoid
+        // false positives on broad wildcards like `*` / `*.rs` while still
+        // catching `.env*`, `.e?v`, `[.]env`, `.?env`, `.git/hook*`, etc.
+        if has_glob_meta(part)
+            && (part.starts_with('.')
+                || part.starts_with('[')
+                || part.starts_with('?')
+                || part.starts_with("\\."))
             && (shell_glob_matches(part, ".env")
                 || PROTECTED_DIR_NAMES
                     .iter()
