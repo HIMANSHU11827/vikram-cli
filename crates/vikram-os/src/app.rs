@@ -63,9 +63,9 @@ pub struct VikramOsApp {
     pub root_lease: CapabilityLease,
     pub plugin_host: Arc<WasmPluginHost>,
     pub pending_questions: Arc<PendingQuestionRegistry>,
-    pub coordinator: Arc<SessionCoordinator>,
+    pub coordinator: Option<Arc<SessionCoordinator>>,
     pub gateway_state: GatewayState,
-    pub provider: Arc<dyn Provider>,
+    pub provider: Option<Arc<dyn Provider>>,
     pub sandbox_profile: SandboxProfile,
     pub permissions: PermissionPosture,
     submit_tx: mpsc::Sender<Submission>,
@@ -107,7 +107,7 @@ impl VikramOsApp {
             bus: self.bus.clone(),
             belief: self.belief.clone(),
             registry: Arc::clone(&self.registry),
-            provider: Some(Arc::clone(&self.provider)),
+            provider: self.provider.clone(),
             lease: self.root_lease.clone(),
             sandbox: self.sandbox_profile,
             allow_code_mode: false,
@@ -115,11 +115,61 @@ impl VikramOsApp {
         }
     }
 
+    /// Returns the configured provider or a clear configuration error.
+    pub fn require_provider(&self) -> Result<Arc<dyn Provider>> {
+        self.provider.clone().ok_or_else(|| {
+            crate::runtime::OsError::Config(crate::runtime::NO_PROVIDER_HINT.to_owned())
+        })
+    }
+
     /// Opens and wires all 4 planes with explicit policy, Code Mode, and verification options.
     pub async fn open_with_options(
         workspace_root: impl AsRef<Path>,
         data_dir: impl AsRef<Path>,
         provider: Arc<dyn Provider>,
+        sandbox_profile: SandboxProfile,
+        allow_code_mode: bool,
+        policy: TurnPolicyConfig,
+        verify_runner: Option<Arc<dyn VerifyRunner>>,
+    ) -> Result<Self> {
+        Self::open_with_options_maybe_provider(
+            workspace_root,
+            data_dir,
+            Some(provider),
+            sandbox_profile,
+            allow_code_mode,
+            policy,
+            verify_runner,
+        )
+        .await
+    }
+
+    /// Opens a kernel-only app without an LLM provider.
+    ///
+    /// Supports CRUD/info commands and doctor without provider credentials. Run/serve/web/tui
+    /// paths that need a coordinator/provider should use [`Self::open`] or
+    /// [`Self::open_with_options`].
+    pub async fn open_kernel_only(
+        workspace_root: impl AsRef<Path>,
+        data_dir: impl AsRef<Path>,
+        sandbox_profile: SandboxProfile,
+    ) -> Result<Self> {
+        Self::open_with_options_maybe_provider(
+            workspace_root,
+            data_dir,
+            None,
+            sandbox_profile,
+            false,
+            TurnPolicyConfig::default(),
+            None,
+        )
+        .await
+    }
+
+    async fn open_with_options_maybe_provider(
+        workspace_root: impl AsRef<Path>,
+        data_dir: impl AsRef<Path>,
+        provider: Option<Arc<dyn Provider>>,
         sandbox_profile: SandboxProfile,
         allow_code_mode: bool,
         policy: TurnPolicyConfig,
@@ -155,55 +205,61 @@ impl VikramOsApp {
             Some(bus.clone()),
         );
         let pending_questions = Arc::new(PendingQuestionRegistry::new());
-        registry.register_core(Arc::new(AskUserTool::new(
-            Arc::clone(&pending_questions),
-            bus.clone(),
-        )));
-        registry.register_core(Arc::new(MemorySearchTool::new(memory.graph.clone())));
-        registry.register_core(Arc::new(MemoryAssertTool::new(memory.graph.clone())));
-        registry.register_core(Arc::new(BotListTool));
-        registry.register_core(Arc::new(BotRunTool::new(
-            Arc::clone(&provider),
-            Arc::clone(&registry),
-            bus.clone(),
-            belief.clone(),
-            sandbox_profile,
-        )));
-        registry.register_core(Arc::new(SubagentSpawnTool::new(
-            Arc::clone(&provider),
-            Arc::clone(&registry),
-            bus.clone(),
-            belief.clone(),
-            sandbox_profile,
-        )));
-        registry.register_core(Arc::new(HiveMessageTool));
-        registry.register_core(Arc::new(HiveStatusTool));
-        registry.register_core(Arc::new(CronCreateTool {
-            registry: cron.clone(),
-            notify: Arc::clone(&cron_notify),
-        }));
-        registry.register_core(Arc::new(CronListTool {
-            registry: cron.clone(),
-        }));
-        registry.register_core(Arc::new(CronDeleteTool {
-            registry: cron.clone(),
-            notify: Arc::clone(&cron_notify),
-        }));
-        registry.register_core(Arc::new(CronToggleTool {
-            registry: cron.clone(),
-            notify: Arc::clone(&cron_notify),
-        }));
-        registry.register_core(Arc::new(CronRunNowTool {
-            registry: cron.clone(),
-            submit_tx: submit_tx.clone(),
-            notify: Arc::clone(&cron_notify),
-        }));
-        registry.register_core(Arc::new(SkillsListTool {
-            skills: skills.clone(),
-        }));
-        registry.register_core(Arc::new(SkillsReadTool {
-            skills: skills.clone(),
-        }));
+        if provider.is_some() {
+            registry.register_core(Arc::new(AskUserTool::new(
+                Arc::clone(&pending_questions),
+                bus.clone(),
+            )));
+            registry.register_core(Arc::new(MemorySearchTool::new(memory.graph.clone())));
+            registry.register_core(Arc::new(MemoryAssertTool::new(memory.graph.clone())));
+            registry.register_core(Arc::new(BotListTool));
+        }
+        if let Some(provider) = &provider {
+            registry.register_core(Arc::new(BotRunTool::new(
+                Arc::clone(provider),
+                Arc::clone(&registry),
+                bus.clone(),
+                belief.clone(),
+                sandbox_profile,
+            )));
+            registry.register_core(Arc::new(SubagentSpawnTool::new(
+                Arc::clone(provider),
+                Arc::clone(&registry),
+                bus.clone(),
+                belief.clone(),
+                sandbox_profile,
+            )));
+        }
+        if provider.is_some() {
+            registry.register_core(Arc::new(HiveMessageTool));
+            registry.register_core(Arc::new(HiveStatusTool));
+            registry.register_core(Arc::new(CronCreateTool {
+                registry: cron.clone(),
+                notify: Arc::clone(&cron_notify),
+            }));
+            registry.register_core(Arc::new(CronListTool {
+                registry: cron.clone(),
+            }));
+            registry.register_core(Arc::new(CronDeleteTool {
+                registry: cron.clone(),
+                notify: Arc::clone(&cron_notify),
+            }));
+            registry.register_core(Arc::new(CronToggleTool {
+                registry: cron.clone(),
+                notify: Arc::clone(&cron_notify),
+            }));
+            registry.register_core(Arc::new(CronRunNowTool {
+                registry: cron.clone(),
+                submit_tx: submit_tx.clone(),
+                notify: Arc::clone(&cron_notify),
+            }));
+            registry.register_core(Arc::new(SkillsListTool {
+                skills: skills.clone(),
+            }));
+            registry.register_core(Arc::new(SkillsReadTool {
+                skills: skills.clone(),
+            }));
+        }
 
         let mcp = Arc::new(
             McpClientManager::connect_and_register(
@@ -220,123 +276,129 @@ impl VikramOsApp {
             load_verified_plugins(&plugin_host, &workspace_root, home_dir.as_deref());
         let memory_prefix = format_memory_prefix(&memory).await;
 
-        let mut stable_prefix = stable_prefix_for(&workspace_root);
-        stable_prefix.extend(load_instruction_ladder(&workspace_root));
-        if let Some(mem_msg) = &memory_prefix {
-            stable_prefix.push(mem_msg.clone());
-        }
-        if let Some(skills_msg) = format_skills_prefix(&skills) {
-            stable_prefix.push(skills_msg);
-        }
-        if let Some(mcp_msg) = format_mcp_prefix(&mcp.statuses) {
-            stable_prefix.push(mcp_msg);
-        }
-
-        let mut hooks = policy.hooks.clone();
-        hooks.push(Arc::clone(&plugin_host) as Arc<dyn LoopHook>);
-
-        let config = CoordinatorConfig {
-            workspace_root: workspace_root.clone(),
-            stable_prefix,
-            policy,
-            channel_capacity: 64,
-        };
-
-        let coordinator = Arc::new(
-            SessionCoordinator::new(
-                store.clone(),
-                bus.clone(),
-                belief.clone(),
-                Arc::clone(&provider),
-                Arc::clone(&registry),
-                Arc::new(PathLockTable::new()),
-                Arc::new(FileStampTracker::new()),
-                LcmManager::default(),
-                root_lease.clone(),
-                verify_runner,
-                config,
-            )
-            .with_question_registry(Arc::clone(&pending_questions))
-            .with_hooks(hooks),
-        );
-
         let forwarder_cancel = CancellationToken::new();
-        let fwd_cancel = forwarder_cancel.clone();
-        let fwd_coord = Arc::clone(&coordinator);
-        let fwd_proc_mgr = Arc::clone(&proc_mgr);
-        let fwd_questions = Arc::clone(&pending_questions);
-        let fwd_bots = bots.clone();
-        let fwd_hives = hives.clone();
-        let forwarder_join = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = fwd_cancel.cancelled() => break,
-                    maybe_sub = submit_rx.recv() => {
-                        let Some(mut sub) = maybe_sub else { break; };
-                        if matches!(sub.op, Op::BackgroundActiveTool) {
-                            fwd_proc_mgr.request_background_active();
-                            continue;
-                        }
-                        if let Op::AnswerAskUser { request_id, answer } = sub.op {
-                            fwd_questions.answer(&request_id, answer);
-                            continue;
-                        }
-                        if let Some(raw_bot) = sub.session_id.strip_prefix("bot-chat-") {
-                            let bot_name = raw_bot.split("--").next().unwrap_or(raw_bot);
-                            if let Op::UserPrompt { text, .. }
-                            | Op::UserPromptMultimodal { text, .. } = &mut sub.op
-                                && !text.contains("[Bot Identity:")
-                                && let Ok(Some(bot)) = fwd_bots.get_bot_by_name(bot_name).await
-                            {
-                                let soul = bot.soul_prompt.trim();
-                                if soul.is_empty() {
+        let (coordinator, forwarder_join, cron_join) = if let Some(provider) = provider.clone() {
+            let mut stable_prefix = stable_prefix_for(&workspace_root);
+            stable_prefix.extend(load_instruction_ladder(&workspace_root));
+            if let Some(mem_msg) = &memory_prefix {
+                stable_prefix.push(mem_msg.clone());
+            }
+            if let Some(skills_msg) = format_skills_prefix(&skills) {
+                stable_prefix.push(skills_msg);
+            }
+            if let Some(mcp_msg) = format_mcp_prefix(&mcp.statuses) {
+                stable_prefix.push(mcp_msg);
+            }
+
+            let mut hooks = policy.hooks.clone();
+            hooks.push(Arc::clone(&plugin_host) as Arc<dyn LoopHook>);
+
+            let config = CoordinatorConfig {
+                workspace_root: workspace_root.clone(),
+                stable_prefix,
+                policy,
+                channel_capacity: 64,
+            };
+            let coordinator = Arc::new(
+                SessionCoordinator::new(
+                    store.clone(),
+                    bus.clone(),
+                    belief.clone(),
+                    provider,
+                    Arc::clone(&registry),
+                    Arc::new(PathLockTable::new()),
+                    Arc::new(FileStampTracker::new()),
+                    LcmManager::default(),
+                    root_lease.clone(),
+                    verify_runner,
+                    config,
+                )
+                .with_question_registry(Arc::clone(&pending_questions))
+                .with_hooks(hooks),
+            );
+
+            let fwd_cancel = forwarder_cancel.clone();
+            let fwd_coord = Arc::clone(&coordinator);
+            let fwd_proc_mgr = Arc::clone(&proc_mgr);
+            let fwd_questions = Arc::clone(&pending_questions);
+            let fwd_bots = bots.clone();
+            let fwd_hives = hives.clone();
+            let forwarder_join = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = fwd_cancel.cancelled() => break,
+                        maybe_sub = submit_rx.recv() => {
+                            let Some(mut sub) = maybe_sub else { break; };
+                            if matches!(sub.op, Op::BackgroundActiveTool) {
+                                fwd_proc_mgr.request_background_active();
+                                continue;
+                            }
+                            if let Op::AnswerAskUser { request_id, answer } = sub.op {
+                                fwd_questions.answer(&request_id, answer);
+                                continue;
+                            }
+                            if let Some(raw_bot) = sub.session_id.strip_prefix("bot-chat-") {
+                                let bot_name = raw_bot.split("--").next().unwrap_or(raw_bot);
+                                if let Op::UserPrompt { text, .. }
+                                | Op::UserPromptMultimodal { text, .. } = &mut sub.op
+                                    && !text.contains("[Bot Identity:")
+                                    && let Ok(Some(bot)) = fwd_bots.get_bot_by_name(bot_name).await
+                                {
+                                    let soul = bot.soul_prompt.trim();
+                                    if soul.is_empty() {
+                                        *text = format!(
+                                            "[Bot Identity: {} | role: {}]\n\n{}",
+                                            bot.name, bot.role, text
+                                        );
+                                    } else {
+                                        *text = format!(
+                                            "[Bot Identity: {} | role: {}]\n{}\n\n{}",
+                                            bot.name, bot.role, soul, text
+                                        );
+                                    }
+                                }
+                            } else if let Some(raw_hive) = sub.session_id.strip_prefix("hive-chat-") {
+                                let hive_id = raw_hive.split("--").next().unwrap_or(raw_hive);
+                                if let Op::UserPrompt { text, .. }
+                                | Op::UserPromptMultimodal { text, .. } = &mut sub.op
+                                    && !text.contains("[Hive Context:")
+                                    && let Ok(Some(hive)) = fwd_hives.get_hive(hive_id).await
+                                {
+                                    let members = if hive.members.is_empty() {
+                                        "none".to_owned()
+                                    } else {
+                                        hive.members
+                                            .iter()
+                                            .map(|m| format!("@{} ({})", m.id, m.role))
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    };
                                     *text = format!(
-                                        "[Bot Identity: {} | role: {}]\n\n{}",
-                                        bot.name, bot.role, text
-                                    );
-                                } else {
-                                    *text = format!(
-                                        "[Bot Identity: {} | role: {}]\n{}\n\n{}",
-                                        bot.name, bot.role, soul, text
+                                        "[Hive Context: {} | Members: {} | {}]\n\n{}",
+                                        hive.name, members, hive.description, text
                                     );
                                 }
                             }
-                        } else if let Some(raw_hive) = sub.session_id.strip_prefix("hive-chat-") {
-                            let hive_id = raw_hive.split("--").next().unwrap_or(raw_hive);
-                            if let Op::UserPrompt { text, .. }
-                            | Op::UserPromptMultimodal { text, .. } = &mut sub.op
-                                && !text.contains("[Hive Context:")
-                                && let Ok(Some(hive)) = fwd_hives.get_hive(hive_id).await
-                            {
-                                let members = if hive.members.is_empty() {
-                                    "none".to_owned()
-                                } else {
-                                    hive.members
-                                        .iter()
-                                        .map(|m| format!("@{} ({})", m.id, m.role))
-                                        .collect::<Vec<_>>()
-                                        .join(", ")
-                                };
-                                *text = format!(
-                                    "[Hive Context: {} | Members: {} | {}]\n\n{}",
-                                    hive.name, members, hive.description, text
-                                );
+                            if let Err(err) = fwd_coord.submit(sub).await {
+                                eprintln!("submission rejected by coordinator; dropping it: {err}");
+                                continue;
                             }
-                        }
-                        if let Err(err) = fwd_coord.submit(sub).await {
-                            eprintln!("submission rejected by coordinator; dropping it: {err}");
-                            continue;
                         }
                     }
                 }
-            }
-        });
-        let cron_join = spawn_scheduler(
-            cron.clone(),
-            submit_tx.clone(),
-            Arc::clone(&cron_notify),
-            forwarder_cancel.clone(),
-        );
+            });
+            let cron_join = spawn_scheduler(
+                cron.clone(),
+                submit_tx.clone(),
+                Arc::clone(&cron_notify),
+                forwarder_cancel.clone(),
+            );
+            (Some(coordinator), Some(forwarder_join), Some(cron_join))
+        } else {
+            let _ = (policy, verify_runner);
+            drop(submit_rx);
+            (None, None, None)
+        };
 
         let talker = TalkerEngine::new(
             belief.clone(),
@@ -385,8 +447,8 @@ impl VikramOsApp {
             submit_tx,
             cron_notify,
             forwarder_cancel,
-            forwarder_join: Mutex::new(Some(forwarder_join)),
-            cron_join: Mutex::new(Some(cron_join)),
+            forwarder_join: Mutex::new(forwarder_join),
+            cron_join: Mutex::new(cron_join),
         })
     }
 
@@ -406,7 +468,8 @@ impl VikramOsApp {
         &self,
         policy: TurnPolicyConfig,
         verify_runner: Option<Arc<dyn VerifyRunner>>,
-    ) -> SessionCoordinator {
+    ) -> Result<SessionCoordinator> {
+        let provider = self.require_provider()?;
         let mut stable_prefix = stable_prefix_for(&self.workspace_root);
         stable_prefix.extend(load_instruction_ladder(&self.workspace_root));
         if let Some(mem_msg) = &self.memory_prefix {
@@ -429,11 +492,11 @@ impl VikramOsApp {
             channel_capacity: 64,
         };
 
-        SessionCoordinator::new(
+        Ok(SessionCoordinator::new(
             self.store.clone(),
             self.bus.clone(),
             self.belief.clone(),
-            Arc::clone(&self.provider),
+            provider,
             Arc::clone(&self.registry),
             Arc::new(PathLockTable::new()),
             Arc::new(FileStampTracker::new()),
@@ -443,7 +506,7 @@ impl VikramOsApp {
             config,
         )
         .with_question_registry(Arc::clone(&self.pending_questions))
-        .with_hooks(hooks)
+        .with_hooks(hooks))
     }
 
     /// Gracefully shuts down the cron scheduler, submission forwarder, MCP clients,
@@ -457,7 +520,9 @@ impl VikramOsApp {
             let _ = join.await;
         }
         self.mcp.shutdown().await;
-        self.coordinator.shutdown().await;
+        if let Some(coordinator) = &self.coordinator {
+            coordinator.shutdown().await;
+        }
         let _ = self.memory.shutdown().await;
         let _ = self.store.shutdown().await;
     }

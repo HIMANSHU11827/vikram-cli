@@ -674,7 +674,12 @@ async fn skills_and_signed_wasm_plugins_work_and_tampered_plugins_fail_closed() 
             delivery: DeliveryMode::Queue,
         },
     };
-    app.coordinator.submit(sub).await.unwrap();
+    app.coordinator
+        .as_ref()
+        .expect("coordinator")
+        .submit(sub)
+        .await
+        .unwrap();
 
     let mut saw_denied = false;
     let mut saw_finished = false;

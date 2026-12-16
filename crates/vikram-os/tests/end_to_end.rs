@@ -240,6 +240,8 @@ async fn e2e_coding_turn_over_real_openai_sse_with_tools_cache_stop_and_restart(
 
     let session_id = "ses-e2e-1";
     app.coordinator
+        .as_ref()
+        .expect("coordinator")
         .submit(Submission {
             id: "sub-1".to_owned(),
             session_id: session_id.to_owned(),
@@ -253,7 +255,11 @@ async fn e2e_coding_turn_over_real_openai_sse_with_tools_cache_stop_and_restart(
         .await
         .unwrap();
 
-    app.coordinator.await_idle(session_id).await;
+    app.coordinator
+        .as_ref()
+        .expect("coordinator")
+        .await_idle(session_id)
+        .await;
 
     // 1. Verify file on disk was actually edited.
     let updated_math = std::fs::read_to_string(ws.path().join("src/math.rs")).unwrap();
@@ -329,7 +335,11 @@ async fn e2e_coding_turn_over_real_openai_sse_with_tools_cache_stop_and_restart(
     assert!(receipts.iter().all(|r| r.ok), "all receipts must be ok");
 
     // 4. Verify effect_log replay prevents re-executing Step 2's mutating fs.edit.
-    let prev_step_seq = app.coordinator.session_step_seq(session_id);
+    let prev_step_seq = app
+        .coordinator
+        .as_ref()
+        .expect("coordinator")
+        .session_step_seq(session_id);
     assert!(
         prev_step_seq >= 4,
         "expected >= 4 steps, got {prev_step_seq}"
@@ -384,10 +394,23 @@ async fn e2e_coding_turn_over_real_openai_sse_with_tools_cache_stop_and_restart(
     .await
     .unwrap();
 
-    app2.coordinator.attach_session(session_id).await.unwrap();
-    assert_eq!(app2.coordinator.session_step_seq(session_id), prev_step_seq);
+    app2.coordinator
+        .as_ref()
+        .expect("coordinator")
+        .attach_session(session_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        app2.coordinator
+            .as_ref()
+            .expect("coordinator")
+            .session_step_seq(session_id),
+        prev_step_seq
+    );
 
     app2.coordinator
+        .as_ref()
+        .expect("coordinator")
         .submit(Submission {
             id: "sub-2".to_owned(),
             session_id: session_id.to_owned(),
@@ -400,9 +423,17 @@ async fn e2e_coding_turn_over_real_openai_sse_with_tools_cache_stop_and_restart(
         })
         .await
         .unwrap();
-    app2.coordinator.await_idle(session_id).await;
+    app2.coordinator
+        .as_ref()
+        .expect("coordinator")
+        .await_idle(session_id)
+        .await;
 
-    let resumed_step_seq = app2.coordinator.session_step_seq(session_id);
+    let resumed_step_seq = app2
+        .coordinator
+        .as_ref()
+        .expect("coordinator")
+        .session_step_seq(session_id);
     assert!(
         resumed_step_seq > prev_step_seq,
         "expected monotonic step_seq > {prev_step_seq}, got {resumed_step_seq}"
@@ -642,7 +673,7 @@ async fn e2e_full_four_plane_hive_presence_memory_and_gateway() {
             &app.root_lease,
             &app.workspace_root,
             "main",
-            app.provider.as_ref(),
+            app.provider.as_ref().expect("provider configured").as_ref(),
             app.registry.clone(),
             app.store.clone(),
             app.bus.clone(),
@@ -726,7 +757,11 @@ async fn e2e_full_four_plane_hive_presence_memory_and_gateway() {
     .await
     .expect("ses-presence must emit TurnFinished");
 
-    app.coordinator.await_idle("ses-presence").await;
+    app.coordinator
+        .as_ref()
+        .expect("coordinator")
+        .await_idle("ses-presence")
+        .await;
     let belief_snap = app.belief.load();
     let gate_decision = AttentionGate::decide(&signal, &gum_snap, &belief_snap);
     assert!(matches!(gate_decision, GateDecision::InterruptNow { .. }));
@@ -908,7 +943,11 @@ async fn e2e_full_four_plane_hive_presence_memory_and_gateway() {
     .expect("SSE stream must deliver ses-a2a turn_finished within timeout");
     assert!(observed_finish, "SSE buffer: {sse_buf}");
 
-    app.coordinator.await_idle("ses-a2a").await;
+    app.coordinator
+        .as_ref()
+        .expect("coordinator")
+        .await_idle("ses-a2a")
+        .await;
     gw_handle.shutdown().await;
     app.shutdown().await;
 }

@@ -603,7 +603,7 @@ pub async fn run_app_prompt_with_images(
         std::sync::Arc::new(CargoCheckRunner::new(app.sandbox_profile))
             as std::sync::Arc<dyn VerifyRunner>
     });
-    let coord = app.coordinator_with(policy, verify);
+    let coord = app.coordinator_with(policy, verify)?;
 
     let session_id = new_session_id("run");
     let mut rx = app.bus.subscribe();
@@ -726,7 +726,7 @@ pub async fn chat(app: &VikramOsApp, max_steps: u32) -> Result<()> {
     let verify: Option<std::sync::Arc<dyn VerifyRunner>> = Some(std::sync::Arc::new(
         CargoCheckRunner::new(app.sandbox_profile),
     ));
-    let coord = std::sync::Arc::new(app.coordinator_with(policy, verify));
+    let coord = std::sync::Arc::new(app.coordinator_with(policy, verify)?);
 
     let pump = EventPump::spawn(app.bus.subscribe(), EventRenderer::new(true));
     let session_id = new_session_id("chat");
@@ -913,7 +913,7 @@ pub async fn subagent(
         max_steps,
     };
 
-    let provider = app.provider.clone();
+    let provider = app.require_provider()?;
     let pump = EventPump::spawn(app.bus.subscribe(), EventRenderer::new(true));
     let result = SubagentRunner
         .run(
@@ -1036,7 +1036,7 @@ pub async fn bot_run(
     use_worktree: bool,
     max_steps: u32,
 ) -> Result<()> {
-    let provider = app.provider.clone();
+    let provider = app.require_provider()?;
     let pump = EventPump::spawn(app.bus.subscribe(), EventRenderer::new(true));
     let result = BotRunner
         .run_bot(
@@ -1197,7 +1197,7 @@ pub async fn hive_run(
     with_verify: bool,
 ) -> Result<()> {
     let hive = find_hive(&app.store, name).await?;
-    let provider = app.provider.clone();
+    let provider = app.require_provider()?;
 
     ensure_clean_git_worktree(&app.workspace_root, app.sandbox_profile).await?;
 

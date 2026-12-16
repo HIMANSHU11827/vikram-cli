@@ -1032,6 +1032,55 @@ async fn main() {
                 return;
             }
 
+            // Kernel-only path (no provider credentials required): selected CRUD/info commands.
+            if matches!(
+                &other_cmd,
+                Command::Doctor { .. }
+                    | Command::Usage { .. }
+                    | Command::Skills {
+                        cmd: SkillsCommand::List
+                    }
+                    | Command::Plugins {
+                        cmd: PluginsCommand::List
+                    }
+                    | Command::Mcp {
+                        cmd: McpCommand::List
+                    }
+            ) {
+                let app = match VikramOsApp::open_kernel_only(
+                    cli.workspace.clone(),
+                    data_dir.clone(),
+                    sandbox,
+                )
+                .await
+                {
+                    Ok(app) => app,
+                    Err(err) => exit_with(err),
+                };
+                let runtime = app.to_runtime();
+                let result = match &other_cmd {
+                    Command::Doctor { .. } => {
+                        commands::doctor_with_fixes(&runtime, &pre_fixes).await
+                    }
+                    Command::Usage { limit } => commands::usage(&runtime, *limit).await,
+                    Command::Skills {
+                        cmd: SkillsCommand::List,
+                    } => commands::skills_list(&runtime),
+                    Command::Plugins {
+                        cmd: PluginsCommand::List,
+                    } => commands::plugins_list(&runtime),
+                    Command::Mcp {
+                        cmd: McpCommand::List,
+                    } => commands::mcp_list(&runtime).await,
+                    _ => Ok(()),
+                };
+                app.shutdown().await;
+                if let Err(err) = result {
+                    exit_with(err);
+                }
+                return;
+            }
+
             let mut opts = RuntimeOptions::new(cli.workspace.clone(), data_dir);
             let needs_model_override = matches!(
                 &other_cmd,
