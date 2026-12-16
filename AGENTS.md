@@ -150,9 +150,9 @@ re-tested.** Status below is for `v2/agent-loop-redesign`.
    (`fd -x`, `rg --pre`, `sort -o`); test runners (`cargo test` etc.) classified
    `PureRead` though they execute workspace code. Deny expansions/globs in redirects,
    protected-check glob matches, per-command flag denylists, reclassify runners Mutating.
-7. **Sandbox fails open:** when bwrap/Seatbelt is unavailable, `Strict` runs unsandboxed
-   with full parent env. Fail closed (`CapabilityDenied`) when profile ≠ Off and not
-   enforced; `env_clear` + allowlist at the tool layer.
+7. **[Fixed v2, `d23374a`] Sandbox fails open:** non-`Off` profiles fail closed when no
+   sandbox mechanism is enforced; enforced wrap path also clears/scrubs child env by default.
+   (Legacy `vikram-runtime` spawn sites still need the same treatment.)
 8. **[Fixed v2, `636b821` + existing web tools] Network lease ignored:** `web.fetch`/`web.search`
    already check `lease.allow_network`; HTTP MCP tool calls now also require network lease.
    MCP startup connect/initialize remains host-side (not a turn-lease path).
