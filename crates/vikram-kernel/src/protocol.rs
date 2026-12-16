@@ -51,6 +51,8 @@ pub struct Submission {
     pub id: String,
     pub session_id: String,
     pub epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<crate::capability::CapabilityLease>,
     pub op: Op,
 }
 
@@ -441,6 +443,7 @@ mod tests {
             id: "sub-1".into(),
             session_id: "ses-1".into(),
             epoch: 3,
+            lease: None,
             op: Op::UserPrompt {
                 text: "hello".into(),
                 delivery: DeliveryMode::Steer,
@@ -465,6 +468,7 @@ mod tests {
                 id: "sub-op".into(),
                 session_id: "ses-1".into(),
                 epoch: 4,
+                lease: None,
                 op,
             };
             let op_raw = serde_json::to_string(&sub_op).unwrap();
@@ -730,6 +734,7 @@ mod tests {
                 id: "sub-mm".into(),
                 session_id: "ses-1".into(),
                 epoch: 2,
+                lease: None,
                 op,
             };
             let raw = serde_json::to_string(&sub).unwrap();

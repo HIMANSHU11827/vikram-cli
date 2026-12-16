@@ -1208,6 +1208,25 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     }
   }
 
+  async function submitOwnerOp(op) {
+    const payload = {
+      id: 'sub-' + randomId(12),
+      session_id: state.sessionId,
+      epoch: state.epoch,
+      op
+    };
+    const resp = await fetch('/v2/approvals/resolve', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload)
+    });
+    if (!resp.ok) {
+      const txt = await resp.text();
+      throw new Error(txt || ('HTTP ' + resp.status));
+    }
+    return resp.json();
+  }
+
   async function sendApproval(decisionKey) {
     if (state.approvalQueue.length === 0) return;
     const current = state.approvalQueue.shift();
@@ -1216,7 +1235,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
       ? { decision: 'deny', reason: null }
       : { decision: decisionKey };
     try {
-      await submitOp({ op: 'approve', request_id: current.request_id, decision });
+      await submitOwnerOp({ op: 'approve', request_id: current.request_id, decision });
     } catch (err) {
       appendMessage('msg-error', String(err.message || err), 'APPROVAL ERROR');
     }
@@ -1227,7 +1246,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     const current = state.askQueue.shift();
     renderAskBox();
     try {
-      await submitOp({ op: 'answer_ask_user', request_id: current.request_id, answer: String(answer) });
+      await submitOwnerOp({ op: 'answer_ask_user', request_id: current.request_id, answer: String(answer) });
     } catch (err) {
       appendMessage('msg-error', String(err.message || err), 'ASK ERROR');
     }

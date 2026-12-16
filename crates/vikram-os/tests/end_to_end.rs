@@ -244,6 +244,7 @@ async fn e2e_coding_turn_over_real_openai_sse_with_tools_cache_stop_and_restart(
             id: "sub-1".to_owned(),
             session_id: session_id.to_owned(),
             epoch: 0,
+            lease: None,
             op: Op::UserPrompt {
                 text: "Fix src/math.rs so add(a, b) returns a + b, then verify.".to_owned(),
                 delivery: DeliveryMode::Queue,
@@ -391,6 +392,7 @@ async fn e2e_coding_turn_over_real_openai_sse_with_tools_cache_stop_and_restart(
             id: "sub-2".to_owned(),
             session_id: session_id.to_owned(),
             epoch: 0,
+            lease: None,
             op: Op::UserPrompt {
                 text: "Confirm status after restart.".to_owned(),
                 delivery: DeliveryMode::Queue,

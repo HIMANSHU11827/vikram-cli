@@ -489,6 +489,7 @@ pub async fn dispatch_job(
         id: format!("cron-sub-{run_id}"),
         session_id: session_id.clone(),
         epoch: 0,
+        lease: None,
         op: Op::UserPrompt {
             text: prompt_text,
             delivery: DeliveryMode::Queue,

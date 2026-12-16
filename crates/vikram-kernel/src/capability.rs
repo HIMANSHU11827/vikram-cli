@@ -63,6 +63,49 @@ impl CapabilityLease {
             .any(|root| target.starts_with(normalize_path(root)))
     }
 
+    /// Intersects two leases: the result never exceeds either side on any axis.
+    /// Unlike [`Self::narrow`], this does not consume delegation depth — both
+    /// leases were minted already-attenuated — and it never fails: a crafted
+    /// lease that tries to widen simply intersects down to the smaller grant.
+    pub fn intersect(&self, other: &CapabilityLease) -> CapabilityLease {
+        let allowed_tools = match (&self.allowed_tools, &other.allowed_tools) {
+            (None, None) => None,
+            (None, Some(tools)) => Some(tools.clone()),
+            (Some(tools), None) => Some(tools.clone()),
+            (Some(a), Some(b)) => Some(a.intersection(b).cloned().collect()),
+        };
+
+        let mut writable_roots: Vec<PathBuf> = Vec::new();
+        for root in self
+            .writable_roots
+            .iter()
+            .chain(other.writable_roots.iter())
+        {
+            let normalized = normalize_path(root);
+            let contained = self
+                .writable_roots
+                .iter()
+                .any(|r| normalized.starts_with(normalize_path(r)))
+                && other
+                    .writable_roots
+                    .iter()
+                    .any(|r| normalized.starts_with(normalize_path(r)));
+            if contained && !writable_roots.contains(&normalized) {
+                writable_roots.push(normalized);
+            }
+        }
+
+        CapabilityLease {
+            lease_id: other.lease_id.clone(),
+            issued_at_ms: other.issued_at_ms,
+            expires_at_ms: self.expires_at_ms.min(other.expires_at_ms),
+            allowed_tools,
+            writable_roots,
+            allow_network: self.allow_network && other.allow_network,
+            max_delegation_depth: self.max_delegation_depth.min(other.max_delegation_depth),
+        }
+    }
+
     /// Derive a child lease with strictly attenuated (never widened) capabilities.
     pub fn narrow(
         &self,
@@ -310,6 +353,54 @@ mod tests {
         // Depth 0 cannot delegate further
         let err = grandchild.narrow(None, None, false, 4_000, 1).unwrap_err();
         assert!(matches!(err, KernelError::InvalidCapability(_)));
+    }
+
+    #[test]
+    fn intersect_never_widens_either_lease() {
+        let now = 1_700_000_000_000_u64;
+        let parent = CapabilityLease::new_root(
+            now,
+            now + 10_000,
+            Some(tool_set(&["fs.read", "fs.write", "shell.run"])),
+            vec![PathBuf::from("/tmp/ws"), PathBuf::from("/tmp/other")],
+            true,
+            2,
+        );
+        // A crafted child that tries to widen tools, roots, network and expiry.
+        let child = CapabilityLease::new_root(
+            now,
+            now + 999_999,
+            Some(tool_set(&["fs.write", "fs.delete"])),
+            vec![PathBuf::from("/tmp/ws/sub"), PathBuf::from("/etc")],
+            true,
+            5,
+        );
+
+        let merged = parent.intersect(&child);
+        assert_eq!(
+            merged.allowed_tools,
+            Some(tool_set(&["fs.write"])),
+            "tools are the intersection, never a widening"
+        );
+        assert_eq!(merged.writable_roots, vec![PathBuf::from("/tmp/ws/sub")]);
+        assert!(merged.allow_network, "both parents allowed network here");
+        assert_eq!(merged.expires_at_ms, now + 10_000);
+        assert_eq!(merged.max_delegation_depth, 2);
+
+        let no_network = CapabilityLease::new_root(
+            now,
+            now + 10_000,
+            None,
+            vec![PathBuf::from("/tmp/ws")],
+            false,
+            1,
+        );
+        let merged = parent.intersect(&no_network);
+        assert!(!merged.allow_network, "network is ANDed, never ORed");
+        assert_eq!(
+            merged.allowed_tools,
+            Some(tool_set(&["fs.read", "fs.write", "shell.run"]))
+        );
     }
 
     #[test]

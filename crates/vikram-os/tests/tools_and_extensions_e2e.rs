@@ -11,7 +11,7 @@ use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use vikram_gateway_v2::GatewayServer;
+use vikram_gateway_v2::{GatewayAuth, GatewayServer};
 use vikram_hive::{BotDefinition, HiveDefinition, HiveMember, HiveMemberKind};
 use vikram_kernel::{
     CapabilityLease, DeliveryMode, EventMsg, Op, Submission, TokenUsage, TurnOutcome, now_ms,
@@ -635,6 +635,7 @@ async fn skills_and_signed_wasm_plugins_work_and_tampered_plugins_fail_closed() 
         id: Uuid::new_v4().to_string(),
         session_id: "ses-plugin-turn".to_owned(),
         epoch: 0,
+        lease: None,
         op: Op::UserPrompt {
             text: "check time".to_owned(),
             delivery: DeliveryMode::Queue,
@@ -799,7 +800,11 @@ for line in sys.stdin:
     assert_eq!(call_out.text, "sum=42");
 
     // HTTP MCP test against a real bound `GatewayServer`.
-    let gw = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), app.gateway_state.clone())
+    let gw_state = app.gateway_state.clone().with_auth(GatewayAuth {
+        bearer_token: None,
+        allow_unauthenticated_loopback: true,
+    });
+    let gw = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), gw_state)
         .await
         .unwrap();
     let gw_url = format!("http://{}/mcp", gw.local_addr());

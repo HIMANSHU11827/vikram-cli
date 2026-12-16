@@ -43,19 +43,11 @@ const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 256;
 
 /// Authentication settings for `GatewayServer`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GatewayAuth {
     pub bearer_token: Option<String>,
+    /// Disabled by default. Only for explicit local dev; never for remote/public binds.
     pub allow_unauthenticated_loopback: bool,
-}
-
-impl Default for GatewayAuth {
-    fn default() -> Self {
-        Self {
-            bearer_token: None,
-            allow_unauthenticated_loopback: true,
-        }
-    }
 }
 
 /// Server configuration for authentication, request limits, and connection capping.
@@ -334,7 +326,7 @@ async fn run_accept_loop(
             let io = TokioIo::new(stream);
             let service = service_fn(move |req| {
                 let req_ctx = conn_ctx.clone();
-                async move { handle_http_request(req, req_ctx).await }
+                async move { handle_http_request(req, req_ctx, peer_addr).await }
             });
 
             let mut conn = std::pin::pin!(http1::Builder::new().serve_connection(io, service));
@@ -356,6 +348,7 @@ async fn run_accept_loop(
 async fn handle_http_request(
     req: Request<Incoming>,
     ctx: ServerContext,
+    peer_addr: SocketAddr,
 ) -> std::result::Result<Response<GatewayBody>, GatewayError> {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
@@ -375,26 +368,36 @@ async fn handle_http_request(
             | (&Method::POST, "/webhooks/discord")
             | (&Method::POST, "/webhooks/generic")
     );
-    if !is_public && !is_webhook && !is_request_authorized(&req, &ctx.state.config.auth) {
-        return Ok(json_response(
-            StatusCode::UNAUTHORIZED,
-            &json!({ "error": "unauthorized" }),
-        ));
+    let principal = request_principal(&req, &ctx.state.config.auth, peer_addr);
+    let is_owner = principal == Some(Principal::Owner);
+    if !is_public && !is_webhook {
+        if principal.is_none() {
+            return Ok(json_response(
+                StatusCode::UNAUTHORIZED,
+                &json!({ "error": "unauthorized" }),
+            ));
+        }
+        if let Some(rejection) = shape_rejection(&req, &method, principal, peer_addr) {
+            return Ok(rejection);
+        }
     }
 
     let resp = match (method, path.as_str()) {
         (Method::GET, "/") | (Method::GET, "/web") => handle_web_ui(),
         (Method::GET, "/health") => handle_health(&ctx),
         (Method::GET, "/.well-known/agent-card.json") => handle_agent_card(),
-        (Method::GET, "/v2/sessions") => handle_sessions(&ctx).await,
+        (Method::GET, "/v2/sessions") => handle_sessions(&ctx, is_owner).await,
         (Method::POST, "/v2/submit") => handle_submit(req, &ctx).await,
-        (Method::GET, "/v2/events") => handle_events(query.as_deref(), &ctx),
+        (Method::POST, "/v2/approvals/resolve") => handle_owner_resolve(req, &ctx, is_owner).await,
+        (Method::GET, "/v2/events") => handle_events(query.as_deref(), &ctx, is_owner),
         (Method::POST, "/a2a") => handle_a2a(req, &ctx).await,
         (Method::POST, "/mcp") => handle_mcp(req, &ctx).await,
         (Method::POST, "/v2/nodes/register") => handle_nodes_register(req, &ctx).await,
         (Method::POST, "/v2/nodes/challenge") => handle_nodes_challenge(req, &ctx).await,
         (Method::POST, "/v2/nodes/verify") => handle_nodes_verify(req, &ctx).await,
-        (Method::POST, "/v2/channels/inbound") => handle_channels_inbound(req, &ctx).await,
+        (Method::POST, "/v2/channels/inbound") => {
+            handle_channels_inbound(req, &ctx, is_owner).await
+        }
         (Method::POST, "/webhooks/telegram") => {
             handle_webhook(WebhookPlatform::Telegram, req, &ctx).await
         }
@@ -416,24 +419,153 @@ async fn handle_http_request(
     Ok(resp)
 }
 
-fn is_request_authorized<B>(req: &Request<B>, auth: &GatewayAuth) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Principal {
+    /// Caller presented the configured bearer token.
+    Owner,
+    /// No token configured and the operator explicitly opted into
+    /// unauthenticated loopback; peer is loopback (checked here).
+    Loopback,
+}
+
+fn bearer_matches<B>(req: &Request<B>, auth: &GatewayAuth) -> bool {
+    let Some(expected) = auth.bearer_token.as_deref().filter(|t| !t.is_empty()) else {
+        return false;
+    };
+    let Some(raw) = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    if raw.len() < 7 || !raw[..7].eq_ignore_ascii_case("bearer ") {
+        return false;
+    }
+    constant_time_eq(&raw.as_bytes()[7..], expected.as_bytes())
+}
+
+fn request_principal<B>(
+    req: &Request<B>,
+    auth: &GatewayAuth,
+    peer_addr: SocketAddr,
+) -> Option<Principal> {
     match auth.bearer_token.as_deref() {
         Some(expected) if !expected.is_empty() => {
-            let Some(raw) = req
-                .headers()
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-            else {
-                return false;
-            };
-            if raw.len() < 7 || !raw[..7].eq_ignore_ascii_case("bearer ") {
-                return false;
-            }
-            let provided = &raw[7..];
-            constant_time_eq(provided.as_bytes(), expected.as_bytes())
+            bearer_matches(req, auth).then_some(Principal::Owner)
         }
-        Some(_) => false,
-        None => auth.allow_unauthenticated_loopback,
+        Some(_) => None,
+        None => (auth.allow_unauthenticated_loopback && peer_addr.ip().is_loopback())
+            .then_some(Principal::Loopback),
+    }
+}
+
+fn host_name_of(value: &str) -> &str {
+    let value = value.trim();
+    if let Some(rest) = value.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(rest);
+    }
+    value
+        .rsplit('@')
+        .next()
+        .unwrap_or(value)
+        .split(':')
+        .next()
+        .unwrap_or(value)
+}
+
+fn is_loopback_host_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("localhost")
+        || name
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Browser-shape defenses for non-public routes: DNS-rebinding (foreign Host
+/// aimed at loopback), cross-origin simple requests (Origin / Sec-Fetch-Site).
+/// JSON content-type is enforced where JSON bodies are read.
+fn shape_rejection<B>(
+    req: &Request<B>,
+    method: &Method,
+    principal: Option<Principal>,
+    peer_addr: SocketAddr,
+) -> Option<Response<GatewayBody>> {
+    let loopback_mode = principal == Some(Principal::Loopback);
+    if loopback_mode && !peer_addr.ip().is_loopback() {
+        return Some(json_response(
+            StatusCode::FORBIDDEN,
+            &json!({ "error": "peer is not loopback" }),
+        ));
+    }
+
+    let host_header = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if loopback_mode && !is_loopback_host_name(host_name_of(host_header)) {
+        return Some(json_response(
+            StatusCode::FORBIDDEN,
+            &json!({ "error": "host header is not loopback" }),
+        ));
+    }
+
+    if *method == Method::POST {
+        if let Some(fetch_site) = req
+            .headers()
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            && fetch_site.eq_ignore_ascii_case("cross-site")
+        {
+            return Some(json_response(
+                StatusCode::FORBIDDEN,
+                &json!({ "error": "cross-site request refused" }),
+            ));
+        }
+        if let Some(origin) = req
+            .headers()
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+        {
+            let origin_host = origin
+                .split("://")
+                .nth(1)
+                .unwrap_or(origin)
+                .split('/')
+                .next()
+                .unwrap_or("");
+            let origin_name = host_name_of(origin_host);
+            let same_host = !origin_name.is_empty()
+                && origin_name.eq_ignore_ascii_case(host_name_of(host_header));
+            if !is_loopback_host_name(origin_name) && !same_host {
+                return Some(json_response(
+                    StatusCode::FORBIDDEN,
+                    &json!({ "error": "origin is not trusted" }),
+                ));
+            }
+        }
+    }
+
+    None
+}
+
+fn require_json_content_type<B>(req: &Request<B>) -> std::result::Result<(), (StatusCode, String)> {
+    let ok = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.split(';')
+                .next()
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+        });
+    if ok {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "content-type must be application/json".to_owned(),
+        ))
     }
 }
 
@@ -441,7 +573,13 @@ fn handle_web_ui() -> Response<GatewayBody> {
     html_response(StatusCode::OK, web_ui::INDEX_HTML)
 }
 
-async fn handle_sessions(ctx: &ServerContext) -> Response<GatewayBody> {
+async fn handle_sessions(ctx: &ServerContext, is_owner: bool) -> Response<GatewayBody> {
+    if !is_owner {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "owner bearer token required" }),
+        );
+    }
     match ctx.state.store.list_sessions(50).await {
         Ok(sessions) => json_response(StatusCode::OK, &json!({ "sessions": sessions })),
         Err(err) => json_response(
@@ -463,10 +601,25 @@ fn handle_health(ctx: &ServerContext) -> Response<GatewayBody> {
 }
 
 async fn handle_submit(req: Request<Incoming>, ctx: &ServerContext) -> Response<GatewayBody> {
-    let body = match read_json_body::<Submission>(req, ctx.state.config.max_body_bytes).await {
+    let mut body = match read_json_body::<Submission>(req, ctx.state.config.max_body_bytes).await {
         Ok(sub) => sub,
         Err((status, msg)) => return json_response(status, &json!({ "error": msg })),
     };
+
+    // The generic surface never resolves approvals/awakeables and never shuts
+    // the coordinator down; those need the owner endpoint below.
+    if matches!(
+        body.op,
+        Op::Approve { .. } | Op::ResolveAwakeable { .. } | Op::AnswerAskUser { .. } | Op::Shutdown
+    ) {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            &json!({ "error": "control operation requires POST /v2/approvals/resolve" }),
+        );
+    }
+    // The gateway is not a lease issuer: a client-supplied lease is dropped so
+    // the coordinator default (or a server-minted channel lease) applies.
+    body.lease = None;
 
     let id = body.id.clone();
     let session_id = body.session_id.clone();
@@ -490,7 +643,59 @@ async fn handle_submit(req: Request<Incoming>, ctx: &ServerContext) -> Response<
     )
 }
 
-fn handle_events(query: Option<&str>, ctx: &ServerContext) -> Response<GatewayBody> {
+/// Owner-only resolution of approvals, awakeables, and ask-user answers.
+/// Bearer-configured deployments only: unauthenticated loopback mode can
+/// submit prompts but can never settle trust decisions for a session.
+async fn handle_owner_resolve(
+    req: Request<Incoming>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
+    if !is_owner {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "owner bearer token required" }),
+        );
+    }
+    let mut body = match read_json_body::<Submission>(req, ctx.state.config.max_body_bytes).await {
+        Ok(sub) => sub,
+        Err((status, msg)) => return json_response(status, &json!({ "error": msg })),
+    };
+    if !matches!(
+        body.op,
+        Op::Approve { .. } | Op::ResolveAwakeable { .. } | Op::AnswerAskUser { .. }
+    ) {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "only approve/resolve operations are accepted here" }),
+        );
+    }
+    body.lease = None;
+    let id = body.id.clone();
+    let session_id = body.session_id.clone();
+    let epoch = body.epoch;
+    if ctx.state.submit_tx.send(body).await.is_err() {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "error": "submission channel closed" }),
+        );
+    }
+    json_response(
+        StatusCode::ACCEPTED,
+        &json!({
+            "accepted": true,
+            "id": id,
+            "session_id": session_id,
+            "epoch": epoch,
+        }),
+    )
+}
+
+fn handle_events(
+    query: Option<&str>,
+    ctx: &ServerContext,
+    is_owner: bool,
+) -> Response<GatewayBody> {
     let session_filter = query.and_then(|q| {
         q.split('&').find_map(|pair| {
             let (k, v) = pair.split_once('=')?;
@@ -502,8 +707,15 @@ fn handle_events(query: Option<&str>, ctx: &ServerContext) -> Response<GatewayBo
         })
     });
 
+    if session_filter.is_none() && !is_owner {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            &json!({ "error": "session_id query parameter required" }),
+        );
+    }
+
     let rx = ctx.state.bus.subscribe();
-    let body = SseEventBody::new(rx, ctx.cancel.clone(), session_filter).boxed_unsync();
+    let body = SseEventBody::new(rx, ctx.cancel.clone(), session_filter, !is_owner).boxed_unsync();
 
     Response::builder()
         .status(StatusCode::OK)
@@ -536,6 +748,7 @@ fn handle_agent_card() -> Response<GatewayBody> {
                 "mcp": "/mcp",
                 "events": "/v2/events",
                 "submit": "/v2/submit",
+                "approvals": "/v2/approvals/resolve",
                 "health": "/health",
             }
         }),
@@ -663,6 +876,7 @@ async fn handle_a2a_send(id: Value, params: &Value, ctx: &ServerContext) -> Resp
         id: format!("sub-{}", Uuid::new_v4()),
         session_id: session_id.clone(),
         epoch: 0,
+        lease: None,
         op: Op::UserPrompt {
             text,
             delivery: DeliveryMode::Queue,
@@ -761,6 +975,7 @@ async fn handle_a2a_cancel(
         id: format!("sub-{}", Uuid::new_v4()),
         session_id,
         epoch: 0,
+        lease: None,
         op: Op::Interrupt,
     };
     if ctx.state.submit_tx.send(sub).await.is_err() {
@@ -1158,7 +1373,16 @@ async fn handle_webhook(
 async fn handle_channels_inbound(
     req: Request<Incoming>,
     ctx: &ServerContext,
+    is_owner: bool,
 ) -> Response<GatewayBody> {
+    // A caller must never mint a channel lease by claiming a sender identity:
+    // verified webhooks keep their own signed path into the same router.
+    if !is_owner {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "owner bearer token required" }),
+        );
+    }
     let msg = match read_json_body::<InboundMessage>(req, ctx.state.config.max_body_bytes).await {
         Ok(v) => v,
         Err((status, msg)) => return json_response(status, &json!({ "error": msg })),
@@ -1267,6 +1491,7 @@ async fn read_json_body<T: serde::de::DeserializeOwned>(
     req: Request<Incoming>,
     max_body_bytes: usize,
 ) -> std::result::Result<T, (StatusCode, String)> {
+    require_json_content_type(&req)?;
     let collected = read_body_bytes(req, max_body_bytes).await?;
     serde_json::from_slice::<T>(&collected)
         .map_err(|err| (StatusCode::BAD_REQUEST, format!("invalid json body: {err}")))
@@ -1276,6 +1501,9 @@ async fn read_jsonrpc_request(
     req: Request<Incoming>,
     max_body_bytes: usize,
 ) -> std::result::Result<JsonRpcRequest, Box<Response<GatewayBody>>> {
+    if let Err((status, msg)) = require_json_content_type(&req) {
+        return Err(Box::new(json_response(status, &json!({ "error": msg }))));
+    }
     let collected = read_body_bytes(req, max_body_bytes)
         .await
         .map_err(|(status, msg)| Box::new(json_response(status, &json!({ "error": msg }))))?;
@@ -1409,6 +1637,7 @@ struct SseEventBody {
     rx: Option<broadcast::Receiver<Event>>,
     cancel: CancellationToken,
     session_filter: Option<String>,
+    hide_sensitive: bool,
     fut: Option<SseRecvFuture>,
 }
 
@@ -1417,11 +1646,13 @@ impl SseEventBody {
         rx: broadcast::Receiver<Event>,
         cancel: CancellationToken,
         session_filter: Option<String>,
+        hide_sensitive: bool,
     ) -> Self {
         Self {
             rx: Some(rx),
             cancel,
             session_filter,
+            hide_sensitive,
             fut: None,
         }
     }
@@ -1469,6 +1700,17 @@ impl Body for SseEventBody {
                             self.rx = Some(rx);
                             if let Some(filter) = &self.session_filter
                                 && &event.session_id != filter
+                            {
+                                continue;
+                            }
+                            if self.hide_sensitive
+                                && matches!(
+                                    &event.msg,
+                                    EventMsg::AwakeableSuspended { .. }
+                                        | EventMsg::AwakeableResolved { .. }
+                                        | EventMsg::ApprovalRequested { .. }
+                                        | EventMsg::AskUserRequested { .. }
+                                )
                             {
                                 continue;
                             }

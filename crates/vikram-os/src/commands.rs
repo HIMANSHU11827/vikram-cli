@@ -65,6 +65,7 @@ fn submission(session_id: &str, epoch: u64, op: Op) -> Submission {
         id: Uuid::new_v4().to_string(),
         session_id: session_id.to_owned(),
         epoch,
+        lease: None,
         op,
     }
 }
@@ -1385,15 +1386,35 @@ pub async fn dream(rt: &AppRuntime, session: &str) -> Result<()> {
 // serve / acp
 // ---------------------------------------------------------------------------
 
-fn gateway_state_with_token(app: &VikramOsApp, token: Option<String>) -> GatewayState {
-    let mut state = app.gateway_state.clone();
-    if let Some(bearer) = token.filter(|t| !t.trim().is_empty()) {
-        state = state.with_auth(GatewayAuth {
-            bearer_token: Some(bearer),
-            allow_unauthenticated_loopback: false,
-        });
+fn gateway_state_with_token(
+    app: &VikramOsApp,
+    token: Option<String>,
+) -> (GatewayState, Option<String>) {
+    let provided = token.filter(|t| !t.trim().is_empty()).or_else(|| {
+        std::env::var("VIKRAM_GATEWAY_TOKEN")
+            .ok()
+            .filter(|t| !t.trim().is_empty())
+    });
+    let state = app.gateway_state.clone();
+    match provided {
+        Some(bearer) => (
+            state.with_auth(GatewayAuth {
+                bearer_token: Some(bearer),
+                allow_unauthenticated_loopback: false,
+            }),
+            None,
+        ),
+        None => {
+            let generated = format!("vikram-{}", Uuid::new_v4());
+            (
+                state.with_auth(GatewayAuth {
+                    bearer_token: Some(generated.clone()),
+                    allow_unauthenticated_loopback: false,
+                }),
+                Some(generated),
+            )
+        }
     }
-    state
 }
 
 /// Starts the always-on 4-Plane HTTP/SSE + MCP + A2A daemon backed by `VikramOsApp`.
@@ -1402,7 +1423,7 @@ pub async fn serve(app: &VikramOsApp, bind: &str, token: Option<String>) -> Resu
         .parse()
         .map_err(|err| OsError::Config(format!("invalid --bind address `{bind}`: {err}")))?;
 
-    let state = gateway_state_with_token(app, token);
+    let (state, generated_token) = gateway_state_with_token(app, token);
 
     let pump = EventPump::spawn(app.bus.subscribe(), EventRenderer::new(true));
     let handle = GatewayServer::bind(addr, state).await?;
@@ -1410,6 +1431,9 @@ pub async fn serve(app: &VikramOsApp, bind: &str, token: Option<String>) -> Resu
         "vikram-os gateway listening on http://{}",
         handle.local_addr()
     );
+    if let Some(generated) = &generated_token {
+        println!("  bearer token (generated for this run, keep secret): {generated}");
+    }
     println!(
         "  talker      : Plane 1 ready (epoch {})",
         app.talker.epoch()
@@ -1434,10 +1458,13 @@ pub async fn web(
     // Host UI, not agent code execution: this opens the URL in whatever browser the operator
     // is already looking at, so there is nothing to confine.
     vikram_sandbox::host_ui("opens the web UI in the operator's desktop browser");
-    let state = gateway_state_with_token(app, bearer_token);
+    let (state, generated_token) = gateway_state_with_token(app, bearer_token);
     let handle = GatewayServer::bind(bind, state).await?;
     let url = format!("http://{}/", handle.local_addr());
     println!("vikram-os web UI listening on {url}");
+    if let Some(generated) = &generated_token {
+        println!("  bearer token (generated for this run, paste into the UI): {generated}");
+    }
 
     if open_browser {
         let _ = std::process::Command::new("xdg-open")

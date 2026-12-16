@@ -1140,6 +1140,7 @@ async fn test_5_durable_effect_log_crash_replay_and_awakeable_across_reopen() {
             id: "sub-resolve".into(),
             session_id: "ses-replay".into(),
             epoch: 0,
+            lease: None,
             op: Op::ResolveAwakeable {
                 awakeable_id: awakeable_id.clone(),
                 payload: serde_json::json!({"approved": true, "reviewer": "alice"}),
@@ -1680,6 +1681,7 @@ async fn test_7_session_coordinator_mid_turn_steer_and_interrupt() {
             id: "sub-turn1".into(),
             session_id: "ses-coord".into(),
             epoch: 0,
+            lease: None,
             op: Op::UserPrompt {
                 text: "start task".into(),
                 delivery: vikram_kernel::DeliveryMode::Queue,
@@ -1694,6 +1696,7 @@ async fn test_7_session_coordinator_mid_turn_steer_and_interrupt() {
             id: "sub-steer-1".into(),
             session_id: "ses-coord".into(),
             epoch: 0,
+            lease: None,
             op: Op::Steer {
                 text: "Focus on error handling".into(),
             },
@@ -1722,6 +1725,7 @@ async fn test_7_session_coordinator_mid_turn_steer_and_interrupt() {
             id: "sub-turn2".into(),
             session_id: "ses-coord".into(),
             epoch: epoch_before,
+            lease: None,
             op: Op::UserPrompt {
                 text: "run slow job".into(),
                 delivery: vikram_kernel::DeliveryMode::Queue,
@@ -1737,6 +1741,7 @@ async fn test_7_session_coordinator_mid_turn_steer_and_interrupt() {
             id: "sub-interrupt".into(),
             session_id: "ses-coord".into(),
             epoch: epoch_before,
+            lease: None,
             op: Op::Interrupt,
         })
         .await
@@ -1826,6 +1831,7 @@ async fn test_8_persistent_transcript_monotonic_step_seq_and_tool_receipts_acros
                 id: "sub-1".into(),
                 session_id: "ses-persist".into(),
                 epoch: 0,
+                lease: None,
                 op: Op::UserPrompt {
                     text: "first prompt".into(),
                     delivery: vikram_kernel::DeliveryMode::Queue,
@@ -1900,6 +1906,7 @@ async fn test_8_persistent_transcript_monotonic_step_seq_and_tool_receipts_acros
             id: "sub-2".into(),
             session_id: "ses-persist".into(),
             epoch: 0,
+            lease: None,
             op: Op::UserPrompt {
                 text: "second prompt".into(),
                 delivery: vikram_kernel::DeliveryMode::Queue,
@@ -2127,6 +2134,7 @@ async fn test_10_interactive_approval_flow_allow_once_deny_and_allow_session() {
             id: "sub-approve-flow".into(),
             session_id: "ses-approve".into(),
             epoch: 0,
+            lease: None,
             op: Op::UserPrompt {
                 text: "run gated tool".into(),
                 delivery: vikram_kernel::DeliveryMode::Queue,
@@ -2151,6 +2159,7 @@ async fn test_10_interactive_approval_flow_allow_once_deny_and_allow_session() {
             id: "app-1".into(),
             session_id: "ses-approve".into(),
             epoch: 0,
+            lease: None,
             op: Op::Approve {
                 request_id: req1,
                 decision: ApprovalDecision::AllowOnce,
@@ -2169,6 +2178,7 @@ async fn test_10_interactive_approval_flow_allow_once_deny_and_allow_session() {
             id: "app-2".into(),
             session_id: "ses-approve".into(),
             epoch: 0,
+            lease: None,
             op: Op::Approve {
                 request_id: req2,
                 decision: ApprovalDecision::Deny {
@@ -2189,6 +2199,7 @@ async fn test_10_interactive_approval_flow_allow_once_deny_and_allow_session() {
             id: "app-3".into(),
             session_id: "ses-approve".into(),
             epoch: 0,
+            lease: None,
             op: Op::Approve {
                 request_id: req3,
                 decision: ApprovalDecision::AllowSession,
@@ -2971,6 +2982,7 @@ async fn set_auto_compact_toggles_threshold_dynamically() {
             id: "sub-off".into(),
             session_id: "ses-toggle".into(),
             epoch: 0,
+            lease: None,
             op: Op::SetAutoCompact {
                 enabled: false,
                 threshold_tokens: None,
@@ -2985,6 +2997,7 @@ async fn set_auto_compact_toggles_threshold_dynamically() {
             id: "sub-t1".into(),
             session_id: "ses-toggle".into(),
             epoch: 0,
+            lease: None,
             op: Op::UserPrompt {
                 text: "first prompt ".repeat(20),
                 delivery: vikram_kernel::DeliveryMode::Queue,
@@ -3008,6 +3021,7 @@ async fn set_auto_compact_toggles_threshold_dynamically() {
             id: "sub-on-default".into(),
             session_id: "ses-toggle".into(),
             epoch: 0,
+            lease: None,
             op: Op::SetAutoCompact {
                 enabled: true,
                 threshold_tokens: None,
@@ -3022,6 +3036,7 @@ async fn set_auto_compact_toggles_threshold_dynamically() {
             id: "sub-on-50".into(),
             session_id: "ses-toggle".into(),
             epoch: 0,
+            lease: None,
             op: Op::SetAutoCompact {
                 enabled: true,
                 threshold_tokens: Some(50),
@@ -3036,6 +3051,7 @@ async fn set_auto_compact_toggles_threshold_dynamically() {
             id: "sub-t2".into(),
             session_id: "ses-toggle".into(),
             epoch: 0,
+            lease: None,
             op: Op::UserPrompt {
                 text: "second prompt".into(),
                 delivery: vikram_kernel::DeliveryMode::Queue,
@@ -3212,6 +3228,7 @@ async fn allow_always_persists_across_coordinator_and_store_reopen() {
                 id: "sub-aa-1".into(),
                 session_id: "ses-aa-1".into(),
                 epoch: 0,
+                lease: None,
                 op: Op::UserPrompt {
                     text: "run gated".into(),
                     delivery: vikram_kernel::DeliveryMode::Queue,
@@ -3230,6 +3247,7 @@ async fn allow_always_persists_across_coordinator_and_store_reopen() {
                 id: "app-aa-1".into(),
                 session_id: "ses-aa-1".into(),
                 epoch: 0,
+                lease: None,
                 op: Op::Approve {
                     request_id: req_id,
                     decision: ApprovalDecision::AllowAlways,
@@ -3299,6 +3317,7 @@ async fn allow_always_persists_across_coordinator_and_store_reopen() {
                 id: "sub-aa-2".into(),
                 session_id: "ses-aa-2".into(),
                 epoch: 0,
+                lease: None,
                 op: Op::UserPrompt {
                     text: "run gated again".into(),
                     delivery: vikram_kernel::DeliveryMode::Queue,
@@ -3416,6 +3435,7 @@ async fn ask_user_tool_unblocks_via_answer_ask_user_and_falls_back_headless() {
             id: "sub-ask".into(),
             session_id: "ses-ask".into(),
             epoch: 0,
+            lease: None,
             op: Op::UserPromptMultimodal {
                 text: "deploy app".into(),
                 images: vec![vikram_kernel::ImageAttachment {
@@ -3452,6 +3472,7 @@ async fn ask_user_tool_unblocks_via_answer_ask_user_and_falls_back_headless() {
             id: "sub-ans".into(),
             session_id: "ses-ask".into(),
             epoch: 0,
+            lease: None,
             op: Op::AnswerAskUser {
                 request_id: ask_req_id,
                 answer: "staging".into(),
@@ -3587,5 +3608,182 @@ async fn test_malformed_tool_call_rejection_preserves_sibling_calls_and_round() 
     assert_eq!(tool_messages[1].tool_call_id.as_deref(), Some("good"));
     assert_eq!(tool_messages[1].content, "read ok");
 
+    store.shutdown().await.unwrap();
+}
+
+struct LeaseProbeTool;
+
+#[async_trait]
+impl Tool for LeaseProbeTool {
+    fn name(&self) -> &str {
+        "lease.probe"
+    }
+    fn description(&self) -> &str {
+        "Reports the execution lease this call runs under."
+    }
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object" })
+    }
+    fn effect_class(&self, _input: &serde_json::Value) -> ToolEffectClass {
+        ToolEffectClass::PureRead
+    }
+    fn conflict_key(&self, _input: &serde_json::Value) -> Option<String> {
+        None
+    }
+    async fn execute(
+        &self,
+        _input: serde_json::Value,
+        ctx: ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput::ok(
+            serde_json::json!({
+                "allowed_tools": ctx.lease.allowed_tools,
+                "writable_roots": ctx.lease.writable_roots,
+                "allow_network": ctx.lease.allow_network,
+            })
+            .to_string(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn test_submission_lease_attenuates_session_tools() {
+    let dir = TempDir::new().unwrap();
+    let store = KernelStore::open_in_memory().await.unwrap();
+    let bus = EventBus::new(store.clone());
+
+    let registry = Arc::new(ToolRegistry::new());
+    registry.register_core(Arc::new(LeaseProbeTool));
+
+    let probe_step = || {
+        ScriptedResponse::events(vec![
+            ProviderEvent::ToolCallComplete(ToolCall {
+                id: "probe-1".into(),
+                name: "lease.probe".into(),
+                arguments: serde_json::json!({}),
+            }),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+            },
+        ])
+    };
+    let done_step = || {
+        ScriptedResponse::events(vec![
+            ProviderEvent::TextDelta("done".into()),
+            ProviderEvent::Finished {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ])
+    };
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        probe_step(),
+        done_step(),
+        probe_step(),
+        done_step(),
+    ]));
+
+    let coord = SessionCoordinator::new(
+        store.clone(),
+        bus,
+        SharedBeliefStore::new(),
+        provider,
+        registry,
+        Arc::new(vikram_loop::PathLockTable::new()),
+        Arc::new(vikram_loop::FileStampTracker::new()),
+        LcmManager::default(),
+        permissive_lease(dir.path().to_path_buf()),
+        None,
+        CoordinatorConfig::new(dir.path().to_path_buf(), vec![ChatMessage::system("sys")]),
+    );
+
+    let now = now_ms();
+    let attenuated = CapabilityLease::new_root(
+        now,
+        now + 3_600_000,
+        Some(["lease.probe".to_owned()].into_iter().collect()),
+        vec![],
+        false,
+        0,
+    );
+
+    coord
+        .submit(Submission {
+            id: "sub-attenuated".into(),
+            session_id: "ses-lease-attenuated".into(),
+            epoch: 0,
+            lease: Some(attenuated),
+            op: Op::UserPrompt {
+                text: "probe lease".into(),
+                delivery: vikram_kernel::DeliveryMode::Queue,
+            },
+        })
+        .await
+        .unwrap();
+    timeout(
+        Duration::from_secs(5),
+        coord.await_idle("ses-lease-attenuated"),
+    )
+    .await
+    .expect("attenuated turn should finish");
+
+    let attenuated_transcript = coord.transcript("ses-lease-attenuated");
+    let probe_output = attenuated_transcript
+        .iter()
+        .find(|m| m.role == Role::Tool)
+        .expect("probe tool result")
+        .content
+        .clone();
+    assert!(
+        probe_output.contains("\"allow_network\":false"),
+        "submission lease must shrink network: {probe_output}"
+    );
+    assert!(
+        probe_output.contains("\"writable_roots\":[]"),
+        "submission lease must shrink writable roots: {probe_output}"
+    );
+    assert!(
+        probe_output.contains("lease.probe"),
+        "submission lease must restrict tools: {probe_output}"
+    );
+
+    coord
+        .submit(Submission {
+            id: "sub-default".into(),
+            session_id: "ses-lease-default".into(),
+            epoch: 0,
+            lease: None,
+            op: Op::UserPrompt {
+                text: "probe lease".into(),
+                delivery: vikram_kernel::DeliveryMode::Queue,
+            },
+        })
+        .await
+        .unwrap();
+    timeout(
+        Duration::from_secs(5),
+        coord.await_idle("ses-lease-default"),
+    )
+    .await
+    .expect("default turn should finish");
+
+    let default_transcript = coord.transcript("ses-lease-default");
+    let default_output = default_transcript
+        .iter()
+        .find(|m| m.role == Role::Tool)
+        .expect("probe tool result")
+        .content
+        .clone();
+    assert!(
+        default_output.contains("\"allow_network\":true"),
+        "no submission lease keeps coordinator default: {default_output}"
+    );
+    assert!(
+        default_output.contains("\"allowed_tools\":null"),
+        "no submission lease keeps coordinator default tools: {default_output}"
+    );
+
+    coord.shutdown().await;
     store.shutdown().await.unwrap();
 }

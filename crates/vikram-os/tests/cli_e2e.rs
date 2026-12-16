@@ -859,6 +859,7 @@ async fn app_wires_ask_user_tool_and_multimodal_run() {
                         id: "ans-1".into(),
                         session_id: ev.session_id,
                         epoch: ev.epoch,
+                        lease: None,
                         op: vikram_kernel::Op::AnswerAskUser {
                             request_id,
                             answer: "alpha".into(),

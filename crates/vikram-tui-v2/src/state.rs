@@ -2129,6 +2129,7 @@ impl TuiState {
             id: format!("tui-{session_id}-{seq}"),
             session_id,
             epoch,
+            lease: None,
             op,
         }
     }

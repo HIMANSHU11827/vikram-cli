@@ -150,6 +150,7 @@ impl AcpHandler {
             id: submission_id.clone(),
             session_id,
             epoch,
+            lease: None,
             op: Op::UserPrompt {
                 text,
                 delivery: DeliveryMode::Queue,
@@ -187,6 +188,7 @@ impl AcpHandler {
             id: format!("sub-{}", Uuid::new_v4()),
             session_id: session_id.clone(),
             epoch,
+            lease: None,
             op: Op::Interrupt,
         };
 

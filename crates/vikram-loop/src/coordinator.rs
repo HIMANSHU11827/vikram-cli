@@ -204,6 +204,23 @@ impl SessionCoordinator {
             .unwrap_or_default()
     }
 
+    /// An awakeable may only be resolved by a submission naming the session it
+    /// was created for; a mismatched session is refused before any resolution.
+    async fn check_awakeable_session(
+        &self,
+        session_id: &str,
+        awakeable_id: &str,
+    ) -> Result<(), LoopError> {
+        if let Some(record) = self.store.get_awakeable(awakeable_id).await?
+            && record.session_id != session_id
+        {
+            return Err(LoopError::InvalidState(format!(
+                "awakeable `{awakeable_id}` belongs to a different session"
+            )));
+        }
+        Ok(())
+    }
+
     /// Submits an operation to a session. Control operations (`Op::Interrupt`,
     /// `Op::Steer`, `Op::ResolveAwakeable`) take effect immediately without waiting
     /// behind an in-flight turn.
@@ -259,6 +276,8 @@ impl SessionCoordinator {
                 awakeable_id,
                 payload,
             } => {
+                self.check_awakeable_session(&sub.session_id, awakeable_id)
+                    .await?;
                 let resolved = self
                     .store
                     .resolve_awakeable(awakeable_id, payload.clone(), now_ms())
@@ -285,6 +304,8 @@ impl SessionCoordinator {
                 request_id,
                 decision,
             } => {
+                self.check_awakeable_session(&sub.session_id, request_id)
+                    .await?;
                 let payload = serde_json::to_value(decision)?;
                 let resolved = self
                     .store
@@ -467,6 +488,7 @@ impl SessionCoordinator {
                     id: format!("shutdown-{}", uuid::Uuid::new_v4()),
                     session_id: String::new(),
                     epoch: 0,
+                    lease: None,
                     op: Op::Shutdown,
                 })
                 .await;
@@ -609,6 +631,7 @@ async fn run_session_actor(mut ctx: SessionActorCtx) {
     let _ = ctx.loaded_tx.send(true);
 
     while let Some(sub) = ctx.rx.recv().await {
+        let sub_lease = sub.lease.clone();
         match sub.op {
             Op::Shutdown => break,
             Op::CompactNow => {
@@ -670,13 +693,14 @@ async fn run_session_actor(mut ctx: SessionActorCtx) {
                 mark_op_finished(&ctx.control);
             }
             Op::UserPrompt { text, .. } => {
-                run_user_prompt(&ctx, &assembler, ChatMessage::user(text)).await;
+                run_user_prompt(&ctx, &assembler, ChatMessage::user(text), sub_lease).await;
             }
             Op::UserPromptMultimodal { text, images, .. } => {
                 run_user_prompt(
                     &ctx,
                     &assembler,
                     ChatMessage::user_with_images(text, images),
+                    sub_lease,
                 )
                 .await;
             }
@@ -695,7 +719,13 @@ async fn run_user_prompt(
     ctx: &SessionActorCtx,
     assembler: &ContextAssembler,
     user_msg: ChatMessage,
+    submission_lease: Option<CapabilityLease>,
 ) {
+    // A submission lease can only shrink the session default, never widen it:
+    // intersect() is monotonic on every axis even for a crafted lease value.
+    let turn_lease = submission_lease
+        .map(|lease| ctx.lease.intersect(&lease))
+        .unwrap_or_else(|| ctx.lease.clone());
     let cancel = CancellationToken::new();
     let (turn_epoch, starting_step_seq, mut transcript, mut cache_guard, approvals) = {
         let mut ctrl = ctx.control.lock().unwrap_or_else(|e| e.into_inner());
@@ -726,7 +756,7 @@ async fn run_user_prompt(
             belief: ctx.belief.clone(),
             locks: ctx.locks.clone(),
             stamps: ctx.stamps.clone(),
-            lease: ctx.lease.clone(),
+            lease: turn_lease,
             cancel,
             config: ctx.config.policy.clone(),
             verify_runner: ctx.verify_runner.as_deref(),

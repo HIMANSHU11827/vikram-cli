@@ -247,6 +247,7 @@ impl ChannelRouter {
             id: format!("sub-{}", Uuid::new_v4()),
             session_id,
             epoch: 0,
+            lease: Some(lease.clone()),
             op: Op::UserPrompt {
                 text: msg.text,
                 delivery: DeliveryMode::Queue,

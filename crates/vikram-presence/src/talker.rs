@@ -232,6 +232,7 @@ impl TalkerEngine {
             id: format!("sub-talker-{epoch}-{}", now_ms()),
             session_id: session_id.to_owned(),
             epoch,
+            lease: None,
             op: Op::UserPrompt {
                 text: trimmed.to_owned(),
                 delivery: DeliveryMode::Steer,
@@ -288,6 +289,7 @@ impl TalkerEngine {
             id: format!("sub-barge-{new_epoch}-{}", now_ms()),
             session_id: session_id.to_owned(),
             epoch: new_epoch,
+            lease: None,
             op: Op::Interrupt,
         };
 

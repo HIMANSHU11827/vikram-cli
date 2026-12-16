@@ -316,8 +316,9 @@ impl VikramOsApp {
                                 );
                             }
                         }
-                        if fwd_coord.submit(sub).await.is_err() {
-                            break;
+                        if let Err(err) = fwd_coord.submit(sub).await {
+                            eprintln!("submission rejected by coordinator; dropping it: {err}");
+                            continue;
                         }
                     }
                 }

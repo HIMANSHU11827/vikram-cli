@@ -201,7 +201,11 @@ async fn setup_test_gateway(
         submit_tx,
         root_lease,
         dir.path().to_path_buf(),
-    );
+    )
+    .with_auth(GatewayAuth {
+        bearer_token: None,
+        allow_unauthenticated_loopback: true,
+    });
 
     let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), state.clone())
         .await
@@ -233,7 +237,7 @@ async fn health_and_submit_and_live_sse_events_stream() {
     assert!(health["belief_version"].as_u64().unwrap() >= 1);
 
     let mut sse_resp = client
-        .get(format!("{base}/v2/events"))
+        .get(format!("{base}/v2/events?session_id=ses-sse"))
         .send()
         .await
         .unwrap()
@@ -253,6 +257,7 @@ async fn health_and_submit_and_live_sse_events_stream() {
         id: "sub-http-1".to_owned(),
         session_id: "ses-sse".to_owned(),
         epoch: 1,
+        lease: None,
         op: Op::UserPrompt {
             text: "hello gateway".to_owned(),
             delivery: DeliveryMode::Queue,
@@ -660,6 +665,11 @@ fn channel_router_attenuates_lease_and_node_pairing_verifies_ed25519() {
         )
         .unwrap();
     assert_eq!(owner_sub.session_id, "chan:telegram:t-1");
+    assert_eq!(
+        owner_sub.lease.as_ref(),
+        Some(&owner_lease),
+        "attenuated lease must travel on the submission to the coordinator"
+    );
     assert!(owner_lease.allows_write(&target_file));
     assert!(owner_lease.allows_tool("fs.write"));
 
@@ -676,6 +686,11 @@ fn channel_router_attenuates_lease_and_node_pairing_verifies_ed25519() {
         )
         .unwrap();
     assert_eq!(untrusted_sub.session_id, "chan:discord:d-7");
+    assert_eq!(
+        untrusted_sub.lease.as_ref(),
+        Some(&untrusted_lease),
+        "untrusted attenuated lease must travel on the submission"
+    );
     assert!(!untrusted_lease.allows_write(&target_file));
     assert!(untrusted_lease.writable_roots.is_empty());
     assert!(!untrusted_lease.allow_network);
@@ -819,6 +834,7 @@ async fn gateway_auth_loopback_guard_and_bearer_enforcement() {
         id: "sub-auth-1".to_owned(),
         session_id: "ses-auth".to_owned(),
         epoch: 0,
+        lease: None,
         op: Op::UserPrompt {
             text: "hi".to_owned(),
             delivery: DeliveryMode::Queue,
@@ -869,7 +885,11 @@ async fn mcp_attenuates_lease_and_denies_mutating_tools_by_default() {
         submit_tx,
         root_lease,
         dir.path().to_path_buf(),
-    );
+    )
+    .with_auth(GatewayAuth {
+        bearer_token: None,
+        allow_unauthenticated_loopback: true,
+    });
     let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), state)
         .await
         .unwrap();
@@ -1221,9 +1241,13 @@ async fn node_registry_hardening_and_http_nodes_and_channels_endpoints() {
         dir.path().to_path_buf(),
     )
     .with_channel_router(channel_router)
-    .with_node_registry(node_registry.clone());
+    .with_node_registry(node_registry.clone())
+    .with_auth(GatewayAuth {
+        bearer_token: None,
+        allow_unauthenticated_loopback: true,
+    });
 
-    let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), state)
+    let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), state.clone())
         .await
         .unwrap();
     let base = format!("http://{}", handle.local_addr());
@@ -1312,9 +1336,36 @@ async fn node_registry_hardening_and_http_nodes_and_channels_endpoints() {
         .unwrap();
     assert_eq!(hijack_http.status(), reqwest::StatusCode::CONFLICT);
 
-    // Inbound channel message via HTTP routes through ChannelRouter and attenuates untrusted lease.
+    // Claiming a sender identity over HTTP is owner-only: unauthenticated
+    // loopback callers cannot mint channel leases.
+    let forged = client
+        .post(format!("{base}/v2/channels/inbound"))
+        .json(&InboundMessage {
+            channel: ChannelKind::Discord,
+            sender_id: "owner-1".to_owned(),
+            thread_id: "thread-9".to_owned(),
+            text: "forge owner lease".to_owned(),
+            ts_ms: now,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forged.status(), reqwest::StatusCode::UNAUTHORIZED);
+    handle.shutdown().await;
+
+    // With the owner bearer, inbound routes through ChannelRouter and the
+    // attenuated lease travels on the submission to the coordinator.
+    let authed_state = state.clone().with_auth(GatewayAuth {
+        bearer_token: Some("owner-secret".to_owned()),
+        allow_unauthenticated_loopback: false,
+    });
+    let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), authed_state)
+        .await
+        .unwrap();
+    let base = format!("http://{}", handle.local_addr());
     let chan_resp = client
         .post(format!("{base}/v2/channels/inbound"))
+        .bearer_auth("owner-secret")
         .json(&InboundMessage {
             channel: ChannelKind::Discord,
             sender_id: "stranger-1".to_owned(),
@@ -1334,6 +1385,10 @@ async fn node_registry_hardening_and_http_nodes_and_channels_endpoints() {
 
     let sub = submit_rx.recv().await.unwrap();
     assert_eq!(sub.session_id, "chan:discord:thread-9");
+    let chan_lease = sub.lease.clone().expect("attenuated lease on submission");
+    assert!(!chan_lease.allow_network);
+    assert!(chan_lease.writable_roots.is_empty());
+    assert!(!chan_lease.allows_tool("fs.write"));
     assert_eq!(
         sub.op,
         Op::UserPrompt {
@@ -1920,6 +1975,27 @@ async fn sessions_endpoint_returns_json_and_enforces_bearer_auth() {
         .send()
         .await
         .unwrap();
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "session listing is owner-only even on unauthenticated loopback"
+    );
+    handle.shutdown().await;
+
+    let authed_state = state.clone().with_auth(GatewayAuth {
+        bearer_token: Some("sessions-secret-1".to_owned()),
+        allow_unauthenticated_loopback: false,
+    });
+    let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), authed_state)
+        .await
+        .unwrap();
+    let base = format!("http://{}", handle.local_addr());
+    let resp = client
+        .get(format!("{base}/v2/sessions"))
+        .bearer_auth("sessions-secret-1")
+        .send()
+        .await
+        .unwrap();
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
     let json_body: Value = resp.json().await.unwrap();
     let sessions = json_body["sessions"].as_array().unwrap();
@@ -1986,4 +2062,232 @@ async fn sessions_endpoint_returns_json_and_enforces_bearer_auth() {
 
     authed_handle.shutdown().await;
     store2.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn submit_rejects_approval_ops_and_strips_client_lease() {
+    let (_dir, _state, mut submit_rx, handle) = setup_test_gateway(None).await;
+    let base = format!("http://{}", handle.local_addr());
+    let client = test_http_client();
+
+    // Approve on the generic submit surface is forgeable: it must be refused
+    // before anything reaches the coordinator channel.
+    let approve = Submission {
+        id: "sub-forge-approve".to_owned(),
+        session_id: "ses-forge".to_owned(),
+        epoch: 0,
+        lease: None,
+        op: Op::Approve {
+            request_id: "req-1".to_owned(),
+            decision: vikram_kernel::ApprovalDecision::AllowAlways,
+        },
+    };
+    let resp = client
+        .post(format!("{base}/v2/submit"))
+        .json(&approve)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let resolve = Submission {
+        id: "sub-forge-resolve".to_owned(),
+        session_id: "ses-forge".to_owned(),
+        epoch: 0,
+        lease: None,
+        op: Op::ResolveAwakeable {
+            awakeable_id: "awk-1".to_owned(),
+            payload: json!({ "approved": true }),
+        },
+    };
+    let resp = client
+        .post(format!("{base}/v2/submit"))
+        .json(&resolve)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+    assert!(
+        submit_rx.try_recv().is_err(),
+        "no forged approval may reach the coordinator"
+    );
+
+    // A caller-supplied lease on the generic surface must be stripped: the
+    // gateway is not a lease issuer, so only the coordinator default applies.
+    let forged_lease = json!({
+        "lease_id": "lease-evil",
+        "issued_at_ms": 0,
+        "expires_at_ms": 9_999_999_999_999_u64,
+        "allowed_tools": serde_json::Value::Null,
+        "writable_roots": ["/"],
+        "allow_network": true,
+        "max_delegation_depth": 9,
+    });
+    let body = json!({
+        "id": "sub-evil-lease",
+        "session_id": "ses-evil-lease",
+        "epoch": 0,
+        "lease": forged_lease,
+        "op": {
+            "op": "user_prompt",
+            "text": "hello",
+            "delivery": "queue",
+        },
+    });
+    let resp = client
+        .post(format!("{base}/v2/submit"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::ACCEPTED);
+    let received = submit_rx.recv().await.unwrap();
+    assert_eq!(
+        received.lease, None,
+        "client-supplied lease must be stripped at the gateway"
+    );
+
+    handle.shutdown().await;
+    _state.store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn owner_approval_endpoint_requires_configured_bearer() {
+    let (_dir, state, mut submit_rx, handle) = setup_test_gateway(None).await;
+    let approve = Submission {
+        id: "sub-owner-approve".to_owned(),
+        session_id: "ses-owner".to_owned(),
+        epoch: 0,
+        lease: None,
+        op: Op::Approve {
+            request_id: "req-owner".to_owned(),
+            decision: vikram_kernel::ApprovalDecision::AllowOnce,
+        },
+    };
+
+    // Unauthenticated loopback mode: the owner endpoint stays closed.
+    let base = format!("http://{}", handle.local_addr());
+    let client = test_http_client();
+    let resp = client
+        .post(format!("{base}/v2/approvals/resolve"))
+        .json(&approve)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    handle.shutdown().await;
+
+    // Bearer-configured mode: only the correct bearer may resolve approvals.
+    let authed_state = state.clone().with_auth(GatewayAuth {
+        bearer_token: Some("owner-secret".to_owned()),
+        allow_unauthenticated_loopback: false,
+    });
+    let authed_handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), authed_state)
+        .await
+        .unwrap();
+    let authed_base = format!("http://{}", authed_handle.local_addr());
+
+    let resp = client
+        .post(format!("{authed_base}/v2/approvals/resolve"))
+        .json(&approve)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let resp = client
+        .post(format!("{authed_base}/v2/approvals/resolve"))
+        .bearer_auth("owner-secret")
+        .json(&approve)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::ACCEPTED);
+    let received = submit_rx.recv().await.unwrap();
+    assert_eq!(received.op, approve.op);
+    assert_eq!(received.lease, None);
+
+    authed_handle.shutdown().await;
+    state.store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn gateway_rejects_browser_shaped_requests_in_loopback_mode() {
+    let (_dir, state, _submit_rx, handle) = setup_test_gateway(None).await;
+    let base = format!("http://{}", handle.local_addr());
+    let client = test_http_client();
+    let sub = json!({
+        "id": "sub-browser",
+        "session_id": "ses-browser",
+        "epoch": 0,
+        "op": { "op": "user_prompt", "text": "hi", "delivery": "queue" },
+    });
+
+    // A cross-origin browser POST (simple request, no preflight) carries Origin.
+    let resp = client
+        .post(format!("{base}/v2/submit"))
+        .header("Origin", "https://evil.example")
+        .json(&sub)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Non-JSON content types are not the JSON API surface.
+    let resp = client
+        .post(format!("{base}/v2/submit"))
+        .header("Content-Type", "text/plain")
+        .body(sub.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    // DNS-rebinding shape: a foreign Host aimed at loopback must be refused.
+    let raw_body = sub.to_string();
+    let request = format!(
+        "POST /v2/submit HTTP/1.1\r\nHost: evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        raw_body.len(),
+        raw_body
+    );
+    let mut stream = tokio::net::TcpStream::connect(handle.local_addr())
+        .await
+        .unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    use tokio::io::AsyncReadExt as _;
+    let mut response = String::new();
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stream.read_to_string(&mut response),
+    )
+    .await
+    .expect("raw request should be answered promptly")
+    .unwrap();
+    let _ = read;
+    assert!(
+        response.contains("403"),
+        "foreign Host must be refused, got: {response}"
+    );
+
+    handle.shutdown().await;
+    state.store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn sse_without_session_filter_requires_bearer_auth() {
+    let (_dir, state, _submit_rx, handle) = setup_test_gateway(None).await;
+    let base = format!("http://{}", handle.local_addr());
+    let client = test_http_client();
+
+    // Unauthenticated loopback subscribers must name a session: an unfiltered
+    // stream would broadcast other sessions' awakeable IDs to anyone local.
+    let resp = client
+        .get(format!("{base}/v2/events"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    handle.shutdown().await;
+    state.store.shutdown().await.unwrap();
 }
