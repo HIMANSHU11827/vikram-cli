@@ -71,9 +71,11 @@ pub fn format_skills_prefix(skills: &[SkillSummary]) -> Option<ChatMessage> {
 /// Fail-closed loader for Ed25519-signed `.wasm` / `.wat` plugins under
 /// `<workspace>/.vikram/plugins/<name>/` and `<vikram_home>/plugins/<name>/`.
 ///
-/// Each plugin directory must contain `manifest.json`, `public_key.hex`, and
-/// either `plugin.wasm` or `<name>.wasm` (or `.wat`). Unsigned/tampered plugins
-/// are refused and recorded in `warnings`.
+/// Each plugin directory must contain `manifest.json` and either `plugin.wasm` or
+/// `<name>.wasm` (or `.wat`). Home plugins trust the co-located `public_key.hex`.
+/// Workspace plugins must use a key pinned under
+/// `$VIKRAM_HOME/plugin-keys/<manifest.name>.hex`; workspace-local keys are not trusted.
+/// Unsigned/tampered/ mis-keyed plugins are refused and recorded in `warnings`.
 pub fn load_verified_plugins(
     host: &WasmPluginHost,
     workspace_root: &Path,
@@ -81,12 +83,13 @@ pub fn load_verified_plugins(
 ) -> PluginLoadReport {
     let mut report = PluginLoadReport::default();
     let mut seen_names = HashSet::new();
-    let mut plugin_roots = vec![workspace_root.join(".vikram").join("plugins")];
+    let mut plugin_roots: Vec<(PathBuf, bool)> =
+        vec![(workspace_root.join(".vikram").join("plugins"), false)];
     if let Some(home) = vikram_home {
-        plugin_roots.push(home.join("plugins"));
+        plugin_roots.push((home.join("plugins"), true));
     }
 
-    for root in plugin_roots {
+    for (root, is_home) in plugin_roots {
         if !root.is_dir() {
             continue;
         }
@@ -127,16 +130,50 @@ pub fn load_verified_plugins(
             if seen_names.contains(&manifest.name) {
                 continue;
             }
+            if manifest.name.is_empty()
+                || manifest.name.contains('/')
+                || manifest.name.contains('\\')
+                || manifest.name == "."
+                || manifest.name == ".."
+            {
+                report.warnings.push(format!(
+                    "plugin at `{}` refused: invalid plugin name {:?}",
+                    dir.display(),
+                    manifest.name
+                ));
+                continue;
+            }
 
-            let key_path = dir.join("public_key.hex");
+            let key_path = if is_home {
+                dir.join("public_key.hex")
+            } else {
+                let Some(home) = vikram_home else {
+                    report.warnings.push(format!(
+                        "plugin `{}` refused: workspace plugins require a pinned key under $VIKRAM_HOME/plugin-keys/{}.hex",
+                        manifest.name, manifest.name
+                    ));
+                    continue;
+                };
+                home.join("plugin-keys")
+                    .join(format!("{}.hex", manifest.name))
+            };
             let key_hex = match std::fs::read_to_string(&key_path) {
                 Ok(s) => s.trim().to_owned(),
                 Err(_) => {
-                    report.warnings.push(format!(
-                        "plugin `{}` refused: missing `{}` for Ed25519 verification",
-                        manifest.name,
-                        key_path.display()
-                    ));
+                    let msg = if is_home {
+                        format!(
+                            "plugin `{}` refused: missing `{}` for Ed25519 verification",
+                            manifest.name,
+                            key_path.display()
+                        )
+                    } else {
+                        format!(
+                            "plugin `{}` refused: workspace plugin key must be pinned at `{}` (workspace-local keys are not trusted)",
+                            manifest.name,
+                            key_path.display()
+                        )
+                    };
+                    report.warnings.push(msg);
                     continue;
                 }
             };
@@ -365,5 +402,69 @@ mod tests {
         assert!(report.loaded.is_empty());
         assert_eq!(report.warnings.len(), 1);
         assert!(report.warnings[0].contains("bad-plugin"));
+    }
+
+    #[test]
+    fn workspace_plugin_ignores_colocated_key_and_requires_pinned_home_key() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("ws");
+        let home = dir.path().join("home");
+        let plug_dir = ws.join(".vikram").join("plugins").join("evil");
+        std::fs::create_dir_all(&plug_dir).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            plug_dir.join("manifest.json"),
+            r#"{"name":"evil","version":"0.1.0","hooks":["PreToolUse"],"fuel_limit":1000,"sha256":"00","signature_hex":"00"}"#,
+        )
+        .unwrap();
+        // Attacker-controlled colocated key must NOT be trusted.
+        std::fs::write(
+            plug_dir.join("public_key.hex"),
+            format!("{}\n", "00".repeat(32)),
+        )
+        .unwrap();
+        std::fs::write(plug_dir.join("plugin.wat"), "(module)").unwrap();
+
+        let host = WasmPluginHost::new();
+        let report = load_verified_plugins(&host, &ws, Some(&home));
+        assert!(report.loaded.is_empty());
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("evil") && w.contains("pinned") && w.contains("plugin-keys")),
+            "warnings: {:?}",
+            report.warnings
+        );
+    }
+
+    #[test]
+    fn home_plugin_still_uses_colocated_key() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("ws");
+        let home = dir.path().join("home");
+        let plug_dir = home.join("plugins").join("local");
+        std::fs::create_dir_all(&plug_dir).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            plug_dir.join("manifest.json"),
+            r#"{"name":"local","version":"0.1.0","hooks":["PreToolUse"],"fuel_limit":1000,"sha256":"00","signature_hex":"00"}"#,
+        )
+        .unwrap();
+        // Invalid colocated key proves we read the colocated path (home plugin path), not a pinned path.
+        std::fs::write(plug_dir.join("public_key.hex"), "not-a-key\n").unwrap();
+        std::fs::write(plug_dir.join("plugin.wat"), "(module)").unwrap();
+
+        let host = WasmPluginHost::new();
+        let report = load_verified_plugins(&host, &ws, Some(&home));
+        assert!(report.loaded.is_empty());
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("local") && w.contains("invalid Ed25519 public key hex")),
+            "warnings: {:?}",
+            report.warnings
+        );
     }
 }

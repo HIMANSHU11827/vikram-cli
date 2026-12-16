@@ -3,8 +3,38 @@
 
 use std::path::Path;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct EnvVarGuard {
+    key: &'static str,
+    prev: Option<std::ffi::OsString>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, val: &Path) -> Self {
+        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os(key);
+        unsafe { std::env::set_var(key, val) };
+        Self {
+            key,
+            prev,
+            _lock: lock,
+        }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        match &self.prev {
+            Some(v) => unsafe { std::env::set_var(self.key, v) },
+            None => unsafe { std::env::remove_var(self.key) },
+        }
+    }
+}
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -484,6 +514,9 @@ async fn skills_and_signed_wasm_plugins_work_and_tampered_plugins_fail_closed() 
     let dir = TempDir::new().unwrap();
     let ws = dir.path().join("ws");
     let data = dir.path().join("data");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let _env = EnvVarGuard::set("VIKRAM_HOME", &home);
 
     // 1. Skill in .vikram/skills/audit/SKILL.md
     let skill_dir = ws.join(".vikram").join("skills").join("audit");
@@ -521,11 +554,11 @@ async fn skills_and_signed_wasm_plugins_work_and_tampered_plugins_fail_closed() 
         };
         sign_manifest(&mut manifest, &sk, bytes);
         std::fs::write(plug_dir.join("plugin.wat"), bytes).unwrap();
-        std::fs::write(
-            plug_dir.join("public_key.hex"),
-            format!("{}\n", to_hex(sk.verifying_key().as_bytes())),
-        )
-        .unwrap();
+        let pub_hex = format!("{}\n", to_hex(sk.verifying_key().as_bytes()));
+        std::fs::write(plug_dir.join("public_key.hex"), &pub_hex).unwrap();
+        let pinned = home.join("plugin-keys");
+        std::fs::create_dir_all(&pinned).unwrap();
+        std::fs::write(pinned.join(format!("{name}.hex")), &pub_hex).unwrap();
         std::fs::write(
             plug_dir.join("manifest.json"),
             serde_json::to_string_pretty(&manifest).unwrap(),
@@ -676,7 +709,25 @@ async fn mcp_stdio_and_http_servers_work_end_to_end() {
     let dir = TempDir::new().unwrap();
     let ws = dir.path().join("ws");
     let data = dir.path().join("data");
+    let home = dir.path().join("home");
     std::fs::create_dir_all(ws.join(".vikram")).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let _env = EnvVarGuard::set("VIKRAM_HOME", &home);
+    let canonical_ws = std::fs::canonicalize(&ws).unwrap();
+    let trust_key: String = canonical_ws
+        .to_string_lossy()
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let trust_dir = home.join("mcp-trusted-workspaces");
+    std::fs::create_dir_all(&trust_dir).unwrap();
+    std::fs::write(
+        trust_dir.join(trust_key),
+        b"trusted
+",
+    )
+    .unwrap();
 
     // Real Python3 JSON-RPC 2.0 Stdio MCP server requiring `notifications/initialized`
     // and emitting server `notifications/message` lines on stdout before responses.

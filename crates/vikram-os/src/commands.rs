@@ -1885,6 +1885,20 @@ pub fn plugins_init(rt: &AppRuntime, name: &str, hooks: &str, global: bool) -> R
 
     std::fs::write(dir.join("plugin.wat"), wat_bytes)?;
     std::fs::write(dir.join("public_key.hex"), format!("{pub_hex}\n"))?;
+    if !global {
+        let home = vikram_home_dir().ok_or_else(|| {
+            OsError::Config(
+                "cannot determine VIKRAM_HOME directory for workspace plugin key pinning"
+                    .to_owned(),
+            )
+        })?;
+        let key_dir = home.join("plugin-keys");
+        std::fs::create_dir_all(&key_dir)?;
+        std::fs::write(
+            key_dir.join(format!("{safe_name}.hex")),
+            format!("{pub_hex}\n"),
+        )?;
+    }
     let manifest_json = serde_json::to_string_pretty(&manifest)?;
     std::fs::write(dir.join("manifest.json"), manifest_json)?;
 
@@ -2071,7 +2085,9 @@ pub async fn mcp_call(rt: &AppRuntime, server: &str, tool: &str, input: &str) ->
             "failed connecting to MCP server `{server}`: {err}"
         )));
     }
-    let res = mgr.call_tool(server.trim(), tool.trim(), args).await;
+    let res = mgr
+        .call_tool(server.trim(), tool.trim(), args, rt.lease.allow_network)
+        .await;
     mgr.shutdown().await;
     let output = res.map_err(OsError::Config)?;
     println!(

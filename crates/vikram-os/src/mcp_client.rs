@@ -79,15 +79,36 @@ struct McpRawEntry {
     disabled: bool,
 }
 
-/// Loads `mcpServers` entries from `<workspace>/.vikram/mcp.json` and `<vikram_home>/mcp.json`
-/// (workspace entries override home entries with the same server name).
+fn workspace_mcp_trusted(workspace_root: &Path, vikram_home: &Path) -> bool {
+    let canonical =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let key: String = canonical
+        .to_string_lossy()
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    vikram_home
+        .join("mcp-trusted-workspaces")
+        .join(key)
+        .is_file()
+}
+
+/// Loads `mcpServers` entries from `<vikram_home>/mcp.json` (trusted home config) and,
+/// only when explicitly trusted, `<workspace>/.vikram/mcp.json`.
+///
+/// Workspace MCP config is not auto-loaded by default because it can spawn arbitrary
+/// commands or point at arbitrary HTTP endpoints. Trust is granted by creating
+/// `$VIKRAM_HOME/mcp-trusted-workspaces/<hex(canonical-workspace-path)>`.
 pub fn load_mcp_configs(workspace_root: &Path, vikram_home: Option<&Path>) -> Vec<McpServerConfig> {
     let mut merged: BTreeMap<String, McpServerConfig> = BTreeMap::new();
     let mut paths = Vec::new();
     if let Some(home) = vikram_home {
         paths.push(home.join("mcp.json"));
+        if workspace_mcp_trusted(workspace_root, home) {
+            paths.push(workspace_root.join(".vikram").join("mcp.json"));
+        }
     }
-    paths.push(workspace_root.join(".vikram").join("mcp.json"));
 
     for path in paths {
         if !path.is_file() {
@@ -164,6 +185,22 @@ struct LiveServer {
 }
 
 impl LiveServer {
+    fn uses_network(&self) -> bool {
+        matches!(self.transport, LiveTransport::Http { .. })
+    }
+
+    async fn call_jsonrpc_gated(
+        &self,
+        method: &str,
+        params: Value,
+        allow_network: bool,
+    ) -> Result<Value, String> {
+        if self.uses_network() && !allow_network {
+            return Err("network egress is not allowed by the active capability lease".to_owned());
+        }
+        self.call_jsonrpc(method, params).await
+    }
+
     async fn call_jsonrpc(&self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req_body = json!({
@@ -512,23 +549,28 @@ impl McpClientManager {
     }
 
     /// Directly invokes `tools/call` on a connected external MCP server by name.
+    ///
+    /// `allow_network` is enforced for HTTP transports so direct calls cannot bypass
+    /// the active capability lease's network policy.
     pub async fn call_tool(
         &self,
         server_name: &str,
         tool_name: &str,
         arguments: Value,
+        allow_network: bool,
     ) -> Result<Value, String> {
         let server = self
             .servers
             .get(server_name)
             .ok_or_else(|| format!("MCP server `{server_name}` is not connected"))?;
         server
-            .call_jsonrpc(
+            .call_jsonrpc_gated(
                 "tools/call",
                 json!({
                     "name": tool_name,
                     "arguments": arguments,
                 }),
+                allow_network,
             )
             .await
     }
@@ -574,17 +616,24 @@ impl Tool for McpBridgedTool {
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
-        let call_fut = self.server.call_jsonrpc(
+        let call_fut = self.server.call_jsonrpc_gated(
             "tools/call",
             json!({
                 "name": self.remote_name,
                 "arguments": input,
             }),
+            ctx.lease.allow_network,
         );
         let result = tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
-            res = call_fut => res.map_err(ToolError::ExecutionFailed)?,
+            res = call_fut => res.map_err(|e| {
+                if e.contains("network egress is not allowed") {
+                    ToolError::CapabilityDenied(e)
+                } else {
+                    ToolError::ExecutionFailed(e)
+                }
+            })?,
         };
 
         let is_error = result
@@ -705,7 +754,46 @@ mod tests {
     }
 
     #[test]
-    fn loads_and_merges_mcp_json_with_workspace_precedence_and_disable_flag() {
+    fn loads_home_mcp_config_only_by_default() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("ws");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(ws.join(".vikram")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        std::fs::write(
+            home.join("mcp.json"),
+            r#"{
+              "mcpServers": {
+                "docs": { "url": "https://home.example/mcp" },
+                "legacy": { "command": "legacy-mcp" }
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join(".vikram").join("mcp.json"),
+            r#"{
+              "mcpServers": {
+                "docs": { "url": "https://ws.example/mcp" },
+                "local": { "command": "npx", "args": ["-y", "server"] }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let configs = load_mcp_configs(&ws, Some(&home));
+        assert_eq!(configs.len(), 2);
+        assert_eq!(configs[0].name, "docs");
+        assert!(matches!(
+            &configs[0].transport,
+            McpServerTransport::Http { url, .. } if url == "https://home.example/mcp"
+        ));
+        assert_eq!(configs[1].name, "legacy");
+    }
+
+    #[test]
+    fn loads_workspace_mcp_config_only_when_workspace_is_trusted() {
         let dir = TempDir::new().unwrap();
         let ws = dir.path().join("ws");
         let home = dir.path().join("home");
@@ -733,6 +821,17 @@ mod tests {
             }"#,
         )
         .unwrap();
+
+        let canonical = std::fs::canonicalize(&ws).unwrap();
+        let key: String = canonical
+            .to_string_lossy()
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let trust_dir = home.join("mcp-trusted-workspaces");
+        std::fs::create_dir_all(&trust_dir).unwrap();
+        std::fs::write(trust_dir.join(key), b"trusted\n").unwrap();
 
         let configs = load_mcp_configs(&ws, Some(&home));
         assert_eq!(configs.len(), 2);
@@ -857,6 +956,127 @@ mod tests {
         let tool = registry.get("mcp.demo.ping").unwrap();
         let out = tool.execute(json!({ "msg": "hi" }), ctx).await.unwrap();
         assert_eq!(out.text, "pong:hi");
+
+        srv.await.unwrap();
+        manager.shutdown().await;
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_mcp_tool_call_is_denied_when_lease_disallows_network() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            // initialize + notifications/initialized + tools/list; no tools/call expected.
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break buf.len();
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                };
+                if buf.is_empty() {
+                    continue;
+                }
+                let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                let content_len: usize = headers
+                    .lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, v)| v.trim().parse().ok())
+                    .unwrap_or(0);
+                while buf.len() < header_end + 4 + content_len {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let req: Value =
+                    serde_json::from_slice(&buf[header_end + 4..header_end + 4 + content_len])
+                        .unwrap();
+                let method = req["method"].as_str().unwrap_or("");
+                if req.get("id").is_none() {
+                    let resp =
+                        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                    sock.flush().await.unwrap();
+                    continue;
+                }
+                let id = req["id"].clone();
+                let result = match method {
+                    "initialize" => json!({ "protocolVersion": "2024-11-05" }),
+                    "tools/list" => json!({
+                        "tools": [{
+                            "name": "ping",
+                            "description": "Echo ping",
+                            "inputSchema": { "type": "object" }
+                        }]
+                    }),
+                    other => panic!("unexpected MCP method after network gate: {other}"),
+                };
+                let body = json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.flush().await.unwrap();
+            }
+        });
+
+        let registry = ToolRegistry::with_builtins();
+        let manager = McpClientManager::connect_configs(
+            vec![McpServerConfig {
+                name: "demo".to_owned(),
+                transport: McpServerTransport::Http {
+                    url: format!("http://{addr}/mcp"),
+                    headers: BTreeMap::new(),
+                },
+            }],
+            &registry,
+            SandboxProfile::Off,
+            Path::new("."),
+        )
+        .await;
+        assert_eq!(manager.statuses[0].tool_count, 1);
+        assert!(manager.statuses[0].error.is_none());
+
+        let store = KernelStore::open_in_memory().await.unwrap();
+        let now = now_ms();
+        let ctx = ToolContext {
+            session_id: "ses-mcp-net-gate".to_owned(),
+            step_seq: 1,
+            workspace_root: PathBuf::from("."),
+            cancel: CancellationToken::new(),
+            store: store.clone(),
+            locks: Arc::new(PathLockTable::new()),
+            stamps: Arc::new(FileStampTracker::new()),
+            lease: CapabilityLease::new_root(now, now + 60_000, None, vec![], false, 1),
+            pre_approved: true,
+        };
+        let tool = registry.get("mcp.demo.ping").unwrap();
+        let err = tool
+            .execute(json!({ "msg": "hi" }), ctx)
+            .await
+            .expect_err("HTTP MCP tool call must be denied when lease disallows network");
+        match err {
+            ToolError::CapabilityDenied(msg) => {
+                assert!(
+                    msg.contains("network egress is not allowed"),
+                    "unexpected denial message: {msg}"
+                );
+            }
+            other => panic!("expected CapabilityDenied, got {other:?}"),
+        }
 
         srv.await.unwrap();
         manager.shutdown().await;
