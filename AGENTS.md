@@ -141,10 +141,9 @@ re-tested.** Status below is for `v2/agent-loop-redesign`.
 4. **[Fixed v2, `636b821`] Workspace auto-exec:** MCP config is home-only by default
    (workspace `.vikram/mcp.json` needs explicit VIKRAM_HOME trust marker); workspace Wasm
    plugins require pinned keys under `$VIKRAM_HOME/plugin-keys/` (no workspace self-trust).
-5. **`db.query` bypass:** user SQL can call SQLite `readfile()`/`writefile()`/
-   `load_extension()` to escape fs containment. Install a SQLite authorizer denying those
-   (`READFILE`, `WRITEFILE`, `LOAD_EXTENSION`, `ATTACH`, pragma table functions) in both
-   read and write modes.
+5. **[Fixed v2, `bcbe457`] `db.query` bypass:** SQLite authorizer denies
+   `READFILE`/`WRITEFILE`/`LOAD_EXTENSION`/`ATTACH`/`DETACH`/vtab/unsafe pragma and
+   `pragma_*` table reads in both read and write modes (vikram-tools + runtime db tool).
 6. **`bash_ast` bypasses:** parameter expansion/globs in redirection targets unchecked
    (`cat < $HOME/secret`, `cat .env*`); read-only allowlist ignores mutating flags
    (`fd -x`, `rg --pre`, `sort -o`); test runners (`cargo test` etc.) classified
