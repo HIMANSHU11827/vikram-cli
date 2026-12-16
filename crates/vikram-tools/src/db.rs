@@ -2,6 +2,7 @@
 
 use crate::fs::{check_lease_write, lexical_normalize, resolve_workspace_path};
 use async_trait::async_trait;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
@@ -12,6 +13,60 @@ use vikram_loop::{Tool, ToolContext, ToolEffectClass, ToolError, ToolOutput};
 const DEFAULT_ROW_LIMIT: usize = 100;
 const MAX_ROW_LIMIT: usize = 1000;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+
+const ALLOWED_PRAGMAS: &[&str] = &[
+    "application_id",
+    "collation_list",
+    "database_list",
+    "encoding",
+    "foreign_key_list",
+    "freelist_count",
+    "index_info",
+    "index_list",
+    "index_xinfo",
+    "page_count",
+    "page_size",
+    "schema_version",
+    "table_info",
+    "table_list",
+    "table_xinfo",
+    "user_version",
+];
+
+/// SQLite authorizer that blocks filesystem and virtual-table escapes from user SQL.
+fn guard_authorizer(ctx: AuthContext<'_>) -> Authorization {
+    match ctx.action {
+        AuthAction::Attach { .. }
+        | AuthAction::Detach { .. }
+        | AuthAction::CreateVtable { .. }
+        | AuthAction::DropVtable { .. }
+        | AuthAction::Unknown { .. } => Authorization::Deny,
+        AuthAction::Function { function_name } => {
+            if matches!(
+                function_name.to_ascii_lowercase().as_str(),
+                "readfile" | "writefile" | "load_extension"
+            ) {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        }
+        AuthAction::Pragma { pragma_name, .. } => {
+            if ALLOWED_PRAGMAS.contains(&pragma_name.to_ascii_lowercase().as_str()) {
+                Authorization::Allow
+            } else {
+                Authorization::Deny
+            }
+        }
+        _ => Authorization::Allow,
+    }
+}
+
+fn install_authorizer(conn: &mut Connection) -> Result<(), ToolError> {
+    conn.authorizer(Some(guard_authorizer)).map_err(|e| {
+        ToolError::ExecutionFailed(format!("failed installing SQLite authorizer: {e}"))
+    })
+}
 
 fn require_non_empty_string<'a>(input: &'a Value, field: &str) -> Result<&'a str, ToolError> {
     let val = input
@@ -168,10 +223,11 @@ impl Tool for DbTablesTool {
         ensure_existing_regular_file(&path, raw_path).await?;
 
         let rendered = tokio::task::spawn_blocking(move || -> Result<String, ToolError> {
-            let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            let mut conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .map_err(|e| {
                     ToolError::ExecutionFailed(format!("failed opening SQLite DB read-only: {e}"))
                 })?;
+            install_authorizer(&mut conn)?;
             let _ = conn.busy_timeout(SQLITE_BUSY_TIMEOUT);
 
             let mut stmt = conn
@@ -305,12 +361,13 @@ impl Tool for DbQueryTool {
         if !allow_write {
             ensure_existing_regular_file(&path, raw_path).await?;
             let rendered = tokio::task::spawn_blocking(move || -> Result<String, ToolError> {
-                let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                let mut conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
                     .map_err(|e| {
                         ToolError::ExecutionFailed(format!(
                             "failed opening SQLite DB read-only: {e}"
                         ))
                     })?;
+                install_authorizer(&mut conn)?;
                 let _ = conn.busy_timeout(SQLITE_BUSY_TIMEOUT);
 
                 let mut stmt = conn.prepare(&sql).map_err(|e| {
@@ -368,13 +425,14 @@ impl Tool for DbQueryTool {
                     ))
                 })?;
             }
-            let conn = Connection::open_with_flags(
+            let mut conn = Connection::open_with_flags(
                 &path_for_task,
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
             )
             .map_err(|e| {
                 ToolError::ExecutionFailed(format!("failed opening SQLite DB read-write: {e}"))
             })?;
+            install_authorizer(&mut conn)?;
             let _ = conn.busy_timeout(SQLITE_BUSY_TIMEOUT);
 
             let mut stmt = conn
@@ -556,6 +614,75 @@ mod tests {
             .await
             .unwrap();
         assert!(verify_out.text.contains("dave"));
+    }
+
+    #[tokio::test]
+    async fn authorizer_blocks_sql_escapes_in_read_and_write_modes() {
+        let ws = TempDir::new().unwrap();
+        let db_path = ws.path().join("app.db");
+        seed_db(&db_path);
+
+        let ro_ctx = make_ctx(&ws, false, false).await;
+        for sql in [
+            "ATTACH DATABASE 'other.db' AS other",
+            "SELECT readfile('/etc/passwd')",
+            "PRAGMA writable_schema=ON",
+        ] {
+            let err = DbQueryTool
+                .execute(json!({ "path": "app.db", "sql": sql }), ro_ctx.clone())
+                .await
+                .unwrap_err();
+            let rendered = format!("{err:?}");
+            assert!(
+                rendered.contains("not authorized") || rendered.contains("no such function"),
+                "expected authorizer denial for `{sql}`, got: {rendered}"
+            );
+        }
+
+        let allowed = DbQueryTool
+            .execute(
+                json!({ "path": "app.db", "sql": "PRAGMA table_info(users)" }),
+                ro_ctx,
+            )
+            .await
+            .unwrap();
+        assert!(allowed.text.contains("name"));
+
+        let rw_ctx = make_ctx(&ws, true, true).await;
+        for sql in [
+            "ATTACH DATABASE 'other.db' AS other",
+            "DETACH DATABASE main",
+            "CREATE VIRTUAL TABLE vt USING fts5(content)",
+            "SELECT load_extension('evil')",
+            "SELECT writefile('/tmp/evil', 'x')",
+            "PRAGMA writable_schema=ON",
+        ] {
+            let err = DbQueryTool
+                .execute(
+                    json!({ "path": "app.db", "sql": sql, "allow_write": true }),
+                    rw_ctx.clone(),
+                )
+                .await
+                .unwrap_err();
+            let rendered = format!("{err:?}");
+            assert!(
+                rendered.contains("not authorized") || rendered.contains("no such function"),
+                "expected authorizer denial for `{sql}`, got: {rendered}"
+            );
+        }
+
+        let create_ok = DbQueryTool
+            .execute(
+                json!({
+                    "path": "app.db",
+                    "sql": "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+                    "allow_write": true
+                }),
+                rw_ctx,
+            )
+            .await
+            .unwrap();
+        assert!(create_ok.text.contains("executed successfully"));
     }
 
     #[tokio::test]
